@@ -277,57 +277,100 @@ def _scan_run_records(root: Path) -> list[Path]:
 
 
 def discover_workflow_instances(from_file: str | Path) -> list[dict[str, Any]]:
-    """Every run in *from_file*'s project that can be nested in it as an instance.
+    """Every run that can be nested in *from_file* as an instance.
 
-    A run qualifies when it finished, the workflow it ran is still defined
-    where it ran, and that workflow takes no inputs. Each candidate names the
-    workflow (``type``), the run as *from_file* would write it (``value``,
-    relative to its directory) and what to import (``nodeArgs.importFrom``).
-    Newest first.
+    A run qualifies when it finished, the workflow it ran is defined in this
+    checkout, and that workflow takes no inputs. The runs of *from_file*'s
+    project come first in the search, then those at the same place under
+    each of `run_roots`, each offered only where `resolve_instance_path`
+    finds it again (a run beside the file hides the same path elsewhere).
+    Each candidate names the workflow (``type``), the run as *from_file*
+    would write it (``value``, relative to its directory: for a run under
+    another root, the path the run would have in this checkout, which the
+    resolution maps back), what to import (``nodeArgs.importFrom``), and
+    ``root`` for a run under another root. Newest first.
     """
-    import os
-
     from wfpy.cli import _discover_project_root
 
     edited = Path(from_file).resolve()
-    root = _discover_project_root(edited.parent) or edited.parent
-    candidates: list[tuple[str, dict[str, Any]]] = []
-    for record_path in _scan_run_records(root):
+    project = _discover_project_root(edited.parent) or edited.parent
+    checkout = checkout_root(edited.parent)
+    places: list[tuple[Path, Path | None]] = [(project, None)]
+    if checkout is not None:
         try:
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict) or record.get("error"):
-            continue
-        name = record.get("workflowName")
-        source = record.get("sourcePath")
-        if not isinstance(name, str) or not isinstance(source, str) or not source:
-            continue
-        source_path = Path(source)
-        if not source_path.is_absolute():
-            source_path = Path(str(record.get("cwd") or root)) / source_path
-        declared = _declared_workflow_ports(source_path, name)
-        if declared is None:
-            continue
-        inputs, outputs = declared
-        if inputs:
-            continue
+            inside = project.relative_to(checkout)
+        except ValueError:
+            inside = None
+        if inside is not None:
+            places += [(root / inside, root) for root in run_roots(checkout)]
 
-        run_dir = record_path.parent
-        recorded = record.get("outputs") or {}
-        produced = [port for port in outputs if recorded.get(port) is not None]
-        finished = str(record.get("finishedAt") or "")
-        module = import_module_for(source_path, edited)
-        candidate: dict[str, Any] = {
-            "label": name,
-            "description": f"{run_dir.name}  {finished[:19].replace('T', ' ')}".strip(),
-            "detail": "outputs: " + (", ".join(produced) if produced else "none recorded"),
-            "type": name,
-            "value": Path(os.path.relpath(run_dir, edited.parent)).as_posix(),
-        }
-        if module:
-            candidate["nodeArgs"] = {"importFrom": module}
-        candidates.append((finished, candidate))
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    for folder, root in places:
+        for record_path in _scan_run_records(folder):
+            found = _candidate(record_path, edited, folder, checkout, root)
+            if found is not None:
+                candidates.append(found)
 
     candidates.sort(key=lambda item: item[0], reverse=True)
     return [candidate for _finished, candidate in candidates]
+
+
+def _candidate(
+    record_path: Path, edited: Path, folder: Path, checkout: Path | None, root: Path | None
+) -> tuple[str, dict[str, Any]] | None:
+    """The run at *record_path*, found searching *folder*, as a candidate for
+    *edited*, with when it finished, or None. *root* is the other root it was
+    found under, whose paths map onto *checkout*'s; None for *edited*'s own
+    project."""
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("error"):
+        return None
+    name = record.get("workflowName")
+    source = record.get("sourcePath")
+    if not isinstance(name, str) or not isinstance(source, str) or not source:
+        return None
+    source_path = Path(source)
+    if not source_path.is_absolute():
+        source_path = Path(str(record.get("cwd") or folder)) / source_path
+    run_dir = record_path.parent
+    written = run_dir
+    if root is not None and checkout is not None:
+        # The workflow is the one this checkout defines, at the same place,
+        # and the run is written where it would be in this checkout.
+        try:
+            source_path = checkout / source_path.resolve().relative_to(root)
+            written = checkout / run_dir.resolve().relative_to(root)
+        except ValueError:
+            return None
+        resolved, found_under, _tried = resolve_instance_path(
+            edited, Path(os.path.relpath(written, edited.parent))
+        )
+        if found_under != root or resolved.resolve() != run_dir.resolve():
+            return None
+    declared = _declared_workflow_ports(source_path, name)
+    if declared is None:
+        return None
+    inputs, outputs = declared
+    if inputs:
+        return None
+
+    recorded = record.get("outputs") or {}
+    produced = [port for port in outputs if recorded.get(port) is not None]
+    finished = str(record.get("finishedAt") or "")
+    module = import_module_for(source_path, edited)
+    description = f"{run_dir.name}  {finished[:19].replace('T', ' ')}".strip()
+    candidate: dict[str, Any] = {
+        "label": name,
+        "description": f"{description}  in {root}" if root is not None else description,
+        "detail": "outputs: " + (", ".join(produced) if produced else "none recorded"),
+        "type": name,
+        "value": Path(os.path.relpath(written, edited.parent)).as_posix(),
+    }
+    if root is not None:
+        candidate["root"] = str(root)
+    if module:
+        candidate["nodeArgs"] = {"importFrom": module}
+    return finished, candidate

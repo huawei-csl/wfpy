@@ -24,6 +24,13 @@ and Claude Code a turn as well.
   directory without running git. A run beside the file still comes first.
   The node's `workflowInstance` gives `root` when its run was found under
   another, and the error of a run found nowhere names every path tried.
+- The runs offered for a new instance (the sidecar's
+  `listWorkflowInstances`) come from the same roots. A run under another
+  root is offered as the path it would have in the file's checkout, which
+  the search maps back, only where that search finds it again (a run beside
+  the file hides the same path elsewhere), and only if the file's checkout
+  defines its workflow; it carries `root`, and its description ends with
+  the root.
 
 ### Changed
 - The stuck detector sends the agent nothing. At a silent window it sent a

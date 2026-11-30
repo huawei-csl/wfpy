@@ -502,3 +502,48 @@ def test_a_run_found_nowhere_names_every_place_looked(checkouts) -> None:
         f"child(instance=...): no run.wf-run.json at {main / 'wf-out' / 'r9'}, "
         f"nor at {other / 'wf-out' / 'r9'}"
     )
+
+
+def test_discovery_offers_a_run_in_another_worktree(checkouts) -> None:
+    from wfpy._workflow_instance import discover_workflow_instances, resolve_instance_path
+
+    main, other = checkouts
+    _run_child(other, other / "wf-out")
+    parent_file = main / "flows" / "parent.py"
+
+    (only,) = discover_workflow_instances(parent_file)
+    assert only["type"] == "child"
+    assert only["value"] == "../wf-out/r1"  # where it would be in this checkout
+    assert only["root"] == str(other)
+    assert only["description"].endswith(f"in {other}")
+    assert only["nodeArgs"] == {"importFrom": "child"}
+    # What the IDE writes is found again, under the other root.
+    resolved, root, _tried = resolve_instance_path(parent_file, Path(only["value"]))
+    assert (resolved, root) == (other / "wf-out" / "r1", other)
+
+
+def test_discovery_offers_a_run_beside_the_file_and_not_the_one_it_hides(checkouts) -> None:
+    from wfpy._workflow_instance import discover_workflow_instances
+
+    main, other = checkouts
+    _run_child(main, main / "wf-out")
+    _run_child(other, other / "wf-out")
+
+    (only,) = discover_workflow_instances(main / "flows" / "parent.py")
+    assert only["value"] == "../wf-out/r1"
+    assert "root" not in only
+
+
+def test_discovery_leaves_out_a_workflow_this_checkout_does_not_define(checkouts) -> None:
+    import sys
+
+    from wfpy._workflow_instance import discover_workflow_instances
+
+    main, other = checkouts
+    extra_file = other / "flows" / "extra.py"
+    extra_file.write_text(CHILD_SOURCE.replace("def child():", "def extra():"))
+    mod = _load(extra_file, "extra")
+    run(mod.extra, out_dir=str(other / "wf-out"), run_id="x1", source_path=str(extra_file))
+    sys.modules.pop("extra", None)
+
+    assert discover_workflow_instances(main / "flows" / "parent.py") == []
