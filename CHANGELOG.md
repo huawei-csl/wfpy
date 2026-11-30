@@ -27,6 +27,13 @@ and Claude Code a turn as well.
   A run beside the file still comes first.
   The node's `workflowInstance` gives `root` when its run was found under
   another, and the error of a run found nowhere names every path tried.
+  Its `run` is the folder of the run it read, absolute (links followed),
+  wherever that run was found: an IDE reads `run` from the folder of the
+  file it opened to draw the instance's insides from the run (its edges'
+  tokens, its viewers), and the path as written does not reach it from there
+  for a run in another checkout, a folder reached through a link, or a call
+  in a helper of another folder. The node's `instance` annotation keeps the
+  path as written, and so does `run` when no run could be read.
 - The runs offered for a new instance (the sidecar's
   `listWorkflowInstances`) come from the same roots. A run under another
   root is offered as the path it would have in the file's checkout, which

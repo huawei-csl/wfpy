@@ -910,6 +910,16 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             if run_path is not None:
                 meta["workflowInstance"] = {"run": run_path}
                 recorded = getattr(rec.instance, "_wfpy_workflow_instance", None)
+                run_dir = getattr(recorded, "run_dir", None)
+                if run_dir is not None:
+                    # A run was read: name it where it is. An IDE reads `run`
+                    # from the folder of the file it opened (it draws the
+                    # instance's insides from that run), and the path as
+                    # written may not reach it from there: a run in another
+                    # checkout, a folder reached through a link, a call in a
+                    # helper of another folder. The annotation below keeps
+                    # the path as written.
+                    meta["workflowInstance"]["run"] = str(run_dir)
                 found_under = getattr(recorded, "root", None)
                 if found_under is not None:
                     # Found in another checkout: say which.
