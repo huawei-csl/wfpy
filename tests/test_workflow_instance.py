@@ -286,7 +286,9 @@ def test_sidecar_lists_instances_and_writes_the_node(project, tmp_path, monkeypa
     parent = _load(parent_file, "parent").parent
     nodes = export_graph_json(_build_workflow_graph(parent._wfpy_workflow))["graph"]["nodes"]
     node = next(n for n in nodes if n["label"] == "c")
-    assert node["meta"]["workflowInstance"] == {"run": "../wf-out/r1"}
+    assert node["meta"]["workflowInstance"] == {
+        "run": str((parent_file.parent / "../wf-out/r1").resolve())
+    }
     assert node["meta"]["definitionAnnotations"][0]["name"] == "instance"
 
 
@@ -486,7 +488,33 @@ def test_a_run_beside_the_file_comes_first(checkouts) -> None:
     main, other = checkouts
     _run_child(main, main / "wf-out")
     _run_child(other, other / "wf-out")
-    assert _nested(main / "flows" / "parent.py")["instance"] == {"run": "../wf-out/r1"}
+    assert _nested(main / "flows" / "parent.py")["instance"] == {"run": str(main / "wf-out" / "r1")}
+
+
+def test_a_run_reached_through_a_linked_folder_is_named_where_it_is(tmp_path, monkeypatch) -> None:
+    """The file opened as `proj/flows/parent.py`, `proj/flows` a link to
+    `real/flows`: the run beside the real file, `real/wf-out/r1`, is not at
+    `proj/wf-out/r1`, where the path as written puts it from the folder the
+    file was opened by. `run` names it where it is."""
+    import sys
+
+    monkeypatch.delenv("WFPY_RUN_ROOTS", raising=False)
+    real = tmp_path / "real"
+    _sources(real)
+    _run_child(real, real / "wf-out")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "flows").symlink_to(real / "flows", target_is_directory=True)
+    parent_file = proj / "flows" / "parent.py"
+    try:
+        drawn = _nested(parent_file)
+    finally:
+        sys.modules.pop("child", None)
+        sys.modules.pop("parent", None)
+    assert drawn["instance"] == {"run": str((real / "wf-out" / "r1").resolve())}
+    assert (parent_file.parent / drawn["instance"]["run"] / "run.wf-run.json").is_file()
+    (annotation,) = drawn["definitionAnnotations"]
+    assert annotation["arguments"] == [{"name": "run", "value": '"../wf-out/r1"'}]
 
 
 def test_a_run_under_a_root_wfpy_run_roots_names(tmp_path, monkeypatch) -> None:
