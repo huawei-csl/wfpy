@@ -294,25 +294,30 @@ def test_sidecar_lists_instances_and_writes_the_node(project, tmp_path, monkeypa
 
 
 def _unreadable(tmp_path: Path, how: str) -> Path:
-    """A run the instance cannot read: none there, one that failed, another workflow's."""
+    """A run the instance cannot read: none there, one that failed, another
+    workflow's, a record that is no object, outputs that are no ports."""
     run_dir = tmp_path / how
-    if how != "missing":
+    records: dict[str, object] = {
+        "failed": {"workflowName": "child", "error": "boom"},
+        "other": {"workflowName": "someone_else", "outputs": {}},
+        "not-a-record": [1, 2],
+        "outputs-not-ports": {"workflowName": "child", "outputs": [7]},
+    }
+    if how in records:
         run_dir.mkdir()
-        record = (
-            {"workflowName": "child", "error": "boom"}
-            if how == "failed"
-            else {
-                "workflowName": "someone_else",
-                "outputs": {},
-            }
-        )
-        (run_dir / "run.wf-run.json").write_text(json.dumps(record))
+        (run_dir / "run.wf-run.json").write_text(json.dumps(records[how]))
     return run_dir
 
 
 @pytest.mark.parametrize(
     ("how", "error"),
-    [("missing", FileNotFoundError), ("failed", ValueError), ("other", ValueError)],
+    [
+        ("missing", FileNotFoundError),
+        ("failed", ValueError),
+        ("other", ValueError),
+        ("not-a-record", ValueError),
+        ("outputs-not-ports", ValueError),
+    ],
 )
 def test_a_run_that_cannot_be_read_is_drawn_with_why(tmp_path: Path, how: str, error) -> None:
     from wfpy._hierarchy_export import export_hierarchy
@@ -547,3 +552,123 @@ def test_discovery_leaves_out_a_workflow_this_checkout_does_not_define(checkouts
     sys.modules.pop("extra", None)
 
     assert discover_workflow_instances(main / "flows" / "parent.py") == []
+
+
+# ── The review's cases: links, nested checkouts, bare and separate git dirs ──
+
+
+def test_discovery_offers_a_run_under_a_linked_folder_of_another_worktree(checkouts) -> None:
+    from wfpy._workflow_instance import discover_workflow_instances
+
+    main, other = checkouts
+    data = other.parent / "data" / "wf-out"
+    data.mkdir(parents=True)
+    (other / "wf-out").symlink_to(data)
+    _run_child(other, other / "wf-out")
+
+    (only,) = discover_workflow_instances(main / "flows" / "parent.py")
+    assert (only["value"], only["root"]) == ("../wf-out/r1", str(other))
+
+
+def test_a_named_root_mirrors_the_project_inside_an_outer_repository(tmp_path, monkeypatch) -> None:
+    """A project with its own pyproject.toml and no .git, inside a repository:
+    a root `WFPY_RUN_ROOTS` names holds the project's runs, not the
+    repository's."""
+    import shutil
+    import sys
+
+    if shutil.which("git") is None:
+        pytest.skip("no git on PATH")
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    _git(outer, "init", "-q")
+    project = outer / "proj"
+    parent_file = _sources(project)
+    (project / "pyproject.toml").write_text("[project]\nname = 'proj'\n")
+    store = tmp_path / "store"
+    _run_child(project, store / "wf-out")
+    monkeypatch.setenv("WFPY_RUN_ROOTS", str(store))
+    try:
+        assert _nested(parent_file)["instance"] == {"run": "../wf-out/r1", "root": str(store)}
+    finally:
+        sys.modules.pop("child", None)
+        sys.modules.pop("parent", None)
+
+
+def test_a_bare_repository_is_no_checkout_to_search(tmp_path, monkeypatch) -> None:
+    """`proj/.git` bare, its worktrees `proj/a` and `proj/b`: `proj` is not a
+    worktree, and a run in `b` is found from `a`."""
+    import shutil
+    import sys
+
+    from wfpy._workflow_instance import run_roots
+
+    if shutil.which("git") is None:
+        pytest.skip("no git on PATH")
+    monkeypatch.delenv("WFPY_RUN_ROOTS", raising=False)
+    source = tmp_path / "src"
+    _sources(source)
+    _git(source, "init", "-q")
+    _git(source, "add", "-A")
+    _git(source, "commit", "-q", "-m", "flows")
+    proj = tmp_path / "proj"
+    _git(tmp_path, "clone", "-q", "--bare", str(source), str(proj / ".git"))
+    for name in ("a", "b"):
+        _git(tmp_path, "--git-dir", str(proj / ".git"), "worktree", "add", "-q", str(proj / name))
+    a, b = (proj / "a").resolve(), (proj / "b").resolve()
+    assert run_roots(a / "flows") == [(b, a)]
+    _run_child(b, b / "wf-out")
+    try:
+        assert _nested(a / "flows" / "parent.py")["instance"]["root"] == str(b)
+    finally:
+        sys.modules.pop("child", None)
+        sys.modules.pop("parent", None)
+
+
+def test_a_worktree_inside_the_project_is_offered_once(tmp_path, monkeypatch) -> None:
+    import shutil
+    import sys
+
+    from wfpy._workflow_instance import discover_workflow_instances
+
+    if shutil.which("git") is None:
+        pytest.skip("no git on PATH")
+    monkeypatch.delenv("WFPY_RUN_ROOTS", raising=False)
+    main = tmp_path / "main"
+    _sources(main)
+    _git(main, "init", "-q")
+    _git(main, "add", "-A")
+    _git(main, "commit", "-q", "-m", "flows")
+    feat = main / "wt" / "feat"
+    _git(main, "worktree", "add", "-q", str(feat))
+    _run_child(feat, feat / "wf-out")
+    try:
+        offered = discover_workflow_instances(main / "flows" / "parent.py")
+    finally:
+        sys.modules.pop("child", None)
+    assert [c["value"] for c in offered] == ["../wt/feat/wf-out/r1"]
+
+
+def test_a_repository_with_a_separate_git_directory_lists_its_worktrees(
+    tmp_path, monkeypatch
+) -> None:
+    import shutil
+    import sys
+
+    if shutil.which("git") is None:
+        pytest.skip("no git on PATH")
+    monkeypatch.delenv("WFPY_RUN_ROOTS", raising=False)
+    main = tmp_path / "main"
+    _sources(main)
+    _git(tmp_path, "init", "-q", "--separate-git-dir", str(tmp_path / "gitdir"), str(main))
+    _git(main, "add", "-A")
+    _git(main, "commit", "-q", "-m", "flows")
+    other = tmp_path / "other"
+    _git(main, "worktree", "add", "-q", str(other))
+    _run_child(other, other / "wf-out")
+    try:
+        drawn = _nested(main / "flows" / "parent.py")
+    finally:
+        sys.modules.pop("child", None)
+        sys.modules.pop("parent", None)
+    assert drawn["instance"]["root"] == str(other.resolve())
