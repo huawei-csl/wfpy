@@ -468,8 +468,14 @@ def test_a_run_in_another_worktree_is_found_there(checkouts, ran_in, opened_in) 
     parent_file = tops[opened_in] / "flows" / "parent.py"
 
     drawn = _nested(parent_file)
-    assert drawn["instance"] == {"run": "../wf-out/r1", "root": str(tops[ran_in])}
+    run_dir = tops[ran_in] / "wf-out" / "r1"
+    assert drawn["instance"] == {"run": str(run_dir), "root": str(tops[ran_in])}
     assert "diagnostics" not in drawn
+    # `run` reaches the run from the file, as an IDE reads it; the
+    # annotation keeps the path as written.
+    assert (parent_file.parent / drawn["instance"]["run"] / "run.wf-run.json").is_file()
+    (annotation,) = drawn["definitionAnnotations"]
+    assert annotation["arguments"] == [{"name": "run", "value": '"../wf-out/r1"'}]
 
     parent = _load(parent_file, "parent").parent
     out = run(parent, out_dir=str(tops[opened_in] / "wf-out"), run_id="p")
@@ -493,7 +499,11 @@ def test_a_run_under_a_root_wfpy_run_roots_names(tmp_path, monkeypatch) -> None:
     _run_child(project, store / "wf-out")
     monkeypatch.setenv("WFPY_RUN_ROOTS", os.pathsep.join([str(tmp_path / "nowhere"), str(store)]))
     try:
-        assert _nested(parent_file)["instance"] == {"run": "../wf-out/r1", "root": str(store)}
+        store = store.resolve()
+        assert _nested(parent_file)["instance"] == {
+            "run": str(store / "wf-out" / "r1"),
+            "root": str(store),
+        }
     finally:
         sys.modules.pop("child", None)
         sys.modules.pop("parent", None)
@@ -589,7 +599,11 @@ def test_a_named_root_mirrors_the_project_inside_an_outer_repository(tmp_path, m
     _run_child(project, store / "wf-out")
     monkeypatch.setenv("WFPY_RUN_ROOTS", str(store))
     try:
-        assert _nested(parent_file)["instance"] == {"run": "../wf-out/r1", "root": str(store)}
+        store = store.resolve()
+        assert _nested(parent_file)["instance"] == {
+            "run": str(store / "wf-out" / "r1"),
+            "root": str(store),
+        }
     finally:
         sys.modules.pop("child", None)
         sys.modules.pop("parent", None)

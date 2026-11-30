@@ -26,7 +26,11 @@ and Claude Code a turn as well.
   repository with a separate git directory, or a submodule, lists its own.
   A run beside the file still comes first.
   The node's `workflowInstance` gives `root` when its run was found under
-  another, and the error of a run found nowhere names every path tried.
+  another, and `run` is then that run's folder, absolute: an IDE reads
+  `run` from the file's folder to draw the instance's insides from the run
+  (its edges' tokens, its viewers), and the path as written does not reach
+  it from there. The node's `instance` annotation keeps the path as written.
+  The error of a run found nowhere names every path tried.
 - The runs offered for a new instance (the sidecar's
   `listWorkflowInstances`) come from the same roots. A run under another
   root is offered as the path it would have in the file's checkout, which

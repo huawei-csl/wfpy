@@ -912,8 +912,13 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 recorded = getattr(rec.instance, "_wfpy_workflow_instance", None)
                 found_under = getattr(recorded, "root", None)
                 if found_under is not None:
-                    # Found in another checkout: say which.
+                    # Found in another checkout: say which, and name the run
+                    # where it is. `run` is read from this file's folder (an
+                    # IDE draws the instance's insides from that run), and
+                    # the path as written does not reach it from here; the
+                    # annotation below keeps that path.
                     meta["workflowInstance"]["root"] = str(found_under)
+                    meta["workflowInstance"]["run"] = str(getattr(recorded, "run_dir", run_path))
                 if isinstance(recorded, UnresolvedWorkflowInstance):
                     # The run could not be read: a run refuses the node, so
                     # the diagram says why, on it.
