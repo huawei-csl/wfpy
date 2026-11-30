@@ -50,6 +50,7 @@ import wfpy._checkpoint_runtime as _checkpoint_runtime
 import wfpy._journal_runtime as _journal_runtime
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
+from wfpy._workflow_instance import UnresolvedWorkflowInstance
 import wfpy._action_runtime as _action_runtime
 import wfpy._invoke_runtime as _invoke_runtime
 import wfpy._run_finalization as _run_finalization
@@ -736,8 +737,12 @@ def build_plan(
     # 4. Build sub-plans for nested workflow actors
     for ra in plan.actors:
         if ra.kind == "workflow" and isinstance(ra.meta, WorkflowDef):
-            # An instance answers from a past run; its child never runs.
-            if getattr(ra.instance, "_wfpy_workflow_instance", None) is not None:
+            # An instance answers from a past run; its child never runs. One
+            # whose run could not be read is drawn, but nothing runs it.
+            recorded = getattr(ra.instance, "_wfpy_workflow_instance", None)
+            if isinstance(recorded, UnresolvedWorkflowInstance):
+                raise recorded.exc
+            if recorded is not None:
                 continue
             sub_graph = _build_workflow_graph(ra.meta)
             sub_plan = build_plan(sub_graph, ra.meta)

@@ -12,6 +12,29 @@ which did not run unless `exec` was named as its subcommand. Two of the four
 are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
+### Added
+- A workflow instance's run is looked for in the other checkouts of the
+  file's repository, and under the roots `WFPY_RUN_ROOTS` names, when it is
+  not where its relative path puts it. A file merged from one git worktree
+  into another names runs that stayed in the first, since `wf-out/` is not
+  in git. The run is tried under each root `WFPY_RUN_ROOTS` names,
+  separated as `PATH` is, at the same path from the top of the file's
+  project (the nearest folder with a `.git` or a `pyproject.toml`), then in
+  the repository's other worktrees, the main one first, at the same path
+  from the top of the file's checkout. The worktrees are read from the git
+  directory, without running git: a bare repository is no worktree, and a
+  repository with a separate git directory, or a submodule, lists its own.
+  A run beside the file still comes first.
+  The node's `workflowInstance` gives `root` when its run was found under
+  another, and the error of a run found nowhere names every path tried.
+- The runs offered for a new instance (the sidecar's
+  `listWorkflowInstances`) come from the same roots. A run under another
+  root is offered as the path it would have in the file's checkout, which
+  the search maps back, only where that search finds it again (a run beside
+  the file hides the same path elsewhere), and only if the file's checkout
+  defines its workflow; each run is offered once, it carries `root`, and
+  its description ends with the root.
+
 ### Changed
 - The stuck detector sends the agent nothing. At a silent window it sent a
   "You appear stuck. Please continue with the task." prompt, and none of the
@@ -42,6 +65,20 @@ and Claude Code a turn as well.
   refuses to run ("Not inside a trusted directory") unless
   `--agent-cli-codex-args=--skip-git-repo-check` is given (with the `=`: the
   argument parser does not take a value that starts with `--` after a space).
+- A nested workflow instance whose run cannot be read is drawn, with why,
+  and only a run refuses it. A missing run record, a run that failed, a
+  run of another workflow, or a record that is not one (valid JSON of
+  another shape, which raised `AttributeError`) made `child(instance=...)`
+  raise while the parent
+  was built, so `wfpy plan --format graph`, with or without `--hierarchy`,
+  had no graph for the whole file, and an IDE could not open it, though
+  nothing in its source was wrong: a run made in another checkout is not
+  in this one. The parent now elaborates around the node, which keeps its
+  workflow's ports; its `workflowInstance` carries `error` beside `run`,
+  and its `diagnostics` the same text as an error. `run()`, `wfpy run` and
+  `wfpy plan`'s run plan refuse it as before, with the same exception and
+  message. A child with inputs is still refused at once: that error is the
+  source's.
 
 ### Fixed
 - The start line of an agent's firing says what the agent runs through. It
