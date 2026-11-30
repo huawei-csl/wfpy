@@ -910,6 +910,10 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             if run_path is not None:
                 meta["workflowInstance"] = {"run": run_path}
                 recorded = getattr(rec.instance, "_wfpy_workflow_instance", None)
+                found_under = getattr(recorded, "root", None)
+                if found_under is not None:
+                    # Found in another checkout: say which.
+                    meta["workflowInstance"]["root"] = str(found_under)
                 if isinstance(recorded, UnresolvedWorkflowInstance):
                     # The run could not be read: a run refuses the node, so
                     # the diagram says why, on it.

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -369,3 +371,134 @@ def test_the_cli_draws_a_missing_run_and_its_plan_refuses_it(project) -> None:
     refused = plan()
     assert refused.returncode != 0
     assert "no run.wf-run.json at" in refused.stderr
+
+
+# ── A run in another checkout: WFPY_RUN_ROOTS, the repository's worktrees ───
+
+NESTING_SOURCE = """
+from __future__ import annotations
+
+from child import child
+from wfpy import connect, workflow
+
+
+@workflow(outputs={"Out": int})
+def parent():
+    c = child(instance=RUN)
+    connect(c.Num, "Out")
+""".lstrip()
+
+
+def _git(cwd: Path, *args: str) -> None:
+    import subprocess
+
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _sources(top: Path, run: str = "../wf-out/r1") -> Path:
+    flows = top / "flows"
+    flows.mkdir(parents=True)
+    (flows / "child.py").write_text(CHILD_SOURCE)
+    parent_file = flows / "parent.py"
+    parent_file.write_text(NESTING_SOURCE.replace("RUN", repr(run)))
+    return parent_file
+
+
+def _run_child(top: Path, out: Path) -> None:
+    import sys
+
+    child_file = top / "flows" / "child.py"
+    mod = _load(child_file, "child")
+    run(mod.child, out_dir=str(out), run_id="r1", source_path=str(child_file))
+    sys.modules.pop("child", None)
+
+
+def _nested(parent_file: Path) -> dict[str, Any]:
+    """The instance node's `workflowInstance` and `diagnostics`, as the IDE's
+    export draws the parent."""
+    import sys
+
+    from wfpy.graph import export_graph_json
+    from wfpy.runner import _build_workflow_graph
+
+    sys.modules.pop("child", None)
+    parent = _load(parent_file, "parent").parent
+    nodes = export_graph_json(_build_workflow_graph(parent._wfpy_workflow))["graph"]["nodes"]
+    node = next(n for n in nodes if n["label"] == "c")
+    return {"instance": node["meta"]["workflowInstance"], **node["meta"]}
+
+
+@pytest.fixture
+def checkouts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A repository of the sources in its main worktree `main`, and a second
+    worktree of it, `other`; no run yet."""
+    import shutil
+    import sys
+
+    if shutil.which("git") is None:
+        pytest.skip("no git on PATH")
+    monkeypatch.delenv("WFPY_RUN_ROOTS", raising=False)
+    main = tmp_path / "main"
+    _sources(main)
+    _git(main, "init", "-q")
+    _git(main, "add", "-A")
+    _git(main, "commit", "-q", "-m", "flows")
+    other = tmp_path / "other"
+    _git(main, "worktree", "add", "-q", str(other))
+    yield main.resolve(), other.resolve()
+    sys.modules.pop("child", None)
+    sys.modules.pop("parent", None)
+
+
+@pytest.mark.parametrize(("ran_in", "opened_in"), [("other", "main"), ("main", "other")])
+def test_a_run_in_another_worktree_is_found_there(checkouts, ran_in, opened_in) -> None:
+    tops = dict(zip(("main", "other"), checkouts))
+    _run_child(tops[ran_in], tops[ran_in] / "wf-out")
+    parent_file = tops[opened_in] / "flows" / "parent.py"
+
+    drawn = _nested(parent_file)
+    assert drawn["instance"] == {"run": "../wf-out/r1", "root": str(tops[ran_in])}
+    assert "diagnostics" not in drawn
+
+    parent = _load(parent_file, "parent").parent
+    out = run(parent, out_dir=str(tops[opened_in] / "wf-out"), run_id="p")
+    assert out["Out"] == [7]
+
+
+def test_a_run_beside_the_file_comes_first(checkouts) -> None:
+    main, other = checkouts
+    _run_child(main, main / "wf-out")
+    _run_child(other, other / "wf-out")
+    assert _nested(main / "flows" / "parent.py")["instance"] == {"run": "../wf-out/r1"}
+
+
+def test_a_run_under_a_root_wfpy_run_roots_names(tmp_path, monkeypatch) -> None:
+    import sys
+
+    project = tmp_path / "proj"
+    parent_file = _sources(project)
+    (project / "pyproject.toml").write_text("[project]\nname = 'proj'\n")
+    store = tmp_path / "store"
+    _run_child(project, store / "wf-out")
+    monkeypatch.setenv("WFPY_RUN_ROOTS", os.pathsep.join([str(tmp_path / "nowhere"), str(store)]))
+    try:
+        assert _nested(parent_file)["instance"] == {"run": "../wf-out/r1", "root": str(store)}
+    finally:
+        sys.modules.pop("child", None)
+        sys.modules.pop("parent", None)
+
+
+def test_a_run_found_nowhere_names_every_place_looked(checkouts) -> None:
+    main, other = checkouts
+    (main / "flows" / "parent.py").write_text(NESTING_SOURCE.replace("RUN", "'../wf-out/r9'"))
+    drawn = _nested(main / "flows" / "parent.py")
+    assert drawn["instance"]["error"] == (
+        f"child(instance=...): no run.wf-run.json at {main / 'wf-out' / 'r9'}, "
+        f"nor at {other / 'wf-out' / 'r9'}"
+    )

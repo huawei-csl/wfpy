@@ -12,6 +12,19 @@ which did not run unless `exec` was named as its subcommand. Two of the four
 are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
+### Added
+- A workflow instance's run is looked for in the other checkouts of the
+  file's repository, and under the roots `WFPY_RUN_ROOTS` names, when it is
+  not where its relative path puts it. A file merged from one git worktree
+  into another names runs that stayed in the first, since `wf-out/` is not
+  in git. The same path from the top of the file's checkout (the nearest
+  folder with a `.git`, else with a `pyproject.toml`) is tried under each
+  root `WFPY_RUN_ROOTS` names, separated as `PATH` is, then in the
+  repository's other worktrees, the main one first, read from the git
+  directory without running git. A run beside the file still comes first.
+  The node's `workflowInstance` gives `root` when its run was found under
+  another, and the error of a run found nowhere names every path tried.
+
 ### Changed
 - The stuck detector sends the agent nothing. At a silent window it sent a
   "You appear stuck. Please continue with the task." prompt, and none of the

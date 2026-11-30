@@ -7,12 +7,19 @@ source: it has nothing to wait for and emits each recorded token once.
 
 A child with input boundary ports cannot be an instance — what it emits would
 depend on what the parent sends it, and only running it again answers that.
+
+A relative run path is the writing file's. When no run is there, the same
+path from the top of the file's checkout is looked for under the roots
+``WFPY_RUN_ROOTS`` names, then in the repository's other git worktrees: a
+file merged from one checkout into another names runs that stayed behind,
+since ``wf-out/`` is not in git, and finds them there.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +32,9 @@ class WorkflowInstance:
 
     run_dir: Path
     outputs: dict[str, list[Any]]
+    #: The root the run was found under, when it is not the writing file's
+    #: checkout (`resolve_instance_path`)
+    root: Path | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -79,6 +89,118 @@ def load_workflow_instance(wf_def: Any, path: str | Path) -> WorkflowInstance:
             continue  # the run emitted nothing there
         outputs[port] = value if isinstance(value, list) else [value]
     return WorkflowInstance(run_dir=record_path.parent, outputs=outputs)
+
+
+# ── Where a run is: the file's own checkout, then other roots ───────────────
+
+#: The variable naming roots a run may be under besides the file's own
+#: checkout, separated as ``PATH`` is; a relative one is the checkout's. Each
+#: holds runs at the paths, relative to it, at which the checkout would.
+RUN_ROOTS_VARIABLE = "WFPY_RUN_ROOTS"
+
+
+def checkout_root(start: Path) -> Path | None:
+    """The top of *start*'s checkout: the nearest folder at or above it with
+    a ``.git``, else with a ``pyproject.toml``."""
+    folders = [start.resolve(), *start.resolve().parents]
+    for marker in (".git", "pyproject.toml"):
+        for folder in folders:
+            if (folder / marker).exists():
+                return folder
+    return None
+
+
+def _git_common_dir(root: Path) -> Path | None:
+    """The git directory every worktree of *root*'s repository shares."""
+    dot_git = root / ".git"
+    if dot_git.is_dir():
+        return dot_git.resolve()
+    try:
+        text = dot_git.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    gitdir = Path(text[len("gitdir:") :].strip())
+    if not gitdir.is_absolute():
+        gitdir = root / gitdir
+    try:
+        common = Path((gitdir / "commondir").read_text(encoding="utf-8").strip())
+    except OSError:
+        return None  # a submodule's, or a separate git directory: no worktrees
+    return (common if common.is_absolute() else gitdir / common).resolve()
+
+
+def git_worktrees(root: Path) -> list[Path]:
+    """Every checkout of *root*'s repository, *root* among them: the main
+    worktree first, then the others by path. Read from the git directory,
+    without running git; a worktree whose folder is gone is left out."""
+    common = _git_common_dir(root)
+    if common is None:
+        return []
+    found = [common.parent] if common.name == ".git" else []
+    others: list[Path] = []
+    try:
+        entries = sorted((common / "worktrees").iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        try:
+            dot_git = Path((entry / "gitdir").read_text(encoding="utf-8").strip())
+        except OSError:
+            continue
+        if not dot_git.is_absolute():
+            dot_git = entry / dot_git
+        others.append(dot_git.parent.resolve())
+    return [folder for folder in [*found, *sorted(others)] if folder.is_dir()]
+
+
+def run_roots(checkout: Path) -> list[Path]:
+    """Where else a run of *checkout* may be: the roots ``WFPY_RUN_ROOTS``
+    names, in its order, then the repository's other worktrees."""
+    named: list[Path] = []
+    for entry in os.environ.get(RUN_ROOTS_VARIABLE, "").split(os.pathsep):
+        if entry.strip():
+            folder = Path(entry.strip()).expanduser()
+            named.append((folder if folder.is_absolute() else checkout / folder).resolve())
+    roots: list[Path] = []
+    for folder in [*named, *git_worktrees(checkout)]:
+        if folder != checkout.resolve() and folder not in roots:
+            roots.append(folder)
+    return roots
+
+
+def _holds_run(path: Path) -> bool:
+    return path.is_file() or (path / RUN_RECORD).is_file()
+
+
+def resolve_instance_path(from_file: Path, run_path: Path) -> tuple[Path, Path | None, list[Path]]:
+    """Where the run *run_path*, as *from_file* writes it, is.
+
+    A relative path is joined to the file's folder. When no run is there,
+    the same path from the top of the file's checkout is tried under each
+    of `run_roots`, the first found taken. Returns the path to read, the
+    root it was found under (``None`` for the file's own checkout), and the
+    paths tried in vain under other roots.
+    """
+    from_file = from_file.resolve()
+    own = Path(os.path.normpath(from_file.parent / run_path))
+    if _holds_run(own):
+        return own, None, []
+    checkout = checkout_root(from_file.parent)
+    if checkout is None:
+        return own, None, []
+    try:
+        relative = own.relative_to(checkout)
+    except ValueError:  # a path out of the checkout has no place in another
+        return own, None, []
+    tried: list[Path] = []
+    for root in run_roots(checkout):
+        candidate = root / relative
+        if _holds_run(candidate):
+            return candidate, root, tried
+        tried.append(candidate)
+    return own, None, tried
 
 
 # ── Discovery: the runs in a project that can be nested as an instance ──────

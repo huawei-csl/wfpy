@@ -1712,15 +1712,25 @@ def _process_workflow_function(
                 from wfpy._workflow_instance import load_workflow_instance
 
                 # Relative to the file that wrote it, as the IDE writes it, so
-                # the run is found whatever directory `wfpy run` starts in.
+                # the run is found whatever directory `wfpy run` starts in;
+                # failing that, at the same place in another checkout.
                 run_path = _Path(instance_path).expanduser()
+                root: _Path | None = None
+                tried: list[_Path] = []
                 if not run_path.is_absolute():
                     caller = _Path(_sys._getframe(1).f_code.co_filename)
                     if caller.is_file():
-                        run_path = caller.parent / run_path
+                        from wfpy._workflow_instance import resolve_instance_path
+
+                        run_path, root, tried = resolve_instance_path(caller, run_path)
                 try:
-                    proxy._wfpy_workflow_instance = load_workflow_instance(wf_def, run_path)
+                    recorded = load_workflow_instance(wf_def, run_path)
+                    proxy._wfpy_workflow_instance = (
+                        dataclasses.replace(recorded, root=root) if root else recorded
+                    )
                 except (FileNotFoundError, ValueError) as exc:
+                    if tried and isinstance(exc, FileNotFoundError):
+                        exc = FileNotFoundError(f"{exc}, nor at {', '.join(map(str, tried))}")
                     # A run that is missing or unreadable is the environment's
                     # fault, not the source's: the node is drawn with the
                     # error, and only a run refuses it (`runner.build_plan`).
