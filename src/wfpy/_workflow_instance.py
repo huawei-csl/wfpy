@@ -27,6 +27,20 @@ class WorkflowInstance:
     outputs: dict[str, list[Any]]
 
 
+@dataclasses.dataclass(frozen=True)
+class UnresolvedWorkflowInstance:
+    """A nested instance whose run could not be read: drawn, never run.
+
+    The parent still elaborates around it, since the node's ports are its
+    workflow's, so a graph export draws the node with ``error`` on it, and an
+    IDE can offer another run. A run, or the plan it executes, refuses it
+    with ``exc``, the error reading the run raised.
+    """
+
+    error: str
+    exc: Exception
+
+
 def load_workflow_instance(wf_def: Any, path: str | Path) -> WorkflowInstance:
     """Read the run of *wf_def* at *path* (its run directory or its run record)."""
 

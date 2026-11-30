@@ -1718,7 +1718,16 @@ def _process_workflow_function(
                     caller = _Path(_sys._getframe(1).f_code.co_filename)
                     if caller.is_file():
                         run_path = caller.parent / run_path
-                proxy._wfpy_workflow_instance = load_workflow_instance(wf_def, run_path)
+                try:
+                    proxy._wfpy_workflow_instance = load_workflow_instance(wf_def, run_path)
+                except (FileNotFoundError, ValueError) as exc:
+                    # A run that is missing or unreadable is the environment's
+                    # fault, not the source's: the node is drawn with the
+                    # error, and only a run refuses it (`runner.build_plan`).
+                    # A child with inputs (TypeError) is the source's.
+                    from wfpy._workflow_instance import UnresolvedWorkflowInstance
+
+                    proxy._wfpy_workflow_instance = UnresolvedWorkflowInstance(str(exc), exc)
                 proxy._wfpy_workflow_instance_path = str(instance_path)
             if wf_def.factory_name:
                 proxy._wfpy_factory_name = wf_def.factory_name

@@ -286,3 +286,86 @@ def test_sidecar_lists_instances_and_writes_the_node(project, tmp_path, monkeypa
     node = next(n for n in nodes if n["label"] == "c")
     assert node["meta"]["workflowInstance"] == {"run": "../wf-out/r1"}
     assert node["meta"]["definitionAnnotations"][0]["name"] == "instance"
+
+
+# ── A run that cannot be read: drawn with why, refused by a run ─────────────
+
+
+def _unreadable(tmp_path: Path, how: str) -> Path:
+    """A run the instance cannot read: none there, one that failed, another workflow's."""
+    run_dir = tmp_path / how
+    if how != "missing":
+        run_dir.mkdir()
+        record = (
+            {"workflowName": "child", "error": "boom"}
+            if how == "failed"
+            else {
+                "workflowName": "someone_else",
+                "outputs": {},
+            }
+        )
+        (run_dir / "run.wf-run.json").write_text(json.dumps(record))
+    return run_dir
+
+
+@pytest.mark.parametrize(
+    ("how", "error"),
+    [("missing", FileNotFoundError), ("failed", ValueError), ("other", ValueError)],
+)
+def test_a_run_that_cannot_be_read_is_drawn_with_why(tmp_path: Path, how: str, error) -> None:
+    from wfpy._hierarchy_export import export_hierarchy
+
+    child = _make_child(tmp_path, [])
+    run_dir = _unreadable(tmp_path, how)
+
+    @workflow(outputs={"Out": int})
+    def parent():
+        c = child(instance=str(run_dir))
+        col = Collect()
+        connect(c.Num, col.In)
+        connect(col.Out, "Out")
+
+    # The IDE's export elaborates the parent around the node, which keeps
+    # its workflow's ports and says on it why it cannot run.
+    exported = export_hierarchy(parent._wfpy_workflow)
+    node = next(n for n in exported["graph"]["nodes"] if n["label"] == "c")
+    message = node["meta"]["workflowInstance"]["error"]
+    assert node["meta"]["workflowInstance"]["run"] == str(run_dir)
+    assert node["meta"]["diagnostics"] == [{"severity": "error", "message": message}]
+    assert {p["name"] for p in node["ports"]} == {"Num", "Doc"}
+    assert exported["hierarchy"]["children"] == []
+
+    # A run refuses it, with the error reading the run raised.
+    with pytest.raises(error) as refused:
+        run(parent, out_dir=str(tmp_path / "wf-out"))
+    assert str(refused.value) == message
+
+
+def test_the_cli_draws_a_missing_run_and_its_plan_refuses_it(project) -> None:
+    import subprocess
+    import sys
+
+    root, parent_file = project
+    parent_file.write_text(
+        PARENT_SOURCE.replace(
+            "from wfpy import workflow\n", "from child import child\nfrom wfpy import workflow\n"
+        ).replace("    pass\n", "    c = child(instance='../wf-out/missing')\n")
+    )
+
+    def plan(*extra: str) -> subprocess.CompletedProcess[str]:
+        command = ["plan", str(parent_file), "--workflow", "parent", *extra]
+        return subprocess.run(
+            [sys.executable, "-c", "from wfpy.cli import main; main()", *command],
+            capture_output=True,
+            text=True,
+            cwd=root,
+        )
+
+    drawn = plan("--format", "graph", "--hierarchy")
+    assert drawn.returncode == 0, drawn.stderr
+    node = next(n for n in json.loads(drawn.stdout)["graph"]["nodes"] if n["label"] == "c")
+    assert "no run.wf-run.json at" in node["meta"]["workflowInstance"]["error"]
+
+    refused = plan()
+    assert refused.returncode != 0
+    assert "no run.wf-run.json at" in refused.stderr

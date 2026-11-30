@@ -42,6 +42,18 @@ and Claude Code a turn as well.
   refuses to run ("Not inside a trusted directory") unless
   `--agent-cli-codex-args=--skip-git-repo-check` is given (with the `=`: the
   argument parser does not take a value that starts with `--` after a space).
+- A nested workflow instance whose run cannot be read is drawn, with why,
+  and only a run refuses it. A missing run record, a run that failed, or a
+  run of another workflow made `child(instance=...)` raise while the parent
+  was built, so `wfpy plan --format graph`, with or without `--hierarchy`,
+  had no graph for the whole file, and an IDE could not open it, though
+  nothing in its source was wrong: a run made in another checkout is not
+  in this one. The parent now elaborates around the node, which keeps its
+  workflow's ports; its `workflowInstance` carries `error` beside `run`,
+  and its `diagnostics` the same text as an error. `run()`, `wfpy run` and
+  `wfpy plan`'s run plan refuse it as before, with the same exception and
+  message. A child with inputs is still refused at once: that error is the
+  source's.
 
 ### Fixed
 - The start line of an agent's firing says what the agent runs through. It
