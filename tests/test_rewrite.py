@@ -1589,15 +1589,49 @@ def demo():
 
 @pytest.mark.parametrize(
     "value",
-    ["Out", "it's", 'say "hi"', "back\\slash", "two\nlines", "tab\there", "é ü 中", "\x01",
-     ["a", 1, None], ("a",), (), {"k": ["v", 2.5]}, True, None, -3],
+    ["Out", "it's", 'say "hi"', "back\\slash", "two\nlines", "tab\there", "é ü 中", "\x01", "\x7f",
+     "\ud800", ["a", 1, None], ("a",), (), {"k": ["v", 2.5]}, True, None, -3],
 )
 def test_python_literal_reads_back_as_the_value(value: Any) -> None:
     import ast
 
-    from wfpy.rewrite import _python_literal
+    from wfpy._source_text import python_literal
 
-    text = _python_literal(value)
+    text = python_literal(value)
+    text.encode("utf-8")  # a file can hold it
     assert ast.literal_eval(text) == value
     if isinstance(value, str):
         assert text.startswith('"')
+
+
+def test_python_literal_writes_a_float_that_is_not_finite_as_the_call_that_makes_it() -> None:
+    import math
+
+    from wfpy._source_text import python_literal
+
+    for value in (float("inf"), -float("inf"), float("nan")):
+        back = eval(python_literal(value), {"__builtins__": {"float": float}})
+        assert back == value or (math.isnan(value) and math.isnan(back))
+
+
+def test_delete_edge_reads_a_port_name_written_in_parts_and_passes_over_a_bad_escape(
+    tmp_path: Path,
+) -> None:
+    source = r"""
+from wfpy import workflow, connect
+
+
+@workflow
+def demo():
+    a = A()
+    connect(a.out, "\N{NO SUCH NAME}")
+    connect(a.out, "O" "ut")
+"""
+    engine = _engine_from_source(tmp_path, source)
+    engine.delete_edge(workflow="demo", from_expr="a.out", to_expr="'Out'")
+    with pytest.raises(RewriteError, match="Edge not found"):
+        engine.delete_edge(workflow="demo", from_expr="a.out", to_expr=r"'\N{BOGUS}'")
+    engine.save()
+    body = Path(engine.file_path).read_text(encoding="utf-8").split("def demo", 1)[1]
+    assert '"O" "ut"' not in body
+    assert "NO SUCH NAME" in body

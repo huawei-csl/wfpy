@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
+import math
 import os
 import re
 import weakref
@@ -60,16 +62,23 @@ def segment(text: str, node: ast.AST | None) -> str | None:
 
 def python_literal(value: Any) -> str:
     """``value`` written as Python, strings in double quotes as the rest of the
-    export writes them."""
+    export writes them, and as the sidecar writes them into a file.
+
+    A string takes JSON's escapes, which Python reads alike, so a control
+    character is written as an escape, not raw; one a file cannot hold (a
+    lone surrogate, which has no UTF-8) is written as ``\\ud800``. A float
+    that is not finite is written as the call that makes it, for ``nan`` and
+    ``inf`` are names nothing binds."""
     if isinstance(value, str):
-        escaped = (
-            value.replace("\\", "\\\\")
-            .replace("\r", "\\r")
-            .replace("\n", "\\n")
-            .replace("\t", "\\t")
-            .replace('"', '\\"')
-        )
-        return f'"{escaped}"'
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return json.dumps(value)
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return 'float("nan")'
+        return 'float("inf")' if value > 0 else '-float("inf")'
     if value is None or isinstance(value, (bool, int, float)):
         return repr(value)
     if isinstance(value, list):
