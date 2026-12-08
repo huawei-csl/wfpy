@@ -224,7 +224,7 @@ def _default_workflow(tree: ast.Module, index: ProjectIndex, file_path: str) -> 
     the first by name. One the file imports is drawn from its own file, so of
     several the first by name that this file writes is taken. Where a run
     refuses a file with several entries (it asks for `--workflow`), the
-    drawing still shows one, the first by name."""
+    drawing still shows one, the first entry by name."""
     own: list[str] = []
     imported: list[str] = []
     for statement in tree.body:
@@ -239,8 +239,9 @@ def _default_workflow(tree: ast.Module, index: ProjectIndex, file_path: str) -> 
                     imported.append(name)
     if len(own) > 1:
         entries = entry_workflows(tree, own)
-        if len(entries) == 1:
-            return entries[0]
+        if entries:
+            # Of several, the first by name: never a helper they call.
+            return sorted(entries)[0]
     if len(own) == 1 or (own and not imported):
         return sorted(own)[0]
     if len(set(own) | set(imported)) == 1:

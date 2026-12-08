@@ -372,6 +372,23 @@ def test_of_two_workflows_the_one_calling_the_other_is_drawn(tmp_path: Path) -> 
     assert "node:scope:root:h" in [node["id"] for node in document["graph"]["nodes"]]
 
 
+def test_of_several_entries_the_first_by_name_is_drawn_never_a_helper(tmp_path: Path) -> None:
+    path = tmp_path / "wf.py"
+    path.write_text(
+        "from wfpy import workflow\n"
+        "from missing_module import nothing\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def a_helper() -> None:\n    pass\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def zeta() -> None:\n    h = a_helper()\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def beta() -> None:\n    h = a_helper()\n",
+        encoding="utf-8",
+    )
+
+    assert _best_effort(path)["graph"]["id"] == "wf:beta"
+
+
 def test_a_file_with_nothing_to_draw_is_an_empty_document_with_the_error(tmp_path: Path) -> None:
     path = tmp_path / "wf.py"
     path.write_text("VALUE = undefined_name\n", encoding="utf-8")
