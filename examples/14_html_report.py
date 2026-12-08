@@ -2,12 +2,13 @@
 
 A port typed `File` carries a file, not text. The reply of the agent is
 written into the `work/` folder of the run (here with the `.html` extension
-the port asks for), and the token is the path of that file. A `@viewer`
-node consumes such a token and names the command that shows it.
-`workflow.glsp.openHtmlPreview` is the HTML preview of wfpy-ide. In the IDE,
-the Viewers list holds `preview` once a run has made the report, and a
-double-click opens it. A run from the command line records the request and
-opens nothing.
+the port asks for), and the token is the path of that file. The workflow
+output `Out` is a copy of the page in the folder of the run, named after the
+port. A `@viewer` node consumes such a token and names the command that
+shows it. `workflow.glsp.openHtmlPreview` is the HTML preview of wfpy-ide.
+In the IDE, the Viewers list holds `preview` once a run has made the report,
+and a double-click opens it. A run from the command line records the request
+and opens nothing.
 
 `transport="mock"` keeps it offline with a canned page. For a real report,
 give `Report` a model, for example

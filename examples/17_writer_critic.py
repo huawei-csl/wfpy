@@ -5,8 +5,10 @@
 `Editor` task sits between them. It keeps the brief and the last draft as
 state (05), sends each draft to the critic, and sends the notes of the
 critic back to the writer, until the critic answers APPROVED. Two
-parameters bound the loop: every draft gets at least `min_rounds` reviews
-and at most `rounds`, so the loop ends whatever the critic says (08).
+parameters bound the loop: it makes at least `min_rounds` drafts and at
+most `rounds`, each reviewed once, so it ends whatever the critic says (08).
+A guard (04) holds a second brief on its queue until the first one has
+given its `Final`.
 
 The two feedback edges, `editor.ToWriter → writer.In` and
 `editor.ToCritic → critic.In`, run against the flow, and wfpy-ide draws them
@@ -31,7 +33,7 @@ This is the last tutorial example. The `advanced/` folder holds workflows
 that write workflows.
 """
 
-from wfpy import Port, action, agent, connect, run, task, workflow
+from wfpy import Port, action, agent, connect, guard, run, task, workflow
 
 HAIKU = "Tokens drift and flow,\ncarried through the waiting ports,\ndata finds its way."
 
@@ -62,6 +64,7 @@ class Editor:
     brief: str = ""
     draft: str = ""
     round: int = 0
+    busy: bool = False
 
     class Ports:
         Brief = Port[str](direction="in")
@@ -72,8 +75,12 @@ class Editor:
         Final = Port[str](direction="out")
 
     @action(consumes={"Brief": 1}, produces={"ToWriter": 1})
+    @guard(lambda self, brief: not self.busy)
     def start(self, brief: str) -> str:
         self.brief = brief
+        self.draft = ""
+        self.round = 0
+        self.busy = True
         return brief
 
     @action(consumes={"Draft": 1}, produces={"ToCritic": 1})
@@ -86,6 +93,7 @@ class Editor:
     def decide(self, notes: str):
         approved = notes.strip().upper().startswith("APPROVED")
         if (approved and self.round >= self.min_rounds) or self.round >= self.rounds:
+            self.busy = False
             return {"Final": self.draft}
         fix = "Make it sharper without breaking the brief." if approved else notes
         return {"ToWriter": f"{self.brief}\n\nRevise this draft:\n{self.draft}\n\nFix: {fix}"}
