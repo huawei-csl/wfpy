@@ -136,23 +136,84 @@ def static_graph_document(
 # ── From the static reading to the runtime's document ──────────────────
 
 
-def entry_workflows(tree: ast.Module, names: list[str]) -> list[str]:
-    """Of the workflows `names` that the file `tree` writes, the ones no other of
-    them calls. A workflow called in another is one of its nodes (a helper):
-    the file's entry is the workflow that uses it, not the helper, whichever
-    comes first in the file or by name."""
-    defs = {
-        statement.name: statement
-        for statement in tree.body
-        if isinstance(statement, (ast.FunctionDef, ast.ClassDef)) and statement.name in names
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _bound_names(definition: ast.AST) -> set[str]:
+    """The names `definition` binds inside itself: its parameters, what it
+    assigns, its loop, comprehension and `with` targets, the definitions and
+    imports in it, its `except` and `match` names. A call by such a name is
+    not a call to the module's object of that name. A name declared `global`
+    is the module's."""
+    bound: set[str] = set()
+    declared_global: set[str] = set()
+    for node in ast.walk(definition):
+        if node is not definition and isinstance(node, _DEFINITIONS):
+            bound.add(node.name)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound.add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
+        elif isinstance(node, ast.Global):
+            declared_global.update(node.names)
+    return bound - declared_global
+
+
+def _called_names(definition: ast.AST) -> set[str]:
+    """The module names `definition` calls: `name(...)`, not `obj.name(...)`,
+    and not a name it binds itself (`_bound_names`)."""
+    bound = _bound_names(definition)
+    return {
+        node.func.id
+        for node in ast.walk(definition)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in bound
     }
+
+
+def entry_workflows(tree: ast.Module, names: list[str]) -> list[str]:
+    """Of the workflows `names` of the file `tree`, the ones no other of them
+    calls. A workflow called in another is one of its nodes (a helper): the
+    file's entry is the workflow that uses it, not the helper, whichever comes
+    first in the file or by name. A call counts written in the workflow's
+    definition, or in a plain function of the file it calls (followed as far
+    as it goes); a call at the top of the module (`if __name__ == ...`) makes
+    no helper. A workflow a factory builds (`built = make(3)`) is among
+    `names` and is a helper when another calls it."""
+    wanted = set(names)
+    top = {statement.name: statement for statement in tree.body if isinstance(statement, _DEFINITIONS)}
+    calls: dict[str, set[str]] = {}
+
+    def calls_of(name: str) -> set[str]:
+        if name not in calls:
+            calls[name] = _called_names(top[name]) if name in top else set()
+        return calls[name]
+
+    def reached(start: str) -> set[str]:
+        found: set[str] = set()
+        seen: set[str] = set()
+        pending = list(calls_of(start))
+        while pending:
+            callee = pending.pop()
+            if callee in seen:
+                continue
+            seen.add(callee)
+            if callee in wanted:
+                found.add(callee)
+            else:
+                pending.extend(calls_of(callee))
+        return found - {start}
+
     called: set[str] = set()
-    for name, definition in defs.items():
-        for node in ast.walk(definition):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                callee = node.func.id
-                if callee in defs and callee != name:
-                    called.add(callee)
+    for name in names:
+        called |= reached(name)
     return [name for name in names if name not in called]
 
 
@@ -161,11 +222,13 @@ def _default_workflow(tree: ast.Module, index: ProjectIndex, file_path: str) -> 
     the only one the module holds, else the only one the file writes itself,
     else the only one of its own that no other calls (`entry_workflows`), else
     the first by name. One the file imports is drawn from its own file, so of
-    several the first by name that this file writes is taken."""
+    several the first by name that this file writes is taken. Where a run
+    refuses a file with several entries (it asks for `--workflow`), the
+    drawing still shows one, the first by name."""
     own: list[str] = []
     imported: list[str] = []
     for statement in tree.body:
-        if isinstance(statement, (ast.FunctionDef, ast.ClassDef)):
+        if isinstance(statement, _DEFINITIONS):
             if any(_decorator_name(d) == "workflow" for d in statement.decorator_list):
                 own.append(statement.name)
         elif isinstance(statement, ast.ImportFrom):

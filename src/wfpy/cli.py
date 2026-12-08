@@ -243,10 +243,10 @@ def _module_tree(module: Any) -> ast.Module | None:
         return None
 
 
-def _imported_names(module: Any) -> set[str] | None:
-    """The names the module's file binds by importing them, or None when its
-    source cannot be read or imports with ``*`` (which binds names unseen)."""
-    tree = _module_tree(module)
+def _imported_names(tree: ast.Module | None) -> set[str] | None:
+    """The names the module's file `tree` binds by importing them, or None when
+    its source could not be read or imports with ``*`` (which binds names
+    unseen)."""
     if tree is None:
         return None
     names: set[str] = set()
@@ -266,11 +266,14 @@ def _default_workflow(module: Any, workflows: dict[str, Any]) -> Any | None:
     pipeline import pipeline``) is a module attribute as well, and must not
     make its own workflow ambiguous; one it builds with a factory from
     elsewhere (``pipeline = make_pipeline(3)``) is its own. Nor must a helper
-    the file writes and calls in its entry workflow."""
+    the file writes and calls in its entry workflow. A file with several
+    entries is ambiguous: the run asks for ``--workflow``, where the drawing
+    (`_static_plan._default_workflow`) shows the first by name."""
     distinct = {id(wf): wf for wf in workflows.values()}
     if len(distinct) == 1:
         return next(iter(distinct.values()))
-    imported = _imported_names(module)
+    tree = _module_tree(module)
+    imported = _imported_names(tree)
     if imported is not None:
         own_named = {name: wf for name, wf in workflows.items() if name not in imported}
     else:
@@ -279,11 +282,12 @@ def _default_workflow(module: Any, workflows: dict[str, Any]) -> Any | None:
     own = {id(wf): wf for wf in own_named.values()}
     if len(own) == 1:
         return next(iter(own.values()))
-    tree = _module_tree(module)
     if tree is not None and len(own) > 1:
         from wfpy._static_plan import entry_workflows
 
-        entries = {id(own_named[name]): own_named[name] for name in entry_workflows(tree, list(own_named))}
+        # A workflow under two names is called when either name is.
+        called = {id(own_named[name]) for name in set(own_named) - set(entry_workflows(tree, list(own_named)))}
+        entries = {key: wf for key, wf in own.items() if key not in called}
         if len(entries) == 1:
             return next(iter(entries.values()))
     return None
