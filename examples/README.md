@@ -47,6 +47,20 @@ The patterns you reach for when wiring LLMs together. Each runs offline via
 | 11 | [`11_routing.py`](11_routing.py) | Dispatch each request to the right specialist (guard routing) |
 | 12 | [`12_repair_loop.py`](12_repair_loop.py) | Generate → check → revise until good (feedback loop) |
 
+## Larger workflows, and the IDE
+
+Five workflows that the README of wfpy-ide records at work. They run offline
+and are CI-tested like the others. Their docstrings say what to try in the
+IDE.
+
+| | Example | Shows |
+|---|---|---|
+| 13 | [`13_nested_workflows.py`](13_nested_workflows.py) | A workflow, imported from [`triage.py`](triage.py), used as one node of another |
+| 14 | [`14_html_report.py`](14_html_report.py) | A `File` port and a `@viewer` that opens the HTML an agent wrote |
+| 15 | [`15_report_pipeline.py`](15_report_pipeline.py) | Eleven nodes: fan out, join, chain, join again (for trying the layouts) |
+| 16 | [`16_chat_start.py`](16_chat_start.py) | The smallest agent workflow, a starting point for the agent chat |
+| 17 | [`17_writer_critic.py`](17_writer_critic.py) | A writer agent and a critic agent in a loop, bounded by an editor task |
+
 ## Advanced: workflows that write workflows
 
 [`advanced/`](advanced/README.md) holds five more, in which an agent emits a
@@ -64,4 +78,6 @@ two things that make an actor more than a function. 06 (schedules) and 07
 (priorities) are the two ways to make action selection deterministic. 08 is the
 network-level view: sources, sinks, fan-out, feedback. 09 is the payoff — an LLM
 agent slotted into the same model. 10–12 then apply that model to
-multi-agent orchestration: fan out and reduce, route, and loop.
+multi-agent orchestration: fan out and reduce, route, and loop. 13–17 build
+larger workflows from the same pieces: a workflow as a node, files and
+viewers, a graph of eleven nodes, and a loop with an agent on both sides.

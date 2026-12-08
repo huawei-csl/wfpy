@@ -30,7 +30,10 @@ EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 
 # path stem -> (workflow name, run kwargs, expected outputs, compare mode)
 # compare "eq" asserts equality; "sorted" compares each port's tokens as a
-# multiset (for the nondeterministic merge in 03, whose order is unspecified).
+# multiset (for the nondeterministic merge in 03, whose order is unspecified);
+# "file" reads each token as the path of a file (a File port, 14) and compares
+# its name and its text, since the folder of the run changes every time: an
+# expected token is (file name, name of the example's constant holding the text).
 EXPECTATIONS: dict[str, tuple[str, dict[str, Any], dict[str, Any], str]] = {
     "01_simple_task": ("doubling", {"inputs": {"In": 21}}, {"Out": [42]}, "eq"),
     "02_pipeline": (
@@ -84,6 +87,40 @@ EXPECTATIONS: dict[str, tuple[str, dict[str, Any], dict[str, Any], str]] = {
         {"Final": [8]},
         "eq",
     ),
+    "13_nested_workflows": (
+        "support",
+        {"inputs": {"In": "My order came two weeks late"}},
+        {"Out": ["Sorry for the delay, a refund is on its way."]},
+        "eq",
+    ),
+    "14_html_report": (
+        "html_report",
+        {"inputs": {"In": "wfpy: dataflow workflows of tasks and agents"}},
+        {"Out": [("Out", "PAGE")]},
+        "file",
+    ),
+    "15_report_pipeline": (
+        "report_pipeline",
+        {"inputs": {"In": "dataflow workflows"}},
+        {"Out": ["A polished report on the question.\nFigure 1: tokens per agent."]},
+        "eq",
+    ),
+    "16_chat_start": (
+        "ticket_summary",
+        {"inputs": {"In": "My order came two weeks late"}},
+        {"Out": ["The order arrived two weeks late."]},
+        "eq",
+    ),
+    "17_writer_critic": (
+        "writer_critic",
+        {"inputs": {"Brief": "A haiku on dataflow tokens, strict 5-7-5"}},
+        {
+            "Final": [
+                "Tokens drift and flow,\ncarried through the waiting ports,\ndata finds its way."
+            ]
+        },
+        "eq",
+    ),
 }
 
 EXAMPLE_FILES = sorted(EXAMPLES_DIR.glob("[0-9][0-9]_*.py"))
@@ -114,6 +151,15 @@ def test_example_runs_and_produces_documented_result(path: Path, tmp_path: Path)
     if compare == "sorted":
         norm = {k: sorted(v) for k, v in outputs.items()}
         assert norm == {k: sorted(v) for k, v in expected.items()}
+    elif compare == "file":
+        files = {
+            port: [(Path(p).name, Path(p).read_text(encoding="utf-8")) for p in paths]
+            for port, paths in outputs.items()
+        }
+        assert files == {
+            port: [(name, getattr(module, text)) for name, text in tokens]
+            for port, tokens in expected.items()
+        }
     else:
         assert outputs == expected
 

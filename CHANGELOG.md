@@ -189,6 +189,15 @@ and Claude Code a turn as well.
   subcommand, not an option). The README names it with the `claude` and
   `opencode` commands, and the `resume` line of a connectors file that gives
   it to an IDE which does not know it yet.
+- Five more examples, 13 to 17, the workflows that the README of wfpy-ide
+  records at work: a workflow used as a node of another (13, with the
+  `triage.py` it imports), an agent that writes an HTML file and a viewer
+  that opens it (14), a graph of eleven nodes for trying the layouts (15), a
+  one-agent workflow to grow with the agent chat (16), and a writer and a
+  critic in a loop bounded by an editor task (17). They run offline with
+  `transport="mock"` and are executed by `tests/test_examples.py`, which can
+  now hold a `File` token against the text of the file it names. Nothing in
+  wfpy changed for them.
 
 ## [1.4.1] — 2026-11-24
 
