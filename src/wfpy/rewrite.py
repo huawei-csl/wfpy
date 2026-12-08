@@ -22,7 +22,7 @@ from wfpy._drawable_source import (
     syntax_fault,
 )
 from wfpy._source_repair import SourceFault
-from wfpy.types import port_side_by_name, port_without_direction_notice
+from wfpy.types import port_side_by_name, port_without_direction_notice, type_text
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
     format_dynamic_workflow_identity_error,
@@ -1009,7 +1009,7 @@ def _parse_port_value(value: cst.BaseExpression, attr: str = "") -> dict[str, st
     if subscript.slice:
         sl = subscript.slice[0].slice
         if isinstance(sl, cst.Index):
-            port_type = cst.Module([]).code_for_node(sl.value).strip()
+            port_type = type_text(cst.Module([]).code_for_node(sl.value).strip())
     name, direction = attr, ""
     if call is not None:
         for position, arg in enumerate(call.args):
@@ -3662,7 +3662,7 @@ class RewriteEngine:
                 if isinstance(element, cst.DictElement):
                     key = _string_value(element.key)
                     if key is not None:
-                        declared_type = _expr_to_code(element.value).strip() or "any"
+                        declared_type = type_text(_expr_to_code(element.value).strip()) or "any"
                         boundary_node(kind, key, declared_type, element)
 
         for edge in edges:

@@ -45,9 +45,9 @@ def test_boundary_ports_carry_declared_type_and_source() -> None:
 
     # every declared port -- the unconnected `Rtl` too -- typed as task ports are
     assert {name: port["type"] for name, port in ports.items()} == {
-        "In": "File(ext='.mlir')",
-        "Out": "File(ext='.mlir')",
-        "Rtl": "Resource(ext='', kind='folder')",
+        "In": 'File(ext=".mlir")',
+        "Out": 'File(ext=".mlir")',
+        "Rtl": 'Resource(kind="folder")',
     }
     # and located at its key in the decorator
     lines, start = inspect.getsourcelines(declared._wfpy_workflow.builder_fn)

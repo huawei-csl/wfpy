@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import json
 import os
 import sys
 import warnings
@@ -55,7 +57,19 @@ class Resource:
         return cls
 
     def __str__(self) -> str:
-        return self.path or f"Resource(ext={self.ext!r}, kind={self.kind!r})"
+        """The path, or with none the type as a file writes it: the fields
+        that differ from the class's own, strings in double quotes
+        (``File(ext=".html")``), as the source of a diagram reads it
+        (`type_text`)."""
+        if self.path:
+            return self.path
+        defaults = {field.name: field.default for field in dataclasses.fields(self)}
+        written = [
+            f"{name}={_as_written(value)}"
+            for name, value in (("ext", self.ext), ("validate", list(self.validate)), ("kind", self.kind))
+            if value != (defaults[name] if name != "validate" else [])
+        ]
+        return f"{type(self).__name__}({', '.join(written)})"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,8 +82,41 @@ class File(Resource):
 
     kind: str = "file"
 
-    def __str__(self) -> str:
-        return self.path or f"File(ext={self.ext!r})"
+
+def _as_written(value: Any) -> str:
+    """A field's value as a file writes it: a string in double quotes, a list
+    of them in brackets."""
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_as_written(item) for item in value) + "]"
+    return repr(value)
+
+
+def type_text(source: str) -> str:
+    """The text of a port type written as `source`, as the runtime gives it.
+    A `File(...)` or `Resource(...)` of literal arguments is the text of the
+    value it makes, whatever quotes or shorthand the source writes
+    (`Resource('.md')` is `Resource(ext=".md")`): the drawing read from the
+    source and the one the runtime gives must agree. Any other type is its
+    source text."""
+    try:
+        expression = ast.parse(source.strip(), mode="eval").body
+    except (SyntaxError, ValueError):
+        return source
+    if not isinstance(expression, ast.Call):
+        return source
+    func = expression.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    made = {"File": File, "Resource": Resource}.get(name)
+    if made is None or any(keyword.arg is None for keyword in expression.keywords):
+        return source
+    try:
+        args = [ast.literal_eval(arg) for arg in expression.args]
+        kwargs = {str(keyword.arg): ast.literal_eval(keyword.value) for keyword in expression.keywords}
+        return str(made(*args, **kwargs))
+    except (ValueError, TypeError, SyntaxError):
+        return source
 
 
 @dataclasses.dataclass(frozen=True)

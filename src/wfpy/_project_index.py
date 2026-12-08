@@ -29,6 +29,7 @@ from typing import Iterator
 
 from wfpy._source_repair import SourceFault, repair_source
 from wfpy._source_text import signature_parameters
+from wfpy.types import type_text
 
 # Folders that hold no project source: environments, caches, build output.
 _SKIP_DIRS = {
@@ -760,7 +761,7 @@ def workflow_ports(text: str, file: Path, fn: ast.FunctionDef) -> list[dict[str,
                                 "attr": key.value,
                                 "name": key.value,
                                 "direction": direction,
-                                "type": _segment(text, value) or "any",
+                                "type": type_text(_segment(text, value) or "any"),
                                 "role": "data",
                                 "file": str(file),
                                 "line": key.lineno,
@@ -891,7 +892,7 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
         "name": name,
         "direction": direction,
         "declared": declared,
-        "type": _segment(text, factory.slice) or "any",
+        "type": type_text(_segment(text, factory.slice) or "any"),
         "role": "data",
         "file": str(file),
         "line": stmt.lineno,
