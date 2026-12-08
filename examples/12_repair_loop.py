@@ -27,9 +27,11 @@ Expected output — seeded at 3, refined to the bar of 8::
 
     {'Final': [8]}
 
-This is the last tutorial example. From here, swap any `transport="mock"` agent
-for a real one (`"http"` with an API key, or a CLI backend) — the graphs do not
-change.
+From here, swap any `transport="mock"` agent for a real one (`"http"` with an
+API key, or a CLI backend) — the graphs do not change. 17 closes the same loop
+with an agent on both sides.
+
+Next: 13_nested_workflows.py — a workflow as a node of another workflow.
 """
 
 from wfpy import Port, action, agent, connect, run, task, workflow
