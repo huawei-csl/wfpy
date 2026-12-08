@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import keyword
 import re
 import sys
@@ -587,6 +588,41 @@ def _string_value(node: cst.CSTNode | None) -> str | None:
         value = node.evaluated_value
         return value if isinstance(value, str) else None
     return None
+
+
+def _python_literal(value: Any) -> str:
+    """`value` written as Python source, its strings in double quotes.
+
+    `repr` writes `'Out'`, and a file a formatter keeps (ruff, black) is in
+    double quotes: an edit wrote `connect(summary.Out, 'Out')` into it. A
+    string is written by `json.dumps`, whose escapes Python reads alike;
+    lists, tuples and dicts are written item by item, and anything else
+    (a number, `True`, `None`) as `repr` writes it."""
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(_python_literal(item) for item in value) + "]"
+    if isinstance(value, tuple):
+        items = [_python_literal(item) for item in value]
+        return "(" + ", ".join(items) + ("," if len(items) == 1 else "") + ")"
+    if isinstance(value, dict):
+        pairs = (f"{_python_literal(k)}: {_python_literal(v)}" for k, v in value.items())
+        return "{" + ", ".join(pairs) + "}"
+    return repr(value)
+
+
+def _same_endpoint(written: cst.BaseExpression, given: str) -> bool:
+    """Whether the argument `written` of a `connect(...)` is the endpoint
+    the IDE names as source text: a workflow's port by its name, whatever
+    the quotes of either (`"Out"`, `'Out'`), a node's port as the same
+    expression but for whitespace."""
+    written_name = _string_value(written)
+    if written_name is not None:
+        try:
+            return written_name == _string_value(cst.parse_expression(given.strip()))
+        except cst.ParserSyntaxError:
+            return False
+    return _same_tokens(cst.Module([]).code_for_node(written), given)
 
 
 def _quoted_like(original: cst.SimpleString, value: str) -> cst.SimpleString:
@@ -2281,7 +2317,7 @@ class RewriteEngine:
                 name = str(spec.get("name", ""))
                 if not name:
                     raise RewriteError(message="workflow port requires name")
-                return repr(name)
+                return _python_literal(name)
             if kind == "actor":
                 actor = str(spec.get("actor", ""))
                 port = str(spec.get("port", ""))
@@ -2343,7 +2379,7 @@ class RewriteEngine:
         for key, value in (params or {}).items():
             if not str(key).isidentifier() or keyword.iskeyword(str(key)):
                 raise RewriteError(message=f"Invalid parameter name: {key}", diagnostic={"code": "invalid_parameter_name"})
-            args.append(_keyword_arg(str(key), cst.parse_expression(repr(value))))
+            args.append(_keyword_arg(str(key), cst.parse_expression(_python_literal(value))))
             written.add(str(key))
         for key, text in (expressions or {}).items():
             if not str(key).isidentifier() or keyword.iskeyword(str(key)):
@@ -4120,7 +4156,7 @@ class RewriteEngine:
                     right = expr.args[1].value
                     if left is None or right is None:
                         continue
-                    if cst.Module([]).code_for_node(left) == from_expr and cst.Module([]).code_for_node(right) == to_expr:
+                    if _same_endpoint(left, from_expr) and _same_endpoint(right, to_expr):
                         self.removed = True
                         return cst.RemovalSentinel.REMOVE
                 return updated_node

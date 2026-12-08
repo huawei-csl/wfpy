@@ -1517,3 +1517,87 @@ class TestListableKinds:
         engine = self._engine(tmp_path, "from wfpy import task\n\n@task\nclass T:\n    pass\n")
 
         assert engine.list_task_types(kind="nonsense") == []
+
+
+def test_delete_edge_names_a_workflow_port_in_either_quotes(tmp_path: Path) -> None:
+    """The IDE names a workflow's port `'Out'`; a file a formatter keeps
+    writes `"Out"`. The edge is the one named, whatever the quotes."""
+    source = """
+from wfpy import workflow, connect
+
+
+@workflow
+def demo():
+    a = A()
+    connect("In", a.inp)
+    connect(a.out, "Out")
+    connect(a.out, 'Done')
+"""
+    engine = _engine_from_source(tmp_path, source)
+    engine.delete_edge(workflow="demo", from_expr="a.out", to_expr="'Out'")
+    engine.delete_edge(workflow="demo", from_expr="'In'", to_expr="a .inp")
+    engine.delete_edge(workflow="demo", from_expr="a.out", to_expr='"Done"')
+    engine.save()
+    updated = Path(engine.file_path).read_text(encoding="utf-8")
+    assert "connect(" not in updated.split("def demo", 1)[1]
+
+
+def test_delete_edge_does_not_take_another_port_of_the_same_name(tmp_path: Path) -> None:
+    source = """
+from wfpy import workflow, connect
+
+
+@workflow
+def demo():
+    a = A()
+    connect(a.out, "out")
+"""
+    engine = _engine_from_source(tmp_path, source)
+    with pytest.raises(RewriteError, match="Edge not found"):
+        engine.delete_edge(workflow="demo", from_expr="a.out", to_expr="a.out")
+    with pytest.raises(RewriteError, match="Edge not found"):
+        engine.delete_edge(workflow="demo", from_expr="a.out", to_expr="out")
+
+
+def test_connect_and_create_node_write_strings_in_double_quotes(tmp_path: Path) -> None:
+    source = """
+from wfpy import workflow, connect
+
+
+class B:
+    pass
+
+
+@workflow
+def demo():
+    a = A()
+"""
+    engine = _engine_from_source(tmp_path, source)
+    engine.connect(workflow="demo", from_port={"type": "workflow", "name": "In"}, to_port={
+        "type": "actor", "actor": "a", "port": "inp"})
+    engine.connect(workflow="demo", from_port={"type": "actor", "actor": "a", "port": "out"},
+                   to_port={"type": "workflow", "name": "Out"})
+    params = {"label": "it's", "tags": ["x", "y"], "pair": ("p",), "n": 2, "on": True}
+    engine.create_node(workflow="demo", type="B", name="b", params=params)
+    engine.save()
+    body = Path(engine.file_path).read_text(encoding="utf-8").split("def demo", 1)[1]
+    assert 'connect("In", a.inp)' in body
+    assert 'connect(a.out, "Out")' in body
+    assert 'b = B(label="it\'s", tags=["x", "y"], pair=("p",), n=2, on=True)' in body
+    assert "'" not in body.replace("it's", "")
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["Out", "it's", 'say "hi"', "back\\slash", "two\nlines", "tab\there", "é ü 中", "\x01",
+     ["a", 1, None], ("a",), (), {"k": ["v", 2.5]}, True, None, -3],
+)
+def test_python_literal_reads_back_as_the_value(value: Any) -> None:
+    import ast
+
+    from wfpy.rewrite import _python_literal
+
+    text = _python_literal(value)
+    assert ast.literal_eval(text) == value
+    if isinstance(value, str):
+        assert text.startswith('"')

@@ -659,6 +659,24 @@ def test_create_node_and_connect_in_a_factory_workflow(project: Path) -> None:
     assert after.split("    def pair():", 1)[0].count("second") == 0
 
 
+def test_an_edge_to_a_workflow_port_is_written_and_deleted_as_the_ide_names_it(
+    project: Path,
+) -> None:
+    """The IDE connects a workflow's port as `{type: workflow}` and deletes the
+    edge naming the port `'Out'`, in single quotes, whatever the file wrote."""
+    pair = project / "compile/workflows/pair.py"
+    assert _send(pair, "createNode", workflow="pair", type="Text", name="second",
+                 expressions={"text": "label"})["status"] == "ok"
+    answer = _send(pair, "connect", workflow="pair",
+                   from_port={"type": "actor", "actor": "second", "port": "Out"},
+                   to_port={"type": "workflow", "name": "Out"})
+    assert answer["status"] == "ok", answer
+    assert '        connect(second.Out, "Out")\n' in _text(project, "compile/workflows/pair.py")
+    answer = _send(pair, "deleteEdge", workflow="pair", from_expr="second.Out", to_expr="'Out'")
+    assert answer["status"] == "ok", answer
+    assert "connect(second.Out" not in _text(project, "compile/workflows/pair.py")
+
+
 def test_update_node_parameter_of_a_factory_made_instance(project: Path) -> None:
     answer = _send(
         project / "compile/flow.py",
