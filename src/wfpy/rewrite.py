@@ -9,7 +9,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, NoReturn, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, NoReturn, Sequence
 
 import libcst as cst
 import libcst.matchers as m
@@ -22,7 +22,7 @@ from wfpy._drawable_source import (
     syntax_fault,
 )
 from wfpy._source_repair import SourceFault
-from wfpy.types import port_side_by_name, port_without_direction_notice, type_text
+from wfpy.types import port_side_by_name, port_without_direction_notice, resource_names, type_text
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
     format_dynamic_workflow_identity_error,
@@ -990,7 +990,9 @@ def _source_revision(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _parse_port_value(value: cst.BaseExpression, attr: str = "") -> dict[str, str] | None:
+def _parse_port_value(
+    value: cst.BaseExpression, attr: str = "", names: Mapping[str, str] | None = None
+) -> dict[str, str] | None:
     """Extract `{direction, type}` from a `Port[<type>](direction="…")` expression
     assigned to `attr`.
 
@@ -1009,7 +1011,9 @@ def _parse_port_value(value: cst.BaseExpression, attr: str = "") -> dict[str, st
     if subscript.slice:
         sl = subscript.slice[0].slice
         if isinstance(sl, cst.Index):
-            port_type = type_text(cst.Module([]).code_for_node(sl.value).strip())
+            # The type as the runtime gives it (`type_text`): the connection
+            # check compares two ports' types as text, quotes and all.
+            port_type = type_text(cst.Module([]).code_for_node(sl.value).strip(), names)
     name, direction = attr, ""
     if call is not None:
         for position, arg in enumerate(call.args):
@@ -3350,7 +3354,8 @@ class RewriteEngine:
                     if isinstance(s, cst.Assign) and any(
                         isinstance(t.target, cst.Name) and t.target.value == port_name for t in s.targets
                     ):
-                        return _parse_port_value(s.value, port_name)
+                        names = resource_names(self.source_text)
+                        return _parse_port_value(s.value, port_name, names)
             return None
         return None
 
@@ -3662,7 +3667,9 @@ class RewriteEngine:
                 if isinstance(element, cst.DictElement):
                     key = _string_value(element.key)
                     if key is not None:
-                        declared_type = type_text(_expr_to_code(element.value).strip()) or "any"
+                        type_source = _expr_to_code(element.value).strip()
+                        names = resource_names(self.source_text)
+                        declared_type = type_text(type_source, names) or "any"
                         boundary_node(kind, key, declared_type, element)
 
         for edge in edges:

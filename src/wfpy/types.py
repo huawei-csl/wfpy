@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 import json
 import os
 import sys
@@ -57,18 +58,25 @@ class Resource:
         return cls
 
     def __str__(self) -> str:
-        """The path, or with none the type as a file writes it: the fields
-        that differ from the class's own, strings in double quotes
+        """The path, or with none the type (`as_type`)."""
+        return self.path or self.as_type()
+
+    def as_type(self) -> str:
+        """The value as a port type, as a file writes it: the fields that
+        differ from the class's own, strings in double quotes
         (``File(ext=".html")``), as the source of a diagram reads it
         (`type_text`)."""
-        if self.path:
-            return self.path
-        defaults = {field.name: field.default for field in dataclasses.fields(self)}
-        written = [
-            f"{name}={_as_written(value)}"
-            for name, value in (("ext", self.ext), ("validate", list(self.validate)), ("kind", self.kind))
-            if value != (defaults[name] if name != "validate" else [])
-        ]
+        written: list[str] = []
+        for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if field.default is not dataclasses.MISSING:
+                default: Any = field.default
+            elif field.default_factory is not dataclasses.MISSING:
+                default = field.default_factory()
+            else:
+                default = dataclasses.MISSING
+            if value != default:
+                written.append(f"{field.name}={_as_written(value)}")
         return f"{type(self).__name__}({', '.join(written)})"
 
 
@@ -93,29 +101,77 @@ def _as_written(value: Any) -> str:
     return repr(value)
 
 
-def type_text(source: str) -> str:
+def _resource_types() -> dict[str, type[Resource]]:
+    """wfpy's resource types by name: `Resource` and every class made from it."""
+    found: dict[str, type[Resource]] = {}
+    pending: list[type[Resource]] = [Resource]
+    while pending:
+        cls = pending.pop()
+        if cls.__module__ == __name__ and cls.__name__ not in found:
+            found[cls.__name__] = cls
+            pending.extend(cls.__subclasses__())
+    return found
+
+
+@functools.lru_cache(maxsize=32)
+def resource_names(text: str) -> Mapping[str, str]:
+    """The names the file `text` gives wfpy's resource types: `File` for
+    `from wfpy import File`, `F` for `... import File as F`, every one for
+    `import *`, and `wfpy.` (or `w.`) for the module imported whole. Empty
+    when the text does not parse."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return {}
+    types = _resource_types()
+    names: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module in ("wfpy", "wfpy.types"):
+            for alias in node.names:
+                if alias.name == "*":
+                    names.update({name: name for name in types})
+                elif alias.name in types:
+                    names[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in ("wfpy", "wfpy.types"):
+                    names[f"{alias.asname or alias.name}."] = ""
+    return names
+
+
+def type_text(source: str, names: Mapping[str, str] | None = None) -> str:
     """The text of a port type written as `source`, as the runtime gives it.
-    A `File(...)` or `Resource(...)` of literal arguments is the text of the
-    value it makes, whatever quotes or shorthand the source writes
-    (`Resource('.md')` is `Resource(ext=".md")`): the drawing read from the
-    source and the one the runtime gives must agree. Any other type is its
-    source text."""
+    A wfpy resource type of literal arguments (`File(...)`, `Resource(...)`)
+    is the type of the value it makes (`Resource.as_type`), whatever quotes
+    or shorthand the source writes (`Resource('.md')` is
+    `Resource(ext=".md")`): the drawing read from the source and the one the
+    runtime gives must agree, and so must two ports compared by their types.
+    `names` are the file's names for the types (`resource_names`); without
+    them a type goes by its own name. Any other type is its source text, and
+    so is one that cannot be made."""
     try:
         expression = ast.parse(source.strip(), mode="eval").body
-    except (SyntaxError, ValueError):
-        return source
-    if not isinstance(expression, ast.Call):
-        return source
-    func = expression.func
-    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-    made = {"File": File, "Resource": Resource}.get(name)
-    if made is None or any(keyword.arg is None for keyword in expression.keywords):
-        return source
-    try:
+        if not isinstance(expression, ast.Call):
+            return source
+        func = expression.func
+        types = _resource_types()
+        if isinstance(func, ast.Name):
+            name = func.id if names is None else names.get(func.id, "")
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, (ast.Name, ast.Attribute)):
+            base = ast.unparse(func.value)
+            known = base in ("wfpy", "wfpy.types") if names is None else f"{base}." in names
+            name = func.attr if known else ""
+        else:
+            name = ""
+        made = types.get(name)
+        if made is None or any(keyword.arg is None for keyword in expression.keywords):
+            return source
         args = [ast.literal_eval(arg) for arg in expression.args]
-        kwargs = {str(keyword.arg): ast.literal_eval(keyword.value) for keyword in expression.keywords}
-        return str(made(*args, **kwargs))
-    except (ValueError, TypeError, SyntaxError):
+        kwargs = {
+            str(keyword.arg): ast.literal_eval(keyword.value) for keyword in expression.keywords
+        }
+        return made(*args, **kwargs).as_type()
+    except Exception:
         return source
 
 
