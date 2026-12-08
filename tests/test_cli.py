@@ -284,6 +284,30 @@ class TestDefaultWorkflow:
         assert sorted(workflows) == ["pipeline", "site"]
         assert _default_workflow(module, workflows) is workflows["site"]
 
+    def test_of_two_of_its_own_the_one_calling_the_other_is_the_default(self, tmp_path):
+        from wfpy.cli import _default_workflow, _find_workflows
+
+        both = tmp_path / "entry_mod.py"
+        # The helper first, and first by name: the entry is the one using it.
+        both.write_text(
+            "from wfpy import workflow\n\n\n@workflow\ndef a_helper():\n    pass\n\n\n"
+            "@workflow\ndef support():\n    a_helper()\n"
+        )
+        module = _load_module(str(both))
+        workflows = _find_workflows(module)
+        assert _default_workflow(module, workflows) is workflows["support"]
+
+    def test_two_entries_of_its_own_are_still_ambiguous(self, tmp_path):
+        from wfpy.cli import _default_workflow, _find_workflows
+
+        three = tmp_path / "three_mod.py"
+        three.write_text(
+            "from wfpy import workflow\n\n\n@workflow\ndef helper():\n    pass\n\n\n"
+            "@workflow\ndef a():\n    helper()\n\n\n@workflow\ndef b():\n    helper()\n"
+        )
+        module = _load_module(str(three))
+        assert _default_workflow(module, _find_workflows(module)) is None
+
     def test_two_workflows_of_its_own_are_still_ambiguous(self, tmp_path):
         from wfpy.cli import _default_workflow, _find_workflows
 

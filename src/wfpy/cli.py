@@ -232,15 +232,22 @@ def _find_workflows(module: Any) -> dict[str, Any]:
     return workflows
 
 
-def _imported_names(module: Any) -> set[str] | None:
-    """The names the module's file binds by importing them, or None when its
-    source cannot be read or imports with ``*`` (which binds names unseen)."""
+def _module_tree(module: Any) -> ast.Module | None:
+    """The module's file, parsed; None when its source cannot be read."""
     path = getattr(module, "__file__", None)
     if not path:
         return None
     try:
-        tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+        return ast.parse(Path(path).read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _imported_names(module: Any) -> set[str] | None:
+    """The names the module's file binds by importing them, or None when its
+    source cannot be read or imports with ``*`` (which binds names unseen)."""
+    tree = _module_tree(module)
+    if tree is None:
         return None
     names: set[str] = set()
     for node in tree.body:
@@ -254,20 +261,32 @@ def _imported_names(module: Any) -> set[str] | None:
 
 def _default_workflow(module: Any, workflows: dict[str, Any]) -> Any | None:
     """The workflow to take when none is named: the only one in the module,
-    or the only one the file has of its own. A workflow it imports to use as a
-    node (``from pipeline import pipeline``) is a module attribute as well,
-    and must not make its own workflow ambiguous; one it builds with a factory
-    from elsewhere (``pipeline = make_pipeline(3)``) is its own."""
+    or the only one the file has of its own, or of several of its own the only
+    one no other calls. A workflow it imports to use as a node (``from
+    pipeline import pipeline``) is a module attribute as well, and must not
+    make its own workflow ambiguous; one it builds with a factory from
+    elsewhere (``pipeline = make_pipeline(3)``) is its own. Nor must a helper
+    the file writes and calls in its entry workflow."""
     distinct = {id(wf): wf for wf in workflows.values()}
     if len(distinct) == 1:
         return next(iter(distinct.values()))
     imported = _imported_names(module)
     if imported is not None:
-        own = {id(wf): wf for name, wf in workflows.items() if name not in imported}
+        own_named = {name: wf for name, wf in workflows.items() if name not in imported}
     else:
         module_name = getattr(module, "__name__", None)
-        own = {id(wf): wf for wf in workflows.values() if getattr(wf, "__module__", None) == module_name}
-    return next(iter(own.values())) if len(own) == 1 else None
+        own_named = {name: wf for name, wf in workflows.items() if getattr(wf, "__module__", None) == module_name}
+    own = {id(wf): wf for wf in own_named.values()}
+    if len(own) == 1:
+        return next(iter(own.values()))
+    tree = _module_tree(module)
+    if tree is not None and len(own) > 1:
+        from wfpy._static_plan import entry_workflows
+
+        entries = {id(own_named[name]): own_named[name] for name in entry_workflows(tree, list(own_named))}
+        if len(entries) == 1:
+            return next(iter(entries.values()))
+    return None
 
 
 def _parse_input_value(raw: str) -> Any:

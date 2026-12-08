@@ -136,11 +136,32 @@ def static_graph_document(
 # ── From the static reading to the runtime's document ──────────────────
 
 
+def entry_workflows(tree: ast.Module, names: list[str]) -> list[str]:
+    """Of the workflows `names` that the file `tree` writes, the ones no other of
+    them calls. A workflow called in another is one of its nodes (a helper):
+    the file's entry is the workflow that uses it, not the helper, whichever
+    comes first in the file or by name."""
+    defs = {
+        statement.name: statement
+        for statement in tree.body
+        if isinstance(statement, (ast.FunctionDef, ast.ClassDef)) and statement.name in names
+    }
+    called: set[str] = set()
+    for name, definition in defs.items():
+        for node in ast.walk(definition):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                callee = node.func.id
+                if callee in defs and callee != name:
+                    called.add(callee)
+    return [name for name in names if name not in called]
+
+
 def _default_workflow(tree: ast.Module, index: ProjectIndex, file_path: str) -> str | None:
     """The workflow `wfpy plan` draws when none is named (`cli._default_workflow`):
     the only one the module holds, else the only one the file writes itself,
-    else the first by name. One the file imports is drawn from its own file,
-    so of several the first by name that this file writes is taken."""
+    else the only one of its own that no other calls (`entry_workflows`), else
+    the first by name. One the file imports is drawn from its own file, so of
+    several the first by name that this file writes is taken."""
     own: list[str] = []
     imported: list[str] = []
     for statement in tree.body:
@@ -153,6 +174,10 @@ def _default_workflow(tree: ast.Module, index: ProjectIndex, file_path: str) -> 
                 found = declared_as(index, file_path, name) if name != "*" else None
                 if found is not None and found[0] == "workflow":
                     imported.append(name)
+    if len(own) > 1:
+        entries = entry_workflows(tree, own)
+        if len(entries) == 1:
+            return entries[0]
     if len(own) == 1 or (own and not imported):
         return sorted(own)[0]
     if len(set(own) | set(imported)) == 1:

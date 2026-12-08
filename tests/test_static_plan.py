@@ -352,6 +352,26 @@ def test_a_syntax_fault_in_a_class_is_on_every_node_of_that_class(
 # ── What cannot be drawn ───────────────────────────────────────────────
 
 
+def test_of_two_workflows_the_one_calling_the_other_is_drawn(tmp_path: Path) -> None:
+    """The helper comes first, by name and in the file; the entry uses it."""
+    path = tmp_path / "wf.py"
+    path.write_text(
+        "from wfpy import workflow\n"
+        "from missing_module import nothing\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def a_helper() -> None:\n    pass\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def support() -> None:\n    h = a_helper()\n",
+        encoding="utf-8",
+    )
+
+    document = _best_effort(path)
+
+    assert document["partial"] is True
+    assert document["graph"]["id"] == "wf:support"
+    assert "node:scope:root:h" in [node["id"] for node in document["graph"]["nodes"]]
+
+
 def test_a_file_with_nothing_to_draw_is_an_empty_document_with_the_error(tmp_path: Path) -> None:
     path = tmp_path / "wf.py"
     path.write_text("VALUE = undefined_name\n", encoding="utf-8")
