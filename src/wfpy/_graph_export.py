@@ -7,7 +7,7 @@ from typing import Any
 from wfpy import _source_text
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
 from wfpy.core import TaskMeta, WorkflowDef
-from wfpy.types import infer_resource_kind
+from wfpy.types import Resource, infer_resource_kind
 
 
 def _instance_type_name(instance: Any) -> str:
@@ -22,6 +22,9 @@ def _display_type(tp: Any) -> str:
             return "Any"
         if isinstance(tp, type):
             return tp.__name__
+        if isinstance(tp, Resource):
+            # The type, not the path: `File("out.md")` as a port type is no file.
+            return tp.as_type()
         s = str(tp)
         if s.startswith("<class '") and s.endswith("'>"):
             inner = s[len("<class '") : -2]

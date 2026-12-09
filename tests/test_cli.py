@@ -284,6 +284,68 @@ class TestDefaultWorkflow:
         assert sorted(workflows) == ["pipeline", "site"]
         assert _default_workflow(module, workflows) is workflows["site"]
 
+    def test_of_two_of_its_own_the_one_calling_the_other_is_the_default(self, tmp_path):
+        from wfpy.cli import _default_workflow, _find_workflows
+
+        both = tmp_path / "entry_mod.py"
+        # The helper first, and first by name: the entry is the one using it.
+        both.write_text(
+            "from wfpy import workflow\n\n\n@workflow\ndef a_helper():\n    pass\n\n\n"
+            "@workflow\ndef support():\n    a_helper()\n"
+        )
+        module = _load_module(str(both))
+        workflows = _find_workflows(module)
+        assert _default_workflow(module, workflows) is workflows["support"]
+
+    def test_two_entries_of_its_own_are_still_ambiguous(self, tmp_path):
+        from wfpy.cli import _default_workflow, _find_workflows
+
+        three = tmp_path / "three_mod.py"
+        three.write_text(
+            "from wfpy import workflow\n\n\n@workflow\ndef helper():\n    pass\n\n\n"
+            "@workflow\ndef a():\n    helper()\n\n\n@workflow\ndef b():\n    helper()\n"
+        )
+        module = _load_module(str(three))
+        assert _default_workflow(module, _find_workflows(module)) is None
+
+    def test_a_helper_called_through_a_plain_function_is_a_helper(self, tmp_path):
+        from wfpy.cli import _default_workflow, _find_workflows
+
+        via = tmp_path / "via_mod.py"
+        via.write_text(
+            "from wfpy import workflow\n\n\n@workflow\ndef a_helper():\n    pass\n\n\n"
+            "def _go():\n    return a_helper()\n\n\n"
+            "@workflow\nasync def support():\n    _go()\n\n\n"
+            "if __name__ == '__main__':\n    a_helper()\n"
+        )
+        module = _load_module(str(via))
+        workflows = _find_workflows(module)
+        assert _default_workflow(module, workflows) is workflows["support"]
+
+    def test_a_name_the_caller_binds_is_no_call_to_the_workflow(self, tmp_path):
+        from wfpy.cli import _default_workflow, _find_workflows
+
+        shadow = tmp_path / "shadow_mod.py"
+        shadow.write_text(
+            "from wfpy import workflow\n\n\n@workflow\ndef alpha():\n    pass\n\n\n"
+            "@workflow\ndef beta(alpha=None):\n    alpha()\n    [gamma() for gamma in []]\n\n\n"
+            "@workflow\ndef gamma():\n    pass\n"
+        )
+        module = _load_module(str(shadow))
+        assert _default_workflow(module, _find_workflows(module)) is None
+
+    def test_entries_are_counted_per_workflow_not_per_name(self, tmp_path):
+        from wfpy.cli import _default_workflow, _find_workflows
+
+        alias = tmp_path / "alias_helper_mod.py"
+        alias.write_text(
+            "from wfpy import workflow\n\n\n@workflow\ndef helper():\n    pass\n\n\n"
+            "@workflow\ndef main():\n    helper()\n\n\nshort = helper\n"
+        )
+        module = _load_module(str(alias))
+        workflows = _find_workflows(module)
+        assert _default_workflow(module, workflows) is workflows["main"]
+
     def test_two_workflows_of_its_own_are_still_ambiguous(self, tmp_path):
         from wfpy.cli import _default_workflow, _find_workflows
 
@@ -293,3 +355,19 @@ class TestDefaultWorkflow:
         )
         module = _load_module(str(both))
         assert _default_workflow(module, _find_workflows(module)) is None
+
+
+def test_plan_draws_the_first_entry_by_name_never_a_helper(tmp_path) -> None:
+    """With several entries a run asks for `--workflow`; `wfpy plan` draws the
+    first entry by name, as the drawing read from the source does."""
+    from wfpy.cli import _default_workflow, _find_workflows, _workflow_to_draw
+
+    path = tmp_path / "two_entries_mod.py"
+    path.write_text(
+        "from wfpy import workflow\n\n\n@workflow\ndef a_helper():\n    pass\n\n\n"
+        "@workflow\ndef zeta():\n    a_helper()\n\n\n@workflow\ndef beta():\n    a_helper()\n"
+    )
+    module = _load_module(str(path))
+    workflows = _find_workflows(module)
+    assert _default_workflow(module, workflows) is None
+    assert _workflow_to_draw(module, workflows) is workflows["beta"]

@@ -19,9 +19,9 @@ Run it::
     wfpy run examples/14_html_report.py --input "In=wfpy: dataflow workflows of tasks and agents"
     python examples/14_html_report.py
 
-Expected output, the path of the page, `Out` in the folder of the run::
+Expected output, the path of the page, `Out.html` in the folder of the run::
 
-    {'Out': ['.../wf-out/<run>/Out']}
+    {'Out': ['.../wf-out/<run>/Out.html']}
 
 Next: 15_report_pipeline.py — a larger graph to lay out.
 """
@@ -59,7 +59,7 @@ class Preview:
         In = Port[File](direction="in")
 
 
-@workflow(inputs={"In": str}, outputs={"Out": File})
+@workflow(inputs={"In": str}, outputs={"Out": File(ext=".html")})
 def html_report() -> None:
     report = Report()
     preview = Preview()

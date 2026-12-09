@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import math
 import os
 import re
 import weakref
@@ -58,18 +59,46 @@ def segment(text: str, node: ast.AST | None) -> str | None:
     return ast.get_source_segment(text, node)
 
 
+_NAMED_ESCAPES = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _escape(ch: str) -> str | None:
+    """How a double-quoted string literal writes `ch`, None when as itself.
+    A control character (C0, DEL, C1) is an escape, never raw; so is one a
+    file cannot hold (a lone surrogate has no UTF-8) and a line separator
+    some tools break lines at. Any other character, astral ones included,
+    is written as itself."""
+    named = _NAMED_ESCAPES.get(ch)
+    if named is not None:
+        return named
+    code = ord(ch)
+    if code < 0x20 or 0x7F <= code <= 0x9F:
+        return f"\\x{code:02x}"
+    if 0xD800 <= code <= 0xDFFF or code in (0x2028, 0x2029):
+        return f"\\u{code:04x}"
+    return None
+
+
+def writable_between(value: str, quote: str) -> bool:
+    """Whether `value` can be written between `quote`s as it is, unescaped."""
+    return quote not in value and all(ch == '"' or _escape(ch) is None for ch in value)
+
+
 def python_literal(value: Any) -> str:
     """``value`` written as Python, strings in double quotes as the rest of the
-    export writes them."""
+    export writes them, and as the sidecar writes them into a file.
+
+    A string escapes only what a literal needs to (`_escape`): Python reads
+    it back as the same string, whatever it holds. A float that is not
+    finite is written as the call that makes it (the builtin ``float``), for
+    ``nan`` and ``inf`` are names nothing binds."""
     if isinstance(value, str):
-        escaped = (
-            value.replace("\\", "\\\\")
-            .replace("\r", "\\r")
-            .replace("\n", "\\n")
-            .replace("\t", "\\t")
-            .replace('"', '\\"')
-        )
-        return f'"{escaped}"'
+        return '"' + "".join(_escape(ch) or ch for ch in value) + '"'
+
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return 'float("nan")'
+        return 'float("inf")' if value > 0 else '-float("inf")'
     if value is None or isinstance(value, (bool, int, float)):
         return repr(value)
     if isinstance(value, list):

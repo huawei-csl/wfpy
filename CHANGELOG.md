@@ -46,6 +46,21 @@ and Claude Code a turn as well.
 - `@agent` now keeps conversation context across firings of the same instance
   by default. Existing workflows that depend on each request starting fresh
   should set `stateful=False` on those agents.
+- A `File` or `Resource` port type reads as a file writes it, from the
+  source and at runtime alike: `File(ext=".html")`, double quotes, only the
+  fields that are not the default (`Resource(kind="folder")`, `File()`).
+  The runtime gave `File(ext='.html')` (`repr`'s quotes) and the source's
+  reading gave the text as written, so the two drawings of one file
+  disagreed, and the connection check refused two ports of one type
+  written with other quotes as a type mismatch. `type_text` reads the
+  source's text to the same, through the file's own names for the types
+  (`from wfpy import File as F`, an import under `try:` or `if
+  TYPE_CHECKING:` too) and the classes it makes from them (`class
+  Html(File)`, its literal fields read from its body; one made in another
+  module goes by its text); a type with a path is drawn as a type,
+  `File(path="out.md")`, not as the path. Anything that matched the old
+  single-quoted text must match the new one; wfpy and Dialogram hold none
+  (a recorded run is matched to the source by its ports' names).
 - The stuck detector sends the agent nothing. At a silent window it sent a
   "You appear stuck. Please continue with the task." prompt, and none of the
   three agents measured takes a prompt during a turn as a nudge of that
@@ -91,6 +106,33 @@ and Claude Code a turn as well.
   source's.
 
 ### Fixed
+- An edge to a workflow's own port is deleted whatever the quotes its name
+  is written in. The IDE names the port `'Out'`, and `deleteEdge` matched
+  the text of the `connect(...)` arguments, so the edges of a file written
+  in double quotes, `connect(summary.Out, "Out")`, were refused as not
+  found: the agent chat of wfpy-ide failed to delete them 27 times in one
+  turn. The two ends are now compared as what they name, a port's name as
+  a string, a node's port as the same expression but for whitespace.
+- The sidecar writes strings in double quotes, the quotes of a file a
+  formatter keeps. `connect` wrote a workflow's port and `createNode` its
+  parameters with `repr`, so a diagram edit put `connect('In', topics.In)`
+  and `child(instance='../wf-out/r1')` into such a file. One writer serves
+  the sidecar and the graph export: a control character is written as an
+  escape, a lone surrogate (which a UTF-8 file cannot hold) as `\ud800`,
+  and a float that is not finite as `float("inf")`, not the unbound `inf`.
+- A file whose first workflow is a helper another of its workflows calls
+  runs, and is drawn, on the workflow that calls it. With several workflows
+  of its own, a run took the one none of the others calls; a call counts in
+  the scope Python gives it (a comprehension's, a lambda's or a nested
+  function's own name hides a call only inside it, a class's names do not
+  reach its methods or the comprehensions in its body, decorators and
+  defaults are no call of the workflow), by another name the module gives a
+  workflow (`short = helper`, until the name is bound again), and through a
+  plain function, one defined under a top-level `if`, `try`, `with` or loop
+  too.
+  With several entries a run still asks for `--workflow`; `wfpy plan` draws
+  the first entry by name, never a helper, as the drawing read from the
+  source does.
 - The start line of an agent's firing says what the agent runs through. It
   named a provider and a model for every transport, read as the HTTP
   transport reads them, so an agent that runs over ACP or through a CLI and

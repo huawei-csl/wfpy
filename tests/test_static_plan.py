@@ -352,6 +352,43 @@ def test_a_syntax_fault_in_a_class_is_on_every_node_of_that_class(
 # ── What cannot be drawn ───────────────────────────────────────────────
 
 
+def test_of_two_workflows_the_one_calling_the_other_is_drawn(tmp_path: Path) -> None:
+    """The helper comes first, by name and in the file; the entry uses it."""
+    path = tmp_path / "wf.py"
+    path.write_text(
+        "from wfpy import workflow\n"
+        "from missing_module import nothing\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def a_helper() -> None:\n    pass\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def support() -> None:\n    h = a_helper()\n",
+        encoding="utf-8",
+    )
+
+    document = _best_effort(path)
+
+    assert document["partial"] is True
+    assert document["graph"]["id"] == "wf:support"
+    assert "node:scope:root:h" in [node["id"] for node in document["graph"]["nodes"]]
+
+
+def test_of_several_entries_the_first_by_name_is_drawn_never_a_helper(tmp_path: Path) -> None:
+    path = tmp_path / "wf.py"
+    path.write_text(
+        "from wfpy import workflow\n"
+        "from missing_module import nothing\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def a_helper() -> None:\n    pass\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def zeta() -> None:\n    h = a_helper()\n\n\n"
+        "@workflow(inputs={'In': str}, outputs={'Out': str})\n"
+        "def beta() -> None:\n    h = a_helper()\n",
+        encoding="utf-8",
+    )
+
+    assert _best_effort(path)["graph"]["id"] == "wf:beta"
+
+
 def test_a_file_with_nothing_to_draw_is_an_empty_document_with_the_error(tmp_path: Path) -> None:
     path = tmp_path / "wf.py"
     path.write_text("VALUE = undefined_name\n", encoding="utf-8")
@@ -540,6 +577,48 @@ def test_the_static_document_is_the_runtime_s_where_they_could_differ(
     assert "partial" not in runtime
     assert static["partial"] is True
     assert _drawn(static) == _drawn(runtime)
+
+
+def test_a_file_type_reads_alike_whatever_quotes_the_source_writes(tmp_path: Path) -> None:
+    """The runtime gives a `File(...)` type as a file writes it, double quotes and
+    the fields that are not the default; the source may write single quotes or
+    `Resource(".md")`. Both documents give one text, and the one written."""
+    text = """from wfpy import File, Port, Resource, action, connect, task, workflow
+
+
+@task
+class Note:
+    class Ports:
+        In = Port[Resource('.md')](direction="in")
+        Out = Port[File(ext='.html')](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def note(self, path: str) -> str:
+        return path
+
+
+@workflow(inputs={"In": Resource('.md')}, outputs={"Out": File(ext='.html')})
+def flow() -> None:
+    n = Note()
+    connect("In", n.In)
+    connect(n.Out, "Out")
+"""
+    good = tmp_path / "good.py"
+    good.write_text(text, encoding="utf-8")
+    broken = tmp_path / "broken.py"
+    broken.write_text("import not_a_module_of_this_test\n" + text, encoding="utf-8")
+
+    runtime = _best_effort(good)
+    static = _best_effort(broken)
+
+    assert static["partial"] is True
+    assert _shape(static) == _shape(runtime)
+    types = {
+        port["name"]: port["type"]
+        for node in runtime["graph"]["nodes"]
+        for port in node.get("ports") or []
+    }
+    assert types == {"In": 'Resource(ext=".md")', "Out": 'File(ext=".html")'}
 
 
 def test_a_workflow_the_file_does_not_have_is_not_found_importable_or_not(
@@ -733,3 +812,75 @@ def test_the_static_document_of_an_example_is_the_runtime_s(example: Path) -> No
                 assert drawn["meta"].get("referencedSource") == real["meta"].get(
                     "referencedSource"
                 ), drawn["id"]
+
+
+_W = "from wfpy import workflow\n\n\n@workflow\ndef helper():\n    pass\n\n\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # A comprehension's, a lambda's or a nested function's own name hides
+        # a call only inside it: `main`'s own call to `helper` still counts.
+        (_W + "@workflow\ndef main(items=()):\n    helper()\n    names = [helper for helper in items]\n",
+         ["main"]),
+        (_W + "@workflow\ndef main(xs=()):\n    helper()\n    sorted(xs, key=lambda helper: helper)\n",
+         ["main"]),
+        (_W + "@workflow\ndef main():\n    helper()\n\n    def inner(helper):\n        helper()\n",
+         ["main"]),
+        # A call by the comprehension's own name calls what it iterates.
+        (_W + "@workflow\ndef main(fs=()):\n    [helper() for helper in fs]\n", ["helper", "main"]),
+        # `global` in a nested function makes the name the module's there only.
+        (_W + "@workflow\ndef main(helper=None):\n    helper()\n\n    def f():\n        global helper\n",
+         ["helper", "main"]),
+        # Decorator arguments and defaults run as the module is read: no call.
+        ("from wfpy import workflow\n\n\ndef spec_of(x):\n    return {}\n\n\n"
+         "@workflow\ndef other():\n    pass\n\n\n"
+         "@workflow(inputs=spec_of(other()))\ndef main(cfg=other()):\n    pass\n",
+         ["other", "main"]),
+        # A name the module gives a workflow calls it.
+        (_W + "@workflow\ndef main():\n    short()\n\n\nshort = helper\n", ["main"]),
+        # A function defined under `try` at the module's top is followed.
+        (_W + "try:\n    def _go():\n        return helper()\nexcept ImportError:\n    pass\n\n\n"
+         "@workflow\ndef support():\n    _go()\n", ["support"]),
+        # A class's own names do not reach its methods.
+        (_W + "@workflow\nclass Main:\n    helper = None\n\n    def run(self):\n        helper()\n",
+         ["Main"]),
+    ],
+)
+def test_a_call_counts_in_the_scope_python_gives_it(source: str, expected: list[str]) -> None:
+    import ast
+
+    from wfpy._static_plan import entry_workflows
+
+    tree = ast.parse(source)
+    names = [
+        s.name
+        for s in tree.body
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and any("workflow" in ast.unparse(d) for d in s.decorator_list)
+    ]
+    assert entry_workflows(tree, names) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # A class's own name does not reach a comprehension in its body.
+        (_W + "@workflow\ndef main():\n    class K:\n        helper = None\n        xs = [helper() for _ in range(3)]\n",
+         ["main"]),
+        # ... but its first iterable, read in the class's scope, sees it.
+        (_W + "@workflow\ndef main():\n    class K:\n        helper = list\n        xs = [x for x in helper()]\n",
+         ["helper", "main"]),
+        # An alias holds until the name is bound again.
+        (_W + "def make():\n    return None\n\n\n@workflow\ndef main():\n    short()\n\n\n"
+         "short = helper\nshort = make()\n", ["helper", "main"]),
+        # A function defined in a loop at the module's top is the module's.
+        (_W + "while True:\n    def _go():\n        return helper()\n    break\n\n\n"
+         "@workflow\ndef support():\n    _go()\n", ["support"]),
+    ],
+)
+def test_a_call_counts_in_the_scope_python_gives_it_in_a_class_and_after_a_rebinding(
+    source: str, expected: list[str]
+) -> None:
+    test_a_call_counts_in_the_scope_python_gives_it(source, expected)
