@@ -154,6 +154,11 @@ and Claude Code a turn as well.
   classes keep `Port[Any]`.
 
 ### Fixed
+- A picture, or any other binary file, on a `File` output port of an agent
+  no longer ends the run. The step that writes the real MCP status into a
+  generated file read every output file as text, and a file that is not UTF-8
+  raised. Such a file carries no comment line to stamp and is now left as it
+  is. The Plotter template hits this on every run.
 - An `acp` agent keeps its conversation when its connector cannot resume a
   session. From its second firing a stateful agent names the session of its
   last one, and the history was then left out of the prompt. A connector
