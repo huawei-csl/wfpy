@@ -1113,6 +1113,30 @@ def _acp_cancelled_turn_message(agent_argv: list[str], refused: list[str]) -> st
     )
 
 
+def _acp_model_failed_message(
+    agent_argv: list[str], error: Exception, chosen_model: str | None
+) -> str:
+    """The error of a firing whose ACP agent got no answer from its model:
+    which agent, which model, the agent's reason, and, when the agent names
+    no model, that the model is the default of the agent's own
+    configuration. That default is what a template with `transport="acp"`
+    runs on, and a firing never said so."""
+    model = getattr(error, "model", None)
+    reason = getattr(error, "reason", None) or str(error)
+    text = (f"ACP agent '{shlex.join(agent_argv)}' got no answer from its model"
+            f"{f' {model}' if model else ''}: {reason.rstrip()}")
+    if not text.endswith((".", "?", "!")):
+        text += "."
+    if chosen_model:
+        return text
+    return (
+        f"{text} The agent names no model, so it ran on the default model of the "
+        "ACP agent's own configuration (for OpenCode, `model` in its opencode.json "
+        "or opencode.jsonc). "
+        "Name a model on the agent (model=...) or on its connector, or change that default."
+    )
+
+
 def _invoke_agent_opencode_acp(
     spec: AgentSpec,
     payload_text: str,
@@ -1217,8 +1241,16 @@ def _invoke_agent_opencode_acp(
     # Get working directory
     cwd = options.get("work_dir", ".")
     
-    # Build environment variables for ACP subprocess (model configuration)
-    acp_env: dict[str, str] = {}
+    # The ACP agent's environment: the run's own, as the CLI transports give
+    # theirs, then the workflow's @config env, then the connector's. The ACP
+    # SDK keeps only HOME, LOGNAME, PATH, SHELL, TERM and USER of a process's
+    # environment when it is handed the extra variables alone: a provider's
+    # API key, XDG_CONFIG_HOME (the agent's own configuration), a proxy or
+    # OLLAMA_HOST never reached the agent, nor the tools it runs.
+    acp_env: dict[str, str] = dict(os.environ)
+    wf_env = options.get("_wf_env")
+    if isinstance(wf_env, dict):
+        acp_env.update(wf_env)
     if connector is not None:
         acp_env.update(connector.env)
     if chosen_model and (explicit_command or opencode_like):
@@ -1264,7 +1296,7 @@ def _invoke_agent_opencode_acp(
                 stuck_timeout=stuck_timeout_s,
                 max_retries=stuck_retries,
                 opencode_command=opencode_command,
-                env=acp_env if acp_env else None,
+                env=acp_env,
                 # A stateful agent's recorded session id, resumed through
                 # session/load; `continue_session` without an id has nothing
                 # to name over ACP.
@@ -1332,6 +1364,19 @@ def _invoke_agent_opencode_acp(
         
     except Exception as acp_exc:
         debug_meta["acpError"] = str(acp_exc)
+        failed_model = getattr(acp_exc, "model", None)
+        if failed_model:
+            debug_meta["acpSessionModel"] = failed_model
+        if getattr(acp_exc, "model_failed", False):
+            # The agent's model gave no answer (OpenCode: its provider
+            # failed, after a minute of its own retries). The CLI would call
+            # the same model, through the same provider, and fail the same
+            # way: its "exit code 1" was all the firing then said.
+            message = _acp_model_failed_message(agent_argv, acp_exc, chosen_model)
+            debug_meta["acpError"] = message
+            logger.warning(message)
+            firing_messages = [{"role": "user", "content": payload_text}]
+            return "", firing_messages, RuntimeError(message), debug_meta
         if not _acp_agent_is_opencode(agent_argv, opencode_command, connector):
             # Not OpenCode: its CLI would answer as a different agent.
             logger.warning(f"ACP invocation failed: {acp_exc}")
@@ -1341,7 +1386,8 @@ def _invoke_agent_opencode_acp(
         debug_meta["acpFallbackToCli"] = True
 
         # Fall back to CLI mode, on the model the ACP session would have used.
-        return _invoke_agent_opencode_cli(
+        # Should it fail too, its error says what ACP failed with first.
+        text, messages, cli_error, cli_meta = _invoke_agent_opencode_cli(
             _with_model(spec, chosen_model),
             payload_text,
             verbose=False,
@@ -1350,6 +1396,12 @@ def _invoke_agent_opencode_acp(
             session_id=session_id,
             continue_session=continue_session,
         )
+        cli_meta = {**cli_meta, "acpError": debug_meta["acpError"], "acpFallbackToCli": True}
+        if cli_error is not None:
+            cli_error = RuntimeError(
+                f"ACP failed ({acp_exc}), and the OpenCode CLI it fell back to: {cli_error}"
+            )
+        return text, messages, cli_error, cli_meta
     finally:
         if ask_server is not None:
             ask_server.stop()

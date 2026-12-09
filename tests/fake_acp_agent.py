@@ -1,19 +1,25 @@
 """A fake ACP agent for the tests: a connector that runs no model.
 
-Run as `python fake_acp_agent.py LOG [LOAD]`, the command line of an ACP
-agent. It answers each prompt with a JSON reply, `reply N` on the port `Out`
-for the Nth prompt the file LOG holds, and appends the prompt and its
-session to LOG. LOAD says what it does with `session/load`: left out, it
-does not offer it; `ok`, it offers it and loads any session; `fail`, it
-offers it and refuses every load. (The command line, not the environment:
-wfpy gives an ACP agent the environment its connector names.)
+Run as `python fake_acp_agent.py LOG [LOAD] [--model M] [--unreachable]
+[--echo-env NAME]`, the command line of an ACP agent. It answers each prompt
+with a JSON reply, `reply N` on the port `Out` for the Nth prompt the file
+LOG holds, and appends the prompt and its session to LOG. LOAD says what it
+does with `session/load`: left out, it does not offer it; `ok`, it offers it
+and loads any session; `fail`, it offers it and refuses every load.
+
+`--model M` offers a `model` config option, on M, as OpenCode 2 does.
+`--unreachable` answers each prompt as OpenCode 2.4 does when the server of
+its model refuses the connection: a retry it announces, then the error.
+`--echo-env NAME` replies with the value of the variable NAME of its
+environment, or `<unset>`, instead of `reply N`.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
-import sys
+import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -26,12 +32,23 @@ from acp.schema import (
     LoadSessionResponse,
     NewSessionResponse,
     PromptResponse,
+    SessionConfigOptionSelect,
+    SessionConfigSelectOption,
+    SessionInfoUpdate,
+    SetSessionConfigOptionResponse,
     TextContentBlock,
 )
 
 # Set from the command line in `main`, so that importing this file is safe.
 LOG = Path()
 LOAD = ""
+MODEL = ""
+UNREACHABLE = False
+ECHO_ENV = ""
+
+# What OpenCode 2.4 answers a prompt with when the server of its model
+# refuses the connection, after its retries.
+REFUSED = "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
 
 
 class FakeAgent:
@@ -44,8 +61,23 @@ class FakeAgent:
             agent_capabilities=AgentCapabilities(load_session=bool(LOAD)),
         )
 
+    def _options(self) -> list[Any] | None:
+        if not MODEL:
+            return None
+        return [SessionConfigOptionSelect(
+            id="model", name="Model", category="model", current_value=MODEL,
+            options=[SessionConfigSelectOption(value=MODEL, name=MODEL)],
+        )]
+
     async def new_session(self, cwd: str, **kwargs: Any) -> NewSessionResponse:
-        return NewSessionResponse(session_id=f"fake-{uuid.uuid4().hex[:8]}")
+        return NewSessionResponse(session_id=f"fake-{uuid.uuid4().hex[:8]}",
+                                  config_options=self._options())
+
+    async def set_config_option(self, config_id: str, session_id: str, value: Any,
+                                **kwargs: Any) -> SetSessionConfigOptionResponse:
+        if config_id != "model" or value != MODEL:
+            raise RequestError.invalid_params({"configId": config_id, "value": value})
+        return SetSessionConfigOptionResponse(config_options=self._options() or [])
 
     async def load_session(self, cwd: str, session_id: str, **kwargs: Any) -> LoadSessionResponse:
         if LOAD != "ok":
@@ -57,7 +89,16 @@ class FakeAgent:
         seen = LOG.read_text(encoding="utf-8").splitlines() if LOG.exists() else []
         with LOG.open("a", encoding="utf-8") as log:
             log.write(json.dumps({"session": session_id, "prompt": text}) + "\n")
-        reply = json.dumps({"outputs": {"Out": f"reply {len(seen) + 1}"}})
+        if UNREACHABLE:
+            await self.conn.session_update(session_id, SessionInfoUpdate(
+                session_update="session_info_update",
+                field_meta={"opencode/retry": {"attempt": 2, "error": {
+                    "type": "provider.transport", "message": REFUSED}}},
+            ))
+            raise RequestError(-32603, f"Internal error: {REFUSED}",
+                               {"service": "session", "errorName": "provider.transport"})
+        out = os.environ.get(ECHO_ENV, "<unset>") if ECHO_ENV else f"reply {len(seen) + 1}"
+        reply = json.dumps({"outputs": {"Out": out}})
         await self.conn.session_update(
             session_id,
             AgentMessageChunk(
@@ -69,9 +110,16 @@ class FakeAgent:
 
 
 def main() -> None:
-    global LOG, LOAD
-    LOG = Path(sys.argv[1])
-    LOAD = sys.argv[2] if len(sys.argv) > 2 else ""
+    global LOG, LOAD, MODEL, UNREACHABLE, ECHO_ENV
+    parser = argparse.ArgumentParser()
+    parser.add_argument("log")
+    parser.add_argument("load", nargs="?", default="")
+    parser.add_argument("--model", default="")
+    parser.add_argument("--unreachable", action="store_true")
+    parser.add_argument("--echo-env", default="")
+    args = parser.parse_args()
+    LOG, LOAD, MODEL = Path(args.log), args.load, args.model
+    UNREACHABLE, ECHO_ENV = args.unreachable, args.echo_env
     asyncio.run(run_agent(FakeAgent()))
 
 
