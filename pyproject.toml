@@ -57,10 +57,11 @@ wfpy-sidecar-op = "wfpy.sidecar_cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-# The shipped Agent Skills are data, not modules, so they need naming here or a
-# wheel install has no skills to link.
+# The shipped Agent Skills and class templates are data, not modules (the
+# templates are read, never imported), so they need naming here or a wheel
+# install has none.
 [tool.setuptools.package-data]
-wfpy = ["skills/**/*.md"]
+wfpy = ["skills/**/*.md", "templates/**/*.py"]
 
 [tool.mypy]
 python_version = "3.10"

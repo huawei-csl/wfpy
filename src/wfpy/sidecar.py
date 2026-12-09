@@ -67,7 +67,28 @@ _QUERY_OPS: dict[str, Callable[[RewriteEngine, dict[str, Any]], dict[str, Any]]]
     # The parameters a type takes, for the IDE to ask for before it creates
     # an instance of it.
     "typeParameters": lambda engine, args: _type_parameters(engine, args),
+    # The templates a class of a kind can be made from (`wfpy.type_templates`),
+    # for the "new" rows of the IDE's type pick. Listed here to be
+    # advertised; `_handle_request` answers it before the file is parsed.
+    "listTypeTemplates": lambda engine, args: list_type_templates(engine.file_path, args),
 }
+
+
+def list_type_templates(file_path: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The templates of `args.kind` (default `agent`) a class in `file_path`
+    can be made from: `wfpy templates --json`, and `choices`, the usable ones
+    as an IDE offers them (`Template.choice`), the blank first."""
+    from wfpy.rewrite import TASK_TYPE_KINDS
+    from wfpy.type_templates import list_templates, lookup
+
+    kind = str(args.get("kind") or "agent").strip()
+    if kind not in TASK_TYPE_KINDS:
+        raise RewriteError(
+            message=f"Invalid task kind: {kind}", diagnostic={"code": "invalid_template_kind"}
+        )
+    answer = lookup(kind, file_path)
+    answer["choices"] = [t.choice() for t in list_templates(kind, file_path) if not t.problem]
+    return answer
 
 
 def _list_task_types(engine: RewriteEngine, args: dict[str, Any]) -> dict[str, Any]:
@@ -169,6 +190,9 @@ FEATURES = {
     "createNodeExpressions": True,
     # mergeDefinitionAnnotationArgs takes `argRemovals: [name]`, the args to take out.
     "mergeArgRemovals": True,
+    # `listTypeTemplates {kind}` lists the templates a class can be made from,
+    # and createTaskType takes `template: <id>` (`wfpy.type_templates`).
+    "typeTemplates": True,
 }
 
 SIDECAR_CONTRACTS = {
@@ -528,6 +552,35 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             revision="",
             message="Missing 'file' in request",
             diagnostic={"code": "parse_error"},
+        )
+
+    if op == "listTypeTemplates":
+        # Asked of the folders around the file, not of its source: a file
+        # that does not parse has the same templates.
+        try:
+            templates = list_type_templates(file_path, payload.get("args", {}) or {})
+        except RewriteError as exc:
+            return SidecarResponse(
+                status="error",
+                file=file_path,
+                revision=_current_revision(file_path),
+                message=str(exc),
+                diagnostic=dict(exc.diagnostic or {}) or {"code": "rewrite_error"},
+            )
+        except Exception as exc:
+            return SidecarResponse(
+                status="error",
+                file=file_path,
+                revision=_current_revision(file_path),
+                message=f"Unhandled error: {exc}",
+                diagnostic={"code": "internal_error"},
+            )
+        return SidecarResponse(
+            status="ok",
+            file=file_path,
+            revision=_current_revision(file_path),
+            message="ok",
+            diagnostic=templates,
         )
 
     if op == "pythonEnvironment":
