@@ -1,6 +1,6 @@
 ---
 name: wfpy-agent-nodes
-description: Put an LLM in a wfpy graph as an @agent - transport and connector, the model name, loading an Agent Skill into it, mapping that skill's declared inputs and outputs onto ports, and never trusting what it returns. Use when adding an agent node, wiring a skill into one, building an agentic loop, saying how many times an agent with no input fires, or debugging an agent that returned nothing. Triggers: @agent, acp, connector, mock_outputs, agent skill, WF_SKILLS_ROOT, agentic loop, model, transport, fireable_without_input, agent with no input, agent returned nothing.
+description: "Put an LLM in a wfpy graph as an @agent - transport and connector, the model name, loading an Agent Skill into it, mapping that skill's declared inputs and outputs onto ports, and never trusting what it returns. Use when adding an agent node, wiring a skill into one, building an agentic loop, saying how many times an agent with no input fires, or debugging an agent that returned nothing. Triggers: @agent, acp, connector, mock_outputs, agent skill, WF_SKILLS_ROOT, agentic loop, model, transport, fireable_without_input, agent with no input, agent returned nothing."
 ---
 
 # Putting an agent in the graph
@@ -120,20 +120,47 @@ ScorePerf --Request--> Planner(skill=...) --Plan--> ArtifactGate --Directive--> 
 A skill that reads a directory of measurements wants the **path to that directory** on an
 input port, not a prose summary of it.
 
-## An agent is AND-firing
+## Ask the same agent for a revision
 
-`_dequeue_agent_inputs` requires a token on **every** declared input port. So an agent
-cannot have an `Initial`/`Retry` pair the way a `@task` can, and **a retry or re-ask edge
-into an agent is not expressible**: with a token on `Initial` only, the agent never fires
-and the run ends with that token still queued. Put the branch in a `@task` upstream and
-have it annotate what it sends; a gate that cannot send a plan back can still mark it
-`INCOMPLETE` and instruct the next node to change nothing.
+In a token-driven agent, a firing consumes one token from every declared input port.
+Separate `Initial` and `Retry` inputs would make it wait for both. Give the agent a
+single request port. Let an upstream task send the first brief and each revision
+through the same output, and decide when to emit the final result.
+
+```python
+connect(editor.ToWriter, writer.In)  # first brief, then the draft and feedback
+connect(writer.Out, editor.Draft)
+```
+
+In `examples/17_writer_critic.py`, the editor enforces the round limit. Each request
+makes the writer fire again. Agents are stateful by default. Omit `stateful` to
+keep the same actor's conversation across firings. Use `@agent(stateful=False)`
+when each input should start an independent conversation. An ACP connector can
+resume the session if it supports session loading. Verify reuse by comparing `agentSession.id` in
+that actor's successive `agent-debug/*__response_raw__*.json` files from a run with
+`--agent-debug`. Keep the current target and verdict in the request so the actor
+can still act if the connector opens a new session.
 
 The corollary: **everything one agent needs must reach it in the tokens it consumes.** When
 you split one agent into two, re-check that each still receives every input. A plan is not a
 substitute for the artifact it describes: a planner given the source produces a plan, and
 that plan does not contain the source, so an applier downstream of only the plan has not
 been shown the file it is supposed to edit.
+
+## Check what reaches the connector
+
+For a `File` brief, put the target, previous verdict and reason for retry first.
+Link bulky measurements from the brief. With `--agent-debug`, inspect the request
+under `agent-debug/`. Its `payload` contains the staged file path and inline
+preview in `fileInputs`; a large file can have `truncated: true`. Check that the
+decision fields are visible there. `agentSpec.skillDebug` and
+`agentSpec.effectivePromptWithRuntime` show which skill resolved and which
+instructions reached the request.
+
+If a phase depends on a tool, make one known query through each connector the
+workflow will use, with the run's working directory and permission settings.
+Check the returned data against a known property. A registered server can serve
+an empty index, and a connector that can read a file may still deny a shell command.
 
 ## An agent with no input port fires once
 

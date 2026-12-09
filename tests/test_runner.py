@@ -4192,8 +4192,9 @@ class TestStepAgentBehavior:
         assert Path(staged_context["baseline"]["report_path"]).read_text() == report.read_text()
         assert Path(staged_context["baseline"]["hotspots_path"]).read_text() == hotspots.read_text()
 
-    def test_step_agent_reuses_stateful_opencode_session_and_updates_it(
-        self, tmp_path, monkeypatch, make_task_meta, make_port, make_agent_spec
+    @pytest.mark.parametrize("transport", ["opencode-cli", "acp"])
+    def test_step_agent_reuses_session_by_default_and_updates_it(
+        self, tmp_path, monkeypatch, make_task_meta, make_port, make_agent_spec, transport
     ):
         from wfpy.runner import _step_agent
 
@@ -4211,7 +4212,7 @@ class TestStepAgentBehavior:
 
         monkeypatch.setattr("wfpy.runner._invoke_agent", _fake_invoke)
 
-        spec = make_agent_spec(prompt="p", model="m", transport="opencode-cli", stateful=True)
+        spec = make_agent_spec(prompt="p", model="m", transport=transport)
         meta = make_task_meta(
             name="AgentTask",
             kind="agent",
@@ -4238,8 +4239,9 @@ class TestStepAgentBehavior:
         assert actor.agent_cli_session_ids.get("opencode") == "sess-next"
         assert actor.chat_history[-1].get("opencodeSessionID") == "sess-next"
 
-    def test_step_agent_non_stateful_agent_does_not_reuse_opencode_session_across_fires(
-        self, tmp_path, monkeypatch, make_task_meta, make_port, make_agent_spec
+    @pytest.mark.parametrize("transport", ["opencode-cli", "acp"])
+    def test_step_agent_non_stateful_agent_does_not_reuse_session_across_fires(
+        self, tmp_path, monkeypatch, make_task_meta, make_port, make_agent_spec, transport
     ):
         from wfpy.runner import _step_agent
 
@@ -4257,7 +4259,7 @@ class TestStepAgentBehavior:
 
         monkeypatch.setattr("wfpy.runner._invoke_agent", _fake_invoke)
 
-        spec = make_agent_spec(prompt="p", model="m", transport="opencode-cli", stateful=False)
+        spec = make_agent_spec(prompt="p", model="m", transport=transport, stateful=False)
         meta = make_task_meta(
             name="AgentTask",
             kind="agent",
@@ -4364,7 +4366,10 @@ class TestStepAgentBehavior:
         def _fake_invoke(_spec, _payload_text, _verbose, **_kwargs):
             return (
                 response,
-                [{"role": "assistant", "content": response}],
+                [
+                    {"role": "user", "content": _payload_text},
+                    {"role": "assistant", "content": response},
+                ],
                 None,
                 {"thinking": "hidden chain of thought"},
             )

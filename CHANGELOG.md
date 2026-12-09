@@ -43,6 +43,9 @@ and Claude Code a turn as well.
   its description ends with the root.
 
 ### Changed
+- `@agent` now keeps conversation context across firings of the same instance
+  by default. Existing workflows that depend on each request starting fresh
+  should set `stateful=False` on those agents.
 - The stuck detector sends the agent nothing. At a silent window it sent a
   "You appear stuck. Please continue with the task." prompt, and none of the
   three agents measured takes a prompt during a turn as a nudge of that

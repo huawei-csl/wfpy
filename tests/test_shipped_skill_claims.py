@@ -842,6 +842,29 @@ class TestAgents:
         assert run(wf, {"A": "a"}, out_dir=tmp_path / "one") == {"Out": None}
         assert run(wf, {"A": "a", "B": "b"}, out_dir=tmp_path / "both") == {"Out": ["NOT A PATCH"]}
 
+    def test_editor_sends_a_revision_to_the_same_writer_input(self, tmp_path):
+        example = Path(__file__).resolve().parents[1] / "examples/17_writer_critic.py"
+        module = _load_module(str(example))
+        brief = "Write a haiku about feedback."
+        result = run(
+            module.writer_critic, {"Brief": brief}, out_dir=tmp_path,
+            run_id="revision", agent_debug=True,
+        )
+        assert result["Final"] == [module.HAIKU]
+
+        debug = tmp_path / "revision" / "agent-debug"
+        requests = sorted(debug.glob("writer__request__*.json"))
+        assert len(requests) == 2
+        inputs = []
+        for request in requests:
+            payload = json.loads(request.read_text())["payload"]
+            inputs.append(json.loads(payload)["inputs"]["In"])
+        assert inputs[0] == brief
+        assert brief in inputs[1]
+        assert module.HAIKU in inputs[1]
+        assert "Make it sharper without breaking the brief." in inputs[1]
+        assert leftovers(tmp_path, "revision") == []
+
     def test_a_mock_port_left_out_looks_like_an_answer(self, tmp_path):
         @agent(prompt="Summarize.", transport="mock")
         class Summarizer:
