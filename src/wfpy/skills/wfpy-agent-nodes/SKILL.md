@@ -1,6 +1,6 @@
 ---
 name: wfpy-agent-nodes
-description: Put an LLM in a wfpy graph as an @agent - transport and connector, the model name, loading an Agent Skill into it, mapping that skill's declared inputs and outputs onto ports, and never trusting what it returns. Use when adding an agent node, wiring a skill into one, building an agentic loop, saying how many times an agent with no input fires, or debugging an agent that returned nothing. Triggers: @agent, acp, connector, mock_outputs, agent skill, WF_SKILLS_ROOT, agentic loop, model, transport, fireable_without_input, agent with no input, agent returned nothing.
+description: "Put an LLM in a wfpy graph as an @agent - transport and connector, the model name, loading an Agent Skill into it, mapping that skill's declared inputs and outputs onto ports, and never trusting what it returns. Use when adding an agent node, wiring a skill into one, building an agentic loop, saying how many times an agent with no input fires, deciding whether an agent keeps its conversation, or debugging an agent that returned nothing. Triggers: @agent, acp, connector, mock_outputs, agent skill, WF_SKILLS_ROOT, agentic loop, model, transport, fireable_without_input, agent with no input, agent returned nothing, stateful, conversation, context_budget."
 ---
 
 # Putting an agent in the graph
@@ -120,20 +120,68 @@ ScorePerf --Request--> Planner(skill=...) --Plan--> ArtifactGate --Directive--> 
 A skill that reads a directory of measurements wants the **path to that directory** on an
 input port, not a prose summary of it.
 
-## An agent is AND-firing
+## Ask the same agent for a revision
 
-`_dequeue_agent_inputs` requires a token on **every** declared input port. So an agent
-cannot have an `Initial`/`Retry` pair the way a `@task` can, and **a retry or re-ask edge
-into an agent is not expressible**: with a token on `Initial` only, the agent never fires
-and the run ends with that token still queued. Put the branch in a `@task` upstream and
-have it annotate what it sends; a gate that cannot send a plan back can still mark it
-`INCOMPLETE` and instruct the next node to change nothing.
+A firing of an agent consumes one token from every declared input port, so separate
+`Initial` and `Retry` inputs would make it wait for both. Give the agent a single request
+port. Let an upstream task send the first brief and each revision through the same
+output, and decide when to emit the final result.
 
-The corollary: **everything one agent needs must reach it in the tokens it consumes.** When
-you split one agent into two, re-check that each still receives every input. A plan is not a
-substitute for the artifact it describes: a planner given the source produces a plan, and
-that plan does not contain the source, so an applier downstream of only the plan has not
-been shown the file it is supposed to edit.
+```python
+connect(editor.ToWriter, writer.In)  # first brief, then the draft and feedback
+connect(writer.Out, editor.Draft)
+```
+
+In `examples/17_writer_critic.py`, the editor enforces the round limit, and each request
+makes the writer fire again. The writer has its own draft from the conversation it keeps
+(next section). Keep the current target and verdict in the request all the same: a
+conversation longer than its budget loses its oldest messages.
+
+**Everything one agent needs must reach it in the tokens it consumes**, or in its own
+conversation. When you split one agent into two, re-check that each still receives every
+input. A plan is not a substitute for the artifact it describes: a planner given the
+source produces a plan, and that plan does not contain the source, so an applier
+downstream of only the plan has not been shown the file it is supposed to edit.
+
+## An agent keeps its conversation
+
+An agent is stateful by default. Each firing sends the requests and replies of its earlier
+firings with the new request, the newest `context_budget` messages of them (50 unless
+set). Over a CLI transport (`claude-cli`, `codex-cli`) they are text in the prompt. An
+`acp` agent resumes its session instead when its connector offers `session/load` and the
+load succeeds. When it does not, wfpy opens a new session and puts the conversation in the
+prompt.
+
+**Set `stateful=False` on an agent whose inputs are unrelated items**: a classifier, a
+summariser, one reply per ticket. With the default, the third ticket is classified with
+the first two in its prompt, and a large file in an earlier request fills the prompt. Keep
+the default for an agent that is asked again about its own work, such as a writer that
+gets feedback.
+
+```python
+@agent(prompt="Classify the sentiment of the ticket.", stateful=False)
+```
+
+To see the conversation, run with `--agent-debug`. Each
+`agent-debug/<agent>__chat_history__<n>.json` holds the messages that firing `<n>`
+(counted from 0) added to it. Over `acp`, a firing that had a session to resume says in
+its `agent-debug/<agent>__response_raw__<n>.json` whether it did: `acpSessionResumed` is
+true, or false when it opened a new one. `agentSession.id` is the session it used.
+
+## Check what reaches the connector
+
+For a `File` brief, put the target, previous verdict and reason for retry first.
+Link bulky measurements from the brief. With `--agent-debug`, inspect the request
+under `agent-debug/`. Its `payload` gives each file input under `fileInputs`: its
+`path`, and the start of its text as `content`, with `truncated: true` when the file
+was longer. Check that the decision fields are visible there. `agentSpec.skillDebug`
+and `agentSpec.effectivePromptWithRuntime` show which skill resolved and which
+instructions reached the request.
+
+If a phase depends on a tool, make one known query through each connector the
+workflow will use, with the run's working directory and permission settings.
+Check the returned data against a known property. A registered server can serve
+an empty index, and a connector that can read a file may still deny a shell command.
 
 ## An agent with no input port fires once
 

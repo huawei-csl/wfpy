@@ -39,6 +39,10 @@ from wfpy import Port, action, agent, connect, run, task, workflow
     prompt="Summarize the input text in one line.",
     transport="mock",
     mock_outputs={"Summary": "a one-line summary"},
+    # Each text is a new request. An agent keeps its conversation from one
+    # firing to the next unless told not to, and the earlier texts would go
+    # with each new one.
+    stateful=False,
 )
 class Summarizer:
     """An agent actor: a prompt, an input port, an output port."""

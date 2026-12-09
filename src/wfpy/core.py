@@ -408,7 +408,7 @@ class AgentSpec:
     endpoint: str | None = None
     timeout_ms: int = 120_000
     fireable_without_input: int = 0
-    stateful: bool = False
+    stateful: bool = True
     ask_user: bool = False  # the agent may ask the user: the `ask_user` tool (HTTP, and ACP over MCP)
     ask_permissions: bool = False  # ACP: the agent's permission requests go to the user too
     context_budget: int = 50
@@ -1012,7 +1012,7 @@ def agent(
     endpoint: str | None = None,
     timeout_ms: int = 120_000,
     fireable_without_input: int | None = None,
-    stateful: bool = False,
+    stateful: bool = True,
     ask_user: bool = False,
     ask_permissions: bool = False,
     context_budget: int = 50,
@@ -1058,6 +1058,9 @@ def agent(
     mockOutputs: dict[str, Any] | None = None,
 ) -> Any:
     """Decorator marking a class as an LLM agent task.
+
+    Each agent instance retains conversation context across firings by default.
+    Pass ``stateful=False`` for independent requests.
 
     Usage::
 
