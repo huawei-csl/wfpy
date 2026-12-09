@@ -167,12 +167,28 @@ def _build_cli_prompt_with_tools_mode(
     effective_prompt: str,
     payload_text: str,
     cli_tools_mode: str,
+    *,
+    ask_user: bool = False,
 ) -> str:
-    """Build prompt and enforce deterministic JSON contract for wfpy-none mode."""
+    """Build prompt and enforce deterministic JSON contract for wfpy-none mode.
+
+    `ask_user` says the agent is served the `ask_user` tool for this turn
+    (over MCP, on ACP). The policy then leaves that one tool to it: it is how
+    the agent puts a question to the user, and "no MCP" forbade it.
+    """
 
     base = _build_cli_prompt(effective_prompt, payload_text)
     if cli_tools_mode == "native":
         return base
+    if ask_user:
+        from wfpy._ask_user_mcp import TOOL_NAME
+
+        return (
+            f"{base}\n\n"
+            "Tool policy: wfpy-none. Do not use external tools, shell commands, or MCP, "
+            f"except the {TOOL_NAME} tool: use it to put a question to the user. "
+            "Return only final strict JSON output."
+        )
     return (
         f"{base}\n\n"
         "Tool policy: wfpy-none. Do not use external tools, shell commands, or MCP. "
@@ -1150,6 +1166,12 @@ def _invoke_agent_opencode_acp(
     _publish = options.get("_wf_event_publish")
     on_event = _publish if callable(_publish) else None
 
+    # The human port: an agent with `ask_user` is served the `ask_user` tool
+    # over MCP for this turn (below), so the tool policy has to leave it that
+    # one tool.
+    elicit = options.get("_wf_elicit")
+    serves_ask_user = bool(getattr(spec, "ask_user", False)) and callable(elicit)
+
     # Build the full prompt (with validation instructions if validators provided)
     if validators and output_ports and work_dir:
         from wfpy._agent_validation_runtime import construct_agent_validation_prompt
@@ -1174,6 +1196,7 @@ def _invoke_agent_opencode_acp(
         enhanced_prompt,
         payload_text,
         cli_tools_mode,
+        ask_user=serves_ask_user,
     )
     
     logger.info(f"Full prompt length: {len(full_prompt)} chars, payload length: {len(payload_text)} chars")
@@ -1230,8 +1253,7 @@ def _invoke_agent_opencode_acp(
     # the user (the terminal, the run's --elicit-socket, an IDE's chat).
     ask_server = None
     mcp_servers: list[dict[str, Any]] | None = None
-    elicit = options.get("_wf_elicit")
-    if getattr(spec, "ask_user", False) and callable(elicit):
+    if serves_ask_user and callable(elicit):
         from wfpy._ask_user_mcp import SERVER_NAME, AskUserServer
         ask_server = AskUserServer(elicit)
         mcp_servers = [{"name": SERVER_NAME, "url": ask_server.start()}]

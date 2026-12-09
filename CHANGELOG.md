@@ -234,6 +234,19 @@ and Claude Code a turn as well.
   thread and is not cancelled so. The agent is given half a second to be
   told: on Python 3.10, where the whole event loop is cancelled at an
   interrupt, the notice cannot be written and the run ends without it.
+- An agent with `ask_user=True` on ACP may use the `ask_user` tool it is
+  served. The tool policy line of an agent without native tools told it
+  "Do not use external tools, shell commands, or MCP", and `ask_user` is
+  served over MCP. The line now leaves that one tool to it, when it is
+  served (the run has a way to reach the user).
+- The checks an ACP agent is told to run on its own output
+  (`output_validators`) name the port each one checks and the file the agent
+  saves that output to: the name of the port with its extension, in the
+  working directory (`Code.py`, `Plot.png`). They said "the kernel" and
+  `kernel.cpp` for every agent, so an agent asked for a Python module was
+  told to run `py_compile` on `kernel.cpp`. Each command is given as a shell
+  line, quoted (a script given to `python -c` is one argument), in a fenced
+  block, and the repair message asks to fix "the output".
 
 ### Documentation
 - A Codex session is opened in its own CLI with `codex resume <id>` (a
