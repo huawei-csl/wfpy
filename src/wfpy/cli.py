@@ -232,15 +232,22 @@ def _find_workflows(module: Any) -> dict[str, Any]:
     return workflows
 
 
-def _imported_names(module: Any) -> set[str] | None:
-    """The names the module's file binds by importing them, or None when its
-    source cannot be read or imports with ``*`` (which binds names unseen)."""
+def _module_tree(module: Any) -> ast.Module | None:
+    """The module's file, parsed; None when its source cannot be read."""
     path = getattr(module, "__file__", None)
     if not path:
         return None
     try:
-        tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+        return ast.parse(Path(path).read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _imported_names(tree: ast.Module | None) -> set[str] | None:
+    """The names the module's file `tree` binds by importing them, or None when
+    its source could not be read or imports with ``*`` (which binds names
+    unseen)."""
+    if tree is None:
         return None
     names: set[str] = set()
     for node in tree.body:
@@ -254,20 +261,66 @@ def _imported_names(module: Any) -> set[str] | None:
 
 def _default_workflow(module: Any, workflows: dict[str, Any]) -> Any | None:
     """The workflow to take when none is named: the only one in the module,
-    or the only one the file has of its own. A workflow it imports to use as a
-    node (``from pipeline import pipeline``) is a module attribute as well,
-    and must not make its own workflow ambiguous; one it builds with a factory
-    from elsewhere (``pipeline = make_pipeline(3)``) is its own."""
+    or the only one the file has of its own, or of several of its own the only
+    one no other calls. A workflow it imports to use as a node (``from
+    pipeline import pipeline``) is a module attribute as well, and must not
+    make its own workflow ambiguous; one it builds with a factory from
+    elsewhere (``pipeline = make_pipeline(3)``) is its own. Nor must a helper
+    the file writes and calls in its entry workflow. A file with several
+    entries is ambiguous: the run asks for ``--workflow``, where the drawing
+    (`_workflow_to_draw`, `_static_plan._default_workflow`) shows the first
+    entry by name."""
     distinct = {id(wf): wf for wf in workflows.values()}
     if len(distinct) == 1:
         return next(iter(distinct.values()))
-    imported = _imported_names(module)
+    tree = _module_tree(module)
+    own_named = _own_workflows(module, workflows, tree)
+    own = {id(wf): wf for wf in own_named.values()}
+    if len(own) == 1:
+        return next(iter(own.values()))
+    entries = _entries(own_named, tree)
+    if len({id(wf) for wf in entries.values()}) == 1:
+        return next(iter(entries.values()))
+    return None
+
+
+def _own_workflows(module: Any, workflows: dict[str, Any], tree: ast.Module | None) -> dict[str, Any]:
+    """The workflows of `workflows` the module's file has of its own, by the
+    names it gives them: not one it imports (`from pipeline import pipeline`),
+    but one it builds with a factory from elsewhere."""
+    imported = _imported_names(tree)
     if imported is not None:
-        own = {id(wf): wf for name, wf in workflows.items() if name not in imported}
-    else:
-        module_name = getattr(module, "__name__", None)
-        own = {id(wf): wf for wf in workflows.values() if getattr(wf, "__module__", None) == module_name}
-    return next(iter(own.values())) if len(own) == 1 else None
+        return {name: wf for name, wf in workflows.items() if name not in imported}
+    module_name = getattr(module, "__name__", None)
+    return {name: wf for name, wf in workflows.items() if getattr(wf, "__module__", None) == module_name}
+
+
+def _entries(own_named: dict[str, Any], tree: ast.Module | None) -> dict[str, Any]:
+    """Of the file's own workflows, by name, the ones none of the others calls
+    (`_static_plan.entry_workflows`); empty when the source cannot be read."""
+    if tree is None or len(own_named) < 2:
+        return {}
+    from wfpy._static_plan import entry_workflows
+
+    # A workflow under two names is called when either name is.
+    called = {id(own_named[name]) for name in set(own_named) - set(entry_workflows(tree, list(own_named)))}
+    return {name: wf for name, wf in own_named.items() if id(wf) not in called}
+
+
+def _workflow_to_draw(module: Any, workflows: dict[str, Any]) -> Any:
+    """The workflow `wfpy plan` draws when none is named: the one a run takes
+    (`_default_workflow`); of a file with several entries, which a run refuses
+    to choose between, the first entry by name, as the drawing read from the
+    source shows it (`_static_plan._default_workflow`), never a helper they
+    call; else the module's first."""
+    target = _default_workflow(module, workflows)
+    if target is not None:
+        return target
+    tree = _module_tree(module)
+    entries = _entries(_own_workflows(module, workflows, tree), tree)
+    if entries:
+        return entries[sorted(entries)[0]]
+    return next(iter(workflows.values()))
 
 
 def _parse_input_value(raw: str) -> Any:
@@ -598,7 +651,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
             print(f"Error: workflow {args.workflow!r} not found.", file=sys.stderr)
             sys.exit(1)
     else:
-        target = _default_workflow(module, workflows) or next(iter(workflows.values()))
+        target = _workflow_to_draw(module, workflows)
 
     wf_def = target._wfpy_workflow
     if getattr(args, "format", "plan") == "graph":

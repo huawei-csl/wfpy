@@ -102,6 +102,19 @@ and Claude Code a turn as well.
   the sidecar and the graph export: a control character is written as an
   escape, a lone surrogate (which a UTF-8 file cannot hold) as `\ud800`,
   and a float that is not finite as `float("inf")`, not the unbound `inf`.
+- A file whose first workflow is a helper another of its workflows calls
+  runs, and is drawn, on the workflow that calls it. With several workflows
+  of its own, a run took the one none of the others calls; a call counts in
+  the scope Python gives it (a comprehension's, a lambda's or a nested
+  function's own name hides a call only inside it, a class's names do not
+  reach its methods or the comprehensions in its body, decorators and
+  defaults are no call of the workflow), by another name the module gives a
+  workflow (`short = helper`, until the name is bound again), and through a
+  plain function, one defined under a top-level `if`, `try`, `with` or loop
+  too.
+  With several entries a run still asks for `--workflow`; `wfpy plan` draws
+  the first entry by name, never a helper, as the drawing read from the
+  source does.
 - The start line of an agent's firing says what the agent runs through. It
   named a provider and a model for every transport, read as the HTTP
   transport reads them, so an agent that runs over ACP or through a CLI and
