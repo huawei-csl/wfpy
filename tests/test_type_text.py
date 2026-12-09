@@ -107,3 +107,91 @@ class B:
     out, into = engine.port_metadata("A", "Out"), engine.port_metadata("B", "In")
     assert out is not None and into is not None
     assert out["type"] == into["type"] == 'File(ext=".md")'
+
+
+def test_a_file_that_does_not_parse_reads_the_types_by_their_own_names() -> None:
+    # The project index reads a file with a syntax error from its text: its
+    # types still read as the runtime gives them.
+    names = resource_names("from wfpy import File\n\ndef broken(:\n")
+    assert names is None
+    assert type_text("File(ext='.md')", names) == 'File(ext=".md")'
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "try:\n    from wfpy import File\nexcept ImportError:\n    File = None\n",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from wfpy.types import File\n",
+        "import wfpy.types\nFile = None\n",
+    ],
+)
+def test_an_import_anywhere_in_the_file_names_the_type(header: str) -> None:
+    names = resource_names(header)
+    written = "wfpy.File(ext='.html')" if header.startswith("import wfpy.types") else "File(ext='.html')"
+    assert type_text(written, names) == 'File(ext=".html")'
+
+
+def test_a_type_the_file_makes_from_file_reads_as_the_runtime_gives_it() -> None:
+    text = (
+        "import dataclasses\n"
+        "from wfpy import File\n\n\n"
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class Html(File):\n"
+        '    kind: str = "html"\n\n\n'
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class Tagged(File):\n"
+        "    tags: list = dataclasses.field(default_factory=list)\n\n\n"
+        "class Report(File):\n"
+        '    """A file of its own name."""\n\n\n'
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class Page(Html):\n"
+        '    lang: str = "en"\n'
+    )
+    made: dict[str, object] = {}
+    exec(compile(text, "<own types>", "exec"), made)
+    names = resource_names(text)
+    assert names is not None
+    report = made["Report"]
+    page = made["Page"]
+    assert type_text("Report(ext='.md')", names) == report(ext=".md").as_type() == 'Report(ext=".md")'  # type: ignore[operator]
+    assert type_text("Page('.html', lang='fr')", names) == page(".html", lang="fr").as_type()  # type: ignore[operator]
+    # A field whose default is no literal is not read from the text: shown as written.
+    assert type_text("Tagged(ext='.h')", names) == "Tagged(ext='.h')"
+
+
+def test_the_file_s_names_cannot_be_changed_by_a_caller() -> None:
+    names = resource_names("from wfpy import File\n")
+    assert names is not None
+    with pytest.raises(TypeError):
+        names.types["X"] = File  # type: ignore[index]
+
+
+def test_a_field_that_is_no_argument_is_not_written() -> None:
+    import dataclasses
+
+    @dataclasses.dataclass(frozen=True)
+    class Tagged(File):
+        tag: str = dataclasses.field(init=False, default="")
+
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            object.__setattr__(self, "tag", "set")
+
+    assert Tagged(ext=".x").as_type() == 'Tagged(ext=".x")'
+
+
+def test_an_edit_not_yet_saved_reads_the_names_it_imports(tmp_path) -> None:
+    import libcst as cst
+
+    from wfpy.rewrite import RewriteEngine
+
+    before = "from wfpy import Port, task\n\n\n@task\nclass A:\n    class Ports:\n        Out = Port[int]()\n"
+    after = before.replace("from wfpy import Port, task", "from wfpy import File as F, Port, task").replace(
+        "Port[int]()", "Port[F(ext='.md')]()"
+    )
+    path = tmp_path / "flow.py"
+    path.write_text(before, encoding="utf-8")
+    engine = RewriteEngine(str(path), cst.parse_module(before), before)
+    engine._set_module(cst.parse_module(after))
+    out = engine.port_metadata("A", "Out")
+    assert out is not None and out["type"] == 'File(ext=".md")'

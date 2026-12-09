@@ -9,7 +9,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, NoReturn, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, NoReturn, Sequence
 
 import libcst as cst
 import libcst.matchers as m
@@ -22,7 +22,7 @@ from wfpy._drawable_source import (
     syntax_fault,
 )
 from wfpy._source_repair import SourceFault
-from wfpy.types import port_side_by_name, port_without_direction_notice, resource_names, type_text
+from wfpy.types import ResourceNames, port_side_by_name, port_without_direction_notice, resource_names, type_text
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
     format_dynamic_workflow_identity_error,
@@ -991,10 +991,12 @@ def _source_revision(text: str) -> str:
 
 
 def _parse_port_value(
-    value: cst.BaseExpression, attr: str = "", names: Mapping[str, str] | None = None
+    value: cst.BaseExpression, attr: str, *, names: ResourceNames | None
 ) -> dict[str, str] | None:
     """Extract `{direction, type}` from a `Port[<type>](direction="…")` expression
-    assigned to `attr`.
+    assigned to `attr`, its type read by the names the file gives the
+    resource types (`resource_names`): every caller passes them, so a
+    file's `File` is read alike whoever asks.
 
     A port that states neither `in` nor `out` (no direction, `inout`, any
     other string) has the side its name gives, as the runtime takes it
@@ -1576,6 +1578,11 @@ class RewriteEngine:
     def _set_module(self, module: cst.Module) -> None:
         self.module = module
         self._updated = True
+
+    def _resource_names(self) -> ResourceNames | None:
+        """The names the file gives wfpy's resource types (`resource_names`),
+        as it reads now: an edit not yet saved may have imported one."""
+        return resource_names(self.module.code if self._updated else self.source_text)
 
     def _resolve_module_file_path(self, module_name: str) -> str:
         """Resolve a Python module to a local file path.
@@ -3354,8 +3361,7 @@ class RewriteEngine:
                     if isinstance(s, cst.Assign) and any(
                         isinstance(t.target, cst.Name) and t.target.value == port_name for t in s.targets
                     ):
-                        names = resource_names(self.source_text)
-                        return _parse_port_value(s.value, port_name, names)
+                        return _parse_port_value(s.value, port_name, names=self._resource_names())
             return None
         return None
 
@@ -3668,8 +3674,7 @@ class RewriteEngine:
                     key = _string_value(element.key)
                     if key is not None:
                         type_source = _expr_to_code(element.value).strip()
-                        names = resource_names(self.source_text)
-                        declared_type = type_text(type_source, names) or "any"
+                        declared_type = type_text(type_source, self._resource_names()) or "any"
                         boundary_node(kind, key, declared_type, element)
 
         for edge in edges:
