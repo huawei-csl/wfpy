@@ -243,7 +243,9 @@ def _called_names(definition: ast.AST) -> set[str]:
             first, *rest = node.generators
             visit(first.iter, shadow, inherited)
             own = frozenset().union(*(_stored_names(g.target) for g in node.generators))
-            inner, inner_inherited = shadow | own, inherited | own
+            # Its own scope: a class's names do not reach it, as they do not
+            # reach a method (`inherited`); only its first iterable sees them.
+            inner = inner_inherited = inherited | own
             visit(first.target, inner, inner_inherited)
             for condition in first.ifs:
                 visit(condition, inner, inner_inherited)
@@ -280,9 +282,9 @@ def _called_names(definition: ast.AST) -> set[str]:
 
 
 def _module_statements(tree: ast.Module) -> list[ast.stmt]:
-    """The statements run at the module's top: its body, and the bodies of an
-    `if`, `try` or `with` there (a definition guarded by a version or an
-    import check is still the module's)."""
+    """The statements run at the module's top: its body, and the blocks of an
+    `if`, `try`, `with` or loop there (a definition guarded by a version or
+    an import check is still the module's)."""
     found: list[ast.stmt] = []
     pending: list[ast.stmt] = list(reversed(tree.body))
     while pending:
@@ -296,6 +298,8 @@ def _module_statements(tree: ast.Module) -> list[ast.stmt]:
             blocks = [tried.body, *(h.body for h in tried.handlers), tried.orelse, tried.finalbody]
         elif isinstance(statement, (ast.With, ast.AsyncWith)):
             blocks = [statement.body]
+        elif isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+            blocks = [statement.body, statement.orelse]
         for block in reversed(blocks):
             pending.extend(reversed(block))
     return found
@@ -315,15 +319,19 @@ def entry_workflows(tree: ast.Module, names: list[str]) -> list[str]:
     wanted = set(names)
     statements = _module_statements(tree)
     top = {statement.name: statement for statement in statements if isinstance(statement, _DEFINITIONS)}
-    # `short = helper` at the module's top: a call to `short` calls `helper`.
-    aliases = {
-        statement.targets[0].id: statement.value.id
-        for statement in statements
-        if isinstance(statement, ast.Assign)
-        and len(statement.targets) == 1
-        and isinstance(statement.targets[0], ast.Name)
-        and isinstance(statement.value, ast.Name)
-    }
+    # `short = helper` at the module's top: a call to `short` calls `helper`,
+    # until `short` is bound to something else.
+    aliases: dict[str, str] = {}
+    for statement in statements:
+        for name in _scope_bindings([statement])[0]:
+            aliases.pop(name, None)
+        if (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+            and isinstance(statement.value, ast.Name)
+        ):
+            aliases[statement.targets[0].id] = statement.value.id
     calls: dict[str, set[str]] = {}
 
     def resolved(name: str) -> str:

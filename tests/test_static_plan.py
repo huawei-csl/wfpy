@@ -819,3 +819,26 @@ def test_a_call_counts_in_the_scope_python_gives_it(source: str, expected: list[
         and any("workflow" in ast.unparse(d) for d in s.decorator_list)
     ]
     assert entry_workflows(tree, names) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # A class's own name does not reach a comprehension in its body.
+        (_W + "@workflow\ndef main():\n    class K:\n        helper = None\n        xs = [helper() for _ in range(3)]\n",
+         ["main"]),
+        # ... but its first iterable, read in the class's scope, sees it.
+        (_W + "@workflow\ndef main():\n    class K:\n        helper = list\n        xs = [x for x in helper()]\n",
+         ["helper", "main"]),
+        # An alias holds until the name is bound again.
+        (_W + "def make():\n    return None\n\n\n@workflow\ndef main():\n    short()\n\n\n"
+         "short = helper\nshort = make()\n", ["helper", "main"]),
+        # A function defined in a loop at the module's top is the module's.
+        (_W + "while True:\n    def _go():\n        return helper()\n    break\n\n\n"
+         "@workflow\ndef support():\n    _go()\n", ["support"]),
+    ],
+)
+def test_a_call_counts_in_the_scope_python_gives_it_in_a_class_and_after_a_rebinding(
+    source: str, expected: list[str]
+) -> None:
+    test_a_call_counts_in_the_scope_python_gives_it(source, expected)
