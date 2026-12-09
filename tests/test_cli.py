@@ -355,3 +355,19 @@ class TestDefaultWorkflow:
         )
         module = _load_module(str(both))
         assert _default_workflow(module, _find_workflows(module)) is None
+
+
+def test_plan_draws_the_first_entry_by_name_never_a_helper(tmp_path) -> None:
+    """With several entries a run asks for `--workflow`; `wfpy plan` draws the
+    first entry by name, as the drawing read from the source does."""
+    from wfpy.cli import _default_workflow, _find_workflows, _workflow_to_draw
+
+    path = tmp_path / "two_entries_mod.py"
+    path.write_text(
+        "from wfpy import workflow\n\n\n@workflow\ndef a_helper():\n    pass\n\n\n"
+        "@workflow\ndef zeta():\n    a_helper()\n\n\n@workflow\ndef beta():\n    a_helper()\n"
+    )
+    module = _load_module(str(path))
+    workflows = _find_workflows(module)
+    assert _default_workflow(module, workflows) is None
+    assert _workflow_to_draw(module, workflows) is workflows["beta"]

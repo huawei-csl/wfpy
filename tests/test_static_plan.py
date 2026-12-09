@@ -770,3 +770,52 @@ def test_the_static_document_of_an_example_is_the_runtime_s(example: Path) -> No
                 assert drawn["meta"].get("referencedSource") == real["meta"].get(
                     "referencedSource"
                 ), drawn["id"]
+
+
+_W = "from wfpy import workflow\n\n\n@workflow\ndef helper():\n    pass\n\n\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # A comprehension's, a lambda's or a nested function's own name hides
+        # a call only inside it: `main`'s own call to `helper` still counts.
+        (_W + "@workflow\ndef main(items=()):\n    helper()\n    names = [helper for helper in items]\n",
+         ["main"]),
+        (_W + "@workflow\ndef main(xs=()):\n    helper()\n    sorted(xs, key=lambda helper: helper)\n",
+         ["main"]),
+        (_W + "@workflow\ndef main():\n    helper()\n\n    def inner(helper):\n        helper()\n",
+         ["main"]),
+        # A call by the comprehension's own name calls what it iterates.
+        (_W + "@workflow\ndef main(fs=()):\n    [helper() for helper in fs]\n", ["helper", "main"]),
+        # `global` in a nested function makes the name the module's there only.
+        (_W + "@workflow\ndef main(helper=None):\n    helper()\n\n    def f():\n        global helper\n",
+         ["helper", "main"]),
+        # Decorator arguments and defaults run as the module is read: no call.
+        ("from wfpy import workflow\n\n\ndef spec_of(x):\n    return {}\n\n\n"
+         "@workflow\ndef other():\n    pass\n\n\n"
+         "@workflow(inputs=spec_of(other()))\ndef main(cfg=other()):\n    pass\n",
+         ["other", "main"]),
+        # A name the module gives a workflow calls it.
+        (_W + "@workflow\ndef main():\n    short()\n\n\nshort = helper\n", ["main"]),
+        # A function defined under `try` at the module's top is followed.
+        (_W + "try:\n    def _go():\n        return helper()\nexcept ImportError:\n    pass\n\n\n"
+         "@workflow\ndef support():\n    _go()\n", ["support"]),
+        # A class's own names do not reach its methods.
+        (_W + "@workflow\nclass Main:\n    helper = None\n\n    def run(self):\n        helper()\n",
+         ["Main"]),
+    ],
+)
+def test_a_call_counts_in_the_scope_python_gives_it(source: str, expected: list[str]) -> None:
+    import ast
+
+    from wfpy._static_plan import entry_workflows
+
+    tree = ast.parse(source)
+    names = [
+        s.name
+        for s in tree.body
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and any("workflow" in ast.unparse(d) for d in s.decorator_list)
+    ]
+    assert entry_workflows(tree, names) == expected

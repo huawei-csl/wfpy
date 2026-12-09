@@ -268,29 +268,59 @@ def _default_workflow(module: Any, workflows: dict[str, Any]) -> Any | None:
     elsewhere (``pipeline = make_pipeline(3)``) is its own. Nor must a helper
     the file writes and calls in its entry workflow. A file with several
     entries is ambiguous: the run asks for ``--workflow``, where the drawing
-    (`_static_plan._default_workflow`) shows the first by name."""
+    (`_workflow_to_draw`, `_static_plan._default_workflow`) shows the first
+    entry by name."""
     distinct = {id(wf): wf for wf in workflows.values()}
     if len(distinct) == 1:
         return next(iter(distinct.values()))
     tree = _module_tree(module)
-    imported = _imported_names(tree)
-    if imported is not None:
-        own_named = {name: wf for name, wf in workflows.items() if name not in imported}
-    else:
-        module_name = getattr(module, "__name__", None)
-        own_named = {name: wf for name, wf in workflows.items() if getattr(wf, "__module__", None) == module_name}
+    own_named = _own_workflows(module, workflows, tree)
     own = {id(wf): wf for wf in own_named.values()}
     if len(own) == 1:
         return next(iter(own.values()))
-    if tree is not None and len(own) > 1:
-        from wfpy._static_plan import entry_workflows
-
-        # A workflow under two names is called when either name is.
-        called = {id(own_named[name]) for name in set(own_named) - set(entry_workflows(tree, list(own_named)))}
-        entries = {key: wf for key, wf in own.items() if key not in called}
-        if len(entries) == 1:
-            return next(iter(entries.values()))
+    entries = _entries(own_named, tree)
+    if len({id(wf) for wf in entries.values()}) == 1:
+        return next(iter(entries.values()))
     return None
+
+
+def _own_workflows(module: Any, workflows: dict[str, Any], tree: ast.Module | None) -> dict[str, Any]:
+    """The workflows of `workflows` the module's file has of its own, by the
+    names it gives them: not one it imports (`from pipeline import pipeline`),
+    but one it builds with a factory from elsewhere."""
+    imported = _imported_names(tree)
+    if imported is not None:
+        return {name: wf for name, wf in workflows.items() if name not in imported}
+    module_name = getattr(module, "__name__", None)
+    return {name: wf for name, wf in workflows.items() if getattr(wf, "__module__", None) == module_name}
+
+
+def _entries(own_named: dict[str, Any], tree: ast.Module | None) -> dict[str, Any]:
+    """Of the file's own workflows, by name, the ones none of the others calls
+    (`_static_plan.entry_workflows`); empty when the source cannot be read."""
+    if tree is None or len(own_named) < 2:
+        return {}
+    from wfpy._static_plan import entry_workflows
+
+    # A workflow under two names is called when either name is.
+    called = {id(own_named[name]) for name in set(own_named) - set(entry_workflows(tree, list(own_named)))}
+    return {name: wf for name, wf in own_named.items() if id(wf) not in called}
+
+
+def _workflow_to_draw(module: Any, workflows: dict[str, Any]) -> Any:
+    """The workflow `wfpy plan` draws when none is named: the one a run takes
+    (`_default_workflow`); of a file with several entries, which a run refuses
+    to choose between, the first entry by name, as the drawing read from the
+    source shows it (`_static_plan._default_workflow`), never a helper they
+    call; else the module's first."""
+    target = _default_workflow(module, workflows)
+    if target is not None:
+        return target
+    tree = _module_tree(module)
+    entries = _entries(_own_workflows(module, workflows, tree), tree)
+    if entries:
+        return entries[sorted(entries)[0]]
+    return next(iter(workflows.values()))
 
 
 def _parse_input_value(raw: str) -> Any:
@@ -621,7 +651,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
             print(f"Error: workflow {args.workflow!r} not found.", file=sys.stderr)
             sys.exit(1)
     else:
-        target = _default_workflow(module, workflows) or next(iter(workflows.values()))
+        target = _workflow_to_draw(module, workflows)
 
     wf_def = target._wfpy_workflow
     if getattr(args, "format", "plan") == "graph":

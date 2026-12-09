@@ -137,22 +137,60 @@ def static_graph_document(
 
 
 _DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+# `try ... except*` (3.11 on) is a `try` of its own kind.
+_TRIES: tuple[type[ast.stmt], ...] = (ast.Try, *((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ()))
 
 
-def _bound_names(definition: ast.AST) -> set[str]:
-    """The names `definition` binds inside itself: its parameters, what it
-    assigns, its loop, comprehension and `with` targets, the definitions and
-    imports in it, its `except` and `match` names. A call by such a name is
-    not a call to the module's object of that name. A name declared `global`
-    is the module's."""
+def _stored_names(target: ast.AST) -> set[str]:
+    """The names an assignment, loop or `with` target binds (not an item or
+    an attribute: `a[i] = ...` binds nothing)."""
+    return {
+        node.id
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+    }
+
+
+def _parameters(arguments: ast.arguments) -> set[str]:
+    every = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
+    every += [a for a in (arguments.vararg, arguments.kwarg) if a is not None]
+    return {a.arg for a in every}
+
+
+def _scope_bindings(statements: list[ast.stmt]) -> tuple[set[str], set[str]]:
+    """The names `statements`, the body of one scope, bind in that scope, and
+    the ones they declare `global`. A nested function, lambda, class or
+    comprehension is its own scope: its name is bound here, what it binds
+    inside is not, but for `:=` in a comprehension, which binds here."""
     bound: set[str] = set()
     declared_global: set[str] = set()
-    for node in ast.walk(definition):
-        if node is not definition and isinstance(node, _DEFINITIONS):
+    pending: list[ast.AST] = list(statements)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _DEFINITIONS):
             bound.add(node.name)
-        elif isinstance(node, ast.arg):
-            bound.add(node.arg)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            # Decorators, defaults, bases are evaluated here; the body is not.
+            pending.extend(node.decorator_list)
+            if isinstance(node, ast.ClassDef):
+                pending.extend([*node.bases, *node.keywords])
+            else:
+                pending.extend([*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)])
+            continue
+        if isinstance(node, ast.Lambda):
+            pending.extend([*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)])
+            continue
+        if isinstance(node, _COMPREHENSIONS):
+            # Only a `:=` inside binds here; the first iterable is read here.
+            pending.append(node.generators[0].iter)
+            bound.update(
+                inner.target.id
+                for inner in ast.walk(node)
+                if isinstance(inner, ast.NamedExpr) and isinstance(inner.target, ast.Name)
+            )
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             bound.add(node.id)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             bound.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
@@ -164,18 +202,103 @@ def _bound_names(definition: ast.AST) -> set[str]:
             bound.add(node.rest)
         elif isinstance(node, ast.Global):
             declared_global.update(node.names)
-    return bound - declared_global
+        elif isinstance(node, ast.Nonlocal):
+            bound.update(node.names)
+        pending.extend(ast.iter_child_nodes(node))
+    return bound - declared_global, declared_global
 
 
 def _called_names(definition: ast.AST) -> set[str]:
-    """The module names `definition` calls: `name(...)`, not `obj.name(...)`,
-    and not a name it binds itself (`_bound_names`)."""
-    bound = _bound_names(definition)
-    return {
-        node.func.id
-        for node in ast.walk(definition)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in bound
-    }
+    """The module names `definition` calls when it runs: `name(...)`, not
+    `obj.name(...)`, and not a name bound in the scope the call is made in
+    or in a function around it (a parameter, a local, a comprehension's or a
+    lambda's own name). Its own decorators, defaults and annotations run
+    once, as the module is read, and are no call of its. A class's own
+    names do not reach into its methods, as in Python."""
+    called: set[str] = set()
+
+    def visit(node: ast.AST, shadow: frozenset[str], inherited: frozenset[str]) -> None:
+        """`shadow`: the names that hide a module name here; `inherited`: the
+        ones a function nested here sees (a class's own names are not)."""
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in shadow:
+            called.add(node.func.id)
+        if isinstance(node, _FUNCTIONS):
+            for outer in [*node.decorator_list, *node.args.defaults, *node.args.kw_defaults]:
+                if outer is not None:
+                    visit(outer, shadow, inherited)
+            function_scope(node.args, node.body, inherited)
+            return
+        if isinstance(node, ast.Lambda):
+            for default in [*node.args.defaults, *node.args.kw_defaults]:
+                if default is not None:
+                    visit(default, shadow, inherited)
+            function_scope(node.args, [ast.Expr(node.body)], inherited)
+            return
+        if isinstance(node, ast.ClassDef):
+            for part in [*node.decorator_list, *node.bases, *node.keywords]:
+                visit(part, shadow, inherited)
+            class_scope(node, inherited)
+            return
+        if isinstance(node, _COMPREHENSIONS):
+            first, *rest = node.generators
+            visit(first.iter, shadow, inherited)
+            own = frozenset().union(*(_stored_names(g.target) for g in node.generators))
+            inner, inner_inherited = shadow | own, inherited | own
+            visit(first.target, inner, inner_inherited)
+            for condition in first.ifs:
+                visit(condition, inner, inner_inherited)
+            for generator in rest:
+                for part in [generator.target, generator.iter, *generator.ifs]:
+                    visit(part, inner, inner_inherited)
+            results = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            for result in results:
+                if result is not None:
+                    visit(result, inner, inner_inherited)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, shadow, inherited)
+
+    def function_scope(arguments: ast.arguments, body: list[ast.stmt], outer: frozenset[str]) -> None:
+        bound, declared_global = _scope_bindings(body)
+        names = frozenset((outer | bound | _parameters(arguments)) - declared_global)
+        for statement in body:
+            visit(statement, names, names)
+
+    def class_scope(node: ast.ClassDef, outer: frozenset[str]) -> None:
+        bound, declared_global = _scope_bindings(node.body)
+        here = frozenset((outer | bound) - declared_global)
+        for statement in node.body:
+            visit(statement, here, outer)
+
+    if isinstance(definition, _FUNCTIONS):
+        function_scope(definition.args, definition.body, frozenset())
+    elif isinstance(definition, ast.ClassDef):
+        class_scope(definition, frozenset())
+    else:
+        visit(definition, frozenset(), frozenset())
+    return called
+
+
+def _module_statements(tree: ast.Module) -> list[ast.stmt]:
+    """The statements run at the module's top: its body, and the bodies of an
+    `if`, `try` or `with` there (a definition guarded by a version or an
+    import check is still the module's)."""
+    found: list[ast.stmt] = []
+    pending: list[ast.stmt] = list(reversed(tree.body))
+    while pending:
+        statement = pending.pop()
+        found.append(statement)
+        blocks: list[list[ast.stmt]] = []
+        if isinstance(statement, ast.If):
+            blocks = [statement.body, statement.orelse]
+        elif isinstance(statement, _TRIES):
+            tried: Any = statement
+            blocks = [tried.body, *(h.body for h in tried.handlers), tried.orelse, tried.finalbody]
+        elif isinstance(statement, (ast.With, ast.AsyncWith)):
+            blocks = [statement.body]
+        for block in reversed(blocks):
+            pending.extend(reversed(block))
+    return found
 
 
 def entry_workflows(tree: ast.Module, names: list[str]) -> list[str]:
@@ -186,14 +309,33 @@ def entry_workflows(tree: ast.Module, names: list[str]) -> list[str]:
     definition, or in a plain function of the file it calls (followed as far
     as it goes); a call at the top of the module (`if __name__ == ...`) makes
     no helper. A workflow a factory builds (`built = make(3)`) is among
-    `names` and is a helper when another calls it."""
+    `names` and is a helper when another calls it; one called by another
+    name the module gives it (`short = helper`) is called. Definitions under
+    an `if`, `try` or `with` at the module's top are followed too."""
     wanted = set(names)
-    top = {statement.name: statement for statement in tree.body if isinstance(statement, _DEFINITIONS)}
+    statements = _module_statements(tree)
+    top = {statement.name: statement for statement in statements if isinstance(statement, _DEFINITIONS)}
+    # `short = helper` at the module's top: a call to `short` calls `helper`.
+    aliases = {
+        statement.targets[0].id: statement.value.id
+        for statement in statements
+        if isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+        and isinstance(statement.value, ast.Name)
+    }
     calls: dict[str, set[str]] = {}
+
+    def resolved(name: str) -> str:
+        seen = {name}
+        while name not in wanted and name not in top and name in aliases and aliases[name] not in seen:
+            name = aliases[name]
+            seen.add(name)
+        return name
 
     def calls_of(name: str) -> set[str]:
         if name not in calls:
-            calls[name] = _called_names(top[name]) if name in top else set()
+            calls[name] = {resolved(callee) for callee in _called_names(top[name])} if name in top else set()
         return calls[name]
 
     def reached(start: str) -> set[str]:

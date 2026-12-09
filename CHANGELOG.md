@@ -88,6 +88,17 @@ and Claude Code a turn as well.
   source's.
 
 ### Fixed
+- A file whose first workflow is a helper another of its workflows calls
+  runs, and is drawn, on the workflow that calls it. With several workflows
+  of its own, a run took the one none of the others calls; a call counts in
+  the scope Python gives it (a comprehension's, a lambda's or a nested
+  function's own name hides a call only inside it, a class's names do not
+  reach its methods, decorators and defaults are no call of the workflow), by
+  another name the module gives a workflow (`short = helper`), and through a
+  plain function, one defined under a top-level `if`, `try` or `with` too.
+  With several entries a run still asks for `--workflow`; `wfpy plan` draws
+  the first entry by name, never a helper, as the drawing read from the
+  source does.
 - The start line of an agent's firing says what the agent runs through. It
   named a provider and a model for every transport, read as the HTTP
   transport reads them, so an agent that runs over ACP or through a CLI and
