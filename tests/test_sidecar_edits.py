@@ -398,6 +398,32 @@ def test_create_task_type_says_each_ports_direction(project: Path) -> None:
     _plans(project, "compile/flow.py")
 
 
+def test_create_task_type_writes_an_agent_that_runs_as_written(project: Path) -> None:
+    # Text ports (`Any` told the model nothing), a prompt that is one (it was
+    # "TODO"), and the ACP transport with no connector and no model, so the
+    # agent runs on the one the IDE has chosen rather than needing an HTTP
+    # API key.
+    answer = _send(project / "compile/flow.py", "createTaskType", kind="agent", name="Helper")
+    assert answer["status"] == "ok", answer
+    after = _text(project, "compile/flow.py")
+    assert (
+        "\n\n\n@agent(\n"
+        '    prompt="Do what the request you are given asks.",\n'
+        '    transport="acp",\n'
+        ")\n"
+        "class Helper:\n"
+        "    class Ports:\n"
+        '        In = Port[str](direction="in")\n'
+        '        Out = Port[str](direction="out")\n\n\n@workflow('
+    ) in after
+    assert "TODO" not in after
+    assert "connector=" not in after and "model=" not in after
+    # `str` is a builtin: nothing from `typing` is needed.
+    assert "from typing import" not in after
+    assert "from wfpy import Port, agent, connect, workflow\n" in after
+    _plans(project, "compile/flow.py")
+
+
 # ── S6 / S7 the uses of a class's port across the project ─────────────
 
 

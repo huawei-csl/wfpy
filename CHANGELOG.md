@@ -13,6 +13,33 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- Templates of the classes a node is made from. wfpy ships eleven agent
+  templates in `wfpy/templates/agent/`: Blank agent, Summarizer, Classifier,
+  Extractor, Writer, Critic, Code reviewer, Researcher, Checked generator,
+  Clarifier and Plotter (a PNG plot of the data in its request, drawn with
+  matplotlib, with a check that the file is a real PNG). Each is an `@agent`
+  class on `transport="acp"` with no connector and no model. A template is
+  a module with a docstring (its first line the label, the second the
+  description), imports, and one class with the decorator of its kind,
+  read with libcst and never imported (`wfpy.type_templates`). It is
+  looked for in `.wfpy/templates/<kind>/` at the project root, then in
+  `$XDG_CONFIG_HOME/wfpy/templates/<kind>/`, then in wfpy, and the nearest
+  template of an id (the stem of its file) wins. A file that breaks a rule
+  is listed with its `problem` and cannot be used.
+  - `wfpy templates [file] [--kind agent] [--json]` lists them, nearest
+    first, with the folders searched.
+  - The sidecar answers `listTypeTemplates {kind}` with the same list and
+    with `choices`, the usable ones in the shape of a Dialogram wizard
+    choice (`label`, `description`, `typeName`, `args: {template: <id>}`),
+    the blank first with `args: {}`. It answers for a file that does not
+    parse too. Feature `typeTemplates`.
+  - `createTaskType` takes `template: <id>`: the class of the template,
+    renamed, before the first workflow, with the names it imports folded
+    into the imports of the file. A name the file already defines, or an
+    import the file binds to something else, is refused. A new agent with
+    no template is the nearest blank that can be used, so a workspace
+    `agent/blank.py` sets the default of a team (a connector, a model, a
+    skill), and a blank that breaks a rule does not stop every new agent.
 - A workflow instance's run is looked for in the other checkouts of the
   file's repository, and under the roots `WFPY_RUN_ROOTS` names, when it is
   not where its relative path puts it. A file merged from one git worktree
@@ -115,6 +142,16 @@ and Claude Code a turn as well.
   `wfpy plan`'s run plan refuse it as before, with the same exception and
   message. A child with inputs is still refused at once: that error is the
   source's.
+- A new agent class (the sidecar's `createTaskType` with `kind="agent"`, the
+  IDE's "Create new agent task") runs as written. It reads
+  `@agent(prompt="Do what the request you are given asks.",
+  transport="acp")` with `Port[str]` ports. It was `prompt="TODO"`, which
+  was the prompt the model got, with no transport, so it ran on `http` and
+  needed an API key, and with `Port[Any]` ports, which the payload gives
+  the model as `typing.Any`. ACP with no connector and no model runs on the
+  connector of the run (the one the IDE has chosen, or `--acp-connector`,
+  else OpenCode when it is installed) and its model. Task, tool and viewer
+  classes keep `Port[Any]`.
 
 ### Fixed
 - An `acp` agent whose model gives no answer says which model it was and
@@ -140,6 +177,11 @@ and Claude Code a turn as well.
   `SHELL`, `TERM` and `USER` of it: a provider's API key in the
   environment, `XDG_CONFIG_HOME` (where OpenCode reads its configuration),
   a proxy or `OLLAMA_HOST` reached neither the agent nor the tools it ran.
+- A picture, or any other binary file, on a `File` output port of an agent
+  no longer ends the run. The step that writes the real MCP status into a
+  generated file read every output file as text, and a file that is not UTF-8
+  raised. Such a file carries no comment line to stamp and is now left as it
+  is. The Plotter template hits this on every run.
 - An `acp` agent keeps its conversation when its connector cannot resume a
   session. From its second firing a stateful agent names the session of its
   last one, and the history was then left out of the prompt. A connector
@@ -288,6 +330,19 @@ and Claude Code a turn as well.
   thread and is not cancelled so. The agent is given half a second to be
   told: on Python 3.10, where the whole event loop is cancelled at an
   interrupt, the notice cannot be written and the run ends without it.
+- An agent with `ask_user=True` on ACP may use the `ask_user` tool it is
+  served. The tool policy line of an agent without native tools told it
+  "Do not use external tools, shell commands, or MCP", and `ask_user` is
+  served over MCP. The line now leaves that one tool to it, when it is
+  served (the run has a way to reach the user).
+- The checks an ACP agent is told to run on its own output
+  (`output_validators`) name the port each one checks and the file the agent
+  saves that output to: the name of the port with its extension, in the
+  working directory (`Code.py`, `Plot.png`). They said "the kernel" and
+  `kernel.cpp` for every agent, so an agent asked for a Python module was
+  told to run `py_compile` on `kernel.cpp`. Each command is given as a shell
+  line, quoted (a script given to `python -c` is one argument), in a fenced
+  block, and the repair message asks to fix "the output".
 
 ### Documentation
 - A Codex session is opened in its own CLI with `codex resume <id>` (a

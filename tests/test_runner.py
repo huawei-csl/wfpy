@@ -3611,6 +3611,22 @@ class TestQueueTraceCollector:
 
 
 class TestStepAgentBehavior:
+    def test_a_picture_on_a_file_port_is_left_as_it_is(self, tmp_path, make_agent_spec):
+        """A binary output file carries no comment line, and reading it as text raises."""
+        from wfpy._agent_io_runtime import _stamp_agent_file_output_provenance
+
+        png = tmp_path / "plot.png"
+        raw = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
+        png.write_bytes(raw)
+
+        _stamp_agent_file_output_provenance(
+            png,
+            {"cliToolsMode": "native", "opencodeToolNames": ["bash", "write"]},
+            make_agent_spec(prompt="p", model="m", transport="opencode-cli"),
+        )
+
+        assert png.read_bytes() == raw
+
     def test_step_agent_stamps_actual_mcp_usage_in_optimized_output(
         self, tmp_path, monkeypatch, make_task_meta, make_port, make_agent_spec
     ):
