@@ -37,8 +37,9 @@ and Claude Code a turn as well.
     renamed, before the first workflow, with the names it imports folded
     into the imports of the file. A name the file already defines, or an
     import the file binds to something else, is refused. A new agent with
-    no template is the nearest blank, so a workspace `agent/blank.py` sets
-    the default of a team (a connector, a model, a skill).
+    no template is the nearest blank that can be used, so a workspace
+    `agent/blank.py` sets the default of a team (a connector, a model, a
+    skill), and a blank that breaks a rule does not stop every new agent.
 - A workflow instance's run is looked for in the other checkouts of the
   file's repository, and under the roots `WFPY_RUN_ROOTS` names, when it is
   not where its relative path puts it. A file merged from one git worktree

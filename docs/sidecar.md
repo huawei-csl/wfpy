@@ -274,9 +274,12 @@ wfpy's own), and `templates`, each with its `id`, `label`, `className`,
 
 The blank comes first, with `args: {}`. `createTaskType` with `template`
 copies the class of the template, renamed `name`, before the first workflow,
-and folds the names it imports into the imports of the file. With no
-template, an agent is the nearest blank. The query is answered for a file
-that does not parse too. Feature `typeTemplates`.
+and folds the names it imports into the imports of the file. A name the file
+already defines, or that the template itself imports, is refused
+(`name_taken`), as is an import the file binds to something else
+(`template_import_conflict`). With no template, an agent is the nearest
+blank that can be used. The query is answered for a file that does not parse
+too. Feature `typeTemplates`.
 
 ### Connect ports
 
