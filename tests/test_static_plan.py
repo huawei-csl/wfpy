@@ -579,6 +579,48 @@ def test_the_static_document_is_the_runtime_s_where_they_could_differ(
     assert _drawn(static) == _drawn(runtime)
 
 
+def test_a_file_type_reads_alike_whatever_quotes_the_source_writes(tmp_path: Path) -> None:
+    """The runtime gives a `File(...)` type as a file writes it, double quotes and
+    the fields that are not the default; the source may write single quotes or
+    `Resource(".md")`. Both documents give one text, and the one written."""
+    text = """from wfpy import File, Port, Resource, action, connect, task, workflow
+
+
+@task
+class Note:
+    class Ports:
+        In = Port[Resource('.md')](direction="in")
+        Out = Port[File(ext='.html')](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def note(self, path: str) -> str:
+        return path
+
+
+@workflow(inputs={"In": Resource('.md')}, outputs={"Out": File(ext='.html')})
+def flow() -> None:
+    n = Note()
+    connect("In", n.In)
+    connect(n.Out, "Out")
+"""
+    good = tmp_path / "good.py"
+    good.write_text(text, encoding="utf-8")
+    broken = tmp_path / "broken.py"
+    broken.write_text("import not_a_module_of_this_test\n" + text, encoding="utf-8")
+
+    runtime = _best_effort(good)
+    static = _best_effort(broken)
+
+    assert static["partial"] is True
+    assert _shape(static) == _shape(runtime)
+    types = {
+        port["name"]: port["type"]
+        for node in runtime["graph"]["nodes"]
+        for port in node.get("ports") or []
+    }
+    assert types == {"In": 'Resource(ext=".md")', "Out": 'File(ext=".html")'}
+
+
 def test_a_workflow_the_file_does_not_have_is_not_found_importable_or_not(
     tmp_path: Path,
 ) -> None:

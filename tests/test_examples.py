@@ -96,7 +96,7 @@ EXPECTATIONS: dict[str, tuple[str, dict[str, Any], dict[str, Any], str]] = {
     "14_html_report": (
         "html_report",
         {"inputs": {"In": "wfpy: dataflow workflows of tasks and agents"}},
-        {"Out": [("Out", "PAGE")]},
+        {"Out": [("Out.html", "PAGE")]},
         "file",
     ),
     "15_report_pipeline": (

@@ -43,6 +43,21 @@ and Claude Code a turn as well.
   its description ends with the root.
 
 ### Changed
+- A `File` or `Resource` port type reads as a file writes it, from the
+  source and at runtime alike: `File(ext=".html")`, double quotes, only the
+  fields that are not the default (`Resource(kind="folder")`, `File()`).
+  The runtime gave `File(ext='.html')` (`repr`'s quotes) and the source's
+  reading gave the text as written, so the two drawings of one file
+  disagreed, and the connection check refused two ports of one type
+  written with other quotes as a type mismatch. `type_text` reads the
+  source's text to the same, through the file's own names for the types
+  (`from wfpy import File as F`, an import under `try:` or `if
+  TYPE_CHECKING:` too) and the classes it makes from them (`class
+  Html(File)`, its literal fields read from its body; one made in another
+  module goes by its text); a type with a path is drawn as a type,
+  `File(path="out.md")`, not as the path. Anything that matched the old
+  single-quoted text must match the new one; wfpy and Dialogram hold none
+  (a recorded run is matched to the source by its ports' names).
 - The stuck detector sends the agent nothing. At a silent window it sent a
   "You appear stuck. Please continue with the task." prompt, and none of the
   three agents measured takes a prompt during a turn as a nudge of that

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import functools
+import json
 import os
 import sys
 import warnings
+import types as _pytypes
 from urllib.parse import urlparse
 from typing import Any, Mapping, TypeVar
 
@@ -55,7 +59,29 @@ class Resource:
         return cls
 
     def __str__(self) -> str:
-        return self.path or f"Resource(ext={self.ext!r}, kind={self.kind!r})"
+        """The path, or with none the type (`as_type`)."""
+        return self.path or self.as_type()
+
+    def as_type(self) -> str:
+        """The value as a port type, as a file writes it: the fields that
+        differ from the class's own, strings in double quotes
+        (``File(ext=".html")``), as the source of a diagram reads it
+        (`type_text`)."""
+        written: list[str] = []
+        for field in dataclasses.fields(self):
+            if not field.init:
+                # Not an argument of the type: it cannot be written in one.
+                continue
+            value = getattr(self, field.name)
+            if field.default is not dataclasses.MISSING:
+                default: Any = field.default
+            elif field.default_factory is not dataclasses.MISSING:
+                default = field.default_factory()
+            else:
+                default = dataclasses.MISSING
+            if value != default:
+                written.append(f"{field.name}={_as_written(value)}")
+        return f"{type(self).__name__}({', '.join(written)})"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,8 +94,162 @@ class File(Resource):
 
     kind: str = "file"
 
-    def __str__(self) -> str:
-        return self.path or f"File(ext={self.ext!r})"
+
+def _as_written(value: Any) -> str:
+    """A field's value as a file writes it: a string in double quotes, a list
+    of them in brackets."""
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_as_written(item) for item in value) + "]"
+    return repr(value)
+
+
+def _resource_types() -> dict[str, type[Resource]]:
+    """wfpy's resource types by name: `Resource` and every class made from it."""
+    found: dict[str, type[Resource]] = {}
+    pending: list[type[Resource]] = [Resource]
+    while pending:
+        cls = pending.pop()
+        if cls.__module__ == __name__ and cls.__name__ not in found:
+            found[cls.__name__] = cls
+            pending.extend(cls.__subclasses__())
+    return found
+
+
+@dataclasses.dataclass(frozen=True)
+class ResourceNames:
+    """The names a file gives wfpy's resource types (`resource_names`).
+
+    ``types``: a name the file calls a type by (`File`, `F` for
+    `import File as F`, a class of its own made from one) and the class;
+    ``modules``: the names wfpy's modules are bound to (`wfpy`,
+    `wfpy.types`, `w` for `import wfpy as w`), whose types are written
+    `wfpy.File(...)`."""
+
+    types: Mapping[str, type[Resource]]
+    modules: frozenset[str]
+
+
+_DATACLASS_DECORATORS = ("dataclass", "dataclasses.dataclass")
+
+
+def _own_resource_type(node: ast.ClassDef, base: type[Resource]) -> type[Resource] | None:
+    """A class the file makes from a resource type, as its body writes it: a
+    dataclass's fields of literal defaults over the base's (`kind: str =
+    "html"`); without the decorator, the base's fields under its own name.
+    None for one whose fields cannot be read from the text (a default that
+    is no literal, a field without one), which the source then shows as
+    written."""
+    decorated = any(
+        ast.unparse(d.func if isinstance(d, ast.Call) else d) in _DATACLASS_DECORATORS for d in node.decorator_list
+    )
+    fields: list[tuple[str, Any, Any]] = []
+    if decorated:
+        for statement in node.body:
+            if not (isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name)):
+                continue
+            if statement.value is None:
+                return None
+            try:
+                default = ast.literal_eval(statement.value)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                return None
+            if isinstance(default, (list, dict, set)):
+                field = dataclasses.field(default_factory=functools.partial(type(default), default))
+            else:
+                field = dataclasses.field(default=default)
+            fields.append((statement.target.id, Any, field))
+    try:
+        return dataclasses.make_dataclass(node.name, fields, bases=(base,), frozen=True)
+    except (TypeError, ValueError):
+        return None
+
+
+@functools.lru_cache(maxsize=32)
+def resource_names(text: str) -> ResourceNames | None:
+    """The names the file `text` gives wfpy's resource types: `File` for
+    `from wfpy import File`, `F` for `... import File as F`, every one for
+    `import *`, `wfpy` (or `w`) for the module imported whole, wherever the
+    import is (under `if TYPE_CHECKING:` or `try:` too), and a class the file
+    makes from one of them (`class Html(File)`). None when the text does not
+    parse: its types then go by their own names (`type_text`). A class made
+    in another module of the project goes by its source text."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    wfpy_types = _resource_types()
+    names: dict[str, type[Resource]] = {}
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in ("wfpy", "wfpy.types") and node.level == 0:
+            for alias in node.names:
+                if alias.name == "*":
+                    names.update(wfpy_types)
+                elif alias.name in wfpy_types:
+                    names[alias.asname or alias.name] = wfpy_types[alias.name]
+                elif node.module == "wfpy" and alias.name == "types":
+                    modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in ("wfpy", "wfpy.types"):
+                    continue
+                if alias.asname:
+                    modules.add(alias.asname)
+                    if alias.name == "wfpy":
+                        modules.add(f"{alias.asname}.types")
+                else:
+                    # `import wfpy.types` binds `wfpy`, whose types are wfpy's too.
+                    modules.update(("wfpy", "wfpy.types"))
+    classes = sorted((n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)), key=lambda n: n.lineno)
+    for node in classes:
+        for written in node.bases:
+            if isinstance(written, ast.Name):
+                base = names.get(written.id)
+            elif isinstance(written, ast.Attribute) and ast.unparse(written.value) in modules:
+                base = wfpy_types.get(written.attr)
+            else:
+                base = None
+            if base is not None:
+                own = _own_resource_type(node, base)
+                if own is not None:
+                    names[node.name] = own
+                break
+    return ResourceNames(types=_pytypes.MappingProxyType(names), modules=frozenset(modules))
+
+
+def type_text(source: str, names: ResourceNames | None = None) -> str:
+    """The text of a port type written as `source`, as the runtime gives it.
+    A resource type of literal arguments (`File(...)`, `Resource(...)`, a
+    class the file makes from one) is the type of the value it makes
+    (`Resource.as_type`), whatever quotes or shorthand the source writes
+    (`Resource('.md')` is `Resource(ext=".md")`): the drawing read from the
+    source and the one the runtime gives must agree, and so must two ports
+    compared by their types. `names` are the file's names for the types
+    (`resource_names`); without them a type goes by wfpy's own name. Any
+    other type is its source text, and so is one that cannot be made."""
+    try:
+        expression = ast.parse(source.strip(), mode="eval").body
+        if not isinstance(expression, ast.Call):
+            return source
+        func = expression.func
+        made: type[Resource] | None = None
+        if isinstance(func, ast.Name):
+            made = (_resource_types() if names is None else names.types).get(func.id)
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, (ast.Name, ast.Attribute)):
+            base = ast.unparse(func.value)
+            known = base in ("wfpy", "wfpy.types") if names is None else base in names.modules
+            made = _resource_types().get(func.attr) if known else None
+        if made is None or any(keyword.arg is None for keyword in expression.keywords):
+            return source
+        args = [ast.literal_eval(arg) for arg in expression.args]
+        kwargs = {
+            str(keyword.arg): ast.literal_eval(keyword.value) for keyword in expression.keywords
+        }
+        return made(*args, **kwargs).as_type()
+    except Exception:
+        return source
 
 
 @dataclasses.dataclass(frozen=True)
