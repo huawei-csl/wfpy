@@ -88,6 +88,20 @@ and Claude Code a turn as well.
   source's.
 
 ### Fixed
+- An edge to a workflow's own port is deleted whatever the quotes its name
+  is written in. The IDE names the port `'Out'`, and `deleteEdge` matched
+  the text of the `connect(...)` arguments, so the edges of a file written
+  in double quotes, `connect(summary.Out, "Out")`, were refused as not
+  found: the agent chat of wfpy-ide failed to delete them 27 times in one
+  turn. The two ends are now compared as what they name, a port's name as
+  a string, a node's port as the same expression but for whitespace.
+- The sidecar writes strings in double quotes, the quotes of a file a
+  formatter keeps. `connect` wrote a workflow's port and `createNode` its
+  parameters with `repr`, so a diagram edit put `connect('In', topics.In)`
+  and `child(instance='../wf-out/r1')` into such a file. One writer serves
+  the sidecar and the graph export: a control character is written as an
+  escape, a lone surrogate (which a UTF-8 file cannot hold) as `\ud800`,
+  and a float that is not finite as `float("inf")`, not the unbound `inf`.
 - A file whose first workflow is a helper another of its workflows calls
   runs, and is drawn, on the workflow that calls it. With several workflows
   of its own, a run took the one none of the others calls; a call counts in
