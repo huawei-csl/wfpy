@@ -57,6 +57,31 @@ def _dotted_name(node: cst.BaseExpression) -> str:
     return ""
 
 
+class _NamesUsed(cst.CSTVisitor):
+    """The names a node reads: not the attribute of `a.b`, nor the keyword
+    of `f(k=v)`."""
+
+    def __init__(self) -> None:
+        self.names: set[str] = set()
+
+    def visit_Name(self, node: cst.Name) -> None:
+        self.names.add(node.value)
+
+    def visit_Attribute(self, node: cst.Attribute) -> bool:
+        node.value.visit(self)
+        return False
+
+    def visit_Arg(self, node: cst.Arg) -> bool:
+        node.value.visit(self)
+        return False
+
+
+def _names_used(node: cst.CSTNode) -> set[str]:
+    visitor = _NamesUsed()
+    node.visit(visitor)
+    return visitor.names
+
+
 _DECORATOR_ARG_ALIASES = {
     # `@agent(variant=...)` and `reasoningEffort=...` are one setting.
     ("agent", "reasoning_effort"): "variant",
@@ -1283,7 +1308,12 @@ def parse_source(file_path: str, raw_source: str) -> tuple[cst.Module, str, str]
 # one matcher serve every kind.
 TASK_TYPE_KINDS = ("task", "tool", "agent", "viewer", "streamblocks", "source")
 
-# The decorator of a new agent: a prompt that works before it is edited, and
+# The kinds made from their blank template when no template is named
+# (`wfpy.type_templates`): wfpy ships one for these.
+BLANK_TEMPLATE_KINDS = ("agent",)
+
+# The decorator of a new agent, when wfpy has no blank agent template (one
+# installed without its templates): a prompt that works before it is edited, and
 # the ACP transport with no connector and no model, so it runs on the agent
 # and the model the IDE has chosen (`wfpy.acp.connector`). The prompt says
 # what to do, not where the request is in the payload (a text that names a
@@ -3759,10 +3789,31 @@ class RewriteEngine:
         facade: str | None = None,
         network: str | None = None,
         viewType: str | None = None,
+        template: str | None = None,
     ) -> None:
+        """A new class of `kind`, named `name`, before the first workflow.
+
+        `template` names the template it is copied from (`wfpy.type_templates`):
+        the class of that file, renamed `name`, with the names it imports
+        folded into the imports of this file. With none, a kind that has a
+        blank template (`agent`) is copied from it, the nearest one, so a
+        workspace's `.wfpy/templates/agent/blank.py` decides what a new agent
+        is; the others are written as before.
+        """
         self._ensure_identifier(name)
         if kind not in TASK_TYPE_KINDS:
             raise RewriteError(message=f"Invalid task kind: {kind}")
+        if template is not None or kind in BLANK_TEMPLATE_KINDS:
+            if template is not None and (facade or network or viewType):
+                raise RewriteError(
+                    message=(
+                        "A template is copied as it is written: facade, network "
+                        "and viewType go with no template"
+                    ),
+                    diagnostic={"code": "invalid_template_args"},
+                )
+            if self._create_from_template(kind=kind, name=name, template=template):
+                return
         if kind == "streamblocks":
             if facade not in ("design", "instance"):
                 raise RewriteError(
@@ -3868,25 +3919,7 @@ class RewriteEngine:
             # Two blank lines around a top-level definition.
             leading_lines=[cst.EmptyLine(), cst.EmptyLine()],
         )
-        body = list(self.module.body)
-        insert_at = len(body)
-        for idx, stmt in enumerate(body):
-            if isinstance(stmt, cst.FunctionDef) and self._is_workflow_def(stmt):
-                insert_at = idx
-                break
-        if insert_at < len(body):
-            following = body[insert_at]
-            blank = 0
-            for line in following.leading_lines:
-                if line.comment is not None:
-                    break
-                blank += 1
-            if blank < 2:
-                body[insert_at] = following.with_changes(
-                    leading_lines=[*[cst.EmptyLine()] * (2 - blank), *following.leading_lines]
-                )
-        new_body = body[:insert_at] + [class_def] + body[insert_at:]
-        updated = self.module.with_changes(body=new_body)
+        updated = self._with_type_definition(class_def)
         if ensure_import:
             # Everything the emitted class needs to RUN, not just `Any`: the
             # decorator that makes it a node and the `Port` its members are
@@ -3905,6 +3938,175 @@ class RewriteEngine:
             # expression but not the symbol that has to be in scope.
             updated = self._ensure_import(updated, "wfpy", ["Port", kind])
         self._set_module(updated)
+
+    def _with_type_definition(self, class_def: cst.ClassDef) -> cst.Module:
+        """The module with `class_def` before its first workflow (at the end
+        when it has none), two blank lines around it."""
+        body = list(self.module.body)
+        insert_at = len(body)
+        for idx, stmt in enumerate(body):
+            if isinstance(stmt, cst.FunctionDef) and self._is_workflow_def(stmt):
+                insert_at = idx
+                break
+        if insert_at < len(body):
+            following = body[insert_at]
+            blank = 0
+            for line in following.leading_lines:
+                if line.comment is not None:
+                    break
+                blank += 1
+            if blank < 2:
+                body[insert_at] = following.with_changes(
+                    leading_lines=[*[cst.EmptyLine()] * (2 - blank), *following.leading_lines]
+                )
+        new_body = body[:insert_at] + [class_def] + body[insert_at:]
+        return self.module.with_changes(body=new_body)
+
+    def _create_from_template(self, *, kind: str, name: str, template: str | None) -> bool:
+        """Copy the class of a template of `kind` in as `name`: the one named
+        `template`, else the blank. False when no template is named and there
+        is no blank to copy (a wfpy installed without its templates), for the
+        class to be written as before. A blank that breaks a rule is passed
+        over for the next folder's, so one broken file does not stop every
+        new class of a kind."""
+        from wfpy.type_templates import (
+            TemplateError,
+            find_template,
+            find_usable_blank,
+            parse_template,
+        )
+
+        try:
+            if template is None:
+                blank = find_usable_blank(kind, self.file_path)
+                if blank is None:
+                    return False
+                found = blank
+            else:
+                found = find_template(kind, template, self.file_path)
+            cls, imports, _lines = parse_template(found.path.read_text(encoding="utf-8"), kind)
+        except (TemplateError, OSError) as exc:
+            if template is None:
+                return False
+            if isinstance(exc, OSError):
+                raise
+            raise RewriteError(message=str(exc), diagnostic={"code": exc.code, **exc.details}) from None
+        if name in self._top_level_bindings(self.module):
+            raise RewriteError(
+                message=f"'{name}' is already defined in this file",
+                diagnostic={"code": "name_taken", "name": name},
+            )
+        comments = [line for line in cls.leading_lines if line.comment is not None]
+        class_def = cls.with_changes(
+            name=cst.Name(name),
+            # Two blank lines around a top-level definition.
+            leading_lines=[cst.EmptyLine(), cst.EmptyLine(), *comments],
+        )
+        used = _names_used(class_def)
+        # A name the copied class needs from a module cannot be the name of
+        # the class: the class would shadow the import it is written with.
+        for imported in imports:
+            bound_as = imported.name or imported.module.split(".", 1)[0]
+            if bound_as == name and bound_as in used:
+                raise RewriteError(
+                    message=(
+                        f"'{name}' is the name this template needs from "
+                        f"{imported.module}, so the class cannot be called that"
+                    ),
+                    diagnostic={"code": "name_taken", "name": name, "module": imported.module},
+                )
+        updated = self._with_type_definition(class_def)
+        for imported in imports:
+            if imported.name is None:
+                if imported.module.split(".", 1)[0] in used:
+                    updated = self._ensure_module_import(updated, imported.module)
+            elif imported.name in used:
+                updated = self._ensure_template_import(updated, imported.module, imported.name)
+        self._set_module(updated)
+        return True
+
+    @staticmethod
+    def _top_level_bindings(module: cst.Module) -> dict[str, str | None]:
+        """The names the module binds at its top level: each import with the
+        module it comes from (`from m import n` gives `n: "m.n"`, `import m`
+        gives `m: "m"`), each class, function or assigned name with None."""
+        bound: dict[str, str | None] = {}
+        for statement in module.body:
+            if isinstance(statement, (cst.ClassDef, cst.FunctionDef)):
+                bound[statement.name.value] = None
+                continue
+            if not isinstance(statement, cst.SimpleStatementLine):
+                continue
+            for small in statement.body:
+                if isinstance(small, cst.ImportFrom) and not isinstance(small.names, cst.ImportStar):
+                    source = _dotted_name(small.module) if small.module is not None else ""
+                    source = "." * len(small.relative) + source
+                    for alias in small.names:
+                        original = _dotted_name(alias.name)
+                        local = alias.asname.name if alias.asname is not None else alias.name
+                        if isinstance(local, cst.Name):
+                            bound[local.value] = f"{source}.{original}"
+                elif isinstance(small, cst.Import):
+                    for alias in small.names:
+                        if alias.asname is not None and isinstance(alias.asname.name, cst.Name):
+                            bound[alias.asname.name.value] = f"{_dotted_name(alias.name)} as"
+                        else:
+                            top = _dotted_name(alias.name).split(".", 1)[0]
+                            bound[top] = top
+                elif isinstance(small, (cst.Assign, cst.AnnAssign)):
+                    targets = (
+                        [t.target for t in small.targets]
+                        if isinstance(small, cst.Assign)
+                        else [small.target]
+                    )
+                    for target in targets:
+                        if isinstance(target, cst.Name):
+                            bound[target.value] = None
+        return bound
+
+    def _ensure_template_import(self, module: cst.Module, package: str, name: str) -> cst.Module:
+        """`from <package> import <name>` in `module`, for a copied template,
+        refused when the file binds `name` to something else.
+
+        The copied class says `name`, so an import of it under another
+        spelling (`from wfpy import Port as P`) does not do: the plain name
+        is added beside it (`plain`)."""
+        bound = self._top_level_bindings(module)
+        if name in bound and bound[name] != f"{package}.{name}":
+            raise RewriteError(
+                message=(
+                    f"The template needs '{name}' from {package}, and this file binds "
+                    f"'{name}' to something else"
+                ),
+                diagnostic={"code": "template_import_conflict", "name": name, "module": package},
+            )
+        return self._ensure_import(module, package, [name], plain=True)
+
+    def _ensure_module_import(self, module: cst.Module, dotted: str) -> cst.Module:
+        """`import <dotted>` in `module`, unless it is there already."""
+        top = dotted.split(".", 1)[0]
+        bound = self._top_level_bindings(module)
+        if top in bound and bound[top] != top:
+            raise RewriteError(
+                message=(
+                    f"The template needs the module '{top}', and this file binds "
+                    f"'{top}' to something else"
+                ),
+                diagnostic={"code": "template_import_conflict", "name": top, "module": dotted},
+            )
+        for statement in module.body:
+            if not isinstance(statement, cst.SimpleStatementLine):
+                continue
+            for small in statement.body:
+                if isinstance(small, cst.Import) and any(
+                    alias.asname is None and _dotted_name(alias.name) == dotted
+                    for alias in small.names
+                ):
+                    return module
+        package_expr = cst.parse_expression(dotted)
+        assert isinstance(package_expr, (cst.Name, cst.Attribute))
+        new_import = cst.SimpleStatementLine([cst.Import(names=[cst.ImportAlias(name=package_expr)])])
+        return module.with_changes(body=self._placed_import(list(module.body), new_import, dotted))
 
     def create_workflow_type(self, *, name: str) -> None:
         self._ensure_identifier(name)
@@ -3926,7 +4128,9 @@ class RewriteEngine:
     def _ensure_any_import(self, module: cst.Module) -> cst.Module:
         return self._ensure_import(module, "typing", ["Any"])
 
-    def _ensure_import(self, module: cst.Module, package: str, names: list[str]) -> cst.Module:
+    def _ensure_import(
+        self, module: cst.Module, package: str, names: list[str], *, plain: bool = False
+    ) -> cst.Module:
         """Make sure `from <package> import <names>` covers every name.
 
         Generated code has to be code that RUNS. A created task carries a
@@ -3943,7 +4147,9 @@ class RewriteEngine:
         A star import already covers everything, and an aliased import
         (`from wfpy import task as t`) is left alone: the name is in scope under
         another spelling, and adding the plain one would be redundant at best
-        and shadowing at worst.
+        and shadowing at worst. With `plain`, the caller writes the bare name
+        into the file, so an alias does not cover it and the bare name is
+        added beside it (`from wfpy import Port, Port as P`).
         """
         wanted = [name for name in names if name]
         if not wanted:
@@ -3967,14 +4173,20 @@ class RewriteEngine:
                 present = {
                     alias.name.value
                     for alias in stmt.names
-                    if isinstance(alias, cst.ImportAlias) and isinstance(alias.name, cst.Name)
+                    if isinstance(alias, cst.ImportAlias)
+                    and isinstance(alias.name, cst.Name)
+                    and not (plain and alias.asname is not None)
                 }
                 # An alias covers the name under a different spelling.
-                aliased = {
-                    alias.name.value
-                    for alias in stmt.names
-                    if isinstance(alias, cst.ImportAlias) and alias.asname is not None
-                }
+                aliased = (
+                    set()
+                    if plain
+                    else {
+                        alias.name.value
+                        for alias in stmt.names
+                        if isinstance(alias, cst.ImportAlias) and alias.asname is not None
+                    }
+                )
                 missing = [name for name in wanted if name not in present and name not in aliased]
                 if not missing:
                     return module

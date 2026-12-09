@@ -13,6 +13,33 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- Templates of the classes a node is made from. wfpy ships eleven agent
+  templates in `wfpy/templates/agent/`: Blank agent, Summarizer, Classifier,
+  Extractor, Writer, Critic, Code reviewer, Researcher, Checked generator,
+  Clarifier and Plotter (a PNG plot of the data in its request, drawn with
+  matplotlib, with a check that the file is a real PNG). Each is an `@agent`
+  class on `transport="acp"` with no connector and no model. A template is
+  a module with a docstring (its first line the label, the second the
+  description), imports, and one class with the decorator of its kind,
+  read with libcst and never imported (`wfpy.type_templates`). It is
+  looked for in `.wfpy/templates/<kind>/` at the project root, then in
+  `$XDG_CONFIG_HOME/wfpy/templates/<kind>/`, then in wfpy, and the nearest
+  template of an id (the stem of its file) wins. A file that breaks a rule
+  is listed with its `problem` and cannot be used.
+  - `wfpy templates [file] [--kind agent] [--json]` lists them, nearest
+    first, with the folders searched.
+  - The sidecar answers `listTypeTemplates {kind}` with the same list and
+    with `choices`, the usable ones in the shape of a Dialogram wizard
+    choice (`label`, `description`, `typeName`, `args: {template: <id>}`),
+    the blank first with `args: {}`. It answers for a file that does not
+    parse too. Feature `typeTemplates`.
+  - `createTaskType` takes `template: <id>`: the class of the template,
+    renamed, before the first workflow, with the names it imports folded
+    into the imports of the file. A name the file already defines, or an
+    import the file binds to something else, is refused. A new agent with
+    no template is the nearest blank that can be used, so a workspace
+    `agent/blank.py` sets the default of a team (a connector, a model, a
+    skill), and a blank that breaks a rule does not stop every new agent.
 - A workflow instance's run is looked for in the other checkouts of the
   file's repository, and under the roots `WFPY_RUN_ROOTS` names, when it is
   not where its relative path puts it. A file merged from one git worktree
@@ -127,6 +154,11 @@ and Claude Code a turn as well.
   classes keep `Port[Any]`.
 
 ### Fixed
+- A picture, or any other binary file, on a `File` output port of an agent
+  no longer ends the run. The step that writes the real MCP status into a
+  generated file read every output file as text, and a file that is not UTF-8
+  raised. Such a file carries no comment line to stamp and is now left as it
+  is. The Plotter template hits this on every run.
 - An `acp` agent keeps its conversation when its connector cannot resume a
   session. From its second firing a stateful agent names the session of its
   last one, and the history was then left out of the prompt. A connector

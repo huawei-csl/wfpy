@@ -591,6 +591,37 @@ def cmd_skills(args: argparse.Namespace) -> None:
     print(f"\nworking directory: {lookup['cwd']}  repository: {repository}")
 
 
+def cmd_templates(args: argparse.Namespace) -> None:
+    """Execute the 'templates' sub-command: the templates a class of a kind
+    can be made from, for a workflow file (`wfpy.type_templates`), nearest first.
+    The files are read, not imported, and the workflow file is not loaded."""
+    import json as _json
+
+    from wfpy.rewrite import TASK_TYPE_KINDS
+    from wfpy.type_templates import lookup
+
+    if args.kind not in TASK_TYPE_KINDS:
+        print(f"Error: --kind is one of {', '.join(TASK_TYPE_KINDS)}", file=sys.stderr)
+        sys.exit(2)
+    where = args.file if args.file is not None else Path.cwd()
+    found = lookup(args.kind, where)
+    if args.json:
+        print(_json.dumps(found, indent=1))
+        return
+    print(f"{'template':<20} {'class':<16} {'folder':<10} label")
+    for template in found["templates"]:
+        problem = f"  (cannot be used: {template['problem']})" if template["problem"] else ""
+        shadows = f"  (hides {', '.join(template['shadows'])})" if template["shadows"] else ""
+        print(
+            f"{template['id']:<20} {template['className'] or '-':<16} {template['folder']:<10} "
+            f"{template['label']}{shadows}{problem}"
+        )
+    print()
+    for root in found["roots"]:
+        missing = "" if root["exists"] else "  (none)"
+        print(f"{root['folder']:<10} {root['path']}{missing}")
+
+
 def cmd_plan(args: argparse.Namespace) -> None:
     """Execute the 'plan' sub-command — export plan JSON."""
     from wfpy.runner import build_plan, export_plan_json, _build_workflow_graph
@@ -1053,6 +1084,30 @@ def main() -> None:
         "--force", action="store_true", help="With install: replace a link that points elsewhere"
     )
     skills_parser.set_defaults(func=cmd_skills)
+
+    # ── templates ──
+    templates_parser = subparsers.add_parser(
+        "templates",
+        help="List the templates a new class of a kind can be made from: the workspace's, "
+        "the user's and wfpy's own, nearest first",
+        description="The templates a new class of a kind is made from, for a workflow file: "
+        ".wfpy/templates/<kind>/ at the project root, $XDG_CONFIG_HOME/wfpy/templates/<kind>/, "
+        "then those wfpy ships. The nearest template of a name wins. The files are read, "
+        "not imported.",
+    )
+    templates_parser.add_argument(
+        "file",
+        nargs="?",
+        default=None,
+        help="A workflow file, or any path in its project (default: the current directory)",
+    )
+    templates_parser.add_argument(
+        "--kind", default="agent", help="The decorator of the class: agent (default), task, ..."
+    )
+    templates_parser.add_argument(
+        "--json", action="store_true", help="One JSON object instead of a table"
+    )
+    templates_parser.set_defaults(func=cmd_templates)
 
     args = parser.parse_args()
     args.func(args)

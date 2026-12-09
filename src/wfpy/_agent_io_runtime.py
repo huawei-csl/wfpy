@@ -1004,6 +1004,10 @@ def _stamp_agent_file_output_provenance(
         text = file_path.read_text()
     except OSError:
         return
+    except UnicodeDecodeError:
+        # A File port can hold a picture or any other binary file, which
+        # carries no comment line to stamp.
+        return
     if marker not in text:
         return
 

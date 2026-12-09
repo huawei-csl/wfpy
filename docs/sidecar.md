@@ -253,6 +253,34 @@ Response shape includes:
 }
 ```
 
+### Create a class from a template
+
+```json
+{ "op": "wfpy.listTypeTemplates", "args": {"kind": "agent"} }
+{ "op": "wfpy.createTaskType", "args": {"kind": "agent", "name": "Plotter", "template": "plotter"} }
+```
+
+`listTypeTemplates` answers the templates a class of `kind` (default
+`agent`) can be made from, as `wfpy templates <file> --kind <kind> --json`
+lists them: `roots`, the folders searched nearest first (the workspace's
+`.wfpy/templates/<kind>/`, the user's `$XDG_CONFIG_HOME/wfpy/templates/<kind>/`,
+wfpy's own), and `templates`, each with its `id`, `label`, `className`,
+`description`, `folder`, `path`, the folders it hides (`shadows`) and its
+`problem`, if any. `choices` holds the usable ones as an IDE offers them:
+
+```json
+{"label": "Plotter", "description": "Draws a plot ...", "typeName": "Plotter", "args": {"template": "plotter"}}
+```
+
+The blank comes first, with `args: {}`. `createTaskType` with `template`
+copies the class of the template, renamed `name`, before the first workflow,
+and folds the names it imports into the imports of the file. A name the file
+already defines, or that the template itself imports, is refused
+(`name_taken`), as is an import the file binds to something else
+(`template_import_conflict`). With no template, an agent is the nearest
+blank that can be used. The query is answered for a file that does not parse
+too. Feature `typeTemplates`.
+
 ### Connect ports
 
 Use either `from_expr` / `to_expr` or structured `from_port` / `to_port`:
