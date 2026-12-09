@@ -154,6 +154,29 @@ and Claude Code a turn as well.
   classes keep `Port[Any]`.
 
 ### Fixed
+- An `acp` agent whose model gives no answer says which model it was and
+  why. OpenCode 2.4 retries a model it cannot reach for about a minute, then
+  fails the prompt (`ECONNREFUSED: Unable to connect`). The firing then fell
+  back to the OpenCode CLI, which called the same model, and said only
+  "OpenCode CLI invocation failed: exit code 1"; the log said "Error during
+  stuck detection". It now fails without the CLI, with the model of the
+  session and the reason the agent gave. An agent that names no model
+  (none of the agent templates does) is told that it ran on the default
+  model of the ACP agent's own configuration, and where a model can be
+  named: on the agent, or on a connector the agent or the run names (a
+  connector's `model` applies only then; the IDE names `opencode` by
+  default, `wfpy run` names none). Each error OpenCode retries after is
+  logged as a warning when it comes, and `acpSessionModel` in the response
+  of `--agent-debug` names the model. Another ACP failure still falls back
+  to the CLI, and when the CLI fails too, its error says what ACP failed
+  with. A turn that fails now ends for the run's observers
+  (`agent.message.end`, stop reason `error`), as one that answers does.
+- An `acp` agent runs in the environment of the run, as the agent of a CLI
+  transport does, with the workflow's `@config` env and then the `env` of
+  its connector on top. The ACP SDK kept only `HOME`, `LOGNAME`, `PATH`,
+  `SHELL`, `TERM` and `USER` of it: a provider's API key in the
+  environment, `XDG_CONFIG_HOME` (where OpenCode reads its configuration),
+  a proxy or `OLLAMA_HOST` reached neither the agent nor the tools it ran.
 - A picture, or any other binary file, on a `File` output port of an agent
   no longer ends the run. The step that writes the real MCP status into a
   generated file read every output file as text, and a file that is not UTF-8

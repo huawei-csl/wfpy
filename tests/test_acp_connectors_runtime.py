@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import asyncio
+import os
 import types
 
 import pytest
@@ -205,11 +206,15 @@ class TestTheTransportHandsThemOn:
             return {"stop_reason": "end_turn", "text": '{"outputs": {"Out": "ok"}}', "session_id": "s", "applied": {}}
 
         monkeypatch.setattr(acp_client, "invoke_opencode_acp", fake_invoke)
+        monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
+        monkeypatch.setenv("A", "the run's")
         rt._invoke_agent_opencode_acp(spec(connector="claude"), "payload", False, effective_prompt="p",
                                       plan_options={}, output_ports={"Out": types.SimpleNamespace(port_type=str, ext="")})
         assert seen["agent_argv"] == ["claude-agent-acp"]
         assert seen["model"] == "sonnet" and seen["mode"] == "plan"      # the connector's: the agent names no model
-        assert seen["env"] == {"A": "1"}                                   # no OPENCODE_CONFIG_CONTENT for a non-opencode agent
+        assert seen["env"]["A"] == "1"                     # the connector's env over the run's
+        assert seen["env"]["PATH"] == os.environ["PATH"]   # the run's environment
+        assert "OPENCODE_CONFIG_CONTENT" not in seen["env"]  # not for a non-opencode agent
 
     def test_the_agents_own_model_and_mode_win(self, monkeypatch, connectors):
         import wfpy.acp_client as acp_client

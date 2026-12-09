@@ -108,6 +108,10 @@ class SimpleClient:
         # session's history as updates then: an earlier firing's text and
         # tool calls, which are not this firing's to show.
         self.replaying = False
+        # The errors the agent said it retries its model request after
+        # (OpenCode's `opencode/retry`), each logged once as a warning: the
+        # agent goes on retrying for a minute or more before the turn fails.
+        self._retry_errors: set[str] = set()
 
     def _tool_call(self, update: Any) -> dict[str, Any]:
         """The observer's fields of a tool call or of an update of one.
@@ -129,6 +133,30 @@ class SimpleClient:
                 known[key] = str(value)
         return _tool_call_fields(update, self._tool_names.get(key),
                                  self._tool_titles.get(key), self._tool_kinds.get(key))
+
+    def _log_retry(self, update: Any) -> None:
+        """Log a model request the agent retries. OpenCode says so in the
+        `_meta` of a `session_info_update`: `opencode/retry` is the attempt
+        and the error it follows, and `null` once the attempt is made. It
+        retries for a minute or more before it fails the turn, and that error
+        is the first sign of a model that cannot be reached. Each error is a
+        warning once; its later attempts are info. A retry that names no
+        error is not logged."""
+        meta = getattr(update, "field_meta", None) or {}
+        retry = meta.get("opencode/retry") if isinstance(meta, dict) else None
+        if not isinstance(retry, dict):
+            return
+        error = retry.get("error")
+        message = str((error.get("message") if isinstance(error, dict) else error) or "").strip()
+        if not message:
+            return
+        attempt = retry.get("attempt", "?")
+        text = f"The agent retries its model request (attempt {attempt}): {message}"
+        if message in self._retry_errors:
+            logger.info(text)
+        else:
+            self._retry_errors.add(message)
+            logger.warning(text)
 
     def _emit(self, event: dict[str, Any]) -> None:
         if self.on_event is None:
@@ -186,7 +214,9 @@ class SimpleClient:
         elif hasattr(update, 'sessionUpdate') and update.sessionUpdate == 'tool_call_update':
             logger.info("Tool call update")
             self._emit({"type": "agent.tool_call_update", **self._tool_call(update)})
-        
+        elif hasattr(update, 'sessionUpdate') and update.sessionUpdate == 'session_info_update':
+            self._log_retry(update)
+
         await self.events.put(event)
         
     async def request_permission(self, options, session_id: str, tool_call, **kwargs):
@@ -369,6 +399,51 @@ def _choose(choices: list[Any], wanted: str) -> Any:
     return (next((c for c in choices if str(getattr(c, "value", "")).lower() == key), None)
             or next((c for c in choices if str(getattr(c, "name", "")).lower() == key), None))
 
+
+def _current_model(response: Any) -> Optional[str]:
+    """The model a session is on: the current value of the `model` config
+    option of a new_session or load_session response, None when the agent
+    offers no such option. Without a model named, it is the default of the
+    agent's own configuration."""
+    options = (getattr(response, "config_options", None)
+               or getattr(response, "configOptions", None) or [])
+    option = _session_option(options, "model")
+    if option is None:
+        return None
+    value = getattr(option, "current_value", None) or getattr(option, "currentValue", None)
+    return str(value) if value else None
+
+
+class ACPTurnError(RuntimeError):
+    """A turn the agent ended with an error.
+
+    `reason` is the agent's message; `model` the model the session was on,
+    when the agent said; `error_name` what the agent calls the error, the
+    `errorName` of its data, when it said. OpenCode names an error of the
+    model's provider `provider.*`: `provider.transport` for a model whose
+    server cannot be reached (`ECONNREFUSED`)."""
+
+    def __init__(self, reason: str, *, model: Optional[str] = None,
+                 error_name: Optional[str] = None):
+        super().__init__(f"{reason} (model {model})" if model else reason)
+        self.reason = reason
+        self.model = model
+        self.error_name = error_name
+
+    @property
+    def model_failed(self) -> bool:
+        """Whether the agent says its model gave no answer: the provider
+        failed, not the protocol or the agent."""
+        return str(self.error_name or "").startswith("provider.")
+
+
+def _turn_error(exc: Exception, model: Optional[str]) -> ACPTurnError:
+    """The error of a failed `session/prompt`, with the session's model and
+    the agent's name for the error."""
+    data = getattr(exc, "data", None)
+    name = data.get("errorName") if isinstance(data, dict) else None
+    return ACPTurnError(str(exc), model=model, error_name=str(name) if name else None)
+
 class ACPClient:
     """
     Async client for communicating with opencode via ACP protocol.
@@ -394,6 +469,9 @@ class ACPClient:
         # The last new_session / load_session response: what the agent offers
         # (modes, config options) for `configure_session`.
         self.last_session_response: Any = None
+        # The model the session is on, when the agent says: what a failed
+        # turn names (`ACPTurnError`).
+        self.session_model: Optional[str] = None
         self.client: Optional[SimpleClient] = None
         self.connection: Optional[ClientSideConnection] = None
         self.process = None
@@ -470,8 +548,10 @@ class ACPClient:
         
         response = await self.connection.new_session(cwd=cwd, mcp_servers=_mcp_servers(mcp_servers))
         self.last_session_response = response
+        self.session_model = _current_model(response)
         session_id = response.session_id
-        logger.info(f"Session created: {session_id}")
+        logger.info(f"Session created: {session_id}"
+                    + (f" (model {self.session_model})" if self.session_model else ""))
         
         return session_id
         
@@ -494,7 +574,9 @@ class ACPClient:
         finally:
             self.client.replaying = False
         self.client.response_text = ""
-        logger.info(f"Session loaded: {session_id}")
+        self.session_model = _current_model(self.last_session_response)
+        logger.info(f"Session loaded: {session_id}"
+                    + (f" (model {self.session_model})" if self.session_model else ""))
 
     async def configure_session(self, session_id: str, response: Any,
                                 model: str | None = None, mode: str | None = None,
@@ -534,6 +616,7 @@ class ACPClient:
                                    f"{[getattr(c, 'value', None) for c in choices]}")
                 else:
                     applied["model"], options = await self._set_option(session_id, option, chosen, options)
+                    self.session_model = applied["model"]
                     logger.info(f"Session model set to {applied['model']}")
         if mode:
             available = [str(getattr(m, "id", "")) for m in (getattr(modes, "available_modes", None) or [])]
@@ -737,10 +820,12 @@ async def run_with_stuck_detection(
         )
         
         if prompt_task.done():
-            # The turn ended. The monitor is stopped whatever it ended with:
-            # a budget that ran out in the same instant is not a stuck turn.
-            logger.info("Prompt completed successfully")
+            # The turn ended, with an answer or with the agent's error. The
+            # monitor is stopped whatever it ended with: a budget that ran
+            # out in the same instant is not a stuck turn.
             await _stop_tasks(event_task)
+            if not prompt_task.cancelled() and prompt_task.exception() is None:
+                logger.info("Prompt completed successfully")
             return prompt_task.result()
             
         # The monitor ended. Its exception is read here, or asyncio reports
@@ -793,7 +878,8 @@ async def run_with_stuck_detection(
             await _stop_tasks(prompt_task, event_task, *telling)
         raise
     except Exception as e:
-        logger.error(f"Error during stuck detection: {e}")
+        # The turn's own error (the agent failed the prompt) or the monitor's.
+        logger.error(f"The ACP turn failed: {e}")
         # Shut both tasks down and read what each ended with, so that the
         # error above is the one the caller gets and asyncio has no exception
         # left to report as never retrieved.
@@ -977,14 +1063,19 @@ async def invoke_opencode_acp(
             prompt = fresh_session_prompt
         applied = await client.configure_session(session_id, client.last_session_response,
                                                  model=model, mode=mode, effort=effort)
-        # Run with stuck detection
-        response = await run_with_stuck_detection(
-            client=client,
-            session_id=session_id,
-            prompt=prompt,
-            stuck_timeout=stuck_timeout,
-            max_retries=max_retries,
-        )
+        # Run with stuck detection. An error the agent answers the prompt
+        # with names the session's model: without one named, it is the
+        # default of the agent's own configuration, which the caller never saw.
+        try:
+            response = await run_with_stuck_detection(
+                client=client,
+                session_id=session_id,
+                prompt=prompt,
+                stuck_timeout=stuck_timeout,
+                max_retries=max_retries,
+            )
+        except acp.RequestError as exc:
+            raise _turn_error(exc, getattr(client, "session_model", None)) from exc
         
         logger.info("ACP invocation completed successfully")
         
