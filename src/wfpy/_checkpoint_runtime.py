@@ -27,12 +27,15 @@ import enum
 import hashlib
 import importlib
 import json
+import logging
 import pickle
 import uuid
 from pathlib import Path
 from typing import Any
 
 from wfpy.types import File, Resource
+
+logger = logging.getLogger("wfpy")
 
 CHECKPOINT = "run.wf-checkpoint.json"
 VERSION = 1
@@ -360,7 +363,9 @@ def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
 
     An agent's conversation comes back as :func:`resumes_conversation` says.
     A stateful agent that may not take it back starts a new one. An agent that
-    is not stateful gets its history back, to be shown, and no session.
+    is not stateful gets its history back, to be shown, and no session. An
+    entry that carries neither leaves the actor as it is, so a conversation
+    `--resume-chat-from` put there before this stays.
     """
     for field, value in (entry.get("state") or {}).items():
         setattr(actor.instance, field, decode(value))
@@ -373,13 +378,28 @@ def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
         if "agentCliSessionIds" in entry:
             actor.agent_cli_session_ids = dict(entry["agentCliSessionIds"])
         return
-    from wfpy._agent_io_runtime import trim_chat_history
+    if "chatHistory" not in entry and "agentCliSessionIds" not in entry:
+        return
+    from wfpy._agent_io_runtime import bound_chat_history, trim_chat_history
 
     history = decode(entry["chatHistory"]) if "chatHistory" in entry else []
     sessions = dict(entry.get("agentCliSessionIds") or {})
     if not spec.stateful:
-        sessions = {}
-    elif not resumes_conversation(actor, entry):
+        actor.chat_history = bound_chat_history(history, spec.context_budget)
+        actor.agent_cli_session_ids = {}
+        return
+    if not resumes_conversation(actor, entry):
+        if history:
+            # Said, and not only dropped: a state written before the rule names
+            # no owner, and a renamed class is another agent.
+            logger.warning(
+                "%s: the saved conversation is not this agent's (recorded stateful=%s "
+                "for %s, now stateful=True for %s): it starts afresh",
+                actor.name,
+                entry.get("stateful"),
+                entry.get("entityName"),
+                type(actor.instance).__name__,
+            )
         history, sessions = [], {}
     actor.chat_history = trim_chat_history(history, spec.context_budget)
     actor.agent_cli_session_ids = sessions

@@ -235,9 +235,9 @@ class TestTheHistoryOfASessionNotLoaded:
 FAKE_AGENT = Path(__file__).resolve().parent / "fake_acp_agent.py"
 
 
-def _two_firings(tmp_path, load: str, **agent_kw) -> list[dict]:
+def _two_firings(tmp_path, load: str, payload: str = "", **agent_kw) -> list[dict]:
     """Two firings of one agent over the fake connector of `fake_acp_agent.py`;
-    what the connector was sent, in order."""
+    what the connector was sent, in order. *payload* pads each item."""
     from wfpy import Port, action, agent, connect, guard, run, task, workflow
 
     @task
@@ -251,7 +251,7 @@ def _two_firings(tmp_path, load: str, **agent_kw) -> list[dict]:
         @guard(lambda self: self._sent < 2)
         def emit(self) -> str:
             self._sent += 1
-            return f"item {self._sent}"
+            return f"item {self._sent}{payload}"
 
     @agent(prompt="Answer.", transport="acp", **agent_kw)
     class Writer:
@@ -295,3 +295,14 @@ class TestAConnectorThatCannotLoadTheSession:
         assert second["session"] != first["session"]
         assert "Conversation history:" not in second["prompt"]
         assert "reply 1" not in second["prompt"]
+
+    def test_a_payload_larger_than_a_command_line_keeps_the_conversation(self, tmp_path):
+        """An ACP prompt is in the body of a request, not on a command line:
+        the cap that keeps a CLI prompt runnable does not apply, and a large
+        payload no longer silently costs the agent its conversation."""
+        from wfpy._invoke_runtime import CLI_AGENT_PROMPT_MAX_CHARS
+
+        first, second = _two_firings(tmp_path, "", payload=" " * CLI_AGENT_PROMPT_MAX_CHARS)
+        assert len(second["prompt"]) > CLI_AGENT_PROMPT_MAX_CHARS
+        history = second["prompt"].split("Conversation history:", 1)[1]
+        assert "item 1" in history and "reply 1" in history

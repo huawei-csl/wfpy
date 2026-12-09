@@ -29,8 +29,9 @@ from acp.schema import (
     TextContentBlock,
 )
 
-LOG = Path(sys.argv[1])
-LOAD = sys.argv[2] if len(sys.argv) > 2 else ""
+# Set from the command line in `main`, so that importing this file is safe.
+LOG = Path()
+LOAD = ""
 
 
 class FakeAgent:
@@ -67,5 +68,12 @@ class FakeAgent:
         return PromptResponse(stop_reason="end_turn")
 
 
-if __name__ == "__main__":
+def main() -> None:
+    global LOG, LOAD
+    LOG = Path(sys.argv[1])
+    LOAD = sys.argv[2] if len(sys.argv) > 2 else ""
     asyncio.run(run_agent(FakeAgent()))
+
+
+if __name__ == "__main__":
+    main()

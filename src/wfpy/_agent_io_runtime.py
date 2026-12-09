@@ -43,6 +43,20 @@ def trim_chat_history(history: list[ChatMessage], budget: int) -> list[ChatMessa
     return history
 
 
+def bound_chat_history(history: list[ChatMessage], budget: int) -> list[ChatMessage]:
+    """Keep at most *budget* messages of a history that is only shown, the
+    newest kept. Mutates *history* in-place.
+
+    :func:`trim_chat_history` also drops a leading message that is not the
+    user's, which keeps the start of a request whole. This history is never
+    sent, and a budget smaller than one exchange would leave nothing of it.
+    """
+
+    if budget > 0 and len(history) > budget:
+        del history[: len(history) - budget]
+    return history
+
+
 def _build_summarization_payload(messages: list[ChatMessage]) -> str:
     """Render messages into a text block suitable for summarization."""
 
@@ -201,7 +215,22 @@ def restore_chat_histories(
         if actor.kind != "agent":
             continue
         entry = entries.get(actor.name)
-        if entry is None or not resumes_conversation(actor, entry):
+        if entry is None:
+            continue
+        if not resumes_conversation(actor, entry):
+            # Said, and not only counted: a record written before the rule
+            # names no owner, and a renamed class is another agent.
+            if entry.get("chatHistory"):
+                logger.warning(
+                    "--resume-chat-from: the conversation of '%s' in the run record is "
+                    "not this agent's (recorded stateful=%s for %s, now stateful=%s for "
+                    "%s): it starts afresh",
+                    actor.name,
+                    entry.get("stateful"),
+                    entry.get("entityName"),
+                    bool(actor.meta.agent_spec and actor.meta.agent_spec.stateful),
+                    type(actor.instance).__name__,
+                )
             continue
         meta = actor.meta
         prior = entry.get("chatHistory")

@@ -156,6 +156,25 @@ class TestTheRuleOfAResume:
         assert actor.chat_history == []
         assert actor.agent_cli_session_ids == {}
 
+    def test_a_conversation_that_is_not_its_own_is_said_to_be_dropped(
+        self, make_agent_actor, caplog
+    ):
+        actor = self.actor(make_agent_actor, stateful=True)
+        with caplog.at_level("WARNING", logger="wfpy"):
+            restore_actor_state(actor, self.saved(entityName="Another"))
+        assert "not this agent's" in caplog.text
+        assert "Another" in caplog.text
+
+    def test_an_entry_with_no_conversation_leaves_the_agent_as_it_is(self, make_agent_actor):
+        """`--resume-chat-from` runs before the checkpoint restore, and the
+        checkpoint holds an entry for every actor, fired or not."""
+        actor = self.actor(make_agent_actor, stateful=True)
+        actor.chat_history = [{"role": "user", "content": "from the record"}]
+        actor.agent_cli_session_ids = {"opencode": "s-record"}
+        restore_actor_state(actor, {"state": {}})
+        assert actor.chat_history == [{"role": "user", "content": "from the record"}]
+        assert actor.agent_cli_session_ids == {"opencode": "s-record"}
+
     def test_an_agent_that_is_not_stateful_gets_its_history_to_show(self, make_agent_actor):
         actor = self.actor(make_agent_actor, stateful=False)
         restore_actor_state(actor, self.saved())

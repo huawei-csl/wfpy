@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from wfpy.runner import _AgentContextWriter, _plan_has_agents, _record_agent_chat_history
 from wfpy._agent_request_runtime import _sanitize_prior_history_for_request
 
@@ -39,9 +41,14 @@ def test_non_stateful_agents_still_record_visible_chat_history():
     assert actor.chat_history[1]["thinking"] == "checked constraints"
 
 
-def test_non_stateful_agents_keep_their_context_budget_of_it():
+@pytest.mark.parametrize(("budget", "kept"), [(2, ["three", "THREE"]), (1, ["THREE"])])
+def test_non_stateful_agents_keep_their_context_budget_of_it(budget, kept):
+    """A budget too small for a whole exchange still keeps the newest message:
+    this history is shown, never sent, so no request starts with it."""
     actor = SimpleNamespace(name="classifier", chat_history=[])
-    agent_spec = SimpleNamespace(stateful=False, truncation_strategy="sliding", context_budget=2)
+    agent_spec = SimpleNamespace(
+        stateful=False, truncation_strategy="sliding", context_budget=budget
+    )
 
     for item in ("one", "two", "three"):
         _record_agent_chat_history(
@@ -51,7 +58,7 @@ def test_non_stateful_agents_keep_their_context_budget_of_it():
             verbose=False,
         )
 
-    assert [msg["content"] for msg in actor.chat_history] == ["three", "THREE"]
+    assert [msg["content"] for msg in actor.chat_history] == kept
 
 
 def test_prior_history_sanitization_drops_non_request_metadata():
