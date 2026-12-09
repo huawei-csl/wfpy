@@ -6,7 +6,7 @@ from wfpy import Port, agent
 
 @agent(
     prompt=(
-        "Write what the request in inputs.In asks for. When the request also "
+        "Write what the request given as In asks for. When the request also "
         "holds a draft and feedback on it, revise that draft: fix what the "
         "feedback names and keep everything the brief asks for. Reply with the "
         "text only."

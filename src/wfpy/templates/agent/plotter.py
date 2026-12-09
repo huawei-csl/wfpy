@@ -8,7 +8,7 @@ from wfpy import File, Port, agent
 
 @agent(
     prompt=(
-        "inputs.In holds data and says what to show of it. The data is written "
+        "In holds data and says what to show of it. The data is written "
         "in it (CSV, JSON or a table) or it is the path of a data file: then "
         "read that file. Write a short Python script that draws the plot with "
         'matplotlib on the Agg backend (matplotlib.use("Agg")): a title, '

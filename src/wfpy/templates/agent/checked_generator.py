@@ -8,7 +8,7 @@ from wfpy import File, Port, agent
 
 @agent(
     prompt=(
-        "Write the Python module that the spec in inputs.In describes. Give the "
+        "Write the Python module that the spec given as In describes. Give the "
         "whole file as the value of Code, with no fences and no prose."
     ),
     transport="acp",

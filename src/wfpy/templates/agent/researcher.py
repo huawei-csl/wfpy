@@ -6,7 +6,7 @@ from wfpy import File, Port, agent
 
 @agent(
     prompt=(
-        "Answer the question in inputs.In. Use your tools to find sources: the "
+        "Answer the question given as In. Use your tools to find sources: the "
         "web, the files of the project and the MCP servers you have. Write a "
         "Markdown report: the answer first, then the evidence, each claim with "
         "its source (a URL or a file path). Say what you could not find."

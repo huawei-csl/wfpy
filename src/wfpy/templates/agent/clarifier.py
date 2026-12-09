@@ -6,7 +6,7 @@ from wfpy import Port, agent
 
 @agent(
     prompt=(
-        "inputs.In is a rough request. Find what it leaves open that only the "
+        "In is a rough request. Find what it leaves open that only the "
         "user can decide: the audience, the scope, the format, a deadline. Ask "
         "about each with the ask_user tool, one short question at a time, with "
         "choices when the answer is one of a few. Ask at most three questions; "

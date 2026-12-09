@@ -3963,15 +3963,30 @@ class RewriteEngine:
         """Copy the class of a template of `kind` in as `name`: the one named
         `template`, else the blank. False when no template is named and there
         is no blank to copy (a wfpy installed without its templates), for the
-        class to be written as before."""
-        from wfpy.type_templates import BLANK, TemplateError, find_template, parse_template
+        class to be written as before. A blank that breaks a rule is passed
+        over for the next folder's, so one broken file does not stop every
+        new class of a kind."""
+        from wfpy.type_templates import (
+            TemplateError,
+            find_template,
+            find_usable_blank,
+            parse_template,
+        )
 
         try:
-            found = find_template(kind, template or BLANK, self.file_path)
+            if template is None:
+                blank = find_usable_blank(kind, self.file_path)
+                if blank is None:
+                    return False
+                found = blank
+            else:
+                found = find_template(kind, template, self.file_path)
             cls, imports, _lines = parse_template(found.path.read_text(encoding="utf-8"), kind)
-        except TemplateError as exc:
-            if template is None and exc.code == "template_not_found":
+        except (TemplateError, OSError) as exc:
+            if template is None:
                 return False
+            if isinstance(exc, OSError):
+                raise
             raise RewriteError(message=str(exc), diagnostic={"code": exc.code, **exc.details}) from None
         if name in self._top_level_bindings(self.module):
             raise RewriteError(
@@ -3984,8 +3999,20 @@ class RewriteEngine:
             # Two blank lines around a top-level definition.
             leading_lines=[cst.EmptyLine(), cst.EmptyLine(), *comments],
         )
-        updated = self._with_type_definition(class_def)
         used = _names_used(class_def)
+        # A name the copied class needs from a module cannot be the name of
+        # the class: the class would shadow the import it is written with.
+        for imported in imports:
+            bound_as = imported.name or imported.module.split(".", 1)[0]
+            if bound_as == name and bound_as in used:
+                raise RewriteError(
+                    message=(
+                        f"'{name}' is the name this template needs from "
+                        f"{imported.module}, so the class cannot be called that"
+                    ),
+                    diagnostic={"code": "name_taken", "name": name, "module": imported.module},
+                )
+        updated = self._with_type_definition(class_def)
         for imported in imports:
             if imported.name is None:
                 if imported.module.split(".", 1)[0] in used:
@@ -4036,7 +4063,11 @@ class RewriteEngine:
 
     def _ensure_template_import(self, module: cst.Module, package: str, name: str) -> cst.Module:
         """`from <package> import <name>` in `module`, for a copied template,
-        refused when the file binds `name` to something else."""
+        refused when the file binds `name` to something else.
+
+        The copied class says `name`, so an import of it under another
+        spelling (`from wfpy import Port as P`) does not do: the plain name
+        is added beside it (`plain`)."""
         bound = self._top_level_bindings(module)
         if name in bound and bound[name] != f"{package}.{name}":
             raise RewriteError(
@@ -4046,7 +4077,7 @@ class RewriteEngine:
                 ),
                 diagnostic={"code": "template_import_conflict", "name": name, "module": package},
             )
-        return self._ensure_import(module, package, [name])
+        return self._ensure_import(module, package, [name], plain=True)
 
     def _ensure_module_import(self, module: cst.Module, dotted: str) -> cst.Module:
         """`import <dotted>` in `module`, unless it is there already."""
@@ -4094,7 +4125,9 @@ class RewriteEngine:
     def _ensure_any_import(self, module: cst.Module) -> cst.Module:
         return self._ensure_import(module, "typing", ["Any"])
 
-    def _ensure_import(self, module: cst.Module, package: str, names: list[str]) -> cst.Module:
+    def _ensure_import(
+        self, module: cst.Module, package: str, names: list[str], *, plain: bool = False
+    ) -> cst.Module:
         """Make sure `from <package> import <names>` covers every name.
 
         Generated code has to be code that RUNS. A created task carries a
@@ -4111,7 +4144,9 @@ class RewriteEngine:
         A star import already covers everything, and an aliased import
         (`from wfpy import task as t`) is left alone: the name is in scope under
         another spelling, and adding the plain one would be redundant at best
-        and shadowing at worst.
+        and shadowing at worst. With `plain`, the caller writes the bare name
+        into the file, so an alias does not cover it and the bare name is
+        added beside it (`from wfpy import Port, Port as P`).
         """
         wanted = [name for name in names if name]
         if not wanted:
@@ -4135,14 +4170,20 @@ class RewriteEngine:
                 present = {
                     alias.name.value
                     for alias in stmt.names
-                    if isinstance(alias, cst.ImportAlias) and isinstance(alias.name, cst.Name)
+                    if isinstance(alias, cst.ImportAlias)
+                    and isinstance(alias.name, cst.Name)
+                    and not (plain and alias.asname is not None)
                 }
                 # An alias covers the name under a different spelling.
-                aliased = {
-                    alias.name.value
-                    for alias in stmt.names
-                    if isinstance(alias, cst.ImportAlias) and alias.asname is not None
-                }
+                aliased = (
+                    set()
+                    if plain
+                    else {
+                        alias.name.value
+                        for alias in stmt.names
+                        if isinstance(alias, cst.ImportAlias) and alias.asname is not None
+                    }
+                )
                 missing = [name for name in wanted if name not in present and name not in aliased]
                 if not missing:
                     return module

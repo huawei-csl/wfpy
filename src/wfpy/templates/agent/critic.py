@@ -6,7 +6,7 @@ from wfpy import Port, agent
 
 @agent(
     prompt=(
-        "inputs.In holds a brief and a text written for it. Reply APPROVED if "
+        "In holds a brief and a text written for it. Reply APPROVED if "
         "the text meets every point of the brief. Otherwise reply with the one "
         "fix it needs most, in one or two sentences."
     ),

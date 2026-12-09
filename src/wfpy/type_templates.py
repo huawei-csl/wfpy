@@ -102,10 +102,10 @@ class Template:
         """The template as an IDE offers it: a choice of the "new" rows of a
         type pick, in the shape of a Dialogram wizard choice. The blank names
         no template, as a `createTaskType` without one makes it."""
-        where = "" if self.folder == "wfpy" else f"{self.folder} · "
+        where = "" if self.folder == "wfpy" else self.folder
         return {
             "label": self.label,
-            "description": f"{where}{self.description}".strip(),
+            "description": " · ".join(part for part in (where, self.description) if part),
             "typeName": self.class_name,
             "args": {} if self.id == BLANK else {"template": self.id},
         }
@@ -310,6 +310,25 @@ def find_template(kind: str, template_id: str, file: str | Path | None = None) -
         template=template_id,
         templates=usable,
     )
+
+
+def find_usable_blank(kind: str, file: str | Path | None = None) -> Template | None:
+    """The nearest blank of `kind` that can be used, None when no folder
+    holds one.
+
+    A blank is the template a class is made from when none is named, so a
+    workspace or user blank that breaks a rule would stop every new class of
+    its kind. It does not: the next folder's blank is used, and the broken
+    one is listed with its `problem` as any other template is.
+    """
+    for root in template_roots(kind, file):
+        path = root.path / f"{BLANK}.py"
+        if not path.is_file():
+            continue
+        template = read_template(path, kind, root.folder)
+        if not template.problem:
+            return template
+    return None
 
 
 def lookup(kind: str, file: str | Path | None = None) -> dict[str, Any]:

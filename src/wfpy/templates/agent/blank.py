@@ -5,7 +5,7 @@ from wfpy import Port, agent
 
 
 @agent(
-    prompt="Do what the request in inputs.In asks. Reply with the result only.",
+    prompt="Do what the request you are given asks.",
     transport="acp",
 )
 class Agent:

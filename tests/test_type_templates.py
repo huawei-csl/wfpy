@@ -104,7 +104,7 @@ def test_each_shipped_template_is_an_acp_agent_with_its_settings(stem: str) -> N
         assert spec.stateful is expected["stateful"]
     # A port of every agent says its direction, and the prompt is one.
     assert meta.input_ports and meta.output_ports
-    assert len(spec.prompt) > 40
+    assert len(spec.prompt) > 30
 
 
 @pytest.mark.parametrize("stem", sorted(SETTINGS))
@@ -338,7 +338,7 @@ def test_a_new_agent_without_a_template_is_the_nearest_blank(tmp_path: Path) -> 
     flow = _project(tmp_path)
     engine = _engine(flow)
     engine.create_task_type(kind="agent", name="Helper")
-    assert 'prompt="Do what the request in inputs.In asks. Reply with the result only."' in engine.module.code
+    assert 'prompt="Do what the request you are given asks."' in engine.module.code
 
     # A workspace blank is the house default.
     _write(
@@ -388,15 +388,53 @@ def test_a_copy_that_would_clash_is_refused(tmp_path: Path, source: str, code: s
     assert raised.value.diagnostic and raised.value.diagnostic["code"] == code
 
 
+def test_a_name_the_template_imports_is_not_free_for_the_class(tmp_path: Path) -> None:
+    # `class File` after `from wfpy import File` shadows the import the copied
+    # class is written with, so the name is refused as any taken one is.
+    flow = _project(tmp_path)
+    with pytest.raises(RewriteError) as raised:
+        _engine(flow).create_task_type(kind="agent", name="File", template="plotter")
+    assert raised.value.diagnostic and raised.value.diagnostic["code"] == "name_taken"
+
+
+def test_a_name_imported_under_an_alias_is_added_plainly(tmp_path: Path) -> None:
+    # The copied class says `Port`, and `Port as P` does not bind it.
+    flow = _project(tmp_path)
+    flow.write_text(
+        '"""A flow."""\nfrom wfpy import Port as P, agent, workflow\n',
+        encoding="utf-8",
+    )
+    engine = _engine(flow)
+    engine.create_task_type(kind="agent", name="Sum", template="summarizer")
+    code = engine.module.code
+    assert "from wfpy import Port as P, Port, agent, workflow" in code
+    namespace: dict[str, Any] = {}
+    exec(compile(code, str(flow), "exec"), namespace)
+    assert namespace["Sum"]._wfpy_meta.input_ports["In"].port_type is str
+
+
 def test_an_unknown_or_broken_template_is_refused(tmp_path: Path) -> None:
     flow = _project(tmp_path)
     with pytest.raises(RewriteError) as raised:
         _engine(flow).create_task_type(kind="agent", name="X", template="nope")
     assert raised.value.diagnostic and raised.value.diagnostic["code"] == "template_not_found"
-    _write(flow.parent / ".wfpy" / "templates" / "agent", "blank", "from wfpy import agent\n")
+    _write(flow.parent / ".wfpy" / "templates" / "agent", "nope2", "from wfpy import agent\n")
     with pytest.raises(RewriteError) as raised:
-        _engine(flow).create_task_type(kind="agent", name="X")
+        _engine(flow).create_task_type(kind="agent", name="X", template="nope2")
     assert raised.value.diagnostic and raised.value.diagnostic["code"] == "template_problem"
+
+
+def test_a_blank_that_breaks_a_rule_does_not_stop_a_new_agent(tmp_path: Path) -> None:
+    # Every new agent of a kind is made from its blank, so a broken one in a
+    # workspace would stop them all. The next folder's blank is used instead,
+    # and the broken file is listed with its problem as any other is.
+    flow = _project(tmp_path)
+    _write(flow.parent / ".wfpy" / "templates" / "agent", "blank", "from wfpy import agent\n")
+    engine = _engine(flow)
+    engine.create_task_type(kind="agent", name="Helper")
+    assert 'prompt="Do what the request you are given asks."' in engine.module.code
+    blank = next(t for t in list_templates("agent", flow) if t.id == "blank")
+    assert blank.folder == "workspace" and blank.problem
 
 
 # ── The sidecar and the CLI ────────────────────────────────────────────
@@ -437,6 +475,18 @@ def test_a_workspace_template_says_where_it_comes_from(tmp_path: Path) -> None:
     choices = _send(flow, "listTypeTemplates", kind="agent").diagnostic["choices"]
     reviewer = next(c for c in choices if c["label"] == "Reviewer")
     assert reviewer["description"] == "workspace · Our checklist."
+
+
+def test_a_template_with_no_description_says_only_where_it_comes_from(tmp_path: Path) -> None:
+    flow = _project(tmp_path)
+    _write(
+        flow.parent / ".wfpy" / "templates" / "agent",
+        "terse",
+        '"""Terse"""\nfrom wfpy import Port, agent\n\n\n@agent(prompt="Do it.", transport="acp")\nclass Terse:\n    class Ports:\n        In = Port[str](direction="in")\n        Out = Port[str](direction="out")\n',
+    )
+    choices = _send(flow, "listTypeTemplates", kind="agent").diagnostic["choices"]
+    terse = next(c for c in choices if c["label"] == "Terse")
+    assert terse["description"] == "workspace"
 
 
 def test_the_templates_are_listed_for_a_file_that_does_not_parse(tmp_path: Path) -> None:

@@ -6,7 +6,7 @@ from wfpy import Port, agent
 
 @agent(
     prompt=(
-        "Classify the text in inputs.In. Answer with exactly one label from "
+        "Classify the text given as In. Answer with exactly one label from "
         "parameters.labels, written as it is there, and nothing else. If no "
         "label fits, answer with the last one."
     ),

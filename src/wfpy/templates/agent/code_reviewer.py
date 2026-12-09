@@ -6,7 +6,7 @@ from wfpy import File, Port, agent
 
 @agent(
     prompt=(
-        "Review the source file in fileInputs.Source. Read the files around it "
+        "Review the source file given as Source. Read the files around it "
         "in the project when you need them, and change none. List the problems "
         "that matter most first: bugs, then risky behaviour, then readability. "
         "For each, give the line, what is wrong and the fix. Write the review "

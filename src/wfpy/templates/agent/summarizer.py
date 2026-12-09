@@ -6,7 +6,7 @@ from wfpy import Port, agent
 
 @agent(
     prompt=(
-        "Summarize the text in inputs.In in at most three sentences. Keep names, "
+        "Summarize the text given as In in at most three sentences. Keep names, "
         "numbers and dates as written. Reply with the summary only."
     ),
     transport="acp",

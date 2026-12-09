@@ -6,7 +6,7 @@ from wfpy import Port, agent
 
 @agent(
     prompt=(
-        "Extract from the text in inputs.In a JSON object with exactly these keys: "
+        "Extract from the text given as In a JSON object with exactly these keys: "
         '"title" (a string), "date" (YYYY-MM-DD) and "people" (a list of names). '
         "Use null for a field the text does not give. Do not guess."
     ),
