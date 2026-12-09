@@ -181,13 +181,15 @@ def _build_cli_prompt_with_tools_mode(
     if cli_tools_mode == "native":
         return base
     if ask_user:
-        from wfpy._ask_user_mcp import TOOL_NAME
+        from wfpy._ask_user_mcp import SERVER_NAME, TOOL_NAME
 
+        # Named with its server too: an agent may list an MCP tool under
+        # both (OpenCode shows `<server>_<tool>`).
         return (
             f"{base}\n\n"
             "Tool policy: wfpy-none. Do not use external tools, shell commands, or MCP, "
-            f"except the {TOOL_NAME} tool: use it to put a question to the user. "
-            "Return only final strict JSON output."
+            f"except the {TOOL_NAME} tool of the {SERVER_NAME} MCP server: use it to put "
+            "a question to the user. Return only final strict JSON output."
         )
     return (
         f"{base}\n\n"

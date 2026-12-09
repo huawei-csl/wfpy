@@ -215,7 +215,7 @@ After generating the output, you MUST validate it before returning.
    - Run ALL validators again
    - Save validation output to a new log file (e.g., `validation_attempt_2.log`)
    - Repeat until ALL validators pass OR you've tried {max_attempts} times
-6. Return the final output (even if validation still fails after {max_attempts} attempts): as the value of each port, the content you checked, or the absolute path of the file you saved it to
+6. Return the final output (even if validation still fails after {max_attempts} attempts): as the value of a File port, the absolute path of the file you saved it to; as the value of any other port, the text you checked itself, never a path
 
 ### Important
 - You MUST run the validators yourself using the bash tool
