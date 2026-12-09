@@ -2296,7 +2296,7 @@ def _step_agent(
                 )
                 repair_prompt = (
                     f"Validation failed with errors:\n{error_summary}\n\n"
-                    f"Please fix the kernel and re-validate. "
+                    f"Please fix the output and re-validate. "
                     f"This is attempt {_val_attempt + 1} of {_max_val_attempts}."
                 )
                 print(

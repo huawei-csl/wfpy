@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 from types import UnionType
@@ -103,24 +104,37 @@ def _max_validator_attempts(spec: AgentSpec) -> int:
     return max_attempts + 1
 
 
+def validation_file_name(port_name: str, port: Any) -> str:
+    """The file an agent saves the output of `port_name` to, to check it.
+
+    Named after the port, with the port's extension (`Code.py`, `Plot.png`),
+    so a check that reads the extension, as a compiler does, gets the right
+    one, and two checked ports never share a file.
+    """
+    ext = getattr(port, "ext", None) or ".txt"
+    return f"{port_name}{ext}"
+
+
 def build_validator_command(
     validator: AgentOutputValidator,
     output_ports: dict[str, Any],
     work_dir: str,
-    kernel_file: str = "kernel.cpp",
+    file_name: str,
     agent_input_paths: dict[str, str] | None = None,
 ) -> str | None:
-    """Build the exact command string for a validator.
-    
-    Returns None for LSP validators (they don't have commands).
+    """The command of a validator, as the shell line an agent runs.
+
+    `{file}` is `file_name` in `work_dir`, the file the agent saves the
+    output to. Returns None for LSP validators (they don't have commands).
     """
+    del output_ports
     if validator.kind == "lsp":
         return None
-    
+
     # Build command args with placeholder substitution
     file_dir = str(Path(work_dir).resolve())
-    file_path = str(Path(work_dir) / kernel_file)
-    
+    file_path = str(Path(file_dir) / file_name)
+
     cmd_args: list[str] = []
     for a in validator.args:
         a = a.replace("{file}", file_path).replace("{file_dir}", file_dir)
@@ -128,9 +142,10 @@ def build_validator_command(
             for input_name, input_path in agent_input_paths.items():
                 a = a.replace(f"{{input_{input_name}}}", input_path)
         cmd_args.append(a)
-    
-    full_cmd = [validator.cmd] + cmd_args
-    return " ".join(full_cmd)
+
+    # Quoted for the shell the agent runs it in: an argument with a space,
+    # or a script given to `python -c`, is one argument there too.
+    return shlex.join([validator.cmd, *cmd_args])
 
 
 def construct_agent_validation_prompt(
@@ -140,62 +155,77 @@ def construct_agent_validation_prompt(
     output_ports: dict[str, Any],
     work_dir: str,
     agent_input_paths: dict[str, str] | None = None,
-    kernel_file: str = "kernel.cpp",
 ) -> str:
     """Construct prompt that tells agent to validate and fix.
-    
+
     This creates an enhanced prompt that instructs the agent to:
-    1. Generate the kernel
+    1. Write each checked output to its own file (`validation_file_name`)
     2. Run validators itself
     3. Fix if validation fails
     4. Repeat until success or max attempts
+
+    Each check is listed with the port it checks and the file it reads, as
+    `_run_agent_output_validators` runs it afterwards: a validator's `ports`,
+    or every File port when it names none.
     """
-    # Build validator commands
-    validator_commands = []
+    checks: list[str] = []
     for validator in validators:
-        cmd = build_validator_command(
-            validator, output_ports, work_dir, kernel_file, agent_input_paths
-        )
-        if cmd:
-            validator_commands.append(cmd)
-    
-    if not validator_commands:
+        if validator.kind == "lsp":
+            continue
+        target_ports = validator.ports or [
+            p for p, pd in output_ports.items() if _is_resource_type(pd.port_type)
+        ]
+        for port_name in target_ports:
+            port = output_ports.get(port_name)
+            if port is None:
+                continue
+            file_name = validation_file_name(port_name, port)
+            cmd = build_validator_command(
+                validator, output_ports, work_dir, file_name, agent_input_paths
+            )
+            if cmd:
+                file_path = Path(work_dir).resolve() / file_name
+                # A fenced block: a command may span lines (a script given
+                # to `python -c`), and a bullet would cut it.
+                checks.append(f"Output `{port_name}`, saved as `{file_path}`:\n```sh\n{cmd}\n```")
+
+    if not checks:
         # No command validators, return original prompt
         return original_prompt
-    
+
     # Construct enhanced prompt
     enhanced_prompt = f"""{original_prompt}
 
 ## Validation Instructions
 
-After generating the kernel, you MUST validate it before returning.
+After generating the output, you MUST validate it before returning.
 
 ### Validators to Run
-{chr(10).join(f"- {cmd}" for cmd in validator_commands)}
+{(chr(10) * 2).join(checks)}
 
 ### Validation Process
-1. Generate the kernel
-2. Save the kernel to a file (e.g., `{kernel_file}`)
+1. Generate the output
+2. Save the output of each port listed above to the file named for it
 3. Run ALL validators listed above
 4. Save validation output to a log file (e.g., `validation_attempt_1.log`)
 5. If ANY validator fails:
    - Read the validation log file carefully
-   - Fix the kernel to address the issues
-   - Save the fixed kernel
+   - Fix the output to address the issues
+   - Save the fixed output
    - Run ALL validators again
    - Save validation output to a new log file (e.g., `validation_attempt_2.log`)
    - Repeat until ALL validators pass OR you've tried {max_attempts} times
-6. Return the final kernel (even if validation still fails after {max_attempts} attempts)
+6. Return the final output (even if validation still fails after {max_attempts} attempts): as the value of each port, the content you checked, or the absolute path of the file you saved it to
 
 ### Important
 - You MUST run the validators yourself using the bash tool
 - You MUST read the validation output to understand what failed
-- You MUST fix the kernel and re-validate if there are errors
-- Do NOT return a kernel without validating it first
-- If validation fails after {max_attempts} attempts, return the best kernel you have
+- You MUST fix the output and re-validate if there are errors
+- Do NOT return an output without validating it first
+- If validation fails after {max_attempts} attempts, return the best output you have
 - Log all validation attempts to separate files (validation_attempt_1.log, validation_attempt_2.log, etc.)
 """
-    
+
     return enhanced_prompt
 
 
