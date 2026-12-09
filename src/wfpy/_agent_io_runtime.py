@@ -1065,17 +1065,20 @@ def _looks_like_code(text: str, ext: str) -> bool:
     return True
 
 
-def _find_kernel_in_work_dir(work_dir: Path, ext: str) -> Path | None:
+def _find_kernel_in_work_dir(work_dir: Path, ext: str, first: str | None = None) -> Path | None:
     """Search for kernel files in the work directory.
     
     Looks for files with the given extension that might be the actual kernel.
-    Returns the first matching file, or None if not found.
+    Returns the first matching file, or None if not found. `first` is looked
+    for before the common names: the file the validation instructions had
+    the agent save the port to (`validation_file_name`).
     """
     if not work_dir.exists():
         return None
     
     # Common kernel file names
     kernel_names = [
+        *([first] if first else []),
         "kernel.cpp",
         "kernel.c",
         "kernel.h",
@@ -1166,7 +1169,9 @@ def _materialize_agent_file_outputs(
             actual_content = value
             if ext in [".cpp", ".c", ".h", ".hpp"] and not _looks_like_code(value, ext):
                 # Response is a summary, search for actual kernel file in work directory
-                kernel_file = _find_kernel_in_work_dir(out_dir, ext)
+                kernel_file = _find_kernel_in_work_dir(
+                    out_dir, ext, first=f"{port_name}{ext}"
+                )
                 if kernel_file:
                     actual_content = kernel_file.read_text()
             
