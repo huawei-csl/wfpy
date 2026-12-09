@@ -1283,6 +1283,17 @@ def parse_source(file_path: str, raw_source: str) -> tuple[cst.Module, str, str]
 # one matcher serve every kind.
 TASK_TYPE_KINDS = ("task", "tool", "agent", "viewer", "streamblocks", "source")
 
+# The decorator of a new agent: a prompt that works before it is edited, and
+# the ACP transport with no connector and no model, so it runs on the agent
+# and the model the IDE has chosen (`wfpy.acp.connector`). The prompt says
+# what to do, not where the request is in the payload (a text that names a
+# file is handed in as that file) nor how to answer: wfpy's own instruction
+# says that.
+AGENT_SCAFFOLD_DECORATOR = """agent(
+    prompt="Do what the request you are given asks.",
+    transport="acp",
+)"""
+
 # The IDE's names of a port's direction → what `Port(direction=...)` takes.
 _PORT_DIRECTIONS = {
     "input": "in",
@@ -3773,10 +3784,12 @@ class RewriteEngine:
                 args=[_keyword_arg("cmd", cst.SimpleString('"echo"'))]
             )
         elif kind == "agent":
-            decorator = cst.Call(
-                func=cst.Name("agent"),
-                args=[_keyword_arg("prompt", cst.SimpleString('"TODO"'))]
-            )
+            # An agent that runs as written: on the agent and the model the
+            # IDE has chosen (ACP with no connector and no model; with no
+            # transport it would need an HTTP API key), with a prompt that
+            # does something sensible before it is edited ("TODO" was the
+            # prompt the model got).
+            decorator = cst.parse_expression(AGENT_SCAFFOLD_DECORATOR)
         elif kind == "viewer":
             decorator = cst.Name("viewer")
         elif kind == "task":
@@ -3823,6 +3836,10 @@ class RewriteEngine:
             ports_body = [port("Out", "File", "out")]
         elif kind == "viewer":
             ports_body = [port("In", "Any", "in")]
+        elif kind == "agent":
+            # Text in and text out: the payload gives each output port with
+            # its type, and `typing.Any` tells the model nothing.
+            ports_body = [port("In", "str", "in"), port("Out", "str", "out")]
         else:
             ports_body = [port("In", "Any", "in"), port("Out", "Any", "out")]
         ensure_import = True
@@ -3879,6 +3896,8 @@ class RewriteEngine:
             if kind == "source":
                 # Its ports and its parameter are typed `File`, not `Any`.
                 updated = self._ensure_import(updated, "wfpy", ["File"])
+            elif kind == "agent":
+                pass  # `str`, a builtin
             else:
                 updated = self._ensure_any_import(updated)
             # `kind` IS the decorator's name for every kind — `tool` and
