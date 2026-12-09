@@ -125,11 +125,15 @@ and Claude Code a turn as well.
   stuck detection". It now fails without the CLI, with the model of the
   session and the reason the agent gave. An agent that names no model
   (none of the agent templates does) is told that it ran on the default
-  model of the ACP agent's own configuration. Each error OpenCode retries
-  after is logged as a warning when it comes, and
-  `acpSessionModel` in the response of `--agent-debug` names the model.
-  Another ACP failure still falls back to the CLI, and when the CLI fails
-  too, its error says what ACP failed with.
+  model of the ACP agent's own configuration, and where a model can be
+  named: on the agent, or on a connector the agent or the run names (a
+  connector's `model` applies only then; the IDE names `opencode` by
+  default, `wfpy run` names none). Each error OpenCode retries after is
+  logged as a warning when it comes, and `acpSessionModel` in the response
+  of `--agent-debug` names the model. Another ACP failure still falls back
+  to the CLI, and when the CLI fails too, its error says what ACP failed
+  with. A turn that fails now ends for the run's observers
+  (`agent.message.end`, stop reason `error`), as one that answers does.
 - An `acp` agent runs in the environment of the run, as the agent of a CLI
   transport does, with the workflow's `@config` env and then the `env` of
   its connector on top. The ACP SDK kept only `HOME`, `LOGNAME`, `PATH`,

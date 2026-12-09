@@ -136,17 +136,20 @@ class SimpleClient:
 
     def _log_retry(self, update: Any) -> None:
         """Log a model request the agent retries. OpenCode says so in the
-        `_meta` of a `session_info_update`, `opencode/retry`: the attempt and
-        the error (`null` when the attempt is made). It retries for a minute
-        or more before it fails the turn, and that error is the first sign of
-        a model that cannot be reached. Each error is a warning once; its
-        later attempts are info."""
+        `_meta` of a `session_info_update`: `opencode/retry` is the attempt
+        and the error it follows, and `null` once the attempt is made. It
+        retries for a minute or more before it fails the turn, and that error
+        is the first sign of a model that cannot be reached. Each error is a
+        warning once; its later attempts are info. A retry that names no
+        error is not logged."""
         meta = getattr(update, "field_meta", None) or {}
         retry = meta.get("opencode/retry") if isinstance(meta, dict) else None
         if not isinstance(retry, dict):
             return
         error = retry.get("error")
-        message = str((error.get("message") if isinstance(error, dict) else error) or "an error")
+        message = str((error.get("message") if isinstance(error, dict) else error) or "").strip()
+        if not message:
+            return
         attempt = retry.get("attempt", "?")
         text = f"The agent retries its model request (attempt {attempt}): {message}"
         if message in self._retry_errors:
@@ -821,7 +824,7 @@ async def run_with_stuck_detection(
             # monitor is stopped whatever it ended with: a budget that ran
             # out in the same instant is not a stuck turn.
             await _stop_tasks(event_task)
-            if prompt_task.cancelled() or prompt_task.exception() is None:
+            if not prompt_task.cancelled() and prompt_task.exception() is None:
                 logger.info("Prompt completed successfully")
             return prompt_task.result()
             

@@ -1113,27 +1113,49 @@ def _acp_cancelled_turn_message(agent_argv: list[str], refused: list[str]) -> st
     )
 
 
+def _opencode_config_model(env: dict[str, str]) -> str | None:
+    """The model OPENCODE_CONFIG_CONTENT names in an environment, if any."""
+    try:
+        config = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
+    except ValueError:
+        return None
+    model = config.get("model") if isinstance(config, dict) else None
+    return str(model) if model else None
+
+
 def _acp_model_failed_message(
-    agent_argv: list[str], error: Exception, chosen_model: str | None
+    agent_argv: list[str], error: Exception, told_model: str | None,
+    named: bool, connector_name: str | None,
 ) -> str:
     """The error of a firing whose ACP agent got no answer from its model:
-    which agent, which model, the agent's reason, and, when the agent names
-    no model, that the model is the default of the agent's own
-    configuration. That default is what a template with `transport="acp"`
-    runs on, and a firing never said so."""
+    which agent, which model, the agent's reason, and where the model came
+    from when the agent or its connector did not name it (`named`): the
+    OPENCODE_CONFIG_CONTENT of the agent's environment when it names one
+    (`told_model`), else the default of the ACP agent's own configuration,
+    with where a model can be named. That default is what a template with
+    `transport="acp"` runs on, and a firing never said so. A connector's
+    `model` applies only to a connector the agent or the run names
+    (`connector=`, `--acp-connector`): the IDE names one by default,
+    `wfpy run` does not."""
     model = getattr(error, "model", None)
     reason = getattr(error, "reason", None) or str(error)
     text = (f"ACP agent '{shlex.join(agent_argv)}' got no answer from its model"
             f"{f' {model}' if model else ''}: {reason.rstrip()}")
     if not text.endswith((".", "?", "!")):
         text += "."
-    if chosen_model:
+    if named:
         return text
+    if told_model:
+        return (f"{text} The agent names no model; the OPENCODE_CONFIG_CONTENT of "
+                f"its environment names {told_model}.")
+    where = (f"or on its connector '{connector_name}' (`model` in connectors.toml)"
+             if connector_name else
+             "or run it on a connector that names one (`connector=`, `--acp-connector`)")
     return (
         f"{text} The agent names no model, so it ran on the default model of the "
         "ACP agent's own configuration (for OpenCode, `model` in its opencode.json "
-        "or opencode.jsonc). "
-        "Name a model on the agent (model=...) or on its connector, or change that default."
+        f"or opencode.jsonc). Name a model on the agent (model=...), {where}, "
+        "or change that default."
     )
 
 
@@ -1279,6 +1301,14 @@ def _invoke_agent_opencode_acp(
         mcp_servers = [{"name": SERVER_NAME, "url": ask_server.start()}]
         debug_meta["acpAskUserTool"] = mcp_servers[0]["url"]
 
+    # Whether observers were told the agent's turn started: an error return
+    # ends it too, or an IDE shows the agent at work for the rest of the run.
+    started = False
+
+    def end_turn(stop_reason: str) -> None:
+        if started and on_event is not None:
+            on_event({"type": "agent.message.end", "stopReason": stop_reason})
+
     try:
         # Import ACP client
         from wfpy.acp_client import invoke_opencode_acp
@@ -1287,6 +1317,7 @@ def _invoke_agent_opencode_acp(
 
         if on_event is not None:
             on_event({"type": "agent.message.start"})
+            started = True
 
         # Run ACP invocation
         response = asyncio.run(
@@ -1372,14 +1403,19 @@ def _invoke_agent_opencode_acp(
             # failed, after a minute of its own retries). The CLI would call
             # the same model, through the same provider, and fail the same
             # way: its "exit code 1" was all the firing then said.
-            message = _acp_model_failed_message(agent_argv, acp_exc, chosen_model)
+            message = _acp_model_failed_message(
+                agent_argv, acp_exc, chosen_model or _opencode_config_model(acp_env),
+                bool(chosen_model), connector.name if connector else None,
+            )
             debug_meta["acpError"] = message
             logger.warning(message)
+            end_turn("error")
             firing_messages = [{"role": "user", "content": payload_text}]
             return "", firing_messages, RuntimeError(message), debug_meta
         if not _acp_agent_is_opencode(agent_argv, opencode_command, connector):
             # Not OpenCode: its CLI would answer as a different agent.
             logger.warning(f"ACP invocation failed: {acp_exc}")
+            end_turn("error")
             err = RuntimeError(f"ACP agent '{shlex.join(agent_argv)}' failed: {acp_exc}")
             return "", [{"role": "user", "content": payload_text}], err, debug_meta
         logger.warning(f"ACP invocation failed: {acp_exc}. Falling back to CLI mode.")
@@ -1396,11 +1432,16 @@ def _invoke_agent_opencode_acp(
             session_id=session_id,
             continue_session=continue_session,
         )
-        cli_meta = {**cli_meta, "acpError": debug_meta["acpError"], "acpFallbackToCli": True}
+        # What the ACP attempt recorded (its error, the session's model) stays,
+        # under what the CLI recorded.
+        cli_meta = {**debug_meta, **cli_meta}
+        end_turn("error" if cli_error is not None else "end_turn")
         if cli_error is not None:
-            cli_error = RuntimeError(
+            wrapped = RuntimeError(
                 f"ACP failed ({acp_exc}), and the OpenCode CLI it fell back to: {cli_error}"
             )
+            wrapped.__cause__ = cli_error
+            cli_error = wrapped
         return text, messages, cli_error, cli_meta
     finally:
         if ask_server is not None:
