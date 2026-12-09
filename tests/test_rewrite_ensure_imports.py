@@ -42,6 +42,22 @@ def test_adds_every_symbol_the_generated_class_uses(tmp_path: Path) -> None:
     compile(code, "wf.py", "exec")
 
 
+def test_a_new_agent_loads_as_an_acp_agent_with_text_ports(tmp_path: Path) -> None:
+    code = _created(tmp_path, EMPTY, kind="agent", name="Helper")
+    assert "from wfpy import Port, agent" in code
+    # Its ports are `str`: nothing from `typing`.
+    assert "typing" not in code
+    namespace: dict[str, object] = {}
+    exec(compile(code, "wf.py", "exec"), namespace)
+    meta = namespace["Helper"]._wfpy_meta  # type: ignore[attr-defined]
+    spec = meta.agent_spec
+    assert spec.transport == "acp"
+    assert not spec.connector and not spec.model
+    assert "inputs.In" in spec.prompt
+    assert {name: port.port_type for name, port in meta.input_ports.items()} == {"In": str}
+    assert {name: port.port_type for name, port in meta.output_ports.items()} == {"Out": str}
+
+
 def test_imports_the_decorator_for_each_kind(tmp_path: Path) -> None:
     # `tool` and `agent` are CALLED (`@tool(...)`), which changes the decorator
     # expression but not the symbol that must be in scope.
