@@ -459,9 +459,12 @@ class TestAgentDecorator:
 
         assert Waits._wfpy_meta.agent_spec.fireable_without_input == 0
 
-    def test_agent_stateful(self):
+    @pytest.mark.parametrize(("settings", "expected"), [
+        ({}, True), ({"stateful": True}, True), ({"stateful": False}, False),
+    ])
+    def test_agent_stateful(self, settings, expected):
 
-        @agent(prompt="Chat.", stateful=True, context_budget=30)
+        @agent(prompt="Chat.", context_budget=30, **settings)
         class ChatBot:
             class Ports:
                 In = Port[str](direction="in")
@@ -469,7 +472,7 @@ class TestAgentDecorator:
 
         meta: TaskMeta = ChatBot._wfpy_meta
         assert meta.agent_spec is not None
-        assert meta.agent_spec.stateful is True
+        assert meta.agent_spec.stateful is expected
         assert meta.agent_spec.context_budget == 30
 
     def test_agent_skill_and_toggles(self):

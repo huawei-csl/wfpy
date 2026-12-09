@@ -850,7 +850,9 @@ def main() -> None:
     run_parser.add_argument(
         "--resume-chat-from",
         default=None,
-        help="Path to prior run.wf-run.json for chat history restoration",
+        help="Path to a prior run.wf-run.json: every stateful agent of the top "
+        "workflow takes back the conversation the record holds for it. The record "
+        "holds no agent of a nested workflow, and none is restored",
     )
     run_parser.add_argument(
         "--validate",

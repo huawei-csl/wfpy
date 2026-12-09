@@ -1,6 +1,6 @@
 ---
 name: wfpy-actor-authoring
-description: Write one wfpy node correctly - a @task, @tool, @source or @viewer, its fields, ports and actions, and the Schedule and Priority that say which action fires. Covers the rules that fail silently: a returned dict is a port map, a field with a default is state not a parameter, File ports need ext=, a @source emits a File object, an action left out of a schedule never fires. Use when adding or fixing a single actor, or when a task has several actions. Triggers: write a task, add an actor, @task, @tool, @source, @viewer, Port, action, guard, schedule, priority, action selection, state machine, produces, consumes, actor state, constructor parameter.
+description: "Write one wfpy node correctly - a @task, @tool, @source or @viewer, its fields, ports and actions, and the Schedule and Priority that say which action fires. Covers the rules that fail silently: a returned dict is a port map, a field with a default is state not a parameter, File ports need ext=, a @source emits a File object, an action left out of a schedule never fires. Use when adding or fixing a single actor, or when a task has several actions. Triggers: write a task, add an actor, @task, @tool, @source, @viewer, Port, action, guard, schedule, priority, action selection, state machine, produces, consumes, actor state, constructor parameter."
 ---
 
 # Writing one wfpy actor
@@ -230,6 +230,17 @@ ends without an error and without that action ever firing.
   disk**. An upstream task must have written that file, so the port is `Port[File]`, never
   a string that only exists in memory. A viewer class holding no state can be instantiated
   several times, once per artifact to show.
+
+## When the generated artifact is itself a checker
+
+Before a generated checker can reject candidates, exercise its production entry point
+with the real input format. Give it a known-good fixture and a known-bad fixture
+and assert both verdicts. This catches checkers that reject valid output as well as
+checkers that pass everything.
+
+If either control fails, route the failing fixture, expected verdict and observed
+diagnostic to the checker author. Keep the candidate repair budget for failures
+reported by a checker that passed its controls.
 
 ## A @source emits a File object, not a path
 

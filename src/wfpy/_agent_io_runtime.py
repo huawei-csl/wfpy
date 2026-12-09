@@ -43,6 +43,20 @@ def trim_chat_history(history: list[ChatMessage], budget: int) -> list[ChatMessa
     return history
 
 
+def bound_chat_history(history: list[ChatMessage], budget: int) -> list[ChatMessage]:
+    """Keep at most *budget* messages of a history that is only shown, the
+    newest kept. Mutates *history* in-place.
+
+    :func:`trim_chat_history` also drops a leading message that is not the
+    user's, which keeps the start of a request whole. This history is never
+    sent, and a budget smaller than one exchange would leave nothing of it.
+    """
+
+    if budget > 0 and len(history) > budget:
+        del history[: len(history) - budget]
+    return history
+
+
 def _build_summarization_payload(messages: list[ChatMessage]) -> str:
     """Render messages into a text block suitable for summarization."""
 
@@ -155,30 +169,36 @@ def restore_chat_histories(
 ) -> int:
     """Restore stateful agent chat histories from a prior run record.
 
+    The record lists the actors of the top workflow, each by instance name.
+    An agent of the plan's top workflow takes back the conversation of the
+    entry of its name when `_checkpoint_runtime.resumes_conversation` says
+    the entry is its own: recorded by a stateful agent of the same class, and
+    the agent is stateful now. The record holds no nested agent, so none is
+    restored.
+
     Returns the number of actors whose history was restored.
     """
+    from wfpy._checkpoint_runtime import resumes_conversation
 
-    history_by_name: dict[str, list[ChatMessage]] = {}
-    cli_sessions_by_name: dict[str, dict[str, str]] = {}
+    entries: dict[str, dict[str, Any]] = {}
     for entry in prior_record.get("actors", []):
         instance_name = str(entry.get("instanceName", "")).strip()
-        if not instance_name:
-            continue
-        chat_history = entry.get("chatHistory")
-        if isinstance(chat_history, list) and len(chat_history) > 0:
-            history_by_name[instance_name] = chat_history
+        if instance_name:
+            entries[instance_name] = entry
+
+    def _sessions(entry: dict[str, Any]) -> dict[str, str]:
         session_map = entry.get("agentCliSessionIds")
-        if isinstance(session_map, dict):
-            normalized_sessions: dict[str, str] = {}
-            for key, value in session_map.items():
-                key_text = str(key).strip()
-                if not key_text:
-                    continue
-                value_text = str(value).strip() if isinstance(value, str) else ""
-                if value_text:
-                    normalized_sessions[key_text] = value_text
-            if normalized_sessions:
-                cli_sessions_by_name[instance_name] = normalized_sessions
+        if not isinstance(session_map, dict):
+            return {}
+        normalized_sessions: dict[str, str] = {}
+        for key, value in session_map.items():
+            key_text = str(key).strip()
+            if not key_text:
+                continue
+            value_text = str(value).strip() if isinstance(value, str) else ""
+            if value_text:
+                normalized_sessions[key_text] = value_text
+        return normalized_sessions
 
     def _session_id_from_history(messages: list[ChatMessage]) -> str | None:
         for message in reversed(messages):
@@ -192,26 +212,39 @@ def restore_chat_histories(
 
     restored = 0
     for actor in plan.actors:
-        if actor.kind == "agent":
-            meta = actor.meta
-            if meta.agent_spec and meta.agent_spec.stateful:
-                prior = history_by_name.get(actor.name)
-                if prior:
-                    actor.chat_history.extend(prior)
-                    trim_chat_history(
-                        actor.chat_history,
-                        meta.agent_spec.context_budget,
-                    )
-                    restored += 1
-                prior_sessions = cli_sessions_by_name.get(actor.name)
-                if isinstance(prior_sessions, dict) and prior_sessions:
-                    actor.agent_cli_session_ids.update(prior_sessions)
-                elif not actor.agent_cli_session_ids:
-                    inferred_opencode = _session_id_from_history(actor.chat_history)
-                    if inferred_opencode:
-                        actor.agent_cli_session_ids["opencode"] = inferred_opencode
-        elif actor.kind == "workflow" and actor.sub_plan:
-            restored += restore_chat_histories(actor.sub_plan, prior_record)
+        if actor.kind != "agent":
+            continue
+        entry = entries.get(actor.name)
+        if entry is None:
+            continue
+        if not resumes_conversation(actor, entry):
+            # Said, and not only counted: a record written before the rule
+            # names no owner, and a renamed class is another agent.
+            if entry.get("chatHistory"):
+                logger.warning(
+                    "--resume-chat-from: the conversation of '%s' in the run record is "
+                    "not this agent's (recorded stateful=%s for %s, now stateful=%s for "
+                    "%s): it starts afresh",
+                    actor.name,
+                    entry.get("stateful"),
+                    entry.get("entityName"),
+                    bool(actor.meta.agent_spec and actor.meta.agent_spec.stateful),
+                    type(actor.instance).__name__,
+                )
+            continue
+        meta = actor.meta
+        prior = entry.get("chatHistory")
+        if isinstance(prior, list) and prior:
+            actor.chat_history.extend(prior)
+            trim_chat_history(actor.chat_history, meta.agent_spec.context_budget)
+            restored += 1
+        prior_sessions = _sessions(entry)
+        if prior_sessions:
+            actor.agent_cli_session_ids.update(prior_sessions)
+        elif not actor.agent_cli_session_ids:
+            inferred_opencode = _session_id_from_history(actor.chat_history)
+            if inferred_opencode:
+                actor.agent_cli_session_ids["opencode"] = inferred_opencode
 
     return restored
 

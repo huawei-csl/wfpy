@@ -28,7 +28,7 @@ from wfpy import Port, agent, connect, run, workflow
 
 
 @agent(prompt="Summarize the ticket in one sentence.", transport="mock",
-       mock_outputs={"Out": "The order arrived two weeks late."})
+       mock_outputs={"Out": "The order arrived two weeks late."}, stateful=False)
 class Summary:
     class Ports:
         In = Port[str](direction="in")

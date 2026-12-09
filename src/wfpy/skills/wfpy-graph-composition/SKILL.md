@@ -1,6 +1,6 @@
 ---
 name: wfpy-graph-composition
-description: Wire wfpy nodes into a graph - nest sub-workflows, declare boundary ports, build a feedback loop that terminates, and work around the fact that input ports do not fan in. Use when composing a workflow from actors, nesting workflows, adding a loop or a retry edge, or deciding what becomes a sub-workflow. Triggers: connect, sub-workflow, nested workflow, boundary port, feedback edge, loop, retry, fan in, merge node, quiescence, workflow outputs.
+description: "Wire wfpy nodes into a graph - nest sub-workflows, declare boundary ports, build a feedback loop that terminates, and work around the fact that input ports do not fan in. Use when composing a workflow from actors, nesting workflows, adding a loop or a retry edge, or deciding what becomes a sub-workflow. Triggers: connect, sub-workflow, nested workflow, boundary port, feedback edge, loop, retry, fan in, merge node, quiescence, workflow outputs."
 ---
 
 # Composing a wfpy graph
@@ -38,6 +38,20 @@ a bare `File`. Declared `File(ext=".md")`, it came out `flow__Report__0.md`.
 A phase earns a sub-workflow when it has its own inputs and outputs and could be swapped
 out. A step that only transforms one token is a task. Nesting one task is noise; nesting a
 four-actor measurement phase that two top-level workflows share is the point.
+
+## When the input determines the number of stages
+
+Keep a single executor in the parent when the stage count comes from a plan. The
+executor can consume a generated workflow file as a token and run a child graph
+with one worker per planned stage. `examples/advanced/03_data_shaped_workflow.py`
+shows the same pattern with one counting node per input file.
+
+For independent stages, bound the child graph to the resources available with
+`@workflow(max_workers=N)`: no more than N of its nodes fire at once. Join results by
+stage ID and check them against the plan, including failed or missing stages. Return
+the child run directory with the summary. The queue trace of the parent
+(`run.wf-queues.json`) shows the executor firing. The `run.wf-run.json` of the child
+lists its workers, and its own queue trace shows their firings.
 
 ## Input ports do not fan in
 
