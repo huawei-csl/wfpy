@@ -1285,9 +1285,12 @@ TASK_TYPE_KINDS = ("task", "tool", "agent", "viewer", "streamblocks", "source")
 
 # The decorator of a new agent: a prompt that works before it is edited, and
 # the ACP transport with no connector and no model, so it runs on the agent
-# and the model the IDE has chosen (`wfpy.acp.connector`).
+# and the model the IDE has chosen (`wfpy.acp.connector`). The prompt says
+# what to do, not where the request is in the payload (a text that names a
+# file is handed in as that file) nor how to answer: wfpy's own instruction
+# says that.
 AGENT_SCAFFOLD_DECORATOR = """agent(
-    prompt="Do what the request in inputs.In asks. Reply with the result only.",
+    prompt="Do what the request you are given asks.",
     transport="acp",
 )"""
 

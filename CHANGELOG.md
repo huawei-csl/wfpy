@@ -103,13 +103,14 @@ and Claude Code a turn as well.
   source's.
 - A new agent class (the sidecar's `createTaskType` with `kind="agent"`, the
   IDE's "Create new agent task") runs as written. It reads
-  `@agent(prompt="Do what the request in inputs.In asks. Reply with the result
-  only.", transport="acp")` with `Port[str]` ports. It was `prompt="TODO"`,
-  which was the prompt the model got, with no transport, so it ran on `http`
-  and needed an API key, and with `Port[Any]` ports, which the payload
-  gives the model as `typing.Any`. ACP with no connector and no model runs
-  the agent and the model the IDE has chosen. Task, tool and viewer classes
-  keep `Port[Any]`.
+  `@agent(prompt="Do what the request you are given asks.",
+  transport="acp")` with `Port[str]` ports. It was `prompt="TODO"`, which
+  was the prompt the model got, with no transport, so it ran on `http` and
+  needed an API key, and with `Port[Any]` ports, which the payload gives
+  the model as `typing.Any`. ACP with no connector and no model runs on the
+  connector of the run (the one the IDE has chosen, or `--acp-connector`,
+  else OpenCode when it is installed) and its model. Task, tool and viewer
+  classes keep `Port[Any]`.
 
 ### Fixed
 - An edge to a workflow's own port is deleted whatever the quotes its name
