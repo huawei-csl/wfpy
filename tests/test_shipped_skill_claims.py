@@ -820,6 +820,73 @@ class TestWiring:
         assert kinds(inner) == [("internal", "node"), ("wf-input", "Kernel"), ("wf-output", "Out")]
 
 
+ADVANCED = Path(__file__).resolve().parents[1] / "examples" / "advanced"
+
+
+@pytest.fixture(scope="module")
+def data_shaped(tmp_path_factory):
+    """`examples/advanced/03_data_shaped_workflow.py`, run once."""
+    out = tmp_path_factory.mktemp("stages")
+    module = _load_module(str(ADVANCED / "03_data_shaped_workflow.py"))
+    outputs = run(module.counted, out_dir=out, run_id="parent")
+    return outputs, out / "parent"
+
+
+class TestStagesThatAPlanCounts:
+    def test_one_worker_per_input_file(self, data_shaped):
+        outputs, _ = data_shaped
+        files = sorted(p.stem for p in (ADVANCED / "data" / "notes").glob("*.txt"))
+        assert outputs["Nodes"] == [[*(f"count_{name}" for name in files), "join"]]
+
+    def test_the_traces_of_the_parent_and_the_child(self, data_shaped):
+        _, parent = data_shaped
+        fired = {s["actorInstanceName"] for s in
+                 json.loads((parent / "run.wf-queues.json").read_text())["steps"]}
+        assert "execute" in fired
+
+        [child] = list((parent / "work").glob("execute__Run__*/child"))
+        workers = {a["instanceName"] for a in
+                   json.loads((child / "run.wf-run.json").read_text())["actors"]}
+        child_fired = {s["actorInstanceName"] for s in
+                       json.loads((child / "run.wf-queues.json").read_text())["steps"]}
+        counters = {name for name in workers if name.startswith("count_")}
+        assert counters and counters <= child_fired
+
+    def test_max_workers_bounds_the_nodes_that_fire_at_once(self, tmp_path):
+        import threading
+        import time
+
+        lock = threading.Lock()
+        running = [0]
+        most = [0]
+
+        @task
+        class Slow:
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: str) -> str:
+                with lock:
+                    running[0] += 1
+                    most[0] = max(most[0], running[0])
+                time.sleep(0.05)
+                with lock:
+                    running[0] -= 1
+                return value
+
+        @workflow(inputs={"In": str}, outputs={"A": str, "B": str, "C": str}, max_workers=1)
+        def wf() -> None:
+            a, b, c = Slow(), Slow(), Slow()
+            for node, port in ((a, "A"), (b, "B"), (c, "C")):
+                connect("In", node.In)
+                connect(node.Out, port)
+
+        assert run(wf, {"In": "x"}, out_dir=tmp_path) == {"A": ["x"], "B": ["x"], "C": ["x"]}
+        assert most[0] == 1
+
+
 # ── wfpy-agent-nodes, on the mock transport ────────────────────────────────
 
 
@@ -1082,6 +1149,244 @@ class TestAgents:
         )
 
 
+class Items:
+    """Stands in for a model over a CLI transport: what each firing's prompt
+    held, and a reply that names the item."""
+
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    def __call__(self, _spec: Any, payload_text: str, _verbose: bool, **kwargs: Any) -> Any:
+        self.prompts.append(kwargs["effective_prompt"])
+        item = json.loads(payload_text)["inputs"]["In"]
+        reply = f"class of {item}"
+        return reply, [
+            {"role": "user", "content": payload_text},
+            {"role": "assistant", "content": reply},
+        ], None, {}
+
+
+def items_through(agent_class: Any, out_dir: Path, items: list[str], **run_kw: Any) -> Any:
+    """Each of *items* through one node of *agent_class*, one firing each."""
+
+    @task
+    class Feed:
+        _sent: int = 0
+
+        class Ports:
+            Out = Port[str](direction="out")
+
+        @action(produces={"Out": 1})
+        @guard(lambda self: self._sent < len(items))
+        def emit(self) -> str:
+            self._sent += 1
+            return items[self._sent - 1]
+
+    @workflow(outputs={"Out": str})
+    def wf() -> None:
+        feed, node = Feed(), agent_class()
+        connect(feed.Out, node.In)
+        connect(node.Out, "Out")
+
+    return run(wf, {}, out_dir=out_dir, run_id="r", max_workers=1, **run_kw)
+
+
+def classifier(**kw: Any) -> Any:
+    @agent(prompt="Classify the sentiment of the ticket.", use_skill=False, **kw)
+    class Classify:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+    return Classify
+
+
+FAKE_ACP_AGENT = Path(__file__).resolve().parent / "fake_acp_agent.py"
+
+
+def over_a_fake_connector(out_dir: Path, load: str) -> list[dict[str, Any]]:
+    """Two firings of a stateful agent over the connector of
+    `fake_acp_agent.py`, which offers `session/load` as *load* says; what the
+    connector was sent, in order."""
+    pytest.importorskip("acp")
+    import shlex
+
+    log = out_dir / "connector.jsonl"
+    command = shlex.join([sys.executable, str(FAKE_ACP_AGENT), str(log), *([load] if load else [])])
+
+    @agent(prompt="Answer.", transport="acp", use_skill=False)
+    class Writer:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+    result = items_through(Writer, out_dir, ["item 1", "item 2"], agent_debug=True,
+                           agent_cli_acp_command=command)
+    assert result == {"Out": ["reply 1", "reply 2"]}
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+class TestAnAgentKeepsItsConversation:
+    def test_the_writer_is_sent_its_own_draft_again(self, tmp_path, monkeypatch):
+        from wfpy import runner
+
+        real = runner._invoke_agent
+        writer_history: list[list[str]] = []
+
+        def spy(spec: Any, payload_text: str, verbose: bool, **kwargs: Any) -> Any:
+            if spec.prompt.startswith("Write what"):
+                writer_history.append(
+                    [m["content"] for m in kwargs.get("prior_history") or []]
+                )
+            return real(spec, payload_text, verbose, **kwargs)
+
+        monkeypatch.setattr(runner, "_invoke_agent", spy)
+        example = Path(__file__).resolve().parents[1] / "examples/17_writer_critic.py"
+        module = _load_module(str(example))
+        run(module.writer_critic, {"Brief": "Write a haiku."}, out_dir=tmp_path)
+
+        assert len(writer_history) == 2
+        assert writer_history[0] == []
+        sent = [json.loads(content) for content in writer_history[1]]
+        assert {"outputs": {"Out": module.HAIKU}} in sent
+
+    def test_an_agent_is_stateful_by_default(self):
+        assert classifier()._wfpy_meta.agent_spec.stateful is True
+        assert classifier()._wfpy_meta.agent_spec.context_budget == 50
+
+    def test_each_firing_is_sent_the_earlier_ones_newest_first_kept(self, tmp_path, monkeypatch):
+        sent: list[list[str]] = []
+
+        def model(_spec: Any, payload_text: str, _verbose: bool, **kwargs: Any) -> Any:
+            sent.append([m["content"] for m in kwargs.get("prior_history") or []])
+            item = json.loads(payload_text)["inputs"]["In"]
+            return f"re {item}", [{"role": "user", "content": item},
+                                  {"role": "assistant", "content": f"re {item}"}], None, {}
+
+        monkeypatch.setattr("wfpy.runner._invoke_agent", model)
+        items_through(classifier(context_budget=2), tmp_path, ["a", "b", "c"])
+
+        assert sent == [[], ["a", "re a"], ["b", "re b"]]
+
+    def test_over_a_cli_transport_the_conversation_is_text_in_the_prompt(
+        self, tmp_path, monkeypatch
+    ):
+        model = Items()
+        monkeypatch.setattr("wfpy._invoke_runtime._invoke_agent_claude_cli", model)
+        items_through(classifier(transport="claude-cli"), tmp_path,
+                      ["ticket one", "ticket two", "ticket three"])
+
+        assert "Conversation history:" not in model.prompts[0]
+        history = model.prompts[2].split("Conversation history:", 1)[1]
+        assert "ticket one" in history and "class of ticket one" in history
+        assert "ticket two" in history
+
+    def test_stateful_false_sends_no_earlier_ticket(self, tmp_path, monkeypatch):
+        model = Items()
+        monkeypatch.setattr("wfpy._invoke_runtime._invoke_agent_codex_cli", model)
+        items_through(classifier(transport="codex-cli", stateful=False), tmp_path,
+                      ["ticket one", "ticket two", "ticket three"])
+
+        assert all("Conversation history:" not in prompt for prompt in model.prompts)
+        assert "ticket one" not in model.prompts[2]
+
+    def test_an_acp_agent_resumes_its_session_where_the_connector_loads_it(self, tmp_path):
+        first, second = over_a_fake_connector(tmp_path, "ok")
+        assert second["session"] == first["session"]
+        assert "Conversation history:" not in second["prompt"]
+
+    @pytest.mark.parametrize("load", ["", "fail"])
+    def test_else_a_new_session_is_sent_the_conversation(self, tmp_path, load):
+        first, second = over_a_fake_connector(tmp_path, load)
+        assert second["session"] != first["session"]
+        history = second["prompt"].split("Conversation history:", 1)[1]
+        assert "item 1" in history and "reply 1" in history
+
+    def test_agent_debug_writes_what_each_firing_added(self, tmp_path):
+        @agent(prompt="Summarize.", transport="mock", mock_outputs={"Out": "short"})
+        class Summary:
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+        items_through(Summary, tmp_path, ["one", "two"], agent_debug=True)
+
+        debug = tmp_path / "r" / "agent-debug"
+        for n, item in enumerate(["one", "two"]):
+            added = json.loads((debug / f"node__chat_history__{n}.json").read_text())
+            assert [m["role"] for m in added] == ["user", "assistant"]
+            assert json.loads(added[0]["content"])["inputs"]["In"] == item
+
+    @pytest.mark.parametrize(("load", "resumed"), [("ok", True), ("", False)])
+    def test_the_response_says_whether_the_session_was_resumed(self, tmp_path, load, resumed):
+        over_a_fake_connector(tmp_path, load)
+        debug = tmp_path / "r" / "agent-debug"
+        first, second = (json.loads((debug / f"node__response_raw__{n}.json").read_text())
+                         for n in (0, 1))
+        assert "acpSessionResumed" not in first  # it had no session to resume
+        assert second["acpSessionResumed"] is resumed
+        assert (second["agentSession"]["id"] == first["agentSession"]["id"]) is resumed
+
+
+class TestWhatReachesTheConnector:
+    def test_a_file_input_is_its_path_and_the_start_of_its_text(self, tmp_path):
+        from wfpy.runner import AGENT_FILE_INPUT_MAX_CHARS
+
+        @agent(prompt="Read it.", transport="mock", mock_outputs={"Out": "read"})
+        class Reader:
+            class Ports:
+                In = Port[File](direction="in")
+                Out = Port[str](direction="out")
+
+        @workflow(inputs={"In": File}, outputs={"Out": str})
+        def wf() -> None:
+            reader = Reader()
+            connect("In", reader.In)
+            connect(reader.Out, "Out")
+
+        big = tmp_path / "big.txt"
+        big.write_text("x" * (AGENT_FILE_INPUT_MAX_CHARS + 10), encoding="utf-8")
+        run(wf, {"In": str(big)}, out_dir=tmp_path, run_id="r", agent_debug=True)
+
+        debug = tmp_path / "r" / "agent-debug"
+        request = json.loads((debug / "reader__request__0.json").read_text())
+        file_input = json.loads(request["payload"])["fileInputs"]["In"]
+        assert Path(file_input["path"]).read_bytes() == big.read_bytes()
+        assert file_input["content"] == "x" * AGENT_FILE_INPUT_MAX_CHARS
+        assert file_input["truncated"] is True
+
+    def test_the_request_names_the_skill_and_the_instructions_sent(self, tmp_path, monkeypatch):
+        skill = tmp_path / "skills" / "tone"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: tone\ndescription: Keep a calm tone in every reply.\n---\n\n"
+            "Answer calmly, in one sentence.\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("WF_SKILLS_ROOT", str(tmp_path / "skills"))
+
+        @agent(prompt="Reply.", transport="mock", skill="tone", mock_outputs={"Out": "ok"})
+        class Replier:
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def wf() -> None:
+            replier = Replier()
+            connect("In", replier.In)
+            connect(replier.Out, "Out")
+
+        run(wf, {"In": "hello"}, out_dir=tmp_path / "out", run_id="r", agent_debug=True)
+
+        request = json.loads(
+            (tmp_path / "out" / "r" / "agent-debug" / "replier__request__0.json").read_text()
+        )
+        spec = request["agentSpec"]
+        assert Path(spec["skillDebug"]["skillFolder"]).resolve() == skill.resolve()
+        assert "Answer calmly, in one sentence." in spec["effectivePromptWithRuntime"]
+
+
 # ── wfpy-workflow-builder ──────────────────────────────────────────────────
 
 
@@ -1124,3 +1429,20 @@ class TestTheProjectLayout:
         module = _load_module(str(project / "flow.py"))
         assert module.__name__ == "__wfpy_user_module__"
         assert module.RAN_MAIN is False
+
+
+class TestTheRunRecord:
+    def test_it_says_where_the_run_started_and_under_which_root(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def wf() -> None:
+            upper = Upper(tag="t")
+            connect("In", upper.In)
+            connect(upper.Out, "Out")
+
+        run(wf, {"In": "x"}, out_dir=tmp_path / "runs", run_id="r")
+
+        record = json.loads((tmp_path / "runs" / "r" / "run.wf-run.json").read_text())
+        assert Path(record["cwd"]) == tmp_path
+        assert Path(record["baseOutDir"]).resolve() == (tmp_path / "runs").resolve()

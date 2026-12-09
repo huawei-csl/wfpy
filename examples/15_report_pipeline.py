@@ -27,7 +27,7 @@ from wfpy import Port, action, agent, connect, run, task, workflow
 
 
 @agent(prompt="Turn the topic into three research questions.", transport="mock",
-       mock_outputs={"Out": "Three questions on the topic."})
+       mock_outputs={"Out": "Three questions on the topic."}, stateful=False)
 class Plan:
     class Ports:
         In = Port[str](direction="in")
@@ -35,7 +35,7 @@ class Plan:
 
 
 @agent(prompt="Answer the questions from the web.", transport="mock",
-       mock_outputs={"Out": "What the web says."})
+       mock_outputs={"Out": "What the web says."}, stateful=False)
 class Search:
     class Ports:
         In = Port[str](direction="in")
@@ -43,7 +43,7 @@ class Search:
 
 
 @agent(prompt="Answer the questions from papers.", transport="mock",
-       mock_outputs={"Out": "What the papers say."})
+       mock_outputs={"Out": "What the papers say."}, stateful=False)
 class Papers:
     class Ports:
         In = Port[str](direction="in")
@@ -51,7 +51,7 @@ class Papers:
 
 
 @agent(prompt="Answer the questions from code repositories.", transport="mock",
-       mock_outputs={"Out": "What the code says."})
+       mock_outputs={"Out": "What the code says."}, stateful=False)
 class Repos:
     class Ports:
         In = Port[str](direction="in")
@@ -74,7 +74,7 @@ class Notes:
 
 
 @agent(prompt="Outline a report from the notes.", transport="mock",
-       mock_outputs={"Out": "An outline."})
+       mock_outputs={"Out": "An outline."}, stateful=False)
 class Outline:
     class Ports:
         In = Port[str](direction="in")
@@ -82,7 +82,7 @@ class Outline:
 
 
 @agent(prompt="Write the report from the outline.", transport="mock",
-       mock_outputs={"Out": "A draft report."})
+       mock_outputs={"Out": "A draft report."}, stateful=False)
 class Draft:
     class Ports:
         In = Port[str](direction="in")
@@ -90,7 +90,7 @@ class Draft:
 
 
 @agent(prompt="Check every fact of the draft against the notes.", transport="mock",
-       mock_outputs={"Out": "A checked report."})
+       mock_outputs={"Out": "A checked report."}, stateful=False)
 class Check:
     class Ports:
         In = Port[str](direction="in")
@@ -98,7 +98,7 @@ class Check:
 
 
 @agent(prompt="Polish the text for a reader new to the topic.", transport="mock",
-       mock_outputs={"Out": "A polished report on the question."})
+       mock_outputs={"Out": "A polished report on the question."}, stateful=False)
 class Polish:
     class Ports:
         In = Port[str](direction="in")
@@ -106,7 +106,7 @@ class Polish:
 
 
 @agent(prompt="Make the figures the notes call for.", transport="mock",
-       mock_outputs={"Out": "Figure 1: tokens per agent."})
+       mock_outputs={"Out": "Figure 1: tokens per agent."}, stateful=False)
 class Figures:
     class Ports:
         In = Port[str](direction="in")

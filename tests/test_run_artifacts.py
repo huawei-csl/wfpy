@@ -22,7 +22,7 @@ def test_non_stateful_agents_still_record_visible_chat_history():
     agent_spec = SimpleNamespace(
         stateful=False,
         truncation_strategy="sliding",
-        context_budget=1,
+        context_budget=2,
     )
 
     _record_agent_chat_history(
@@ -37,6 +37,21 @@ def test_non_stateful_agents_still_record_visible_chat_history():
 
     assert [msg["role"] for msg in actor.chat_history] == ["user", "assistant"]
     assert actor.chat_history[1]["thinking"] == "checked constraints"
+
+
+def test_non_stateful_agents_keep_their_context_budget_of_it():
+    actor = SimpleNamespace(name="classifier", chat_history=[])
+    agent_spec = SimpleNamespace(stateful=False, truncation_strategy="sliding", context_budget=2)
+
+    for item in ("one", "two", "three"):
+        _record_agent_chat_history(
+            actor,
+            agent_spec,
+            [{"role": "user", "content": item}, {"role": "assistant", "content": item.upper()}],
+            verbose=False,
+        )
+
+    assert [msg["content"] for msg in actor.chat_history] == ["three", "THREE"]
 
 
 def test_prior_history_sanitization_drops_non_request_metadata():

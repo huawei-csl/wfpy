@@ -46,11 +46,12 @@ executor can consume a generated workflow file as a token and run a child graph
 with one worker per planned stage. `examples/advanced/03_data_shaped_workflow.py`
 shows the same pattern with one counting node per input file.
 
-For independent stages, bound the child graph's `max_workers` to the resources
-available. Join results by stage ID and check them against the plan, including
-failed or missing stages. Return the child run directory with the summary. The
-parent trace shows the executor firing; the child's `run.wf-run.json` identifies
-its workers and its queue trace shows their firings.
+For independent stages, bound the child graph to the resources available with
+`@workflow(max_workers=N)`: no more than N of its nodes fire at once. Join results by
+stage ID and check them against the plan, including failed or missing stages. Return
+the child run directory with the summary. The queue trace of the parent
+(`run.wf-queues.json`) shows the executor firing. The `run.wf-run.json` of the child
+lists its workers, and its own queue trace shows their firings.
 
 ## Input ports do not fan in
 

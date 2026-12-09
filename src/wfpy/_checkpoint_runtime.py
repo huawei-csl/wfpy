@@ -299,12 +299,46 @@ def _instance_state(actor: Any) -> dict[str, Any]:
     return {name: getattr(actor.instance, name) for name in names if hasattr(actor.instance, name)}
 
 
+def _agent_spec(actor: Any) -> Any:
+    return getattr(actor.meta, "agent_spec", None) if actor.kind == "agent" else None
+
+
+def conversation_owner(actor: Any) -> dict[str, Any]:
+    """Whose conversation an agent's saved state holds: whether the agent was
+    stateful, and its class. Written beside the conversation, so that a
+    resume gives it back only to the agent it was."""
+    spec = _agent_spec(actor)
+    if spec is None:
+        return {}
+    return {"stateful": bool(spec.stateful), "entityName": type(actor.instance).__name__}
+
+
+def resumes_conversation(actor: Any, saved: dict[str, Any]) -> bool:
+    """Whether *actor* takes back the conversation *saved* holds (its history,
+    as the requests of its next firings, and its CLI sessions).
+
+    Only a stateful agent has a conversation to take back, and only its own:
+    *saved* must say that it was written by a stateful agent of the same
+    class. An agent that was not stateful kept its history to be shown, not
+    sent, and its last session was one firing's alone. A saved state from
+    before this rule says neither, and counts as not stateful.
+    """
+    spec = _agent_spec(actor)
+    return (
+        spec is not None
+        and bool(spec.stateful)
+        and saved.get("stateful") is True
+        and saved.get("entityName") == type(actor.instance).__name__
+    )
+
+
 def actor_state(actor: Any, enc: Any, at: str) -> dict[str, Any]:
     """An actor's own state -- not a control node's -- written with *enc*.
 
     Its task fields and the runtime attributes wfpy keeps on the instance, and
-    an agent's budget, conversation and CLI sessions. Shared by the checkpoint
-    and the firing journal, so both carry the same state.
+    an agent's budget, conversation and CLI sessions, with whose conversation
+    it is. Shared by the checkpoint and the firing journal, so both carry the
+    same state.
     """
     entry: dict[str, Any] = {
         "state": {
@@ -313,6 +347,7 @@ def actor_state(actor: Any, enc: Any, at: str) -> dict[str, Any]:
     }
     if actor.agent_fire_budget is not None:
         entry["agentFireBudget"] = actor.agent_fire_budget
+    entry.update(conversation_owner(actor))
     if actor.chat_history:
         entry["chatHistory"] = enc(actor.chat_history, f"{at}.chatHistory")
     if actor.agent_cli_session_ids:
@@ -321,15 +356,33 @@ def actor_state(actor: Any, enc: Any, at: str) -> dict[str, Any]:
 
 
 def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
-    """Put back what :func:`actor_state` wrote."""
+    """Put back what :func:`actor_state` wrote.
+
+    An agent's conversation comes back as :func:`resumes_conversation` says.
+    A stateful agent that may not take it back starts a new one. An agent that
+    is not stateful gets its history back, to be shown, and no session.
+    """
     for field, value in (entry.get("state") or {}).items():
         setattr(actor.instance, field, decode(value))
     if "agentFireBudget" in entry:
         actor.agent_fire_budget = entry["agentFireBudget"]
-    if "chatHistory" in entry:
-        actor.chat_history = decode(entry["chatHistory"])
-    if "agentCliSessionIds" in entry:
-        actor.agent_cli_session_ids = dict(entry["agentCliSessionIds"])
+    spec = _agent_spec(actor)
+    if spec is None:
+        if "chatHistory" in entry:
+            actor.chat_history = decode(entry["chatHistory"])
+        if "agentCliSessionIds" in entry:
+            actor.agent_cli_session_ids = dict(entry["agentCliSessionIds"])
+        return
+    from wfpy._agent_io_runtime import trim_chat_history
+
+    history = decode(entry["chatHistory"]) if "chatHistory" in entry else []
+    sessions = dict(entry.get("agentCliSessionIds") or {})
+    if not spec.stateful:
+        sessions = {}
+    elif not resumes_conversation(actor, entry):
+        history, sessions = [], {}
+    actor.chat_history = trim_chat_history(history, spec.context_budget)
+    actor.agent_cli_session_ids = sessions
 
 
 def capture(plan: Any, problems: list[str], where: str = "") -> dict[str, Any]:

@@ -45,7 +45,7 @@ class Triage:
 
 
 @agent(prompt="Answer as a code reviewer.", transport="mock",
-       mock_outputs={"Out": "[code expert] here's the fix"})
+       mock_outputs={"Out": "[code expert] here's the fix"}, stateful=False)
 class CodeAgent:
     class Ports:
         In = Port[str](direction="in")
@@ -53,7 +53,7 @@ class CodeAgent:
 
 
 @agent(prompt="Answer as a copywriter.", transport="mock",
-       mock_outputs={"Out": "[writer] here's the copy"})
+       mock_outputs={"Out": "[writer] here's the copy"}, stateful=False)
 class TextAgent:
     class Ports:
         In = Port[str](direction="in")

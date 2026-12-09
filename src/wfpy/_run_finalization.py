@@ -197,6 +197,12 @@ def _persist_run_record(
                 "entityName": type(a.instance).__name__,
                 "entityKind": a.kind,
                 "fireCount": a.fire_count,
+                # Whether the history is a conversation (`--resume-chat-from`).
+                **(
+                    {"stateful": bool(a.meta.agent_spec.stateful)}
+                    if a.kind == "agent" and getattr(a.meta, "agent_spec", None) is not None
+                    else {}
+                ),
                 **({"chatHistory": a.chat_history} if a.chat_history else {}),
                 **(
                     {"agentCliSessionIds": a.agent_cli_session_ids}

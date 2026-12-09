@@ -30,7 +30,7 @@ from wfpy import Port, action, agent, connect, run, task, workflow
 
 
 @agent(prompt="Classify the sentiment.", transport="mock",
-       mock_outputs={"Out": "positive"})
+       mock_outputs={"Out": "positive"}, stateful=False)
 class Sentiment:
     class Ports:
         In = Port[str](direction="in")
@@ -38,7 +38,7 @@ class Sentiment:
 
 
 @agent(prompt="Summarize in one line.", transport="mock",
-       mock_outputs={"Out": "a short summary"})
+       mock_outputs={"Out": "a short summary"}, stateful=False)
 class Summary:
     class Ports:
         In = Port[str](direction="in")
@@ -46,7 +46,7 @@ class Summary:
 
 
 @agent(prompt="Extract keywords.", transport="mock",
-       mock_outputs={"Out": "alpha, beta"})
+       mock_outputs={"Out": "alpha, beta"}, stateful=False)
 class Keywords:
     class Ports:
         In = Port[str](direction="in")

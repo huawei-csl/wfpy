@@ -38,7 +38,7 @@ from wfpy import Port, action, agent, connect, run, task, workflow
 
 
 @agent(prompt="Draft an answer to the brief and rate its quality from 1 to 10.",
-       transport="mock", mock_outputs={"Score": 3})
+       transport="mock", mock_outputs={"Score": 3}, stateful=False)
 class Drafter:
     class Ports:
         Brief = Port[str](direction="in")
