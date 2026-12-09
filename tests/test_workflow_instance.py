@@ -279,7 +279,7 @@ def test_sidecar_lists_instances_and_writes_the_node(project, tmp_path, monkeypa
     assert created.status == "ok", created.message
     text = parent_file.read_text()
     assert text.index("from __future__") < text.index("from child import child")
-    assert "c = child(instance='../wf-out/r1')" in text
+    assert 'c = child(instance="../wf-out/r1")' in text
 
     # The relative run resolves against the file, wherever the run starts.
     monkeypatch.chdir(tmp_path)
