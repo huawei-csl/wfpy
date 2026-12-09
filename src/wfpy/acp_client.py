@@ -910,6 +910,7 @@ async def invoke_opencode_acp(
     mode: str | None = None,
     mcp_servers: list[dict[str, Any]] | None = None,
     effort: str | None = None,
+    fresh_session_prompt: str | None = None,
 ) -> dict[str, Any]:
     """
     High-level function to invoke opencode via ACP with stuck detection.
@@ -931,6 +932,10 @@ async def invoke_opencode_acp(
         effort: A reasoning level to set, if the agent offers a `thought_level` config option
         mcp_servers: HTTP MCP servers for the session, `{"name", "url"}` each: the
             run's own `ask_user` tool (`_ask_user_mcp`) is one
+        fresh_session_prompt: The prompt to send instead of `prompt` when
+            `session_id` is given and cannot be resumed (the agent does not offer
+            `session/load`, or the load fails): the new session knows nothing of
+            the old one, so this prompt carries the conversation itself
         
     Returns:
         Response from the agent
@@ -951,10 +956,13 @@ async def invoke_opencode_acp(
         # Resume the session of an earlier firing, or create one. A session id
         # means nothing to a new agent process until `session/load`; an agent
         # that does not offer it, or fails to load, gets a fresh session, and
-        # the caller records the new id.
+        # the caller records the new id. That session has none of the old
+        # conversation, so it is sent `fresh_session_prompt`, which carries it.
+        resumed = False
         if session_id and client.can_load_session:
             try:
                 await client.load_session(session_id, cwd=cwd, mcp_servers=mcp_servers)
+                resumed = True
                 logger.info(f"Resumed session: {session_id}")
             except Exception as exc:  # noqa: BLE001 — a lost session is a fresh one, not a failed firing
                 logger.warning(f"Could not load session {session_id} ({exc}); creating a new one")
@@ -965,6 +973,8 @@ async def invoke_opencode_acp(
             session_id = await client.create_session(cwd=cwd, mcp_servers=mcp_servers)
         else:
             session_id = await client.create_session(cwd=cwd, mcp_servers=mcp_servers)
+        if not resumed and fresh_session_prompt is not None:
+            prompt = fresh_session_prompt
         applied = await client.configure_session(session_id, client.last_session_response,
                                                  model=model, mode=mode, effort=effort)
         # Run with stuck detection
@@ -980,6 +990,7 @@ async def invoke_opencode_acp(
         
         # Add session_id to response for session continuation
         response["session_id"] = session_id
+        response["resumed"] = resumed
         response["applied"] = applied
         return response
         

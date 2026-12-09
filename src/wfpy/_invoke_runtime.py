@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,7 @@ from wfpy._agent_cli_runtime import (
 )
 from wfpy._agent_io_runtime import (
     ChatMessage,
+    bound_chat_history,
     _build_agent_runtime_instruction,
     _read_agent_config,
     summarize_chat_history,
@@ -169,6 +171,68 @@ def _run_ask_user_tool(call: AgentToolCall, options: dict[str, Any]) -> AgentToo
 # ── Agent invocation core ────────────────────────────────────────────────
 
 
+def _prompt_with_cli_history(
+    effective_prompt_cli: str,
+    payload_text: str,
+    cli_tools_mode: str,
+    prior_history: list[ChatMessage],
+    *,
+    max_chars: int | None = CLI_AGENT_PROMPT_MAX_CHARS,
+) -> str:
+    """*effective_prompt_cli* with the conversation of the earlier firings
+    under it, newest kept.
+
+    ``max_chars`` bounds the whole prompt, as a command line is bounded; the
+    oldest messages that do not fit are left out, and the prompt says so.
+    ``None`` is for a prompt that does not go on a command line: an ACP
+    request carries it in its body, and the conversation is bounded by the
+    agent's context budget already.
+    """
+    base_prompt = _agent_cli_runtime._build_cli_prompt_with_tools_mode(
+        effective_prompt_cli,
+        payload_text,
+        cli_tools_mode,
+    )
+    history_prefix = "\n\nConversation history:\n"
+    history_budget = (
+        max_chars - len(base_prompt) - len(history_prefix)
+        if max_chars is not None
+        else sys.maxsize
+    )
+    if history_budget <= 0:
+        return effective_prompt_cli
+    history_lines: list[str] = []
+    truncated_history = False
+    total_history_chars = 0
+    for message in reversed(prior_history):
+        role = str(message.get("role", "unknown"))
+        content = message.get("content", "")
+        if isinstance(content, str):
+            content_text = content
+        else:
+            try:
+                content_text = json.dumps(content, default=str)
+            except Exception:
+                content_text = str(content)
+        line = f"[{role}] {content_text}"
+        additional = len(line) + 1
+        if history_lines and total_history_chars + additional > history_budget:
+            truncated_history = True
+            break
+        if not history_lines and additional > history_budget:
+            truncated_history = True
+            continue
+        history_lines.append(line)
+        total_history_chars += additional
+    if not history_lines:
+        return effective_prompt_cli
+    history_lines.reverse()
+    history_text = "\n".join(history_lines)
+    if truncated_history:
+        history_text = "[earlier CLI history omitted to fit transport limits]\n" + history_text
+    return f"{effective_prompt_cli}\n\nConversation history:\n{history_text}"
+
+
 def _invoke_agent(
     spec: AgentSpec,
     payload_text: str,
@@ -214,48 +278,23 @@ def _invoke_agent(
         has_cli_session = transport in {"opencode-cli", "opencode-acp"} and (
             bool(active_cli_session_id) or active_cli_continue_session
         )
+        # An OpenCode CLI session is resumed from OpenCode's own store, so it
+        # holds the conversation. An ACP session id is resumed only by an
+        # agent that offers `session/load` and loads it; one that does not
+        # gets a new session, which is sent the conversation in its prompt.
+        fresh_session_prompt_cli: str | None = None
+        # An ACP prompt travels in the request body, not on a command line.
+        prompt_max_chars = None if transport == "opencode-acp" else CLI_AGENT_PROMPT_MAX_CHARS
         if prior_history and not has_cli_session:
-            base_prompt = _agent_cli_runtime._build_cli_prompt_with_tools_mode(
-                effective_prompt_cli,
-                payload_text,
-                cli_tools_mode,
+            effective_prompt_cli = _prompt_with_cli_history(
+                effective_prompt_cli, payload_text, cli_tools_mode, prior_history,
+                max_chars=prompt_max_chars,
             )
-            history_prefix = "\n\nConversation history:\n"
-            history_budget = CLI_AGENT_PROMPT_MAX_CHARS - len(base_prompt) - len(history_prefix)
-            if history_budget > 0:
-                history_lines: list[str] = []
-                truncated_history = False
-                total_history_chars = 0
-                for message in reversed(prior_history):
-                    role = str(message.get("role", "unknown"))
-                    content = message.get("content", "")
-                    if isinstance(content, str):
-                        content_text = content
-                    else:
-                        try:
-                            content_text = json.dumps(content, default=str)
-                        except Exception:
-                            content_text = str(content)
-                    line = f"[{role}] {content_text}"
-                    additional = len(line) + 1
-                    if history_lines and total_history_chars + additional > history_budget:
-                        truncated_history = True
-                        break
-                    if not history_lines and additional > history_budget:
-                        truncated_history = True
-                        continue
-                    history_lines.append(line)
-                    total_history_chars += additional
-                if history_lines:
-                    history_lines.reverse()
-                    history_text = "\n".join(history_lines)
-                    if truncated_history:
-                        history_text = (
-                            "[earlier CLI history omitted to fit transport limits]\n" + history_text
-                        )
-                    effective_prompt_cli = (
-                        f"{effective_prompt_cli}\n\nConversation history:\n{history_text}"
-                    )
+        elif prior_history and transport == "opencode-acp" and active_cli_session_id:
+            fresh_session_prompt_cli = _prompt_with_cli_history(
+                effective_prompt_cli, payload_text, cli_tools_mode, prior_history,
+                max_chars=None,
+            )
         def _invoke_cli_transport() -> tuple[str, list[ChatMessage], Exception | None, dict[str, Any]]:
             if transport == "opencode-acp":
                 return _invoke_agent_opencode_acp(
@@ -271,6 +310,7 @@ def _invoke_agent(
                     output_ports=output_ports,
                     work_dir=work_dir,
                     agent_input_paths=agent_input_paths,
+                    fresh_session_prompt=fresh_session_prompt_cli,
                 )
             if transport == "opencode-cli":
                 return _invoke_agent_opencode_cli(
@@ -825,10 +865,17 @@ def _record_agent_chat_history(
     *,
     verbose: bool,
 ) -> None:
-    """Persist visible agent transcript history without changing stateless execution."""
+    """Persist visible agent transcript history without changing stateless execution.
+
+    An agent that is not stateful keeps its history to be shown, never sent,
+    and as much of it as a stateful one: its context budget, the newest kept.
+    The run record, the checkpoint and every entry of the firing journal
+    carry it, so an unbounded one grew them with each firing.
+    """
 
     actor.chat_history.extend(firing_messages)
     if not agent_spec.stateful:
+        bound_chat_history(actor.chat_history, agent_spec.context_budget)
         return
 
     transport_mode = _normalize_agent_transport(agent_spec)

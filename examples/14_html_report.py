@@ -45,7 +45,7 @@ PAGE = (
         "Write a small HTML page about the input: a title, a one-sentence "
         "summary and three bullet points, with inline CSS and no scripts."
     ),
-    transport="mock", mock_outputs={"Out": PAGE},
+    transport="mock", mock_outputs={"Out": PAGE}, stateful=False,
 )
 class Report:
     class Ports:

@@ -1,6 +1,6 @@
 ---
 name: wfpy-workflow-builder
-description: Entry point for building a wfpy workflow or project. Routes to the authoring, composition and agent skills, and holds the project conventions. Use when creating or restructuring a wfpy workflow, adding a task/agent/tool/source/viewer, composing sub-workflows, or wiring an agent into a dataflow graph. Triggers: wfpy workflow, wfpy project, add a task, add an agent, sub-workflow, actor, dataflow graph, @task, @agent, @workflow, Port, connect.
+description: "Entry point for building a wfpy workflow or project. Routes to the authoring, composition and agent skills, and holds the project conventions. Use when creating or restructuring a wfpy workflow, adding a task/agent/tool/source/viewer, composing sub-workflows, or wiring an agent into a dataflow graph. Triggers: wfpy workflow, wfpy project, add a task, add an agent, sub-workflow, actor, dataflow graph, @task, @agent, @workflow, Port, connect."
 ---
 
 # Building a wfpy workflow
@@ -101,7 +101,10 @@ and `wfpy run flow.py` saw `SDK_HOME=None`. So:
 - **Pin `out_dir`.** `run()` defaults it to `./wf-out`, and `wfpy run --out-dir` likewise,
   relative to the *invocation* cwd, which scatters artifacts wherever the command was
   typed. Resolve it against the repo in your own `run()` call and in `run.sh`. The IDE
-  passes its own `--out-dir`.
+  passes its own `--out-dir`. In an existing project, follow its launcher's working
+  directory and output root. After a CLI smoke run, confirm the IDE can open that
+  run ID under the same root. Check `cwd` and `baseOutDir` in `run.wf-run.json`
+  if a run finishes in the terminal but is missing from the IDE.
 - **Resolve paths against the repo, not the cwd**, via one `REPO_ROOT` in `src/lib/`. Count
   the `parents[]` levels when a file moves; a short root silently resolves every path to
   somewhere that does not exist, and the graph may still build.

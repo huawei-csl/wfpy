@@ -43,6 +43,20 @@ and Claude Code a turn as well.
   its description ends with the root.
 
 ### Changed
+- `@agent` now keeps conversation context across firings of the same instance
+  by default. Existing workflows that depend on each request starting fresh
+  should set `stateful=False` on those agents. The examples whose agents read
+  unrelated items, one ticket, text or task folder a firing (`triage.py`,
+  09 to 16, `advanced/authoring.py`), say `stateful=False`; the writer and
+  the critic of 17, and the reviser of `advanced/05`, keep the default.
+- An agent that is not stateful keeps at most `context_budget` messages of
+  its history, the newest kept. That history is only shown, but the run
+  record, the checkpoint and every entry of the firing journal carry it,
+  and it grew without bound: the journal with the square of the firings.
+- `agent-debug/<agent>__chat_history__<n>.json` holds the messages that
+  firing `<n>` added to the conversation, no longer the whole conversation
+  at every firing, which made the folder grow with the square of the
+  firings. Read in order, the files give the conversation.
 - A `File` or `Resource` port type reads as a file writes it, from the
   source and at runtime alike: `File(ext=".html")`, double quotes, only the
   fields that are not the default (`Resource(kind="folder")`, `File()`).
@@ -113,6 +127,32 @@ and Claude Code a turn as well.
   classes keep `Port[Any]`.
 
 ### Fixed
+- An `acp` agent keeps its conversation when its connector cannot resume a
+  session. From its second firing a stateful agent names the session of its
+  last one, and the history was then left out of the prompt. A connector
+  that does not offer `session/load`, or whose load fails, opens a new
+  session instead, so the agent had neither. Such a session is now sent the
+  prompt with the conversation in it, as a firing with no session is. That
+  prompt is not cut to the length a command line takes: an ACP request
+  carries it in its body, and the conversation is bounded by the agent's
+  context budget already. `acpSessionResumed` in the response of
+  `--agent-debug` says which it was.
+- A resumed run gives an agent back its conversation (its history, as the
+  requests of its next firings, and its CLI sessions) only when the agent is
+  stateful in the code being run and the saved state is its own: written
+  by a stateful agent of the same class, at the same place. `--resume-from`
+  (a checkpoint, and a resume at a step through the journal) gave back
+  every actor's, and `--resume-chat-from` that of any stateful agent of the
+  same name, a nested agent included. An agent that was not stateful keeps
+  its history to be shown, and its last session is one firing's: resumed
+  into a stateful agent, its history became a conversation and the session
+  was resumed. The checkpoint, the journal and the run record now say for
+  each agent whether it was stateful and its class (`stateful`,
+  `entityName`). A saved state from before this says neither, and a resume
+  from it starts each stateful agent afresh, which `--resume-chat-from`
+  now says per agent. A checkpoint entry that carries no conversation (an
+  agent that had not fired) leaves the agent as it is, so a conversation
+  restored by `--resume-chat-from` in the same run stays.
 - An edge to a workflow's own port is deleted whatever the quotes its name
   is written in. The IDE names the port `'Out'`, and `deleteEdge` matched
   the text of the `connect(...)` arguments, so the edges of a file written

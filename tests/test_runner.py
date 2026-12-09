@@ -1318,6 +1318,8 @@ class TestRestoreChatHistories:
                 "actors": [
                     {
                         "instanceName": "agent1",
+                        "entityName": "object",
+                        "stateful": True,
                         "chatHistory": [{"role": "user", "content": "hi"}],
                         "agentCliSessionIds": {"opencode": "sess-restored"},
                     }
@@ -1344,6 +1346,8 @@ class TestRestoreChatHistories:
                 "actors": [
                     {
                         "instanceName": "agent1",
+                        "entityName": "object",
+                        "stateful": True,
                         "chatHistory": [
                             {"role": "user", "content": "hi"},
                             {
@@ -1359,6 +1363,57 @@ class TestRestoreChatHistories:
 
         assert restored == 1
         assert actor.agent_cli_session_ids.get("opencode") == "sess-inferred"
+
+    @pytest.mark.parametrize(
+        "recorded",
+        [
+            # Not stateful when recorded: its history was kept to be shown, and
+            # its last session was one firing's.
+            {"entityName": "object", "stateful": False},
+            # A record from before the rule does not say.
+            {"entityName": "object"},
+            # Another class under the same instance name.
+            {"entityName": "Another", "stateful": True},
+        ],
+    )
+    def test_restore_chat_histories_restores_only_the_agent_s_own(
+        self, make_agent_actor, recorded
+    ):
+        plan = FifoPlan(name="test")
+        actor = make_agent_actor(name="agent1", stateful=True, chat_history=[])
+        plan.actors.append(actor)
+        entry = {
+            "instanceName": "agent1",
+            **recorded,
+            "chatHistory": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok", "opencodeSessionID": "sess-old"},
+            ],
+        }
+
+        assert restore_chat_histories(plan, {"actors": [entry]}) == 0
+        assert actor.chat_history == []
+        assert actor.agent_cli_session_ids == {}
+
+    def test_restore_chat_histories_does_not_restore_a_nested_agent(self, make_agent_actor):
+        """The record lists the actors of the top workflow only: a nested agent
+        of the same name is another agent."""
+        child = FifoPlan(name="child")
+        nested = make_agent_actor(name="agent1", stateful=True, chat_history=[])
+        child.actors.append(nested)
+        plan = FifoPlan(name="test")
+        holder = RuntimeActor(name="sub", kind="workflow", instance=object(), meta=None)
+        holder.sub_plan = child
+        plan.actors.append(holder)
+        entry = {
+            "instanceName": "agent1",
+            "entityName": "object",
+            "stateful": True,
+            "chatHistory": [{"role": "user", "content": "hi"}],
+        }
+
+        assert restore_chat_histories(plan, {"actors": [entry]}) == 0
+        assert nested.chat_history == []
 
 
 # ── Retry-After parsing tests ────────────────────────────────────────────
@@ -4192,8 +4247,9 @@ class TestStepAgentBehavior:
         assert Path(staged_context["baseline"]["report_path"]).read_text() == report.read_text()
         assert Path(staged_context["baseline"]["hotspots_path"]).read_text() == hotspots.read_text()
 
-    def test_step_agent_reuses_stateful_opencode_session_and_updates_it(
-        self, tmp_path, monkeypatch, make_task_meta, make_port, make_agent_spec
+    @pytest.mark.parametrize("transport", ["opencode-cli", "acp"])
+    def test_step_agent_reuses_session_by_default_and_updates_it(
+        self, tmp_path, monkeypatch, make_task_meta, make_port, make_agent_spec, transport
     ):
         from wfpy.runner import _step_agent
 
@@ -4202,6 +4258,8 @@ class TestStepAgentBehavior:
 
         def _fake_invoke(_spec, _payload_text, _verbose, **kwargs):
             captured["request"] = kwargs
+            history = kwargs.get("prior_history")
+            captured["history"] = None if history is None else list(history)
             return (
                 response,
                 [{"role": "assistant", "content": response}],
@@ -4211,7 +4269,7 @@ class TestStepAgentBehavior:
 
         monkeypatch.setattr("wfpy.runner._invoke_agent", _fake_invoke)
 
-        spec = make_agent_spec(prompt="p", model="m", transport="opencode-cli", stateful=True)
+        spec = make_agent_spec(prompt="p", model="m", transport=transport)
         meta = make_task_meta(
             name="AgentTask",
             kind="agent",
@@ -4234,12 +4292,21 @@ class TestStepAgentBehavior:
         assert fired is True
         request = captured["request"]
         assert request.get("cli_session_id") == "sess-prev"
-        assert request.get("prior_history") is None
+        if transport == "opencode-cli":
+            assert captured["history"] is None
+        else:
+            # For an agent that cannot load the session: see
+            # test_acp_session_load.py, TestTheHistoryOfASessionNotLoaded.
+            assert captured["history"] == [
+                {"role": "user", "content": "prior"},
+                {"role": "assistant", "content": "answer"},
+            ]
         assert actor.agent_cli_session_ids.get("opencode") == "sess-next"
         assert actor.chat_history[-1].get("opencodeSessionID") == "sess-next"
 
-    def test_step_agent_non_stateful_agent_does_not_reuse_opencode_session_across_fires(
-        self, tmp_path, monkeypatch, make_task_meta, make_port, make_agent_spec
+    @pytest.mark.parametrize("transport", ["opencode-cli", "acp"])
+    def test_step_agent_non_stateful_agent_does_not_reuse_session_across_fires(
+        self, tmp_path, monkeypatch, make_task_meta, make_port, make_agent_spec, transport
     ):
         from wfpy.runner import _step_agent
 
@@ -4257,7 +4324,7 @@ class TestStepAgentBehavior:
 
         monkeypatch.setattr("wfpy.runner._invoke_agent", _fake_invoke)
 
-        spec = make_agent_spec(prompt="p", model="m", transport="opencode-cli", stateful=False)
+        spec = make_agent_spec(prompt="p", model="m", transport=transport, stateful=False)
         meta = make_task_meta(
             name="AgentTask",
             kind="agent",
@@ -4364,7 +4431,10 @@ class TestStepAgentBehavior:
         def _fake_invoke(_spec, _payload_text, _verbose, **_kwargs):
             return (
                 response,
-                [{"role": "assistant", "content": response}],
+                [
+                    {"role": "user", "content": _payload_text},
+                    {"role": "assistant", "content": response},
+                ],
                 None,
                 {"thinking": "hidden chain of thought"},
             )

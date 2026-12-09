@@ -5,7 +5,11 @@ falls back to a fresh session when it does not or when the load fails."""
 from __future__ import annotations
 
 import asyncio
+import json
+import shlex
+import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -187,3 +191,118 @@ class TestTheReplayedHistory:
             sessionUpdate="agent_message_chunk",
             content=types.SimpleNamespace(type="text", text="new"))))
         assert [e["delta"] for e in events] == ["new"]
+
+
+class TestTheHistoryOfASessionNotLoaded:
+    """A stateful agent's later firing names the session of its last one.
+    An agent that does not offer `session/load`, or whose load fails, gets a
+    new session that knows nothing of the conversation: that session is sent
+    the prompt with the conversation in it, as a firing without a session is."""
+
+    def prompts(self, monkeypatch, *, can_load, load_fails=False):
+        sent: list[str] = []
+
+        def make(**kwargs):
+            return FakeClient(can_load, load_fails)
+
+        async def fake_run(client, session_id, prompt, stuck_timeout, max_retries):
+            sent.append(prompt)
+            return {"stop_reason": "end_turn", "text": "ok"}
+
+        monkeypatch.setattr(acp_client, "ACPClient", make)
+        monkeypatch.setattr(acp_client, "run_with_stuck_detection", fake_run)
+        response = asyncio.run(invoke_opencode_acp(
+            prompt="the request", fresh_session_prompt="the request and the conversation",
+            cwd="/w", session_id="old"))
+        return sent, response
+
+    def test_a_loaded_session_is_sent_the_request_alone(self, monkeypatch):
+        sent, response = self.prompts(monkeypatch, can_load=True)
+        assert sent == ["the request"]
+        assert response["resumed"] is True
+
+    def test_an_agent_without_load_is_sent_the_conversation(self, monkeypatch):
+        sent, response = self.prompts(monkeypatch, can_load=False)
+        assert sent == ["the request and the conversation"]
+        assert response["resumed"] is False
+
+    def test_a_failed_load_is_sent_the_conversation(self, monkeypatch):
+        sent, response = self.prompts(monkeypatch, can_load=True, load_fails=True)
+        assert sent == ["the request and the conversation"]
+        assert response["resumed"] is False
+
+
+FAKE_AGENT = Path(__file__).resolve().parent / "fake_acp_agent.py"
+
+
+def _two_firings(tmp_path, load: str, payload: str = "", **agent_kw) -> list[dict]:
+    """Two firings of one agent over the fake connector of `fake_acp_agent.py`;
+    what the connector was sent, in order. *payload* pads each item."""
+    from wfpy import Port, action, agent, connect, guard, run, task, workflow
+
+    @task
+    class Feed:
+        _sent: int = 0
+
+        class Ports:
+            Out = Port[str](direction="out")
+
+        @action(produces={"Out": 1})
+        @guard(lambda self: self._sent < 2)
+        def emit(self) -> str:
+            self._sent += 1
+            return f"item {self._sent}{payload}"
+
+    @agent(prompt="Answer.", transport="acp", **agent_kw)
+    class Writer:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+    @workflow(outputs={"Out": str})
+    def wf() -> None:
+        feed = Feed()
+        writer = Writer()
+        connect(feed.Out, writer.In)
+        connect(writer.Out, "Out")
+
+    log = tmp_path / "connector.jsonl"
+    command = shlex.join([sys.executable, str(FAKE_AGENT), str(log), *([load] if load else [])])
+    result = run(wf, {}, out_dir=tmp_path / "out", run_id="r", agent_cli_acp_command=command)
+    assert result == {"Out": ["reply 1", "reply 2"]}
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+class TestAConnectorThatCannotLoadTheSession:
+    """The same, through a run and a connector: `fake_acp_agent.py`."""
+
+    @pytest.mark.parametrize("load", ["", "fail"])
+    def test_the_second_firing_is_sent_the_first(self, tmp_path, load):
+        first, second = _two_firings(tmp_path, load)
+        assert second["session"] != first["session"]
+        assert "Conversation history:" not in first["prompt"]
+        history = second["prompt"].split("Conversation history:", 1)[1]
+        assert "item 1" in history and "reply 1" in history
+
+    def test_a_loaded_session_is_not_sent_it_again(self, tmp_path):
+        first, second = _two_firings(tmp_path, "ok")
+        assert second["session"] == first["session"]
+        assert "Conversation history:" not in second["prompt"]
+        assert "reply 1" not in second["prompt"]
+
+    def test_an_agent_that_is_not_stateful_is_sent_neither(self, tmp_path):
+        first, second = _two_firings(tmp_path, "", stateful=False)
+        assert second["session"] != first["session"]
+        assert "Conversation history:" not in second["prompt"]
+        assert "reply 1" not in second["prompt"]
+
+    def test_a_payload_larger_than_a_command_line_keeps_the_conversation(self, tmp_path):
+        """An ACP prompt is in the body of a request, not on a command line:
+        the cap that keeps a CLI prompt runnable does not apply, and a large
+        payload no longer silently costs the agent its conversation."""
+        from wfpy._invoke_runtime import CLI_AGENT_PROMPT_MAX_CHARS
+
+        first, second = _two_firings(tmp_path, "", payload=" " * CLI_AGENT_PROMPT_MAX_CHARS)
+        assert len(second["prompt"]) > CLI_AGENT_PROMPT_MAX_CHARS
+        history = second["prompt"].split("Conversation history:", 1)[1]
+        assert "item 1" in history and "reply 1" in history

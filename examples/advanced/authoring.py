@@ -120,6 +120,10 @@ else:
         connector=CONNECTOR,
         model=MODEL,
         timeout_ms=600_000,  # a file-sized reply exceeds the 120 s default
+        # One task folder a firing, and the folders have nothing to do with
+        # each other: with the default, each request would carry the
+        # file-sized workflows written before it.
+        stateful=False,
     )
     class Author:
         class Ports:
