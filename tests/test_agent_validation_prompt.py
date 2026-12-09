@@ -90,3 +90,19 @@ def test_the_command_is_one_shell_line_whatever_its_arguments(tmp_path: Path) ->
 def test_an_lsp_check_adds_no_instructions(tmp_path: Path) -> None:
     lsp = AgentOutputValidator(cmd="clangd", kind="lsp", ports=["Code"])
     assert _prompt(tmp_path, lsp) == "Write it."
+
+
+def test_only_a_file_port_is_answered_with_the_path_of_its_file(tmp_path: Path) -> None:
+    # A text port checked through a file still hands on its text: a path
+    # given as its value would reach the next node as the text.
+    prompt = _prompt(tmp_path, AgentOutputValidator(cmd="wc", args=["{file}"], ports=["Code"]))
+    assert "as the value of a File port, the absolute path of the file you saved it to" in prompt
+    assert "as the value of any other port, the text you checked itself, never a path" in prompt
+
+
+def test_the_file_a_check_saved_is_found_before_any_other(tmp_path: Path) -> None:
+    from wfpy._agent_io_runtime import _find_kernel_in_work_dir
+
+    (tmp_path / "Host.cpp").write_text("int host() { return 0; }\n" * 10)
+    (tmp_path / "Kernel.cpp").write_text("int kernel() { return 1; }\n" * 10)
+    assert _find_kernel_in_work_dir(tmp_path, ".cpp", first="Kernel.cpp") == tmp_path / "Kernel.cpp"

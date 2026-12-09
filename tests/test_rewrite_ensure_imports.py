@@ -53,7 +53,9 @@ def test_a_new_agent_loads_as_an_acp_agent_with_text_ports(tmp_path: Path) -> No
     spec = meta.agent_spec
     assert spec.transport == "acp"
     assert not spec.connector and not spec.model
-    assert "inputs.In" in spec.prompt
+    # It says what to do, and leaves where the request is and how to answer
+    # to wfpy's own instruction.
+    assert spec.prompt == "Do what the request you are given asks."
     assert {name: port.port_type for name, port in meta.input_ports.items()} == {"In": str}
     assert {name: port.port_type for name, port in meta.output_ports.items()} == {"Out": str}
 

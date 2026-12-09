@@ -408,7 +408,7 @@ def test_create_task_type_writes_an_agent_that_runs_as_written(project: Path) ->
     after = _text(project, "compile/flow.py")
     assert (
         "\n\n\n@agent(\n"
-        '    prompt="Do what the request in inputs.In asks. Reply with the result only.",\n'
+        '    prompt="Do what the request you are given asks.",\n'
         '    transport="acp",\n'
         ")\n"
         "class Helper:\n"

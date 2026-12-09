@@ -25,7 +25,10 @@ def test_the_policy_forbids_every_tool_by_default() -> None:
 
 def test_the_policy_leaves_the_ask_user_tool_to_an_agent_served_it() -> None:
     prompt = _build_cli_prompt_with_tools_mode("Ask.", "{}", "wfpy-none", ask_user=True)
-    assert f"{FORBIDS}, except the ask_user tool: use it to put a question to the user." in prompt
+    assert (
+        f"{FORBIDS}, except the ask_user tool of the wfpy MCP server: "
+        "use it to put a question to the user."
+    ) in prompt
     assert prompt.endswith("Return only final strict JSON output.")
 
 
