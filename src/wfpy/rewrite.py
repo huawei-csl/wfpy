@@ -8,6 +8,7 @@ import keyword
 import re
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, NoReturn, Sequence
 
@@ -22,6 +23,7 @@ from wfpy._drawable_source import (
     syntax_fault,
 )
 from wfpy._source_repair import SourceFault
+from wfpy._source_text import python_literal, writable_between
 from wfpy.types import ResourceNames, port_side_by_name, port_without_direction_notice, resource_names, type_text
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
@@ -584,17 +586,57 @@ def _with_removed(items: list[Any], at: int) -> list[Any]:
 def _string_value(node: cst.CSTNode | None) -> str | None:
     """The value of a plain string literal (`"x"`, `'x'`), else None."""
     if isinstance(node, cst.SimpleString):
-        value = node.evaluated_value
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                value = node.evaluated_value
+        except (SyntaxError, ValueError):
+            return None
         return value if isinstance(value, str) else None
     return None
+
+
+def _string_constant(node: cst.CSTNode) -> str | None:
+    """The value of a string literal, plain (`"Out"`, `'Out'`) or written in
+    parts (`"O" "ut"`), else None; None too for one Python refuses to read
+    (`"\\N{BOGUS}"`), which libcst parses."""
+    if isinstance(node, (cst.SimpleString, cst.ConcatenatedString)):
+        try:
+            # An escape Python does not know (`"C:\\dir"`) warns as it is
+            # read; the value is still the one the file gives.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                value = node.evaluated_value
+        except (SyntaxError, ValueError):
+            return None
+        return value if isinstance(value, str) else None
+    return None
+
+
+def _same_endpoint(written: cst.BaseExpression, given: str) -> bool:
+    """Whether the argument `written` of a `connect(...)` is the endpoint
+    the IDE names as source text: a workflow's port by its name, whatever
+    the quotes of either (`"Out"`, `'Out'`), a node's port as the same
+    expression but for whitespace."""
+    written_name = _string_constant(written)
+    if written_name is not None:
+        try:
+            return written_name == _string_constant(cst.parse_expression(given.strip()))
+        except cst.ParserSyntaxError:
+            return False
+    return _same_tokens(cst.Module([]).code_for_node(written), given)
 
 
 def _quoted_like(original: cst.SimpleString, value: str) -> cst.SimpleString:
     """A string literal of `value` in the quotes `original` is written in."""
     quote = original.quote
     prefix = original.prefix
-    if quote in value or "\\" in value:
-        return cst.SimpleString(repr(value))
+    # Anything the literal would have to escape (its quote, a backslash, a
+    # control character, a lone surrogate) is written by `python_literal`,
+    # which escapes it: put between the quotes as it is, it would break the
+    # file or change the value.
+    if not writable_between(value, quote):
+        return cst.SimpleString(python_literal(value))
     return cst.SimpleString(f"{prefix}{quote}{value}{quote}")
 
 
@@ -2292,7 +2334,7 @@ class RewriteEngine:
                 name = str(spec.get("name", ""))
                 if not name:
                     raise RewriteError(message="workflow port requires name")
-                return repr(name)
+                return python_literal(name)
             if kind == "actor":
                 actor = str(spec.get("actor", ""))
                 port = str(spec.get("port", ""))
@@ -2354,7 +2396,7 @@ class RewriteEngine:
         for key, value in (params or {}).items():
             if not str(key).isidentifier() or keyword.iskeyword(str(key)):
                 raise RewriteError(message=f"Invalid parameter name: {key}", diagnostic={"code": "invalid_parameter_name"})
-            args.append(_keyword_arg(str(key), cst.parse_expression(repr(value))))
+            args.append(_keyword_arg(str(key), cst.parse_expression(python_literal(value))))
             written.add(str(key))
         for key, text in (expressions or {}).items():
             if not str(key).isidentifier() or keyword.iskeyword(str(key)):
@@ -4132,7 +4174,7 @@ class RewriteEngine:
                     right = expr.args[1].value
                     if left is None or right is None:
                         continue
-                    if cst.Module([]).code_for_node(left) == from_expr and cst.Module([]).code_for_node(right) == to_expr:
+                    if _same_endpoint(left, from_expr) and _same_endpoint(right, to_expr):
                         self.removed = True
                         return cst.RemovalSentinel.REMOVE
                 return updated_node
