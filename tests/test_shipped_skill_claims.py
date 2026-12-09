@@ -1387,6 +1387,52 @@ class TestWhatReachesTheConnector:
         assert "Answer calmly, in one sentence." in spec["effectivePromptWithRuntime"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake opencode is a shell script")
+class TestAnAgentThatNamesNoConnector:
+    """`opencode` on the PATH is the fake connector, and answers with the
+    OPENCODE_CONFIG_CONTENT it was started with: where wfpy tells OpenCode
+    the model, and `<unset>` when it tells it none."""
+
+    @pytest.fixture()
+    def config(self, tmp_path, monkeypatch):
+        pytest.importorskip("acp")
+        import os
+        import shlex
+
+        from wfpy import connectors
+
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        agent_line = shlex.join([sys.executable, str(FAKE_ACP_AGENT), str(tmp_path / "log.jsonl"),
+                                 "--echo-env", "OPENCODE_CONFIG_CONTENT"])
+        (bin_dir / "opencode").write_text(f'#!/bin/sh\nshift\nexec {agent_line} "$@"\n')
+        (bin_dir / "opencode").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        (tmp_path / "config" / "wfpy").mkdir(parents=True)
+        # The workflow is defined here, in wfpy's own project: no workspace file.
+        monkeypatch.setattr(connectors, "workspace_file", lambda root: None)
+        return tmp_path / "config" / "wfpy" / "connectors.toml"
+
+    @staticmethod
+    def answer(out_dir: Path) -> Any:
+        @agent(prompt="Answer.", transport="acp", use_skill=False, stateful=False)
+        class Answer:
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+        return items_through(Answer, out_dir, ["question"])["Out"]
+
+    def test_the_opencode_table_of_a_connectors_file_gives_its_model(self, tmp_path, config):
+        config.write_text('[connectors.opencode]\nmodel = "local/from-the-file"\n')
+        assert self.answer(tmp_path / "out") == ['{"model": "local/from-the-file"}']
+
+    def test_without_it_opencode_runs_on_its_own_default(self, tmp_path, config):
+        assert self.answer(tmp_path / "out") == ["<unset>"]
+
+
 # ── wfpy-workflow-builder ──────────────────────────────────────────────────
 
 

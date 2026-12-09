@@ -32,6 +32,13 @@ A connector is AVAILABLE when its command's first word resolves on the PATH.
 ``@agent(transport="acp", connector="claude")``; a run's default is
 ``--acp-connector NAME``; an explicit ``--agent-cli-acp-command`` argv wins
 over both, as before.
+
+An agent that names no connector, in a run that names none and gives no
+command line of its own, spawns OpenCode. When a connectors file declares
+``[connectors.opencode]``, that table applies (its command, model, mode,
+env), as in a run from the IDE, which names ``opencode`` by default
+(:func:`run_default`). With no such table, OpenCode runs as ``opencode acp``
+on the model of its own configuration.
 """
 
 from __future__ import annotations
@@ -206,6 +213,21 @@ def load_connectors(start: str | Path | None = None, *,
     for name, table in _read(ws_path).items():
         found[name] = _from_table(name, table, "workspace", found.get(name))
     return found
+
+
+def run_default(start: str | Path | None = None, *,
+                user: Path | None = None, workspace: Path | None = None) -> str | None:
+    """The connector an agent that names none spawns in a run that names none:
+    ``DEFAULT_CONNECTOR`` when the user's file or the workspace's (for a run
+    starting at ``start``) declares its table, else None. None leaves the
+    agent as it was: OpenCode with its own configuration. The IDE names
+    ``DEFAULT_CONNECTOR`` by default, so with the table a plain ``wfpy run``
+    resolves the same connector as a run from the IDE."""
+    user_path = user if user is not None else user_file()
+    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    if DEFAULT_CONNECTOR in _read(user_path) or DEFAULT_CONNECTOR in _read(ws_path):
+        return DEFAULT_CONNECTOR
+    return None
 
 
 def resolve_connector(name: str, connectors: dict[str, Connector]) -> Connector:

@@ -916,13 +916,29 @@ def _with_model(spec: Any, model: str | None) -> Any:
 def _acp_connector(spec: AgentSpec, options: dict[str, Any]) -> Any:
     """The connector an ACP agent spawns: the agent's own `connector`, else the
     run's `acp_connector`, resolved among the connectors the workspace sees
-    (`wfpy.connectors`); None when neither names one."""
+    (`wfpy.connectors`). When neither names one and the run gives no command
+    line of its own, OpenCode's table of a connectors file, as the IDE would
+    name it (`connectors.run_default`); None when there is none either."""
+    from wfpy.connectors import load_connectors, resolve_connector, run_default
+
+    source = options.get("source_path")
     name = str(getattr(spec, "connector", "") or options.get("acp_connector") or "").strip()
+    if not name and not _acp_command_given(options):
+        name = run_default(source) or ""
     if not name:
         return None
-    from wfpy.connectors import load_connectors, resolve_connector
+    return resolve_connector(name, load_connectors(source))
 
-    return resolve_connector(name, load_connectors(options.get("source_path")))
+
+def _acp_command_given(options: dict[str, Any]) -> bool:
+    """Whether the run gives the ACP agent's command line itself
+    (`--agent-cli-acp-command`, or the OpenCode executable with
+    `--agent-cli-opencode-command`): a connectors file's default does not
+    replace it."""
+    return any(
+        str(options.get(key, "") or "").strip()
+        for key in ("agent_cli_acp_command", "agent_cli_opencode_command")
+    )
 
 
 def _agent_session_record(
@@ -1143,7 +1159,7 @@ def _opencode_config_model(env: dict[str, str]) -> str | None:
 
 def _acp_model_failed_message(
     agent_argv: list[str], error: Exception, told_model: str | None,
-    named: bool, connector_name: str | None,
+    named: bool, connector_name: str | None, *, command_given: bool = False,
 ) -> str:
     """The error of a firing whose ACP agent got no answer from its model:
     which agent, which model, the agent's reason, and where the model came
@@ -1152,9 +1168,13 @@ def _acp_model_failed_message(
     (`told_model`), else the default of the ACP agent's own configuration,
     with where a model can be named. That default is what a template with
     `transport="acp"` runs on, and a firing never said so. A connector's
-    `model` applies only to a connector the agent or the run names
-    (`connector=`, `--acp-connector`): the IDE names one by default,
-    `wfpy run` does not."""
+    `model` applies to the connector the agent or the run names
+    (`connector=`, `--acp-connector`), and, when neither names one, to the
+    `[connectors.opencode]` table of a connectors file (`_acp_connector`).
+    A command line the run gives itself (`command_given`) takes neither
+    from the files: a connector has to be named."""
+    from wfpy.connectors import DEFAULT_CONNECTOR, user_file
+
     model = getattr(error, "model", None)
     reason = getattr(error, "reason", None) or str(error)
     text = (f"ACP agent '{shlex.join(agent_argv)}' got no answer from its model"
@@ -1166,9 +1186,13 @@ def _acp_model_failed_message(
     if told_model:
         return (f"{text} The agent names no model; the OPENCODE_CONFIG_CONTENT of "
                 f"its environment names {told_model}.")
-    where = (f"or on its connector '{connector_name}' (`model` in connectors.toml)"
-             if connector_name else
-             "or run it on a connector that names one (`connector=`, `--acp-connector`)")
+    if connector_name:
+        where = f"or on its connector '{connector_name}' (`model` in connectors.toml)"
+    elif command_given:
+        where = "or run it on a connector that names one (`connector=`, `--acp-connector`)"
+    else:
+        where = (f"or as the `model` of a [connectors.{DEFAULT_CONNECTOR}] table in a "
+                 f"connectors file ({user_file()} or the workspace's .wfpy/connectors.toml)")
     return (
         f"{text} The agent names no model, so it ran on the default model of the "
         "ACP agent's own configuration (for OpenCode, `model` in its opencode.json "
@@ -1430,6 +1454,7 @@ def _invoke_agent_opencode_acp(
             message = _acp_model_failed_message(
                 agent_argv, acp_exc, chosen_model or _opencode_config_model(acp_env),
                 bool(chosen_model), connector.name if connector else None,
+                command_given=_acp_command_given(options),
             )
             debug_meta["acpError"] = message
             logger.warning(message)
