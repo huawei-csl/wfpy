@@ -31,7 +31,7 @@ from wfpy import Port, agent, connect, run, workflow
 
 
 @agent(prompt="Draft a reply to the customer from the brief of the ticket.", transport="mock",
-       mock_outputs={"Out": "Sorry for the delay, a refund is on its way."})
+       mock_outputs={"Out": "Sorry for the delay, a refund is on its way."}, stateful=False)
 class Reply:
     class Ports:
         In = Port[str](direction="in")

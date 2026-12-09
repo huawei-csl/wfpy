@@ -1145,6 +1145,7 @@ def _invoke_agent_opencode_acp(
     output_ports: dict[str, Any] | None = None,
     work_dir: str | None = None,
     agent_input_paths: dict[str, str] | None = None,
+    fresh_session_prompt: str | None = None,
 ) -> tuple[str, list[dict[str, str]], Exception | None, dict[str, Any]]:
     """Invoke agent through OpenCode ACP protocol with stuck detection.
     
@@ -1153,6 +1154,10 @@ def _invoke_agent_opencode_acp(
     
     If validators are provided, constructs an enhanced prompt that instructs
     the agent to validate and fix its output.
+
+    ``fresh_session_prompt`` is the effective prompt for a session that
+    ``session_id`` names and the agent cannot resume: the one with the
+    conversation in it (``_invoke_agent`` builds it).
     """
     import asyncio
     import logging
@@ -1175,30 +1180,35 @@ def _invoke_agent_opencode_acp(
     serves_ask_user = bool(getattr(spec, "ask_user", False)) and callable(elicit)
 
     # Build the full prompt (with validation instructions if validators provided)
-    if validators and output_ports and work_dir:
-        from wfpy._agent_validation_runtime import construct_agent_validation_prompt
-        
-        logger.info(f"Constructing validation prompt with {len(validators)} validators")
-        enhanced_prompt = construct_agent_validation_prompt(
-            original_prompt=effective_prompt,
-            validators=validators,
-            max_attempts=max_validation_attempts,
-            output_ports=output_ports,
-            work_dir=work_dir,
-            agent_input_paths=agent_input_paths,
+    def _full_prompt(effective: str) -> str:
+        if validators and output_ports and work_dir:
+            from wfpy._agent_validation_runtime import construct_agent_validation_prompt
+
+            logger.info(f"Constructing validation prompt with {len(validators)} validators")
+            enhanced_prompt = construct_agent_validation_prompt(
+                original_prompt=effective,
+                validators=validators,
+                max_attempts=max_validation_attempts,
+                output_ports=output_ports,
+                work_dir=work_dir,
+                agent_input_paths=agent_input_paths,
+            )
+            logger.info(f"Validation prompt constructed: {len(enhanced_prompt)} chars (original: {len(effective)} chars)")
+            has_validation = "Validation Instructions" in enhanced_prompt
+            logger.info(f"Validation instructions present: {has_validation}")
+        else:
+            logger.info(f"No validators provided, using original prompt (validators={validators is not None}, output_ports={output_ports is not None}, work_dir={work_dir is not None})")
+            enhanced_prompt = effective
+        return _build_cli_prompt_with_tools_mode(
+            enhanced_prompt,
+            payload_text,
+            cli_tools_mode,
+            ask_user=serves_ask_user,
         )
-        logger.info(f"Validation prompt constructed: {len(enhanced_prompt)} chars (original: {len(effective_prompt)} chars)")
-        has_validation = "Validation Instructions" in enhanced_prompt
-        logger.info(f"Validation instructions present: {has_validation}")
-    else:
-        logger.info(f"No validators provided, using original prompt (validators={validators is not None}, output_ports={output_ports is not None}, work_dir={work_dir is not None})")
-        enhanced_prompt = effective_prompt
-    
-    full_prompt = _build_cli_prompt_with_tools_mode(
-        enhanced_prompt,
-        payload_text,
-        cli_tools_mode,
-        ask_user=serves_ask_user,
+
+    full_prompt = _full_prompt(effective_prompt)
+    full_fresh_session_prompt = (
+        _full_prompt(fresh_session_prompt) if session_id and fresh_session_prompt else None
     )
     
     logger.info(f"Full prompt length: {len(full_prompt)} chars, payload length: {len(payload_text)} chars")
@@ -1290,6 +1300,7 @@ def _invoke_agent_opencode_acp(
                 mode=session_mode,
                 mcp_servers=mcp_servers,
                 effort=session_effort,
+                fresh_session_prompt=full_fresh_session_prompt,
             )
         )
         if ask_server is not None:
@@ -1302,6 +1313,9 @@ def _invoke_agent_opencode_acp(
         )
         if session is not None:
             debug_meta["agentSession"] = session
+        if session_id:
+            # Whether the session named was resumed, or a new one opened.
+            debug_meta["acpSessionResumed"] = bool(response.get("resumed"))
         if on_event is not None:
             end_event: dict[str, Any] = {
                 "type": "agent.message.end",

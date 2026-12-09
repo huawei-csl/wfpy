@@ -1680,13 +1680,20 @@ def _step_agent(
 
     # Resolve prior history for stateful agents
     prior_history = actor.chat_history if agent_spec.stateful else None
+    # The messages before this firing, held so that `--agent-debug` writes
+    # only the ones it adds (held, not their ids: a message trimmed away and
+    # freed would give its id to a new one).
+    history_before_firing = list(actor.chat_history)
     transport_mode = _normalize_agent_transport(agent_spec)
     is_opencode_cli = transport_mode in {"opencode-cli", "opencode-acp"}
     opencode_session_id = ""
     if is_opencode_cli and agent_spec.stateful:
         opencode_session_id = str(actor.agent_cli_session_ids.get("opencode") or "").strip()
+    # An OpenCode CLI session holds the conversation. An ACP session does only
+    # when the agent can load it: the history goes along, and `_invoke_agent`
+    # sends it only to a new session.
     prior_history_for_request = prior_history
-    if is_opencode_cli and opencode_session_id:
+    if transport_mode == "opencode-cli" and opencode_session_id:
         prior_history_for_request = None
 
     effective_prompt, skill_debug_meta = _build_effective_agent_prompt(agent_spec, plan)
@@ -2575,12 +2582,17 @@ def _step_agent(
                 "parsedOutputs": {k: str(v)[:500] for k, v in parsed_outputs.items()},
             },
         )
-        if agent_spec.stateful and actor.chat_history:
+        # What this firing added to the conversation, not all of it: a file
+        # of the whole conversation at each firing grew the folder with the
+        # square of the firings. Read in order, the files give the conversation.
+        earlier = {id(message) for message in history_before_firing}
+        added = [message for message in actor.chat_history if id(message) not in earlier]
+        if agent_spec.stateful and added:
             _write_agent_debug_artifact(
                 debug_out_dir,
                 actor.name,
                 f"chat_history__{actor.fire_count}",
-                actor.chat_history,
+                added,
             )
 
     agent_step_duration_ms = int((time.perf_counter() - agent_step_started) * 1000)
