@@ -8,6 +8,7 @@ import keyword
 import re
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, NoReturn, Sequence
 
@@ -22,7 +23,7 @@ from wfpy._drawable_source import (
     syntax_fault,
 )
 from wfpy._source_repair import SourceFault
-from wfpy._source_text import python_literal
+from wfpy._source_text import python_literal, writable_between
 from wfpy.types import port_side_by_name, port_without_direction_notice
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
@@ -585,7 +586,12 @@ def _with_removed(items: list[Any], at: int) -> list[Any]:
 def _string_value(node: cst.CSTNode | None) -> str | None:
     """The value of a plain string literal (`"x"`, `'x'`), else None."""
     if isinstance(node, cst.SimpleString):
-        value = node.evaluated_value
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                value = node.evaluated_value
+        except (SyntaxError, ValueError):
+            return None
         return value if isinstance(value, str) else None
     return None
 
@@ -596,7 +602,11 @@ def _string_constant(node: cst.CSTNode) -> str | None:
     (`"\\N{BOGUS}"`), which libcst parses."""
     if isinstance(node, (cst.SimpleString, cst.ConcatenatedString)):
         try:
-            value = node.evaluated_value
+            # An escape Python does not know (`"C:\\dir"`) warns as it is
+            # read; the value is still the one the file gives.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                value = node.evaluated_value
         except (SyntaxError, ValueError):
             return None
         return value if isinstance(value, str) else None
@@ -621,7 +631,11 @@ def _quoted_like(original: cst.SimpleString, value: str) -> cst.SimpleString:
     """A string literal of `value` in the quotes `original` is written in."""
     quote = original.quote
     prefix = original.prefix
-    if quote in value or "\\" in value:
+    # Anything the literal would have to escape (its quote, a backslash, a
+    # control character, a lone surrogate) is written by `python_literal`,
+    # which escapes it: put between the quotes as it is, it would break the
+    # file or change the value.
+    if not writable_between(value, quote):
         return cst.SimpleString(python_literal(value))
     return cst.SimpleString(f"{prefix}{quote}{value}{quote}")
 

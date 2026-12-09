@@ -1590,7 +1590,8 @@ def demo():
 @pytest.mark.parametrize(
     "value",
     ["Out", "it's", 'say "hi"', "back\\slash", "two\nlines", "tab\there", "é ü 中", "\x01", "\x7f",
-     "\ud800", ["a", 1, None], ("a",), (), {"k": ["v", 2.5]}, True, None, -3],
+     "\ud800", "\U0001F600\ud800", "\U0001F600", "\x85\u2028", ["a", 1, None], ("a",), (),
+     {"k": ["v", 2.5]}, True, None, -3],
 )
 def test_python_literal_reads_back_as_the_value(value: Any) -> None:
     import ast
@@ -1635,3 +1636,76 @@ def demo():
     body = Path(engine.file_path).read_text(encoding="utf-8").split("def demo", 1)[1]
     assert '"O" "ut"' not in body
     assert "NO SUCH NAME" in body
+
+
+def test_delete_edge_takes_one_of_two_connects_of_one_pair(tmp_path: Path) -> None:
+    """Two `connect` lines of one pair are two edges (two connections at
+    runtime): a delete takes the first, whatever the quotes of either."""
+    source = """
+from wfpy import workflow, connect
+
+
+@workflow
+def demo():
+    a = A()
+    connect(a.out, "Out")
+    connect(a.out, 'Out')
+"""
+    engine = _engine_from_source(tmp_path, source)
+    engine.delete_edge(workflow="demo", from_expr="a.out", to_expr="'Out'")
+    engine.save()
+    body = Path(engine.file_path).read_text(encoding="utf-8").split("def demo", 1)[1]
+    assert body.count("connect(") == 1
+    assert "connect(a.out, 'Out')" in body
+
+
+def test_delete_edge_reads_a_string_with_an_unknown_escape_without_a_warning(tmp_path: Path) -> None:
+    import warnings
+
+    source = r"""
+from wfpy import workflow, connect
+
+
+@workflow
+def demo():
+    a = A()
+    connect(a.out, "x\d")
+    connect(a.out, "Out")
+"""
+    engine = _engine_from_source(tmp_path, source)
+    with warnings.catch_warnings(record=True) as heard:
+        warnings.simplefilter("always")
+        engine.delete_edge(workflow="demo", from_expr="a.out", to_expr="'Out'")
+    assert [str(w.message) for w in heard] == []
+    # Even with warnings made errors, the string is read as the file gives it.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        engine.delete_edge(workflow="demo", from_expr="a.out", to_expr=r"'x\\d'")
+
+
+@pytest.mark.parametrize(
+    ("written", "value", "expected"),
+    [
+        ("'x'", "plain", "'plain'"),
+        ("'x'", 'say "hi"', "'say \"hi\"'"),
+        ("'x'", "it's", '"it\'s"'),
+        ("'x'", "two\nlines", '"two\\nlines"'),
+        ("'x'", "\ud800", '"\\ud800"'),
+        ('"x"', "back\\slash", '"back\\\\slash"'),
+    ],
+)
+def test_a_renamed_string_keeps_its_quotes_unless_its_value_needs_an_escape(
+    written: str, value: str, expected: str
+) -> None:
+    import ast
+
+    import libcst as cst
+
+    from wfpy.rewrite import _quoted_like
+
+    original = cst.parse_expression(written)
+    assert isinstance(original, cst.SimpleString)
+    text = _quoted_like(original, value).value
+    assert text == expected
+    text.encode("utf-8")
+    assert ast.literal_eval(text) == value
