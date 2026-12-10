@@ -196,9 +196,15 @@ start VS Code from a shell, or give the full path in a connectors file (below).
 
 - **One agent:** `@agent(transport="acp", connector="claude")`.
 - **A run's default:** `wfpy run flow.py --acp-connector claude`. Agents that
-  name no connector use it. Without the flag the default is `opencode`.
+  name no connector use it. Without the flag the default is OpenCode. When a
+  connectors file (below) has a `[connectors.opencode]` table, the run applies
+  it (its command, model, mode and env), as a run from the IDE does. With no
+  such table, OpenCode runs as `opencode acp`, on the model of its own
+  configuration.
 - **An explicit command line:** `--agent-cli-acp-command "claude-agent-acp"`
-  wins over both.
+  wins over both. A run that gives its own command line, or its own OpenCode
+  executable with `--agent-cli-opencode-command`, takes no
+  `[connectors.opencode]` table from the files.
 - **The wfpy IDE:** the `wfpy.acp.connector` setting chooses the connector for
   the chat and for runs started from the editor (default `opencode`).
 
@@ -248,8 +254,9 @@ command = "claude-agent-acp"          # argv, split as a shell would
 model = "sonnet"                      # a model the agent offers
 mode = "acceptEdits"                  # a session mode the agent offers
 
-[connectors.opencode]
+[connectors.opencode]                 # also what an agent that names no connector runs
 command = "/opt/opencode/bin/opencode acp"
+model = "opencode/big-pickle"         # for an agent that names no model
 http_api = true                       # OpenCode's HTTP API beside ACP
 
 [connectors.claude-work]              # a second Claude connector, with its own env

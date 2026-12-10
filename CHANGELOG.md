@@ -70,6 +70,27 @@ and Claude Code a turn as well.
   its description ends with the root.
 
 ### Changed
+- A plain `wfpy run` applies `[connectors.opencode]` as the IDE does. An
+  `acp` agent that names no connector, in a run that names none
+  (`--acp-connector`), runs OpenCode. When the user's connectors file
+  (`$XDG_CONFIG_HOME/wfpy/connectors.toml`) or the workspace's
+  (`.wfpy/connectors.toml`) has a `[connectors.opencode]` table, the run now
+  applies it, its `model` above all, by the resolution a run that names
+  `opencode` goes through. The IDE names `opencode` by default, so an agent
+  with no model ran on that `model` from the IDE and on the default model of
+  OpenCode's own configuration from a terminal. With no connectors file, or
+  no such table in it, nothing changes. A run that gives the agent's command
+  line itself (`--agent-cli-acp-command`, `--agent-cli-opencode-command`)
+  takes no table from the files, as before. Such a run now reads the
+  connectors files, as a run from the IDE does: a file that does not parse
+  fails the agent's firing, and the error now names the file (it gave the
+  line alone).
+- The OpenCode CLI that an ACP firing falls back to is the OpenCode of the
+  connector spawned: its command line without `acp`, unless the run names
+  an OpenCode command of its own (`--agent-cli-opencode-command`), with the
+  connector's `env` over the workflow's. It was `opencode` from the `PATH`
+  without the connector's environment, beside an ACP agent the connector
+  started from another path, with its API key, say.
 - `@agent` now keeps conversation context across firings of the same instance
   by default. Existing workflows that depend on each request starting fresh
   should set `stateful=False` on those agents. The examples whose agents read
@@ -150,7 +171,8 @@ and Claude Code a turn as well.
   needed an API key, and with `Port[Any]` ports, which the payload gives
   the model as `typing.Any`. ACP with no connector and no model runs on the
   connector of the run (the one the IDE has chosen, or `--acp-connector`,
-  else OpenCode when it is installed) and its model. Task, tool and viewer
+  else OpenCode when it is installed, with the `[connectors.opencode]` table
+  of a connectors file when one has it) and its model. Task, tool and viewer
   classes keep `Port[Any]`.
 
 ### Fixed
@@ -163,13 +185,13 @@ and Claude Code a turn as well.
   session and the reason the agent gave. An agent that names no model
   (none of the agent templates does) is told that it ran on the default
   model of the ACP agent's own configuration, and where a model can be
-  named: on the agent, or on a connector the agent or the run names (a
-  connector's `model` applies only then; the IDE names `opencode` by
-  default, `wfpy run` names none). Each error OpenCode retries after is
-  logged as a warning when it comes, and `acpSessionModel` in the response
-  of `--agent-debug` names the model. Another ACP failure still falls back
-  to the CLI, and when the CLI fails too, its error says what ACP failed
-  with. A turn that fails now ends for the run's observers
+  named: on the agent, on the connector it ran on, or, when it ran on none,
+  as the `model` of a `[connectors.opencode]` table in a connectors file
+  (the user's or the workspace's, both named). Each error OpenCode retries
+  after is logged as a warning when it comes, and `acpSessionModel` in the
+  response of `--agent-debug` names the model. Another ACP failure still
+  falls back to the CLI, and when the CLI fails too, its error says what ACP
+  failed with. A turn that fails now ends for the run's observers
   (`agent.message.end`, stop reason `error`), as one that answers does.
 - An `acp` agent runs in the environment of the run, as the agent of a CLI
   transport does, with the workflow's `@config` env and then the `env` of

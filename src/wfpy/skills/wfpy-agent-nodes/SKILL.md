@@ -58,6 +58,13 @@ The agent's model option has no 'no-such-model'; it offers ['default', 'opus', .
 and the turn runs on the session's default model. A name that matches logs
 `Session model set to <value>` at INFO; look for one of the two lines.
 
+**An agent that names no connector runs OpenCode.** When the run names none either
+(`--acp-connector`), wfpy applies the `[connectors.opencode]` table of a connectors file,
+`~/.config/wfpy/connectors.toml` or the project's `.wfpy/connectors.toml`, if one has it:
+its `model` is the model of such an agent that names no model, from a terminal as from the
+IDE. Without that table, OpenCode runs on the default model of its own configuration, which
+wfpy does not see; name `model=` on an agent whose run must not depend on the machine.
+
 ## Loading a skill
 
 `skill="<name>"` puts that skill's instructions (the body of its `<name>/SKILL.md`) at the

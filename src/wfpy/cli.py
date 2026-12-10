@@ -897,7 +897,8 @@ def main() -> None:
         "--acp-connector",
         default=None,
         help="The ACP connector an agent on the acp transport spawns when it names none "
-        "(`wfpy connectors` lists them; default opencode)",
+        "(`wfpy connectors` lists them). Default: OpenCode, with the [connectors.opencode] "
+        "table of a connectors file when one has it, else on its own configuration",
     )
     run_parser.add_argument(
         "--acp-stuck-timeout-ms",
