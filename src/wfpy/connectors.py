@@ -189,7 +189,12 @@ def _read(path: Path | None) -> dict[str, dict[str, Any]]:
     if path is None or not path.is_file():
         return {}
     with open(path, "rb") as fp:
-        data = tomllib.load(fp)
+        try:
+            data = tomllib.load(fp)
+        except tomllib.TOMLDecodeError as exc:
+            # tomllib names the line, not the file: an agent that names no
+            # connector reads the user's file too, and the error has to say which.
+            raise ValueError(f"{path}: {exc}") from exc
     tables = data.get("connectors", {})
     if not isinstance(tables, dict):
         raise ValueError(f"{path}: `connectors` must be a table of tables")

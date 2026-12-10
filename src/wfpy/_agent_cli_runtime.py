@@ -1022,20 +1022,51 @@ def _agent_start_summary(spec: AgentSpec, options: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
-def _acp_agent_argv(options: dict[str, Any], spec: AgentSpec | None = None) -> list[str]:
+_UNRESOLVED: Any = object()
+
+
+def _acp_agent_argv(
+    options: dict[str, Any], spec: AgentSpec | None = None, *, connector: Any = _UNRESOLVED
+) -> list[str]:
     """The ACP agent's command line: the `agent_cli_acp_command` option
     verbatim (any agent speaking ACP over stdio), else the connector the
-    agent or the run names, else the OpenCode command's `acp` subcommand."""
+    agent or the run names, else the OpenCode command's `acp` subcommand.
+    `connector` is the one `_acp_connector` resolved for the firing, so that
+    the command line and the connector come from one reading of the files;
+    left out, it is resolved here."""
     raw = str(options.get("agent_cli_acp_command", "") or "").strip()
     if raw:
         return shlex.split(raw)
-    connector = _acp_connector(spec, options) if spec is not None else None
+    if connector is _UNRESOLVED:
+        connector = _acp_connector(spec, options) if spec is not None else None
     if connector is not None:
         return list(connector.argv)
     return [
         _expand_command(str(options.get("agent_cli_opencode_command", "")).strip(), "opencode")[0],
         "acp",
     ]
+
+
+def _cli_fallback_options(
+    options: dict[str, Any], agent_argv: list[str], connector: Any
+) -> dict[str, Any]:
+    """The options of the OpenCode CLI an ACP firing falls back to. When the
+    agent spawned was its connector's, the CLI is that connector's OpenCode
+    (its command line without the `acp` subcommand), unless the run names an
+    OpenCode command of its own, and it runs with the connector's `env` over
+    the workflow's. Else the run's own options: the CLI ran `opencode` from
+    the PATH without the connector's environment, beside an ACP agent that
+    a connector started from another path with another environment."""
+    if connector is None or agent_argv != list(connector.argv):
+        return options
+    fallback = dict(options)
+    own = str(options.get("agent_cli_opencode_command", "") or "").strip()
+    if not own and len(agent_argv) > 1 and agent_argv[-1] == "acp":
+        fallback["agent_cli_opencode_command"] = shlex.join(agent_argv[:-1])
+    if connector.env:
+        wf_env = options.get("_wf_env")
+        fallback["_wf_env"] = {**(wf_env if isinstance(wf_env, dict) else {}), **connector.env}
+    return fallback
 
 
 def _acp_agent_is_opencode(agent_argv: list[str], opencode_command: str, connector: Any) -> bool:
@@ -1291,9 +1322,11 @@ def _invoke_agent_opencode_acp(
         str(options.get("agent_cli_opencode_command", "")).strip(),
         "opencode"
     )[0]
-    agent_argv = _acp_agent_argv(options, spec)
-    on_permission = _acp_permission_handler(spec, options)
+    # One reading of the connectors files for the firing: the command line
+    # and the connector (its model, env, mode) come from the same tables.
     connector = _acp_connector(spec, options)
+    agent_argv = _acp_agent_argv(options, spec, connector=connector)
+    on_permission = _acp_permission_handler(spec, options)
     # The model: the wfpy agent's, else the connector's; with neither, the ACP
     # agent keeps the one it is set up with. OpenCode is told through
     # OPENCODE_CONFIG_CONTENT (below), the others through the session's
@@ -1477,7 +1510,7 @@ def _invoke_agent_opencode_acp(
             payload_text,
             verbose=False,
             effective_prompt=effective_prompt,
-            plan_options=plan_options,
+            plan_options=_cli_fallback_options(options, agent_argv, connector),
             session_id=session_id,
             continue_session=continue_session,
         )

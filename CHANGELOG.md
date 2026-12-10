@@ -81,7 +81,16 @@ and Claude Code a turn as well.
   OpenCode's own configuration from a terminal. With no connectors file, or
   no such table in it, nothing changes. A run that gives the agent's command
   line itself (`--agent-cli-acp-command`, `--agent-cli-opencode-command`)
-  takes no table from the files, as before.
+  takes no table from the files, as before. Such a run now reads the
+  connectors files, as a run from the IDE does: a file that does not parse
+  fails the agent's firing, and the error now names the file (it gave the
+  line alone).
+- The OpenCode CLI that an ACP firing falls back to is the OpenCode of the
+  connector spawned: its command line without `acp`, unless the run names
+  an OpenCode command of its own (`--agent-cli-opencode-command`), with the
+  connector's `env` over the workflow's. It was `opencode` from the `PATH`
+  without the connector's environment, beside an ACP agent the connector
+  started from another path, with its API key, say.
 - `@agent` now keeps conversation context across firings of the same instance
   by default. Existing workflows that depend on each request starting fresh
   should set `stateful=False` on those agents. The examples whose agents read

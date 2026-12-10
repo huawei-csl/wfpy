@@ -6,6 +6,8 @@ like RuntimeActor, FifoPlan, TaskMeta, AgentSpec, and PortDescriptor.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -275,6 +277,34 @@ def clean_agent_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clear all agent-related environment variables."""
     for var in _AGENT_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+
+
+_TESTER_XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME")
+
+
+@pytest.fixture(scope="session")
+def _no_config_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("no-config")
+
+
+@pytest.fixture(autouse=True)
+def no_connectors_file_of_the_tester(
+    monkeypatch: pytest.MonkeyPatch, _no_config_dir: Path
+) -> None:
+    """An ACP agent that names no connector reads the user's connectors file
+    (`[connectors.opencode]`): in a test, the file of whoever runs the tests
+    is not read. A test that sets XDG_CONFIG_HOME reads the file under it,
+    and one that patches `user_file` reads the one it gives."""
+    from wfpy import connectors
+
+    real = connectors.user_file
+
+    def user_file() -> Path:
+        if os.environ.get("XDG_CONFIG_HOME") != _TESTER_XDG_CONFIG_HOME:
+            return real()
+        return _no_config_dir / "wfpy" / "connectors.toml"
+
+    monkeypatch.setattr(connectors, "user_file", user_file)
 
 
 @pytest.fixture

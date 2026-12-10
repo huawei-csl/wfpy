@@ -14,6 +14,7 @@ through. With no file, or no such table in it, nothing changes.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -113,6 +114,62 @@ class TestWhichConnectorTheAgentSpawns:
     def test_the_start_line_names_the_connector_and_its_model(self, files):
         files.user.write_text(SECTION)
         assert rt._agent_start_summary(spec(), {}) == "transport=acp, connector=opencode, model=m/x"
+
+    def test_a_file_that_does_not_parse_is_named(self, files):
+        # As in a run from the IDE: the file is read, and its fault is the firing's.
+        files.user.write_text("[connectors.opencode\nmodel = 1\n")
+        with pytest.raises(ValueError, match="^" + re.escape(f"{files.user}: ")):
+            rt._acp_connector(spec(), {})
+
+
+class TestTheCliItFallsBackTo:
+    """An ACP failure that is not the model's falls back to the OpenCode CLI:
+    the connector's OpenCode, in the connector's environment."""
+
+    def connector(self, files, table):
+        files.user.write_text(table)
+        connector = rt._acp_connector(spec(), {})
+        return connector, rt._acp_agent_argv({}, spec(), connector=connector)
+
+    def test_the_connector_s_opencode_and_env(self, files):
+        connector, argv = self.connector(
+            files, '[connectors.opencode]\ncommand = "/opt/oc/opencode acp"\nenv = { K = "v" }\n')
+        options = rt._cli_fallback_options({"_wf_env": {"W": "1"}}, argv, connector)
+        assert options["agent_cli_opencode_command"] == "/opt/oc/opencode"
+        assert options["_wf_env"] == {"W": "1", "K": "v"}
+
+    def test_an_opencode_command_of_the_run_s_own_stays(self, files):
+        connector, argv = self.connector(files, '[connectors.opencode]\ncommand = "/opt/oc acp"\n')
+        options = {"agent_cli_opencode_command": "/usr/bin/oc"}
+        assert rt._cli_fallback_options(options, argv, connector) == options
+
+    def test_without_a_connector_the_run_s_options(self, files):
+        options = {"agent_cli_opencode_command": ""}
+        assert rt._cli_fallback_options(options, ["opencode", "acp"], None) is options
+
+    def test_a_failed_turn_falls_back_to_it(self, files, monkeypatch):
+        pytest.importorskip("acp")
+        import wfpy.acp_client as acp_client
+
+        files.user.write_text('[connectors.opencode]\ncommand = "/opt/oc/opencode acp"\n'
+                              'model = "m/x"\nenv = { K = "v" }\n')
+
+        async def failing_invoke(**kwargs):
+            raise RuntimeError("Invalid params: boom")
+
+        seen = {}
+
+        def fake_cli(spec, *args, plan_options=None, **kwargs):
+            seen.update(model=spec.model, options=plan_options)
+            return "ok", [], None, {"transport": "opencode-cli"}
+
+        monkeypatch.setattr(acp_client, "invoke_opencode_acp", failing_invoke)
+        monkeypatch.setattr(rt, "_invoke_agent_opencode_cli", fake_cli)
+        _, _, error, _ = rt._invoke_agent_opencode_acp(
+            spec(), "payload", False, effective_prompt="p", plan_options={})
+        assert error is None and seen["model"] == "m/x"
+        assert seen["options"]["agent_cli_opencode_command"] == "/opt/oc/opencode"
+        assert seen["options"]["_wf_env"] == {"K": "v"}
 
 
 def _unreachable():
