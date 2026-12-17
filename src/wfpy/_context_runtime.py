@@ -5,8 +5,10 @@ from __future__ import annotations
 import copy
 import inspect
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
+
+from wfpy import _time_runtime
 
 __all__ = [
     "_CTX_ALLOWED_OPS",
@@ -345,6 +347,28 @@ class _ActionContextFacade:
         self._view = copy.deepcopy(view)
         self._base_version = int(plan.context_version)
         self._ops: list[dict[str, Any]] = []
+        # The firing this facade is handed to; its tokens are taken by now.
+        self._firing = _time_runtime.current()
+
+    @property
+    def tag(self) -> int:
+        """The tag of the firing: its start, in microseconds since the epoch."""
+        return self._firing.start if self._firing is not None else _time_runtime.now()
+
+    @property
+    def time(self) -> datetime:
+        """The time of the firing (its tag), in UTC.
+
+        Logical time: the latest of the tokens the firing took and of the end
+        of the actor's last firing. Not the wall clock, which ``lateness``
+        compares it with.
+        """
+        return _time_runtime.time_of(self.tag)
+
+    @property
+    def lateness(self) -> timedelta:
+        """How far the wall clock is past the time of the firing."""
+        return timedelta(microseconds=_time_runtime.now() - self.tag)
 
     def get(self, path: str, default: Any = None) -> Any:
         if not _path_allowed(path, self._policy.get("read", [])):

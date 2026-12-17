@@ -8,6 +8,7 @@ Public API::
     from wfpy import task, workflow, connect, if_, loop, Port, Resource, File, Map
     from wfpy import action, guard, agent, tool, viewer, streamblocks, source
     from wfpy import streaming, pipeline, keep, config
+    from wfpy import seconds, minutes, hours, days
     from wfpy import run
 """
 
@@ -48,6 +49,9 @@ from wfpy.core import (
 # Wiring
 from wfpy.graph import connect, if_, loop
 
+# Time: the durations `delay=` and `after=` take
+from wfpy._time_runtime import days, hours, minutes, seconds
+
 # Execution
 from wfpy.runner import run
 
@@ -82,6 +86,11 @@ __all__ = [
     "connect",
     "if_",
     "loop",
+    # Time
+    "seconds",
+    "minutes",
+    "hours",
+    "days",
     # Execution
     "run",
 ]

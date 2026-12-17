@@ -37,7 +37,11 @@ from wfpy._checkpoint_runtime import (
 )
 
 JOURNAL = "run.wf-journal.jsonl"
-VERSION = 1
+# 2: the header says when the run started (`start`), and a firing its logical
+# time (`start`, `end`) and the wall clock when it began (`wall`), all tags:
+# microseconds since the epoch. A version 1 journal has none of them and
+# still replays, its firings at the start of the run that replays them.
+VERSION = 2
 
 
 def actor_path(plan: Any, actor: Any) -> str:
@@ -85,8 +89,11 @@ class Journal:
         graph: str,
         inputs: dict[str, Any] | None,
         resumed_from: str | None = None,
+        start: int | None = None,
     ) -> None:
         head: dict[str, Any] = {"version": VERSION, "workflowName": workflow_name, "graph": graph}
+        if start is not None:
+            head["start"] = start
         if resumed_from is not None:
             head["resumedFrom"] = resumed_from
         else:
@@ -106,12 +113,20 @@ class Journal:
         context_version: int,
         *,
         replayed: bool = False,
+        timing: dict[str, int] | None = None,
     ) -> int:
-        """Append one completed firing; returns its sequence number."""
+        """Append one completed firing; returns its sequence number.
+
+        *timing* is the firing's ``start`` and ``end`` and the ``wall`` clock
+        when it began. A token it produced carries the end, plus the ``after``
+        of its connection.
+        """
         path = actor_path(plan, actor)
         entry: dict[str, Any] = {"actor": path, "fireCount": actor.fire_count}
         if replayed:
             entry["replayed"] = True
+        if timing:
+            entry.update(timing)
         try:
             entry["consumed"] = [
                 [queue.id, len(values), _digest([encode(v, path) for v in values])]
@@ -131,7 +146,7 @@ class Journal:
         except NotResumable as exc:
             # Recorded all the same, so the steps keep their numbers; a resume
             # replays up to this firing and runs it live.
-            for key in ("consumed", "produced", "state", "chatHistory", "context"):
+            for key in ("consumed", "produced", "state", "chatHistory", "context", "clock"):
                 entry.pop(key, None)
             entry["notReplayable"] = str(exc)
         with self._lock:
@@ -209,11 +224,15 @@ class Journal:
         put: list[tuple[Any, Any]] = []
         from wfpy._run_artifacts import _record_edge_token
 
+        # The tokens carry the tag they had: the recorded end, never the
+        # clock. An entry written before tags names none, and its tokens are
+        # at the start of this run.
+        end = entry.get("end")
         for queue_id, tokens in entry["produced"]:
             queue = out_queues[queue_id]
             for token in tokens:
                 value = decode(token)
-                queue.enqueue(value)
+                queue.enqueue(value, tag=end if isinstance(end, int) else None)
                 _record_edge_token(plan, queue, value)
                 put.append((queue, value))
 
@@ -225,7 +244,12 @@ class Journal:
             plan.context_store = decode(context["store"])
             plan.context_version = context["version"]
             plan.context_commit_seq = context["commitSeq"]
-        self.record(plan, actor, taken, put, context_version, replayed=True)
+        timing: dict[str, int] = {
+            key: entry[key] for key in ("start", "end", "wall") if key in entry
+        }
+        if isinstance(end, int):
+            actor.clock = end
+        self.record(plan, actor, taken, put, context_version, replayed=True, timing=timing)
         return True
 
 

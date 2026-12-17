@@ -16,6 +16,8 @@ from wfpy._context_runtime import (
     _build_context_view,
 )
 from wfpy._run_artifacts import _record_edge_token
+from wfpy._time_runtime import current as _current_firing
+from wfpy._time_runtime import duration_us
 from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
 from wfpy.types import File, Resource
 
@@ -102,6 +104,17 @@ def _try_fire_action(
             return False, None
         if not guard_result:
             return False, None
+
+    # The firing takes the time its action declares; an action that declares
+    # none takes no logical time. Set at every attempt: an action tried before
+    # this one, in the same firing, may have passed its guard and done nothing.
+    firing = _current_firing()
+    if firing is not None:
+        firing.delay = (
+            duration_us(adef.delay, f"{actor.name}.{adef.name}: delay")
+            if adef.delay is not None
+            else 0
+        )
 
     # Guard passed — commit consumption (dequeue tokens)
     for port_name, count in consumes.items():

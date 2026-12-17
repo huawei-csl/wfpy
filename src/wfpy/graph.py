@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+from datetime import timedelta
 from typing import Any
 
 import inspect
 
 from wfpy import _graph_context
+from wfpy._time_runtime import duration_us
 from wfpy.core import TaskMeta, WorkflowDef
 from wfpy.types import PortInstance
 
@@ -73,6 +75,9 @@ class Connection:
     to_port: PortInstance | ControlPortInstance | str  # str = workflow-level output port name
     scope_id: str = "scope:root"
     source: dict[str, Any] | None = None
+    # Latency of the edge, in microseconds (`connect(..., after=minutes(10))`):
+    # added to the tag of every token put on it.
+    after: int = 0
 
 
 @dataclasses.dataclass
@@ -300,6 +305,7 @@ class WorkflowGraph:
         source: PortInstance | ControlPortInstance | str,
         target: PortInstance | ControlPortInstance | str,
         *,
+        after: timedelta | None = None,
         caller_frame: Any | None = None,
     ) -> None:
         """Record a connection from *source* to *target*.
@@ -307,7 +313,10 @@ class WorkflowGraph:
         Either endpoint can be:
         - A ``PortInstance`` (``actor.PortName``) — port on an actor instance
         - A ``str`` — workflow-level input/output port name
+
+        ``after`` is the latency of the edge, as a duration.
         """
+        latency = duration_us(after, "connect(after=...)") if after is not None else 0
 
         for role, endpoint in (("source", source), ("target", target)):
             if not isinstance(endpoint, (PortInstance, ControlPortInstance, str)):
@@ -360,6 +369,7 @@ class WorkflowGraph:
                 to_port=target,
                 scope_id=self.current_scope_id,
                 source=source_meta,
+                after=latency,
             )
         )
 
@@ -434,6 +444,8 @@ def _endpoint_error(role: str, endpoint: Any, caller: Any | None) -> str:
 def connect(
     source: PortInstance | ControlPortInstance | str,
     target: PortInstance | ControlPortInstance | str,
+    *,
+    after: timedelta | None = None,
 ) -> None:
     """Connect a source port to a target port in the current workflow graph.
 
@@ -444,6 +456,11 @@ def connect(
         connect(d2.Out, "Output")
 
     The first/last forms use string names for workflow-level I/O ports.
+
+    ``after`` is latency on the edge: a token arrives that much later than it
+    was produced, in logical time, and the producer is free meanwhile::
+
+        connect(ask.Out, review.Late, after=minutes(10))
     """
     if _graph_context._current_graph is None:
         raise RuntimeError(
@@ -456,7 +473,7 @@ def connect(
         caller = frame.f_back if frame is not None else None
     except Exception:
         caller = None
-    _graph_context._current_graph.connect(source, target, caller_frame=caller)
+    _graph_context._current_graph.connect(source, target, after=after, caller_frame=caller)
 
 
 class _IfScope:
