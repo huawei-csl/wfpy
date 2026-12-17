@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from wfpy._context_runtime import (
     _build_context_view,
 )
 from wfpy._run_artifacts import _record_edge_token
+from wfpy._time_runtime import At
 from wfpy._time_runtime import current as _current_firing
 from wfpy._time_runtime import duration_us
 from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
@@ -251,49 +253,72 @@ def _try_fire_action(
             or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
         }
 
+    def _emit(port_name: str, value: Any, queues: list[Any], *, skip_none: bool = False) -> None:
+        """Put one produced value on *queues*. A value returned in an ``At``
+        is released at its time, or at the end of the firing when later."""
+        not_before: int | None = None
+        if isinstance(value, At):
+            not_before = value.tag()
+            value = value.value
+        val = _normalize_internal_output(port_name, value)
+        if skip_none and val is None:
+            return
+        for q in queues:
+            q.enqueue(val, not_before=not_before)
+            _record_edge_token(plan, q, val)
+
     # Enqueue outputs (fan-out to all connected queues)
     if result is not None:
         produces = adef.produces
+        # The whole result in an `At` with several ports: each value is
+        # released then.
+        shared_when: datetime | None = None
+        if isinstance(result, At):
+            several = produces is not None and len(produces) > 1
+            if isinstance(result.value, dict) or (
+                several and isinstance(result.value, (tuple, list))
+            ):
+                shared_when = result.when
+                result = result.value
+
+        def _timed(value: Any) -> Any:
+            if shared_when is None or value is None or isinstance(value, At):
+                return value
+            return At(value, shared_when)
+
         if produces is None:
             # Auto: push to all output ports
             for port_name, queues in actor.out_queues.items():
-                normalized = _normalize_internal_output(port_name, result)
-                for q in queues:
-                    q.enqueue(normalized)
-                    _record_edge_token(plan, q, normalized)
+                _emit(port_name, _timed(result), queues)
         else:
             if isinstance(result, dict) and len(produces) > 1:
                 # Dict result → distribute by port name
                 for port_name in produces:
-                    val = _normalize_internal_output(port_name, result.get(port_name))
-                    if val is not None:
-                        for q in actor.out_queues.get(port_name, []):
-                            q.enqueue(val)
-                            _record_edge_token(plan, q, val)
+                    _emit(
+                        port_name,
+                        _timed(result.get(port_name)),
+                        actor.out_queues.get(port_name, []),
+                        skip_none=True,
+                    )
             elif isinstance(result, (tuple, list)) and len(produces) > 1:
                 # Positional result → distribute by index
                 port_names = list(produces.keys())
                 for i, port_name in enumerate(port_names):
                     if i < len(result):
-                        val = _normalize_internal_output(port_name, result[i])
-                        for q in actor.out_queues.get(port_name, []):
-                            q.enqueue(val)
-                            _record_edge_token(plan, q, val)
+                        _emit(port_name, _timed(result[i]), actor.out_queues.get(port_name, []))
             elif isinstance(result, dict) and len(produces) == 1:
                 # Single declared output may still be returned as {port_name: value}
                 port_name = next(iter(produces))
-                val = _normalize_internal_output(port_name, result.get(port_name))
-                if val is not None:
-                    for q in actor.out_queues.get(port_name, []):
-                        q.enqueue(val)
-                        _record_edge_token(plan, q, val)
+                _emit(
+                    port_name,
+                    _timed(result.get(port_name)),
+                    actor.out_queues.get(port_name, []),
+                    skip_none=True,
+                )
             else:
                 # Single output → all produced ports
                 for port_name in produces:
-                    val = _normalize_internal_output(port_name, result)
-                    for q in actor.out_queues.get(port_name, []):
-                        q.enqueue(val)
-                        _record_edge_token(plan, q, val)
+                    _emit(port_name, _timed(result), actor.out_queues.get(port_name, []))
 
     # If the action consumed input tokens or advanced schedule state, it already
     # made observable progress even when it intentionally emits no output.

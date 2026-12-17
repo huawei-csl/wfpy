@@ -367,8 +367,15 @@ class _ActionContextFacade:
 
     @property
     def lateness(self) -> timedelta:
-        """How far the wall clock is past the time of the firing."""
-        return timedelta(microseconds=_time_runtime.now() - self.tag)
+        """How far the run's clock is past the time of the firing.
+
+        The wall clock in a run on it: a tick delivered after a restart is
+        late by the time the run was down. On the logical clock a firing
+        happens at its own time, and nothing is late.
+        """
+        clock = getattr(self._plan, "clock", None)
+        present = clock.horizon() if clock is not None else _time_runtime.now()
+        return timedelta(microseconds=max(0, present - self.tag))
 
     def get(self, path: str, default: Any = None) -> Any:
         if not _path_allowed(path, self._policy.get("read", [])):

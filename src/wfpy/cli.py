@@ -348,6 +348,17 @@ def _parse_input_value(raw: str) -> Any:
     return raw
 
 
+def _whole_number(text: str) -> int:
+    """An argument that counts: 0 or more."""
+    try:
+        value = int(text)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"takes a whole number, 0 or more, not {text!r}")
+    return value
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     """Execute the 'run' sub-command."""
     from wfpy.runner import run
@@ -404,6 +415,16 @@ def cmd_run(args: argparse.Namespace) -> None:
         if candidate.is_file():
             agent_tool_registry = str(candidate)
 
+    until = None
+    if getattr(args, "until", None):
+        from wfpy._time_runtime import parse_until
+
+        try:
+            until = parse_until(args.until)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
+
     outputs = run(
         target,
         inputs=inputs or None,
@@ -454,6 +475,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         resume_context_from=getattr(args, "resume_context_from", None),
         resume_from=getattr(args, "resume_from", None),
         at_step=getattr(args, "at_step", None),
+        clock="logical" if getattr(args, "logical_time", False) else None,
+        until=until,
+        activations=getattr(args, "activations", None),
     )
 
     # Print outputs
@@ -1014,6 +1038,28 @@ def main() -> None:
         help="With --resume-from: carry on from this step of that run's queue trace "
         "(the step the IDE's stepper shows) instead of from where it stopped. "
         "The firings up to it are replayed, not run.",
+    )
+    run_parser.add_argument(
+        "--logical-time",
+        action="store_true",
+        help="Run on the logical clock: when nothing can fire, the clock jumps to "
+        "the next tag instead of waiting for it. A workflow with a timer then needs "
+        "--until or --activations.",
+    )
+    run_parser.add_argument(
+        "--until",
+        default=None,
+        metavar="WHEN",
+        help="End the run at this time: a duration from its start (45s, 90m, 12h, "
+        "30d) or a time with its time zone (2027-01-31T00:00:00+01:00).",
+    )
+    run_parser.add_argument(
+        "--activations",
+        type=_whole_number,
+        default=None,
+        metavar="N",
+        help="End the run once its timers have delivered N ticks and what they "
+        "started has finished.",
     )
     run_parser.add_argument("--verbose", "-v", action="store_true", help="Verbose logging")
     run_parser.set_defaults(func=cmd_run)

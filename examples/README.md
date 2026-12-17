@@ -61,6 +61,15 @@ IDE.
 | 16 | [`16_chat_start.py`](16_chat_start.py) | The smallest agent workflow, a starting point for the agent chat |
 | 17 | [`17_writer_critic.py`](17_writer_critic.py) | A writer agent and a critic agent in a loop, bounded by an editor task |
 
+## Time
+
+A workflow that runs by the clock. It is run on the logical clock, where a
+quarter of an hour takes no time, and is CI-tested like the others.
+
+| | Example | Shows |
+|---|---|---|
+| 18 | [`18_time.py`](18_time.py) | A `@timer`, an action with a `delay`, a connection with a latency, and the two clocks of a run |
+
 ## Advanced: workflows that write workflows
 
 [`advanced/`](advanced/README.md) holds five more, in which an agent emits a

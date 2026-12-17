@@ -18,8 +18,8 @@ and Claude Code a turn as well.
   Unix epoch. A firing starts at the latest tag among the tokens it takes, or
   at the end of its actor's last firing when that is later; it ends after its
   delay, and the tokens it produces carry the end. An action and its guard
-  still receive bare values. Nothing is ordered by a tag yet, and a workflow
-  that declares no time behaves as before.
+  still receive bare values, and a workflow that declares no time behaves as
+  before.
   - `@action(..., delay=seconds(2))`: how long a firing takes. An action that
     declares none takes no time; a tool or an agent takes the time it ran.
   - `connect(source, target, after=minutes(10))`: latency on a connection.
@@ -27,13 +27,61 @@ and Claude Code a turn as well.
     `datetime.timedelta` is taken too). A bare number is refused.
   - An action that declares `ctx` reads `ctx.time` (the time of its firing, an
     aware `datetime`), `ctx.tag` (the same, as an integer) and `ctx.lateness`
-    (how far the wall clock is past it).
+    (how far the clock of the run is past it).
   - A nested workflow passes each tag along. An iteration of a `loop()`
     starts where the one before it ended, and an `if_()` ends when its branch
     does.
   - `Queue.tags` holds the tag of each item of `Queue.items`;
     `Queue.enqueue(value, tag=...)`, `dequeue_tagged`, `try_dequeue_tagged`
     and `tagged` carry it. `items` still holds bare values.
+- The run that waits, the second phase of the same proposal. A run has a
+  clock. A token whose tag is later than the clock is held, and an actor
+  whose last firing has not ended is busy: a `delay` or an `after` is now a
+  wait, and not only a number on a token. A workflow that declares no time
+  (no timer, no `delay`, no `after`, no `At`) is not concerned: no tag of it
+  is compared with the clock, and it runs as before. The outside source and
+  the cancelling of a firing in flight, which the proposal lists in this
+  phase, are not part of it yet.
+  - Two clocks. On the wall clock (the default) the run waits for the next
+    tag for real; it is the time of day, and never goes back. On the logical
+    clock (`run(..., clock="logical")`, `wfpy run --logical-time`) the clock
+    jumps to the next tag when nothing can fire, so that a month of daily
+    activations takes the time of its firings. The time a tool or an agent
+    took moves the logical clock forward as well.
+  - `@timer(at="07:00", tz="Europe/Zurich")` and `@timer(every=minutes(5))`:
+    a source of time, with no input and one output port, on which the
+    runtime emits a `Tick` (`tick.time`, `tick.index`) at each of its tags.
+    A time of day follows the clocks of its time zone. A tick stands for its
+    own time whenever it is delivered, and the action that reads it reads
+    how late it is. A timer may be declared in a nested workflow, where a
+    tick that is due starts a firing; in the branch of an `if_()` or the
+    body of a `loop()` it is refused before the run starts.
+  - `At(value, when)`: an action returns its token in one to say when it is
+    released.
+  - `run(..., until=..., activations=...)` and `wfpy run --until WHEN
+    --activations N` say where a run with a timer ends. On the logical clock
+    one of the two is required. The clock of a run stops at `until`: what is
+    tagged at or before it is delivered, and the tick due at `until` itself
+    is not given. With `activations` the ticks are given in the order of
+    their times, however late they are.
+  - A run that will wait a second or more with nothing to fire is idle: it
+    writes `run.wf-checkpoint.json` first, with the tag it waits for
+    (`idle.wake`). A run killed while idle resumes from there with
+    `--resume-from`, on the same clock and with the same bounds, and
+    delivers the ticks it missed. A run that ends removes the file.
+  - `run(..., stop=event)`: another thread asks the run to stop. The firings
+    in flight finish, the checkpoint is written, and the run raises
+    `RunStopped`.
+  - Only the scheduler of the top workflow moves time. A nested workflow,
+    the branch of an `if_()` and the body of a `loop()` fire what can fire
+    now and give the hand back, and their firing stays under way until
+    nothing in it is held or busy. What it has produced so far goes on at
+    once, and a nested workflow takes its tokens as they come while it
+    waits: what is inside it runs as it would laid flat.
+  - The limit of steps counts the firings between two ticks, or two idle
+    moments, and no longer those of the whole run.
+  - `examples/18_time.py`: a timer, a delay and a latency, run on the
+    logical clock.
 - Templates of the classes a node is made from. wfpy ships eleven agent
   templates in `wfpy/templates/agent/`: Blank agent, Summarizer, Classifier,
   Extractor, Writer, Critic, Code reviewer, Researcher, Checked generator,

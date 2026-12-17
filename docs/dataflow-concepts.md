@@ -277,7 +277,7 @@ connect(ask.Out, review.Late, after=minutes(10))   # the token arrives ten minut
 - **`after`** on a connection is latency on the edge. The producer is free
   meanwhile.
 - **`ctx.time`** is the time of the firing (an aware `datetime`, `ctx.tag` as
-  the integer), and **`ctx.lateness`** how far the wall clock is past it.
+  the integer), and **`ctx.lateness`** how far the clock of the run is past it.
 
 A duration is written with its unit (`seconds`, `minutes`, `hours`, `days`, or
 a `datetime.timedelta`). A bare number is refused. An action that joins two
@@ -290,10 +290,111 @@ each firing happened on a timeline where only the declared and the measured
 delays count. The journal records the start and the end of every firing.
 Hence, a run resumed at a step replays the tags it had.
 
-However, nothing is *ordered* by a tag yet. Choosing between two ports by
-time, timers, and a run that waits are the next phases of
-[the proposal](proposals/timed-tokens.md), and our tags only describe a run
-until then.
+### The clock of a run
+
+A run has a clock, and a tag is compared with it:
+
+- a token whose tag is later than the clock is **held** (its consumer does not
+  see it yet);
+- an actor whose last firing has not ended is **busy** (it fires nothing
+  until the clock reaches its own).
+
+Thus, a `delay` or an `after` is a wait, and not only a number on a token. A
+workflow that declares no time (no timer, no `delay`, no `after`, no `At`) is
+not concerned: no tag of it is compared with the clock, so nothing is ever
+held, whatever the clock of the machine says.
+
+The clock is one of two.
+
+- **The wall clock** (the default). The run waits for the next tag for real:
+  an action with `delay=seconds(2)` is called every two seconds. It is the
+  time of day, except that it never goes back: when the time of day is set
+  back under a run, the clock of the run stands still until the time of day
+  has caught up with it.
+- **The logical clock** (`run(..., clock="logical")`, `wfpy run
+  --logical-time`). The clock stands still while something can fire, and jumps
+  to the next tag when nothing can. A month of daily activations then takes the
+  time of its firings, which is how a test or a simulation runs. The time that
+  a tool or an agent took is measured and has passed for real, so the logical
+  clock moves forward by it as well.
+
+A **timer** is a source of time. It has no input and one output port, on which
+it emits a `Tick` at each of its tags.
+
+```python
+from wfpy import At, Port, Tick, minutes, timer
+
+@timer(at="07:00", tz="Europe/Zurich")      # one tick a day
+class Morning:
+    class Ports:
+        Tick = Port[Tick](direction="out")
+
+@timer(every=minutes(5))                    # one tick every five minutes
+class Poll:
+    class Ports:
+        Tick = Port[Tick](direction="out")
+```
+
+A time of day needs its time zone, and follows the clocks of that zone through
+their changes (a period of 24 hours would drift by an hour twice a year).
+`every` is a plain period counted from the start of the run. A tick stands for
+its own time (`tick.time`, `tick.index`), whenever it is delivered: a run that
+was down delivers the ticks it missed one after the other, and the action that
+reads one reads how late it is (`ctx.lateness`). A workflow that has to start
+at a time of day is a nested workflow fed by a timer.
+
+An action can also say when its token is released, by returning it in an
+`At`: `return At(reminder, ctx.time + timedelta(hours=4))`. A queue stays first
+in, first out, so the tokens behind it wait for it.
+
+A run with a timer does not end by itself. It ends at the time or after the
+number of ticks it is given (`until=`, `activations=`; `--until`,
+`--activations`), or when it is asked to stop (`run(stop=event)`, which raises
+`RunStopped` once the firings in flight have finished). On the logical clock
+one of the two bounds is required.
+
+The clock of a run stops at `until`. What is tagged at or before it is
+delivered, what is tagged later is not (it stays where it is), and the tick due
+at `until` itself is not given, since what it starts could not end in time. An
+hourly timer in a run of five hours thus ticks four times; `activations=5` is
+the way to ask for five whole activations. The ticks that are counted are
+given in the order of their times (and of the workflow, for two at the same
+time), however late they are: the number says which ticks the run gives, and
+the same ones on both clocks.
+
+While it waits a second or more with nothing to fire, a run is **idle**: it
+writes `run.wf-checkpoint.json` first, with the tag it waits for. A run killed
+while idle resumes from there (`--resume-from`), on the same clock and with the
+same bounds, and loses no tick. A run killed between two idle moments resumes
+from the last one, and what had fired since fires again.
+
+Time passes in one place. A nested workflow, the branch of an `if_()` and the
+body of a `loop()` fire what can fire now and give the hand back; only the
+scheduler of the top workflow waits or jumps. An `if_()` or an iteration of a
+`loop()` ends once nothing in it is held or busy. A nested workflow is
+transparent to time: it takes its tokens as they come, also while something
+inside it waits, and what is inside runs as it would laid flat in the workflow
+around. What a firing under way has produced so far goes on at once: the actors
+after it do not wait for its end.
+
+A timer may be declared in a nested workflow: a tick that is due starts a
+firing of that workflow, as a token on each of its inputs does. It may not be
+declared in the branch of an `if_()` or the body of a `loop()` (the run is
+refused): a timer runs for the whole run, and a branch only while its `if_()`
+fires. Declare it outside and connect its tick in.
+
+The limit of steps of a run (a guard against a cycle that never ends) counts
+the firings between two ticks, or two idle moments, and not those of the whole
+run: a run that lives for weeks is not a loop. A jump of the logical clock is
+neither, so a cycle that has a delay still meets the limit there, and a tick
+starts the count again only if the run had gone quiet before it, so a cycle
+with no delay meets it beside a timer too.
+
+However, a tag does not yet *choose*. An actor that reads two ports still takes
+what its guards and priorities say, whatever the tags. Choosing by time (a
+timeout, a digest, a debounce), a source that the environment feeds, and the
+cancelling of a firing in flight are the next steps of
+[the proposal](proposals/timed-tokens.md).
 
 ## Beyond the core model
 

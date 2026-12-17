@@ -39,6 +39,7 @@ from wfpy.core import (
     viewer,
     streamblocks,
     source,
+    timer,
     context,
     streaming,
     pipeline,
@@ -49,8 +50,9 @@ from wfpy.core import (
 # Wiring
 from wfpy.graph import connect, if_, loop
 
-# Time: the durations `delay=` and `after=` take
-from wfpy._time_runtime import days, hours, minutes, seconds
+# Time: the durations `delay=` and `after=` take, what a timer emits, and a
+# produced token that is released later
+from wfpy._time_runtime import At, RunStopped, Tick, days, hours, minutes, seconds
 
 # Execution
 from wfpy.runner import run
@@ -77,6 +79,7 @@ __all__ = [
     "viewer",
     "streamblocks",
     "source",
+    "timer",
     "context",
     "streaming",
     "pipeline",
@@ -87,6 +90,9 @@ __all__ = [
     "if_",
     "loop",
     # Time
+    "At",
+    "Tick",
+    "RunStopped",
     "seconds",
     "minutes",
     "hours",

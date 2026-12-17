@@ -28,6 +28,7 @@ import hashlib
 import importlib
 import json
 import logging
+import os
 import pickle
 import uuid
 from pathlib import Path
@@ -507,6 +508,24 @@ def restore(plan: Any, saved: dict[str, Any]) -> None:
 # ── The file ──────────────────────────────────────────────────────────────
 
 
+def _clock_state(plan: Any) -> dict[str, Any] | None:
+    """The run's clock: its mode and, on the logical clock, where it stands."""
+    clock = getattr(plan, "clock", None)
+    if clock is None:
+        return None
+    state: dict[str, Any] = {"mode": clock.mode}
+    if clock.timed:
+        state["timed"] = True
+    if clock.mode == "logical" and clock.logical is not None:
+        state["logical"] = clock.logical
+    # Where the run is told to end: the resumed run ends there too.
+    if clock.until is not None:
+        state["until"] = clock.until
+    if clock.activations is not None:
+        state["activations"] = clock.activations
+    return state
+
+
 def write_checkpoint(
     plan: Any,
     run_out_dir: Path,
@@ -514,9 +533,16 @@ def write_checkpoint(
     workflow_name: str,
     source_path: str | None,
     run_id: str,
-    error: dict[str, Any],
+    error: dict[str, Any] | None,
+    idle: dict[str, Any] | None = None,
 ) -> Path:
-    """Write ``run.wf-checkpoint.json`` for a run that stopped."""
+    """Write ``run.wf-checkpoint.json`` for a run that stopped, or that waits.
+
+    *error* says why it stopped. *idle* is given instead for a run that goes
+    idle: it carries ``wake``, the tag the run waits for, and the file is
+    replaced whole (written beside, then moved), since the run it describes
+    may be killed at any moment.
+    """
     problems: list[str] = []
     state = capture(plan, problems)
     context = {
@@ -528,18 +554,24 @@ def write_checkpoint(
     checkpoint: dict[str, Any] = {
         "version": VERSION,
         "epoch": getattr(plan, "epoch", None),
+        "clock": _clock_state(plan),
         "runId": run_id,
         "workflowName": workflow_name,
         "sourcePath": source_path,
         "graph": graph_fingerprint(plan),
-        "failed": error,
+        **({"idle": idle} if idle is not None else {"failed": error}),
         "resumable": not problems,
         **({"notResumable": problems} if problems else {}),
         "plan": state,
         "context": context,
     }
     path = run_out_dir / CHECKPOINT
-    path.write_text(json.dumps(checkpoint, indent=2))
+    if idle is None:
+        path.write_text(json.dumps(checkpoint, indent=2))
+        return path
+    beside = path.with_name(path.name + ".tmp")
+    beside.write_text(json.dumps(checkpoint, indent=2))
+    os.replace(beside, path)
     return path
 
 
@@ -602,6 +634,20 @@ def restore_checkpoint(
         ) from exc
     plan.context_version = context.get("version", plan.context_version)
     plan.context_commit_seq = context.get("commitSeq", plan.context_commit_seq)
-    # The resumed run carries on in the time of the run it resumes.
+    # The resumed run carries on in the time of the run it resumes, and on
+    # its clock.
     if isinstance(checkpoint.get("epoch"), int):
         plan.epoch = checkpoint["epoch"]
+    saved_clock = checkpoint.get("clock") or {}
+    if saved_clock.get("mode") in ("wall", "logical"):
+        plan.clock.mode = saved_clock["mode"]
+    if saved_clock.get("timed"):
+        # The run had a token later than its clock that no declaration of
+        # the workflow says (an `At`): the queues are compared with it again.
+        plan.clock.timed = True
+    if isinstance(saved_clock.get("logical"), int):
+        plan.clock.logical = saved_clock["logical"]
+    if isinstance(saved_clock.get("until"), int):
+        plan.clock.until = saved_clock["until"]
+    if isinstance(saved_clock.get("activations"), int):
+        plan.clock.activations = saved_clock["activations"]
