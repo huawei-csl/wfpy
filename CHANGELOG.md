@@ -82,6 +82,37 @@ and Claude Code a turn as well.
     moments, and no longer those of the whole run.
   - `examples/18_time.py`: a timer, a delay and a latency, run on the
     logical clock.
+- The choice by time, the third phase of the same proposal. An actor whose
+  actions read different input ports chooses between them by the time of
+  their tokens, in a run that declares time: of its activated actions, the
+  one whose firing would start earliest fires, and priority, then the order
+  of declaration, decide between two that would start together. The choice
+  no longer depends on which token the scheduler handed over first, so a run
+  chooses the same way with one worker as with many. A workflow that
+  declares no time fires as before, and so do the actions of one actor that
+  read the same ports, between themselves.
+  - A timeout is two actions on two ports, with the limit as the latency of
+    a connection (`connect(requests.Out, review.Late, after=minutes(10))`).
+    A digest is an action that keeps and one that flushes on a timer, and a
+    debounce is a token an actor sends itself through a latency.
+  - Before it fires, the actor reads what can still arrive on a port it has
+    no token on (a bound, read upstream through the graph: the tag of a
+    token on its way, the next tick of a timer, the clock and the smallest
+    delay of an actor, the time a tool or an agent has run so far), and
+    waits while an earlier token can still come. Nothing is declared for
+    it.
+  - When nothing else in the run can fire at an instant, the earliest
+    waiting choice goes, before the clock moves. A cycle with no delay is
+    therefore not refused (the proposal's first draft refused it): of two
+    actors that wait for each other, the first in the workflow goes.
+  - On the wall clock, a limit on a tool or an agent fires while it still
+    runs, once the time it has run passes the limit.
+  - The choice is between the ports of an actor. A nested workflow still
+    starts when it has a token on each of its inputs, so an actor that is to
+    choose between two streams belongs beside the nested workflow, not in
+    it.
+  - `examples/19_timeout.py`, `examples/20_digest.py` and
+    `examples/21_debounce.py`.
 - Templates of the classes a node is made from. wfpy ships eleven agent
   templates in `wfpy/templates/agent/`: Blank agent, Summarizer, Classifier,
   Extractor, Writer, Critic, Code reviewer, Researcher, Checked generator,

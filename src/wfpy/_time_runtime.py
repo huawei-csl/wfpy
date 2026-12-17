@@ -9,8 +9,8 @@ clock moves to it.
 This module holds what the queues, the firing log, the journal and the
 checkpoint share: the conversions, the durations a workflow writes
 (``seconds(2)``), and :class:`FiringTime`, the time of the firing running on
-a thread. Nothing here orders anything by a tag: that is the choice by time,
-a later phase.
+a thread. The order by tags itself (the choice by time) is in the
+runner, which reads the queues and the firings of the run.
 
 See ``docs/proposals/timed-tokens.md``.
 """
@@ -133,6 +133,22 @@ class FiringTime:
             self.end = self.start + delay
         return self.end
 
+    def floor(self, least: int = 0) -> int:
+        """The earliest its end can still be, read from another thread.
+
+        The end, once it is fixed. Before that, the start so far plus the
+        time the firing has taken (a measured one), or plus *least*, the
+        smallest delay an action of its actor declares. Never later than the
+        end the firing will have: its start only rises, and the time taken is
+        read before the end is, so a firing that fixes its end meanwhile is
+        read as fixed or as shorter.
+        """
+        taken = (_clock.perf_counter_ns() - self._began) // 1000
+        end = self.end
+        if end is not None:
+            return end
+        return self.start + (taken if self.delay is None else least)
+
 
 _current = threading.local()
 
@@ -243,6 +259,18 @@ class RunClock:
         # scheduler fills it; with ``activations`` it is what orders the
         # ticks of the run.
         self.timers: list[tuple[Any, Any]] = []
+        # Whether an actor of the run chooses between ports (its actions do
+        # not all read the same ones): in a timed run it chooses by time.
+        self.choosing = False
+        # Held by an actor while it chooses, and by whatever carries a token
+        # over a boundary without a firing: one choice reads the queues and
+        # the firings of the run at a time, and no token is between two
+        # queues while it does.
+        self.choice_lock = threading.RLock()
+        # The actor the top scheduler lets fire the action it waits with, and
+        # the count of activity it said so at: nothing else can fire at this
+        # instant. Void once anything has moved.
+        self.release: tuple[Any, int] | None = None
         self._lock = threading.Lock()
         # The wall clock as the run reads it: the time of day, which follows
         # a machine that slept (a steady clock stops for the night, and a

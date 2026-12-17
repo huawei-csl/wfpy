@@ -58,55 +58,50 @@ def _ordered_internal_actions(actor: Any) -> list[ActionDef]:
     return sorted(actions, key=_priority_key)
 
 
-def _try_fire_action(
-    actor: Any,
-    adef: ActionDef,
-    out_dir: Path,
-    plan: Any,
-    verbose: bool,
-) -> tuple[bool, Any | None]:
-    """Attempt to fire a single action. Returns (fired, result)."""
-    # Determine required tokens per input port
+def _action_consumes(actor: Any, adef: ActionDef) -> dict[str, int]:
+    """How many tokens *adef* takes from each input port."""
     consumes = adef.consumes
     if consumes is None:
         # Auto-infer: one token per input port that has a queue
         consumes = {}
         for port_name, queues in actor.in_queues.items():
             consumes[port_name] = 1
+    return consumes
 
-    # Check token availability (peek)
+
+def _peek_inputs(actor: Any, consumes: dict[str, int]) -> dict[str, list[Any]] | None:
+    """The tokens an action would take, by port; ``None`` when one is missing."""
     peeked_values: dict[str, list[Any]] = {}
     for port_name, count in consumes.items():
         queues = actor.in_queues.get(port_name, [])
         if not queues:
-            return False, None  # no queue for this port → can't fire
+            return None  # no queue for this port → can't fire
         q = queues[0]  # take from first queue for this port
         if q.size() < count:
-            return False, None  # not enough tokens
+            return None  # not enough tokens
         peeked_values[port_name] = q.peek(count)
+    return peeked_values
 
-    # Flatten peeked values for function args
-    flat_args: list[Any] = []
-    for port_name in consumes:
-        flat_args.extend(peeked_values[port_name])
 
-    consumed_values = [value for values in peeked_values.values() for value in values]
+def _guard_passes(actor: Any, adef: ActionDef, flat_args: list[Any]) -> bool:
+    """Whether *adef*'s guard lets it fire on *flat_args* (no guard: yes)."""
+    if adef.guard_fn is None:
+        return True
+    try:
+        guard_result = adef.guard_fn(actor.instance, *flat_args)
+    except Exception:
+        logger.warning(
+            "Guard %s.%s raised; treating as not fireable",
+            actor.name,
+            adef.name,
+            exc_info=True,
+        )
+        return False
+    return bool(guard_result)
 
-    # Check guard
-    if adef.guard_fn is not None:
-        try:
-            guard_result = adef.guard_fn(actor.instance, *flat_args)
-        except Exception:
-            logger.warning(
-                "Guard %s.%s raised; treating as not fireable",
-                actor.name,
-                adef.name,
-                exc_info=True,
-            )
-            return False, None
-        if not guard_result:
-            return False, None
 
+def _take_inputs(actor: Any, adef: ActionDef, consumes: dict[str, int]) -> None:
+    """Commit a firing of *adef*: its delay, and its tokens off the queues."""
     # The firing takes the time its action declares; an action that declares
     # none takes no logical time. Set at every attempt: an action tried before
     # this one, in the same firing, may have passed its guard and done nothing.
@@ -126,6 +121,47 @@ def _try_fire_action(
             for _ in range(count):
                 q.dequeue()
 
+
+def _try_fire_action(
+    actor: Any,
+    adef: ActionDef,
+    out_dir: Path,
+    plan: Any,
+    verbose: bool,
+) -> tuple[bool, Any | None]:
+    """Attempt to fire a single action. Returns (fired, result)."""
+    # Determine required tokens per input port
+    consumes = _action_consumes(actor, adef)
+
+    # Check token availability (peek)
+    peeked_values = _peek_inputs(actor, consumes)
+    if peeked_values is None:
+        return False, None
+
+    # Flatten peeked values for function args
+    flat_args: list[Any] = []
+    for port_name in consumes:
+        flat_args.extend(peeked_values[port_name])
+
+    # Check guard
+    if not _guard_passes(actor, adef, flat_args):
+        return False, None
+
+    _take_inputs(actor, adef, consumes)
+    return _run_action(actor, adef, peeked_values, flat_args, out_dir, plan)
+
+
+def _run_action(
+    actor: Any,
+    adef: ActionDef,
+    peeked_values: dict[str, list[Any]],
+    flat_args: list[Any],
+    out_dir: Path,
+    plan: Any,
+) -> tuple[bool, Any | None]:
+    """Run *adef* on the tokens already taken for it, and put what it gives."""
+    consumed_values = [value for values in peeked_values.values() for value in values]
+
     policy = _actor_context_policy(actor)
     view = _build_context_view(plan, actor, policy)
     ctx_facade = _ActionContextFacade(plan, actor, policy, view)
@@ -136,7 +172,9 @@ def _try_fire_action(
         _WorkflowEnvConfig(env=dict(plan.env), search_paths=list(plan.search_paths))
     )
 
-    # Execute the action
+    # Execute the action. Counted: an action that ran and gave nothing is not
+    # an actor that had nothing to fire (`_step_actor_once`).
+    actor.body_runs = getattr(actor, "body_runs", 0) + 1
     try:
         if _action_accepts_ctx(adef.fn, len(flat_args)):
             result = adef.fn(actor.instance, *flat_args, ctx_facade)

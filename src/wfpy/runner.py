@@ -18,6 +18,7 @@ import concurrent.futures
 import copy
 import dataclasses
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -194,6 +195,10 @@ _substitute_tool_placeholders = _ext_runtime._substitute_tool_placeholders
 
 _ordered_internal_actions = _action_runtime._ordered_internal_actions
 _try_fire_action = _action_runtime._try_fire_action
+_action_consumes = _action_runtime._action_consumes
+_guard_passes = _action_runtime._guard_passes
+_take_inputs = _action_runtime._take_inputs
+_run_action = _action_runtime._run_action
 
 # Agent invoke subsystem (moved to _invoke_runtime.py; re-exported for test monkeypatching)
 _invoke_agent = _invoke_runtime._invoke_agent
@@ -360,6 +365,12 @@ class _atomic_firing:
             None if actor is not None and _measured_delay(actor) else 0,
         )
         self._outer_time = _time_runtime.set_current(self.time)
+        # Under way from here, for an actor that chooses by time and asks
+        # what can still arrive: set before the first token is taken, so that
+        # a token is never out of a queue with no firing to show for it. An
+        # actor that chooses itself says so only once it has chosen.
+        if actor is not None and not actor.chooses:
+            actor.firing = self.time
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -378,10 +389,13 @@ class _atomic_firing:
         ) = self._outer
         _time_runtime.set_current(self._outer_time)
         # A firing that succeeded keeps what it took, whatever fails after it.
-        if exc_type is None:
-            return
-        for (queue, value), tag in zip(reversed(self.taken), reversed(tags)):
-            queue.give_back(value, tag)
+        # One that failed gives its tokens back before it is no longer under
+        # way: a token is never out of a queue with no firing to show for it.
+        if exc_type is not None:
+            for (queue, value), tag in zip(reversed(self.taken), reversed(tags)):
+                queue.give_back(value, tag)
+        if self._actor is not None:
+            self._actor.firing = None
 
 
 class Queue:
@@ -522,8 +536,10 @@ class Queue:
             self.last_tag = tag
             self.items.append(value)
             self.tags.append(tag)
-        if clock is not None:
-            clock.note()
+            # Counted with the queue held: a reader that sees the token sees
+            # the count moved (`_choose_by_time` reads both).
+            if clock is not None:
+                clock.note()
         _log_put(self, value, later)
 
     def dequeue(self) -> Any:
@@ -537,8 +553,8 @@ class Queue:
                 raise IndexError(f"{self.id}: no token to take")
             value = self.items.popleft()
             tag = self.tags.popleft()
-        if self.clock is not None:
-            self.clock.note()
+            if self.clock is not None:
+                self.clock.note()
         _log_taken(self, [value], [tag])
         return value, tag
 
@@ -548,6 +564,8 @@ class Queue:
             self._align()
             self.items.appendleft(value)
             self.tags.appendleft(tag)
+            if self.clock is not None:
+                self.clock.note()
 
     def peek(self, n: int = 1) -> list[Any]:
         """Return up to *n* items without removing them."""
@@ -558,6 +576,21 @@ class Queue:
         """How many tokens the consumer may take now (held ones are not seen)."""
         with self._lock:
             return self._released()
+
+    def peek_tags(self, n: int = 1) -> list[int | None]:
+        """The tags of up to *n* tokens the consumer may take now, head first."""
+        with self._lock:
+            self._align()
+            return list(itertools.islice(self.tags, min(n, self._released())))
+
+    def tag_at(self, index: int) -> tuple[bool, int | None]:
+        """Whether the queue holds a token at *index* from the head (held
+        ones count), and its tag."""
+        with self._lock:
+            self._align()
+            if index >= len(self.tags):
+                return False, None
+            return True, self.tags[index]
 
     def total(self) -> int:
         """How many tokens the queue holds, held ones included: what is on
@@ -593,8 +626,8 @@ class Queue:
             self._align()
             values = [self.items.popleft() for _ in range(n)]
             tags = [self.tags.popleft() for _ in range(n)]
-        if self.clock is not None:
-            self.clock.note()
+            if self.clock is not None:
+                self.clock.note()
         _log_taken(self, values, tags)
         return list(zip(values, tags))
 
@@ -685,6 +718,23 @@ class RuntimeActor:
         # fired, which reads as the start of the run.
         self.clock: int | None = None
 
+        # The time of its firing while one is under way (see _atomic_firing).
+        self.firing: _time_runtime.FiringTime | None = None
+        # Whether its actions read different input ports, and the smallest
+        # delay one of them declares; `build_plan` sets both.
+        self.chooses = False
+        self.min_delay = 0
+        # The start of the action it waits with, when it chose by time and
+        # something earlier can still arrive; and, on the wall clock, the tag
+        # it asks to be asked again at. None: it does not wait.
+        self.choice: int | None = None
+        self.choice_wake: int | None = None
+        # Its count of firings when it last had nothing to fire, for an actor
+        # with no input: until it fires again it gives nothing. And how many
+        # times an action of it was run, fired or not (`_run_action`).
+        self.declined: int | None = None
+        self.body_runs = 0
+
         # When it ticks, for a timer (`@timer`); the runtime fires it.
         spec = getattr(meta, "timer", None)
         self.timer: _time_runtime.TimerSpec | None = (
@@ -737,6 +787,11 @@ class FifoPlan:
         # under way). A nested workflow reads both when its sub-plan returns.
         self.made_progress = False
         self.waiting_for: int | None = None
+        # Whether an actor in it waited with a choice by time when its last
+        # `execute_plan` returned: the firing of its workflow is not over.
+        self.choosing = False
+        # The plan it is nested in, and its actor there; None for the top.
+        self.parent: tuple[FifoPlan, RuntimeActor] | None = None
         self.scopes: dict[str, ScopeRecord] = {}
         self.control_nodes: dict[str, ControlNodeRecord] = {}
 
@@ -1023,6 +1078,7 @@ def build_plan(
             sub_graph = _build_workflow_graph(ra.meta)
             sub_plan = build_plan(sub_graph, ra.meta, clock=plan.clock)
             _inherit_plan_config(plan, sub_plan)
+            sub_plan.parent = (plan, ra)
             ra.sub_plan = sub_plan
 
     # A timer, or an action that declares a delay: from here something of the
@@ -1032,6 +1088,22 @@ def build_plan(
             adef.delay for adef in getattr(ra.meta, "actions", None) or ()
         ):
             plan.clock.timed = True
+
+    # An actor whose actions do not all read the same input ports chooses
+    # between them, and in a timed run it chooses by time (`_step_choice`).
+    for ra in plan.actors:
+        actions = getattr(ra.meta, "actions", None) or ()
+        if ra.timer is not None or not actions or not isinstance(ra.meta, TaskMeta):
+            continue
+        ra.min_delay = min(
+            _time_runtime.duration_us(adef.delay, f"{ra.name}.{adef.name}: delay")
+            if adef.delay is not None
+            else 0
+            for adef in actions
+        )
+        if len({frozenset(_action_consumes(ra, adef)) for adef in actions}) > 1:
+            ra.chooses = True
+            plan.clock.choosing = True
 
     return plan
 
@@ -1419,7 +1491,44 @@ def _next_wake(
                 earlier(_next_wake(actor.sub_plan, {"scope:root"}, timers=timers))
         elif _is_busy(plan, actor):
             earlier(actor.clock)
+        elif actor.choice_wake is not None and not plan.clock.due(actor.choice_wake):
+            # Once it is due it is waited for no more (the scheduler would
+            # poll): `_due_choices` says so to the scheduler, once.
+            earlier(actor.choice_wake)
     return wake
+
+
+def _due_choices(plan: FifoPlan, active_scopes: set[str], *, take: bool = True) -> bool:
+    """Whether an actor that waits with a choice by time asked to be asked
+    again by now (`RuntimeActor.choice_wake`, on the wall clock).
+
+    No event says that such a time has come, and it may come before a
+    scheduler has seen it was waited for: each scheduler asks here, in every
+    pass. What an actor of its own plan asked for is taken (said once, then
+    the actor is asked again and says anew). What an actor inside a nested
+    workflow asked for is left to the scheduler of that workflow, which
+    takes it when the workflow is asked again.
+    """
+    clock = plan.clock
+    found = False
+    scopes = _waiting_scopes(plan, active_scopes)
+    for actor in plan.actors:
+        if actor.scope_id not in scopes:
+            continue
+        if actor.sub_plan is not None:
+            if actor.pending is not None and _due_choices(
+                actor.sub_plan, {"scope:root"}, take=False
+            ):
+                found = True
+        elif actor.choice_wake is not None and clock.due(actor.choice_wake):
+            if not take:
+                return True
+            # With the lock: the actor may be saying a new time just now.
+            with clock.choice_lock:
+                if actor.choice_wake is not None and clock.due(actor.choice_wake):
+                    actor.choice_wake = None
+                    found = True
+    return found
 
 
 def _check_stop(plan: FifoPlan) -> None:
@@ -1467,12 +1576,21 @@ def _stream_workflow_outputs(plan: FifoPlan, out_dir: Path) -> bool:
     for port_name, queues in plan.wf_output_queues.items():
         for queue in queues:
             while True:
-                tokens = queue.try_dequeue_tagged(1)
-                if tokens is None:
+                # This is the one reader of the queue, so the token it sees
+                # at the head is the one it takes: what the token becomes
+                # outside (a file is copied) is made before the lock is taken.
+                head = queue.peek(1)
+                if not head:
                     break
-                token, tag = tokens[0]
-                value = _streamed_output_path(plan, port_name, token, out_dir)
-                handler(port_name, value, _token_tag(plan, queue, tag))
+                value = _streamed_output_path(plan, port_name, head[0], out_dir)
+                # In one piece for an actor that chooses by time: the token
+                # is in the queue inside or in the one outside, never between.
+                with plan.clock.choice_lock:
+                    tokens = queue.try_dequeue_tagged(1)
+                    if tokens is None:
+                        break
+                    _token, tag = tokens[0]
+                    handler(port_name, value, _token_tag(plan, queue, tag))
                 streamed = True
     return streamed
 
@@ -1511,6 +1629,7 @@ def execute_plan(
     _plan_epoch(plan)
     plan.made_progress = False
     plan.waiting_for = None
+    plan.choosing = False
     if moves_time:
         _check_timers(plan)
     if inputs:
@@ -1687,6 +1806,10 @@ def execute_plan(
             # cycle with no delay beside a timer).
             period = (plan.clock.ticks, plan.clock.idles)
             went_quiet = True
+            # The actors let go with a choice by time at this count of
+            # activity that did not fire: not let go twice.
+            let_go: set[int] = set()
+            let_go_at = -1
 
             while True:
                 clock = plan.clock
@@ -1724,6 +1847,13 @@ def execute_plan(
                 wake = _next_wake(plan, active_scopes, timers=moves_time) if timed else None
                 if wake != held_until:
                     held_until = wake
+                    time_seq += 1
+                if (
+                    timed
+                    and clock.choosing
+                    and clock.mode == "wall"
+                    and _due_choices(plan, active_scopes)
+                ):
                     time_seq += 1
 
                 streamed = _stream_workflow_outputs(plan, out_dir)
@@ -1765,6 +1895,33 @@ def execute_plan(
 
                 if not in_flight:
                     if not moved and not submitted and not streamed:
+                        # An actor waits with a choice by time, and nothing
+                        # else can fire at this instant: nothing earlier
+                        # comes that is not late already. The earliest goes
+                        # (the first in the workflow, of two at one time),
+                        # before time moves; what it gives may be earlier
+                        # than what the others wait with, so they are asked
+                        # again and not let go together.
+                        if moves_time and clock.choosing and clock.timed:
+                            if let_go_at != clock.activity:
+                                let_go.clear()
+                                let_go_at = clock.activity
+                            waiting = [
+                                choice
+                                for choice in _waiting_choices(plan, active_scopes)
+                                if id(choice[2]) not in let_go
+                            ]
+                            if waiting:
+                                _start, _place, chooser = min(waiting, key=lambda c: c[:2])
+                                let_go.add(id(chooser))
+                                clock.release = (chooser, clock.activity)
+                                time_seq += 1
+                                continue
+                            clock.release = None
+                        # Quiet for the limit of steps only now: a choice let
+                        # go is a firing to come, and two actors that let
+                        # each other go for ever on a cycle with no delay
+                        # must meet the limit, beside a timer too.
                         went_quiet = True
                         # Nothing can fire now. Something may later: a token
                         # held for a later tag, an actor busy, a timer. The
@@ -1773,6 +1930,7 @@ def execute_plan(
                         # hand back instead, and says what it waits for.
                         if moves_time and clock.proceed(wake, plan.on_idle):
                             time_seq += 1
+                            let_go.clear()
                             continue
                         _check_stop(plan)
                         # Firings still waiting to be replayed can never come
@@ -1788,6 +1946,11 @@ def execute_plan(
                             time_seq += 1
                             continue
                         plan.waiting_for = wake
+                        plan.choosing = (
+                            clock.choosing
+                            and clock.timed
+                            and _has_waiting_choice(plan, _waiting_scopes(plan, active_scopes))
+                        )
                         break  # quiescence
                     continue
 
@@ -1908,7 +2071,13 @@ def _step_actor_once(
     journal = plan.journal
     actor.replayed = False
     if journal is not None and journal.replaying:
-        replayed = journal.replay_firing(plan, actor)
+        if plan.clock.choosing:
+            # Under way while its tokens move (see _atomic_firing).
+            actor.firing = _time_runtime.FiringTime(_plan_epoch(plan), actor.clock, 0)
+        try:
+            replayed = journal.replay_firing(plan, actor)
+        finally:
+            actor.firing = None
         if replayed is not None:
             actor.replayed = replayed
             if replayed and _measured_delay(actor):
@@ -1916,12 +2085,32 @@ def _step_actor_once(
             return replayed
 
     context_version = plan.context_version
+    bodies = actor.body_runs
     try:
         with _atomic_firing(actor, plan) as firing:
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
     except BaseException as exc:
         _note_failed_firing(exc, plan, actor)
         raise
+    if not fired and not actor.in_queues:
+        if actor.body_runs != bodies:
+            # An action of it ran and gave nothing. What it read to decide
+            # so may be the shared context, which another firing changes:
+            # nothing says it will give nothing the next time.
+            actor.declined = None
+        elif actor.declined != actor.fire_count:
+            # With no input, its schedule and its guards left it nothing to
+            # fire. They read its own state, which only a firing of it
+            # changes: it gives nothing until it has fired again (what a
+            # choice by time reads, `_earliest_by_tokens`). An actor that
+            # waited for it with a choice is asked again, in this plan and
+            # in those around it.
+            actor.declined = actor.fire_count
+            if plan.clock.choosing and plan.clock.timed:
+                around: FifoPlan | None = plan
+                while around is not None:
+                    around.notify_scheduler(progress=True)
+                    around = around.parent[0] if around.parent is not None else None
     if fired:
         # The clock moves before the journal reads the actor's state.
         actor.clock = firing.time.fix_end()
@@ -2017,24 +2206,29 @@ def _step_timer(actor: RuntimeActor, plan: FifoPlan) -> bool:
     ticks it missed one after the other, each with its own tag, and what
     reads them reads how late they are.
     """
-    tag = _tick_to_give(plan, actor)
-    if tag is None or not plan.clock.take_tick():
-        return False
-    spec = actor.timer
-    assert spec is not None
-    index = int(getattr(actor.instance, "_wfpy_timer_index", 0))
-    firing = _time_runtime.current()
-    if firing is not None:
-        firing.take(tag)
-        firing.delay = 0
-    tick = _time_runtime.Tick(tag=tag, index=index, tz=spec.tz)
-    for queues in actor.out_queues.values():
-        for q in queues:
-            q.enqueue(tick, tag=tag)
-            _record_edge_token(plan, q, tick)
-    actor.instance._wfpy_timer_index = index + 1
-    actor.fire_count += 1
-    return True
+    # In one piece for an actor that chooses by time (`_producer_bound` reads
+    # `_timer_next`): the tick is counted and on its queue, or neither. Taken
+    # apart, the last tick of a run is counted, not yet put, and read as never
+    # coming.
+    with plan.clock.choice_lock:
+        tag = _tick_to_give(plan, actor)
+        if tag is None or not plan.clock.take_tick():
+            return False
+        spec = actor.timer
+        assert spec is not None
+        index = int(getattr(actor.instance, "_wfpy_timer_index", 0))
+        firing = _time_runtime.current()
+        if firing is not None:
+            firing.take(tag)
+            firing.delay = 0
+        tick = _time_runtime.Tick(tag=tag, index=index, tz=spec.tz)
+        for queues in actor.out_queues.values():
+            for q in queues:
+                q.enqueue(tick, tag=tag)
+                _record_edge_token(plan, q, tick)
+        actor.instance._wfpy_timer_index = index + 1
+        actor.fire_count += 1
+        return True
 
 
 # ── Internal (dataflow) actors ───────────────────────────────────────────
@@ -2054,6 +2248,15 @@ def _step_internal(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: 
     if not actions:
         return False
 
+    if actor.chooses:
+        # Asked again: what it waited with is decided anew.
+        actor.choice = None
+        actor.choice_wake = None
+        if plan.clock.timed and _chooses_between(actor, actions):
+            return _step_choice(actor, actions, out_dir, plan, task_started)
+        # As any other actor: under way from here (see _atomic_firing).
+        actor.firing = _time_runtime.current()
+
     for adef in actions:
         fired, _result = _try_fire_action(actor, adef, out_dir, plan, verbose)
         if fired:
@@ -2066,6 +2269,438 @@ def _step_internal(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: 
             return True
 
     return False
+
+
+# ── Choice by time ───────────────────────────────────────────────────────
+#
+# An actor whose actions read different input ports chooses between them. In
+# a timed run it chooses by time: among its activated actions (allowed by the
+# schedule, tokens there, guard true) the one whose firing would start
+# earliest fires, and priority, then the order of declaration, decide between
+# two that would start together. "Earliest" is safe only if no earlier token
+# can still arrive on a port another action waits on, so the actor reads a
+# bound for it (`_token_bound`) and waits while the bound is not later.
+# docs/proposals/timed-tokens.md, "Choice by time".
+
+# A tag no token ever has, and one every token is later than.
+_NEVER = 1 << 62
+_UNKNOWN = -(1 << 62)
+
+
+def _later(tag: int, delay: int) -> int:
+    """*tag* plus *delay*, which never comes if *tag* never does."""
+    return _NEVER if tag >= _NEVER else tag + delay
+
+
+def _chooses_between(actor: RuntimeActor, actions: list[ActionDef]) -> bool:
+    """Whether *actions*, those the schedule allows now, read different ports.
+
+    An action that reads a port nothing is connected to never fires, and is
+    no alternative.
+    """
+    seen: frozenset[str] | None = None
+    for adef in actions:
+        consumes = _action_consumes(actor, adef)
+        if any(not actor.in_queues.get(port) for port in consumes):
+            continue
+        ports = frozenset(consumes)
+        if seen is None:
+            seen = ports
+        elif ports != seen:
+            return True
+    return False
+
+
+class _Look:
+    """One reading of what can still arrive, for one choice."""
+
+    __slots__ = ("chooser", "stack", "budget", "measured", "past_measured")
+
+    def __init__(self, chooser: RuntimeActor, past_measured: bool = False) -> None:
+        self.chooser = chooser
+        # Read as if every firing under way whose end is measured ended
+        # late enough: what is left then waits for an event, not for time.
+        self.past_measured = past_measured
+        # The queues being looked behind: a cycle brings nothing by itself.
+        self.stack: set[int] = set()
+        # How much of the run one choice may read before it gives up and
+        # waits for the instant to be quiet.
+        self.budget = 5000
+        # Whether a bound came from a firing under way whose end is measured:
+        # that bound rises with the wall clock, and nothing says when.
+        self.measured = False
+
+
+def _token_bound(plan: FifoPlan, queue: Queue, index: int, look: _Look) -> int:
+    """A tag that the token at *index* of *queue* is not before.
+
+    Its own tag when the token is there, held or not. Else the earliest that
+    what feeds the queue could put one, plus the latency of the connection.
+    The queue is read again **after** what feeds it: a token moves one way,
+    so read in that order it is seen where it was or where it went, and never
+    passes between two readings.
+    """
+    there, tag = queue.tag_at(index)
+    if there:
+        return _token_tag(plan, queue, tag)
+    key = id(queue)
+    if key in look.stack:
+        return _NEVER
+    look.budget -= 1
+    if look.budget < 0:
+        return _UNKNOWN
+    look.stack.add(key)
+    try:
+        upstream = _producer_bound(plan, queue, look)
+    finally:
+        look.stack.discard(key)
+    there, tag = queue.tag_at(index)
+    if there:
+        return _token_tag(plan, queue, tag)
+    bound = _later(upstream, queue.after)
+    # The tags of a queue never decrease.
+    last = queue.last_tag
+    return bound if last is None or bound >= last else last
+
+
+def _producer_bound(plan: FifoPlan, queue: Queue, look: _Look) -> int:
+    """The earliest tag that what feeds *queue* could give its next token,
+    before the latency of the connection."""
+    names = plan.__dict__.get("_actor_named")
+    if names is None:
+        names = plan.__dict__["_actor_named"] = {a.name: a for a in plan.actors}
+    producer = names.get(queue.from_actor) if queue.from_actor else None
+
+    if producer is None:
+        # An input of the workflow. The top one was given before the run; a
+        # nested one takes what its workflow is given in the plan around it.
+        parent = plan.parent
+        if parent is None:
+            return _NEVER
+        outer_plan, outer_actor = parent
+        outer = outer_actor.in_queues.get(queue.from_port) or []
+        return _token_bound(outer_plan, outer[0], 0, look) if outer else _NEVER
+
+    if producer is look.chooser:
+        # What its own firing causes cannot come before that firing.
+        return _NEVER
+
+    if producer.timer is not None:
+        tick = _timer_next(plan, producer)
+        return _NEVER if tick is None else tick
+
+    if producer.kind == "workflow" and producer.sub_plan is None:
+        # An instance: what another run recorded, given once, at its clock.
+        return _NEVER if producer.fire_count > 0 else _actor_clock(plan, producer)
+
+    if producer.kind == "workflow" and producer.sub_plan is not None:
+        # Transparent to time: what leaves it is what an actor inside put on
+        # its output, with the tag it has.
+        inner = producer.sub_plan
+        bound = _NEVER
+        for out_queue in inner.wf_output_queues.get(queue.from_port, []):
+            bound = min(bound, _token_bound(inner, out_queue, 0, look))
+        return bound
+
+    if producer.kind in ("control-if", "control-loop"):
+        return _control_bound(plan, producer, look)
+
+    return _actor_bound(plan, producer, queue.from_port, look)
+
+
+def _control_bound(plan: FifoPlan, control: RuntimeActor, look: _Look) -> int:
+    """The earliest tag an if or a loop could put a token at.
+
+    A firing under way started at ``pending["tag"]``, and puts nothing
+    before. Else it starts at its clock, or at the token it waits for (its
+    condition, what it iterates) when that is later.
+    """
+    port = "cond" if control.kind == "control-if" else "iter"
+    arriving = _NEVER
+    queues = control.in_queues.get(port) or []
+    if queues:
+        arriving = _token_bound(plan, queues[0], 0, look)
+    pending = control.pending
+    if pending is not None:
+        return int(pending.get("tag") or _actor_clock(plan, control))
+    clock = _actor_clock(plan, control)
+    if control.kind == "control-loop" and control._control_initialized:
+        return clock  # between two iterations
+    record = control.control
+    static = record is not None and (
+        record.condition if control.kind == "control-if" else record.iterable
+    ) is not None
+    used = getattr(
+        control,
+        "_control_condition_used" if control.kind == "control-if" else "_control_iter_used",
+        False,
+    )
+    if static and not used:
+        return clock
+    return max(clock, arriving)
+
+
+def _actor_bound(plan: FifoPlan, producer: RuntimeActor, port: str, look: _Look) -> int:
+    """The earliest end of a firing of *producer* that could put on *port*:
+    one under way, or one that has not begun.
+
+    Its inputs are read first, then the firing under way, then its clock
+    (see `_token_bound` for the order).
+    """
+    by_tokens = _earliest_by_tokens(plan, producer, port, look)
+    firing = producer.firing
+    if firing is not None:
+        if firing.delay is None and firing.end is None:
+            look.measured = True
+            if look.past_measured:
+                return _NEVER
+        # Its next firing starts at the end of this one at the earliest.
+        return firing.floor(producer.min_delay)
+    clock = _actor_clock(plan, producer)
+    if by_tokens >= _NEVER:
+        return _NEVER
+    return max(clock, by_tokens) + producer.min_delay
+
+
+def _earliest_by_tokens(
+    plan: FifoPlan, producer: RuntimeActor, port: str, look: _Look
+) -> int:
+    """The earliest start its tokens allow *producer* for a firing that puts
+    on *port*: `_UNKNOWN` when it can fire with nothing, `_NEVER` when
+    nothing can make it fire."""
+    if not producer.in_queues:
+        if producer.kind == "agent":
+            # It fires out of its budget, and is not asked once that is spent.
+            return _UNKNOWN if (producer.agent_fire_budget or 0) > 0 else _NEVER
+        # No input: it fires by itself, until it has had nothing to fire.
+        return _NEVER if producer.declined == producer.fire_count else _UNKNOWN
+    actions = getattr(producer.meta, "actions", None)
+    if actions and not _measured_delay(producer) and producer.kind in (
+        "internal",
+        "source",
+        "streamblocks",
+    ):
+        earliest = _NEVER
+        for adef in actions:
+            if adef.produces is not None and port not in adef.produces:
+                continue
+            consumes = _action_consumes(producer, adef)
+            if not consumes:
+                return _UNKNOWN
+            start = _UNKNOWN
+            for name, count in consumes.items():
+                queues = producer.in_queues.get(name) or []
+                start = max(
+                    start,
+                    _token_bound(plan, queues[0], count - 1, look) if queues else _NEVER,
+                )
+            earliest = min(earliest, start)
+        return earliest
+    if producer.kind == "agent" and (producer.agent_fire_budget or 0) > 0:
+        return _UNKNOWN
+    # A tool, an agent: which of its inputs a firing needs is its own
+    # affair, so the earliest of them stands for all.
+    earliest = _NEVER
+    for queues in producer.in_queues.values():
+        if queues:
+            earliest = min(earliest, _token_bound(plan, queues[0], 0, look))
+    return earliest
+
+
+# How many times one choice reads the run before it waits, when the run moved
+# under each reading.
+_CHOICE_READINGS = 3
+
+_Chosen = tuple[ActionDef, dict[str, int], dict[str, list[Any]], list[Any], int]
+
+
+def _choose_by_time(
+    actor: RuntimeActor,
+    actions: list[ActionDef],
+    plan: FifoPlan,
+    excluded: set[str],
+    released: bool,
+) -> _Chosen | None:
+    """The action *actor* fires now, with the tokens it takes and the start
+    of its firing; ``None`` when it has none, or when it waits
+    (``actor.choice`` then says with what).
+
+    *released*: the top scheduler let it go, nothing else can fire at this
+    instant, and what can still arrive is not read.
+
+    Call with the run's ``choice_lock`` held.
+    """
+    clock = plan.clock
+    own = _actor_clock(plan, actor)
+    ready: list[tuple[int, int, ActionDef, dict[str, int], dict[str, list[Any]], list[Any]]] = []
+    # An action that lacks tokens: its place, the start its tokens so far
+    # give it, and what it lacks (the queue, and how many it needs there).
+    lacking: list[tuple[int, int, list[tuple[str, Queue, int]]]] = []
+    # Actions that read the same ports fire as they always did, the first
+    # activated in their order: once one is found, the others that read the
+    # same ports are no alternative to it, whatever their tokens' tags.
+    settled: set[frozenset[str]] = set()
+    for index, adef in enumerate(actions):
+        if adef.name in excluded:
+            continue
+        consumes = _action_consumes(actor, adef)
+        ports = frozenset(consumes)
+        if ports in settled:
+            continue
+        start = own
+        missing: list[tuple[str, Queue, int]] = []
+        peeked: dict[str, list[Any]] = {}
+        connected = True
+        for port, count in consumes.items():
+            queues = actor.in_queues.get(port) or []
+            if not queues:
+                connected = False
+                break
+            queue = queues[0]
+            tags = queue.peek_tags(count)
+            for tag in tags:
+                start = max(start, _token_tag(plan, queue, tag))
+            if len(tags) < count:
+                missing.append((port, queue, count))
+            else:
+                peeked[port] = queue.peek(count)
+        if not connected:
+            continue
+        if missing:
+            lacking.append((index, start, missing))
+            continue
+        flat_args: list[Any] = []
+        for port in consumes:
+            flat_args.extend(peeked[port])
+        if _guard_passes(actor, adef, flat_args):
+            ready.append((start, index, adef, consumes, peeked, flat_args))
+            settled.add(ports)
+    if not ready:
+        return None
+    start, index, adef, consumes, peeked, flat_args = min(ready, key=lambda r: (r[0], r[1]))
+    chosen = (adef, consumes, peeked, flat_args, start)
+    if released:
+        return chosen
+
+    def earlier_than_chosen(look: _Look) -> int | None:
+        """The lowest bound that keeps the chosen action waiting, if any."""
+        lowest: int | None = None
+        for other, other_start, missing in lacking:
+            # Only a port the chosen action does not read is compared:
+            # actions that read the same ports fire as they always did.
+            if all(port in consumes for port, _queue, _count in missing):
+                continue
+            bound = other_start
+            for _port, queue, count in missing:
+                bound = max(bound, _token_bound(plan, queue, count - 1, look))
+            if bound < start or (bound == start and other < index):
+                lowest = bound if lowest is None else min(lowest, bound)
+        return lowest
+
+    look = _Look(actor)
+    lowest = earlier_than_chosen(look)
+    if lowest is None:
+        return chosen
+
+    actor.choice = start
+    if look.measured and clock.mode == "wall":
+        # A firing under way whose end is measured: its bound rises with the
+        # clock, and no event says when it has passed. When nothing else
+        # keeps the action waiting, the actor asks to be asked again then.
+        if earlier_than_chosen(_Look(actor, past_measured=True)) is None:
+            actor.choice_wake = clock.horizon() + max(500, start - lowest + 1)
+    return None
+
+
+def _step_choice(
+    actor: RuntimeActor,
+    actions: list[ActionDef],
+    out_dir: Path,
+    plan: FifoPlan,
+    task_started: float,
+) -> bool:
+    """Fire the action of *actor* that starts earliest, if nothing earlier
+    can still arrive for another."""
+    clock = plan.clock
+    excluded: set[str] = set()
+    # The top scheduler let it go at the quiet instant. It said so once, and
+    # that holds for the whole of this asking while the run stays where it
+    # was: an action that passes its guard and gives nothing (a poll) must
+    # not use it up and leave the others waiting, with time moving on.
+    released_at: int | None = None
+    with clock.choice_lock:
+        release = clock.release
+        if release is not None and release[0] is actor:
+            clock.release = None
+            released_at = release[1]
+    while True:
+        with clock.choice_lock:
+            chosen: _Chosen | None = None
+            for _reading in range(_CHOICE_READINGS):
+                actor.choice = None
+                actor.choice_wake = None
+                # What can still arrive is read from many places, and a
+                # firing elsewhere moves tokens meanwhile. The count of
+                # activity moves with every token put or taken (under the
+                # lock of its queue): the same before and after, the reading
+                # is of one moment, and only such a reading lets it fire.
+                seen = clock.activity
+                chosen = _choose_by_time(actor, actions, plan, excluded, released_at == seen)
+                if chosen is None or clock.activity == seen:
+                    break
+            else:
+                # The run moved under every reading: it waits, and is asked
+                # again by what moved (or let go once nothing does).
+                assert chosen is not None
+                actor.choice = chosen[4]
+                return False
+            if chosen is None:
+                return False
+            adef, consumes, peeked, flat_args, _start = chosen
+            # Under way before its tokens leave the queues, and with the lock
+            # held: another choice reads it either as it was or as firing.
+            actor.firing = _time_runtime.current()
+            _take_inputs(actor, adef, consumes)
+        fired, _result = _run_action(actor, adef, peeked, flat_args, out_dir, plan)
+        if fired:
+            actor.fire_count += 1
+            duration_ms = int((time.perf_counter() - task_started) * 1000)
+            print(
+                f"[wfpy][task] {actor.name} finished: duration={duration_ms}ms",
+                flush=True,
+            )
+            return True
+        # It passed its guard and did nothing (it takes no token): the next.
+        excluded.add(adef.name)
+
+
+def _has_waiting_choice(plan: FifoPlan, scopes: set[str]) -> bool:
+    """Whether an actor in *scopes*, or in a workflow nested there whose
+    firing is under way, waits with a choice by time."""
+    for actor in plan.actors:
+        if actor.scope_id not in scopes:
+            continue
+        if actor.choice is not None:
+            return True
+        if actor.sub_plan is not None and actor.pending is not None and actor.sub_plan.choosing:
+            return True
+    return False
+
+
+def _waiting_choices(
+    plan: FifoPlan, scopes: set[str], path: tuple[int, ...] = ()
+) -> Iterator[tuple[int, tuple[int, ...], RuntimeActor]]:
+    """Every actor that waits with a choice by time, in *scopes* and in the
+    workflows nested there: the start it waits with, its place in the
+    workflow, and the actor."""
+    scopes = _waiting_scopes(plan, scopes)
+    for place, actor in enumerate(plan.actors):
+        if actor.scope_id not in scopes:
+            continue
+        if actor.choice is not None:
+            yield actor.choice, (*path, place), actor
+        elif actor.sub_plan is not None and actor.pending is not None:
+            yield from _waiting_choices(actor.sub_plan, {"scope:root"}, (*path, place))
 
 
 # ── Internal action execution (moved to _action_runtime.py) ────────────
@@ -2154,40 +2789,44 @@ def _step_control_if(
         # out output: existing outgoing queues already wired
         actor._control_initialized = True
 
-    # Determine if we can fire (need a condition token or static condition)
-    cond_value: Any | None = None
-    # An if is an actor like another: it starts at the tag of its condition,
-    # or at its own clock when that is later.
-    start = _actor_clock(plan, actor)
-    cond_queues = actor.in_queues.get("cond", [])
-    if cond_queues and cond_queues[0].size() >= 1:
-        cond_value, cond_tag = cond_queues[0].dequeue_tagged()
-        start = max(start, _token_tag(plan, cond_queues[0], cond_tag))
-    else:
-        used = getattr(actor, "_control_condition_used", False)
-        if actor.control.condition is not None and not used:
-            cond_value = actor.control.condition
-            actor._control_condition_used = True  # type: ignore[attr-defined]
+    # In one piece for an actor that chooses by time and reads what an if can
+    # still give (`_control_bound`): the condition is on its queue, or the
+    # firing is marked, never neither.
+    with plan.clock.choice_lock:
+        # Determine if we can fire (need a condition token or static condition)
+        cond_value: Any | None = None
+        # An if is an actor like another: it starts at the tag of its
+        # condition, or at its own clock when that is later.
+        start = _actor_clock(plan, actor)
+        cond_queues = actor.in_queues.get("cond", [])
+        if cond_queues and cond_queues[0].size() >= 1:
+            cond_value, cond_tag = cond_queues[0].dequeue_tagged()
+            start = max(start, _token_tag(plan, cond_queues[0], cond_tag))
+        else:
+            used = getattr(actor, "_control_condition_used", False)
+            if actor.control.condition is not None and not used:
+                cond_value = actor.control.condition
+                actor._control_condition_used = True  # type: ignore[attr-defined]
 
-    if cond_value is None:
-        return False
-    cond_truthy = bool(cond_value)
+        if cond_value is None:
+            return False
+        cond_truthy = bool(cond_value)
 
-    record = actor.control
-    if cond_truthy:
-        branch_scope = record.scopes.get("then")
-    else:
-        branch_scope = record.scopes.get("else")
+        record = actor.control
+        if cond_truthy:
+            branch_scope = record.scopes.get("then")
+        else:
+            branch_scope = record.scopes.get("else")
 
-    if branch_scope is None:
-        return False
+        if branch_scope is None:
+            return False
 
-    # Execute branch subgraph to quiescence (root remains active)
-    actor.pending = {
-        "scopes": sorted(_control_scopes(plan, branch_scope)),
-        "emit": cond_value,
-        "tag": start,
-    }
+        # Execute branch subgraph to quiescence (root remains active)
+        actor.pending = {
+            "scopes": sorted(_control_scopes(plan, branch_scope)),
+            "emit": cond_value,
+            "tag": start,
+        }
     return _finish_control(actor, plan, out_dir, verbose, active_scopes)
 
 
@@ -2224,7 +2863,7 @@ def _finish_control(
     # run comes back here once its clock has moved. Only the top scheduler
     # moves the clock, so this one gives the hand back. What fired meanwhile
     # is seen by the scheduler through the clock's count of activity.
-    if wake is not None:
+    if wake is not None or (plan.clock.choosing and _has_waiting_choice(plan, scopes)):
         if not pending.get("waiting"):
             pending["waiting"] = True
             plan.clock.note()
@@ -2266,33 +2905,36 @@ def _step_control_loop(
 
     # Initialize iterator once we have an iterable token (or static iterable)
     if not actor._control_initialized:
-        iter_queues = actor.in_queues.get("iter", [])
-        iterable_value: Any | None = None
-        if iter_queues and iter_queues[0].size() >= 1:
-            iterable_value, iter_tag = iter_queues[0].dequeue_tagged()
-            # The loop starts at the tag of what it iterates, or at its own
-            # clock when that is later; each iteration then starts where the
-            # one before it ended.
-            actor.clock = max(
-                _actor_clock(plan, actor), _token_tag(plan, iter_queues[0], iter_tag)
-            )
-        else:
-            used = getattr(actor, "_control_iter_used", False)
-            if record.iterable is not None and not used:
-                iterable_value = record.iterable
-                actor._control_iter_used = True  # type: ignore[attr-defined]
+        # In one piece (see `_step_control_if`): what it iterates is on its
+        # queue, or the loop is under way.
+        with plan.clock.choice_lock:
+            iter_queues = actor.in_queues.get("iter", [])
+            iterable_value: Any | None = None
+            if iter_queues and iter_queues[0].size() >= 1:
+                iterable_value, iter_tag = iter_queues[0].dequeue_tagged()
+                # The loop starts at the tag of what it iterates, or at its
+                # own clock when that is later; each iteration then starts
+                # where the one before it ended.
+                actor.clock = max(
+                    _actor_clock(plan, actor), _token_tag(plan, iter_queues[0], iter_tag)
+                )
+            else:
+                used = getattr(actor, "_control_iter_used", False)
+                if record.iterable is not None and not used:
+                    iterable_value = record.iterable
+                    actor._control_iter_used = True  # type: ignore[attr-defined]
 
-        if iterable_value is None:
-            return False
-        try:
-            actor._loop_iter = iter(iterable_value)  # type: ignore[attr-defined]
-        except TypeError:
-            return False
-        # The iterator itself cannot be saved; what it iterates and how far it
-        # got can, and rebuild it.
-        actor._loop_source = iterable_value  # type: ignore[attr-defined]
-        actor._loop_index = 0  # type: ignore[attr-defined]
-        actor._control_initialized = True
+            if iterable_value is None:
+                return False
+            try:
+                actor._loop_iter = iter(iterable_value)  # type: ignore[attr-defined]
+            except TypeError:
+                return False
+            # The iterator itself cannot be saved; what it iterates and how
+            # far it got can, and rebuild it.
+            actor._loop_source = iterable_value  # type: ignore[attr-defined]
+            actor._loop_index = 0  # type: ignore[attr-defined]
+            actor._control_initialized = True
 
     loop_iter = getattr(actor, "_loop_iter", None)
     if loop_iter is None:
@@ -3423,6 +4065,13 @@ def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan, parent_plan: FifoPla
         if not queues or queues[0].size() < 1:
             return False
 
+    # In one piece for an actor that chooses by time (see
+    # `_stream_workflow_outputs`).
+    with parent_plan.clock.choice_lock:
+        return _move_into_sub_plan(actor, sub_plan, parent_plan)
+
+
+def _move_into_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan, parent_plan: FifoPlan) -> bool:
     for port_name in actor.in_queues:
         q = actor.in_queues[port_name][0]
         # A nested workflow is transparent to time: each token goes in with
@@ -3595,7 +4244,7 @@ def _run_sub_plan(
     # that the scheduler around asks the others again and the trace has a
     # step for what fired inside.
     moved = fed or sub_plan.made_progress
-    if sub_plan.waiting_for is not None:
+    if sub_plan.waiting_for is not None or sub_plan.choosing:
         assert actor.pending is not None
         actor.pending["waiting"] = True
         return moved

@@ -246,6 +246,17 @@ with `connect(ask.Out, review.Late, after=minutes(10))`. A schedule, or a guard
 on a request number, drops the `Late` token of a request that was answered in
 time.
 
+As implemented, the stage applies where there is something to choose and a
+time to choose by:
+
+- **to an actor whose actions read different input ports.** Actions that read
+  the same ports (one that takes two tokens of a port, one that takes one)
+  fire as they always did;
+- **in a timed run** (a timer, a `delay`, an `after` or an `At`). In a
+  workflow that declares no time every tag is the start of the run, the rule
+  would decide nothing, and the bound below would only make its actors wait.
+  Such a workflow chooses as it did before this proposal.
+
 ### The bound
 
 "Earliest" is only safe when no earlier token can still arrive on the other
@@ -272,10 +283,57 @@ Three points keep this cheap:
 2. **On the wall clock the bound moves by itself.** The bound of a firing with
    a measured delay grows with the clock, so the scheduler only has to look
    again when the clock passes the tag it is waiting on.
-3. **A cycle needs a delay.** A cycle with no delay on it gives a bound that
-   never advances. When such a cycle feeds a choice by time, the plan is
-   refused at build time, with the cycle named, as Lingua Franca refuses a
-   causality loop.
+3. **A cycle needs no refusal.** A cycle with no delay on it gives a bound
+   that never advances. The first draft refused such a plan at build time, as
+   Lingua Franca refuses a causality loop. However, the commonest cycle is an
+   actor that sends itself a token (the debounce), and a run already has the
+   moment that settles the others, so nothing is refused (see below).
+
+**As implemented.** The bound is read on demand, by the actor that chooses,
+from its port upstream through the graph (`_token_bound` in `runner.py`): a
+queue, then what feeds it, through a nested workflow in either direction, an
+`if_` and a `loop`. Five rules complete the list above.
+
+- **One moment.** The bound is read from many places while other actors
+  fire. It is only sound if no token is between two places when it is read.
+  Hence, a firing is marked on its actor before its first token leaves a
+  queue, and a token that moves without a firing (across the boundary of a
+  nested workflow, into an `if_` or a `loop`, out of a timer) moves under
+  one lock of the run, the one a choice is made under
+  (`RunClock.choice_lock`). In addition, the count of activity of the run
+  moves with every token put or taken, with the queue held. A reading that
+  finds the count where it was is of one moment; another is read again
+  (three times at most, then the actor waits).
+- **Its own firing.** What the firing of the actor would cause cannot come
+  before that firing. The search therefore stops at the actor that chooses,
+  and a loop back to itself is never waited for.
+- **A source that has nothing to fire.** An actor with no input whose
+  schedule and guards leave it nothing to fire gives nothing until it has
+  fired again: they read its own state, which only a firing of it changes. An
+  actor that waited for it is asked again when that is known. A source whose
+  action *ran* and gave nothing is still waited for, since what the action
+  read (the shared context) is another firing's to change. An agent with no
+  input gives nothing once it has fired its count.
+- **Actions on the same ports.** Of the actions that read the same ports, the
+  first that is activated stands for all, in the order they always had. Time
+  decides between it and the actions on other ports.
+- **The quiet instant.** When nothing in the run can fire at an instant and
+  nothing is in flight, the earliest waiting choice is let go (the first in
+  the workflow, for two with the same start), before the clock moves. Nothing
+  earlier can then be produced at that instant, so the choice is the right
+  one; and of two actors that wait for each other on a cycle with no delay,
+  one goes. Time never passes over a choice. The step limit does not take a
+  choice let go for the run going quiet, so a cycle that is let go for ever
+  still meets it.
+
+On the wall clock, a choice that only waits for firings whose end is measured
+asks to be looked at again when the time they have run passes its own start
+(`RuntimeActor.choice_wake`). No event says that this time has come, so every
+scheduler asks in each pass (`_due_choices`). A limit on a tool thus fires
+while the tool still runs.
+
+Actors that do not choose between ports never take the lock of the run, and
+read no bound.
 
 ## The run that waits
 
@@ -468,6 +526,27 @@ and the whole suite pass unchanged.
 - **A choice by time costs a wait.** On a logical clock, an actor that chooses
   between a port fed by a long firing and a timer waits for that firing. This
   is correct, and it is slower than taking what is there.
+- **A choice may be answered later than its tag on the wall clock.** A choice
+  that waits for an idle actor which could fire by itself (it holds a token
+  and its guard says no) is answered when that actor has fired or the run is
+  quiet at that instant. One in the branch of an `if_` or the body of a
+  `loop` is answered when nothing outside it is in flight, since a branch
+  runs only then. The firing still carries the right tag; it is the moment
+  of the call that is late.
+- **The inputs of a nested workflow are not chosen between.** A nested
+  workflow starts when it has a token on each of its inputs, as it always
+  did. An actor inside it that chooses between two of them is asked once both
+  are there: it chooses rightly by their tags, and it is no timeout. A token
+  that waits at such a boundary is also the one case in which a token of an
+  earlier tag reaches an actor after it was let go at a quiet instant. The
+  actor that chooses belongs beside the nested workflow, not in it.
+- **A guard is read as a function of state and tokens.** The bound does not
+  evaluate the guards of the actors upstream: it takes an actor that holds a
+  token as one that may fire. A guard that reads the wall clock or a file can
+  be answered differently when it is asked again.
+- **Two actors on one output port of a nested workflow are not merged by
+  time.** Each token is held inside until its time (phase 2), which orders
+  them on the wall clock; the port itself does not choose.
 
 ## Phasing
 
@@ -484,12 +563,17 @@ and the whole suite pass unchanged.
    `plan.inject`) and the cancelling of a firing in flight. A stop of the
    command line by a signal is not wired either, so that the way an IDE stops
    a run does not change before the service decides it.
-3. **Choice by time.** The firable rule, the bound, the refusal of a cycle with
-   no delay. Done when a timeout, a digest and a debounce are examples in
-   `examples/`, and each chooses the same way with one worker and with many.
+3. **Choice by time** (implemented; `tests/test_choice_by_time.py`). The
+   firable rule, the bound read through the graph, and the quiet instant in
+   the place of the refusal of a cycle with no delay. A timeout, a digest and
+   a debounce are examples 19 to 21, and each chooses the same way with one
+   worker and with four.
 
-Phase 3 changes which action fires in an existing workflow whose actor chooses
-between ports. Hence, the three phases belong to a major release.
+Phase 3 changes which action fires in a workflow whose actor chooses between
+ports, once that workflow declares time. A workflow written before this
+proposal declares none, and is not touched by it. Phase 2 is what changes an
+existing run (the wall clock is the default), hence the three phases belong to
+a major release.
 
 ## Open questions
 
@@ -502,9 +586,17 @@ between ports. Hence, the three phases belong to a major release.
 - **The calendar rule.** `at=` and `every=` cover a time of day and a period.
   Whether a cron expression is worth a parser of our own, or a dependency, is
   not decided.
-- **Choice by time as the default.** We propose it for every actor. The
-  alternative is to ask for it per task, which keeps old workflows as they are
-  and leaves the nondeterminism where nobody asked.
+- **Choice by time as the default.** The first draft proposed it for every
+  actor. As implemented it is the rule of every actor that chooses between
+  ports *in a timed run*, and of none in a run that declares no time: there
+  the tags are all equal, and the bound would cost a wait for nothing. The
+  alternative is to ask for it per task, which leaves the nondeterminism where
+  nobody asked.
+- **A cycle with no delay.** It is not refused. Two actors that wait for each
+  other at the same instant are let go in the order of the workflow, which is
+  deterministic and is not derived from time. Whether a warning at build time
+  is worth its noise (the debounce is such a cycle, with a latency on it) is
+  not decided.
 - **The default clock.** We made the wall clock the default of every run, so
   a declared `delay` waits for real. The alternative keeps a run with no timer
   on the logical clock, where a `delay` only moves the tags (what phase 1

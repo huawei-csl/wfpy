@@ -63,12 +63,15 @@ IDE.
 
 ## Time
 
-A workflow that runs by the clock. It is run on the logical clock, where a
-quarter of an hour takes no time, and is CI-tested like the others.
+Workflows that run by the clock. They are run on the logical clock, where a
+quarter of an hour takes no time, and are CI-tested like the others.
 
 | | Example | Shows |
 |---|---|---|
 | 18 | [`18_time.py`](18_time.py) | A `@timer`, an action with a `delay`, a connection with a latency, and the two clocks of a run |
+| 19 | [`19_timeout.py`](19_timeout.py) | A limit on an answer, as two actions on two ports: the choice by time |
+| 20 | [`20_digest.py`](20_digest.py) | What came since the last one, at each hour: two timers into one task |
+| 21 | [`21_debounce.py`](21_debounce.py) | Act once the events have stopped: a token an actor sends itself, later |
 
 ## Advanced: workflows that write workflows
 

@@ -374,6 +374,7 @@ def double_pipeline():
 | Nested workflows | ✅ |
 | Time on tokens: `delay=` on an action, `after=` on a connection, `ctx.time` | ✅ |
 | `@timer(at=..., tz=...)` / `@timer(every=...)`, `At(value, when)`, a run that waits (wall or logical clock, `until=`, `activations=`) | ✅ |
+| The choice by time: of the actions of an actor that read different ports, the one whose tokens are earliest fires (a timeout, a digest, a debounce) | ✅ |
 | CLI (`wfpy run`) | ✅ |
 | JSON plan IR export | ✅ |
 

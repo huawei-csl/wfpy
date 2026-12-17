@@ -263,22 +263,26 @@ class Journal:
         if later:
             # A token of the run is later than its clock from here.
             plan.clock.timed = True
-        if getattr(actor, "timer", None) is not None:
-            # A tick given again is a tick given: it counts against the
-            # run's `activations` as it did.
-            plan.clock.take_tick()
         put_later: dict[int, int] = {}
-        for queue_id, tokens in entry["produced"]:
-            queue = out_queues[queue_id]
-            for index, token in enumerate(tokens):
-                value = decode(token)
-                tag = later.get((queue_id, index), end)
-                tag = tag if isinstance(tag, int) else None
-                if tag is not None and (queue_id, index) in later:
-                    put_later[len(put)] = tag
-                queue.enqueue(value, tag=tag)
-                _record_edge_token(plan, queue, value)
-                put.append((queue, value))
+        # A tick is counted and put in one piece, as when it is given live
+        # (`_step_timer`): an actor of this run that chooses by time reads
+        # the count and the queue.
+        with plan.clock.choice_lock:
+            if getattr(actor, "timer", None) is not None:
+                # A tick given again is a tick given: it counts against the
+                # run's `activations` as it did.
+                plan.clock.take_tick()
+            for queue_id, tokens in entry["produced"]:
+                queue = out_queues[queue_id]
+                for index, token in enumerate(tokens):
+                    value = decode(token)
+                    tag = later.get((queue_id, index), end)
+                    tag = tag if isinstance(tag, int) else None
+                    if tag is not None and (queue_id, index) in later:
+                        put_later[len(put)] = tag
+                    queue.enqueue(value, tag=tag)
+                    _record_edge_token(plan, queue, value)
+                    put.append((queue, value))
 
         actor.fire_count = entry["fireCount"]
         restore_actor_state(actor, entry)
