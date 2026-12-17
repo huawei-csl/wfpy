@@ -90,10 +90,21 @@ class Journal:
         inputs: dict[str, Any] | None,
         resumed_from: str | None = None,
         start: int | None = None,
+        clock: str | None = None,
+        until: int | None = None,
+        activations: int | None = None,
     ) -> None:
         head: dict[str, Any] = {"version": VERSION, "workflowName": workflow_name, "graph": graph}
         if start is not None:
             head["start"] = start
+        if clock is not None:
+            head["clock"] = clock
+        # Where the run is told to end: a run that replays this one ends
+        # there too.
+        if until is not None:
+            head["until"] = until
+        if activations is not None:
+            head["activations"] = activations
         if resumed_from is not None:
             head["resumedFrom"] = resumed_from
         else:
@@ -114,12 +125,15 @@ class Journal:
         *,
         replayed: bool = False,
         timing: dict[str, int] | None = None,
+        put_later: dict[int, int] | None = None,
     ) -> int:
         """Append one completed firing; returns its sequence number.
 
         *timing* is the firing's ``start`` and ``end`` and the ``wall`` clock
         when it began. A token it produced carries the end, plus the ``after``
-        of its connection.
+        of its connection; *put_later* names the ones that carry a later tag
+        (an ``At``), by their place in *put*, and they are written under
+        ``later`` as ``[queue, place in the queue's tokens, tag]``.
         """
         path = actor_path(plan, actor)
         entry: dict[str, Any] = {"actor": path, "fireCount": actor.fire_count}
@@ -136,6 +150,15 @@ class Journal:
                 [queue.id, [encode(v, f"{path}->{queue.id}") for v in values]]
                 for queue, values in _grouped(put)
             ]
+            if put_later:
+                placed: dict[int, int] = {}
+                later: list[list[Any]] = []
+                for place, (queue, _value) in enumerate(put):
+                    index = placed.get(id(queue), 0)
+                    placed[id(queue)] = index + 1
+                    if place in put_later:
+                        later.append([queue.id, index, put_later[place]])
+                entry["later"] = later
             entry.update(actor_state(actor, encode, path))
             if plan.context_version != context_version:
                 entry["context"] = {
@@ -146,7 +169,15 @@ class Journal:
         except NotResumable as exc:
             # Recorded all the same, so the steps keep their numbers; a resume
             # replays up to this firing and runs it live.
-            for key in ("consumed", "produced", "state", "chatHistory", "context", "clock"):
+            for key in (
+                "consumed",
+                "produced",
+                "later",
+                "state",
+                "chatHistory",
+                "context",
+                "clock",
+            ):
                 entry.pop(key, None)
             entry["notReplayable"] = str(exc)
         with self._lock:
@@ -228,11 +259,24 @@ class Journal:
         # clock. An entry written before tags names none, and its tokens are
         # at the start of this run.
         end = entry.get("end")
+        later = {(queue_id, index): tag for queue_id, index, tag in entry.get("later", ())}
+        if later:
+            # A token of the run is later than its clock from here.
+            plan.clock.timed = True
+        if getattr(actor, "timer", None) is not None:
+            # A tick given again is a tick given: it counts against the
+            # run's `activations` as it did.
+            plan.clock.take_tick()
+        put_later: dict[int, int] = {}
         for queue_id, tokens in entry["produced"]:
             queue = out_queues[queue_id]
-            for token in tokens:
+            for index, token in enumerate(tokens):
                 value = decode(token)
-                queue.enqueue(value, tag=end if isinstance(end, int) else None)
+                tag = later.get((queue_id, index), end)
+                tag = tag if isinstance(tag, int) else None
+                if tag is not None and (queue_id, index) in later:
+                    put_later[len(put)] = tag
+                queue.enqueue(value, tag=tag)
                 _record_edge_token(plan, queue, value)
                 put.append((queue, value))
 
@@ -249,7 +293,16 @@ class Journal:
         }
         if isinstance(end, int):
             actor.clock = end
-        self.record(plan, actor, taken, put, context_version, replayed=True, timing=timing)
+        self.record(
+            plan,
+            actor,
+            taken,
+            put,
+            context_version,
+            replayed=True,
+            timing=timing,
+            put_later=put_later,
+        )
         return True
 
 

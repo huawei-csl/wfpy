@@ -1,6 +1,8 @@
 # Proposal: time on tokens
 
-**Status:** phase 1 (tags carried) is implemented. Phases 2 and 3 are proposed.
+**Status:** phases 1 (tags carried) and 2 (the run that waits) are implemented,
+the second without the outside source and without the cancelling of a firing.
+Phase 3 is proposed.
 **Affects:** wfpy (the queues, the choice of an action, the journal and the
 checkpoint, the end of a run); dialogram and wfpy-ide read new fields of the
 journal and need no new contract.
@@ -96,7 +98,7 @@ case).
 a guard does too. An action that wants the time asks the context object it may
 already declare: `ctx.time` is the time of the firing (its start, as an aware
 `datetime`; `ctx.tag` is the same as an integer), and `ctx.lateness` how far the
-wall clock is past it.
+clock of the run is past it.
 
 **Every actor has a clock**, the end of its last firing. It starts at the start
 of the run.
@@ -137,8 +139,9 @@ duration of the work.
 
 ### Two times
 
-A token has one tag. In addition, the runtime keeps a second number beside it:
-the wall clock when the token was put. The difference is the lateness. A daily tick is
+A token has one tag. In addition, a run has a clock (the wall clock, unless
+it is asked for the logical one), and the difference between the clock and the
+tag of a firing is its lateness. A daily tick is
 tagged 07:00 even when the machine woke at 07:03, so the workflow can name its
 report by the day it stands for, and it can read that it is three minutes late.
 On a live run with no timer and no declared delay, the two numbers differ
@@ -276,32 +279,121 @@ Three points keep this cheap:
 
 ## The run that waits
 
+**Held and busy.** A run has a clock, and a tag is compared with it. A token
+whose tag is later than the clock is *held*: its consumer does not see it yet.
+An actor whose clock (the end of its last firing) is later is *busy*: it fires
+nothing yet. These two rules make a `delay` and an `after` a wait, and they are
+the whole of it: the clock never makes a tag, and only says when one is due.
+
 **Two clocks.** A run is on the wall clock or on a logical one.
 
-- **Wall clock** (the default for a run with a timer): a token whose tag is in
-  the future is held until the wall clock reaches it.
+- **Wall clock** (the default): the run waits for the next tag for real.
 - **Logical clock** (`run(..., clock="logical")`, `wfpy run --logical-time`):
-  when nothing can fire, the clock jumps to the next tag. A month of daily
-  activations runs in the time its firings take. A firing with a measured
-  delay must then declare one, be mocked, or be replayed from a journal; the
-  run refuses otherwise, and names the actor.
+  the clock stands still while something can fire, and jumps to the next tag
+  when nothing can. A month of daily activations runs in the time its firings
+  take. The time that a measured firing took (a tool, an agent) has passed for
+  real. The logical clock is therefore set forward to the end of such a
+  firing, which is the one way it moves without a jump. Our first draft
+  refused such a firing;
+  nothing can declare the delay of a tool or of an agent yet, and a mocked
+  agent cannot be told from a real one, so the refusal would have closed the
+  logical clock to every workflow that has one.
 
-**Quiescence is no longer the end.** When nothing can fire and a timer or an
-outside source may still produce, the run is *idle*: it writes a checkpoint,
-which now carries the time of its next wake, and it waits. A run ends when
-nothing can fire and nothing can produce, when it reaches the time or the
-number of activations it was given (`until=`, `activations=`), or when it is
-asked to stop.
+A workflow that declares no time (no timer, no `delay`, no `after`, no `At`)
+is not concerned by either clock: no tag of it is compared with the clock
+(`RunClock.timed`), and it runs as it always did. On one machine the
+comparison would be harmless, since every tag is already past. It is not for a
+run resumed where the clock is behind: such a run would be held for the
+difference.
 
-**Stop and cancel.** A run can be asked to stop: firings in flight finish, the
-checkpoint is written, and the run returns. Moreover, a firing can be asked to
-cancel:
-an agent's turn is cancelled through its transport, a tool's process is ended,
-and the firing gives its tokens back, as a failed one does today.
+The wall clock of a run is the time of day, which follows a machine that slept
+(a steady clock stops for the night), except that it never goes back. When the
+time of day is set back under a run, the clock of the run stands still until
+the time of day has caught up with it. The alternative (to keep running on a
+steady clock) never stalls. It gives a time of day in a timer early by the
+correction, for as long as the run lives.
+
+**Time passes in one place.** Only the scheduler of the top plan waits or
+jumps. A nested workflow, the branch of an `if_` and the body of a `loop` fire
+what can fire now and give the hand back; their firing stays under way
+(`RuntimeActor.pending`, which a failure already used) and the run comes back
+to it once the clock has moved. Our first implementation let each scheduler wait
+for itself: a loop fed by a timer then never ended an iteration, since the
+timer's next tick was always still to come, and a wait inside a nested
+workflow kept a worker from everything else. An `if_` or an iteration of a
+`loop` ends once nothing in its scopes is held or busy. A nested workflow
+takes its tokens as they come while its firing waits, so what is inside it
+runs as it would laid flat in the workflow around. (Our second implementation
+fed it only when the firing before had ended: a slow actor inside then kept
+the quick one beside it from its inputs, and with `until` those were lost.)
+What a firing under way has produced so far goes on at once.
+The scheduler counts what moves in the run (`RunClock.activity`), so a
+composite that gives the hand back is not taken for one that did nothing.
+
+A scheduler reads what it waits for *before* it asks its actors to fire, never
+after. The wall clock moves between two readings. Asked after, a wait that
+ended in between is neither fired (it was not due yet) nor counted (it is no
+longer to come), and the scheduler ends with a token queued. An independent
+review of the first implementation found exactly this, in the plan, in a
+nested workflow and in a loop. A second review found the two places the rule
+still missed. The outputs of a nested workflow were taken before the reading
+(a token that came due between the two was delivered twice). And an actor is
+held until there is progress when it answers that it has nothing to fire: an
+answer that comes back after a wait has ended is stale, and held the actor for
+good. Time is therefore counted beside progress, and an actor is held for the
+pair it was asked at.
+
+A timer may be declared in a nested workflow. A tick to come keeps no firing
+of that workflow under way; a tick that is due starts one, as a token on each
+of its inputs does. In the branch of an `if_` or the body of a `loop` a timer
+is refused before the run starts. It runs for the whole run and a branch only
+while its `if_` fires, so an iteration would have no end. An `if_` or a `loop`
+whose firing waits carries on after everything else has fired. The actors
+outside it thus go to the workers, and to the trace, as they always do.
+
+A tick is given by the scheduler of its plan itself, and not through the
+workers, where a pool that is full would keep it behind a long firing. With
+`activations` the ticks of a run are given in the order of their tags (and of
+the workflow, for two at the same time), however late they are. The number
+says how many ticks the run gives, hence which: without the order, a run that
+was late gave other ticks than one that was on time, and two workflows that
+each hold a timer raced for the last one.
+
+**Quiescence is no longer the end.** When nothing can fire and a held token, a
+busy actor or a timer is still to come, the run waits (or jumps). When that
+wait is a second or more the run is *idle*: it writes its checkpoint first,
+with the tag it waits for (`idle.wake`), so that a run killed while it waits
+resumes from there. A run ends when nothing can fire and nothing is to come,
+when it reaches the time or the number of ticks it was given (`until=`,
+`activations=`; both are kept by the checkpoint and by the journal's header),
+or when it is asked to stop. On the logical clock a run with a timer must be
+given one of the two bounds.
+
+The clock of a run stops at `until`. A token tagged at or before it is
+delivered. One tagged later is never released, whatever the time it is when
+the last firings under way end, so the run gives the same on both clocks. The
+tick due at `until` itself is not given: what it starts (a tool, an agent)
+would run for a result that is never delivered.
+
+The idle checkpoint is the only one a run that waits writes. A run killed
+between two idle moments therefore resumes from the last one, and fires again
+what had fired since (at least once, as for any run resumed from a
+checkpoint).
+
+**Stop and cancel.** A run can be asked to stop (`run(stop=event)`): firings in
+flight finish, nothing new starts, the checkpoint is written, and the run
+raises `RunStopped`. Moreover, a firing can be asked to cancel: an agent's turn
+is cancelled through its transport, a tool's process is ended, and the firing
+gives its tokens back, as a failed one does today. The cancelling of a firing
+is not implemented yet; it belongs with the worker of
+[the service](service.md), which is what would ask for it.
 
 **The step limit.** Finally, `MAX_STEPS` (100,000 firings) counts the firings
-of one activation (not of the run), so that a run that lives for weeks does not
-read as an infinite loop.
+between two ticks, or two idle moments (not those of the run), so that a run
+that lives for weeks does not read as an infinite loop. A jump of the logical
+clock is neither: a cycle that has a delay would otherwise run for ever there,
+with no error. A tick starts the count again only if the run had gone quiet
+before it, so a cycle with no delay is still seen beside a timer.
 
 ## In the runtime
 
@@ -319,11 +411,20 @@ both.
 
 A token put before the run begins, or past the queue's own calls, carries no
 tag, which reads as the start of the run. The tags of a queue never decrease:
-a token put with an earlier tag than the last one is raised to it. In phase 1
-this happens in one place, where two streams merge: two actors that feed one
-output port of a nested workflow. The port hands its tokens on in the order of
-its connections, so a token may arrive behind a later one. Ordering a merge by
-time belongs to phase 3.
+a token put with an earlier tag than the last one is raised to it. This
+happens behind an `At` (the tokens put after it wait for it), and it happened
+in phase 1 where two actors feed one output port of a nested workflow. Since
+phase 2 each of the two tokens is held inside until its time, so the port
+hands them on in the order of their tags.
+
+**The clock is one object for the run** (`RunClock`, on the plan and on every
+sub-plan and queue): the start of the run, the mode, the bounds, and the event
+that asks the run to stop. `Queue.size`, `peek` and the dequeues see the
+released tokens only, which is why no call site had to learn about time, and
+`_next_wake` gathers what a run still waits for (a held token, a busy actor, a
+timer, and the same inside each composite whose firing is under way). A timer
+is a task whose one action the runtime fires itself; the number of its next
+tick is task state, so a checkpoint and a journal carry it.
 
 **A composite has no firing of its own.** A nested workflow is transparent to
 time: each token goes in with the tag it has, and comes out with the one the
@@ -333,17 +434,20 @@ actors they ran. Therefore, a nested workflow keeps a clock too (the latest
 among the actors inside it).
 
 **The journal entry** gains `start` and `end`, the tag of each produced token
-where it differs from `end` (phase 2, with `At`), and the wall clock when the
-firing began (`wall`). The header gains the start of the run (`start`), which a
-replay takes as its own. The file's version becomes 2. A version 1 journal
+where it differs from `end` (`later`, written for an `At`), and the wall clock
+when the firing began (`wall`). The header gains the start of the run
+(`start`) and its clock (`clock`), which a replay takes as its own. The file's
+version becomes 2. A version 1 journal
 still replays: its firings have no tags, and they are given the start of the
 run.
 
 **The checkpoint** gains the tag of every queued token (`tags`, beside
 `tokens`), every actor's clock (through `actor_state`, so the journal carries
-it too), the start of the run (`epoch`), and, in phase 2, each timer's next tag
-and the next wake. Its version becomes 2, and a version 1 checkpoint resumes
-with every tag at the start of the resumed run.
+it too), the start of the run (`epoch`), the clock of the run (`clock`: its
+mode, where the logical clock stands, and the bounds that are left), and, for
+a run that is idle, the tag it waits for (`idle`, in the place of `failed`).
+Its version becomes 2, and a version 1 checkpoint resumes with every tag at
+the start of the resumed run.
 
 **A workflow without time behaves as before.** With no timer, no `delay`, no
 `after` and no actor that chooses between ports, every rule above reduces to
@@ -372,10 +476,14 @@ and the whole suite pass unchanged.
    journal and the checkpoint. Nothing is ordered by a tag yet. Done when the
    suite passes unchanged and a replay reproduces the tags of the run it
    replays.
-2. **The run that waits.** Timers, `At`, outside sources, the idle checkpoint,
-   stop and cancel, the logical clock, the step limit per activation. Done when
-   a daily workflow passes a simulated month in seconds, and a run killed while
-   idle resumes without losing a tick.
+2. **The run that waits** (implemented; `tests/test_run_clock.py`). Timers,
+   `At`, the two clocks, the idle checkpoint, stop, `until` and `activations`,
+   the step limit per activation. A daily workflow passes a simulated month in
+   seconds, and a run killed while idle resumes without losing a tick. Two
+   items of this phase are still to do: the outside source (with
+   `plan.inject`) and the cancelling of a firing in flight. A stop of the
+   command line by a signal is not wired either, so that the way an IDE stops
+   a run does not change before the service decides it.
 3. **Choice by time.** The firable rule, the bound, the refusal of a cycle with
    no delay. Done when a timeout, a digest and a debounce are examples in
    `examples/`, and each chooses the same way with one worker and with many.
@@ -397,6 +505,15 @@ between ports. Hence, the three phases belong to a major release.
 - **Choice by time as the default.** We propose it for every actor. The
   alternative is to ask for it per task, which keeps old workflows as they are
   and leaves the nondeterminism where nobody asked.
+- **The default clock.** We made the wall clock the default of every run, so
+  a declared `delay` waits for real. The alternative keeps a run with no timer
+  on the logical clock, where a `delay` only moves the tags (what phase 1
+  did), and asks for the wall clock by name.
+- **The end at `until`.** The tick due at `until` itself is not given, so an
+  hourly timer in a run of five hours ticks four times. The alternative gives
+  it, and lets a tool run for a result that is dropped. A third way moves the
+  first tick of `every` to the start of the run, as a Lingua Franca timer with
+  no offset does; five hours then hold five ticks.
 - **A late token.** A tick that is hours late (after a restart) is delivered,
   and the workflow reads its lateness. Whether a timer should also be able to drop
   late ticks itself, or keep only the latest, is not decided.

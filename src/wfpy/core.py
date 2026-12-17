@@ -15,7 +15,7 @@ from datetime import timedelta
 from pathlib import Path as _Path
 from typing import Any, Callable
 
-from wfpy._time_runtime import duration_us
+from wfpy._time_runtime import Tick, TimerSpec, duration_us, timer_spec
 
 from wfpy.types import (
     PortDescriptor,
@@ -301,6 +301,8 @@ class TaskMeta:
     tool_spec: ToolSpec | None = None
     agent_spec: AgentSpec | None = None
     annotations: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # When it ticks, for a timer (`@timer`): the runtime fires it.
+    timer: TimerSpec | None = None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1318,6 +1320,90 @@ def viewer(
 
     if cls is not None:
         return decorator(cls)
+    return decorator
+
+
+def timer(
+    *,
+    at: str | None = None,
+    every: timedelta | None = None,
+    tz: str | None = None,
+) -> Callable[[type], type]:
+    """Decorator marking a class as a timer: a source of time.
+
+    A timer has no input and one output port, on which it emits a
+    :class:`~wfpy.Tick` at each of its tags::
+
+        @timer(at="07:00", tz="Europe/Zurich")      # one tick a day
+        class Morning:
+            class Ports:
+                Tick = Port[Tick](direction="out")
+
+        @timer(every=minutes(5))                    # one tick every five minutes
+        class Poll:
+            class Ports:
+                Tick = Port[Tick](direction="out")
+
+    ``at`` is a time of day and needs ``tz``, the time zone it is in: the tick
+    follows the clocks of that zone through their changes. ``every`` is a plain
+    period counted from the start of the run; its first tick is one period
+    after it.
+
+    A tick is tagged with the time it stands for, whenever it is delivered:
+    ``tick.time`` is 07:00 even when the machine woke at 07:03, and an action
+    that declares ``ctx`` reads how late it runs (``ctx.lateness``). On the
+    wall clock the run waits for each tick; on the logical clock
+    (``run(..., clock="logical")``) the clock jumps to it. A workflow that is
+    to start at a time of day is a nested workflow fed by a timer.
+    """
+
+    def decorator(klass: type) -> type:
+        what = f"@timer on {klass.__name__}"
+        spec = timer_spec(at=at, every=every, tz=tz, what=what)
+        ports = extract_ports(klass)
+        inputs, outputs = _infer_direction(ports)
+        if inputs or len(outputs) != 1:
+            raise TypeError(
+                f"{what}: a timer has no input and exactly one output port, the one "
+                'its ticks leave on. Declare Tick = Port[Tick](direction="out").'
+            )
+        if any(
+            callable(getattr(klass, attr, None)) and hasattr(getattr(klass, attr), "_wfpy_action")
+            for attr in dir(klass)
+        ):
+            raise TypeError(
+                f"{what}: a timer declares no action. The runtime emits its ticks; "
+                "what is done with one belongs to the task it feeds."
+            )
+        out_attr = next(iter(outputs))
+        out_port = outputs[out_attr].name or out_attr
+
+        # Never called: the runtime fires a timer itself (it alone knows the
+        # run's clock). Written so that a timer is a task like another to
+        # whatever reads its class: one action, nothing in, a tick out.
+        def tick(self: Any) -> Tick | None:
+            return None
+
+        tick.__doc__ = "Emit the next tick. Fired by the runtime when it is due."
+        tick._wfpy_action = ActionDef(  # type: ignore[attr-defined]
+            name="tick",
+            fn=tick,
+            consumes={},
+            produces={out_port: 1},
+        )
+        setattr(klass, "tick", tick)
+        # State, so the count of ticks is saved with a checkpoint and replayed
+        # from a journal: tick number N has the same tag in a resumed run.
+        klass.__annotations__["_wfpy_timer_index"] = int
+        setattr(klass, "_wfpy_timer_index", 0)
+
+        klass = task(klass)
+        meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
+        meta.timer = spec
+        # What the graph says of it, as the decorator is written.
+        meta.annotations["timer"] = spec.written()
+        return klass
+
     return decorator
 
 

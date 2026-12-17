@@ -595,11 +595,11 @@ class QueueTraceCollector:
 
         leftovers: list[dict[str, Any]] = []
         for q in plan.all_queues:
-            if q.size() > 0 and all(q not in queues for queues in plan.wf_output_queues.values()):
+            if q.total() > 0 and all(q not in queues for queues in plan.wf_output_queues.values()):
                 leftovers.append(
                     {
                         "queueId": q.id,
-                        "count": q.size(),
+                        "count": q.total(),
                     }
                 )
 
@@ -641,7 +641,8 @@ def _collect_queue_snapshot(
         entry: dict[str, Any] = {
             "scope": plan.name,
             "queueId": q.id,
-            "size": q.size(),
+            # Every token on the edge, the ones held for a later time too.
+            "size": q.total(),
         }
         if path:
             entry["instancePath"] = list(path)

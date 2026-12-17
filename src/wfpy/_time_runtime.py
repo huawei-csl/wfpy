@@ -17,9 +17,12 @@ See ``docs/proposals/timed-tokens.md``.
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import time as _clock
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _MICROSECOND = timedelta(microseconds=1)
@@ -144,3 +147,350 @@ def set_current(firing: FiringTime | None) -> FiringTime | None:
     previous = current()
     _current.firing = firing
     return previous
+
+
+_UNITS = {"s": seconds, "m": minutes, "h": hours, "d": days}
+
+
+def parse_until(text: str) -> datetime | timedelta:
+    """What ``wfpy run --until`` takes: a duration from the start of the run
+    (``45s``, ``90m``, ``12h``, ``30d``) or a time that names its time zone
+    (``2027-01-31T00:00:00+01:00``)."""
+    text = text.strip()
+    if text[-1:] in _UNITS:
+        try:
+            length = _UNITS[text[-1]](float(text[:-1]))
+        except (ValueError, OverflowError):
+            length = None
+        if length is not None and length >= timedelta(0):
+            return length
+        if length is not None:
+            raise ValueError(f"--until takes a duration that is not negative, not {text!r}")
+    try:
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        when = None
+    if when is None or when.tzinfo is None:
+        raise ValueError(
+            f"--until takes a duration (45s, 90m, 12h, 30d) or a time with its "
+            f"time zone (2027-01-31T00:00:00+01:00), not {text!r}"
+        )
+    return when
+
+
+# ── The clock of a run ────────────────────────────────────────────────────
+
+
+class RunStopped(Exception):
+    """The run was asked to stop, and did: at a moment between two firings.
+
+    Its checkpoint is written, and ``run(resume_from=...)`` carries on from it.
+    """
+
+
+class RunClock:
+    """The clock of a run, which a tag is compared with.
+
+    A token whose tag is later than the clock is *held*: its consumer does
+    not see it yet. An actor whose own clock (the end of its last firing) is
+    later is *busy*: it does not fire yet. So a ``delay`` or an ``after`` is a
+    wait, and not only a number on a token.
+
+    On the **wall** clock (the default) the clock is the time of day, and a
+    run with nothing to fire waits for the next tag. On the **logical** clock
+    it stands still while something can fire and jumps to the next tag when
+    nothing can: a run then takes only the time of its firings, which is how
+    a test or a simulation runs a month in seconds.
+
+    One clock is shared by a plan and its sub-plans, and it holds the start of
+    the run (``epoch``). Only the scheduler of the top plan moves it
+    (:meth:`proceed`): a nested workflow, the branch of an if or the body of a
+    loop runs what can fire now and gives the hand back, so that time passes
+    in one place and for the whole run at once. The clock never makes a tag:
+    tags come from tokens and from actors' clocks, and this one only says
+    when they are due.
+    """
+
+    MODES = ("wall", "logical")
+
+    def __init__(self, mode: str = "wall") -> None:
+        self.mode = self._checked(mode)
+        self.epoch: int | None = None
+        # The logical clock; None until the run starts, when nothing is held.
+        self.logical: int | None = None
+        # The run does not go past this tag.
+        self.until: int | None = None
+        # How many ticks its timers may still deliver; None: no limit.
+        self.activations: int | None = None
+        # Set to ask the run to stop (`run(stop=...)`); a wait ends at once.
+        self.stop = threading.Event()
+        # Whether anything in the run can be later than the clock: a timer, a
+        # declared delay, a latency, an `At`. While nothing can, no tag is
+        # compared with the clock at all: a workflow that declares no time
+        # holds nothing, whatever the clock of the machine says (a run
+        # resumed where the clock is behind included).
+        self.timed = False
+        # Counts what changes the state of the run: a token put or taken, a
+        # firing. A scheduler that saw nothing fire reads it to know that
+        # nothing moved under it either (inside a nested workflow, a branch).
+        self.activity = 0
+        # Counts the ticks given and the times the run was idle: the step
+        # limit counts the firings between two of them.
+        self.ticks = 0
+        self.idles = 0
+        # Every timer of the run, with the plan it is in, in the order of the
+        # workflow (the nested ones where their workflow stands). The top
+        # scheduler fills it; with ``activations`` it is what orders the
+        # ticks of the run.
+        self.timers: list[tuple[Any, Any]] = []
+        self._lock = threading.Lock()
+        # The wall clock as the run reads it: the time of day, which follows
+        # a machine that slept (a steady clock stops for the night, and a
+        # timer would tick late by its length), except that it never goes
+        # back. When the time of day is set back under the run, its clock
+        # stands still until the time of day has caught up: a time of day in
+        # a timer is then given at that time of day again, and not early by
+        # the correction for as long as the run lives.
+        self._high = now()
+
+    @classmethod
+    def _checked(cls, mode: str) -> str:
+        if mode not in cls.MODES:
+            raise ValueError(f"clock must be one of {', '.join(cls.MODES)}, not {mode!r}")
+        return mode
+
+    def start(self) -> int:
+        """Fix the start of the run, at first use; returns it."""
+        epoch = self.epoch
+        if epoch is not None and self.logical is not None:
+            return epoch
+        with self._lock:
+            if self.epoch is None:
+                self.epoch = now()
+            if self.logical is None:
+                self.logical = self.epoch
+            return self.epoch
+
+    def bounded(self) -> bool:
+        """Whether the run is told where to end (``until``, ``activations``)."""
+        return self.until is not None or self.activations is not None
+
+    def may_tick(self, tag: int) -> bool:
+        """Whether a timer may still deliver a tick at *tag*.
+
+        Not at ``until`` itself: the run ends there, and what that tick
+        started (a tool, an agent) would run for a result that is never
+        delivered.
+        """
+        if self.until is not None and tag >= self.until:
+            return False
+        return self.activations is None or self.activations > 0
+
+    def take_tick(self) -> bool:
+        """Count one tick against ``activations``; ``False``: none is left."""
+        with self._lock:
+            if self.activations is not None:
+                if self.activations <= 0:
+                    return False
+                self.activations -= 1
+            self.ticks += 1
+            return True
+
+    def note(self) -> None:
+        """Something moved: a token was put or taken, an actor fired.
+
+        Counted only once the run is timed: until then no scheduler reads the
+        count (a pass in which the run becomes timed is never taken as its
+        last), and a workflow that declares no time pays nothing for it.
+        """
+        if self.timed:
+            with self._lock:
+                self.activity += 1
+
+    def lived(self, end: int | None) -> None:
+        """A firing that was measured ended at *end*.
+
+        The time it took has passed for real, on either clock. The wall clock
+        has moved by it already; the logical clock, which moves by jumps
+        only, is set forward to it. So what a tool or an agent gives is
+        released on both without a jump, and none (which ``until`` could
+        refuse) stands between a measured firing and what follows it.
+        """
+        if end is None or self.mode != "logical":
+            return
+        with self._lock:
+            if self.logical is None or end > self.logical:
+                self.logical = end
+
+    def horizon(self) -> int:
+        """The time of the run: a tag at or before it is due.
+
+        It stops at ``until``: a token tagged later is never released and an
+        actor busy past it never fires again, whatever the time it is when
+        the last firings under way end. So what a run with ``until`` delivers
+        is what is tagged at or before it, on either clock.
+        """
+        if self.mode == "logical":
+            value = self.logical if self.logical is not None else self.start()
+        else:
+            value = now()
+            with self._lock:
+                if value > self._high:
+                    self._high = value
+                else:
+                    value = self._high
+        until = self.until
+        return value if until is None or value < until else until
+
+    def due(self, tag: int | None) -> bool:
+        """Whether *tag* (an actor's clock, a token's tag) has come."""
+        return tag is None or not self.timed or tag <= self.horizon()
+
+    def proceed(self, wake: int | None, on_wait: Callable[[int], None] | None = None) -> bool:
+        """Whether the run, with nothing to fire, goes on.
+
+        *wake* is the earliest tag it waits for: a held token's, a busy
+        actor's, a timer's. ``False``: there is none, or it is past ``until``,
+        or the run is asked to stop. ``True``: the clock has reached it, by a
+        jump on the logical clock and by waiting on the wall clock. *on_wait*
+        is called first with *wake* when that wait is long enough for the run
+        to be called idle (``IDLE_AFTER``).
+        """
+        if wake is None or self.stop.is_set():
+            return False
+        if self.until is not None and wake > self.until:
+            return False
+        if self.mode == "logical":
+            with self._lock:
+                if self.logical is None or wake > self.logical:
+                    self.logical = wake
+            return True
+        told = False
+        while True:
+            remaining = wake - self.horizon()
+            if remaining <= 0:
+                return True
+            if not told and remaining >= IDLE_AFTER:
+                told = True
+                with self._lock:
+                    self.idles += 1
+                if on_wait is not None:
+                    on_wait(wake)
+                continue
+            # In slices: the time of day can jump (a machine that slept), and
+            # only reading it again shows that the wake has come.
+            if self.stop.wait(min(remaining, 1_000_000) / 1_000_000):
+                return False
+
+
+# A wait this long (microseconds) makes the run idle: it writes its checkpoint
+# before it waits, and a run killed while it waits resumes from there.
+IDLE_AFTER = 1_000_000
+
+
+# ── What a workflow says of time ──────────────────────────────────────────
+
+
+@dataclasses.dataclass(frozen=True)
+class At:
+    """A produced token that is not released before *when*.
+
+    An action returns ``At(report, when)`` instead of ``report``: the token
+    is tagged at ``when`` (a ``datetime`` that names its time zone), or at
+    the end of the firing when that is later.
+    """
+
+    value: Any
+    when: datetime
+
+    def tag(self) -> int:
+        if not isinstance(self.when, datetime):
+            raise TypeError(f"At(value, when): when must be a datetime, not {self.when!r}")
+        return tag_of(self.when)
+
+
+@dataclasses.dataclass(frozen=True)
+class Tick:
+    """What a timer emits: the time it stands for, and its number (from 0)."""
+
+    tag: int
+    index: int
+    tz: str | None = None
+
+    @property
+    def time(self) -> datetime:
+        """The time the tick stands for, in the timer's time zone (UTC when
+        it names none). Not the time it was delivered at: a tick that comes
+        late still stands for its own time."""
+        when = time_of(self.tag)
+        return when.astimezone(ZoneInfo(self.tz)) if self.tz else when
+
+
+@dataclasses.dataclass(frozen=True)
+class TimerSpec:
+    """When a timer ticks: every period, or at a time of day in a time zone."""
+
+    every: int | None = None  # microseconds
+    at: tuple[int, int, int] | None = None  # hour, minute, second
+    tz: str | None = None
+
+    def written(self) -> dict[str, Any]:
+        """The spec as the decorator writes it: ``at`` and ``tz``, or ``every``
+        in seconds."""
+        if self.every is not None:
+            return {"every": self.every / 1_000_000}
+        assert self.at is not None
+        hour, minute, second = self.at
+        at = f"{hour:02d}:{minute:02d}" + (f":{second:02d}" if second else "")
+        return {"at": at, "tz": self.tz}
+
+    def tag(self, epoch: int, index: int) -> int:
+        """The tag of tick number *index* of a run that started at *epoch*.
+
+        A period counts from the start of the run, and its first tick is one
+        period after it. A time of day is taken in the timer's time zone, day
+        by day: a period of 24 hours would drift by an hour at each change of
+        the clocks.
+        """
+        if self.every is not None:
+            return epoch + (index + 1) * self.every
+        assert self.at is not None and self.tz is not None
+        zone = ZoneInfo(self.tz)
+        start = time_of(epoch).astimezone(zone)
+        of_day = time(*self.at)
+        first = start.date()
+        if datetime.combine(first, of_day, tzinfo=zone) < start:
+            first += timedelta(days=1)
+        return tag_of(datetime.combine(first + timedelta(days=index), of_day, tzinfo=zone))
+
+
+def timer_spec(*, at: object, every: object, tz: object, what: str) -> TimerSpec:
+    """The spec ``@timer(at=..., every=..., tz=...)`` declares, checked."""
+    if (at is None) == (every is None):
+        raise TypeError(f"{what}: give either at= (a time of day) or every= (a period)")
+    if every is not None:
+        if tz is not None:
+            raise TypeError(f"{what}: tz= goes with at=; a period has no time zone")
+        period = duration_us(every, f"{what}: every")
+        if period <= 0:
+            raise ValueError(f"{what}: every= must be longer than nothing")
+        return TimerSpec(every=period)
+    if not isinstance(at, str):
+        raise TypeError(f'{what}: at= is a time of day written "HH:MM", not {at!r}')
+    try:
+        of_day = time.fromisoformat(at)
+    except ValueError:
+        raise ValueError(f'{what}: at= is a time of day written "HH:MM", not {at!r}') from None
+    # "24:00" is read as midnight by some versions of Python and refused by
+    # others: refused here, by all.
+    if of_day.tzinfo is not None or of_day.microsecond or at.strip().startswith("24"):
+        raise ValueError(f'{what}: at= is a time of day written "HH:MM", not {at!r}')
+    if not isinstance(tz, str) or not tz:
+        raise TypeError(
+            f'{what}: at= needs tz=, the time zone the time of day is in (tz="Europe/Zurich")'
+        )
+    try:
+        ZoneInfo(tz)
+    except Exception:
+        raise ValueError(f"{what}: no time zone named {tz!r}") from None
+    return TimerSpec(at=(of_day.hour, of_day.minute, of_day.second), tz=tz)

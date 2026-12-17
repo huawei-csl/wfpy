@@ -121,6 +121,19 @@ EXPECTATIONS: dict[str, tuple[str, dict[str, Any], dict[str, Any], str]] = {
         },
         "eq",
     ),
+    # On the logical clock, where three quarters of an hour take no time.
+    "18_time": (
+        "monitor",
+        {"clock": "logical", "activations": 3},
+        {
+            "Out": [
+                "check 1: told 0:01:30 after its tick",
+                "check 2: told 0:01:30 after its tick, 0:15:00 after check 1",
+                "check 3: told 0:01:30 after its tick, 0:15:00 after check 2",
+            ]
+        },
+        "eq",
+    ),
 }
 
 EXAMPLE_FILES = sorted(EXAMPLES_DIR.glob("[0-9][0-9]_*.py"))

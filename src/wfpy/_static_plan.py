@@ -40,6 +40,8 @@ _RUNTIME_KIND = {
     "viewer": "viewer",
     "source": "source",
     "streamblocks": "streamblocks",
+    # A timer is a task whose one action the runtime fires.
+    "timer": "internal",
 }
 # What the runtime says of a node of that kind beside the kind.
 _KIND_FLAGS = {"viewer": "viewer", "source": "external", "streamblocks": "external"}

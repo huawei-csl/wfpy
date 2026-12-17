@@ -43,7 +43,7 @@ _SKIP_DIRS = {
 }
 
 # The decorators that make a class a node.
-TASK_DECORATORS = {"task", "tool", "agent", "viewer", "streamblocks", "source"}
+TASK_DECORATORS = {"task", "tool", "agent", "viewer", "streamblocks", "source", "timer"}
 
 
 def project_root(file_path: str | Path) -> Path:

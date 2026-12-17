@@ -1322,6 +1322,9 @@ def parse_source(file_path: str, raw_source: str) -> tuple[cst.Module, str, str]
 # written itself. Each name is also the decorator's name, which is what lets
 # one matcher serve every kind.
 TASK_TYPE_KINDS = ("task", "tool", "agent", "viewer", "streamblocks", "source")
+# Decorators that make a class a node without being a kind the sidecar
+# creates or lists: a `@timer` is a task to the graph (the runtime fires it).
+NODE_CLASS_DECORATORS = (*TASK_TYPE_KINDS, "timer")
 
 # The kinds made from their blank template when no template is named
 # (`wfpy.type_templates`): wfpy ships one for these.
@@ -5005,7 +5008,10 @@ class RewriteEngine:
 
     @staticmethod
     def _is_task_class(cls: cst.ClassDef) -> bool:
-        return any(_decorator_name(dec) in TASK_TYPE_KINDS or _decorator_name(dec) == "context" for dec in cls.decorators)
+        return any(
+            _decorator_name(dec) in NODE_CLASS_DECORATORS or _decorator_name(dec) == "context"
+            for dec in cls.decorators
+        )
 
     def _update_class_parameter(self, cls: cst.ClassDef, parameter_name: str, param: cst.Param) -> None:
         name = param.name.value

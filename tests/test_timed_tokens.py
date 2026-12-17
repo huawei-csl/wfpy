@@ -2,11 +2,15 @@
 
 Every token has a tag, a time in microseconds. A firing starts at the latest
 tag among the tokens it takes, or at its actor's clock when that is later, and
-ends after its delay; what it produces carries the end. Nothing is ordered by
-a tag yet. What these check is the rule itself, where a tag crosses a boundary
-(a nested workflow, a loop, an if), and that the journal and the checkpoint
-keep the tags: a replay reproduces them, and a resumed run carries on in the
-time of the run it resumes.
+ends after its delay; what it produces carries the end. What these check is
+the rule itself, where a tag crosses a boundary (a nested workflow, a loop, an
+if), and that the journal and the checkpoint keep the tags: a replay
+reproduces them, and a resumed run carries on in the time of the run it
+resumes.
+
+They run on the logical clock (``run`` below), where a delay of an hour takes
+no time. What the clock of a run does with a tag (a token held, an actor busy,
+a timer) is ``tests/test_run_clock.py``.
 """
 
 from __future__ import annotations
@@ -30,16 +34,22 @@ from wfpy import (
     if_,
     loop,
     minutes,
-    run,
     seconds,
     task,
     tool,
     workflow,
 )
+from wfpy import run as wall_run
 from wfpy._time_runtime import duration_us, tag_of, time_of
 from wfpy.runner import Queue, _atomic_firing, _build_workflow_graph, build_plan, execute_plan
 
 SECOND = 1_000_000  # a tag counts microseconds
+
+
+def run(*args: Any, **kwargs: Any) -> Any:
+    """A run on the logical clock: a delay of ten minutes takes no time here."""
+    kwargs.setdefault("clock", "logical")
+    return wall_run(*args, **kwargs)
 
 
 @task
@@ -233,11 +243,10 @@ def test_an_action_reads_the_time_of_its_firing(tmp_path: Path) -> None:
     (tag, time, lateness), (later_tag, later_time, later_lateness) = sorted(read)
 
     assert tag == start and time == time_of(start) and time.tzinfo is not None
-    # The wall clock is a little past a firing at the start of the run...
-    assert timedelta(0) <= lateness < timedelta(minutes=1)
-    # ...and an hour short of one whose token arrives an hour later.
     assert later_tag == start + 3600 * SECOND and later_time - time == timedelta(hours=1)
-    assert timedelta(minutes=-60) <= later_lateness < timedelta(minutes=-59)
+    # Lateness is read on the clock of the run. On the logical clock a firing
+    # happens at its own time, an hour later as well as at the start.
+    assert lateness == later_lateness == timedelta(0)
 
 
 def _sleeper(tmp_path: Path) -> Any:
@@ -455,15 +464,18 @@ def test_a_token_put_before_the_run_keeps_the_latency_of_its_edge(tmp_path: Path
     queue.enqueue(7)
     assert queue.tagged() == [(7, None)]
 
+    plan.clock.mode = "logical"
     execute_plan(plan, out_dir=tmp_path, max_workers=1)
     assert _since(plan.epoch, seen) == [(7, 5.0)]
 
 
-def test_where_two_streams_merge_a_late_arrival_is_raised(tmp_path: Path) -> None:
-    # Two actors feed one output port of a nested workflow. The port hands its
-    # tokens on in the order of its connections, so the token of the faster
-    # actor arrives second, behind a later tag, and takes that tag: the tags
-    # of a queue never decrease. Nothing orders a merge by time in this phase.
+def test_where_two_streams_merge_the_tokens_arrive_in_the_order_of_their_tags(
+    tmp_path: Path,
+) -> None:
+    # Two actors feed one output port of a nested workflow, and the slower one
+    # is connected first. Each token is held until the run's clock reaches its
+    # tag, so the token of the faster actor leaves first, whatever the order
+    # of the connections.
     seen: list[tuple[Any, int]] = []
     Slower, Faster, Stamp = _slow(seconds(5)), _slow(seconds(1)), _stamp(seen)
 
@@ -488,7 +500,7 @@ def test_where_two_streams_merge_a_late_arrival_is_raised(tmp_path: Path) -> Non
     header, entries = _journal(tmp_path / "r")
     ends = {e["actor"]: (e["end"] - header["start"]) / SECOND for e in entries}
     assert (ends["inner/x"], ends["inner/y"]) == (5.0, 1.0)
-    assert _since(header["start"], seen) == [(7, 5.0), (7, 5.0)]
+    assert _since(header["start"], seen) == [(7, 1.0), (7, 5.0)]
 
 
 def test_an_action_that_does_nothing_leaves_no_delay_behind(tmp_path: Path) -> None:
@@ -618,6 +630,7 @@ def test_a_checkpoint_written_before_tags_still_resumes(tmp_path: Path) -> None:
     checkpoint = json.loads(path.read_text())
     checkpoint["version"] = 1
     del checkpoint["epoch"]
+    del checkpoint["clock"]
     for queue in checkpoint["plan"]["queues"]:
         queue.pop("tags")
         queue.pop("lastTag", None)
@@ -630,9 +643,10 @@ def test_a_checkpoint_written_before_tags_still_resumes(tmp_path: Path) -> None:
     outputs = run(flow, out_dir=str(tmp_path), run_id="second", resume_from=str(tmp_path / "first"))
 
     assert outputs["Out"] == [1, 2, 3]
-    # Every tag is at the start of the resumed run.
+    # Every tag is at the start of the resumed run: the token the failed
+    # firing gave back is the one left to pass.
     resumed = _journal(tmp_path / "second")[0]["start"]
-    assert seen == [(1, resumed), (2, resumed), (3, resumed)]
+    assert seen == [(3, resumed)]
 
 
 def test_a_journal_written_before_tags_still_replays(tmp_path: Path) -> None:

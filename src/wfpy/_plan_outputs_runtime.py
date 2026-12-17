@@ -47,8 +47,9 @@ def _materialize_outputs(
     for port_name, queues in plan.wf_output_queues.items():
         values: list[Any] = []
         for queue in queues:
-            if queue.size() > 0:
-                values.extend(list(queue.items))
+            # What has arrived: a token held for a time the run did not
+            # reach (`until`) stays where it is.
+            values.extend(queue.released())
         if not values:
             continue
         port_desc = plan.wf_output_ports.get(port_name)
