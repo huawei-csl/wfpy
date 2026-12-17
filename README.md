@@ -372,6 +372,7 @@ def double_pipeline():
 | `@viewer(action_name=..., inputs=[...], viewType=...)` sink/view tasks | ✅ |
 | `@source(viewType=...)` one resource — file, folder or URL — emitted once | ✅ |
 | Nested workflows | ✅ |
+| Time on tokens: `delay=` on an action, `after=` on a connection, `ctx.time` | ✅ |
 | CLI (`wfpy run`) | ✅ |
 | JSON plan IR export | ✅ |
 

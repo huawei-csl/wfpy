@@ -1,6 +1,6 @@
 # Proposal: time on tokens
 
-**Status:** proposed. Nothing here is implemented.
+**Status:** phase 1 (tags carried) is implemented. Phases 2 and 3 are proposed.
 **Affects:** wfpy (the queues, the choice of an action, the journal and the
 checkpoint, the end of a run); dialogram and wfpy-ide read new fields of the
 journal and need no new contract.
@@ -94,7 +94,8 @@ case).
 
 **Every token carries a tag.** An action receives the bare value, as today, and
 a guard does too. An action that wants the time asks the context object it may
-already declare: `ctx.time` is the tag of the firing, `ctx.lateness` how far the
+already declare: `ctx.time` is the time of the firing (its start, as an aware
+`datetime`; `ctx.tag` is the same as an integer), and `ctx.lateness` how far the
 wall clock is past it.
 
 **Every actor has a clock**, the end of its last firing. It starts at the start
@@ -127,6 +128,12 @@ The third case is the physical action of Lingua Franca. As a matter of fact,
 the tags of a live run then depend on how long an agent took, which is the
 truth of the matter. However, a run stays reproducible thanks to the journal: a
 replay uses the recorded tags (never the clock).
+
+A measured end is fixed when the firing puts its first token, and not when it
+returns. With parallel workers a consumer may take that token while the
+producer still runs, so the tag it carries cannot change afterwards. Every
+actor kind puts its tokens once it has its result; hence, the end is the
+duration of the work.
 
 ### Two times
 
@@ -299,22 +306,42 @@ read as an infinite loop.
 ## In the runtime
 
 **The queue keeps the tag, and the call sites do not change.** `Queue.items`
-holds a pair, the value and its tag. `dequeue`, `peek` and `try_dequeue` return
-bare values, as today, and note the tags in the firing log, which already
-notes the values. `enqueue` stamps the token with the end of the firing in
-progress, read from the same log. As a result, the thirty-odd places that take
-or put a token are untouched. The exceptions are the places that carry a token across a
+holds the values, as today, and `Queue.tags` the tag of each, in step (the
+first draft of this proposal put a pair in `items`; the tests and the plan's
+outputs read `items` as bare values, and they keep doing so). `dequeue`, `peek`
+and `try_dequeue` return bare values, and note the tags in the firing log,
+which already notes the values. `enqueue` stamps the token with the end of the
+firing in progress. As a result, the thirty-odd places that take or put a
+token are untouched. The exceptions are the places that carry a token across a
 boundary without firing (a nested workflow's inputs and outputs, `if_` and
-`loop`), which pass the tag along, and the places that read `Queue.items`
-directly (the checkpoint, the plan's outputs), which read pairs.
+`loop`), which pass the tag along, and the checkpoint, which reads and writes
+both.
+
+A token put before the run begins, or past the queue's own calls, carries no
+tag, which reads as the start of the run. The tags of a queue never decrease:
+a token put with an earlier tag than the last one is raised to it. In phase 1
+this happens in one place, where two streams merge: two actors that feed one
+output port of a nested workflow. The port hands its tokens on in the order of
+its connections, so a token may arrive behind a later one. Ordering a merge by
+time belongs to phase 3.
+
+**A composite has no firing of its own.** A nested workflow is transparent to
+time: each token goes in with the tag it has, and comes out with the one the
+actors inside gave it. An iteration of a `loop` starts where the one before it
+ended, and an `if_` ends when its branch does; both read the clocks of the
+actors they ran. Therefore, a nested workflow keeps a clock too (the latest
+among the actors inside it).
 
 **The journal entry** gains `start` and `end`, the tag of each produced token
-where it differs from `end`, and the wall clock of the firing. The file's
-version becomes 2. A version 1 journal still replays: its firings have no tags,
-and they are given the start of the run.
+where it differs from `end` (phase 2, with `At`), and the wall clock when the
+firing began (`wall`). The header gains the start of the run (`start`), which a
+replay takes as its own. The file's version becomes 2. A version 1 journal
+still replays: its firings have no tags, and they are given the start of the
+run.
 
-**The checkpoint** gains the tag of every queued token, every actor's clock
-(through `actor_state`, so the journal carries it too), each timer's next tag,
+**The checkpoint** gains the tag of every queued token (`tags`, beside
+`tokens`), every actor's clock (through `actor_state`, so the journal carries
+it too), the start of the run (`epoch`), and, in phase 2, each timer's next tag
 and the next wake. Its version becomes 2, and a version 1 checkpoint resumes
 with every tag at the start of the resumed run.
 
@@ -340,10 +367,11 @@ and the whole suite pass unchanged.
 
 ## Phasing
 
-1. **Tags carried.** The pair in the queue, the actor clock, `delay`, `after`,
-   `ctx.time`, and version 2 of the journal and the checkpoint. Nothing is
-   ordered by a tag yet. Done when the suite passes unchanged and a replay
-   reproduces the tags of the run it replays.
+1. **Tags carried** (implemented; `tests/test_timed_tokens.py`). The tag in the
+   queue, the actor clock, `delay`, `after`, `ctx.time`, and version 2 of the
+   journal and the checkpoint. Nothing is ordered by a tag yet. Done when the
+   suite passes unchanged and a replay reproduces the tags of the run it
+   replays.
 2. **The run that waits.** Timers, `At`, outside sources, the idle checkpoint,
    stop and cancel, the logical clock, the step limit per activation. Done when
    a daily workflow passes a simulated month in seconds, and a run killed while

@@ -749,6 +749,21 @@ def _is_connect_call(node: cst.CSTNode) -> bool:
     )
 
 
+def _connect_ends(call: cst.Call) -> tuple[cst.BaseExpression, cst.BaseExpression] | None:
+    """The two ends of a ``connect(source, target)`` call, or ``None`` when
+    *call* does not have that shape.
+
+    The ends are its two positional arguments. Keywords after them
+    (``after=minutes(10)``) say something of the edge, and leave it an edge.
+    """
+    args = call.args
+    if len(args) < 2 or any(arg.keyword is not None or arg.star for arg in args[:2]):
+        return None
+    if any(arg.keyword is None for arg in args[2:]):
+        return None
+    return args[0].value, args[1].value
+
+
 def _block_statements(body: Sequence[cst.BaseStatement]) -> Iterable[cst.BaseStatement]:
     """The statements of `body` and of the blocks of its compound
     statements (`if`, `try`, `with`, loops), not of the functions and
@@ -2197,10 +2212,11 @@ class RewriteEngine:
                         continue
 
                     call = simple.value
-                    if self._resolve_expr_code(call.func, bindings) != "connect" or len(call.args) != 2:
+                    ends = _connect_ends(call)
+                    if self._resolve_expr_code(call.func, bindings) != "connect" or ends is None:
                         continue
-                    left = self._resolve_expr_code(call.args[0].value, bindings)
-                    right = self._resolve_expr_code(call.args[1].value, bindings)
+                    left = self._resolve_expr_code(ends[0], bindings)
+                    right = self._resolve_expr_code(ends[1], bindings)
                     if not left or not right:
                         continue
 
@@ -4349,13 +4365,14 @@ class RewriteEngine:
 
                     if isinstance(stmt, cst.Expr) and isinstance(stmt.value, cst.Call):
                         expr = stmt.value
+                        ends = _connect_ends(expr)
                         if (
                             isinstance(expr.func, cst.Name)
                             and expr.func.value == "connect"
-                            and len(expr.args) == 2
+                            and ends is not None
                             and (
-                                self._is_incident_edge_expr(expr.args[0].value)
-                                or self._is_incident_edge_expr(expr.args[1].value)
+                                self._is_incident_edge_expr(ends[0])
+                                or self._is_incident_edge_expr(ends[1])
                             )
                         ):
                             changed = True
@@ -4399,12 +4416,10 @@ class RewriteEngine:
                     expr = s.value
                     if not isinstance(expr, cst.Call):
                         continue
-                    if len(expr.args) != 2:
+                    ends = _connect_ends(expr)
+                    if ends is None:
                         continue
-                    left = expr.args[0].value
-                    right = expr.args[1].value
-                    if left is None or right is None:
-                        continue
+                    left, right = ends
                     if _same_endpoint(left, from_expr) and _same_endpoint(right, to_expr):
                         self.removed = True
                         return cst.RemovalSentinel.REMOVE

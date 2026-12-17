@@ -54,6 +54,7 @@ from wfpy._workflow_instance import UnresolvedWorkflowInstance
 import wfpy._action_runtime as _action_runtime
 import wfpy._invoke_runtime as _invoke_runtime
 import wfpy._run_finalization as _run_finalization
+import wfpy._time_runtime as _time_runtime
 from wfpy.core import (
     ActionDef,
     AgentSpec,
@@ -267,14 +268,22 @@ def _attach_agent_response_meta(
 
 # The tokens the firing running on this thread has taken, in the order it took
 # them. Set only while `_atomic_firing` holds it; a dequeue anywhere else is not
-# part of a firing and is not logged.
+# part of a firing and is not logged. `tags` holds the tag of each token taken,
+# beside `taken`; the firing's time is `_time_runtime.current()`.
 _firing_log = threading.local()
 
 
-def _log_taken(queue: "Queue", values: list[Any]) -> None:
+def _log_taken(queue: "Queue", values: list[Any], tags: list[int | None]) -> None:
     log: list[tuple[Queue, Any]] | None = getattr(_firing_log, "taken", None)
-    if log is not None:
-        log.extend((queue, value) for value in values)
+    if log is None:
+        return
+    log.extend((queue, value) for value in values)
+    _firing_log.tags.extend(tags)
+    firing = _time_runtime.current()
+    if firing is not None:
+        for tag in tags:
+            # A token that carries no tag was there from the start of the run.
+            firing.take(firing.epoch + queue.after if tag is None else tag)
 
 
 def _log_put(queue: "Queue", value: Any) -> None:
@@ -283,45 +292,105 @@ def _log_put(queue: "Queue", value: Any) -> None:
         log.append((queue, value))
 
 
+def _plan_epoch(plan: "FifoPlan") -> int:
+    """The start of the run *plan* belongs to, as a tag; fixed at first use."""
+    if plan.epoch is None:
+        plan.epoch = _time_runtime.now()
+    return plan.epoch
+
+
+def _measured_delay(actor: "RuntimeActor") -> bool:
+    """Whether a firing of *actor* lasts what it takes on the wall clock.
+
+    A tool and an agent do: nobody knows their duration in advance. An action
+    of a task is Python run in place, and takes no logical time unless it
+    declares a ``delay``.
+    """
+    if actor.kind in ("external", "agent"):
+        return True
+    if actor.kind == "streamblocks":
+        annotation = actor.meta.annotations.get("streamblocks") or {}
+        return bool(annotation.get("facade") == "instance")
+    return False
+
+
 class _atomic_firing:
-    """Give a firing's inputs back when it fails.
+    """Give a firing's inputs back when it fails, and keep its time.
 
     Every actor kind takes its tokens before it runs -- an action after its
     guard, a tool or an agent on entry -- so a firing that raised had already
     lost them, and nothing saved after the failure could bring them back. This
-    puts each one back at the head of its queue, in order, before the error
-    propagates: the run stops where the firing had not happened.
+    puts each one back at the head of its queue, in order and with its tag,
+    before the error propagates: the run stops where the firing had not
+    happened.
 
     Safe without holding the queues for the whole firing: one actor never
     fires twice at once, and every queue has one consumer, so nothing else
     takes from the head meanwhile. A producer appending to the tail is
     unaffected.
+
+    ``time`` is the firing's logical time (`_time_runtime.FiringTime`): its
+    start rises with each token taken, and a token put carries its end. With
+    no actor given, the firing starts now and takes no time.
     """
 
+    def __init__(
+        self, actor: "RuntimeActor | None" = None, plan: "FifoPlan | None" = None
+    ) -> None:
+        self._actor = actor
+        self._plan = plan
+
     def __enter__(self) -> "_atomic_firing":
-        self._outer = (getattr(_firing_log, "taken", None), getattr(_firing_log, "put", None))
+        self._outer = (
+            getattr(_firing_log, "taken", None),
+            getattr(_firing_log, "put", None),
+            getattr(_firing_log, "tags", None),
+        )
         _firing_log.taken = []
         _firing_log.put = []
+        _firing_log.tags = []
+        actor = self._actor
+        self.time = _time_runtime.FiringTime(
+            _plan_epoch(self._plan) if self._plan is not None else _time_runtime.now(),
+            actor.clock if actor is not None else None,
+            None if actor is not None and _measured_delay(actor) else 0,
+        )
+        self._outer_time = _time_runtime.set_current(self.time)
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         # What the firing took and put, in order: the journal records both.
         self.taken: list[tuple[Queue, Any]] = _firing_log.taken
         self.put: list[tuple[Queue, Any]] = _firing_log.put
-        _firing_log.taken, _firing_log.put = self._outer
+        tags: list[int | None] = _firing_log.tags
+        _firing_log.taken, _firing_log.put, _firing_log.tags = self._outer
+        _time_runtime.set_current(self._outer_time)
         # A firing that succeeded keeps what it took, whatever fails after it.
         if exc_type is None:
             return
-        for queue, value in reversed(self.taken):
-            queue.give_back(value)
+        for (queue, value), tag in zip(reversed(self.taken), reversed(tags)):
+            queue.give_back(value, tag)
 
 
 class Queue:
-    """Unbounded FIFO token queue on one connection edge.  Thread-safe."""
+    """Unbounded FIFO token queue on one connection edge.  Thread-safe.
+
+    ``items`` holds the values, as it always did, and ``tags`` the tag of
+    each, in step: ``dequeue``, ``peek`` and ``try_dequeue`` give bare values.
+    A tag is a time in microseconds (see `_time_runtime`); ``None`` stands for
+    the start of the run, which is what a token put before the run, or past
+    this class's methods, carries. The tags of a queue never decrease.
+
+    ``after`` is the latency of the connection (``connect(..., after=...)``),
+    added to the tag of every token put.
+    """
 
     __slots__ = (
         "id",
         "items",
+        "tags",
+        "after",
+        "last_tag",
         "from_actor",
         "from_port",
         "to_actor",
@@ -341,6 +410,10 @@ class Queue:
     ) -> None:
         self.id = queue_id
         self.items: collections.deque[Any] = collections.deque()
+        self.tags: collections.deque[int | None] = collections.deque()
+        self.after = 0
+        # The tag of the last token put, which the next one is not put before.
+        self.last_tag: int | None = None
         self.from_actor = from_actor
         self.from_port = from_port
         self.to_actor = to_actor
@@ -348,21 +421,61 @@ class Queue:
         self.overlay_ast_path = overlay_ast_path
         self._lock = threading.Lock()
 
-    def enqueue(self, value: Any) -> None:
+    def _align(self) -> None:
+        """Keep one tag per item, for code that reaches ``items`` directly.
+
+        Call with the lock held. An item appended past ``enqueue`` gets the
+        tag of the last token put; tags whose items were removed are dropped.
+        """
+        missing = len(self.items) - len(self.tags)
+        if missing > 0:
+            self.tags.extend([self.last_tag] * missing)
+        elif missing < 0:
+            for _ in range(-missing):
+                self.tags.popleft()
+
+    def enqueue(self, value: Any, tag: int | None = None) -> None:
+        """Put *value* at the tail.
+
+        Its tag is *tag* when given (a token carried across a boundary keeps
+        the one it had), else the end of the firing running on this thread.
+        Outside a firing and with no tag, the token carries the tag of the
+        last one put. The connection's ``after`` is added, and the tag is
+        raised to the last one put if it was earlier.
+        """
+        if tag is None:
+            firing = _time_runtime.current()
+            if firing is not None:
+                tag = firing.fix_end()
         with self._lock:
+            self._align()
+            if tag is not None:
+                tag += self.after
+            if self.last_tag is not None and (tag is None or tag < self.last_tag):
+                tag = self.last_tag
+            self.last_tag = tag
             self.items.append(value)
+            self.tags.append(tag)
         _log_put(self, value)
 
     def dequeue(self) -> Any:
-        with self._lock:
-            value = self.items.popleft()
-        _log_taken(self, [value])
-        return value
+        return self.dequeue_tagged()[0]
 
-    def give_back(self, value: Any) -> None:
+    def dequeue_tagged(self) -> tuple[Any, int | None]:
+        """Take the head token: its value and its tag."""
+        with self._lock:
+            self._align()
+            value = self.items.popleft()
+            tag = self.tags.popleft()
+        _log_taken(self, [value], [tag])
+        return value, tag
+
+    def give_back(self, value: Any, tag: int | None = None) -> None:
         """Return a token taken by a firing that failed, to the head."""
         with self._lock:
+            self._align()
             self.items.appendleft(value)
+            self.tags.appendleft(tag)
 
     def peek(self, n: int = 1) -> list[Any]:
         """Return up to *n* items without removing them."""
@@ -376,18 +489,47 @@ class Queue:
     def clear(self) -> None:
         with self._lock:
             self.items.clear()
+            self.tags.clear()
 
     def try_dequeue(self, n: int = 1) -> list[Any] | None:
         """Atomically check availability and dequeue *n* items.
 
         Returns the dequeued items, or ``None`` if insufficient tokens.
         """
+        taken = self.try_dequeue_tagged(n)
+        if taken is None:
+            return None
+        return [value for value, _tag in taken]
+
+    def try_dequeue_tagged(self, n: int = 1) -> list[tuple[Any, int | None]] | None:
+        """As :meth:`try_dequeue`, each value with its tag."""
         with self._lock:
             if len(self.items) < n:
                 return None
+            self._align()
             values = [self.items.popleft() for _ in range(n)]
-        _log_taken(self, values)
-        return values
+            tags = [self.tags.popleft() for _ in range(n)]
+        _log_taken(self, values, tags)
+        return list(zip(values, tags))
+
+    def tagged(self) -> list[tuple[Any, int | None]]:
+        """Every token it holds, value and tag, head first."""
+        with self._lock:
+            self._align()
+            return list(zip(self.items, self.tags))
+
+    def load(self, tokens: list[tuple[Any, int | None]], last_tag: int | None = None) -> None:
+        """Replace what it holds with *tokens* (a checkpoint being restored)."""
+        with self._lock:
+            self.items.clear()
+            self.tags.clear()
+            for value, tag in tokens:
+                self.items.append(value)
+                self.tags.append(tag)
+            known = [tag for _value, tag in tokens if tag is not None]
+            if last_tag is not None:
+                known.append(last_tag)
+            self.last_tag = max(known, default=None)
 
     def __repr__(self) -> str:
         return f"Queue({self.id!r}, len={self.size()})"
@@ -453,6 +595,10 @@ class RuntimeActor:
         # Whether its last firing was replayed from another run's journal.
         self.replayed = False
 
+        # Its clock: the end of its last firing, as a tag. None until it has
+        # fired, which reads as the start of the run.
+        self.clock: int | None = None
+
         # Conversation history used for UI/debug overlays; only stateful agents
         # feed it back into subsequent requests.
         self.chat_history: list[dict[str, str]] = []
@@ -486,6 +632,10 @@ class FifoPlan:
         # The run's firing journal, shared with every sub-plan (see
         # _journal_runtime). None when the run keeps none.
         self.journal: _journal_runtime.Journal | None = None
+        # The start of the run, as a tag: where every actor's clock starts,
+        # and the tag of a token that carries none. Fixed when the run begins
+        # (`_plan_epoch`), or taken from the run it resumes or replays.
+        self.epoch: int | None = None
         self.scopes: dict[str, ScopeRecord] = {}
         self.control_nodes: dict[str, ControlNodeRecord] = {}
 
@@ -556,7 +706,7 @@ class FifoPlan:
         self._scheduler_condition = threading.Condition()
         self._scheduler_wake_seq = 0
         self._scheduler_progress_seq = 0
-        self.workflow_output_handler: Callable[[str, Any], None] | None = None
+        self.workflow_output_handler: Callable[[str, Any, int | None], None] | None = None
         self._streamed_output_counts: dict[str, int] = {}
 
         # Shared context primitives
@@ -674,6 +824,7 @@ def build_plan(
             to_actor=tgt_actor_name,
             to_port=tgt_port_name,
         )
+        q.after = conn.after
         plan.all_queues.append(q)
         qi: dict[str, str] = {
             "queueId": queue_id,
@@ -973,11 +1124,12 @@ def _stream_workflow_outputs(plan: FifoPlan, out_dir: Path) -> bool:
     for port_name, queues in plan.wf_output_queues.items():
         for queue in queues:
             while True:
-                tokens = queue.try_dequeue(1)
+                tokens = queue.try_dequeue_tagged(1)
                 if tokens is None:
                     break
-                value = _streamed_output_path(plan, port_name, tokens[0], out_dir)
-                handler(port_name, value)
+                token, tag = tokens[0]
+                value = _streamed_output_path(plan, port_name, token, out_dir)
+                handler(port_name, value, _token_tag(plan, queue, tag))
                 streamed = True
     return streamed
 
@@ -1006,6 +1158,7 @@ def execute_plan(
 
     Returns a dict mapping workflow output port names to their final values.
     """
+    _plan_epoch(plan)
     if inputs:
         _seed_inputs(plan, inputs)
 
@@ -1229,7 +1382,7 @@ def _seed_inputs(plan: FifoPlan, inputs: dict[str, Any]) -> None:
             except OSError:
                 plan.wf_input_resource_paths.add(locator)
         for q in queues:
-            q.enqueue(value)
+            q.enqueue(value, tag=_plan_epoch(plan))
             _record_edge_token(plan, q, value)
 
 
@@ -1278,13 +1431,27 @@ def _step_actor(
 
     context_version = plan.context_version
     try:
-        with _atomic_firing() as firing:
+        with _atomic_firing(actor, plan) as firing:
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
     except BaseException as exc:
         _note_failed_firing(exc, plan, actor)
         raise
-    if fired and journal is not None:
-        journal.record(plan, actor, firing.taken, firing.put, context_version)
+    if fired:
+        # The clock moves before the journal reads the actor's state.
+        actor.clock = firing.time.fix_end()
+        if journal is not None:
+            journal.record(
+                plan,
+                actor,
+                firing.taken,
+                firing.put,
+                context_version,
+                timing={
+                    "start": firing.time.start,
+                    "end": actor.clock,
+                    "wall": firing.time.wall,
+                },
+            )
     return fired
 
 
@@ -1398,6 +1565,17 @@ def _control_scopes(plan: FifoPlan, scope_id: str) -> set[str]:
     return scopes
 
 
+def _token_tag(plan: FifoPlan, queue: Queue, tag: int | None) -> int:
+    """The tag of a token taken from *queue*; one that carries none was there
+    from the start of the run."""
+    return _plan_epoch(plan) + queue.after if tag is None else tag
+
+
+def _actor_clock(plan: FifoPlan, actor: RuntimeActor) -> int:
+    """*actor*'s clock; the start of the run until it has fired."""
+    return _plan_epoch(plan) if actor.clock is None else actor.clock
+
+
 def _execute_scope_until_quiescence(
     plan: FifoPlan,
     out_dir: Path,
@@ -1437,9 +1615,13 @@ def _step_control_if(
 
     # Determine if we can fire (need a condition token or static condition)
     cond_value: Any | None = None
+    # An if is an actor like another: it starts at the tag of its condition,
+    # or at its own clock when that is later.
+    start = _actor_clock(plan, actor)
     cond_queues = actor.in_queues.get("cond", [])
     if cond_queues and cond_queues[0].size() >= 1:
-        cond_value = cond_queues[0].dequeue()
+        cond_value, cond_tag = cond_queues[0].dequeue_tagged()
+        start = max(start, _token_tag(plan, cond_queues[0], cond_tag))
     else:
         used = getattr(actor, "_control_condition_used", False)
         if actor.control.condition is not None and not used:
@@ -1463,6 +1645,7 @@ def _step_control_if(
     actor.pending = {
         "scopes": sorted(_control_scopes(plan, branch_scope)),
         "emit": cond_value,
+        "tag": start,
     }
     return _finish_control(actor, plan, out_dir, verbose, active_scopes)
 
@@ -1493,12 +1676,24 @@ def _finish_control(
     finally:
         actor._control_running = False
 
+    # The firing ends when its branch or body does: at the latest clock among
+    # the actors it ran, and not before its own start. (A checkpoint written
+    # before tags has no start: the actor's clock stands for it.)
+    scopes = set(pending["scopes"])
+    end = max(
+        [
+            int(pending.get("tag") or _actor_clock(plan, actor)),
+            *(a.clock for a in plan.actors if a.scope_id in scopes and a.clock is not None),
+        ]
+    )
+
     if actor.kind == "control-if":
         # Emit a token on out to signal completion (pass through cond)
         for q in actor.out_queues.get("out", []):
-            q.enqueue(pending["emit"])
+            q.enqueue(pending["emit"], tag=end)
             _record_edge_token(plan, q, pending["emit"])
 
+    actor.clock = end
     actor.pending = None
     actor.fire_count += 1
     return True
@@ -1521,7 +1716,13 @@ def _step_control_loop(
         iter_queues = actor.in_queues.get("iter", [])
         iterable_value: Any | None = None
         if iter_queues and iter_queues[0].size() >= 1:
-            iterable_value = iter_queues[0].dequeue()
+            iterable_value, iter_tag = iter_queues[0].dequeue_tagged()
+            # The loop starts at the tag of what it iterates, or at its own
+            # clock when that is later; each iteration then starts where the
+            # one before it ended.
+            actor.clock = max(
+                _actor_clock(plan, actor), _token_tag(plan, iter_queues[0], iter_tag)
+            )
         else:
             used = getattr(actor, "_control_iter_used", False)
             if record.iterable is not None and not used:
@@ -1549,7 +1750,7 @@ def _step_control_loop(
     except StopIteration:
         # Loop finished; emit completion token
         for q in actor.out_queues.get("out", []):
-            q.enqueue(None)
+            q.enqueue(None, tag=_actor_clock(plan, actor))
             _record_edge_token(plan, q, None)
         actor._control_initialized = False
         for attr in ("_loop_iter", "_loop_source", "_loop_index"):
@@ -1560,14 +1761,18 @@ def _step_control_loop(
     actor._loop_index = getattr(actor, "_loop_index", 0) + 1  # type: ignore[attr-defined]
 
     # Enqueue item to loop.item port
+    start = _actor_clock(plan, actor)
     for q in actor.out_queues.get("item", []):
-        q.enqueue(item)
+        q.enqueue(item, tag=start)
         _record_edge_token(plan, q, item)
 
     # Execute loop body subgraph to quiescence (root remains active)
     body_scope = record.scopes.get("body")
     if body_scope:
-        actor.pending = {"scopes": sorted(_control_scopes(plan, body_scope))}
+        actor.pending = {
+            "scopes": sorted(_control_scopes(plan, body_scope)),
+            "tag": start,
+        }
         return _finish_control(actor, plan, out_dir, verbose, active_scopes)
 
     actor.fire_count += 1
@@ -2632,14 +2837,14 @@ def _step_workflow(
     # Resuming a firing a failure interrupted: its tokens are already in the
     # sub-plan, which carries on from where it stopped.
     if actor.pending is None:
-        if not _feed_sub_plan(actor, sub_plan):
+        if not _feed_sub_plan(actor, sub_plan, parent_plan):
             return False
         actor.pending = {"subPlan": True}
 
     return _run_sub_plan(actor, sub_plan, parent_plan, out_dir, verbose)
 
 
-def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan) -> bool:
+def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan, parent_plan: FifoPlan) -> bool:
     """Move one token per input port into the sub-plan, if each has one."""
     for port_name in actor.in_queues:
         queues = actor.in_queues[port_name]
@@ -2648,7 +2853,10 @@ def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan) -> bool:
 
     for port_name in actor.in_queues:
         q = actor.in_queues[port_name][0]
-        token = q.dequeue()
+        # A nested workflow is transparent to time: each token goes in with
+        # the tag it has, and the actors inside apply the rule themselves.
+        token, raw_tag = q.dequeue_tagged()
+        tag = _token_tag(parent_plan, q, raw_tag)
         locator = ""
         if isinstance(token, (File, Resource)):
             locator = str(token.path or "").strip()
@@ -2661,7 +2869,7 @@ def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan) -> bool:
                 sub_plan.wf_input_resource_paths.add(locator)
         sub_queues = sub_plan.wf_input_queues.get(port_name, [])
         for sq in sub_queues:
-            sq.enqueue(token)
+            sq.enqueue(token, tag=tag)
             _record_edge_token(sub_plan, sq, token)
     return True
 
@@ -2753,6 +2961,7 @@ def _run_sub_plan(
 
     sub_plan.overlay_writer = parent_plan.overlay_writer
     sub_plan.journal = parent_plan.journal
+    sub_plan.epoch = _plan_epoch(parent_plan)
     sub_plan.overlay_path_prefix = [*parent_plan.overlay_path_prefix, actor.name]
     sub_plan.agent_context_writer = parent_plan.agent_context_writer
     sub_plan.context_store = parent_plan.context_store
@@ -2763,11 +2972,11 @@ def _run_sub_plan(
     sub_plan.context_config = parent_plan.context_config
     sub_plan.context_live_writer = parent_plan.context_live_writer
 
-    def _forward_streamed_output(port_name: str, token: Any) -> None:
+    def _forward_streamed_output(port_name: str, token: Any, tag: int | None) -> None:
         forwarded = False
         for parent_q in actor.out_queues.get(port_name, []):
             with parent_plan._parallel_lock:
-                parent_q.enqueue(token)
+                parent_q.enqueue(token, tag=tag)
                 _record_edge_token(parent_plan, parent_q, token)
             forwarded = True
         if forwarded:
@@ -2805,6 +3014,14 @@ def _run_sub_plan(
                     parent_q.enqueue(token)
                     _record_edge_token(parent_plan, parent_q, token)
 
+    # Transparent to time as it is, a nested workflow still has to say when
+    # it ended: an if or a loop that holds one ends when its branch does, and
+    # reads the clocks of the actors it ran. Its clock is the latest among the
+    # actors inside it.
+    inner = [a.clock for a in sub_plan.actors if a.clock is not None]
+    if inner:
+        actor.clock = max([*inner, _actor_clock(parent_plan, actor)])
+
     actor.pending = None
     actor.fire_count += 1
     return True
@@ -2818,11 +3035,13 @@ def _step_workflow_instance(
     """Fire a workflow instance: a source of the outputs its run recorded, once."""
     if actor.fire_count > 0:
         return False
+    # What another run recorded is there from the start of this one.
+    start = _actor_clock(parent_plan, actor)
     for port_name, tokens in recorded.outputs.items():
         for token in tokens:
             for parent_q in actor.out_queues.get(port_name, []):
                 with parent_plan._parallel_lock:
-                    parent_q.enqueue(token)
+                    parent_q.enqueue(token, tag=start)
                     _record_edge_token(parent_plan, parent_q, token)
     actor.fire_count += 1
     return True
@@ -2883,6 +3102,11 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
     if plan.journal is None:
         raise ValueError("run(at_step=...) needs the queue trace (queue_trace=True)")
     plan.journal.load_replay(_journal_runtime.entries_at_step(run_dir, step, entries))
+    # The replayed firings carry the tags they had, so the run starts at the
+    # time that run did. A journal written before tags names none: this run's
+    # own start stands for it.
+    if isinstance(header.get("start"), int):
+        plan.epoch = header["start"]
     return _checkpoint_runtime.decode(header["inputs"]) or None
 
 
@@ -3225,6 +3449,7 @@ def run(
             # inputs to start it again from, so it cannot be resumed at a step.
             inputs=None if (resume_from and at_step is None) else inputs,
             resumed_from=resumed_from if at_step is None else None,
+            start=_plan_epoch(plan),
         )
 
     if verbose:

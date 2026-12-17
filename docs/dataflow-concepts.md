@@ -244,6 +244,57 @@ that handles three items, such an agent still fires once. An agent that has to
 answer each item takes it on an input port. On an agent that has input ports,
 the same count is how many times it may fire with nothing on them.
 
+## Time on tokens
+
+Every token carries a **tag**: a time, in microseconds since the Unix epoch
+(UTC). An action and its guard still receive bare values. The tag travels
+beside the value, and the runtime applies one rule to every firing:
+
+- a firing **starts** at the latest tag among the tokens it takes, or at the
+  end of the actor's last firing (its *clock*) when that is later;
+- it **ends** at its start plus its **delay**;
+- every token it produces carries the end.
+
+The delay is the one the action declares. An action that declares none takes
+no time, and a tool or an agent takes the time it ran on the wall clock. A
+workflow that declares no time stays at the start of its run. It behaves as it
+always did.
+
+```python
+from wfpy import action, connect, seconds, minutes
+
+@action(consumes={"In": 1}, produces={"Out": 1}, delay=seconds(2))
+def forward(self, item, ctx):       # the actor is busy for two seconds
+    print(ctx.time, ctx.lateness)   # the time of the firing, and how late it runs
+    return item
+
+connect(ask.Out, review.Late, after=minutes(10))   # the token arrives ten minutes later
+```
+
+- **`delay`** on an action is how long the firing takes. The actor's clock
+  advances, so an actor with a delay spaces its firings: a rate limit is one
+  action with a delay.
+- **`after`** on a connection is latency on the edge. The producer is free
+  meanwhile.
+- **`ctx.time`** is the time of the firing (an aware `datetime`, `ctx.tag` as
+  the integer), and **`ctx.lateness`** how far the wall clock is past it.
+
+A duration is written with its unit (`seconds`, `minutes`, `hours`, `days`, or
+a `datetime.timedelta`). A bare number is refused. An action that joins two
+ports fires at the later of its two tokens. A nested workflow passes each tag
+along, an iteration of a `loop()` starts where the one before it ended, and an
+`if_()` ends when its branch does.
+
+We call this logical time (not the wall clock): the tags of a run say when
+each firing happened on a timeline where only the declared and the measured
+delays count. The journal records the start and the end of every firing.
+Hence, a run resumed at a step replays the tags it had.
+
+However, nothing is *ordered* by a tag yet. Choosing between two ports by
+time, timers, and a run that waits are the next phases of
+[the proposal](proposals/timed-tokens.md), and our tags only describe a run
+until then.
+
 ## Beyond the core model
 
 The tasks, guards, schedules, and priorities above are the dataflow core. wfpy

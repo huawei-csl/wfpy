@@ -13,6 +13,27 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- Time on tokens, the first phase of `docs/proposals/timed-tokens.md`: the
+  tags are carried. Every token has a tag, a time in microseconds since the
+  Unix epoch. A firing starts at the latest tag among the tokens it takes, or
+  at the end of its actor's last firing when that is later; it ends after its
+  delay, and the tokens it produces carry the end. An action and its guard
+  still receive bare values. Nothing is ordered by a tag yet, and a workflow
+  that declares no time behaves as before.
+  - `@action(..., delay=seconds(2))`: how long a firing takes. An action that
+    declares none takes no time; a tool or an agent takes the time it ran.
+  - `connect(source, target, after=minutes(10))`: latency on a connection.
+  - `seconds`, `minutes`, `hours` and `days` write a duration (a
+    `datetime.timedelta` is taken too). A bare number is refused.
+  - An action that declares `ctx` reads `ctx.time` (the time of its firing, an
+    aware `datetime`), `ctx.tag` (the same, as an integer) and `ctx.lateness`
+    (how far the wall clock is past it).
+  - A nested workflow passes each tag along. An iteration of a `loop()`
+    starts where the one before it ended, and an `if_()` ends when its branch
+    does.
+  - `Queue.tags` holds the tag of each item of `Queue.items`;
+    `Queue.enqueue(value, tag=...)`, `dequeue_tagged`, `try_dequeue_tagged`
+    and `tagged` carry it. `items` still holds bare values.
 - Templates of the classes a node is made from. wfpy ships eleven agent
   templates in `wfpy/templates/agent/`: Blank agent, Summarizer, Classifier,
   Extractor, Writer, Critic, Code reviewer, Researcher, Checked generator,
@@ -70,6 +91,18 @@ and Claude Code a turn as well.
   its description ends with the root.
 
 ### Changed
+- The firing journal (`run.wf-journal.jsonl`) is version 2. Its header says
+  when the run started (`start`), and each firing its logical `start` and
+  `end` and the wall clock when it began (`wall`), all in microseconds since
+  the epoch. A run resumed at a step replays the tags the firings had, and
+  starts at the time the first run did. A version 1 journal still replays,
+  its firings at the start of the run that replays them.
+- The checkpoint (`run.wf-checkpoint.json`) is version 2. It keeps the tag of
+  every queued token (`tags`, beside `tokens`), the tag of the last token put
+  on a queue (`lastTag`), every actor's `clock`, and the start of the run
+  (`epoch`): a resumed run carries on in the time of the run it resumes. A
+  version 1 checkpoint still resumes, every tag at the start of the resumed
+  run. A wfpy before this one refuses a version 2 checkpoint.
 - A plain `wfpy run` applies `[connectors.opencode]` as the IDE does. An
   `acp` agent that names no connector, in a run that names none
   (`--acp-connector`), runs OpenCode. When the user's connectors file

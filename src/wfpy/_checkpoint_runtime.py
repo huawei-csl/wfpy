@@ -38,7 +38,12 @@ from wfpy.types import File, Resource
 logger = logging.getLogger("wfpy")
 
 CHECKPOINT = "run.wf-checkpoint.json"
-VERSION = 1
+# 2: every queued token has its tag (`tags`, beside `tokens`), a queue the tag
+# of the last token put (`lastTag`), every actor its clock, and the file the
+# start of the run (`epoch`): see _time_runtime. A version 1 checkpoint has
+# none of them and still resumes, every tag at the start of the resumed run.
+VERSION = 2
+READABLE_VERSIONS = (1, 2)
 _TAG = "$wfType"
 
 
@@ -355,6 +360,9 @@ def actor_state(actor: Any, enc: Any, at: str) -> dict[str, Any]:
         entry["chatHistory"] = enc(actor.chat_history, f"{at}.chatHistory")
     if actor.agent_cli_session_ids:
         entry["agentCliSessionIds"] = dict(actor.agent_cli_session_ids)
+    clock = getattr(actor, "clock", None)
+    if clock is not None:
+        entry["clock"] = clock
     return entry
 
 
@@ -369,6 +377,8 @@ def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
     """
     for field, value in (entry.get("state") or {}).items():
         setattr(actor.instance, field, decode(value))
+    if "clock" in entry:
+        actor.clock = entry["clock"]
     if "agentFireBudget" in entry:
         actor.agent_fire_budget = entry["agentFireBudget"]
     spec = _agent_spec(actor)
@@ -415,13 +425,17 @@ def capture(plan: Any, problems: list[str], where: str = "") -> dict[str, Any]:
             problems.append(str(exc))
             return None
 
-    queues = [
-        {
+    queues = []
+    for q in plan.all_queues:
+        held = q.tagged()
+        saved: dict[str, Any] = {
             "id": q.id,
-            "tokens": [enc(token, f"{where}{q.id}[{i}]") for i, token in enumerate(list(q.items))],
+            "tokens": [enc(token, f"{where}{q.id}[{i}]") for i, (token, _tag) in enumerate(held)],
+            "tags": [tag for _token, tag in held],
         }
-        for q in plan.all_queues
-    ]
+        if q.last_tag is not None:
+            saved["lastTag"] = q.last_tag
+        queues.append(saved)
     actors: dict[str, Any] = {}
     for actor in plan.actors:
         at = f"{where}{actor.name}"
@@ -437,6 +451,8 @@ def capture(plan: Any, problems: list[str], where: str = "") -> dict[str, Any]:
             if hasattr(actor, "_loop_source"):
                 control["loopSource"] = enc(actor._loop_source, f"{at}.iterable")
                 control["loopIndex"] = actor._loop_index
+            if actor.clock is not None:
+                control["clock"] = actor.clock
             entry["control"] = control
         else:
             entry.update(actor_state(actor, enc, at))
@@ -456,8 +472,12 @@ def restore(plan: Any, saved: dict[str, Any]) -> None:
         index = seen.get(entry["id"], 0)
         seen[entry["id"]] = index + 1
         q = by_id[entry["id"]][index]
-        q.items.clear()
-        q.items.extend(decode(token) for token in entry["tokens"])
+        tokens = [decode(token) for token in entry["tokens"]]
+        # A checkpoint written before tags has none: its tokens are at the
+        # start of the resumed run.
+        tags: list[int | None] = list(entry.get("tags") or [])
+        tags += [None] * (len(tokens) - len(tags))
+        q.load(list(zip(tokens, tags)), entry.get("lastTag"))
 
     actors = {a.name: a for a in plan.actors}
     for name, entry in saved["actors"].items():
@@ -469,6 +489,8 @@ def restore(plan: Any, saved: dict[str, Any]) -> None:
             actor._control_initialized = control["initialized"]
             actor._control_condition_used = control["conditionUsed"]
             actor._control_iter_used = control["iterUsed"]
+            if "clock" in control:
+                actor.clock = control["clock"]
             if "loopSource" in control:
                 source = decode(control["loopSource"])
                 iterator = iter(source)
@@ -505,6 +527,7 @@ def write_checkpoint(
     }
     checkpoint: dict[str, Any] = {
         "version": VERSION,
+        "epoch": getattr(plan, "epoch", None),
         "runId": run_id,
         "workflowName": workflow_name,
         "sourcePath": source_path,
@@ -539,9 +562,10 @@ def load_checkpoint(path: str | Path) -> tuple[Path, dict[str, Any]]:
             "stopped leaves one"
         )
     checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    if checkpoint.get("version") != VERSION:
+    if checkpoint.get("version") not in READABLE_VERSIONS:
         raise ValueError(
-            f"{checkpoint_path}: checkpoint version {checkpoint.get('version')!r} is not {VERSION}"
+            f"{checkpoint_path}: checkpoint version {checkpoint.get('version')!r} is not "
+            f"one this wfpy reads ({', '.join(str(v) for v in READABLE_VERSIONS)})"
         )
     return checkpoint_path, checkpoint
 
@@ -578,3 +602,6 @@ def restore_checkpoint(
         ) from exc
     plan.context_version = context.get("version", plan.context_version)
     plan.context_commit_seq = context.get("commitSeq", plan.context_commit_seq)
+    # The resumed run carries on in the time of the run it resumes.
+    if isinstance(checkpoint.get("epoch"), int):
+        plan.epoch = checkpoint["epoch"]

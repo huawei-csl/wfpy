@@ -11,8 +11,11 @@ import os as _os
 import re as _re
 import subprocess as _subprocess
 import sys as _sys
+from datetime import timedelta
 from pathlib import Path as _Path
 from typing import Any, Callable
+
+from wfpy._time_runtime import duration_us
 
 from wfpy.types import (
     PortDescriptor,
@@ -167,6 +170,9 @@ class ActionDef:
     guard_fn: Callable[..., bool] | None = None
     # source order index — used for priority
     order: int = 0
+    # How long a firing of it takes in logical time (`delay=seconds(2)`).
+    # None: no time for a task's action (see wfpy._time_runtime).
+    delay: timedelta | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -200,6 +206,7 @@ def action(
     *,
     consumes: dict[str, int] | None = None,
     produces: dict[str, int] | None = None,
+    delay: timedelta | None = None,
 ) -> Any:
     """Decorator marking a task method as a named *action*.
 
@@ -216,7 +223,17 @@ def action(
         @action(consumes={"In": 2}, produces={"Out": 1})
         def pair_sum(self, a: int, b: int) -> int:
             ...
+
+    ``delay`` is how long a firing takes in logical time: the tokens it
+    produces are tagged that much after its start, and the actor's next firing
+    starts no earlier. Write it as a duration (``delay=seconds(2)``)::
+
+        @action(consumes={"In": 1}, produces={"Out": 1}, delay=seconds(2))
+        def forward(self, item):
+            return item
     """
+    if delay is not None:
+        duration_us(delay, "@action(delay=...)")
 
     def decorator(method: Callable[..., Any]) -> Callable[..., Any]:
         # Attach metadata; the @task decorator will collect these later.
@@ -225,6 +242,7 @@ def action(
             fn=method,
             consumes=consumes,
             produces=produces,
+            delay=delay,
         )
         return method
 
