@@ -365,6 +365,31 @@ and Claude Code a turn as well.
   told to run `py_compile` on `kernel.cpp`. Each command is given as a shell
   line, quoted (a script given to `python -c` is one argument), in a fenced
   block, and the repair message asks to fix "the output".
+- A run with parallel workers no longer ends with "dictionary changed size
+  during iteration" when a firing is journalled while another worker writes
+  the shared context. The journal (`run.wf-journal.jsonl`) keeps the whole
+  context store with each firing during which the context changed. It
+  encoded that store on the firing's worker thread without
+  `plan._context_lock`, the lock under which `_apply_context_patch` changes
+  it. A commit that landed during the encode raised, and the run ended. Or
+  the commit was left out of a store journalled with the version that counts
+  it, and a resume at a step put that store back. The journal now encodes
+  the store under the lock. A replay puts the store, its version and its
+  commit sequence back under it as well. On the free-threaded build, one
+  task that writes a key at each firing, beside three that work 5 ms a
+  firing, ended so in 12 of 12 runs; with the fix, in none of 12. With the
+  GIL (3.11), that workflow showed neither fault in 16 runs. Four tasks that
+  all write at each firing ended so in 9 of 32 runs, and in none of 12 with
+  the fix. Each such firing now holds the lock for one encode of the store
+  (1.6 ms for 3,000 keys). Every commit already holds it for the 7.3 ms of
+  the live context file. On the free-threaded build, the same workflow with
+  a store that does not raise takes 18% longer. Not fixed here: the
+  context view a task builds before it fires
+  (`_build_context_view`) and `ctx.get` read the store without the lock too.
+  The view ends the same run with the same error when the other tasks keep
+  the default context policy. In addition, a resume at a step can put an
+  older store back after a newer one, since each actor's replayed firings
+  carry their own copy of the whole store.
 
 ### Documentation
 - A Codex session is opened in its own CLI with `codex resume <id>` (a
