@@ -134,6 +134,28 @@ EXPECTATIONS: dict[str, tuple[str, dict[str, Any], dict[str, Any], str]] = {
         },
         "eq",
     ),
+    # The three that choose by time, on the logical clock as well.
+    "19_timeout": (
+        "answers_with_a_limit",
+        {"clock": "logical"},
+        {
+            "Out": ["request 1 answered after 0:03:00"],
+            "Escalated": ["request 2 has no answer after 0:10:00"],
+        },
+        "eq",
+    ),
+    "20_digest": (
+        "hourly_digest",
+        {"clock": "logical", "activations": 8},
+        {"Out": ["hour 1: 3 readings, mean 21.0", "hour 2: 3 readings, mean 24.0"]},
+        "eq",
+    ),
+    "21_debounce": (
+        "save_when_quiet",
+        {"clock": "logical"},
+        {"Out": ['saved "draft 3" at 0:08:00', 'saved "draft 5" at 0:17:00']},
+        "eq",
+    ),
 }
 
 EXAMPLE_FILES = sorted(EXAMPLES_DIR.glob("[0-9][0-9]_*.py"))

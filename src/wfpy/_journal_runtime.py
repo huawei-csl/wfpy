@@ -161,11 +161,18 @@ class Journal:
                 entry["later"] = later
             entry.update(actor_state(actor, encode, path))
             if plan.context_version != context_version:
-                entry["context"] = {
-                    "store": encode(plan.context_store, "context"),
-                    "version": plan.context_version,
-                    "commitSeq": plan.context_commit_seq,
-                }
+                # Under the lock every commit takes (`_apply_context_patch`).
+                # Another worker's commit landing during the encode raised
+                # "dictionary changed size during iteration", or left a store
+                # journalled with a version it did not hold. A held write
+                # that landed between the store and its time was in neither.
+                with plan._context_lock:
+                    entry["context"] = {
+                        "store": encode(plan.context_store, "context"),
+                        "version": plan.context_version,
+                        "commitSeq": plan.context_commit_seq,
+                        "time": encode(plan.context_time.state(), "context"),
+                    }
         except NotResumable as exc:
             # Recorded all the same, so the steps keep their numbers; a resume
             # replays up to this firing and runs it live.
@@ -263,31 +270,46 @@ class Journal:
         if later:
             # A token of the run is later than its clock from here.
             plan.clock.timed = True
-        if getattr(actor, "timer", None) is not None:
-            # A tick given again is a tick given: it counts against the
-            # run's `activations` as it did.
-            plan.clock.take_tick()
         put_later: dict[int, int] = {}
-        for queue_id, tokens in entry["produced"]:
-            queue = out_queues[queue_id]
-            for index, token in enumerate(tokens):
-                value = decode(token)
-                tag = later.get((queue_id, index), end)
-                tag = tag if isinstance(tag, int) else None
-                if tag is not None and (queue_id, index) in later:
-                    put_later[len(put)] = tag
-                queue.enqueue(value, tag=tag)
-                _record_edge_token(plan, queue, value)
-                put.append((queue, value))
+        # A tick is counted and put in one piece, as when it is given live
+        # (`_step_timer`): an actor of this run that chooses by time reads
+        # the count and the queue.
+        with plan.clock.choice_lock:
+            if getattr(actor, "timer", None) is not None:
+                # A tick given again is a tick given: it counts against the
+                # run's `activations` as it did.
+                plan.clock.take_tick()
+            for queue_id, tokens in entry["produced"]:
+                queue = out_queues[queue_id]
+                for index, token in enumerate(tokens):
+                    value = decode(token)
+                    tag = later.get((queue_id, index), end)
+                    tag = tag if isinstance(tag, int) else None
+                    if tag is not None and (queue_id, index) in later:
+                        put_later[len(put)] = tag
+                    queue.enqueue(value, tag=tag)
+                    _record_edge_token(plan, queue, value)
+                    put.append((queue, value))
 
         actor.fire_count = entry["fireCount"]
         restore_actor_state(actor, entry)
         context_version = plan.context_version
         context = entry.get("context")
         if context is not None:
-            plan.context_store = decode(context["store"])
-            plan.context_version = context["version"]
-            plan.context_commit_seq = context["commitSeq"]
+            store = decode(context["store"])
+            written = decode(context["time"]) if "time" in context else None
+            # The three together, so that a firing journalled meanwhile
+            # does not read the store of one entry with another's version;
+            # the tags and the held writes with them.
+            with plan._context_lock:
+                # In place: a nested workflow's plan shares the run's store,
+                # and a store put on it alone was lost to the run.
+                plan.context_store.clear()
+                plan.context_store.update(store)
+                plan.context_version = context["version"]
+                plan.context_commit_seq = context["commitSeq"]
+                if written is not None:
+                    plan.context_time.restore(written)
         timing: dict[str, int] = {
             key: entry[key] for key in ("start", "end", "wall") if key in entry
         }

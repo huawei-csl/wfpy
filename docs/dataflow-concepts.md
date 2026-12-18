@@ -159,6 +159,9 @@ Any firable action may fire. If several are firable, the choice is
 break ties by declaration order, but relying on that is what schedules and
 priorities are for.)
 
+In a run that declares time, actions that read different ports are chosen by
+the time of their tokens first: see [Choosing by time](#choosing-by-time).
+
 ### Schedules
 
 A **schedule** sequences actions with a finite state machine — a nested
@@ -302,7 +305,10 @@ A run has a clock, and a tag is compared with it:
 Thus, a `delay` or an `after` is a wait, and not only a number on a token. A
 workflow that declares no time (no timer, no `delay`, no `after`, no `At`) is
 not concerned: no tag of it is compared with the clock, so nothing is ever
-held, whatever the clock of the machine says.
+held, whatever the clock of the machine says. A run that is given `until` is
+the exception: it is told where to end, so it is a timed run whatever its
+workflow declares (in every respect, the choice by time included), and
+`until` bounds a loop of agents that declares nothing.
 
 The clock is one of two.
 
@@ -383,17 +389,134 @@ declared in the branch of an `if_()` or the body of a `loop()` (the run is
 refused): a timer runs for the whole run, and a branch only while its `if_()`
 fires. Declare it outside and connect its tick in.
 
-The limit of steps of a run (a guard against a cycle that never ends) counts
-the firings between two ticks, or two idle moments, and not those of the whole
-run: a run that lives for weeks is not a loop. A jump of the logical clock is
-neither, so a cycle that has a delay still meets the limit there, and a tick
-starts the count again only if the run had gone quiet before it, so a cycle
-with no delay meets it beside a timer too.
+The limit of steps of a run is a guard against a cycle that never ends, and a
+run that lives for weeks is not one. On the logical clock it counts the
+firings between two ticks, and not those of the whole run. A jump of the
+clock does not start the count again, so a cycle that has a delay still meets
+the limit there, and a tick starts it again only if the run had gone quiet
+before it, so a cycle with no delay meets it beside a timer too. On the
+wall clock time passes by itself, and the limit is on the firings of one actor
+at one tag with no wait of the run between them: a cycle with no delay meets
+it, and a pipeline that is never quiet between two ticks, or a task that feeds
+itself with a delay, does not. A task with no input is counted anew each time
+it is asked and has nothing to fire, so one that waits for something outside
+the run is not taken for a source that never stops. The limit holds inside
+the branch of an `if_()` and the body of a `loop()` too: there it counts the
+firings of one branch or one iteration, and starts again at each tick as it
+does outside (work that a timer feeds into a branch is not a cycle).
 
-However, a tag does not yet *choose*. An actor that reads two ports still takes
-what its guards and priorities say, whatever the tags. Choosing by time (a
-timeout, a digest, a debounce), a source that the environment feeds, and the
-cancelling of a firing in flight are the next steps of
+The shared context (`@context`) carries time as a queue does. A write has the
+tag of the end of its firing, and a write whose time has not come is held
+until then: that of an action with a `delay`, or of one whose start a reading
+raised past the clock. A tool or an agent writes at once. Held writes land in
+the order of their tags, and a write made at once lands behind what is held
+for an earlier tag; a write that comes with an earlier tag than its path
+already has is raised to it, as a token put on a queue is, and its value
+replaces the one there. A firing that reads a path starts no earlier than the
+tag it was last written at. So a value is never read before the time of the
+firing that gave it. Two writes carry no later time: that of an action that
+declares an output and gives nothing (it did not fire, and writes at once),
+and the runtime's own log of the calls of a tool (`tools.calls`). That log is
+the runtime's record of what has run so far, in real time, and no value
+passed between firings: an agent that is shown it may see a call whose firing
+ends after its own start, and is not raised by it, so what it is shown
+depends on what has already run, as in a run with no time.
+
+### Choosing by time
+
+An actor whose actions read **different input ports** chooses between them:
+an answer on one port or a limit on another, an item or a flush. Schedules,
+guards and priorities still say which actions are activated. In a run that
+declares time, one more rule decides between those:
+
+- of the activated actions, the one whose firing would **start earliest**
+  fires. The start is the latest tag among the tokens it would take, or the
+  clock of the actor when that is later;
+- two that would start together go by priority, then by the order they are
+  declared.
+
+```python
+@task
+class Review:
+    class Ports:
+        Answer = Port[str](direction="in")
+        Late = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"Answer": 1}, produces={"Out": 1})
+    def take(self, answer): ...
+
+    @action(consumes={"Late": 1}, produces={"Out": 1})
+    def give_up(self, request): ...
+
+connect(requests.Out, ask.In)
+connect(requests.Out, review.Late, after=minutes(10))   # the limit
+connect(ask.Out, review.Answer)
+```
+
+Whichever comes first on the timeline, the answer or the limit, is taken
+first. The choice does not depend on which token the scheduler happened to
+hand over first. Thus, a run chooses the same way with one worker as with
+many, late as on time, and resumed as in one go. A timeout
+([`19_timeout.py`](../examples/19_timeout.py)), a digest
+([`20_digest.py`](../examples/20_digest.py)) and a debounce
+([`21_debounce.py`](../examples/21_debounce.py)) are this rule and nothing
+else.
+
+The earliest token an actor holds is the earliest only if no earlier one can
+still arrive on a port it has nothing on. Before it fires, the actor
+therefore reads what can still come there. We call it a **bound**: a tag that
+the next token of that port is not before. The actor **waits** while the
+bound is not later than the start it has. The bound is read from the graph,
+upstream of the port:
+
+- a token that is there, held or not, has its tag;
+- a timer gives its next tick;
+- an actor gives nothing before its clock, nor before the tokens its actions
+  need. The smallest delay it declares and the latency of the connection add
+  to that;
+- a firing under way ends at its end when it declared one. A tool or an agent
+  that is running gives nothing before the time it has run so far;
+- a nested workflow, an `if_()` and a `loop()` are read through;
+- a source whose guards leave it nothing to fire gives nothing more, and
+  neither does an agent that has fired its count;
+- what the actor's own firing causes (a loop back to itself) is never waited
+  for.
+
+Nothing is written for it. A `delay` and an `after` are what make a bound
+late, and an actor never waits long behind them.
+
+When nothing else in the run can fire at an instant, the earliest waiting
+choice goes (the first in the workflow, for two with the same start). Only
+then does the clock move. Time never passes over a choice, and two actors
+that each wait for the other on a cycle with no delay do not deadlock.
+
+The rule has its limits.
+
+- It applies **in a timed run only**. A workflow that declares no time
+  chooses as it always did, by priority and declaration.
+- It applies **between ports**. Actions that read the same ports (one that
+  takes two tokens of a port, one that takes one) keep their order: the first
+  that is activated fires, as it always did.
+- It applies **to the ports of an actor**, and not to the inputs of a nested
+  workflow, which starts when it has a token on each of them. An actor that
+  chooses between two inputs of its workflow is asked once both are there.
+- A guard is taken to depend on the state of the actor and on its tokens. One
+  that reads the wall clock or a file may be answered differently when it is
+  asked again.
+
+On the wall clock, the moment a choice is answered can be later than its tag
+(the tag itself is right). A limit on a tool fires while the tool still runs.
+However, a choice that waits for an idle actor which could fire by itself is
+answered when that actor has fired or the instant is quiet. One in the branch
+of an `if_()` or the body of a `loop()` is answered when nothing of its plan
+is in flight. A branch runs between the firings of the plan around it, so
+beside a pipeline that a timer keeps busy without a pause, an `if_()` or a
+`loop()` waits for its turn, and so does a token that time releases into it.
+Work that must be on time belongs outside them.
+
+A source that the environment feeds and the cancelling of a firing in flight
+(a limit that stops the agent it gives up on) are the next steps of
 [the proposal](proposals/timed-tokens.md).
 
 ## Beyond the core model

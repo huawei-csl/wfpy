@@ -137,6 +137,59 @@ producer still runs, so the tag it carries cannot change afterwards. Every
 actor kind puts its tokens once it has its result; hence, the end is the
 duration of the work.
 
+**The shared context carries time too.** The context (`@context`) is no
+token: a firing reads and writes it beside the tokens it takes and puts. Left
+without time, a value written by a firing that ends at 90 was read by one that
+starts at 70, whichever of the two the workers ran first. Three rules close
+this, and they are those of a queue:
+
+- a write carries the end of its firing as its tag;
+- a write whose tag is later than the clock of the run is *held* until then,
+  as a token is: the value is not in the context before the firing that gives
+  it has ended (one tagged after `until` never lands, not even behind a write
+  made at once past `until`, and a verbose run reports it as it does a token
+  left on a queue);
+- a firing that reads a path starts no earlier than the tag that path was last
+  written at, as it does for a token it takes.
+
+The tag of a path never decreases (a write that carries an earlier one is
+raised to the last). A path stands for what is under it and for what holds it
+(`global.plan` for `global.plan.steps`), and an agent, which is given a view of
+the context with its request, has read every path that the view shows.
+
+A write is held when the end of its firing is later than the clock of the run:
+that of an action with a `delay`, or of one whose start a reading raised past
+the clock. A tool and an agent write at once, at the time they have taken so
+far; on the logical clock that time is later than the clock of the run until
+the firing has ended. The context takes its writes as follows:
+
+- held writes land in the order of their tags;
+- a write made at once lands behind what is held for an earlier tag, and never
+  behind what is held past `until`, which the clock does not reach;
+- a write that comes with an earlier tag than its path already has is raised
+  to it, as a token put on a queue is, and its value replaces the one there. A
+  write made after the clock has passed its tag is therefore not put back in
+  the order of the tags (see the limits below).
+
+Two writes are outside these rules, and each for a reason:
+
+- **An action that declares an output and gives nothing did not fire** (it
+  took no token and moved no state of its schedule), so there is no firing
+  whose end its write could wait for. It is made at the start of that asking.
+  Held for the delay of the action, it would land as time that moved, have
+  the action asked again, and so be written again without end.
+- **The runtime's own record of a tool call carries no time.** Each call of a
+  tool is noted under `tools.calls.<name>`, and the default view of an agent
+  shows `tools.*`. This log is the runtime's record of what has run so far, in
+  real time, and no value that one firing gives another. Timed, it made every
+  agent of a run start no earlier than the last tool call before it, and a
+  choice downstream then depended on the number of workers. Untimed, it is
+  read as it was before time: an agent whose view shows it may see a call
+  whose firing ends after its own start, and is not raised by it, so what the
+  agent is shown depends on what has already run (see the limits below). A
+  write that a workflow's own code makes under `tools.*` is timed as any
+  other.
+
 ### Two times
 
 A token has one tag. In addition, a run has a clock (the wall clock, unless
@@ -246,6 +299,17 @@ with `connect(ask.Out, review.Late, after=minutes(10))`. A schedule, or a guard
 on a request number, drops the `Late` token of a request that was answered in
 time.
 
+As implemented, the stage applies where there is something to choose and a
+time to choose by:
+
+- **to an actor whose actions read different input ports.** Actions that read
+  the same ports (one that takes two tokens of a port, one that takes one)
+  fire as they always did;
+- **in a timed run** (a timer, a `delay`, an `after` or an `At`). In a
+  workflow that declares no time every tag is the start of the run, the rule
+  would decide nothing, and the bound below would only make its actors wait.
+  Such a workflow chooses as it did before this proposal.
+
 ### The bound
 
 "Earliest" is only safe when no earlier token can still arrive on the other
@@ -272,10 +336,57 @@ Three points keep this cheap:
 2. **On the wall clock the bound moves by itself.** The bound of a firing with
    a measured delay grows with the clock, so the scheduler only has to look
    again when the clock passes the tag it is waiting on.
-3. **A cycle needs a delay.** A cycle with no delay on it gives a bound that
-   never advances. When such a cycle feeds a choice by time, the plan is
-   refused at build time, with the cycle named, as Lingua Franca refuses a
-   causality loop.
+3. **A cycle needs no refusal.** A cycle with no delay on it gives a bound
+   that never advances. The first draft refused such a plan at build time, as
+   Lingua Franca refuses a causality loop. However, the commonest cycle is an
+   actor that sends itself a token (the debounce), and a run already has the
+   moment that settles the others, so nothing is refused (see below).
+
+**As implemented.** The bound is read on demand, by the actor that chooses,
+from its port upstream through the graph (`_token_bound` in `runner.py`): a
+queue, then what feeds it, through a nested workflow in either direction, an
+`if_` and a `loop`. Five rules complete the list above.
+
+- **One moment.** The bound is read from many places while other actors
+  fire. It is only sound if no token is between two places when it is read.
+  Hence, a firing is marked on its actor before its first token leaves a
+  queue, and a token that moves without a firing (across the boundary of a
+  nested workflow, into an `if_` or a `loop`, out of a timer) moves under
+  one lock of the run, the one a choice is made under
+  (`RunClock.choice_lock`). In addition, the count of activity of the run
+  moves with every token put or taken, with the queue held. A reading that
+  finds the count where it was is of one moment; another is read again
+  (three times at most, then the actor waits).
+- **Its own firing.** What the firing of the actor would cause cannot come
+  before that firing. The search therefore stops at the actor that chooses,
+  and a loop back to itself is never waited for.
+- **A source that has nothing to fire.** An actor with no input whose
+  schedule and guards leave it nothing to fire gives nothing until it has
+  fired again: they read its own state, which only a firing of it changes. An
+  actor that waited for it is asked again when that is known. A source whose
+  action *ran* and gave nothing is still waited for, since what the action
+  read (the shared context) is another firing's to change. An agent with no
+  input gives nothing once it has fired its count.
+- **Actions on the same ports.** Of the actions that read the same ports, the
+  first that is activated stands for all, in the order they always had. Time
+  decides between it and the actions on other ports.
+- **The quiet instant.** When nothing in the run can fire at an instant and
+  nothing is in flight, the earliest waiting choice is let go (the first in
+  the workflow, for two with the same start), before the clock moves. Nothing
+  earlier can then be produced at that instant, so the choice is the right
+  one; and of two actors that wait for each other on a cycle with no delay,
+  one goes. Time never passes over a choice. The step limit does not take a
+  choice let go for the run going quiet, so a cycle that is let go for ever
+  still meets it.
+
+On the wall clock, a choice that only waits for firings whose end is measured
+asks to be looked at again when the time they have run passes its own start
+(`RuntimeActor.choice_wake`). No event says that this time has come, so every
+scheduler asks in each pass (`_due_choices`). A limit on a tool thus fires
+while the tool still runs.
+
+Actors that do not choose between ports never take the lock of the run, and
+read no bound.
 
 ## The run that waits
 
@@ -304,7 +415,11 @@ is not concerned by either clock: no tag of it is compared with the clock
 (`RunClock.timed`), and it runs as it always did. On one machine the
 comparison would be harmless, since every tag is already past. It is not for a
 run resumed where the clock is behind: such a run would be held for the
-difference.
+difference. A run that is given `until` is the exception: it is told where to
+end, which is a time, so it is a timed run whatever its workflow declares, and
+in every respect (an actor that chooses between ports chooses by time in it).
+Without that, `--until` on a loop of agents that declares nothing was read and
+then ignored, and the loop ran on.
 
 The wall clock of a run is the time of day, which follows a machine that slept
 (a steady clock stops for the night), except that it never goes back. When the
@@ -388,12 +503,42 @@ gives its tokens back, as a failed one does today. The cancelling of a firing
 is not implemented yet; it belongs with the worker of
 [the service](service.md), which is what would ask for it.
 
-**The step limit.** Finally, `MAX_STEPS` (100,000 firings) counts the firings
-between two ticks, or two idle moments (not those of the run), so that a run
-that lives for weeks does not read as an infinite loop. A jump of the logical
-clock is neither: a cycle that has a delay would otherwise run for ever there,
-with no error. A tick starts the count again only if the run had gone quiet
-before it, so a cycle with no delay is still seen beside a timer.
+**The step limit.** Finally, `MAX_STEPS` (100,000 firings) is a guard against
+a cycle that never ends, and a run that lives for weeks must not read as one.
+The two clocks need two rules.
+
+- **On the logical clock** it counts the firings between two ticks (not those
+  of the run). A jump of the clock does not start it again: a cycle that has
+  a delay would otherwise run for ever there, with no error. A tick
+  starts the count again only if the run had gone quiet before it, so a cycle
+  with no delay is still seen beside a timer.
+- **On the wall clock** time passes by itself, and that count has no good
+  place to start again: a pipeline fed by a timer may never be quiet between
+  two ticks, a run that catches up on the ticks it missed gives them without a
+  pause, and a task that feeds itself every half second never waits long
+  enough to be called idle. Each of them met the limit after some hours or
+  weeks of healthy work. What a cycle that never ends has, and none of them
+  has, is that it fires without time moving. The limit there is therefore on
+  the firings of **one actor at one tag, with no wait of the run between
+  them**. A task with no input fires at the same tag each time its turn
+  comes, for weeks. Its count starts again each time it is asked and has
+  nothing to fire: this is what tells a task that waits for something outside
+  it (a file, the shared context) from a source that never stops, which is
+  never asked in vain. (A nested workflow is not counted, since its clock is
+  the latest inside it; a cycle through it goes through an actor that is.) A
+  cycle with a delay, however short, is a timer written by hand, and lives as
+  long as one.
+
+The limit holds inside the branch of an `if_` and the body of a `loop` as
+well (it did not before this proposal, and a cycle there ran for ever). On
+the wall clock of a timed run it is the same count on each actor. Elsewhere
+it is the count of the firings of one branch or one iteration. It is kept
+over the waits of that firing, as a jump of the clock does not start the count
+again outside, and it starts again at a tick given since the firing was last
+carried on, as it does outside. No timer stands inside a branch, so periodic
+work there is fed by a timer outside, and a branch that is still at work on
+one tick when the next comes is one firing for the whole run: counted without
+a new start, it met the limit after some hours of healthy work.
 
 ## In the runtime
 
@@ -433,6 +578,18 @@ ended, and an `if_` ends when its branch does; both read the clocks of the
 actors they ran. Therefore, a nested workflow keeps a clock too (the latest
 among the actors inside it).
 
+**The context keeps its tags beside its store** (`ContextTime`, one object
+for the run): the tag of each written path, and the writes still held. A held
+write lands once the clock has passed it, whoever looks first: a firing that
+reads or writes, or the scheduler, which counts it in what the run waits for
+(so a run does not end before it, and an action that looked at the context
+and gave nothing is asked again when it lands). The tags are kept as a tree of
+the parts of the paths, so that a path is stamped, and its tag read, in the
+length of the path and not in the number of paths written. While a run fires,
+the tags and the store are read and changed with the context's lock held. The
+checkpoint keeps the tags, by path, and the held writes, and so does the
+journal entry of a firing that wrote.
+
 **The journal entry** gains `start` and `end`, the tag of each produced token
 where it differs from `end` (`later`, written for an `At`), and the wall clock
 when the firing began (`wall`). The header gains the start of the run
@@ -468,6 +625,80 @@ and the whole suite pass unchanged.
 - **A choice by time costs a wait.** On a logical clock, an actor that chooses
   between a port fed by a long firing and a timer waits for that firing. This
   is correct, and it is slower than taking what is there.
+- **A choice may be answered later than its tag on the wall clock.** A choice
+  that waits for an idle actor which could fire by itself (it holds a token
+  and its guard says no) is answered when that actor has fired or the run is
+  quiet at that instant. One in the branch of an `if_` or the body of a
+  `loop` is answered when nothing of its plan is in flight (see the next
+  point). The firing still carries the right tag; it is the moment of the
+  call that is late. An actor is asked again when a tool or an agent it
+  waits for takes its tokens (from then on the end of that firing rises
+  with the clock, and no token says so), wherever in the run the two are.
+  A firing with a declared delay that takes its tokens one after the other
+  is read between two of them with the start it has so far, and the actor
+  that read it is asked again only when that firing ends. The end of a
+  firing that an actor read is said to it wherever in the run the two are:
+  a filter in another workflow that drops its token lets the actor go.
+- **An if or a loop runs when nothing of its plan is in flight.** A branch or
+  a body runs on the scheduler's thread, between the firings of the plan
+  around it, which is older than this proposal. In a run with no time that
+  moment always comes. In a timed run it may not: beside a pipeline that a
+  timer keeps busy without a pause, an `if_` waits for its turn, and a token
+  that time releases into its branch is taken only then (its tag is right,
+  and it is late). Holding the workers back until the if has run was tried
+  and withdrawn: one long firing in flight then froze everything else of the
+  plan for as long as it ran. The way out is a branch that runs on the
+  workers like any other actor, which is a change of its own. Until then, a
+  timed workflow keeps the work that must be on time outside an `if_` or a
+  `loop`, or puts the busy pipeline in a nested workflow (which has its own
+  scheduler).
+- **The limit of steps reads a task with no input by what it answers.** One
+  that finds something to fire each time it is asked, a hundred thousand
+  times with no wait of the run between (a backlog it drains beside a long
+  firing), meets the limit as a source that never stops does. In addition, a
+  loop that closes through the shared context alone, between tasks with no
+  input, is not seen: each of them is asked in vain between two of its
+  firings.
+- **A write to the shared context is checked when it is made, not when it
+  lands.** The version check of two writers (`baseVersion`) is a check of the
+  firings: a held write moves the version when its firing makes it. A firing
+  that read the context before such a write landed, and writes after it, is
+  therefore not refused; how the two writes are ordered is the next point.
+- **A write made after the clock has passed its tag is not put back in the
+  order of the tags.** It is applied when it is made, and its tag is raised to
+  the one its path already has; a write with a later tag that has landed
+  before it is overwritten. This happens when the body of a firing runs
+  longer in real time than the clock takes to pass its tag: on the wall
+  clock, or on the logical clock once a measured firing has moved it. An
+  action with a delay of 10 ms whose body sleeps 300 ms then writes after one
+  with a delay of 30 ms has landed; the path holds the value of the earlier
+  tag, and the run can end with a different value with one worker and with
+  four. Against a write that is still held the order is kept, since that one
+  lands after it; against one that has landed it is not.
+- **What an agent is shown of the log of the tool calls depends on what has
+  already run.** The log (`tools.calls.<name>`) carries no time, so an agent
+  whose view shows it may see a call whose firing ends after its own start,
+  and its start is not raised by it. Its view, and so its answer, can then
+  differ between one worker and four, as in a run with no time. Two ways out
+  are open and not decided: leave `tools.calls` out of an agent's default view
+  in a timed run, or show it only the entries tagged at or before its start.
+- **The bound is read a hundred connections upstream.** Past that, what can
+  still arrive is taken as not known, and the actor waits for the instant to
+  be quiet. The choice is the same; it is made later.
+- **The inputs of a nested workflow are not chosen between.** A nested
+  workflow starts when it has a token on each of its inputs, as it always
+  did. An actor inside it that chooses between two of them is asked once both
+  are there: it chooses rightly by their tags, and it is no timeout. A token
+  that waits at such a boundary is also the one case in which a token of an
+  earlier tag reaches an actor after it was let go at a quiet instant. The
+  actor that chooses belongs beside the nested workflow, not in it.
+- **A guard is read as a function of state and tokens.** The bound does not
+  evaluate the guards of the actors upstream: it takes an actor that holds a
+  token as one that may fire. A guard that reads the wall clock or a file can
+  be answered differently when it is asked again.
+- **Two actors on one output port of a nested workflow are not merged by
+  time.** Each token is held inside until its time (phase 2), which orders
+  them on the wall clock; the port itself does not choose.
 
 ## Phasing
 
@@ -484,12 +715,17 @@ and the whole suite pass unchanged.
    `plan.inject`) and the cancelling of a firing in flight. A stop of the
    command line by a signal is not wired either, so that the way an IDE stops
    a run does not change before the service decides it.
-3. **Choice by time.** The firable rule, the bound, the refusal of a cycle with
-   no delay. Done when a timeout, a digest and a debounce are examples in
-   `examples/`, and each chooses the same way with one worker and with many.
+3. **Choice by time** (implemented; `tests/test_choice_by_time.py`). The
+   firable rule, the bound read through the graph, and the quiet instant in
+   the place of the refusal of a cycle with no delay. A timeout, a digest and
+   a debounce are examples 19 to 21, and each chooses the same way with one
+   worker and with four.
 
-Phase 3 changes which action fires in an existing workflow whose actor chooses
-between ports. Hence, the three phases belong to a major release.
+Phase 3 changes which action fires in a workflow whose actor chooses between
+ports, once that workflow declares time. A workflow written before this
+proposal declares none, and is not touched by it. Phase 2 is what changes an
+existing run (the wall clock is the default), hence the three phases belong to
+a major release.
 
 ## Open questions
 
@@ -502,9 +738,17 @@ between ports. Hence, the three phases belong to a major release.
 - **The calendar rule.** `at=` and `every=` cover a time of day and a period.
   Whether a cron expression is worth a parser of our own, or a dependency, is
   not decided.
-- **Choice by time as the default.** We propose it for every actor. The
-  alternative is to ask for it per task, which keeps old workflows as they are
-  and leaves the nondeterminism where nobody asked.
+- **Choice by time as the default.** The first draft proposed it for every
+  actor. As implemented it is the rule of every actor that chooses between
+  ports *in a timed run*, and of none in a run that declares no time: there
+  the tags are all equal, and the bound would cost a wait for nothing. The
+  alternative is to ask for it per task, which leaves the nondeterminism where
+  nobody asked.
+- **A cycle with no delay.** It is not refused. Two actors that wait for each
+  other at the same instant are let go in the order of the workflow, which is
+  deterministic and is not derived from time. Whether a warning at build time
+  is worth its noise (the debounce is such a cycle, with a latency on it) is
+  not decided.
 - **The default clock.** We made the wall clock the default of every run, so
   a declared `delay` waits for real. The alternative keeps a run with no timer
   on the logical clock, where a `delay` only moves the tags (what phase 1

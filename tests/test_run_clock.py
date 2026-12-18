@@ -13,6 +13,7 @@ and that a run stopped or killed while it waits resumes without losing a tick.
 from __future__ import annotations
 
 import json
+import re
 import signal
 import subprocess
 import sys
@@ -27,6 +28,7 @@ import pytest
 import wfpy.runner as runner
 from wfpy import (
     At,
+    File,
     Port,
     RunStopped,
     Tick,
@@ -42,6 +44,7 @@ from wfpy import (
     seconds,
     task,
     timer,
+    tool,
     workflow,
 )
 from wfpy import run as wall_run
@@ -688,7 +691,7 @@ def test_the_step_limit_counts_the_firings_of_one_activation(
 
 
 def test_on_the_wall_clock_a_delay_is_a_wait(tmp_path: Path) -> None:
-    calls: list[float] = []
+    calls: list[tuple[int, int]] = []
 
     @task
     class Feed:
@@ -710,8 +713,10 @@ def test_on_the_wall_clock_a_delay_is_a_wait(tmp_path: Path) -> None:
             Out = Port[int](direction="out")
 
         @action(consumes={"In": 1}, produces={"Out": 1}, delay=seconds(0.25))
-        def go(self, x: int) -> int:
-            calls.append(time.perf_counter())
+        def go(self, x: int, ctx: Any) -> int:
+            # When the call starts (its tag) and when it runs, on the clock
+            # the run reads.
+            calls.append((ctx.tag, _time_runtime.now()))
             return x
 
     @workflow(outputs={"Out": int})
@@ -726,9 +731,14 @@ def test_on_the_wall_clock_a_delay_is_a_wait(tmp_path: Path) -> None:
     elapsed = time.perf_counter() - began
 
     # Three calls a quarter of a second apart, and the last one ends a quarter
-    # of a second after it began.
-    gaps = [b - a for a, b in zip(calls, calls[1:])]
-    assert all(gap >= 0.24 for gap in gaps), gaps
+    # of a second after it began: each starts when the one before ends, and
+    # none runs before it starts. A call that runs late under load runs later
+    # than its start, never earlier. Read as the gap between two calls, a
+    # first call that ran late made the gap short (by 30 µs on a loaded
+    # machine).
+    tags = [tag for tag, _now in calls]
+    assert [tag - tags[0] for tag in tags] == [0, SECOND // 4, SECOND // 2]
+    assert all(now >= tag for tag, now in calls), [now - tag for tag, now in calls]
     assert 0.74 <= elapsed < 10
     assert _journal(tmp_path / "r")[0]["clock"] == "wall"
 
@@ -938,7 +948,7 @@ def test_a_checkpoint_keeps_the_clock_and_where_the_run_ends(tmp_path: Path) -> 
     assert _journal(tmp_path / "second")[0]["clock"] == "logical"
 
 
-WORKFLOW_FILE = '''
+WORKFLOW_FILE = """
 from typing import Any
 
 from wfpy import Port, Tick, action, connect, seconds, task, timer, workflow
@@ -968,7 +978,7 @@ def beat() -> None:
     n = Note()
     connect(t.Tick, n.In)
     connect(n.Out, "Out")
-'''
+"""
 
 
 def _wfpy(*args: str) -> list[str]:
@@ -999,9 +1009,15 @@ def test_a_run_killed_while_idle_resumes_without_losing_a_tick(tmp_path: Path) -
         while time.time() < deadline:
             if checkpoint.is_file():
                 idle = json.loads(checkpoint.read_text())
-                if idle.get("plan", {}).get("actors", {}).get("t", {}).get("state", {}).get(
-                    "_wfpy_timer_index"
-                ) == 1 and "idle" in idle:
+                if (
+                    idle.get("plan", {})
+                    .get("actors", {})
+                    .get("t", {})
+                    .get("state", {})
+                    .get("_wfpy_timer_index")
+                    == 1
+                    and "idle" in idle
+                ):
                     break
             time.sleep(0.02)
         assert "idle" in idle, idle.get("failed")
@@ -1014,8 +1030,14 @@ def test_a_run_killed_while_idle_resumes_without_losing_a_tick(tmp_path: Path) -
     time.sleep(3.2)
     second = subprocess.run(
         _wfpy(
-            "run", str(source), "--out-dir", str(out), "--run-id", "second",
-            "--resume-from", str(out / "first"),
+            "run",
+            str(source),
+            "--out-dir",
+            str(out),
+            "--run-id",
+            "second",
+            "--resume-from",
+            str(out / "first"),
         ),
         capture_output=True,
         text=True,
@@ -2082,10 +2104,10 @@ def test_counted_ticks_are_given_in_the_order_of_their_tags(tmp_path: Path) -> N
 def test_a_cycle_with_no_delay_meets_the_step_limit_beside_a_timer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The count of steps started again at every tick: beside a timer that
-    # ticks often, a cycle that never ends was never seen. A tick starts the
-    # count again only when the run had gone quiet before it.
-    @timer(every=seconds(0.001))
+    # On the wall clock the limit is on the firings of one actor at one tag:
+    # the ticks of a timer beside it, each at a later tag, neither hide a
+    # cycle that never ends nor are taken for one.
+    @timer(every=seconds(0.05))
     class Often:
         class Ports:
             Tick = Port[Tick](direction="out")
@@ -2119,19 +2141,19 @@ def test_a_cycle_with_no_delay_meets_the_step_limit_beside_a_timer(
         connect(a.Out, b.In)
         connect(b.Out, a.Back)
 
-    monkeypatch.setattr(runner, "MAX_STEPS", 300)
+    monkeypatch.setattr(runner, "MAX_STEPS", 100)
     began = time.perf_counter()
-    with pytest.raises(RuntimeError, match="possible infinite loop"):
+    with pytest.raises(RuntimeError, match="at one instant — possible infinite loop"):
         wall_run(
             flow,
             inputs={"In": 0},
             out_dir=str(tmp_path),
             run_id="r",
-            until=seconds(8),
+            until=seconds(30),
             max_workers=1,
         )
     # Well before the run ends: it is the cycle that is seen, not `until`.
-    assert time.perf_counter() - began < 4
+    assert time.perf_counter() - began < 15
 
 
 def test_what_a_timer_and_a_stop_take_is_checked(tmp_path: Path) -> None:
@@ -2140,3 +2162,998 @@ def test_what_a_timer_and_a_stop_take_is_checked(tmp_path: Path) -> None:
         timer_spec(at="24:00", every=None, tz="UTC", what="@timer")
     with pytest.raises(TypeError, match=r"run\(stop=...\) takes a threading.Event"):
         run(_ticking([]), out_dir=str(tmp_path), run_id="r", activations=1, stop="yes")
+
+
+# ── What a busy run kept waiting, and what it took for a loop ─────────────
+
+
+def _busy_once(pause: float, ended: list[Any]) -> Any:
+    """A source whose one firing takes *pause* seconds of real time on a
+    worker, and notes in *ended* that it is over."""
+
+    @task
+    class Busy:
+        _done: bool = False
+
+        class Ports:
+            Out = Port[int](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: not self._done)
+        def once(self) -> int:
+            self._done = True
+            time.sleep(pause)
+            ended.append("busy")
+            return 1
+
+    return Busy
+
+
+def _beat_every(period: float) -> Any:
+    """A workflow that holds a timer, and gives its ticks."""
+
+    @timer(every=seconds(period))
+    class Fast:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @workflow(outputs={"Out": Any})
+    def beat() -> None:
+        f = Fast()
+        connect(f.Tick, "Out")
+
+    return beat
+
+
+def test_a_timer_in_a_nested_workflow_ticks_while_a_long_firing_runs(tmp_path: Path) -> None:
+    # A workflow nested in the run holds a timer, and one firing at the top
+    # takes half a second on a worker. A tick that was due in the nested
+    # workflow and not given yet stayed the earliest thing the run waited
+    # for: nothing looked new to the scheduler, which asked the workflow
+    # again only at an event, and its ticks came when the long firing ended.
+    ended: list[Any] = []
+    during: list[int] = []
+
+    @task
+    class Count:
+        class Ports:
+            In = Port[Tick](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, tick: Tick) -> int:
+            if not ended:
+                during.append(tick.index)
+            return tick.index
+
+    Busy, beat = _busy_once(0.5, ended), _beat_every(0.025)
+
+    @workflow(outputs={"Out": Any, "Busy": Any})
+    def flow() -> None:
+        b = beat()
+        c = Count()
+        z = Busy()
+        connect(b.Out, c.In)
+        connect(c.Out, "Out")
+        connect(z.Out, "Busy")
+
+    wall_run(flow, out_dir=str(tmp_path), run_id="r", until=seconds(0.6), max_workers=4)
+
+    # Nineteen ticks are due while the long firing runs, where none was
+    # taken before it ended.
+    assert len(during) >= 5
+
+
+def test_a_token_released_beside_a_nested_timer_is_not_held_behind_its_tick(
+    tmp_path: Path,
+) -> None:
+    # The same tick hid whatever came due behind it. The join has one token
+    # at once and the other 0.1 s later: asked before that, it had nothing
+    # to fire, and such an actor is asked again when the earliest time the
+    # run waits for changes. With a tick always due in the nested workflow,
+    # that time stood still, and the join fired when the long firing ended.
+    # The token is released between two ticks (at 0.08 and 0.12 s): released
+    # at the time of a tick, the join was asked in time now and then.
+    order: list[Any] = []
+
+    @task
+    class Join:
+        class Ports:
+            A = Port[Any](direction="in")
+            B = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"A": 1, "B": 1}, produces={"Out": 1})
+        def join(self, a: Any, b: Any) -> Any:
+            order.append("join")
+            return (a, b)
+
+    @task
+    class One:
+        _done: bool = False
+
+        class Ports:
+            Out = Port[int](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: not self._done)
+        def emit(self) -> int:
+            self._done = True
+            return 1
+
+    Busy, beat, Seen = _busy_once(0.6, order), _beat_every(0.04), _pass()
+
+    @workflow(outputs={"Out": Any, "Busy": Any, "Beat": Any})
+    def flow() -> None:
+        s = One()
+        j = Join()
+        z = Busy()
+        b = beat()
+        k = Seen()
+        connect(s.Out, j.B)
+        connect(s.Out, j.A, after=seconds(0.1))
+        connect(j.Out, "Out")
+        connect(z.Out, "Busy")
+        connect(b.Out, k.In)
+        connect(k.Out, "Beat")
+
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", until=seconds(0.7), max_workers=4)
+
+    assert outputs["Out"] == [(1, 1)]
+    # At 0.1 s, half a second before the long firing ends.
+    assert order == ["join", "busy"]
+
+
+def test_a_pipeline_that_is_never_quiet_is_not_taken_for_a_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The limit of steps counted the firings between two moments the run was
+    # quiet. A timer feeds two stages here, each busy for three quarters of
+    # its period: one is always in flight when the next tick comes, the run
+    # is never quiet, and the count never started again. A run in good
+    # health met "possible infinite loop" after a number of ticks.
+    monkeypatch.setattr(runner, "MAX_STEPS", 20)
+
+    @timer(every=seconds(0.02))
+    class Often:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @task
+    class Stage:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        # Real time, and none of the run's.
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: Any) -> Any:
+            time.sleep(0.015)
+            return x
+
+    @workflow(outputs={"Out": Any})
+    def flow() -> None:
+        t = Often()
+        a = Stage()
+        b = Stage()
+        connect(t.Tick, a.In)
+        connect(a.Out, b.In)
+        connect(b.Out, "Out")
+
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", until=seconds(0.6), max_workers=4)
+
+    # The ticks at 0.02 .. 0.58 s, three steps each: four times the limit.
+    assert [tick.index for tick in outputs["Out"]] == list(range(29))
+
+
+def test_a_task_that_feeds_itself_with_a_short_delay_is_not_taken_for_a_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A poll written as a cycle with a delay, and not with a timer. The run
+    # waits between two rounds, but a wait of less than a second was not the
+    # run being idle, and the count of steps never started again: the poll
+    # met the limit, a step a round.
+    monkeypatch.setattr(runner, "MAX_STEPS", 20)
+
+    @task
+    class Poll:
+        class Ports:
+            Kick = Port[int](direction="in")
+            Back = Port[int](direction="in")
+            Out = Port[int](direction="out")
+            Loop = Port[int](direction="out")
+
+        @action(consumes={"Kick": 1}, produces={"Loop": 1})
+        def start(self, x: int) -> int:
+            return x
+
+        @action(consumes={"Back": 1}, produces={"Loop": 1, "Out": 1}, delay=seconds(0.01))
+        def go(self, x: int) -> tuple[int, int]:
+            return x + 1, x + 1
+
+    @workflow(inputs={"In": int}, outputs={"Out": int})
+    def flow() -> None:
+        p = Poll()
+        connect("In", p.Kick)
+        connect(p.Loop, p.Back)
+        connect(p.Out, "Out")
+
+    outputs = wall_run(
+        flow,
+        inputs={"In": 0},
+        out_dir=str(tmp_path),
+        run_id="r",
+        until=seconds(0.8),
+        max_workers=2,
+    )
+
+    # A round every hundredth of a second: four times the limit.
+    assert outputs["Out"] == list(range(1, 81))
+
+
+def test_a_run_that_catches_up_with_late_ticks_is_not_taken_for_a_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A machine that slept: the time of day jumps a hundred seconds forward
+    # under a timer that ticks every second. The run gives the ticks it
+    # missed one after the other, and is never quiet until it has caught up:
+    # the count of steps did not start again between them, and enough missed
+    # ticks met the limit.
+    monkeypatch.setattr(runner, "MAX_STEPS", 50)
+    slept = {"for": 0}
+    real_now = _time_runtime.now
+    monkeypatch.setattr(_time_runtime, "now", lambda: real_now() + slept["for"])
+
+    @timer(every=seconds(1))
+    class Each:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @task
+    class Sleeps:
+        _done: bool = False
+
+        class Ports:
+            Out = Port[int](direction="out")
+
+        # Fires once the run has started, and the time of day jumps.
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: not self._done)
+        def sleep(self) -> int:
+            self._done = True
+            slept["for"] = 100 * SECOND
+            return 1
+
+    Seen = _pass()
+
+    @workflow(outputs={"Out": Any, "Slept": int})
+    def flow() -> None:
+        t = Each()
+        seen = Seen()
+        z = Sleeps()
+        connect(t.Tick, seen.In)
+        connect(seen.Out, "Out")
+        connect(z.Out, "Slept")
+
+    stop = threading.Event()
+    watchdog = threading.Timer(20, stop.set)
+    watchdog.start()
+    try:
+        outputs = wall_run(
+            flow,
+            out_dir=str(tmp_path),
+            run_id="r",
+            until=seconds(100.5),
+            max_workers=4,
+            stop=stop,
+        )
+    finally:
+        watchdog.cancel()
+
+    # A hundred ticks, two steps each: four times the limit.
+    assert outputs["Out"] == list(range(100))
+
+
+def test_until_ends_a_run_that_declares_no_time(tmp_path: Path) -> None:
+    # No timer, no delay, no `after`: nothing in this workflow is later than
+    # the clock, and nothing was compared with it, the end of the run
+    # included. `until` was ignored, and all that a tool gave after it was
+    # delivered.
+    code = (
+        "import sys, time; time.sleep(0.15); open(sys.argv[1], 'w').write(open(sys.argv[2]).read())"
+    )
+
+    @tool(cmd=sys.executable, args=["-c", code, "{out.Out}", "{in.In}"])
+    class Sleeper:
+        class Ports:
+            In = Port[File](direction="in")
+            Out = Port[File](direction="out", ext=".txt")
+
+    request = tmp_path / "request.txt"
+    request.write_text("request")
+
+    @task
+    class Requests:
+        _n: int = 0
+
+        class Ports:
+            Out = Port[File](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: self._n < 3)
+        def emit(self) -> str:
+            self._n += 1
+            return str(request)
+
+    @workflow(outputs={"Out": File(ext=".txt")})
+    def flow() -> None:
+        q = Requests()
+        t = Sleeper()
+        connect(q.Out, t.In)
+        connect(t.Out, "Out")
+
+    outputs = run(flow, out_dir=str(tmp_path), run_id="r", until=seconds(0.25), max_workers=4)
+
+    # The tool takes 0.15 s and more a request, one after the other: the
+    # second answer is later than the end of the run, whatever the machine.
+    assert len(outputs["Out"] or []) <= 1
+
+
+def test_the_first_tick_of_a_time_of_day_in_the_hour_the_clocks_change() -> None:
+    # Whether the time of day has passed on the day the run starts was read
+    # from two times of day as they are written, and not as instants. In the
+    # hour that autumn repeats, a run that starts at the second 02:15 was
+    # given the first 02:30, three quarters of an hour before its start; and
+    # after the hour that spring skips, a run that starts at 03:10 missed
+    # the tick of that day, which 02:30 gives at 03:30.
+    spec = timer_spec(at="02:30", every=None, tz="Europe/Zurich", what="@timer")
+
+    def first_tick(start: str) -> str:
+        epoch = tag_of(datetime.fromisoformat(start))
+        tag = spec.tag(epoch, 0)
+        assert tag >= epoch, start
+        return Tick(tag, 0, spec.tz).time.isoformat()
+
+    # Europe/Zurich went back from +02:00 to +01:00 on 31 October 2027.
+    assert first_tick("2027-10-31T02:15:00+02:00") == "2027-10-31T02:30:00+02:00"
+    assert first_tick("2027-10-31T02:15:00+01:00") == "2027-11-01T02:30:00+01:00"
+    assert first_tick("2027-10-31T02:45:00+01:00") == "2027-11-01T02:30:00+01:00"
+    # And forward from +01:00 to +02:00 on 28 March 2027, at 02:00.
+    assert first_tick("2027-03-28T01:50:00+01:00") == "2027-03-28T03:30:00+02:00"
+    assert first_tick("2027-03-28T03:10:00+02:00") == "2027-03-28T03:30:00+02:00"
+    assert first_tick("2027-03-28T03:40:00+02:00") == "2027-03-29T02:30:00+02:00"
+
+
+def test_hour_24_is_refused_wherever_it_is_written() -> None:
+    # Hour 24 is the next midnight for one version of Python and an error
+    # for another. It was refused only at the very start of a time of day:
+    # behind a "T", and in the time a run ends at, the version decided.
+    for at in ("T24:00", "T2400", "2400"):
+        with pytest.raises(ValueError, match='written "HH:MM"'):
+            timer_spec(at=at, every=None, tz="UTC", what="@timer")
+    for until in (
+        "2027-01-31T24:00:00+01:00",
+        "2027-01-31 24:00:00+01:00",
+        "2027-01-31T24+01:00",
+        # Any one character may stand between the date and the time.
+        "2027-01-31_24:00+01:00",
+        "20270131T2400+0100",
+    ):
+        with pytest.raises(ValueError, match="--until takes a duration"):
+            parse_until(until)
+    # A 24 that is not the hour is no reason to refuse: a duration, the day
+    # of the month, the minutes, the seconds, the zone.
+    assert parse_until("24h") == timedelta(hours=24)
+    for until in (
+        "2026-12-24T10:00+01:00",
+        "2026-12-24T00:24:24+00:24",
+        "2024-12-24 23:24:24Z",
+        # A date with no hyphens, and 24 for the minutes two places further
+        # on than the hour of a date that has them.
+        "20270131T1224Z",
+        "20270131T002400+01:00",
+        "2027-W05-1T00:24+01:00",
+    ):
+        try:
+            lawful = datetime.fromisoformat(until.replace("Z", "+00:00"))
+        except ValueError:
+            # A form this version of Python does not read at all.
+            continue
+        assert parse_until(until) == lawful, until
+
+
+def test_a_nested_timer_that_is_late_keeps_its_turn_among_counted_ticks(tmp_path: Path) -> None:
+    # `activations` counts the ticks of the whole run, in the order of their
+    # tags. On the wall clock with one worker, held by a long firing, the
+    # workflow that holds the slow timer cannot be asked, and its ticks are
+    # late, while the fast timer at the top gets its own on time. No test
+    # held, on that clock, that the fast one waits its turn: if it does not,
+    # it takes all ten.
+    @timer(every=seconds(0.02))
+    class Fast:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    Busy, beat, Seen = _busy_once(0.3, []), _beat_every(0.08), _pass()
+
+    @workflow(outputs={"F": Any, "S": Any})
+    def flow() -> None:
+        Busy()
+        f = Fast()
+        s = beat()
+        a = Seen()
+        b = Seen()
+        connect(f.Tick, a.In)
+        connect(s.Out, b.In)
+        connect(a.Out, "F")
+        connect(b.Out, "S")
+
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", activations=10, max_workers=1)
+
+    # Eight fast ticks and two slow ones are the first ten in time.
+    assert outputs == {"F": list(range(8)), "S": [0, 1]}
+
+
+@pytest.mark.parametrize("turn", ["during", "after"])
+def test_a_tick_that_waits_for_its_turn_is_not_held_behind_a_long_firing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: str
+) -> None:
+    # With `activations` the ticks of the run go in the order of their tags,
+    # and of the workflow for two at one tag. A timer at the top and one in a
+    # nested workflow tick together here, the top one first: the nested
+    # workflow finds its tick due and not its to give yet. Nothing tells it
+    # when the top gives its own (that tick goes to an output of the run),
+    # and its scheduler waits beside a firing of two seconds. A scheduler
+    # with firings in flight reads its own timers again after its pass, for
+    # either of two moments of the top's tick, each held here in turn:
+    # - *during* the pass, after the nested workflow found its tick waiting
+    #   and before it read its timers again: the tick is due, and its to
+    #   give now, so the scheduler looks again at once;
+    # - *after* the pass, once that reading found the tick waiting still: a
+    #   tick that is due and not its turn has it look again 10 ms later.
+    # Without the reading it waited for what it knew of when its pass began,
+    # and the tick was given when the long firing ended. The patience of that
+    # wait is raised to a minute, so that nothing else looks again in time.
+    monkeypatch.setattr(runner, "_IN_FLIGHT_PATIENCE", 60.0)
+    ended: list[Any] = []
+    given: list[list[Any]] = []
+    not_given: list[str] = []
+    # The top may give its tick; the top has given it.
+    may_give = threading.Event()
+    top_gave = threading.Event()
+    step_timer = runner._step_timer
+    tick_to_give = runner._tick_to_give
+
+    def first_due(actor: Any, plan: Any, name: str) -> bool:
+        tag = runner._timer_next(plan, actor)
+        index = int(getattr(actor.instance, "_wfpy_timer_index", 0))
+        return actor.name == name and index == 0 and tag is not None and plan.clock.due(tag)
+
+    def giving(actor: Any, plan: Any) -> bool:
+        if first_due(actor, plan, "f") and not may_give.wait(timeout=1.5):
+            not_given.append("the nested workflow never found its tick waiting")
+        nested = first_due(actor, plan, "s")
+        fired = step_timer(actor, plan)
+        if actor.name == "f" and fired:
+            top_gave.set()
+        if nested and fired:
+            # What had ended when the nested tick was given.
+            given.append(list(ended))
+        elif nested and turn == "during":
+            may_give.set()
+        return fired
+
+    def reading(plan: Any, actor: Any) -> Any:
+        # Only the reading of a scheduler with firings in flight, made in
+        # `execute_plan` itself, and not that of `_step_timer` nor of the
+        # checks of what is ready.
+        again = sys._getframe(1).f_code.co_name == "execute_plan"
+        if not (again and first_due(actor, plan, "s")):
+            return tick_to_give(plan, actor)
+        if turn == "during" and not top_gave.wait(timeout=1.5):
+            not_given.append("the top never gave its tick")
+        tag = tick_to_give(plan, actor)
+        if turn == "after" and tag is None:
+            may_give.set()
+        return tag
+
+    monkeypatch.setattr(runner, "_step_timer", giving)
+    monkeypatch.setattr(runner, "_tick_to_give", reading)
+
+    @timer(every=seconds(0.1))
+    class Top:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @timer(every=seconds(0.1))
+    class Nested:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    Busy = _busy_once(2.0, ended)
+
+    @workflow(outputs={"Ticks": Any, "Busy": Any})
+    def inner() -> None:
+        s = Nested()
+        z = Busy()
+        connect(s.Tick, "Ticks")
+        connect(z.Out, "Busy")
+
+    @workflow(outputs={"F": Any, "S": Any, "Busy": Any})
+    def flow() -> None:
+        f = Top()
+        n = inner()
+        connect(f.Tick, "F")
+        connect(n.Ticks, "S")
+        connect(n.Busy, "Busy")
+
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", activations=2, max_workers=4)
+
+    assert not_given == []
+    assert [tick.index for tick in outputs["F"]] == [0]
+    assert [tick.index for tick in outputs["S"]] == [0]
+    # Given at 0.1 s, while the long firing still ran (until 2 s).
+    assert given == [[]]
+
+
+def test_a_workflow_that_holds_a_long_delay_is_not_taken_for_a_loop(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # The clock of a nested workflow is the latest clock of the actors in
+    # it. One of them here has a delay of an hour, so that clock stands an
+    # hour ahead while the workflow goes on firing, once for every tick it
+    # handles, and the run is never quiet between two ticks (the stage after
+    # it takes longer than the period): many firings of one actor at one tag
+    # with no wait between them, and no cycle. A nested workflow is not
+    # counted in the limit of steps on the wall clock; a cycle through it
+    # goes through an actor that is.
+    monkeypatch.setattr(runner, "MAX_STEPS", 15)
+
+    @timer(every=seconds(0.02))
+    class Fast:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @task
+    class Note:
+        class Ports:
+            In = Port[Tick](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, tick: Tick) -> int:
+            return tick.index
+
+    @task
+    class Stage:
+        class Ports:
+            In = Port[int](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, index: int) -> int:
+            time.sleep(0.03)
+            return index
+
+    @task
+    class Daily:
+        class Ports:
+            In = Port[Tick](direction="in")
+
+        @action(consumes={"In": 1}, delay=hours(1))
+        def go(self, tick: Tick) -> None:
+            return None
+
+    @workflow(outputs={"Out": Any})
+    def child() -> None:
+        t = Fast()
+        n = Note()
+        d = Daily()
+        connect(t.Tick, n.In)
+        connect(n.Out, "Out")
+        connect(t.Tick, d.In)
+
+    @workflow(outputs={"Out": Any})
+    def flow() -> None:
+        c = child()
+        s = Stage()
+        connect(c.Out, s.In)
+        connect(s.Out, "Out")
+
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", until=seconds(1), max_workers=4)
+
+    # A tick every 20 ms and a stage of 30 ms for a second: some thirty go
+    # through, twice the limit of 15.
+    assert len(outputs["Out"]) > 20
+
+
+def test_a_run_taken_up_again_at_a_step_keeps_its_end(tmp_path: Path) -> None:
+    # As `test_until_ends_a_run_that_declares_no_time`, then the same run
+    # taken up again at one of its steps. It is not given `until` again: it
+    # reads it in the journal's header, and it must be a timed run for that
+    # as the first one was, or it delivers what comes after its end.
+    code = (
+        "import sys, time; time.sleep(0.15); open(sys.argv[1], 'w').write(open(sys.argv[2]).read())"
+    )
+
+    @tool(cmd=sys.executable, args=["-c", code, "{out.Out}", "{in.In}"])
+    class Sleeper:
+        class Ports:
+            In = Port[File](direction="in")
+            Out = Port[File](direction="out", ext=".txt")
+
+    request = tmp_path / "request.txt"
+    request.write_text("request")
+
+    @task
+    class Requests:
+        _n: int = 0
+
+        class Ports:
+            Out = Port[File](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: self._n < 3)
+        def emit(self) -> str:
+            self._n += 1
+            return str(request)
+
+    @workflow(outputs={"Out": File(ext=".txt")})
+    def flow() -> None:
+        q = Requests()
+        t = Sleeper()
+        connect(q.Out, t.In)
+        connect(t.Out, "Out")
+
+    for clock in ("logical", "wall"):
+        out = tmp_path / clock
+        wall_run(
+            flow, out_dir=str(out), run_id="r", until=seconds(0.25), clock=clock, max_workers=4
+        )
+        outputs = wall_run(
+            flow, out_dir=str(out), run_id="s", resume_from=str(out / "r"), at_step=1, max_workers=4
+        )
+
+        assert len(outputs["Out"] or []) <= 1, clock
+
+
+def test_a_tick_is_on_time_after_one_given_while_its_consumer_is_busy(tmp_path: Path) -> None:
+    # The wait while firings are in flight is bounded by what was still to
+    # come when the pass began. A pass that gives a tick read that tick as
+    # due, so the next one was in neither, and with the consumer busy (no
+    # event) the pass slept its tenth of a second: a timer of 20 ms gave six
+    # ticks in 0.6 s. The wait reads the next tick of the plan's timers
+    # again, after the pass gave its own.
+    @timer(every=seconds(0.02))
+    class Fast:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @task
+    class Slow:
+        class Ports:
+            In = Port[Tick](direction="in")
+
+        @action(consumes={"In": 1})
+        def go(self, tick: Tick) -> None:
+            if tick.index == 0:
+                time.sleep(0.6)
+
+    @workflow
+    def flow() -> None:
+        t = Fast()
+        s = Slow()
+        connect(t.Tick, s.In)
+
+    wall_run(flow, out_dir=str(tmp_path), run_id="r", until=seconds(0.9), max_workers=4)
+
+    header, entries = _journal(tmp_path / "r")
+    given = [(e["wall"] - header["start"]) / SECOND for e in entries if e["actor"] == "t"]
+    # Thirty ticks are due while the first firing sleeps; six were given.
+    assert len([at for at in given if at <= 0.6]) >= 20
+
+
+# ── The step limit in a branch, and beside what never lets the run wait ───
+
+
+def _cycle_in(control: str, delay: timedelta | None = None) -> Any:
+    """A workflow whose if (or whose loop) holds two tasks that feed each
+    other for ever, each lap taking *delay*."""
+
+    @task
+    class Start:
+        _done: bool = False
+
+        class Ports:
+            Out = Port[Any](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: not self._done)
+        def once(self) -> Any:
+            self._done = True
+            return ["go"]
+
+    @task
+    class Ping:
+        class Ports:
+            Kick = Port[Any](direction="in")
+            Back = Port[int](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"Kick": 1}, produces={"Out": 1})
+        def start(self, x: Any) -> int:
+            return 0
+
+        @action(consumes={"Back": 1}, produces={"Out": 1}, delay=delay)
+        def go(self, x: int) -> int:
+            return x + 1
+
+    Pong = _pass()
+
+    if control == "if":
+
+        @workflow
+        def flow() -> None:
+            s = Start()
+            branch = if_(None)
+            with branch.then:
+                a = Ping()
+                b = Pong()
+                connect(s.Out, a.Kick)
+                connect(a.Out, b.In)
+                connect(b.Out, a.Back)
+            connect(s.Out, branch.cond)
+
+        return flow
+
+    @workflow
+    def flow() -> None:
+        s = Start()
+        each = loop(None)
+        with each:
+            a = Ping()
+            b = Pong()
+            connect(each.item, a.Kick)
+            connect(a.Out, b.In)
+            connect(b.Out, a.Back)
+        connect(s.Out, each.iter)
+
+    return flow
+
+
+@pytest.mark.parametrize("control", ["if", "loop"])
+@pytest.mark.parametrize("time_of_run", ["none", "logical", "wall"])
+def test_a_cycle_inside_a_branch_or_a_body_meets_the_step_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: str, time_of_run: str
+) -> None:
+    # The limit of steps was not applied inside the branch of an if or the
+    # body of a loop: a cycle there ran for ever, with no error. In a run
+    # with no time and on the logical clock it is the count of the firings
+    # of one branch or one iteration (kept over the waits of that firing: on
+    # the logical clock each lap of a cycle with a delay is a wait). On the
+    # wall clock it is the count of one actor at one tag, as outside.
+    monkeypatch.setattr(runner, "MAX_STEPS", 200)
+    stop = threading.Event()
+    watchdog = threading.Timer(20, stop.set)
+    watchdog.start()
+    try:
+        if time_of_run == "none":
+            with pytest.raises(RuntimeError, match=r"steps inside \S+ — possible infinite loop"):
+                wall_run(
+                    _cycle_in(control), out_dir=str(tmp_path), run_id="r", max_workers=1, stop=stop
+                )
+        elif time_of_run == "logical":
+            with pytest.raises(RuntimeError, match=r"steps inside \S+ — possible infinite loop"):
+                run(
+                    _cycle_in(control, seconds(1)),
+                    out_dir=str(tmp_path),
+                    run_id="r",
+                    max_workers=1,
+                    stop=stop,
+                )
+        else:
+            with pytest.raises(RuntimeError, match="at one instant — possible infinite loop"):
+                wall_run(
+                    _cycle_in(control),
+                    out_dir=str(tmp_path),
+                    run_id="r",
+                    until=seconds(30),
+                    max_workers=1,
+                    stop=stop,
+                )
+    finally:
+        watchdog.cancel()
+
+
+def test_each_iteration_of_a_loop_has_its_own_count_of_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The count inside a body is of one iteration: five iterations of four
+    # firings each are twenty firings, under a limit of twelve.
+    monkeypatch.setattr(runner, "MAX_STEPS", 12)
+    Stage = _pass()
+
+    @task
+    class Items:
+        _done: bool = False
+
+        class Ports:
+            Out = Port[list](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: not self._done)
+        def emit(self) -> Any:
+            self._done = True
+            return [1, 2, 3, 4, 5]
+
+    @workflow(outputs={"Out": Any})
+    def flow() -> None:
+        items = Items()
+        each = loop(None)
+        with each:
+            a = Stage()
+            b = Stage()
+            c = Stage()
+            d = Stage()
+            connect(each.item, a.In)
+            connect(a.Out, b.In)
+            connect(b.Out, c.In)
+            connect(c.Out, d.In)
+            connect(d.Out, "Out")
+        connect(items.Out, each.iter)
+
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", max_workers=1)
+    assert outputs["Out"] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_work_a_timer_feeds_into_a_branch_is_not_taken_for_a_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    # No timer stands inside an if, so periodic work in a branch is fed from
+    # a timer outside. Two stages of 0.6 of the period each: when a tick
+    # comes, the one before it is still in the second stage, so the branch
+    # is under way from one tick to the next and its firing never ends. The
+    # count of that one firing grew over the whole run and ended it with
+    # "possible infinite loop" (the same two stages outside an if ran). It
+    # starts again at each tick, as the count of the plan does.
+    monkeypatch.setattr(runner, "MAX_STEPS", 40)
+    Stage = _pass(seconds(0.6))
+
+    @timer(every=seconds(1))
+    class Every:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @workflow(outputs={"Out": Any})
+    def flow() -> None:
+        t = Every()
+        branch = if_(None)
+        with branch.then:
+            a = Stage()
+            b = Stage()
+            connect(t.Tick, a.In)
+            connect(a.Out, b.In)
+            connect(b.Out, "Out")
+        connect(t.Tick, branch.cond)
+
+    # 150 ticks are 300 firings in the branch, under a limit of 40.
+    outputs = run(
+        flow, out_dir=str(tmp_path), run_id="r", until=seconds(150.5), max_workers=workers
+    )
+    assert len(outputs["Out"]) == 149
+
+
+def test_a_task_with_no_input_that_waits_for_the_outside_is_not_taken_for_a_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A task with no input fires at one tag, whenever its guard lets it: here
+    # each time something outside the run has put an item in a box. Beside a
+    # firing that takes a second, the run never waits, and the limit of
+    # steps counted every one of those firings: a run in good health met
+    # "possible infinite loop". Between two of them the task was asked and
+    # had nothing to fire, which no cycle has: the count starts again there.
+    monkeypatch.setattr(runner, "MAX_STEPS", 10)
+    box: list[int] = []
+    seen: list[Any] = []
+    Busy = _busy_once(1.0, seen)
+
+    @timer(every=seconds(0.005))
+    class Often:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @task
+    class Ticks:
+        class Ports:
+            In = Port[Tick](direction="in")
+
+        @action(consumes={"In": 1})
+        def go(self, tick: Tick) -> None:
+            return None
+
+    @task
+    class Poll:
+        class Ports:
+            Out = Port[int](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: bool(box))
+        def take(self) -> int:
+            seen.append("poll")
+            return box.pop()
+
+    @workflow(outputs={"Out": Any, "Done": Any})
+    def flow() -> None:
+        t = Often()
+        ticks = Ticks()
+        busy = Busy()
+        p = Poll()
+        connect(t.Tick, ticks.In)
+        connect(busy.Out, "Done")
+        connect(p.Out, "Out")
+
+    over = threading.Event()
+
+    def feed() -> None:
+        # One item at a time, some ticks after the box was seen empty: the
+        # task is asked in between (each tick is progress), and finds
+        # nothing.
+        count = 0
+        while not over.is_set():
+            if not box:
+                time.sleep(0.03)
+                box.append(count)
+                count += 1
+            time.sleep(0.001)
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+    try:
+        outputs = wall_run(
+            flow, out_dir=str(tmp_path), run_id="r", until=seconds(1.3), max_workers=4
+        )
+    finally:
+        over.set()
+        feeder.join()
+
+    # More firings than the limit while the long one was in flight, with no
+    # wait of the run between them.
+    assert seen.index("busy") > 2 * 10
+    assert outputs["Out"] == list(range(len(outputs["Out"])))
+
+
+def test_a_source_that_never_stops_still_meets_the_step_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What the rule above must not let through: a task with no input that
+    # always has something to fire is never asked in vain. The error names
+    # the task itself. The sink behind it is counted on its own and would
+    # meet the limit too, never before the task: it alone met it when the
+    # count of the task started again after each of its firings.
+    monkeypatch.setattr(runner, "MAX_STEPS", 100)
+
+    @task
+    class Flood:
+        class Ports:
+            Out = Port[int](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        def more(self) -> int:
+            return 1
+
+    Sink = _pass()
+
+    @workflow
+    def flow() -> None:
+        f = Flood()
+        s = Sink()
+        connect(f.Out, s.In)
+
+    began = time.perf_counter()
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape("at one instant — possible infinite loop. Last actor: f") + "$",
+    ):
+        wall_run(flow, out_dir=str(tmp_path), run_id="r", until=seconds(30), max_workers=4)
+    assert time.perf_counter() - began < 15
