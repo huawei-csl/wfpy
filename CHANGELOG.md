@@ -82,7 +82,10 @@ and Claude Code a turn as well.
     would end a run that lives for weeks. On the logical clock it counts
     those between two ticks, or two idle moments. On the wall clock it is on
     the firings of one actor at one tag, with no wait of the run between
-    them (a cycle with no delay).
+    them (a cycle with no delay). A task with no input fires at one tag
+    each time its turn comes: it is counted anew each time it was asked and
+    had nothing to fire, so that one which waits for something outside the
+    run is not taken for a loop.
   - A run that is given `until` is a timed run whatever its workflow
     declares, so `--until` bounds a loop of agents that declares no time.
   - `examples/18_time.py`: a timer, a delay and a latency, run on the
@@ -105,7 +108,9 @@ and Claude Code a turn as well.
     token on its way, the next tick of a timer, the clock and the smallest
     delay of an actor, the time a tool or an agent has run so far), and
     waits while an earlier token can still come. Nothing is declared for
-    it.
+    it. An actor upstream that fires and gives nothing (a filter that drops
+    its token) lets it go at the end of that firing, in whichever workflow
+    of the run it sits.
   - When nothing else in the run can fire at an instant, the earliest
     waiting choice goes, before the clock moves. A cycle with no delay is
     therefore not refused (the proposal's first draft refused it): of two
@@ -118,6 +123,44 @@ and Claude Code a turn as well.
     it.
   - `examples/19_timeout.py`, `examples/20_digest.py` and
     `examples/21_debounce.py`.
+- The shared context carries time, in a run that declares time (the same
+  proposal). The context is no token, and a value in it was read at once by
+  any firing, whatever the tags: one written by a firing that ends at 90 was
+  read by one that starts at 70. Three rules close that, and a workflow that
+  declares no time is not concerned.
+  - A write carries the end of the firing that makes it. A write whose time
+    has not come is held until then, as a token is: an action with
+    `delay=minutes(30)` that sets a path at 1:00 is read at 1:30, not
+    before. A write is held when the end of its firing is later than the
+    clock: that of an action with a `delay`, or of one whose start a reading
+    raised past the clock. A tool or an agent writes at once, at the time it
+    has taken so far. Held writes land in the order of their tags, and a
+    write made at once lands behind what is held for an earlier tag; a write
+    that comes with an earlier tag than its path already has is raised to
+    it, as a token put on a queue is, and its value replaces the one there.
+    The run waits for a held write as it does for a held token; one tagged
+    after `until` never lands, not even behind a write made at once past
+    `until`, and a verbose run reports it as a leftover.
+  - An action that declares an output and gives nothing, with no token
+    taken and no state of its schedule moved, did not fire, and its write is
+    made at once. The runtime's own log of the calls of a tool
+    (`tools.calls.<name>`) carries no time: it is the runtime's record of
+    what has run so far, in real time, and no value passed between firings.
+    An agent whose view shows it (the default view shows `tools.*`) may see
+    a call whose firing ends after its own start, and is not raised by it:
+    what it is shown depends on what has already run, as it did before and
+    as it does in a run with no time.
+  - A firing that reads a path (`ctx.get`) starts no earlier than the tag
+    that path was written at, and its tokens carry that. `ctx.view()` and
+    the request of an agent read all that the view shows. `ctx.tag` and
+    `ctx.time` are the start so far: they rise with such a reading.
+  - The version that a patch is checked against moves when the write is
+    made, held or not, and never when it lands. A firing that read the
+    context before a held write landed and writes after it is therefore not
+    refused; what it read is what the context held at its own time.
+  - The checkpoint keeps the tags and the held writes (`context.time`), and
+    so does the journal entry of a firing that wrote: a run resumed, or
+    replayed at a step, holds what was held.
 - Templates of the classes a node is made from. wfpy ships eleven agent
   templates in `wfpy/templates/agent/`: Blank agent, Summarizer, Classifier,
   Extractor, Writer, Critic, Code reviewer, Researcher, Checked generator,
@@ -175,6 +218,14 @@ and Claude Code a turn as well.
   its description ends with the root.
 
 ### Changed
+- The limit of steps holds inside the branch of an `if_()` and the body of
+  a `loop()`. It was not applied there, and a cycle with no delay in a
+  branch ran for ever with no error. It is the count of the firings of one
+  branch or one iteration (on the wall clock of a timed run, the count on
+  each actor that the rest of the run has), and on the logical clock it
+  starts again at each tick as the count of the run does: a branch or an
+  iteration of more than 100,000 firings with no tick between, which ran
+  to its end before, now ends the run with "possible infinite loop".
 - The firing journal (`run.wf-journal.jsonl`) is version 2. Its header says
   when the run started (`start`), and each firing its logical `start` and
   `end` and the wall clock when it began (`wall`), all in microseconds since

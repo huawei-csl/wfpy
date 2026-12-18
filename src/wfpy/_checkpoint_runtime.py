@@ -545,12 +545,17 @@ def write_checkpoint(
     """
     problems: list[str] = []
     state = capture(plan, problems)
-    context = {
-        "store": _safe(plan.context_store, problems),
-        "journal": _safe(plan.context_journal, problems),
-        "version": plan.context_version,
-        "commitSeq": plan.context_commit_seq,
-    }
+    # Nothing is in flight here; the lock is the rule of every reading of
+    # the context's time (`ContextTime`).
+    with plan._context_lock:
+        context = {
+            "store": _safe(plan.context_store, problems),
+            "journal": _safe(plan.context_journal, problems),
+            "version": plan.context_version,
+            "commitSeq": plan.context_commit_seq,
+            # The tag each path was written at, and the writes still held.
+            "time": _safe(plan.context_time.state(), problems),
+        }
     checkpoint: dict[str, Any] = {
         "version": VERSION,
         "epoch": getattr(plan, "epoch", None),
@@ -625,6 +630,9 @@ def restore_checkpoint(
         restore(plan, checkpoint["plan"])
         plan.context_store = decode(context.get("store")) or {}
         plan.context_journal = decode(context.get("journal")) or []
+        written = decode(context.get("time"))
+        with plan._context_lock:
+            plan.context_time.restore(written)
     except Exception as exc:
         # A class that moved or was renamed, or a pickled value its class no
         # longer reads: the checkpoint is fine, the code no longer fits it.

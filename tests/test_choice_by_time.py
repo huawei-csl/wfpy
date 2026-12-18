@@ -29,7 +29,9 @@ import wfpy.runner as runner
 from wfpy import (
     File,
     Port,
+    RunStopped,
     Tick,
+    _journal_runtime,
     action,
     agent,
     connect,
@@ -2645,3 +2647,486 @@ def test_the_last_counted_tick_is_said_to_the_actors_that_choose(tmp_path: Path)
 
     assert not runner._step_timer(timer_actor, plan)
     assert plan._scheduler_choices_seq == 1
+
+
+def test_the_last_counted_tick_given_again_is_said_too(tmp_path: Path) -> None:
+    # A replay gives the ticks of the run it replays from the journal, and
+    # each counts against `activations` as it did. The one that spends the
+    # count ends the ticks of every timer as the live one does, and it was
+    # not said: an actor that chooses in another plan waited with what it
+    # had read until something else in its plan moved.
+    Chooser = _chooser([])
+
+    @workflow(inputs={"B": Any}, outputs={"Out": str})
+    def flow() -> None:
+        t = Hourly()
+        c = Chooser()
+        connect(t.Tick, c.A)
+        connect("B", c.B)
+        connect(c.Out, "Out")
+
+    run(flow, inputs={"B": "y"}, out_dir=str(tmp_path), run_id="r", activations=2)
+    header, entries = _journal(tmp_path / "r")
+    ticks = [entry for entry in entries if entry["actor"] == "t"]
+    assert len(ticks) == 2
+
+    # The plan of a replay: the start of the run it replays, and a clock
+    # that has passed its two ticks.
+    plan = _plan(flow)
+    plan.epoch = header["start"]
+    plan.clock.logical = plan.epoch + 3 * 3600 * SECOND
+    plan.clock.activations = 2
+    runner._check_timers(plan)
+    plan.journal = _journal_runtime.Journal(tmp_path / "again.jsonl")
+    try:
+        plan.journal.load_replay(ticks)
+        timer_actor = next(a for a in plan.actors if a.name == "t")
+
+        assert runner._step_actor(timer_actor, plan, tmp_path, False)
+        assert timer_actor.replayed
+        assert plan.clock.activations == 1
+        assert plan._scheduler_choices_seq == 0
+
+        assert runner._step_actor(timer_actor, plan, tmp_path, False)
+        assert timer_actor.replayed
+        assert plan.clock.activations == 0
+        assert plan._scheduler_choices_seq == 1
+    finally:
+        plan.journal.close()
+
+
+def test_the_end_of_a_firing_that_a_choice_read_is_said(tmp_path: Path) -> None:
+    # An actor that chooses reads what another can still give it, and waits.
+    # That actor then fires and gives nothing (a filter that drops its
+    # token): what was read is no longer so, and no token says it. In the
+    # same plan the firing is progress. In another plan nothing was said,
+    # and the choice waited until a firing in flight beside it ended. The
+    # actor that was read is marked, and the end of its firing is said.
+    @task
+    class Drop:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: Any) -> None:
+            return None
+
+    order: list[Any] = []
+    Chooser = _chooser(order)
+
+    @workflow(inputs={"A": Any, "B": Any}, outputs={"Out": str})
+    def flow() -> None:
+        d = Drop()
+        c = Chooser()
+        connect("A", d.In)
+        connect(d.Out, c.A)
+        connect("B", c.B)
+        connect(c.Out, "Out")
+
+    plan = _plan(flow)
+    plan.clock.logical = plan.epoch + 60 * SECOND
+    plan.work_dir = str(tmp_path)
+    _put(plan, "A", "x", 10 * SECOND)
+    _put(plan, "B", "y", 10 * SECOND)
+    drop = next(a for a in plan.actors if a.name == "d")
+    chooser = next(a for a in plan.actors if a.name == "c")
+
+    # A tie at 10 s that `a` wins, and its token can still come: it waits.
+    assert not drop.watched
+    assert not runner._step_actor(chooser, plan, tmp_path, False)
+    assert chooser.choice is not None
+    assert drop.watched
+
+    said = plan._scheduler_choices_seq
+    assert runner._step_actor(drop, plan, tmp_path, False)
+    assert plan._scheduler_choices_seq == said + 1
+    assert not drop.watched
+
+    # Said once: a firing nothing read says nothing.
+    _put(plan, "A", "x", 20 * SECOND)
+    assert runner._step_actor(drop, plan, tmp_path, False)
+    assert plan._scheduler_choices_seq == said + 1
+
+    assert runner._step_actor(chooser, plan, tmp_path, False)
+    assert [name for name, _value, _tag in order] == ["b"]
+
+
+@pytest.mark.parametrize("nested", ["the filter", "the choice"])
+def test_a_token_dropped_in_another_workflow_lets_the_choice_go(
+    tmp_path: Path, nested: str
+) -> None:
+    # The same on the wall clock, with the filter and the actor that chooses
+    # in two workflows, and a long firing in flight beside the actor: `b`
+    # fired when that firing ended, a second and a half late.
+    fired: dict[str, float] = {}
+
+    @timer(every=seconds(0.3))
+    class Every:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @task
+    class Drop:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: Any) -> None:
+            time.sleep(0.1)
+            return None
+
+    @task
+    class Busy:
+        class Ports:
+            In = Port[Tick](direction="in")
+
+        @action(consumes={"In": 1})
+        def go(self, tick: Tick) -> None:
+            if tick.index == 0:
+                time.sleep(1.5)
+                fired["busy"] = time.monotonic()
+
+    @task
+    class Chooser:
+        class Ports:
+            A = Port[Any](direction="in")
+            B = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"A": 1}, produces={"Out": 1})
+        def a(self, x: Any) -> str:
+            return "a"
+
+        @action(consumes={"B": 1}, produces={"Out": 1})
+        def b(self, x: Any) -> str:
+            fired["b"] = time.monotonic()
+            return "b"
+
+    if nested == "the filter":
+
+        @workflow(outputs={"A": Any})
+        def inner() -> None:
+            t = Every()
+            d = Drop()
+            busy = Busy()
+            connect(t.Tick, d.In)
+            connect(t.Tick, busy.In)
+            connect(d.Out, "A")
+
+        @workflow(outputs={"Out": Any})
+        def flow() -> None:
+            t = Every()
+            w = inner()
+            c = Chooser()
+            connect(w.A, c.A)
+            connect(t.Tick, c.B)
+            connect(c.Out, "Out")
+
+    else:
+
+        @workflow(inputs={"A": Any}, outputs={"Out": Any})
+        def inner() -> None:
+            t = Every()
+            busy = Busy()
+            c = Chooser()
+            connect("A", c.A)
+            connect(t.Tick, c.B)
+            connect(t.Tick, busy.In)
+            connect(c.Out, "Out")
+
+        @workflow(outputs={"Out": Any})
+        def flow() -> None:
+            t = Every()
+            d = Drop()
+            w = inner()
+            connect(t.Tick, d.In)
+            connect(d.Out, w.A)
+            connect(w.Out, "Out")
+
+    # One tick of each timer, both at 0.3 s: a tie that `a` wins while the
+    # token of the filter can still come.
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", activations=2, max_workers=4)
+
+    assert outputs["Out"] == ["b"]
+    # `b` fires as the filter ends, at about 0.4 s; the long firing beside
+    # the actor ends at 1.8 s.
+    assert fired["busy"] - fired["b"] > 0.7
+
+
+# ── What no review had covered: a replay under a count, a stop, a nested tick ──
+
+
+def _ticks_and_a_chain(order: list[Any]) -> Any:
+    """Two timers into the two ports of an actor that chooses, one of them
+    through a task that takes three minutes."""
+    Chooser = _chooser(order)
+
+    @timer(every=minutes(5))
+    class Five:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @timer(every=minutes(7))
+    class Seven:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @task
+    class Slow:
+        class Ports:
+            In = Port[Tick](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1}, delay=minutes(3))
+        def go(self, tick: Tick) -> int:
+            return tick.index
+
+    @task
+    class Index:
+        class Ports:
+            In = Port[Tick](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, tick: Tick) -> int:
+            return tick.index
+
+    @workflow(outputs={"Out": str})
+    def flow() -> None:
+        five = Five()
+        seven = Seven()
+        slow = Slow()
+        index = Index()
+        c = Chooser()
+        connect(five.Tick, slow.In)
+        connect(seven.Tick, index.In)
+        connect(slow.Out, c.A)
+        connect(index.Out, c.B)
+        connect(c.Out, "Out")
+
+    return flow
+
+
+@pytest.mark.parametrize("workers", WORKERS)
+def test_a_run_bounded_by_a_count_of_ticks_is_replayed_as_it_chose(
+    tmp_path: Path, workers: int
+) -> None:
+    # A replay of a run with `activations`: a tick given again counts
+    # against the count as it did, the last one ends the ticks of every
+    # timer as it did, and the actor that chooses meets the same tokens
+    # with the same tags, at whichever step the replay hands over.
+    order: list[Any] = []
+    flow = _ticks_and_a_chain(order)
+    expected = run(flow, out_dir=str(tmp_path), run_id="r", activations=9, max_workers=workers)
+    # Ticks at 5, 7, 10, 14, 15, 20, 21, 25 and 28 minutes; `a` has those of
+    # the first timer three minutes later.
+    start = _journal(tmp_path / "r")[0]["start"]
+    went = [(name, value, (tag - start) // (60 * SECOND)) for name, value, tag in order]
+    assert went == [
+        ("b", 0, 7),
+        ("a", 0, 8),
+        ("a", 1, 13),
+        ("b", 1, 14),
+        ("a", 2, 18),
+        ("b", 2, 21),
+        ("a", 3, 23),
+        ("a", 4, 28),
+        ("b", 3, 28),
+    ]
+    assert expected["Out"] == [name for name, _value, _minute in went]
+
+    # Taken up again at one step in three (each replay builds the graph of
+    # this file again, which is most of what a run here costs), the first
+    # and the last among them.
+    trace = json.loads((tmp_path / "r" / "run.wf-queues.json").read_text())
+    last = len(trace["steps"])
+    for step in sorted({*range(0, last + 1, 3), last}):
+        del order[:]
+        again = run(
+            flow,
+            out_dir=str(tmp_path),
+            run_id=f"at{step}",
+            resume_from=str(tmp_path / "r"),
+            at_step=step,
+            max_workers=workers,
+        )
+        assert again == expected, step
+        # What the replay left to fire live chose as the first run did.
+        live = [(name, value, (tag - start) // (60 * SECOND)) for name, value, tag in order]
+        assert live == went[len(went) - len(live) :], step
+
+
+def test_a_run_stopped_while_a_choice_waits_is_resumed_to_the_same_choice(
+    tmp_path: Path,
+) -> None:
+    # Two workers, both held for a second by actors that have nothing to do
+    # with the request. The limit (0.8 s) is released before the tool has
+    # started; the tool then runs for 1.2 s, and the reviewer waits for what
+    # it can still give, until the time it has run passes the limit (1.8 s).
+    # The run is asked to stop at 1.4 s, while the reviewer waits. The tool
+    # ends, as a firing in flight does in a run that stops, and nothing new
+    # starts: the reviewer is left with its limit and with the answer, and
+    # has chosen nothing. What it waited with is not in the checkpoint. The
+    # resumed run chooses by the tags, as the run that was never stopped
+    # did: the limit, then the answer that came late.
+    def build(log: list[Any], stop: threading.Event | None = None) -> Any:
+        Sleeper, Review = _sleeper(1.2), _tool_review(log, first="limit")
+
+        @task
+        class Unrelated:
+            _done: bool = False
+
+            class Ports:
+                Out = Port[int](direction="out")
+
+            @action(consumes={}, produces={"Out": 1})
+            @guard(lambda self: not self._done)
+            def work(self) -> int:
+                self._done = True
+                time.sleep(1.0)
+                if stop is not None:
+                    # Counted from the run itself, whatever it took to start.
+                    threading.Timer(0.4, stop.set).start()
+                return 1
+
+        @workflow(inputs={"In": File(ext=".txt")}, outputs={"Out": str, "Other": int})
+        def flow() -> None:
+            u = Unrelated()
+            v = Unrelated()
+            r = Review()
+            t = Sleeper()
+            connect("In", t.In)
+            connect("In", r.Late, after=seconds(0.8))
+            connect(t.Out, r.Answer)
+            connect(r.Out, "Out")
+            connect(u.Out, "Other")
+            connect(v.Out, "Other")
+
+        return flow
+
+    whole: list[Any] = []
+    outputs = wall_run(
+        build(whole),
+        inputs={"In": _payload(tmp_path)},
+        out_dir=str(tmp_path),
+        run_id="whole",
+        max_workers=2,
+    )
+    assert outputs["Out"] == ["late"]
+    assert [what for what, _tag, _at in whole] == ["limit", "answer"]
+    # The limit went while the tool still ran.
+    assert whole[1][2] - whole[0][2] > 0.15
+
+    log: list[Any] = []
+    stop = threading.Event()
+    flow = build(log, stop)
+    with pytest.raises(RunStopped):
+        wall_run(
+            flow,
+            inputs={"In": _payload(tmp_path)},
+            out_dir=str(tmp_path),
+            run_id="first",
+            max_workers=2,
+            stop=stop,
+        )
+    # Nothing was chosen, and both tokens are on the reviewer's ports.
+    assert log == []
+    checkpoint = json.loads((tmp_path / "first" / "run.wf-checkpoint.json").read_text())
+    waiting = {q["id"].split("-->")[-1]: len(q["tokens"]) for q in checkpoint["plan"]["queues"]}
+    assert (waiting["t.In"], waiting["r.Late"], waiting["r.Answer"]) == (0, 1, 1)
+
+    outputs = wall_run(
+        flow,
+        out_dir=str(tmp_path),
+        run_id="second",
+        resume_from=str(tmp_path / "first"),
+        max_workers=2,
+    )
+    assert outputs["Out"] == ["late"]
+    assert [what for what, _tag, _at in log] == ["limit", "answer"]
+    # The tags are those of the run that was never stopped, each counted
+    # from its own request: the limit at 0.8 s, the answer when the tool
+    # had run.
+    for (_what, tag, _at), (_same, other, _then) in zip(
+        _since_request(tmp_path / "first", log), _since_request(tmp_path / "whole", whole)
+    ):
+        assert abs(tag - other) < 0.3
+
+
+def _since_request(run_dir: Path, log: list[Any]) -> list[tuple[str, float, float]]:
+    """Each firing of the reviewer with its tag, in seconds since the start
+    of the run that took the request."""
+    start = _journal(run_dir)[0]["start"]
+    return [(what, (tag - start) / SECOND, at) for what, tag, at in log]
+
+
+@pytest.mark.parametrize("workers", WORKERS)
+@pytest.mark.parametrize("nested", ["the last tick", "the choice"])
+def test_the_last_counted_tick_of_another_workflow_lets_a_choice_go_on_the_logical_clock(
+    tmp_path: Path, workers: int, nested: str
+) -> None:
+    # The tie of `test_a_token_dropped_in_another_workflow_lets_the_choice_go`
+    # on the logical clock, where no time passes by itself: the last tick of
+    # the run is given in one workflow, the actor that waited for it is in
+    # another, and `b` goes once nothing more can come on A.
+    order: list[Any] = []
+    Chooser = _chooser(order)
+
+    @timer(every=minutes(5))
+    class Every:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @task
+    class Drop:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: Any) -> None:
+            return None
+
+    if nested == "the last tick":
+
+        @workflow(outputs={"A": Any})
+        def inner() -> None:
+            t = Every()
+            d = Drop()
+            connect(t.Tick, d.In)
+            connect(d.Out, "A")
+
+        @workflow(outputs={"Out": Any})
+        def flow() -> None:
+            t = Every()
+            w = inner()
+            c = Chooser()
+            connect(w.A, c.A)
+            connect(t.Tick, c.B)
+            connect(c.Out, "Out")
+
+    else:
+
+        @workflow(inputs={"A": Any}, outputs={"Out": Any})
+        def inner() -> None:
+            t = Every()
+            c = Chooser()
+            connect("A", c.A)
+            connect(t.Tick, c.B)
+            connect(c.Out, "Out")
+
+        @workflow(outputs={"Out": Any})
+        def flow() -> None:
+            t = Every()
+            d = Drop()
+            w = inner()
+            connect(t.Tick, d.In)
+            connect(d.Out, w.A)
+            connect(w.Out, "Out")
+
+    outputs = run(flow, out_dir=str(tmp_path), run_id="r", activations=2, max_workers=workers)
+    assert outputs["Out"] == ["b"]
+    start = _journal(tmp_path / "r")[0]["start"]
+    assert [(name, (tag - start) // (60 * SECOND)) for name, _value, tag in order] == [("b", 5)]

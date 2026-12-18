@@ -2741,3 +2741,303 @@ def test_a_tick_is_on_time_after_one_given_while_its_consumer_is_busy(tmp_path: 
     given = [(e["wall"] - header["start"]) / SECOND for e in entries if e["actor"] == "t"]
     # Thirty ticks are due while the first firing sleeps; six were given.
     assert len([at for at in given if at <= 0.6]) >= 20
+
+
+# ── The step limit in a branch, and beside what never lets the run wait ───
+
+
+def _cycle_in(control: str, delay: timedelta | None = None) -> Any:
+    """A workflow whose if (or whose loop) holds two tasks that feed each
+    other for ever, each lap taking *delay*."""
+
+    @task
+    class Start:
+        _done: bool = False
+
+        class Ports:
+            Out = Port[Any](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: not self._done)
+        def once(self) -> Any:
+            self._done = True
+            return ["go"]
+
+    @task
+    class Ping:
+        class Ports:
+            Kick = Port[Any](direction="in")
+            Back = Port[int](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"Kick": 1}, produces={"Out": 1})
+        def start(self, x: Any) -> int:
+            return 0
+
+        @action(consumes={"Back": 1}, produces={"Out": 1}, delay=delay)
+        def go(self, x: int) -> int:
+            return x + 1
+
+    Pong = _pass()
+
+    if control == "if":
+
+        @workflow
+        def flow() -> None:
+            s = Start()
+            branch = if_(None)
+            with branch.then:
+                a = Ping()
+                b = Pong()
+                connect(s.Out, a.Kick)
+                connect(a.Out, b.In)
+                connect(b.Out, a.Back)
+            connect(s.Out, branch.cond)
+
+        return flow
+
+    @workflow
+    def flow() -> None:
+        s = Start()
+        each = loop(None)
+        with each:
+            a = Ping()
+            b = Pong()
+            connect(each.item, a.Kick)
+            connect(a.Out, b.In)
+            connect(b.Out, a.Back)
+        connect(s.Out, each.iter)
+
+    return flow
+
+
+@pytest.mark.parametrize("control", ["if", "loop"])
+@pytest.mark.parametrize("time_of_run", ["none", "logical", "wall"])
+def test_a_cycle_inside_a_branch_or_a_body_meets_the_step_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: str, time_of_run: str
+) -> None:
+    # The limit of steps was not applied inside the branch of an if or the
+    # body of a loop: a cycle there ran for ever, with no error. In a run
+    # with no time and on the logical clock it is the count of the firings
+    # of one branch or one iteration (kept over the waits of that firing: on
+    # the logical clock each lap of a cycle with a delay is a wait). On the
+    # wall clock it is the count of one actor at one tag, as outside.
+    monkeypatch.setattr(runner, "MAX_STEPS", 200)
+    stop = threading.Event()
+    watchdog = threading.Timer(20, stop.set)
+    watchdog.start()
+    try:
+        if time_of_run == "none":
+            with pytest.raises(RuntimeError, match=r"steps inside \S+ — possible infinite loop"):
+                wall_run(
+                    _cycle_in(control), out_dir=str(tmp_path), run_id="r", max_workers=1, stop=stop
+                )
+        elif time_of_run == "logical":
+            with pytest.raises(RuntimeError, match=r"steps inside \S+ — possible infinite loop"):
+                run(
+                    _cycle_in(control, seconds(1)),
+                    out_dir=str(tmp_path),
+                    run_id="r",
+                    max_workers=1,
+                    stop=stop,
+                )
+        else:
+            with pytest.raises(RuntimeError, match="at one instant — possible infinite loop"):
+                wall_run(
+                    _cycle_in(control),
+                    out_dir=str(tmp_path),
+                    run_id="r",
+                    until=seconds(30),
+                    max_workers=1,
+                    stop=stop,
+                )
+    finally:
+        watchdog.cancel()
+
+
+def test_each_iteration_of_a_loop_has_its_own_count_of_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The count inside a body is of one iteration: five iterations of four
+    # firings each are twenty firings, under a limit of twelve.
+    monkeypatch.setattr(runner, "MAX_STEPS", 12)
+    Stage = _pass()
+
+    @task
+    class Items:
+        _done: bool = False
+
+        class Ports:
+            Out = Port[list](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: not self._done)
+        def emit(self) -> Any:
+            self._done = True
+            return [1, 2, 3, 4, 5]
+
+    @workflow(outputs={"Out": Any})
+    def flow() -> None:
+        items = Items()
+        each = loop(None)
+        with each:
+            a = Stage()
+            b = Stage()
+            c = Stage()
+            d = Stage()
+            connect(each.item, a.In)
+            connect(a.Out, b.In)
+            connect(b.Out, c.In)
+            connect(c.Out, d.In)
+            connect(d.Out, "Out")
+        connect(items.Out, each.iter)
+
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", max_workers=1)
+    assert outputs["Out"] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_work_a_timer_feeds_into_a_branch_is_not_taken_for_a_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    # No timer stands inside an if, so periodic work in a branch is fed from
+    # a timer outside. Two stages of 0.6 of the period each: when a tick
+    # comes, the one before it is still in the second stage, so the branch
+    # is under way from one tick to the next and its firing never ends. The
+    # count of that one firing grew over the whole run and ended it with
+    # "possible infinite loop" (the same two stages outside an if ran). It
+    # starts again at each tick, as the count of the plan does.
+    monkeypatch.setattr(runner, "MAX_STEPS", 40)
+    Stage = _pass(seconds(0.6))
+
+    @timer(every=seconds(1))
+    class Every:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @workflow(outputs={"Out": Any})
+    def flow() -> None:
+        t = Every()
+        branch = if_(None)
+        with branch.then:
+            a = Stage()
+            b = Stage()
+            connect(t.Tick, a.In)
+            connect(a.Out, b.In)
+            connect(b.Out, "Out")
+        connect(t.Tick, branch.cond)
+
+    # 150 ticks are 300 firings in the branch, under a limit of 40.
+    outputs = run(
+        flow, out_dir=str(tmp_path), run_id="r", until=seconds(150.5), max_workers=workers
+    )
+    assert len(outputs["Out"]) == 149
+
+
+def test_a_task_with_no_input_that_waits_for_the_outside_is_not_taken_for_a_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A task with no input fires at one tag, whenever its guard lets it: here
+    # each time something outside the run has put an item in a box. Beside a
+    # firing that takes a second, the run never waits, and the limit of
+    # steps counted every one of those firings: a run in good health met
+    # "possible infinite loop". Between two of them the task was asked and
+    # had nothing to fire, which no cycle has: the count starts again there.
+    monkeypatch.setattr(runner, "MAX_STEPS", 10)
+    box: list[int] = []
+    seen: list[Any] = []
+    Busy = _busy_once(1.0, seen)
+
+    @timer(every=seconds(0.005))
+    class Often:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @task
+    class Ticks:
+        class Ports:
+            In = Port[Tick](direction="in")
+
+        @action(consumes={"In": 1})
+        def go(self, tick: Tick) -> None:
+            return None
+
+    @task
+    class Poll:
+        class Ports:
+            Out = Port[int](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: bool(box))
+        def take(self) -> int:
+            seen.append("poll")
+            return box.pop()
+
+    @workflow(outputs={"Out": Any, "Done": Any})
+    def flow() -> None:
+        t = Often()
+        ticks = Ticks()
+        busy = Busy()
+        p = Poll()
+        connect(t.Tick, ticks.In)
+        connect(busy.Out, "Done")
+        connect(p.Out, "Out")
+
+    over = threading.Event()
+
+    def feed() -> None:
+        # One item at a time, some ticks after the box was seen empty: the
+        # task is asked in between (each tick is progress), and finds
+        # nothing.
+        count = 0
+        while not over.is_set():
+            if not box:
+                time.sleep(0.03)
+                box.append(count)
+                count += 1
+            time.sleep(0.001)
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+    try:
+        outputs = wall_run(
+            flow, out_dir=str(tmp_path), run_id="r", until=seconds(1.3), max_workers=4
+        )
+    finally:
+        over.set()
+        feeder.join()
+
+    # More firings than the limit while the long one was in flight, with no
+    # wait of the run between them.
+    assert seen.index("busy") > 2 * 10
+    assert outputs["Out"] == list(range(len(outputs["Out"])))
+
+
+def test_a_source_that_never_stops_still_meets_the_step_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What the rule above must not let through: a task with no input that
+    # always has something to fire is never asked in vain.
+    monkeypatch.setattr(runner, "MAX_STEPS", 100)
+
+    @task
+    class Flood:
+        class Ports:
+            Out = Port[int](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        def more(self) -> int:
+            return 1
+
+    Sink = _pass()
+
+    @workflow
+    def flow() -> None:
+        f = Flood()
+        s = Sink()
+        connect(f.Out, s.In)
+
+    began = time.perf_counter()
+    with pytest.raises(RuntimeError, match="at one instant — possible infinite loop"):
+        wall_run(flow, out_dir=str(tmp_path), run_id="r", until=seconds(30), max_workers=4)
+    assert time.perf_counter() - began < 15

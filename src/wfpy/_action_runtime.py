@@ -186,18 +186,40 @@ def _run_action(
     finally:
         _active_wf_config.reset(_wf_token)
 
-    patch = ctx_facade.context_patch()
-    if patch is not None:
-        _apply_context_patch(plan, actor, policy, patch, source="internal-action")
+    effective_produces = adef.produces
+    if effective_produces is None:
+        effective_produces = {
+            port_name: 1
+            for port_name, pd in actor.meta.output_ports.items()
+            if pd.direction in ("out",)
+            or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
+        }
 
     schedule = actor.meta.schedule
+    next_state = None
     schedule_state_changed = False
     if schedule is not None:
         current_state = getattr(actor.instance, "_wfpy_schedule_state", schedule.initial)
         next_state = schedule.by_state.get(current_state, {}).get(adef.name)
-        if next_state is not None:
-            setattr(actor.instance, "_wfpy_schedule_state", next_state)
-            schedule_state_changed = next_state != current_state
+        schedule_state_changed = next_state is not None and next_state != current_state
+
+    # If the action consumed input tokens or advanced schedule state, it already
+    # made observable progress even when it intentionally emits no output.
+    # Known here, before anything is written: an action that ran and gives
+    # nothing did not fire, and its write to the context waits for no firing.
+    fired = (
+        result is not None
+        or not bool(effective_produces)
+        or bool(consumed_values)
+        or schedule_state_changed
+    )
+
+    patch = ctx_facade.context_patch()
+    if patch is not None:
+        _apply_context_patch(plan, actor, policy, patch, source="internal-action", fires=fired)
+
+    if next_state is not None:
+        setattr(actor.instance, "_wfpy_schedule_state", next_state)
 
     def _is_within(base: Path, candidate: Path) -> bool:
         try:
@@ -282,15 +304,6 @@ def _run_action(
             )
         return str(target)
 
-    effective_produces = adef.produces
-    if effective_produces is None:
-        effective_produces = {
-            port_name: 1
-            for port_name, pd in actor.meta.output_ports.items()
-            if pd.direction in ("out",)
-            or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
-        }
-
     def _emit(port_name: str, value: Any, queues: list[Any], *, skip_none: bool = False) -> None:
         """Put one produced value on *queues*. A value returned in an ``At``
         is released at its time, or at the end of the firing when later."""
@@ -358,12 +371,4 @@ def _run_action(
                 for port_name in produces:
                     _emit(port_name, _timed(result), actor.out_queues.get(port_name, []))
 
-    # If the action consumed input tokens or advanced schedule state, it already
-    # made observable progress even when it intentionally emits no output.
-    fired = (
-        result is not None
-        or not bool(effective_produces)
-        or bool(consumed_values)
-        or schedule_state_changed
-    )
     return fired, result

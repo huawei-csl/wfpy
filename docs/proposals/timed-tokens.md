@@ -137,6 +137,59 @@ producer still runs, so the tag it carries cannot change afterwards. Every
 actor kind puts its tokens once it has its result; hence, the end is the
 duration of the work.
 
+**The shared context carries time too.** The context (`@context`) is no
+token: a firing reads and writes it beside the tokens it takes and puts. Left
+without time, a value written by a firing that ends at 90 was read by one that
+starts at 70, whichever of the two the workers ran first. Three rules close
+this, and they are those of a queue:
+
+- a write carries the end of its firing as its tag;
+- a write whose tag is later than the clock of the run is *held* until then,
+  as a token is: the value is not in the context before the firing that gives
+  it has ended (one tagged after `until` never lands, not even behind a write
+  made at once past `until`, and a verbose run reports it as it does a token
+  left on a queue);
+- a firing that reads a path starts no earlier than the tag that path was last
+  written at, as it does for a token it takes.
+
+The tag of a path never decreases (a write that carries an earlier one is
+raised to the last). A path stands for what is under it and for what holds it
+(`global.plan` for `global.plan.steps`), and an agent, which is given a view of
+the context with its request, has read every path that the view shows.
+
+A write is held when the end of its firing is later than the clock of the run:
+that of an action with a `delay`, or of one whose start a reading raised past
+the clock. A tool and an agent write at once, at the time they have taken so
+far; on the logical clock that time is later than the clock of the run until
+the firing has ended. The context takes its writes as follows:
+
+- held writes land in the order of their tags;
+- a write made at once lands behind what is held for an earlier tag, and never
+  behind what is held past `until`, which the clock does not reach;
+- a write that comes with an earlier tag than its path already has is raised
+  to it, as a token put on a queue is, and its value replaces the one there. A
+  write made after the clock has passed its tag is therefore not put back in
+  the order of the tags (see the limits below).
+
+Two writes are outside these rules, and each for a reason:
+
+- **An action that declares an output and gives nothing did not fire** (it
+  took no token and moved no state of its schedule), so there is no firing
+  whose end its write could wait for. It is made at the start of that asking.
+  Held for the delay of the action, it would land as time that moved, have
+  the action asked again, and so be written again without end.
+- **The runtime's own record of a tool call carries no time.** Each call of a
+  tool is noted under `tools.calls.<name>`, and the default view of an agent
+  shows `tools.*`. This log is the runtime's record of what has run so far, in
+  real time, and no value that one firing gives another. Timed, it made every
+  agent of a run start no earlier than the last tool call before it, and a
+  choice downstream then depended on the number of workers. Untimed, it is
+  read as it was before time: an agent whose view shows it may see a call
+  whose firing ends after its own start, and is not raised by it, so what the
+  agent is shown depends on what has already run (see the limits below). A
+  write that a workflow's own code makes under `tools.*` is timed as any
+  other.
+
 ### Two times
 
 A token has one tag. In addition, a run has a clock (the wall clock, unless
@@ -467,14 +520,25 @@ The two clocks need two rules.
   weeks of healthy work. What a cycle that never ends has, and none of them
   has, is that it fires without time moving. The limit there is therefore on
   the firings of **one actor at one tag, with no wait of the run between
-  them**. (The last clause is for a task with no input, which fires at the
-  same tag each time its turn comes, for weeks. A nested workflow is not
-  counted, since its clock is the latest inside it; a cycle through it goes
-  through an actor that is.) A cycle with a delay, however short, is a timer
-  written by hand, and lives as long as one.
+  them**. A task with no input fires at the same tag each time its turn
+  comes, for weeks. Its count starts again each time it is asked and has
+  nothing to fire: this is what tells a task that waits for something outside
+  it (a file, the shared context) from a source that never stops, which is
+  never asked in vain. (A nested workflow is not counted, since its clock is
+  the latest inside it; a cycle through it goes through an actor that is.) A
+  cycle with a delay, however short, is a timer written by hand, and lives as
+  long as one.
 
-The limit is not applied inside the branch of an `if_` or the body of a
-`loop`, on either clock (this is older than the proposal).
+The limit holds inside the branch of an `if_` and the body of a `loop` as
+well (it did not before this proposal, and a cycle there ran for ever). On
+the wall clock of a timed run it is the same count on each actor. Elsewhere
+it is the count of the firings of one branch or one iteration. It is kept
+over the waits of that firing, as a jump of the clock does not start the count
+again outside, and it starts again at a tick given since the firing was last
+carried on, as it does outside. No timer stands inside a branch, so periodic
+work there is fed by a timer outside, and a branch that is still at work on
+one tick when the next comes is one firing for the whole run: counted without
+a new start, it met the limit after some hours of healthy work.
 
 ## In the runtime
 
@@ -513,6 +577,18 @@ actors inside gave it. An iteration of a `loop` starts where the one before it
 ended, and an `if_` ends when its branch does; both read the clocks of the
 actors they ran. Therefore, a nested workflow keeps a clock too (the latest
 among the actors inside it).
+
+**The context keeps its tags beside its store** (`ContextTime`, one object
+for the run): the tag of each written path, and the writes still held. A held
+write lands once the clock has passed it, whoever looks first: a firing that
+reads or writes, or the scheduler, which counts it in what the run waits for
+(so a run does not end before it, and an action that looked at the context
+and gave nothing is asked again when it lands). The tags are kept as a tree of
+the parts of the paths, so that a path is stamped, and its tag read, in the
+length of the path and not in the number of paths written. While a run fires,
+the tags and the store are read and changed with the context's lock held. The
+checkpoint keeps the tags, by path, and the held writes, and so does the
+journal entry of a firing that wrote.
 
 **The journal entry** gains `start` and `end`, the tag of each produced token
 where it differs from `end` (`later`, written for an `At`), and the wall clock
@@ -560,11 +636,9 @@ and the whole suite pass unchanged.
   with the clock, and no token says so), wherever in the run the two are.
   A firing with a declared delay that takes its tokens one after the other
   is read between two of them with the start it has so far, and the actor
-  that read it is asked again only when that firing ends. And a task in
-  another workflow that takes a token and gives nothing toward the actor
-  (a filter that drops it) says nothing to the actor's own workflow: if
-  that workflow has a firing in flight of its own, the actor is asked
-  again only when it ends.
+  that read it is asked again only when that firing ends. The end of a
+  firing that an actor read is said to it wherever in the run the two are:
+  a filter in another workflow that drops its token lets the actor go.
 - **An if or a loop runs when nothing of its plan is in flight.** A branch or
   a body runs on the scheduler's thread, between the firings of the plan
   around it, which is older than this proposal. In a run with no time that
@@ -578,16 +652,36 @@ and the whole suite pass unchanged.
   timed workflow keeps the work that must be on time outside an `if_` or a
   `loop`, or puts the busy pipeline in a nested workflow (which has its own
   scheduler).
-- **The limit of steps can still end a healthy run on the wall clock.** A
-  task with no input whose guard reads something outside it (the shared
-  context, a file), beside work that never lets the run wait, fires many
-  times at one tag with no cycle. It meets the limit, later than it did
-  before. A cycle with no delay inside a branch or a body meets none (see
-  the step limit).
-- **The shared context carries no time.** A value that a firing writes to the
-  `@context` is read at once by any other firing, whatever their tags: one
-  that ends at 90 is read by one that starts at 70. The tags order tokens, and
-  the context is not a token.
+- **The limit of steps reads a task with no input by what it answers.** One
+  that finds something to fire each time it is asked, a hundred thousand
+  times with no wait of the run between (a backlog it drains beside a long
+  firing), meets the limit as a source that never stops does. In addition, a
+  loop that closes through the shared context alone, between tasks with no
+  input, is not seen: each of them is asked in vain between two of its
+  firings.
+- **A write to the shared context is checked when it is made, not when it
+  lands.** The version check of two writers (`baseVersion`) is a check of the
+  firings: a held write moves the version when its firing makes it. A firing
+  that read the context before such a write landed, and writes after it, is
+  therefore not refused; how the two writes are ordered is the next point.
+- **A write made after the clock has passed its tag is not put back in the
+  order of the tags.** It is applied when it is made, and its tag is raised to
+  the one its path already has; a write with a later tag that has landed
+  before it is overwritten. This happens when the body of a firing runs
+  longer in real time than the clock takes to pass its tag: on the wall
+  clock, or on the logical clock once a measured firing has moved it. An
+  action with a delay of 10 ms whose body sleeps 300 ms then writes after one
+  with a delay of 30 ms has landed; the path holds the value of the earlier
+  tag, and the run can end with a different value with one worker and with
+  four. Against a write that is still held the order is kept, since that one
+  lands after it; against one that has landed it is not.
+- **What an agent is shown of the log of the tool calls depends on what has
+  already run.** The log (`tools.calls.<name>`) carries no time, so an agent
+  whose view shows it may see a call whose firing ends after its own start,
+  and its start is not raised by it. Its view, and so its answer, can then
+  differ between one worker and four, as in a run with no time. Two ways out
+  are open and not decided: leave `tools.calls` out of an agent's default view
+  in a timed run, or show it only the entries tagged at or before its start.
 - **The bound is read a hundred connections upstream.** Past that, what can
   still arrive is taken as not known, and the actor waits for the instant to
   be quiet. The choice is the same; it is made later.

@@ -313,6 +313,35 @@ def _taking(queue: "Queue", count: int = 1) -> None:
             firing.under_way = True
 
 
+def _count_step_on_the_wall(plan: "FifoPlan", actor: "RuntimeActor") -> None:
+    """The step limit of a timed run on the wall clock, for one firing of
+    *actor*.
+
+    Time passes by itself there, and a run that lives for ever (a timer, a
+    task that feeds itself with a delay, a pipeline that is never quiet
+    between two ticks) is no loop. What is one fires without time moving:
+    the limit is on the firings of one actor at one tag, with no wait of the
+    run between them. An actor with no input fires at the same tag each time
+    it is its turn, for weeks: its count starts again whenever it was asked
+    and had nothing to fire (`_step_actor_once`), since what made it fire
+    again was then outside it. A nested workflow is not counted: its clock
+    is the latest inside it, which one actor with a long delay holds still,
+    and a cycle through it goes through an actor that is counted.
+    """
+    if actor.kind == "workflow":
+        return
+    at = (actor.clock, plan.clock.waits)
+    if actor.limit_at != at:
+        actor.limit_at = at
+        actor.limit_count = 0
+    actor.limit_count += 1
+    if actor.limit_count > MAX_STEPS:
+        raise RuntimeError(
+            f"Exceeded {MAX_STEPS} steps at one instant — possible infinite "
+            f"loop. Last actor: {actor.name}"
+        )
+
+
 def _ask_choices_again(plan: "FifoPlan") -> None:
     """Have the actors that choose by time asked again, in every plan of the
     run: what one of them read of another actor has changed, and no token
@@ -828,6 +857,10 @@ class RuntimeActor:
         # there (`execute_plan`).
         self.limit_at: tuple[int | None, int] | None = None
         self.limit_count = 0
+        # Whether an actor that chooses by time read what this one can still
+        # give (`_producer_bound`): the end of its next firing is then said
+        # to the actors that choose (`_step_actor`).
+        self.watched = False
 
         # When it ticks, for a timer (`@timer`); the runtime fires it.
         spec = getattr(meta, "timer", None)
@@ -967,6 +1000,9 @@ class FifoPlan:
         self.context_journal: list[dict[str, Any]] = []
         self.context_version: int = 0
         self.context_commit_seq: int = 0
+        # The tag each path of the context was written at, and the writes
+        # held for a later time: one object for the run (`_run_sub_plan`).
+        self.context_time = _ctx_runtime.ContextTime()
         self._context_lock = threading.Lock()
         self.context_config: dict[str, Any] = {
             "mode": "scoped",
@@ -1854,29 +1890,7 @@ def execute_plan(
                     )
                 clock = plan.clock
                 if clock.timed and clock.mode == "wall":
-                    # Time passes by itself there, and a run that lives for
-                    # ever (a timer, a task that feeds itself with a delay, a
-                    # pipeline that is never quiet between two ticks) is no
-                    # loop. What is one fires without time moving: the limit
-                    # is on the firings of one actor at one tag, with no wait
-                    # of the run between them (a task with no input fires at
-                    # the same tag each time it is its turn, for weeks). A
-                    # nested workflow is not counted: its clock is the latest
-                    # inside it, which one actor with a long delay holds
-                    # still, and a cycle through it goes through an actor
-                    # that is counted.
-                    if actor.kind == "workflow":
-                        return
-                    at = (actor.clock, clock.waits)
-                    if actor.limit_at != at:
-                        actor.limit_at = at
-                        actor.limit_count = 0
-                    actor.limit_count += 1
-                    if actor.limit_count > MAX_STEPS:
-                        raise RuntimeError(
-                            f"Exceeded {MAX_STEPS} steps at one instant — possible infinite "
-                            f"loop. Last actor: {actor.name}"
-                        )
+                    _count_step_on_the_wall(plan, actor)
                 elif steps > MAX_STEPS:
                     raise RuntimeError(
                         f"Exceeded {MAX_STEPS} steps — possible infinite loop. "
@@ -2060,10 +2074,16 @@ def execute_plan(
                 held, tick, due_tick, choice_at = (
                     _wakes(plan, active_scopes) if timed else (None, None, None, None)
                 )
+                # A write to the shared context that waits for its time, as a
+                # token does (those that are due land here). The run waits
+                # for it, and its landing is time that has moved: an action
+                # that looked at the context and gave nothing is asked again.
+                # It is the run's, and keeps no nested workflow under way.
+                context_at = _ctx_runtime.next_held(plan) if timed else None
                 wake = _earliest(held, choice_at)
                 if moves_time:
-                    wake = _earliest(wake, tick, due_tick)
-                coming = _earliest(held, tick)
+                    wake = _earliest(wake, tick, due_tick, context_at)
+                coming = _earliest(held, tick, context_at)
                 if coming != held_until:
                     held_until = coming
                     time_seq += 1
@@ -2280,6 +2300,14 @@ def _report_leftover_tokens(plan: FifoPlan) -> None:
     for q in plan.all_queues:
         if q.total() > 0 and all(q not in qs for qs in plan.wf_output_queues.values()):
             logger.warning("Leftover tokens in queue %s: %d item(s)", q.id, q.total())
+    # A write to the shared context that was still held: the run ended at its
+    # `until` before the firing that made it had ended.
+    for entry in plan.context_time.held:
+        paths = sorted({str(op.get("path")) for op in entry.get("ops", ())})
+        logger.warning(
+            "Leftover write to the shared context, held for a time the run did not reach: %s",
+            ", ".join(paths),
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2301,6 +2329,15 @@ def _step_actor(
         # leave its actor busy, and nothing else): the schedulers that count
         # what moves must see it.
         plan.clock.note()
+        if actor.watched:
+            # An actor that chooses by time read what this one could still
+            # give, and what it read is no longer so: the firing has ended,
+            # with a token toward that actor or with none (a filter that
+            # drops it). In its own plan the firing is progress, and every
+            # actor is asked again. In another plan nothing says it, unless
+            # a token crosses: said here, to the actors that choose.
+            actor.watched = False
+            _ask_choices_again(plan)
     return fired
 
 
@@ -2345,6 +2382,10 @@ def _step_actor_once(
             actor.replayed = replayed
             if replayed and _measured_delay(actor):
                 plan.clock.lived(actor.clock)
+            if replayed and actor.timer is not None and plan.clock.activations == 0:
+                # The last tick of the run, given again: said to the actors
+                # that choose, as the live one is (`_step_timer`).
+                _ask_choices_again(plan)
             return replayed
 
     context_version = plan.context_version
@@ -2357,6 +2398,10 @@ def _step_actor_once(
         raise
     # A timer is read by its next tick, never by what it declined.
     if not fired and not actor.in_queues and actor.timer is None:
+        # With no input and nothing to fire: what makes it fire again is
+        # outside it (the shared context, a file), and is no cycle. The count
+        # of the step limit starts again (`_count_step_on_the_wall`).
+        actor.limit_at = None
         if actor.body_runs != bodies:
             # An action of it ran and gave nothing. What it read to decide
             # so may be the shared context, which another firing changes:
@@ -2655,6 +2700,10 @@ def _producer_bound(plan: FifoPlan, queue: Queue, look: _Look) -> int:
     if producer is look.chooser:
         # What its own firing causes cannot come before that firing.
         return _NEVER
+
+    # Marked before it is read: it ends a firing, then looks at the mark
+    # (`_step_actor`), so the reading is of the new state or the mark is seen.
+    producer.watched = True
 
     if producer.timer is not None:
         tick = _timer_next(plan, producer)
@@ -3036,6 +3085,7 @@ def _execute_scope_until_quiescence(
     verbose: bool,
     active_scopes: set[str],
     waiting_in: set[str] | None = None,
+    control: RuntimeActor | None = None,
 ) -> tuple[bool, int | None]:
     """Run a restricted scheduler loop over active_scopes until nothing fires.
 
@@ -3044,9 +3094,26 @@ def _execute_scope_until_quiescence(
     is). That tag is read before the round in which nothing fired, and the
     round is taken as empty only if nothing moved under it either (inside a
     nested workflow, say): see :func:`_next_wake`.
+
+    The step limit holds here as in `execute_plan`: a cycle with no delay in
+    the branch of an if or the body of a loop is a cycle. On the wall clock
+    of a timed run it is the same count on each actor. Else it is the count
+    of the firings of one firing of *control* (one branch, one iteration),
+    kept in its ``pending`` so that the waits of that firing do not start
+    it again, as a jump of the clock does not at the top. A tick given since
+    that firing was last here does start it again, as it does at the top: a
+    firing that comes back had gone quiet, and work that a timer feeds into
+    a branch (no timer stands inside one) is not a cycle for staying under
+    way from one tick to the next. A cycle with no delay never leaves the
+    loop below.
     """
     fired_any = False
     clock = plan.clock
+    if control is not None and control.pending is not None:
+        period = [clock.ticks, clock.idles]
+        if control.pending.get("period") != period:
+            control.pending["period"] = period
+            control.pending["steps"] = 0
     while True:
         seen = clock.activity
         wake = (
@@ -3065,6 +3132,16 @@ def _execute_scope_until_quiescence(
             if fired:
                 fired_this_round = True
                 fired_any = True
+                if clock.timed and clock.mode == "wall":
+                    _count_step_on_the_wall(plan, actor)
+                elif control is not None and control.pending is not None:
+                    steps = int(control.pending.get("steps") or 0) + 1
+                    control.pending["steps"] = steps
+                    if steps > MAX_STEPS:
+                        raise RuntimeError(
+                            f"Exceeded {MAX_STEPS} steps inside {control.name} — possible "
+                            f"infinite loop. Last actor: {actor.name}"
+                        )
         if not fired_this_round and (not clock.timed or clock.activity == seen):
             return fired_any, wake
 
@@ -3151,6 +3228,7 @@ def _finish_control(
             verbose,
             base_scopes | scopes,
             scopes,
+            actor,
         )
     finally:
         actor._control_running = False
@@ -3315,6 +3393,9 @@ def _step_agent(
 
     policy = _actor_context_policy(actor)
     context_view = _build_context_view(plan, actor, policy)
+    # It is given the whole view: its firing starts no earlier than the
+    # latest of what the view shows was written.
+    _ctx_runtime.read_at(_ctx_runtime.view_tag(plan, policy))
 
     # Check input availability and dequeue
     has_inputs, input_values = _dequeue_agent_inputs(actor, meta.input_ports)
@@ -4491,6 +4572,7 @@ def _run_sub_plan(
     sub_plan.context_version = parent_plan.context_version
     sub_plan.context_commit_seq = parent_plan.context_commit_seq
     sub_plan._context_lock = parent_plan._context_lock
+    sub_plan.context_time = parent_plan.context_time
     sub_plan.context_config = parent_plan.context_config
     sub_plan.context_live_writer = parent_plan.context_live_writer
 

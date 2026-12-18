@@ -398,7 +398,29 @@ quiet before it, so a cycle with no delay meets it beside a timer too. On the
 wall clock time passes by itself, and the limit is on the firings of one actor
 at one tag with no wait of the run between them: a cycle with no delay meets
 it, and a pipeline that is never quiet between two ticks, or a task that feeds
-itself with a delay, does not.
+itself with a delay, does not. A task with no input is counted anew each time
+it is asked and has nothing to fire, so one that waits for something outside
+the run is not taken for a source that never stops. The limit holds inside
+the branch of an `if_()` and the body of a `loop()` too: there it counts the
+firings of one branch or one iteration, and starts again at each tick as it
+does outside (work that a timer feeds into a branch is not a cycle).
+
+The shared context (`@context`) carries time as a queue does. A write has the
+tag of the end of its firing, and a write whose time has not come is held
+until then: that of an action with a `delay`, or of one whose start a reading
+raised past the clock. A tool or an agent writes at once. Held writes land in
+the order of their tags, and a write made at once lands behind what is held
+for an earlier tag; a write that comes with an earlier tag than its path
+already has is raised to it, as a token put on a queue is, and its value
+replaces the one there. A firing that reads a path starts no earlier than the
+tag it was last written at. So a value is never read before the time of the
+firing that gave it. Two writes carry no later time: that of an action that
+declares an output and gives nothing (it did not fire, and writes at once),
+and the runtime's own log of the calls of a tool (`tools.calls`). That log is
+the runtime's record of what has run so far, in real time, and no value
+passed between firings: an agent that is shown it may see a call whose firing
+ends after its own start, and is not raised by it, so what it is shown
+depends on what has already run, as in a run with no time.
 
 ### Choosing by time
 
