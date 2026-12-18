@@ -75,6 +75,15 @@ warn_return_any = true
 module = ["acp", "acp.*", "httpx", "httpx.*", "mcp", "mcp.*"]
 ignore_missing_imports = true
 
+# `tomli` is a dependency on Python 3.10 only (3.11 has `tomllib`), and mypy
+# reads the code as 3.10 (`python_version` above) whatever Python runs it. On
+# a newer one the 3.10 branch of the import had no module to find, and
+# `mypy src/wfpy` failed there. Where tomli is installed (3.10, the CI job),
+# it is found and typed as before.
+[[tool.mypy.overrides]]
+module = ["tomli"]
+ignore_missing_imports = true
+
 # The opencode-acp transport module predates the typing pass and is not
 # annotated. Exempted explicitly rather than left failing --strict; annotating
 # it (or dropping the transport) is tracked work, not a permanent carve-out.
