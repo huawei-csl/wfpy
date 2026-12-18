@@ -391,10 +391,10 @@ fires. Declare it outside and connect its tick in.
 
 The limit of steps of a run is a guard against a cycle that never ends, and a
 run that lives for weeks is not one. On the logical clock it counts the
-firings between two ticks, or two idle moments, and not those of the whole
-run. A jump of the clock is neither, so a cycle that has a delay still meets
-the limit there, and a tick starts the count again only if the run had gone
-quiet before it, so a cycle with no delay meets it beside a timer too. On the
+firings between two ticks, and not those of the whole run. A jump of the
+clock does not start the count again, so a cycle that has a delay still meets
+the limit there, and a tick starts it again only if the run had gone quiet
+before it, so a cycle with no delay meets it beside a timer too. On the
 wall clock time passes by itself, and the limit is on the firings of one actor
 at one tag with no wait of the run between them: a cycle with no delay meets
 it, and a pipeline that is never quiet between two ticks, or a task that feeds

@@ -80,7 +80,7 @@ and Claude Code a turn as well.
     waits: what is inside it runs as it would laid flat.
   - The limit of steps no longer counts the firings of the whole run, which
     would end a run that lives for weeks. On the logical clock it counts
-    those between two ticks, or two idle moments. On the wall clock it is on
+    those between two ticks. On the wall clock it is on
     the firings of one actor at one tag, with no wait of the run between
     them (a cycle with no delay). A task with no input fires at one tag
     each time its turn comes: it is counted anew each time it was asked and

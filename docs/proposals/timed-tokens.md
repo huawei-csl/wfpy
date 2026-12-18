@@ -507,9 +507,9 @@ is not implemented yet; it belongs with the worker of
 a cycle that never ends, and a run that lives for weeks must not read as one.
 The two clocks need two rules.
 
-- **On the logical clock** it counts the firings between two ticks, or two
-  idle moments (not those of the run). A jump of the clock is neither: a cycle
-  that has a delay would otherwise run for ever there, with no error. A tick
+- **On the logical clock** it counts the firings between two ticks (not those
+  of the run). A jump of the clock does not start it again: a cycle that has
+  a delay would otherwise run for ever there, with no error. A tick
   starts the count again only if the run had gone quiet before it, so a cycle
   with no delay is still seen beside a timer.
 - **On the wall clock** time passes by itself, and that count has no good

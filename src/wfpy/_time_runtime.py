@@ -293,10 +293,10 @@ class RunClock:
         # firing. A scheduler that saw nothing fire reads it to know that
         # nothing moved under it either (inside a nested workflow, a branch).
         self.activity = 0
-        # Counts the ticks given and the times the run was idle: the step
-        # limit counts the firings between two of them.
+        # Counts the ticks given: the step limit counts the firings between
+        # two of them, on the logical clock and in a run that declares no
+        # time (see `_count_step_on_the_wall` for a timed run on the wall).
         self.ticks = 0
-        self.idles = 0
         # Counts the times the run waited for a tag on the wall clock,
         # however briefly: the step limit there counts what fires with no
         # such wait between.
@@ -452,8 +452,6 @@ class RunClock:
                     self.waits += 1
             if not told and remaining >= IDLE_AFTER:
                 told = True
-                with self._lock:
-                    self.idles += 1
                 if on_wait is not None:
                     on_wait(wake)
                 continue

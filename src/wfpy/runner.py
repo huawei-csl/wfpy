@@ -79,6 +79,12 @@ logger = logging.getLogger("wfpy")
 
 MAX_STEPS = 100_000
 
+# The longest a scheduler with firings in flight waits before it looks again
+# (seconds). What it waits for ends the wait sooner: a firing that ends, a
+# word said to it, the next thing to come, and a tick that is due and not its
+# timer's to give yet (10 ms). Nothing may depend on it: a test raises it.
+_IN_FLIGHT_PATIENCE = 0.1
+
 # ── Re-exports from extracted runtime modules ─────────────────────────
 # Only symbols actually used within runner.py function bodies are aliased here.
 # Tests that need other symbols should import them from the source module.
@@ -2021,13 +2027,14 @@ def execute_plan(
             time_seq = 0
             # What `_due_choices` said of the workflows nested here.
             told: set[tuple[int, int]] = set()
-            # The step limit, on the logical clock: it counts the firings
-            # between two ticks, or two moments the run is idle. A jump of
-            # the clock does not start the count again (a cycle with a delay
+            # The step limit, on the logical clock and in a run that declares
+            # no time: it counts the firings between two ticks. A jump of the
+            # clock does not start the count again (a cycle with a delay
             # would then never end), and neither does a tick given while the
             # run never went quiet (a cycle with no delay beside a timer).
-            # On the wall clock see `_record_actor_fire`.
-            period = (plan.clock.ticks, plan.clock.idles)
+            # Only a timed run on the wall clock is ever idle, and its limit
+            # is another (`_count_step_on_the_wall`, from `_record_actor_fire`).
+            period = plan.clock.ticks
             went_quiet = True
             # The actors let go with a choice by time at this count of
             # activity that did not fire: not let go twice.
@@ -2040,8 +2047,8 @@ def execute_plan(
             while True:
                 clock = plan.clock
                 wake_seq = plan._scheduler_wake_seq
-                if (clock.ticks, clock.idles) != period:
-                    period = (clock.ticks, clock.idles)
+                if clock.ticks != period:
+                    period = clock.ticks
                     if went_quiet:
                         steps = 0
                         went_quiet = False
@@ -2210,12 +2217,14 @@ def execute_plan(
                 # included (it gives them itself, whoever moves time). A tick
                 # that is due is given in this pass, or as soon as the one
                 # before it is, which is an event.
-                patience = 0.1
+                patience = _IN_FLIGHT_PATIENCE
                 soon = _earliest(coming, choice_at)
                 # Read again: a tick this pass gave was the one due when the
                 # pass began, and the next one was not known then. One that
-                # is due already is given in the next pass, which comes at
-                # once (a run late by many ticks gives them one a pass). One
+                # is due already (or whose turn came during the pass, another
+                # plan having given the tick before it) is given in the next
+                # pass, which comes at once (a run late by many ticks gives
+                # them one a pass). One
                 # that is due and is not this timer's to give yet (with
                 # `activations` the ticks of the run go in the order of
                 # their tags, and the one before it is another plan's) is
@@ -3110,7 +3119,7 @@ def _execute_scope_until_quiescence(
     fired_any = False
     clock = plan.clock
     if control is not None and control.pending is not None:
-        period = [clock.ticks, clock.idles]
+        period = clock.ticks
         if control.pending.get("period") != period:
             control.pending["period"] = period
             control.pending["steps"] = 0

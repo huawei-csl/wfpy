@@ -2554,6 +2554,100 @@ def test_an_actor_is_not_under_way_for_being_asked(tmp_path: Path) -> None:
         assert actor.firing is None
 
 
+@pytest.mark.parametrize("workers", WORKERS)
+def test_a_firing_is_never_read_under_way_from_before_its_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    # A firing is under way from its first take, and its start rises by the
+    # token it takes before it says so (`_taking`, with the queue held). The
+    # take is logged once the queue is let go (`_log_taken`), and the start
+    # rises there too; raised there only, a choice that read the run between
+    # the two found the firing under way from its actor's clock, and an end
+    # earlier than the one it can have. The take is held between the two
+    # here, and the bound of the firing is read from another thread, as a
+    # choice reads it: under the lock of the choice, with nothing moving.
+    plans: dict[str, tuple[Any, Any]] = {}
+    step_actor = runner._step_actor
+
+    def noting(actor: Any, plan: Any, *args: Any, **kwargs: Any) -> Any:
+        plans.setdefault(actor.name, (actor, plan))
+        return step_actor(actor, plan, *args, **kwargs)
+
+    taken = threading.Event()
+    read = threading.Event()
+    readings: list[Any] = []
+    log_taken = runner._log_taken
+
+    def holding(queue: Any, values: list[Any], tags: list[Any]) -> None:
+        if queue.to_actor == "p" and not taken.is_set():
+            _producer, plan = plans["p"]
+            at = runner._token_tag(plan, queue, tags[0]) - runner._plan_epoch(plan)
+            readings.append(("taken", at))
+            taken.set()
+            if not read.wait(timeout=10):
+                readings.append("never read")
+        log_taken(queue, values, tags)
+
+    def reader() -> None:
+        if not taken.wait(timeout=10):
+            readings.append("never taken")
+            return
+        try:
+            producer, plan = plans["p"]
+            chooser = next(a for a in plan.actors if a.name == "c")
+            with plan.clock.choice_lock:
+                activity = plan.clock.activity
+                bound = runner._actor_bound(plan, producer, "Out", runner._Look(chooser))
+                still = plan.clock.activity == activity
+            readings.append((producer.firing.under_way, bound - runner._plan_epoch(plan), still))
+        finally:
+            read.set()
+
+    monkeypatch.setattr(runner, "_step_actor", noting)
+    monkeypatch.setattr(runner, "_log_taken", holding)
+
+    @task
+    class Slow:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1}, delay=hours(1))
+        def go(self, x: Any) -> Any:
+            return x
+
+    order: list[Any] = []
+    Chooser = _chooser(order)
+
+    @workflow(inputs={"In": Any, "Other": Any}, outputs={"Out": str})
+    def flow() -> None:
+        p = Slow()
+        c = Chooser()
+        connect("In", p.In, after=hours(1))
+        connect(p.Out, c.A)
+        connect("Other", c.B)
+        connect(c.Out, "Out")
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    outputs = run(
+        flow,
+        inputs={"In": 1, "Other": 2},
+        out_dir=str(tmp_path),
+        run_id="r",
+        max_workers=workers,
+    )
+    thread.join(timeout=10)
+
+    hour = 60 * MINUTE
+    # The token is the one of the run's input, an hour late on its way.
+    assert readings[0] == ("taken", hour)
+    # Under way from that hour, and its end an hour after: never from the
+    # start of the run, its clock.
+    assert readings[1:] == [(True, 2 * hour, True)]
+    assert outputs["Out"] == ["b", "a"]
+
+
 def test_only_the_actors_that_choose_are_asked_again_for_a_take(tmp_path: Path) -> None:
     # What `_ask_choices_again` says goes to every plan of the run, and is
     # not progress: said as progress, each token a tool took had every

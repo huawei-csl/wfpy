@@ -13,6 +13,7 @@ and that a run stopped or killed while it waits resumes without losing a tick.
 from __future__ import annotations
 
 import json
+import re
 import signal
 import subprocess
 import sys
@@ -690,7 +691,7 @@ def test_the_step_limit_counts_the_firings_of_one_activation(
 
 
 def test_on_the_wall_clock_a_delay_is_a_wait(tmp_path: Path) -> None:
-    calls: list[float] = []
+    calls: list[tuple[int, int]] = []
 
     @task
     class Feed:
@@ -712,8 +713,10 @@ def test_on_the_wall_clock_a_delay_is_a_wait(tmp_path: Path) -> None:
             Out = Port[int](direction="out")
 
         @action(consumes={"In": 1}, produces={"Out": 1}, delay=seconds(0.25))
-        def go(self, x: int) -> int:
-            calls.append(time.perf_counter())
+        def go(self, x: int, ctx: Any) -> int:
+            # When the call starts (its tag) and when it runs, on the clock
+            # the run reads.
+            calls.append((ctx.tag, _time_runtime.now()))
             return x
 
     @workflow(outputs={"Out": int})
@@ -728,9 +731,14 @@ def test_on_the_wall_clock_a_delay_is_a_wait(tmp_path: Path) -> None:
     elapsed = time.perf_counter() - began
 
     # Three calls a quarter of a second apart, and the last one ends a quarter
-    # of a second after it began.
-    gaps = [b - a for a, b in zip(calls, calls[1:])]
-    assert all(gap >= 0.24 for gap in gaps), gaps
+    # of a second after it began: each starts when the one before ends, and
+    # none runs before it starts. A call that runs late under load runs later
+    # than its start, never earlier. Read as the gap between two calls, a
+    # first call that ran late made the gap short (by 30 µs on a loaded
+    # machine).
+    tags = [tag for tag, _now in calls]
+    assert [tag - tags[0] for tag in tags] == [0, SECOND // 4, SECOND // 2]
+    assert all(now >= tag for tag, now in calls), [now - tag for tag, now in calls]
     assert 0.74 <= elapsed < 10
     assert _journal(tmp_path / "r")[0]["clock"] == "wall"
 
@@ -2586,6 +2594,108 @@ def test_a_nested_timer_that_is_late_keeps_its_turn_among_counted_ticks(tmp_path
     assert outputs == {"F": list(range(8)), "S": [0, 1]}
 
 
+@pytest.mark.parametrize("turn", ["during", "after"])
+def test_a_tick_that_waits_for_its_turn_is_not_held_behind_a_long_firing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: str
+) -> None:
+    # With `activations` the ticks of the run go in the order of their tags,
+    # and of the workflow for two at one tag. A timer at the top and one in a
+    # nested workflow tick together here, the top one first: the nested
+    # workflow finds its tick due and not its to give yet. Nothing tells it
+    # when the top gives its own (that tick goes to an output of the run),
+    # and its scheduler waits beside a firing of two seconds. A scheduler
+    # with firings in flight reads its own timers again after its pass, for
+    # either of two moments of the top's tick, each held here in turn:
+    # - *during* the pass, after the nested workflow found its tick waiting
+    #   and before it read its timers again: the tick is due, and its to
+    #   give now, so the scheduler looks again at once;
+    # - *after* the pass, once that reading found the tick waiting still: a
+    #   tick that is due and not its turn has it look again 10 ms later.
+    # Without the reading it waited for what it knew of when its pass began,
+    # and the tick was given when the long firing ended. The patience of that
+    # wait is raised to a minute, so that nothing else looks again in time.
+    monkeypatch.setattr(runner, "_IN_FLIGHT_PATIENCE", 60.0)
+    ended: list[Any] = []
+    given: list[list[Any]] = []
+    not_given: list[str] = []
+    # The top may give its tick; the top has given it.
+    may_give = threading.Event()
+    top_gave = threading.Event()
+    step_timer = runner._step_timer
+    tick_to_give = runner._tick_to_give
+
+    def first_due(actor: Any, plan: Any, name: str) -> bool:
+        tag = runner._timer_next(plan, actor)
+        index = int(getattr(actor.instance, "_wfpy_timer_index", 0))
+        return actor.name == name and index == 0 and tag is not None and plan.clock.due(tag)
+
+    def giving(actor: Any, plan: Any) -> bool:
+        if first_due(actor, plan, "f") and not may_give.wait(timeout=1.5):
+            not_given.append("the nested workflow never found its tick waiting")
+        nested = first_due(actor, plan, "s")
+        fired = step_timer(actor, plan)
+        if actor.name == "f" and fired:
+            top_gave.set()
+        if nested and fired:
+            # What had ended when the nested tick was given.
+            given.append(list(ended))
+        elif nested and turn == "during":
+            may_give.set()
+        return fired
+
+    def reading(plan: Any, actor: Any) -> Any:
+        # Only the reading of a scheduler with firings in flight, made in
+        # `execute_plan` itself, and not that of `_step_timer` nor of the
+        # checks of what is ready.
+        again = sys._getframe(1).f_code.co_name == "execute_plan"
+        if not (again and first_due(actor, plan, "s")):
+            return tick_to_give(plan, actor)
+        if turn == "during" and not top_gave.wait(timeout=1.5):
+            not_given.append("the top never gave its tick")
+        tag = tick_to_give(plan, actor)
+        if turn == "after" and tag is None:
+            may_give.set()
+        return tag
+
+    monkeypatch.setattr(runner, "_step_timer", giving)
+    monkeypatch.setattr(runner, "_tick_to_give", reading)
+
+    @timer(every=seconds(0.1))
+    class Top:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @timer(every=seconds(0.1))
+    class Nested:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    Busy = _busy_once(2.0, ended)
+
+    @workflow(outputs={"Ticks": Any, "Busy": Any})
+    def inner() -> None:
+        s = Nested()
+        z = Busy()
+        connect(s.Tick, "Ticks")
+        connect(z.Out, "Busy")
+
+    @workflow(outputs={"F": Any, "S": Any, "Busy": Any})
+    def flow() -> None:
+        f = Top()
+        n = inner()
+        connect(f.Tick, "F")
+        connect(n.Ticks, "S")
+        connect(n.Busy, "Busy")
+
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", activations=2, max_workers=4)
+
+    assert not_given == []
+    assert [tick.index for tick in outputs["F"]] == [0]
+    assert [tick.index for tick in outputs["S"]] == [0]
+    # Given at 0.1 s, while the long firing still ran (until 2 s).
+    assert given == [[]]
+
+
 def test_a_workflow_that_holds_a_long_delay_is_not_taken_for_a_loop(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -3017,7 +3127,10 @@ def test_a_source_that_never_stops_still_meets_the_step_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # What the rule above must not let through: a task with no input that
-    # always has something to fire is never asked in vain.
+    # always has something to fire is never asked in vain. The error names
+    # the task itself. The sink behind it is counted on its own and would
+    # meet the limit too, never before the task: it alone met it when the
+    # count of the task started again after each of its firings.
     monkeypatch.setattr(runner, "MAX_STEPS", 100)
 
     @task
@@ -3038,6 +3151,9 @@ def test_a_source_that_never_stops_still_meets_the_step_limit(
         connect(f.Out, s.In)
 
     began = time.perf_counter()
-    with pytest.raises(RuntimeError, match="at one instant — possible infinite loop"):
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape("at one instant — possible infinite loop. Last actor: f") + "$",
+    ):
         wall_run(flow, out_dir=str(tmp_path), run_id="r", until=seconds(30), max_workers=4)
     assert time.perf_counter() - began < 15
