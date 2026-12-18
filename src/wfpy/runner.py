@@ -1676,6 +1676,8 @@ def _step_agent(
     for port_name_fi, fi_meta in file_inputs.items():
         size_str = _format_bytes(fi_meta["sizeBytes"])
         trunc = " (truncated for payload)" if fi_meta.get("truncated") else ""
+        if fi_meta.get("binary"):
+            trunc = f" ({fi_meta['mediaType']}, binary: given by path, not read)"
         print(f"[wfpy][agent] {actor.name}.{port_name_fi}: {size_str}{trunc}")
 
     # Resolve prior history for stateful agents

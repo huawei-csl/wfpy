@@ -181,7 +181,18 @@ For a `File` brief, put the target, previous verdict and reason for retry first.
 Link bulky measurements from the brief. With `--agent-debug`, inspect the request
 under `agent-debug/`. Its `payload` gives each file input under `fileInputs`: its
 `path`, and the start of its text as `content`, with `truncated: true` when the file
-was longer. Check that the decision fields are visible there. `agentSpec.skillDebug`
+was longer. A binary file that wfpy recognises is not read: one that starts with the
+signature of a common image, audio, video, archive, PDF or model format, or whose
+first 8000 bytes hold a NUL byte and are not all UTF-8. It has no `content`, and
+gives `binary: true`, its `mediaType` and `sizeBytes`. A binary file of a format wfpy
+does not recognise, whose first 8000 bytes are UTF-8, is read as text, as before.
+Under the defaults the agent knows the path, size and media type of a binary file and
+nothing of its content. It can read the file at `path` only with a tool that reads
+files: `cli_tools_mode="native"` on `acp` and the CLI transports, or a file tool given
+to an `http` agent and allowed by `--agent-tool-auth`. wfpy does not enforce a prompt
+for it: in `native` mode an agent may open the path unprompted, and wfpy's own
+instruction tells it to use only the JSON payload, which the workflow's prompt has to
+override. Check that the decision fields are visible there. `agentSpec.skillDebug`
 and `agentSpec.effectivePromptWithRuntime` show which skill resolved and which
 instructions reached the request.
 
