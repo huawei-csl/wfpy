@@ -20,6 +20,7 @@ from typing import Any
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import _actor_context_policy, _apply_context_patch
 from wfpy._run_artifacts import _record_edge_token
+from wfpy._time_runtime import begins_with_no_token
 from wfpy._validation_runtime import run_port_validators
 from wfpy.core import TaskMeta
 
@@ -150,6 +151,9 @@ def _step_external(
         queues = actor.in_queues.get(port_name, [])
         if not queues or queues[0].size() < 1:
             return False
+    if not meta.input_ports:
+        # It fires, and takes no token that would say so.
+        begins_with_no_token(plan)
 
     # Dequeue one token per input port
     input_values: dict[str, Any] = {}

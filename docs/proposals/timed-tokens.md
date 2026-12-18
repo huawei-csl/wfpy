@@ -362,7 +362,11 @@ is not concerned by either clock: no tag of it is compared with the clock
 (`RunClock.timed`), and it runs as it always did. On one machine the
 comparison would be harmless, since every tag is already past. It is not for a
 run resumed where the clock is behind: such a run would be held for the
-difference.
+difference. A run that is given `until` is the exception: it is told where to
+end, which is a time, so it is a timed run whatever its workflow declares, and
+in every respect (an actor that chooses between ports chooses by time in it).
+Without that, `--until` on a loop of agents that declares nothing was read and
+then ignored, and the loop ran on.
 
 The wall clock of a run is the time of day, which follows a machine that slept
 (a steady clock stops for the night), except that it never goes back. When the
@@ -446,12 +450,31 @@ gives its tokens back, as a failed one does today. The cancelling of a firing
 is not implemented yet; it belongs with the worker of
 [the service](service.md), which is what would ask for it.
 
-**The step limit.** Finally, `MAX_STEPS` (100,000 firings) counts the firings
-between two ticks, or two idle moments (not those of the run), so that a run
-that lives for weeks does not read as an infinite loop. A jump of the logical
-clock is neither: a cycle that has a delay would otherwise run for ever there,
-with no error. A tick starts the count again only if the run had gone quiet
-before it, so a cycle with no delay is still seen beside a timer.
+**The step limit.** Finally, `MAX_STEPS` (100,000 firings) is a guard against
+a cycle that never ends, and a run that lives for weeks must not read as one.
+The two clocks need two rules.
+
+- **On the logical clock** it counts the firings between two ticks, or two
+  idle moments (not those of the run). A jump of the clock is neither: a cycle
+  that has a delay would otherwise run for ever there, with no error. A tick
+  starts the count again only if the run had gone quiet before it, so a cycle
+  with no delay is still seen beside a timer.
+- **On the wall clock** time passes by itself, and that count has no good
+  place to start again: a pipeline fed by a timer may never be quiet between
+  two ticks, a run that catches up on the ticks it missed gives them without a
+  pause, and a task that feeds itself every half second never waits long
+  enough to be called idle. Each of them met the limit after some hours or
+  weeks of healthy work. What a cycle that never ends has, and none of them
+  has, is that it fires without time moving. The limit there is therefore on
+  the firings of **one actor at one tag, with no wait of the run between
+  them**. (The last clause is for a task with no input, which fires at the
+  same tag each time its turn comes, for weeks. A nested workflow is not
+  counted, since its clock is the latest inside it; a cycle through it goes
+  through an actor that is.) A cycle with a delay, however short, is a timer
+  written by hand, and lives as long as one.
+
+The limit is not applied inside the branch of an `if_` or the body of a
+`loop`, on either clock (this is older than the proposal).
 
 ## In the runtime
 
@@ -530,9 +553,44 @@ and the whole suite pass unchanged.
   that waits for an idle actor which could fire by itself (it holds a token
   and its guard says no) is answered when that actor has fired or the run is
   quiet at that instant. One in the branch of an `if_` or the body of a
-  `loop` is answered when nothing outside it is in flight, since a branch
-  runs only then. The firing still carries the right tag; it is the moment
-  of the call that is late.
+  `loop` is answered when nothing of its plan is in flight (see the next
+  point). The firing still carries the right tag; it is the moment of the
+  call that is late. An actor is asked again when a tool or an agent it
+  waits for takes its tokens (from then on the end of that firing rises
+  with the clock, and no token says so), wherever in the run the two are.
+  A firing with a declared delay that takes its tokens one after the other
+  is read between two of them with the start it has so far, and the actor
+  that read it is asked again only when that firing ends. And a task in
+  another workflow that takes a token and gives nothing toward the actor
+  (a filter that drops it) says nothing to the actor's own workflow: if
+  that workflow has a firing in flight of its own, the actor is asked
+  again only when it ends.
+- **An if or a loop runs when nothing of its plan is in flight.** A branch or
+  a body runs on the scheduler's thread, between the firings of the plan
+  around it, which is older than this proposal. In a run with no time that
+  moment always comes. In a timed run it may not: beside a pipeline that a
+  timer keeps busy without a pause, an `if_` waits for its turn, and a token
+  that time releases into its branch is taken only then (its tag is right,
+  and it is late). Holding the workers back until the if has run was tried
+  and withdrawn: one long firing in flight then froze everything else of the
+  plan for as long as it ran. The way out is a branch that runs on the
+  workers like any other actor, which is a change of its own. Until then, a
+  timed workflow keeps the work that must be on time outside an `if_` or a
+  `loop`, or puts the busy pipeline in a nested workflow (which has its own
+  scheduler).
+- **The limit of steps can still end a healthy run on the wall clock.** A
+  task with no input whose guard reads something outside it (the shared
+  context, a file), beside work that never lets the run wait, fires many
+  times at one tag with no cycle. It meets the limit, later than it did
+  before. A cycle with no delay inside a branch or a body meets none (see
+  the step limit).
+- **The shared context carries no time.** A value that a firing writes to the
+  `@context` is read at once by any other firing, whatever their tags: one
+  that ends at 90 is read by one that starts at 70. The tags order tokens, and
+  the context is not a token.
+- **The bound is read a hundred connections upstream.** Past that, what can
+  still arrive is taken as not known, and the actor waits for the instant to
+  be quiet. The choice is the same; it is made later.
 - **The inputs of a nested workflow are not chosen between.** A nested
   workflow starts when it has a token on each of its inputs, as it always
   did. An actor inside it that chooses between two of them is asked once both

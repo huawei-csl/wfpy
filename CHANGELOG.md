@@ -78,8 +78,13 @@ and Claude Code a turn as well.
     nothing in it is held or busy. What it has produced so far goes on at
     once, and a nested workflow takes its tokens as they come while it
     waits: what is inside it runs as it would laid flat.
-  - The limit of steps counts the firings between two ticks, or two idle
-    moments, and no longer those of the whole run.
+  - The limit of steps no longer counts the firings of the whole run, which
+    would end a run that lives for weeks. On the logical clock it counts
+    those between two ticks, or two idle moments. On the wall clock it is on
+    the firings of one actor at one tag, with no wait of the run between
+    them (a cycle with no delay).
+  - A run that is given `until` is a timed run whatever its workflow
+    declares, so `--until` bounds a loop of agents that declares no time.
   - `examples/18_time.py`: a timer, a delay and a latency, run on the
     logical clock.
 - The choice by time, the third phase of the same proposal. An actor whose

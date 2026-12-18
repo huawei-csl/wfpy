@@ -14,14 +14,17 @@ read the same ports, and a workflow that declares no time, fire as before.
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import wfpy.graph as graph
 import wfpy.runner as runner
 from wfpy import (
     File,
@@ -1396,10 +1399,10 @@ def test_a_cycle_that_is_let_go_for_ever_meets_the_limit_of_steps(
 ) -> None:
     # A loop with no delay that never ends, through an actor that waits at
     # each turn and is let go at the quiet instant, beside a timer on the
-    # wall clock. A tick starts the count of steps again only if the run had
-    # gone quiet, and a choice let go is not the run going quiet: the limit
-    # is met after a few ticks, and not once the timer has given them all.
-    monkeypatch.setattr(runner, "MAX_STEPS", 60)
+    # wall clock. The limit there is on the firings of one actor at one tag,
+    # and a choice let go fires at the tag it waited with: the limit is met
+    # after a few ticks, and not once the timer has given them all.
+    monkeypatch.setattr(runner, "MAX_STEPS", 6)
     ticks: list[int] = []
 
     @timer(every=seconds(0.05))
@@ -1464,7 +1467,7 @@ def test_a_cycle_that_is_let_go_for_ever_meets_the_limit_of_steps(
         connect(g.Out, r.Other)
         connect(f.Tick, n.In)
 
-    with pytest.raises(RuntimeError, match="steps"):
+    with pytest.raises(RuntimeError, match="steps at one instant"):
         wall_run(flow, out_dir=str(tmp_path), run_id="r", activations=120, max_workers=4)
     # A few ticks have gone by, and not the hundred and twenty of the run.
     assert 0 < len(ticks) < 60
@@ -1728,3 +1731,917 @@ def test_a_token_on_its_way_is_waited_for_whatever_it_goes_through(
                 max_workers=workers,
             )
             assert outputs["Out"] == ["b", "a"], (workers, turn)
+
+
+# ── What a choice must not wait for, and what it must not miss ────────────
+
+
+def _held(pause: float) -> Any:
+    """A task that hands a file on after *pause* seconds of real time and
+    none of the run's: what comes after it starts late."""
+
+    @task
+    class Held:
+        class Ports:
+            In = Port[File](direction="in")
+            Out = Port[File](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def work(self, request: Any) -> Any:
+            time.sleep(pause)
+            return request
+
+    return Held
+
+
+def test_a_limit_inside_a_branch_fires_and_the_run_ends(tmp_path: Path) -> None:
+    # The reviewer is in a workflow nested in the branch of an if, and the
+    # tool it waits for is two workflows above it. The second request starts
+    # late, so the limit is certain only once the tool has run for as long,
+    # and the reviewer asks to be asked again then. When that time had come,
+    # the workflow that holds the if said so in every pass and asked its own
+    # actors again, a source among them that is always worth asking: it never
+    # had a pass with nothing to do, never went into the branch, and the run
+    # never ended.
+    code = (
+        "import sys, time; pause = float(open(sys.argv[2]).read()); time.sleep(pause); "
+        "open(sys.argv[1], 'w').write(str(pause))"
+    )
+
+    @tool(cmd=sys.executable, args=["-c", code, "{out.Out}", "{in.In}"])
+    class Sleeper:
+        class Ports:
+            In = Port[File](direction="in")
+            Out = Port[File](direction="out", ext=".txt")
+
+    quick, slow = tmp_path / "quick.txt", tmp_path / "slow.txt"
+    quick.write_text("0.05")
+    slow.write_text("0.6")
+
+    @task
+    class Requests:
+        _n: int = 0
+
+        class Ports:
+            Out = Port[File](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: self._n < 2)
+        def emit(self) -> str:
+            self._n += 1
+            return str(quick if self._n == 1 else slow)
+
+    @task
+    class Held:
+        _n: int = 0
+
+        class Ports:
+            In = Port[File](direction="in")
+            Out = Port[File](direction="out")
+
+        # The second request only, for real time and none of the run's.
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def work(self, request: Any) -> Any:
+            self._n += 1
+            if self._n == 2:
+                time.sleep(0.4)
+            return request
+
+    @task
+    class Review:
+        class Ports:
+            Answer = Port[File](direction="in")
+            Late = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"Answer": 1}, produces={"Out": 1})
+        def take(self, answer: Any) -> str:
+            return "answer"
+
+        @action(consumes={"Late": 1}, produces={"Out": 1})
+        def limit(self, late: Any) -> str:
+            return "limit"
+
+    Yes, Late = _once(True), _once("late")
+
+    @workflow(inputs={"Answer": File(ext=".txt")}, outputs={"Out": str})
+    def reviewed() -> None:
+        r = Review()
+        late = Late()
+        connect("Answer", r.Answer)
+        connect(late.Out, r.Late, after=seconds(0.3))
+        connect(r.Out, "Out")
+
+    @workflow(inputs={"Answer": File(ext=".txt")}, outputs={"Out": str})
+    def branched() -> None:
+        y = Yes()
+        cond = if_(None)
+        with cond.then:
+            n = reviewed()
+            connect("Answer", n.Answer)
+            connect(n.Out, "Out")
+        connect(y.Out, cond.cond)
+
+    @workflow(outputs={"Out": str})
+    def flow() -> None:
+        q = Requests()
+        h = Held()
+        t = Sleeper()
+        w = branched()
+        connect(q.Out, h.In)
+        connect(h.Out, t.In)
+        connect(t.Out, w.Answer)
+        connect(w.Out, "Out")
+
+    stop = threading.Event()
+    watchdog = threading.Timer(20, stop.set)
+    watchdog.start()
+    try:
+        outputs = wall_run(
+            flow, out_dir=str(tmp_path / "out"), run_id="r", max_workers=4, stop=stop
+        )
+    finally:
+        watchdog.cancel()
+
+    # The run ended by itself, and the limit fired on its way.
+    assert not stop.is_set()
+    assert outputs["Out"].count("limit") == 1
+
+
+def test_a_source_that_is_only_asked_does_not_hold_a_limit(tmp_path: Path) -> None:
+    # An actor was shown as firing from the moment it was asked, before it
+    # was known whether it had anything to fire. The source here has given
+    # its one token, and its guard takes thirty milliseconds to say that it
+    # has no other. The actor that chooses was asked in the same pass, when
+    # the token on B was released: it read the source as a firing that could
+    # still give a token on A, and waited. Nothing says when such an asking
+    # is over, and `b` fired only when the tool beside them, which has
+    # nothing to do with either, came to its end.
+    fired: dict[str, float] = {}
+
+    def no_more(self: Any) -> bool:
+        if self._done:
+            time.sleep(0.03)
+        return not self._done
+
+    @task
+    class Source:
+        _done: bool = False
+
+        class Ports:
+            Out = Port[Any](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(no_more)
+        def emit(self) -> Any:
+            self._done = True
+            return "data"
+
+    @task
+    class Chooser:
+        class Ports:
+            A = Port[Any](direction="in")
+            B = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"A": 1}, produces={"Out": 1})
+        def a(self, x: Any) -> str:
+            fired["a"] = time.monotonic()
+            return "a"
+
+        @action(consumes={"B": 1}, produces={"Out": 1})
+        def b(self, x: Any) -> str:
+            fired["b"] = time.monotonic()
+            return "b"
+
+    Sleeper = _sleeper(1.5)
+
+    @workflow(inputs={"In": File(ext=".txt")}, outputs={"Out": str, "Other": File(ext=".txt")})
+    def flow() -> None:
+        s = Source()
+        c = Chooser()
+        t = Sleeper()
+        connect(s.Out, c.A)
+        connect("In", c.B, after=seconds(0.2))
+        connect("In", t.In)
+        connect(t.Out, "Other")
+        connect(c.Out, "Out")
+
+    outputs = wall_run(
+        flow, inputs={"In": _payload(tmp_path)}, out_dir=str(tmp_path), run_id="r", max_workers=4
+    )
+    ended = time.monotonic()
+
+    assert outputs["Out"] == ["a", "b"]
+    # `b` fires 0.2 s into the run, and the tool runs for 1.5 s: more than a
+    # second apart, where they were a few milliseconds apart.
+    assert ended - fired["b"] > 0.4
+
+
+def test_a_source_that_is_only_asked_does_not_change_the_order(tmp_path: Path) -> None:
+    # The same on the logical clock, where it changed what the run gives.
+    # `silent` never gives anything. `first` holds a token for `x` and fires
+    # it once `silent` can give nothing for `y`; that token reaches `second`
+    # with the tag of the one that waits there on B, and `a`, declared first,
+    # goes first. Asked while `silent` was being asked, `first` waited for
+    # it, and nobody asked it again: the run went quiet with both waiting,
+    # `second` was let go, and `b` went first. With one worker nobody is
+    # asked while another is, so one worker and four gave two orders.
+    asking = threading.Event()
+    together = {"on": False}
+
+    def never(self: Any) -> bool:
+        asking.set()
+        time.sleep(0.03)
+        asking.clear()
+        return False
+
+    def while_asked(self: Any, v: Any) -> bool:
+        # With several workers: held until `silent` is being asked, so that
+        # the reading that follows is made at that moment, and not by luck.
+        if together["on"]:
+            asking.wait(0.2)
+        return True
+
+    @task
+    class Silent:
+        class Ports:
+            Out = Port[Any](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(never)
+        def emit(self) -> Any:
+            return 1
+
+    @task
+    class First:
+        class Ports:
+            X = Port[Any](direction="in")
+            Y = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"Y": 1}, produces={"Out": 1})
+        def y(self, v: Any) -> Any:
+            return v
+
+        @action(consumes={"X": 1}, produces={"Out": 1})
+        @guard(while_asked)
+        def x(self, v: Any) -> Any:
+            return v
+
+    One, Two = _once(1), _once(2)
+
+    for workers, repeats in ((1, 1), (4, 2)):
+        together["on"] = workers > 1
+        for turn in range(repeats):
+            Second = _chooser([], first="a")
+
+            @workflow(outputs={"Out": str, "Ticks": Any})
+            def flow() -> None:
+                c2 = Second()
+                one = One()
+                silent = Silent()
+                c1 = First()
+                two = Two()
+                h = Hourly()
+                connect(one.Out, c1.X)
+                connect(silent.Out, c1.Y)
+                connect(c1.Out, c2.A)
+                connect(two.Out, c2.B)
+                connect(c2.Out, "Out")
+                connect(h.Tick, "Ticks")
+
+            outputs = run(
+                flow,
+                out_dir=str(tmp_path),
+                run_id=f"w{workers}t{turn}",
+                activations=1,
+                max_workers=workers,
+            )
+            assert outputs["Out"] == ["a", "b"], (workers, turn)
+
+
+def test_a_tool_that_carries_actions_is_seen_while_it_runs(tmp_path: Path) -> None:
+    # A tool runs its command, whatever actions its class carries. Two of
+    # them on two ports made it an actor that chooses, which shows its firing
+    # only once it has chosen, and a tool never chooses: its token was out of
+    # every queue with no firing to show for it. The reviewer read that
+    # nothing could come any more and fired its limit while the tool ran,
+    # before an answer tagged earlier.
+    code = (
+        "import sys, time; time.sleep(0.05); open(sys.argv[1], 'w').write(open(sys.argv[2]).read())"
+    )
+
+    @tool(cmd=sys.executable, args=["-c", code, "{out.Out}", "{in.In}"])
+    class Sleeper:
+        class Ports:
+            In = Port[File](direction="in")
+            Hint = Port[File](direction="in")
+            Out = Port[File](direction="out", ext=".txt")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def on_in(self, x: Any) -> Any:
+            return x
+
+        @action(consumes={"Hint": 1}, produces={"Out": 1})
+        def on_hint(self, x: Any) -> Any:
+            return x
+
+    log: list[Any] = []
+    Held, Review = _held(0.5), _tool_review(log)
+
+    @workflow(inputs={"In": File(ext=".txt"), "Hint": File(ext=".txt")}, outputs={"Out": str})
+    def flow() -> None:
+        h = Held()
+        t = Sleeper()
+        r = Review()
+        connect("In", h.In)
+        connect(h.Out, t.In)
+        connect("Hint", t.Hint)
+        connect("In", r.Late, after=seconds(0.3))
+        connect(t.Out, r.Answer)
+        connect(r.Out, "Out")
+
+    wall_run(
+        flow,
+        inputs={"In": _payload(tmp_path), "Hint": _payload(tmp_path)},
+        out_dir=str(tmp_path),
+        run_id="r",
+        max_workers=4,
+    )
+
+    # The tool starts half a second late and takes a few hundredths: its
+    # answer is tagged well before the limit (0.3 s) and is taken first, at
+    # its own tag. Taken after the limit, it fired at the clock the limit
+    # had left, and the two firings had one tag.
+    assert sorted(what for what, _tag, _at in log) == ["answer", "limit"]
+    (_first, first_tag, _), (_second, second_tag, _) = log
+    assert first_tag < second_tag
+
+
+def test_a_choice_that_is_level_with_a_tool_is_not_asked_in_a_loop(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # The reviewer is busy until 0.6 s, and the limit would start then. The
+    # tool started half a second late: what it can still give is earlier
+    # than 0.6 s until it has run for as long, at 1.1 s. For that half
+    # second the answer and the limit would start together, at the clock of
+    # the reviewer, and the answer is declared first: the reviewer waits. It
+    # asked to be asked again once the time the tool has run would pass the
+    # start it waits with, and counted what was left from its own clock,
+    # where nothing is left: again at once, every half a millisecond.
+    asked = {"count": 0}
+    choose = runner._choose_by_time
+
+    def counted(actor: Any, *args: Any, **kwargs: Any) -> Any:
+        if actor.name == "r":
+            asked["count"] += 1
+        return choose(actor, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "_choose_by_time", counted)
+    fired: list[str] = []
+
+    @task
+    class Review:
+        class Ports:
+            Kick = Port[File](direction="in")
+            Answer = Port[File](direction="in")
+            Late = Port[File](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"Kick": 1}, produces={"Out": 1}, delay=seconds(0.6))
+        def warm(self, x: Any) -> str:
+            fired.append("warm")
+            return "warm"
+
+        @action(consumes={"Answer": 1}, produces={"Out": 1})
+        def take(self, answer: Any) -> str:
+            fired.append("answer")
+            return "answer"
+
+        @action(consumes={"Late": 1}, produces={"Out": 1})
+        def limit(self, request: Any) -> str:
+            fired.append("limit")
+            return "limit"
+
+    Held, Sleeper = _held(0.5), _sleeper(0.9)
+
+    @workflow(inputs={"In": File(ext=".txt")}, outputs={"Out": str})
+    def flow() -> None:
+        h = Held()
+        t = Sleeper()
+        r = Review()
+        connect("In", h.In)
+        connect(h.Out, t.In)
+        connect("In", r.Kick)
+        connect("In", r.Late, after=seconds(0.3))
+        connect(t.Out, r.Answer)
+        connect(r.Out, "Out")
+
+    wall_run(
+        flow, inputs={"In": _payload(tmp_path)}, out_dir=str(tmp_path), run_id="r", max_workers=4
+    )
+
+    assert fired == ["warm", "limit", "answer"]
+    # A handful of times, where it was some four hundred.
+    assert asked["count"] < 60
+
+
+def test_a_long_line_of_actors_before_a_choice_is_read(tmp_path: Path, monkeypatch: Any) -> None:
+    # What can still arrive is read by going upstream, a few calls an actor:
+    # with some 260 actors in a line before it, the actor that chooses ended
+    # the run with a RecursionError. Past a depth the answer is "not known",
+    # and the actor waits for its token as it does behind a short line.
+    @task
+    class Hand:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: Any) -> Any:
+            return x
+
+    Chooser, One = _chooser([], first="b"), _once(1)
+
+    @workflow(outputs={"Out": str})
+    def flow() -> None:
+        s = One()
+        c = Chooser()
+        connect(s.Out, c.A)
+        previous = s.Out
+        for _ in range(300):
+            p = Hand()
+            connect(previous, p.In)
+            previous = p.Out
+        connect(previous, c.B)
+        connect(c.Out, "Out")
+
+    # Where a class is declared is read from its file for every actor made
+    # of it: once here, and not three hundred times.
+    located = functools.cache(graph._definition_location)
+    monkeypatch.setattr(graph, "_definition_location", located)
+
+    plan = _plan(flow)
+    outputs = runner.execute_plan(plan, out_dir=tmp_path, max_workers=1)
+
+    # The token on B has the tag of the one on A, and `b` is declared first.
+    assert outputs["Out"] == ["b", "a"]
+
+
+def _slow_asking(monkeypatch: Any, pause: float) -> None:
+    """Have an agent take *pause* seconds to copy the shared context, which
+    it does before it looks at its inputs: a large context, made short."""
+    view = runner._build_context_view
+
+    def slow_view(plan: Any, actor: Any, policy: Any) -> Any:
+        time.sleep(pause)
+        return view(plan, actor, policy)
+
+    monkeypatch.setattr(runner, "_build_context_view", slow_view)
+
+
+def _slow_agent(monkeypatch: Any, pause: float, ended: list[float]) -> None:
+    """Have the mock agent take *pause* seconds, and note when it ends."""
+    import wfpy._invoke_runtime as invoke_runtime
+
+    mock = invoke_runtime.invoke_mock_agent
+
+    def slow_mock(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(pause)
+        ended.append(time.monotonic())
+        return mock(*args, **kwargs)
+
+    monkeypatch.setattr(invoke_runtime, "invoke_mock_agent", slow_mock)
+
+
+def test_an_agent_that_is_only_asked_does_not_hold_a_limit(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # The agent needs a token on both its ports and has one on X only: it
+    # is asked, and answers that it has nothing to fire. While it was asked
+    # it was shown as a firing under way, one that began at its clock (the
+    # start of the run): the actor that chooses, asked in the same pass,
+    # took the limit for too early by half a second, and asked to be asked
+    # again that much later, when the two were asked together once more.
+    # An agent is under way once it takes a token, and not before.
+    _slow_asking(monkeypatch, 0.02)
+    fired: dict[str, float] = {}
+
+    @task
+    class Never:
+        class Ports:
+            Out = Port[Any](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: False)
+        def emit(self) -> Any:
+            return None
+
+    @agent(prompt="say", transport="mock", mock_outputs={"Out": "hello"})
+    class Both:
+        class Ports:
+            X = Port[Any](direction="in")
+            Y = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+    @task
+    class Chooser:
+        class Ports:
+            A = Port[Any](direction="in")
+            B = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"B": 1}, produces={"Out": 1})
+        def b(self, x: Any) -> str:
+            fired["b"] = time.monotonic()
+            return "b"
+
+        @action(consumes={"A": 1}, produces={"Out": 1})
+        def a(self, x: Any) -> str:
+            return "a"
+
+    Sleeper = _sleeper(2.5)
+
+    @workflow(inputs={"In": File(ext=".txt")}, outputs={"Out": str, "Other": File(ext=".txt")})
+    def flow() -> None:
+        n = Never()
+        g = Both()
+        c = Chooser()
+        t = Sleeper()
+        connect("In", c.B, after=seconds(0.5))
+        connect("In", g.X, after=seconds(0.5))
+        connect(n.Out, g.Y)
+        connect(g.Out, c.A)
+        connect("In", t.In)
+        connect(t.Out, "Other")
+        connect(c.Out, "Out")
+
+    outputs = wall_run(
+        flow, inputs={"In": _payload(tmp_path)}, out_dir=str(tmp_path), run_id="r", max_workers=4
+    )
+    ended = time.monotonic()
+
+    assert outputs["Out"] == ["b"]
+    # `b` fires half a second into the run and the tool runs for 2.5 s: two
+    # seconds apart. Asked again half a second late, once, it is 1.5 s.
+    assert ended - fired["b"] > 1.75
+
+
+def test_an_agent_that_fires_out_of_its_budget_is_seen_while_it_runs(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # The agent has its input connected and fires without a token, out of
+    # its budget: nothing it takes says that it is under way. Read by its
+    # tokens alone it gives nothing once the budget is spent, and `a`, an
+    # hour later than what the agent is about to give, fired before it. The
+    # agent says that it is under way before it spends its budget.
+    _slow_agent(monkeypatch, 0.4, [])
+
+    @task
+    class Eat:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: Any) -> Any:
+            return None
+
+    @agent(prompt="say", transport="mock", mock_outputs={"Out": "hello"}, fireable_without_input=1)
+    class Say:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+    @task
+    class Nudge:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: Any) -> Any:
+            # It ends while the agent is in its call, and has the actor
+            # that chooses asked again then.
+            time.sleep(0.15)
+            return x
+
+    @task
+    class Sink:
+        class Ports:
+            In = Port[Any](direction="in")
+
+        @action(consumes={"In": 1})
+        def go(self, x: Any) -> None:
+            return None
+
+    @workflow(inputs={"Go": Any}, outputs={"Out": Any})
+    def child() -> None:
+        e = Eat()
+        s = Say()
+        connect("Go", e.In)
+        connect(e.Out, s.In)
+        connect(s.Out, "Out")
+
+    One = _once("go")
+
+    for index, workers in enumerate((4, 4, 1)):
+        order: list[Any] = []
+        Chooser = _chooser(order, first="a")
+
+        @workflow(outputs={"Out": str})
+        def flow() -> None:
+            one = One()
+            inner = child()
+            n = Nudge()
+            k = Sink()
+            c = Chooser()
+            connect(one.Out, inner.Go, after=hours(1))
+            connect(one.Out, c.A, after=hours(1))
+            connect(one.Out, n.In, after=hours(1))
+            connect(n.Out, k.In)
+            connect(inner.Out, c.B)
+            connect(c.Out, "Out")
+
+        outputs = run(flow, out_dir=str(tmp_path), run_id=f"r{index}", max_workers=workers)
+        assert outputs["Out"] == ["b", "a"], workers
+
+
+def test_a_choice_is_asked_again_when_an_agent_takes_its_token(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # The actor that chooses is asked while the agent, which has a token
+    # 0.1 s earlier than its own, has not taken it yet (it copies the shared
+    # context first): the agent may still give something earlier, and the
+    # actor waits. Once the agent has taken its token its end rises with the
+    # clock, and is past the token on A at once. No token moves to say so:
+    # the take itself has the actor asked again, and `a` does not wait for
+    # the second the agent takes.
+    _slow_asking(monkeypatch, 0.2)
+    agent_ended: list[float] = []
+    _slow_agent(monkeypatch, 1.0, agent_ended)
+    fired: dict[str, float] = {}
+
+    @agent(prompt="say", transport="mock", mock_outputs={"Out": "hello"})
+    class Say:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+    @task
+    class Chooser:
+        class Ports:
+            A = Port[Any](direction="in")
+            B = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"B": 1}, produces={"Out": 1})
+        def b(self, x: Any) -> str:
+            return "b"
+
+        @action(consumes={"A": 1}, produces={"Out": 1})
+        def a(self, x: Any) -> str:
+            fired["a"] = time.monotonic()
+            return "a"
+
+    One = _once("go")
+
+    @workflow(outputs={"Out": str})
+    def flow() -> None:
+        one = One()
+        g = Say()
+        c = Chooser()
+        connect(one.Out, g.In, after=seconds(1.0))
+        connect(one.Out, c.A, after=seconds(1.1))
+        connect(g.Out, c.B)
+        connect(c.Out, "Out")
+
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", max_workers=4)
+
+    assert outputs["Out"] == ["a", "b"]
+    # `a` fires when the agent takes its token, a second before it ends.
+    assert agent_ended[0] - fired["a"] > 0.6
+
+
+def test_a_choice_in_a_running_nested_workflow_is_asked_again_from_outside(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # As the test before, with the actor that chooses in a nested workflow
+    # that has a long firing in flight of its own: its scheduler is in its
+    # wait, and hears nothing of the plan around it, where the agent is.
+    # The agent's take was told to that plan and to those around it only,
+    # and `a` fired when the long firing inside ended. It is told to every
+    # plan of the run.
+    _slow_asking(monkeypatch, 0.05)
+    _slow_agent(monkeypatch, 1.0, [])
+    fired: dict[str, float] = {}
+
+    @timer(every=seconds(0.5))
+    class Slow:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @timer(every=seconds(0.25))
+    class Fast:
+        class Ports:
+            Tick = Port[Tick](direction="out")
+
+    @agent(prompt="say", transport="mock", mock_outputs={"Out": "hello"})
+    class Say:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+    @task
+    class Busy:
+        class Ports:
+            In = Port[Tick](direction="in")
+
+        @action(consumes={"In": 1})
+        def go(self, tick: Tick) -> None:
+            if tick.index == 0:
+                time.sleep(2.0)
+                fired["busy"] = time.monotonic()
+
+    @task
+    class Chooser:
+        class Ports:
+            A = Port[Tick](direction="in")
+            B = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"B": 1}, produces={"Out": 1})
+        def b(self, x: Any) -> str:
+            return "b"
+
+        @action(consumes={"A": 1}, produces={"Out": 1})
+        def a(self, tick: Tick) -> str:
+            fired[f"a{tick.index}"] = time.monotonic()
+            return "a"
+
+    @workflow(inputs={"B": str}, outputs={"Out": Any})
+    def inner() -> None:
+        t = Fast()
+        busy = Busy()
+        c = Chooser()
+        connect(t.Tick, c.A)
+        connect(t.Tick, busy.In)
+        connect("B", c.B)
+        connect(c.Out, "Out")
+
+    @workflow(outputs={"Out": Any})
+    def flow() -> None:
+        t = Slow()
+        s = Say()
+        w = inner()
+        connect(t.Tick, s.In)
+        connect(s.Out, w.B)
+        connect(w.Out, "Out")
+
+    # Three ticks: the fast one at 0.25 s, then one of each at 0.5 s.
+    outputs = wall_run(flow, out_dir=str(tmp_path), run_id="r", activations=3, max_workers=4)
+
+    assert outputs["Out"] == ["a", "a", "b"]
+    # The second `a` fires as the agent takes its tick, at about 0.55 s, and
+    # the long firing inside ends at 2.25 s.
+    assert fired["busy"] - fired["a1"] > 1.0
+
+
+def test_an_actor_is_not_under_way_for_being_asked(tmp_path: Path) -> None:
+    # A firing is shown on its actor as soon as the actor is asked, and is
+    # under way only once it takes a token, or says itself that it fires
+    # with none. One that is merely asked may answer that it has nothing to
+    # fire, and read as under way meanwhile it is a firing that began at its
+    # actor's clock: a tool or a design with no input, asked again at every
+    # step of the run after it has fired its once, was read so.
+    @tool(cmd=sys.executable, args=["-c", "pass", "{out.Out}"])
+    class Alone:
+        class Ports:
+            Out = Port[File](direction="out", ext=".txt")
+
+    @agent(prompt="say", transport="mock", mock_outputs={"Out": "hello"})
+    class Say:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[str](direction="out")
+
+    Chooser = _chooser([])
+
+    @workflow(inputs={"In": Any}, outputs={"Out": str})
+    def flow() -> None:
+        t = Alone()
+        s = Say()
+        c = Chooser()
+        connect("In", s.In)
+        connect(t.Out, c.A)
+        connect(s.Out, c.B)
+        connect(c.Out, "Out")
+
+    plan = _plan(flow)
+    assert plan.clock.choosing
+    for name in ("t", "s"):
+        actor = next(a for a in plan.actors if a.name == name)
+        with runner._atomic_firing(actor, plan):
+            assert actor.firing is not None
+            assert not actor.firing.under_way, name
+            if name == "t":
+                # Where a tool with no input is certain to fire.
+                plan.fires_with_no_token()
+                assert actor.firing.under_way
+        assert actor.firing is None
+
+
+def test_only_the_actors_that_choose_are_asked_again_for_a_take(tmp_path: Path) -> None:
+    # What `_ask_choices_again` says goes to every plan of the run, and is
+    # not progress: said as progress, each token a tool took had every
+    # waiting actor of every running workflow asked again, and a run with
+    # six workflows beside a line of tools took four times as long. Only an
+    # actor that chooses, or a nested workflow that holds one, is asked
+    # again for it.
+    @task
+    class Pass:
+        class Ports:
+            In = Port[Any](direction="in")
+            Out = Port[Any](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: Any) -> Any:
+            return x
+
+    Chooser = _chooser([])
+
+    @workflow(inputs={"A": Any, "B": Any}, outputs={"Out": str})
+    def choosing() -> None:
+        c = Chooser()
+        connect("A", c.A)
+        connect("B", c.B)
+        connect(c.Out, "Out")
+
+    @workflow(inputs={"In": Any}, outputs={"Out": Any})
+    def plain() -> None:
+        p = Pass()
+        connect("In", p.In)
+        connect(p.Out, "Out")
+
+    @workflow(inputs={"A": Any, "B": Any}, outputs={"Out": str, "Other": Any})
+    def flow() -> None:
+        w = choosing()
+        q = plain()
+        p = Pass()
+        connect("A", w.A)
+        connect("B", p.In)
+        connect(p.Out, w.B)
+        connect("A", q.In)
+        connect(w.Out, "Out")
+        connect(q.Out, "Other")
+
+    plan = _plan(flow)
+    actors = {a.name: a for a in plan.actors}
+    assert {name: a.holds_chooser for name, a in actors.items()} == {
+        "w": True,
+        "q": False,
+        "p": False,
+    }
+    inner, beside = actors["w"].sub_plan, actors["q"].sub_plan
+    assert [a.holds_chooser for a in inner.actors] == [True]
+
+    # Said from the workflow beside the one that holds the actor.
+    runner._ask_choices_again(beside)
+
+    for each in (plan, inner, beside):
+        assert each._scheduler_choices_seq == 1
+        assert each._scheduler_progress_seq == 0
+
+
+def test_the_last_counted_tick_is_said_to_the_actors_that_choose(tmp_path: Path) -> None:
+    # With `activations` the tick that spends the count ends the ticks of
+    # every timer of the run, in every plan: what an actor that chooses read
+    # of a timer elsewhere ("its next tick may still come") is no longer
+    # so, and no token says it in that actor's plan. The timer that gave
+    # the tick says it, once.
+    Chooser = _chooser([])
+
+    @workflow(inputs={"B": Any}, outputs={"Out": str})
+    def flow() -> None:
+        t = Hourly()
+        c = Chooser()
+        connect(t.Tick, c.A)
+        connect("B", c.B)
+        connect(c.Out, "Out")
+
+    plan = _plan(flow)
+    plan.clock.activations = 2
+    runner._check_timers(plan)
+    timer_actor = next(a for a in plan.actors if a.name == "t")
+
+    plan.clock.logical = plan.epoch + 3 * 3600 * SECOND
+    assert runner._step_timer(timer_actor, plan)
+    assert plan._scheduler_choices_seq == 0
+
+    assert runner._step_timer(timer_actor, plan)
+    assert plan.clock.activations == 0
+    assert plan._scheduler_choices_seq == 1
+
+    assert not runner._step_timer(timer_actor, plan)
+    assert plan._scheduler_choices_seq == 1

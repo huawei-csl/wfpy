@@ -305,7 +305,10 @@ A run has a clock, and a tag is compared with it:
 Thus, a `delay` or an `after` is a wait, and not only a number on a token. A
 workflow that declares no time (no timer, no `delay`, no `after`, no `At`) is
 not concerned: no tag of it is compared with the clock, so nothing is ever
-held, whatever the clock of the machine says.
+held, whatever the clock of the machine says. A run that is given `until` is
+the exception: it is told where to end, so it is a timed run whatever its
+workflow declares (in every respect, the choice by time included), and
+`until` bounds a loop of agents that declares nothing.
 
 The clock is one of two.
 
@@ -386,12 +389,16 @@ declared in the branch of an `if_()` or the body of a `loop()` (the run is
 refused): a timer runs for the whole run, and a branch only while its `if_()`
 fires. Declare it outside and connect its tick in.
 
-The limit of steps of a run (a guard against a cycle that never ends) counts
-the firings between two ticks, or two idle moments, and not those of the whole
-run: a run that lives for weeks is not a loop. A jump of the logical clock is
-neither, so a cycle that has a delay still meets the limit there, and a tick
-starts the count again only if the run had gone quiet before it, so a cycle
-with no delay meets it beside a timer too.
+The limit of steps of a run is a guard against a cycle that never ends, and a
+run that lives for weeks is not one. On the logical clock it counts the
+firings between two ticks, or two idle moments, and not those of the whole
+run. A jump of the clock is neither, so a cycle that has a delay still meets
+the limit there, and a tick starts the count again only if the run had gone
+quiet before it, so a cycle with no delay meets it beside a timer too. On the
+wall clock time passes by itself, and the limit is on the firings of one actor
+at one tag with no wait of the run between them: a cycle with no delay meets
+it, and a pipeline that is never quiet between two ticks, or a task that feeds
+itself with a delay, does not.
 
 ### Choosing by time
 
@@ -480,8 +487,11 @@ On the wall clock, the moment a choice is answered can be later than its tag
 (the tag itself is right). A limit on a tool fires while the tool still runs.
 However, a choice that waits for an idle actor which could fire by itself is
 answered when that actor has fired or the instant is quiet. One in the branch
-of an `if_()` or the body of a `loop()` is answered when nothing outside it is
-in flight.
+of an `if_()` or the body of a `loop()` is answered when nothing of its plan
+is in flight. A branch runs between the firings of the plan around it, so
+beside a pipeline that a timer keeps busy without a pause, an `if_()` or a
+`loop()` waits for its turn, and so does a token that time releases into it.
+Work that must be on time belongs outside them.
 
 A source that the environment feeds and the cancelling of a firing in flight
 (a limit that stops the agent it gives up on) are the next steps of

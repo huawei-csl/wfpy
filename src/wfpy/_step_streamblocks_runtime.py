@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ._run_artifacts import _record_edge_token
+from ._time_runtime import begins_with_no_token
 from .core import TaskMeta
 from .types import Resource, infer_resource_kind
 
@@ -77,6 +78,9 @@ def _hand_on_network(actor: Any, network: str, plan: Any) -> bool:
                 q.dequeue()
     elif actor.fire_count > 0:
         return False
+    else:
+        # It fires, and takes no token that would say so.
+        begins_with_no_token(plan)
 
     try:
         plan.wf_input_resource_paths.add(str(Path(network).resolve()))
@@ -121,6 +125,9 @@ def _step_streamblocks_instance(
         if not queues or any(q.size() == 0 for q in queues):
             return False
 
+    if not meta.input_ports:
+        # It fires, and takes no token that would say so.
+        begins_with_no_token(plan)
     input_values: dict[str, str] = {}
     for port_name in meta.input_ports:
         for q in actor.in_queues.get(port_name, []):

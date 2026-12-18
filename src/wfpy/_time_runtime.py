@@ -20,7 +20,7 @@ from __future__ import annotations
 import dataclasses
 import threading
 import time as _clock
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -107,7 +107,7 @@ class FiringTime:
     moves the start.
     """
 
-    __slots__ = ("epoch", "start", "delay", "end", "wall", "_began")
+    __slots__ = ("epoch", "start", "delay", "end", "wall", "_began", "under_way")
 
     def __init__(self, epoch: int, clock: int | None, delay: int | None) -> None:
         # The start of the run: the tag of a token that carries none.
@@ -118,6 +118,12 @@ class FiringTime:
         # The wall clock when the firing began, for the journal.
         self.wall = now()
         self._began = _clock.perf_counter_ns()
+        # Whether the firing has begun for an actor that reads it from
+        # another thread (a choice by time): set when it takes its first
+        # token, with the queue held and its start already raised by that
+        # token. Until then its actor is only asked whether it can fire, and
+        # may well answer that it cannot.
+        self.under_way = False
 
     def take(self, tag: int) -> None:
         """Note the tag of a token the firing took."""
@@ -168,6 +174,39 @@ def set_current(firing: FiringTime | None) -> FiringTime | None:
 _UNITS = {"s": seconds, "m": minutes, "h": hours, "d": days}
 
 
+def _writes_hour_24(text: str, when: datetime) -> bool:
+    """Whether *when*, read from *text*, is the midnight that the text writes
+    as hour 24 of the day before, whatever stands between its date and its
+    time (any one character may).
+
+    The parser is asked, and the text is not taken apart by guess: hour 24
+    is read as the next midnight, so the date the text begins with is then
+    the day before the one that was read. A 24 anywhere else (the day, the
+    minutes, the seconds, the zone) leaves the two the same day.
+    """
+    if (when.hour, when.minute, when.second, when.microsecond) != (0, 0, 0, 0):
+        return False
+    for length in (10, 8, 7):
+        if text[length + 1 : length + 3] != "24":
+            continue
+        try:
+            written = date.fromisoformat(text[:length])
+        except ValueError:
+            continue
+        if written + timedelta(days=1) == when.date():
+            return True
+    return False
+
+
+def begins_with_no_token(plan: Any) -> None:
+    """Say that the firing on this thread is under way though it takes no
+    token (a tool or a design with no input connected), for a plan that
+    reads it (`FifoPlan.fires_with_no_token`)."""
+    begun = getattr(plan, "fires_with_no_token", None)
+    if begun is not None:
+        begun()
+
+
 def parse_until(text: str) -> datetime | timedelta:
     """What ``wfpy run --until`` takes: a duration from the start of the run
     (``45s``, ``90m``, ``12h``, ``30d``) or a time that names its time zone
@@ -185,6 +224,10 @@ def parse_until(text: str) -> datetime | timedelta:
     try:
         when = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
+        when = None
+    # Hour 24 is read as the next midnight by some versions of Python and
+    # refused by others: refused here, by all.
+    if when is not None and _writes_hour_24(text, when):
         when = None
     if when is None or when.tzinfo is None:
         raise ValueError(
@@ -254,6 +297,10 @@ class RunClock:
         # limit counts the firings between two of them.
         self.ticks = 0
         self.idles = 0
+        # Counts the times the run waited for a tag on the wall clock,
+        # however briefly: the step limit there counts what fires with no
+        # such wait between.
+        self.waits = 0
         # Every timer of the run, with the plan it is in, in the order of the
         # workflow (the nested ones where their workflow stands). The top
         # scheduler fills it; with ``activations`` it is what orders the
@@ -394,10 +441,15 @@ class RunClock:
                     self.logical = wake
             return True
         told = False
+        waited = False
         while True:
             remaining = wake - self.horizon()
             if remaining <= 0:
                 return True
+            if not waited:
+                waited = True
+                with self._lock:
+                    self.waits += 1
             if not told and remaining >= IDLE_AFTER:
                 told = True
                 with self._lock:
@@ -487,7 +539,10 @@ class TimerSpec:
         start = time_of(epoch).astimezone(zone)
         of_day = time(*self.at)
         first = start.date()
-        if datetime.combine(first, of_day, tzinfo=zone) < start:
+        # Compared as instants: two times of day in one zone compare as they
+        # are written, which is wrong inside the hour a change of the clocks
+        # repeats or skips.
+        if tag_of(datetime.combine(first, of_day, tzinfo=zone)) < epoch:
             first += timedelta(days=1)
         return tag_of(datetime.combine(first + timedelta(days=index), of_day, tzinfo=zone))
 
@@ -511,7 +566,7 @@ def timer_spec(*, at: object, every: object, tz: object, what: str) -> TimerSpec
         raise ValueError(f'{what}: at= is a time of day written "HH:MM", not {at!r}') from None
     # "24:00" is read as midnight by some versions of Python and refused by
     # others: refused here, by all.
-    if of_day.tzinfo is not None or of_day.microsecond or at.strip().startswith("24"):
+    if of_day.tzinfo is not None or of_day.microsecond or at.strip().lstrip("Tt").startswith("24"):
         raise ValueError(f'{what}: at= is a time of day written "HH:MM", not {at!r}')
     if not isinstance(tz, str) or not tz:
         raise TypeError(

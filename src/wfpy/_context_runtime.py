@@ -371,7 +371,9 @@ class _ActionContextFacade:
 
         The wall clock in a run on it: a tick delivered after a restart is
         late by the time the run was down. On the logical clock a firing
-        happens at its own time, and nothing is late.
+        happens at its own time, and only what a tool or an agent took
+        beside it has moved the clock past it: the time of a measured firing
+        passes for real on either clock.
         """
         clock = getattr(self._plan, "clock", None)
         present = clock.horizon() if clock is not None else _time_runtime.now()
