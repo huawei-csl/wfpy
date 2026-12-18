@@ -1,15 +1,18 @@
-"""The journal reads the shared context, and a replay puts it back, under its lock.
+"""The shared context is read under its lock wherever a firing reads it.
 
 `_apply_context_patch` changes the store on worker threads under
-`plan._context_lock`. A firing journalled while another worker committed
-encoded the store without that lock: the run could end with "dictionary
-changed size during iteration", or journal a store with a version it did not
-hold, which a resume at a step then restored. These check where the lock is
-held, not a race, so they do not depend on timing.
+`plan._context_lock`. The journal of a firing, the context view a task is
+given before it fires, and `ctx.get` read the same store on other workers
+without that lock. A commit landing during such a read raised "dictionary
+changed size during iteration" and ended the run; the journal could also
+keep a store with a version it did not hold, which a resume at a step then
+restored. These check where the lock is held, not a race, so they do not
+depend on timing or on a free-threaded build.
 """
 
 from __future__ import annotations
 
+import copy
 import threading
 from pathlib import Path
 from typing import Any
@@ -18,9 +21,54 @@ import pytest
 
 import wfpy._journal_runtime as journal_runtime
 from wfpy import Port, action, connect, guard, run, task, workflow
+from wfpy._context_runtime import (
+    _ActionContextFacade,
+    _actor_context_policy,
+    _build_context_view,
+)
 from wfpy.runner import FifoPlan
 
 CONTEXT_FIELDS = ("context_store", "context_version", "context_commit_seq")
+
+
+class _WatchedStore(dict[str, Any]):
+    """A context store that notes, at each read, whether the plan's lock is held."""
+
+    def __init__(self, lock: Any, contents: dict[str, Any]) -> None:
+        super().__init__(contents)
+        self.lock = lock
+        self.held: list[bool] = []
+
+    def _note(self) -> None:
+        self.held.append(self.lock.locked())
+
+    def items(self) -> Any:
+        self._note()
+        return super().items()
+
+    def __iter__(self) -> Any:
+        self._note()
+        return super().__iter__()
+
+    def __contains__(self, key: object) -> bool:
+        self._note()
+        return super().__contains__(key)
+
+    def __getitem__(self, key: str) -> Any:
+        self._note()
+        return super().__getitem__(key)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
+        self._note()
+        return copy.deepcopy(dict(super().items()), memo)
+
+
+def _watched_plan(mode: str = "scoped") -> tuple[FifoPlan, _WatchedStore]:
+    plan = FifoPlan(name="ctx")
+    plan.context_config["mode"] = mode
+    store = _WatchedStore(plan._context_lock, {"global": {"goal": "ship"}})
+    plan.context_store = store
+    return plan, store
 
 
 def _notes() -> Any:
@@ -113,3 +161,24 @@ def test_a_replayed_context_is_put_back_under_its_lock(
     assert outputs["Out"] == [1, 2, 3]
     # The two firings before step 2 are replayed, each with its context.
     assert held == [(name, True) for name in CONTEXT_FIELDS] * 2
+
+
+@pytest.mark.parametrize("mode", ["scoped", "full"])
+def test_a_context_view_reads_the_store_under_its_lock(make_actor: Any, mode: str) -> None:
+    plan, store = _watched_plan(mode)
+    actor = make_actor("worker")
+
+    view = _build_context_view(plan, actor, _actor_context_policy(actor))
+
+    assert view == {"global": {"goal": "ship"}}
+    # One thread: the lock is held by the view or by nobody.
+    assert store.held and store.held == [True] * len(store.held)
+
+
+def test_ctx_get_reads_the_store_under_its_lock(make_actor: Any) -> None:
+    plan, store = _watched_plan()
+    actor = make_actor("worker")
+    ctx = _ActionContextFacade(plan, actor, _actor_context_policy(actor), {})
+
+    assert ctx.get("global.goal") == "ship"
+    assert store.held and store.held == [True] * len(store.held)
