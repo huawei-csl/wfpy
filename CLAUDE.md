@@ -125,6 +125,11 @@ Public API is re-exported from `src/wfpy/__init__.py`.
   (`src/wfpy/skills/*/SKILL.md`) say wfpy does, one small workflow a sentence.
   A failure there means a skill is wrong now: change the skill's text and the
   test in the commit that changes the behaviour.
+- `tests/test_agent_binary_file_inputs.py` holds the payload an agent is
+  given for a text `File` input, byte for byte, to text recorded before
+  binary files were given by path (`_agent_staging_runtime._binary_media_type`
+  is the rule). A change of the payload's shape changes those records in the
+  same commit.
 - `tests/test_examples.py` runs every tutorial example (`examples/NN_*.py`)
   and `tests/test_examples_advanced.py` every one in `examples/advanced/`
   (workflows that write and run workflows, each child a `wfpy run`

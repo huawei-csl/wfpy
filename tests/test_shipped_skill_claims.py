@@ -9,6 +9,7 @@ skill is wrong now: change the skill in the commit that changes the behaviour.
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -1354,6 +1355,117 @@ class TestWhatReachesTheConnector:
         assert Path(file_input["path"]).read_bytes() == big.read_bytes()
         assert file_input["content"] == "x" * AGENT_FILE_INPUT_MAX_CHARS
         assert file_input["truncated"] is True
+
+    def test_a_binary_file_input_is_its_path_and_no_text(self, tmp_path):
+        @agent(prompt="Look at it.", transport="mock", mock_outputs={"Out": "seen"})
+        class Viewer:
+            class Ports:
+                In = Port[File](direction="in")
+                Out = Port[str](direction="out")
+
+        @workflow(inputs={"In": File}, outputs={"Out": str})
+        def wf() -> None:
+            viewer = Viewer()
+            connect("In", viewer.In)
+            connect(viewer.Out, "Out")
+
+        image = tmp_path / "plot.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 64)
+        run(wf, {"In": str(image)}, out_dir=tmp_path, run_id="r", agent_debug=True)
+
+        debug = tmp_path / "r" / "agent-debug"
+        request = json.loads((debug / "viewer__request__0.json").read_text())
+        file_input = json.loads(request["payload"])["fileInputs"]["In"]
+        assert "content" not in file_input
+        assert file_input["binary"] is True
+        assert file_input["mediaType"] == "image/png"
+        assert file_input["sizeBytes"] == image.stat().st_size
+        assert Path(file_input["path"]).read_bytes() == image.read_bytes()
+
+    @pytest.mark.parametrize(
+        ("mode", "told_to_use_no_tool"), [("wfpy-none", True), ("native", False)]
+    )
+    def test_a_binary_file_input_is_read_only_with_native_tools(
+        self, tmp_path, mode, told_to_use_no_tool
+    ):
+        """Under the default `wfpy-none` a CLI agent is given no content and
+        is told to use no tool; `native` leaves the tools to it, and asks
+        nothing of it about the file."""
+        stand_in = tmp_path / "claude.py"
+        stand_in.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "Path(sys.argv[1]).write_text(sys.argv[-1], encoding='utf-8')\n"
+            "print(json.dumps({'outputs': {'Out': 'seen'}}))\n",
+            encoding="utf-8",
+        )
+        prompt_file = tmp_path / "prompt.txt"
+
+        @agent(
+            prompt="Look at it.",
+            transport="claude-cli",
+            use_skill=False,
+            stateful=False,
+            cli_tools_mode=mode,
+        )
+        class Viewer:
+            class Ports:
+                In = Port[File](direction="in")
+                Out = Port[str](direction="out")
+
+        @workflow(inputs={"In": File}, outputs={"Out": str})
+        def wf() -> None:
+            viewer = Viewer()
+            connect("In", viewer.In)
+            connect(viewer.Out, "Out")
+
+        image = tmp_path / "plot.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 64)
+        command = shlex.join([sys.executable, str(stand_in), str(prompt_file)])
+        result = run(
+            wf, {"In": str(image)}, out_dir=tmp_path, run_id="r", agent_cli_claude_command=command
+        )
+
+        assert result["Out"] == ["seen"]
+        prompt = prompt_file.read_text(encoding="utf-8")
+        payload = prompt.split("Runtime payload (strict JSON):\n", 1)[1]
+        file_input = json.JSONDecoder().raw_decode(payload)[0]["fileInputs"]["In"]
+        assert "content" not in file_input
+        assert Path(file_input["path"]).read_bytes() == image.read_bytes()
+        assert ("Do not use external tools" in prompt) is told_to_use_no_tool
+        # wfpy's own instruction, which the workflow's prompt has to override.
+        assert "Use only the JSON payload" in prompt
+
+    def test_a_binary_file_wfpy_does_not_recognise_is_read_as_text(self, tmp_path):
+        @agent(prompt="Look at it.", transport="mock", mock_outputs={"Out": "seen"})
+        class Reader:
+            class Ports:
+                In = Port[File](direction="in")
+                Out = Port[str](direction="out")
+
+        @workflow(inputs={"In": File}, outputs={"Out": str})
+        def wf() -> None:
+            reader = Reader()
+            connect("In", reader.In)
+            connect(reader.Out, "Out")
+
+        def newc(name: bytes, data: bytes, mode: int) -> bytes:
+            fields = [1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0]
+            head = b"070701" + b"".join(b"%08X" % field for field in fields) + name + b"\x00"
+            pad = b"\x00" * (-len(head) % 4)
+            return head + pad + data + b"\x00" * (-len(data) % 4)
+
+        # A cpio archive of one text file: ASCII headers and NUL padding.
+        archive = tmp_path / "notes.cpio"
+        data = newc(b"notes.txt", b"plain notes\n", 0o100644) + newc(b"TRAILER!!!", b"", 0)
+        archive.write_bytes(data)
+        run(wf, {"In": str(archive)}, out_dir=tmp_path, run_id="r", agent_debug=True)
+
+        debug = tmp_path / "r" / "agent-debug"
+        request = json.loads((debug / "reader__request__0.json").read_text())
+        file_input = json.loads(request["payload"])["fileInputs"]["In"]
+        assert "binary" not in file_input
+        assert file_input["content"] == data.decode()
 
     def test_the_request_names_the_skill_and_the_instructions_sent(self, tmp_path, monkeypatch):
         skill = tmp_path / "skills" / "tone"

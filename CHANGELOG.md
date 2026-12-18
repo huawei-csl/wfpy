@@ -70,6 +70,47 @@ and Claude Code a turn as well.
   its description ends with the root.
 
 ### Changed
+- A `File` input that is not text reaches an agent by its path, and is no
+  longer read into its payload. An image, audio, video, an archive or a PDF
+  was read as text with replacement characters, and its first 200,000
+  characters were sent as `fileInputs.<port>.content` on every transport,
+  and kept in the conversation of a stateful agent: a 1 MiB PNG made a
+  payload of about 794 kB. On `claude-cli` and `codex-cli`, which give the
+  prompt as one argument of the command line, a 64 KiB image made that
+  argument too long for Linux ("Argument list too long"), and the agent did
+  not start; `opencode-cli` fell back to sending the prompt in a file. The
+  `fileInputs` entry of a binary file now has no `content`: it gives
+  `path`, `sizeBytes`, `binary: true`, `mediaType` and a `note` that the
+  file was not read, and the payload of a 1 MiB PNG is about 750 bytes. On
+  `acp` and the CLI transports `path` is the copy staged under the run's
+  `work/agent-inputs/`; on `http` and `mock` it is the file's own path.
+  Under the defaults an agent knows the file's path, size and media type,
+  and nothing of its content. It can read the file only with a tool that
+  reads files: `cli_tools_mode="native"` on `acp` and the CLI transports,
+  or a file tool given to an `http` agent and allowed by
+  `--agent-tool-auth`. wfpy does not enforce a prompt for it: in `native`
+  mode an agent may open the path unprompted, and wfpy's own instruction
+  tells it to use only the JSON payload, which the workflow's prompt has to
+  override. A file is binary when its first 8000 bytes start with the
+  signature of an image, audio, video, archive, PDF or model format that
+  wfpy recognises, or hold a NUL byte and are not all UTF-8. A bitmap, a
+  netpbm or PAM image, an `ar` or tar archive, a safetensors file and a
+  GGUF file are taken only with the header that follows their signature,
+  and a binary netpbm image only when the raster it declares ends the file
+  (or the next image of a stream follows it), so a table whose first row
+  reads "P5 12 7 3" is text. Text with a UTF-16 or UTF-32 byte order mark,
+  and UTF-8 with NUL bytes in it (a log behind a run of NUL bytes, a
+  `find -print0` list), gives the payload it gave, byte for byte. Some text
+  that was read before is now given by path: text with a NUL byte whose
+  first 8000 bytes are not all UTF-8 (a legacy encoding, most UTF-16 with
+  characters past ASCII and no byte order mark, a UTF-8 log with one stray
+  byte of another encoding), and text that begins with a printable
+  signature such as `GIF89a` or `%PDF-`. A binary file of a format wfpy
+  does not recognise (PFM, cpio, raw camera images, DDS, a bitmap with the
+  16-byte OS/2 header), whose first 8000 bytes are UTF-8 or hold no NUL
+  byte, is read as text, as before. The line the run prints for the input
+  names the media type and says the file was given by path. An HTTP model
+  is not sent the image as an image: it is given the path only.
 - A plain `wfpy run` applies `[connectors.opencode]` as the IDE does. An
   `acp` agent that names no connector, in a run that names none
   (`--acp-connector`), runs OpenCode. When the user's connectors file

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
@@ -14,6 +15,118 @@ from wfpy.types import Resource, infer_resource_kind
 
 AGENT_FILE_INPUT_MAX_CHARS = 200_000
 CLI_AGENT_STAGED_INPUT_DIRNAME = "agent-inputs"
+
+# The rule that tells a binary File input from a text one, here and nowhere
+# else (`_binary_media_type`). A file is binary when its first
+# AGENT_FILE_INPUT_SNIFF_BYTES bytes (git's 8000) start with the signature of
+# an image, audio, video, archive, PDF or model format below, or when they
+# hold a NUL byte and are not all UTF-8. Text with a NUL byte in it (a log
+# behind a hole of NUL bytes, a `find -print0` list, UTF-16 of ASCII with no
+# byte order mark) is UTF-8 and stays text, as before; data with a NUL byte
+# is almost never UTF-8. A file that starts with a UTF-16 or UTF-32 byte
+# order mark declares itself text and is read as text, as before. Text that
+# this takes for binary, and that was read as text before, either has a NUL
+# byte in a head that is not all UTF-8 (a legacy encoding, UTF-16 past ASCII
+# with no byte order mark, UTF-8 with one stray byte of another encoding),
+# or begins with one of the printable signatures below. A binary file of a
+# format not below, whose head is UTF-8 or holds no NUL byte, is read as
+# text, as before. The bytes past the head do not count, but for the file's
+# size, and a character cut by the end of the head is not an error. An empty
+# file is text. A file that cannot be read is not a file input, as before.
+AGENT_FILE_INPUT_SNIFF_BYTES = 8000
+AGENT_BINARY_FILE_INPUT_NOTE = (
+    "Binary file, not read: its content is not in this payload. The file is at path."
+)
+_TEXT_BYTE_ORDER_MARKS = (b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")
+# A signature that holds a NUL, a control byte or a byte that is not UTF-8
+# where it stands is certain: no text starts with it. GIF87a, GIF89a, %PDF-
+# and fLaC are printable, as is a RIFF header whose size is: a text file that
+# begins with one of them is taken for that format, on purpose, since such
+# text is rare and such a file read as text is of no use.
+_BINARY_SIGNATURES: tuple[tuple[bytes, str], ...] = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"II*\x00", "image/tiff"),
+    (b"MM\x00*", "image/tiff"),
+    (b"%PDF-", "application/pdf"),
+    (b"PK\x03\x04", "application/zip"),
+    (b"PK\x05\x06", "application/zip"),
+    (b"\x1f\x8b", "application/gzip"),
+    (b"7z\xbc\xaf\x27\x1c", "application/x-7z-compressed"),
+    (b"\xfd7zXZ\x00", "application/x-xz"),
+    (b"\x28\xb5\x2f\xfd", "application/zstd"),
+    (b"Rar!\x1a\x07", "application/vnd.rar"),
+    (b"ID3\x02", "audio/mpeg"),
+    (b"ID3\x03", "audio/mpeg"),
+    (b"ID3\x04", "audio/mpeg"),
+    (b"OggS\x00", "audio/ogg"),
+    (b"fLaC", "audio/flac"),
+    (b"\x1aE\xdf\xa3", "video/x-matroska"),
+)
+# Two containers name their format further in: a RIFF file at byte 8, and a
+# file of the ISO base media format (MP4, MOV, HEIF, AVIF) in the brand of
+# its first box, `ftyp`. That box is shorter than 65536 bytes, so its size
+# puts NUL in the first two: text with "ftyp" at byte 4 is not taken for one.
+_RIFF_FORMS = {b"WEBP": "image/webp", b"WAVE": "audio/wav", b"AVI ": "video/x-msvideo"}
+_ISO_MEDIA_BRANDS = {
+    b"avif": "image/avif",
+    b"avis": "image/avif",
+    b"heic": "image/heic",
+    b"heix": "image/heic",
+    b"heim": "image/heic",
+    b"heis": "image/heic",
+    b"hevc": "image/heic-sequence",
+    b"hevx": "image/heic-sequence",
+    b"mif1": "image/heif",
+    b"msf1": "image/heif-sequence",
+    b"crx ": "image/x-canon-cr3",
+    b"M4A ": "audio/mp4",
+    b"qt  ": "video/quicktime",
+}
+# The printable signatures that prose or a table can begin with are taken
+# only with the header that follows them, which prose does not hold. A bitmap
+# starts "BM": its four reserved bytes are zero and its info header has one
+# of the known sizes.
+_BMP_INFO_HEADER_SIZES = frozenset(
+    size.to_bytes(4, "little") for size in (12, 40, 52, 56, 64, 108, 124)
+)
+# A binary netpbm image (P4 bitmap, P5 graymap, P6 pixmap) gives its width
+# and height, above 0, and but for P4 its maximum value, from 1 to 65535, in
+# decimal between whitespace and comments, then one whitespace byte. A table
+# whose first row reads "P5 12 7 3 ..." has such a header, so the raster it
+# declares (two bytes a sample above 255) must also end the file, or be
+# followed by the next image of a stream. P1 to P3 are text.
+_NETPBM_SPACE = rb"(?:\s|#[^\r\n]*[\r\n])+"
+_NETPBM_BITMAP = re.compile(
+    rb"P4" + _NETPBM_SPACE + rb"(\d{1,9})" + _NETPBM_SPACE + rb"(\d{1,9})\s"
+)
+_NETPBM_MAP = re.compile(
+    rb"P([56])"
+    + _NETPBM_SPACE
+    + rb"(\d{1,9})"
+    + _NETPBM_SPACE
+    + rb"(\d{1,9})"
+    + _NETPBM_SPACE
+    + rb"(\d{1,5})\s"
+)
+# A PAM image (P7) gives its header as lines, closed by ENDHDR: WIDTH,
+# HEIGHT, DEPTH and MAXVAL in decimal, TUPLTYPE, and comments.
+_PAM_HEADER = re.compile(rb"P7\n((?:[^\n]*\n)*?)ENDHDR\n")
+_PAM_LINE = re.compile(rb"\s*(?:#.*|TUPLTYPE\s.*|(WIDTH|HEIGHT|DEPTH|MAXVAL)\s+\d{1,9}\s*)?")
+_PAM_FIELDS = frozenset((b"WIDTH", b"HEIGHT", b"DEPTH", b"MAXVAL"))
+# An ar archive (a static library, a Debian package) follows its magic line
+# with the header of its first member, which ends with "`\n" at byte 66. A
+# tar archive names its format at byte 257, as POSIX or as GNU writes it.
+_AR_MAGIC = b"!<arch>\n"
+_TAR_MAGICS = (b"ustar\x0000", b"ustar  \x00")
+# Model weights. A safetensors file gives the length of its JSON header in
+# eight bytes, then the header: a JSON text with "{" at byte 8 has a length
+# there far past its own size. A GGUF file gives its version in four bytes
+# after "GGUF", the upper three zero.
+_SAFETENSORS_HEADER = b'{"'
+_GGUF_MAGIC = b"GGUF"
 
 
 def _dequeue_agent_inputs(
@@ -106,12 +219,110 @@ def _resource_meta(value: Any) -> dict[str, Any] | None:
     return meta
 
 
-def _build_file_input_meta(file_path: str) -> dict[str, Any] | None:
-    """Read a file and return truncated content metadata for the agent payload."""
+def _binary_media_type(head: bytes, size: int) -> str | None:
+    """The media type of a file from its first bytes and its size in bytes,
+    or None for a text file.
+
+    An unknown binary file is ``application/octet-stream``.
+    """
+    for signature, media_type in _BINARY_SIGNATURES:
+        if head.startswith(signature):
+            return media_type
+    if head[:4] == b"RIFF" and head[8:12] in _RIFF_FORMS:
+        return _RIFF_FORMS[head[8:12]]
+    if head[:2] == b"\x00\x00" and head[4:8] == b"ftyp":
+        return _ISO_MEDIA_BRANDS.get(head[8:12], "video/mp4")
+    if head[:2] == b"BM" and head[6:10] == bytes(4) and head[14:18] in _BMP_INFO_HEADER_SIZES:
+        return "image/bmp"
+    netpbm = _netpbm_media_type(head, size) or _pam_media_type(head)
+    if netpbm is not None:
+        return netpbm
+    if head.startswith(_AR_MAGIC) and head[66:68] == b"`\n":
+        return "application/x-archive"
+    if head[257:265] in _TAR_MAGICS:
+        return "application/x-tar"
+    if head[8:10] == _SAFETENSORS_HEADER and 8 + int.from_bytes(head[:8], "little") <= size:
+        return "application/x-safetensors"
+    if head[:4] == _GGUF_MAGIC and head[5:8] == bytes(3):
+        return "application/x-gguf"
+    if head.startswith(_TEXT_BYTE_ORDER_MARKS):
+        return None
+    if b"\x00" in head and not _is_utf8(head):
+        return "application/octet-stream"
+    return None
+
+
+def _netpbm_media_type(head: bytes, size: int) -> str | None:
+    """The media type of a binary netpbm image from its header and the
+    file's size, or None."""
+    bitmap = _NETPBM_BITMAP.match(head)
+    pixmap = _NETPBM_MAP.match(head)
+    if bitmap:
+        width, height, end = int(bitmap[1]), int(bitmap[2]), bitmap.end()
+        raster = (width + 7) // 8 * height
+        media_type = "image/x-portable-bitmap"
+    elif pixmap and 0 < int(pixmap[4]) < 65536:
+        width, height, end = int(pixmap[2]), int(pixmap[3]), pixmap.end()
+        samples = 1 if pixmap[1] == b"5" else 3
+        sample_bytes = 1 if int(pixmap[4]) < 256 else 2
+        raster = width * height * samples * sample_bytes
+        media_type = "image/x-portable-graymap" if pixmap[1] == b"5" else "image/x-portable-pixmap"
+    else:
+        return None
+    if width == 0 or height == 0:
+        return None
+    if size == end + raster or head.startswith(head[:2], end + raster):
+        return media_type
+    return None
+
+
+def _pam_media_type(head: bytes) -> str | None:
+    """`image/x-portable-arbitrarymap` for a PAM header, or None."""
+    header = _PAM_HEADER.match(head)
+    if header is None:
+        return None
+    fields = set()
+    for line in header[1].splitlines():
+        field = _PAM_LINE.fullmatch(line)
+        if field is None:
+            return None
+        fields.add(field[1])
+    return "image/x-portable-arbitrarymap" if _PAM_FIELDS <= fields else None
+
+
+def _is_utf8(head: bytes) -> bool:
+    """Whether the head decodes as UTF-8. A character cut by the end of the
+    head is not an error: the rest of it is past the head."""
     try:
-        raw = Path(file_path).read_text(errors="replace")
+        codecs.getincrementaldecoder("utf-8")().decode(head, final=False)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _build_file_input_meta(file_path: str) -> dict[str, Any] | None:
+    """Read a file and return truncated content metadata for the agent payload.
+
+    A binary file (`_binary_media_type`) is not read: its entry gives its
+    path, size and media type, and no content. Read as text, an image filled
+    the request with up to 200,000 characters, most of them replacement
+    characters.
+    """
+    try:
+        with open(file_path, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            media_type = _binary_media_type(handle.read(AGENT_FILE_INPUT_SNIFF_BYTES), size)
+        raw = "" if media_type else Path(file_path).read_text(errors="replace")
     except Exception:
         return None
+    if media_type is not None:
+        return {
+            "path": file_path,
+            "sizeBytes": size,
+            "binary": True,
+            "mediaType": media_type,
+            "note": AGENT_BINARY_FILE_INPUT_NOTE,
+        }
     truncated = len(raw) > AGENT_FILE_INPUT_MAX_CHARS
     return {
         "path": file_path,
@@ -350,7 +561,8 @@ def _refresh_file_input_content(meta_entry: dict[str, Any]) -> None:
     if not staged_path or not os.path.isfile(staged_path):
         return
     refreshed = _build_file_input_meta(staged_path)
-    if refreshed is None:
+    # A binary input has no content to refresh: staging copies it unchanged.
+    if refreshed is None or refreshed.get("binary"):
         return
     meta_entry["content"] = refreshed["content"]
     meta_entry["sizeBytes"] = refreshed["sizeBytes"]
