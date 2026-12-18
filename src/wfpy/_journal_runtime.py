@@ -123,11 +123,16 @@ class Journal:
             ]
             entry.update(actor_state(actor, encode, path))
             if plan.context_version != context_version:
-                entry["context"] = {
-                    "store": encode(plan.context_store, "context"),
-                    "version": plan.context_version,
-                    "commitSeq": plan.context_commit_seq,
-                }
+                # Under the lock every commit takes (`_apply_context_patch`).
+                # Another worker's commit landing during the encode raised
+                # "dictionary changed size during iteration", or left a store
+                # journalled with a version it did not hold.
+                with plan._context_lock:
+                    entry["context"] = {
+                        "store": encode(plan.context_store, "context"),
+                        "version": plan.context_version,
+                        "commitSeq": plan.context_commit_seq,
+                    }
         except NotResumable as exc:
             # Recorded all the same, so the steps keep their numbers; a resume
             # replays up to this firing and runs it live.
@@ -222,9 +227,16 @@ class Journal:
         context_version = plan.context_version
         context = entry.get("context")
         if context is not None:
-            plan.context_store = decode(context["store"])
-            plan.context_version = context["version"]
-            plan.context_commit_seq = context["commitSeq"]
+            store = decode(context["store"])
+            # The three together, so that a firing journalled meanwhile
+            # does not read the store of one entry with another's version.
+            with plan._context_lock:
+                # In place: a nested workflow's plan shares the run's store,
+                # and a store put on it alone was lost to the run.
+                plan.context_store.clear()
+                plan.context_store.update(store)
+                plan.context_version = context["version"]
+                plan.context_commit_seq = context["commitSeq"]
         self.record(plan, actor, taken, put, context_version, replayed=True)
         return True
 

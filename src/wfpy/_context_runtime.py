@@ -211,10 +211,11 @@ def _build_context_view(
     if mode == "off":
         return {}
 
-    if mode == "full":
-        selected = copy.deepcopy(plan.context_store)
-    else:
-        selected = _filter_context_store_by_scopes(plan.context_store, policy.get("read", []))
+    with plan._context_lock:
+        if mode == "full":
+            selected = copy.deepcopy(plan.context_store)
+        else:
+            selected = _filter_context_store_by_scopes(plan.context_store, policy.get("read", []))
 
     budget = plan.context_config.get("budget")
     summarize = bool(plan.context_config.get("summarize", True))
@@ -349,8 +350,9 @@ class _ActionContextFacade:
     def get(self, path: str, default: Any = None) -> Any:
         if not _path_allowed(path, self._policy.get("read", [])):
             return default
-        value = _context_get(self._plan.context_store, path, default)
-        return copy.deepcopy(value)
+        with self._plan._context_lock:
+            value = copy.deepcopy(_context_get(self._plan.context_store, path, default))
+        return value
 
     def set(self, path: str, value: Any) -> None:
         self._ops.append({"op": "set", "path": path, "value": copy.deepcopy(value)})
