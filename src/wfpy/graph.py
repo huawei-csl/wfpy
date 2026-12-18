@@ -41,6 +41,72 @@ def _caller_outside_wfpy() -> dict[str, Any] | None:
         del frame
 
 
+# The line of every ``class`` statement of a file, by qualified name, with
+# what the file was when it was read: `_class_statement_line`.
+_CLASS_LINES: dict[str, tuple[tuple[int, int], dict[str, list[int]]]] = {}
+
+# The fields of a syntax node that hold statements: the bodies of a module, a
+# function, a class, a loop, an `if`, a `with` and a `try`, the handlers of a
+# `try` and the cases of a `match` (each of which has a body).
+_STATEMENT_BLOCKS = ("body", "orelse", "finalbody", "handlers", "cases")
+
+
+def _class_statement_line(cls: type, file: str) -> int | None:
+    """The line of the ``class`` statement of *cls* in *file*; ``None`` where
+    one reading of the file cannot say.
+
+    Before Python 3.13 a class does not know its line.
+    ``inspect.getsourcelines`` finds it by parsing the whole file and walking
+    its tree, once for each class it is asked about: 0.14 s a class in a file
+    of 3,000 lines (0.24 s on Python 3.10), which a run paid for every actor
+    of its workflow before the first firing. The file is read here once, and
+    the line of each of its classes is kept until the file changes.
+
+    A name the file gives to two classes (one in each branch of an ``if``)
+    is not answered: ``inspect`` has a rule of its own for that, which
+    differs between Python versions, and is asked as before.
+    """
+    import ast
+    import os
+
+    try:
+        status = os.stat(file)
+    except OSError:
+        return None
+    read_at = (status.st_mtime_ns, status.st_size)
+    kept = _CLASS_LINES.get(file)
+    if kept is None or kept[0] != read_at:
+        try:
+            with open(file, "rb") as handle:
+                tree = ast.parse(handle.read(), filename=file)
+        except (OSError, SyntaxError, ValueError):
+            return None
+        lines: dict[str, list[int]] = {}
+        # The qualified name as Python builds it: a class in a function is
+        # `function.<locals>.Class`, a class in a class `Outer.Inner`. A
+        # class is a statement, so only the blocks of statements are walked
+        # (`_STATEMENT_BLOCKS`), never an expression: a workflow is built
+        # under a profile hook (`runner._build_workflow_graph`), which is
+        # called for every call made here.
+        pending: list[tuple[ast.AST, str]] = [(tree, "")]
+        while pending:
+            node, prefix = pending.pop()
+            for block in _STATEMENT_BLOCKS:
+                for child in getattr(node, block, ()):
+                    if isinstance(child, ast.ClassDef):
+                        name = prefix + child.name
+                        lines.setdefault(name, []).append(child.lineno)
+                        pending.append((child, f"{name}."))
+                    elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        pending.append((child, f"{prefix}{child.name}.<locals>."))
+                    else:
+                        pending.append((child, prefix))
+        kept = (read_at, lines)
+        _CLASS_LINES[file] = kept
+    found = kept[1].get(cls.__qualname__, ())
+    return found[0] if len(found) == 1 else None
+
+
 def _definition_location(definition: Any) -> dict[str, Any]:
     """File and line of a class's or function's own ``class`` / ``def``
     statement.
@@ -54,6 +120,10 @@ def _definition_location(definition: Any) -> dict[str, Any]:
     import textwrap
 
     file = inspect.getsourcefile(definition) or ""
+    if file and inspect.isclass(definition) and not hasattr(definition, "__firstlineno__"):
+        line = _class_statement_line(definition, file)
+        if line is not None:
+            return {"file": file, "line": line}
     lines, start = inspect.getsourcelines(definition)
     try:
         tree = ast.parse(textwrap.dedent("".join(lines)))

@@ -176,6 +176,18 @@ and Claude Code a turn as well.
   classes keep `Port[Any]`.
 
 ### Fixed
+- A run no longer reads the whole source file once for each actor of its
+  workflow. Each node of the graph keeps the line its class is declared at
+  (where a diagram goes for "go to definition"). Before Python 3.13 a class
+  does not know its line, and `inspect` finds it by parsing the file and
+  walking its whole tree, for each class it is asked about and under the
+  profile hook a workflow is built with. For a workflow of five actors in a
+  file of 6,700 lines, building the graph took 3.2 s on Python 3.10 and
+  1.7 s on 3.11 and 3.12, at every run and before the first firing (0.04 s
+  on 3.13). The file is now read once, the line of each of its classes kept
+  until the file changes: 0.33 s, 0.15 s and 0.16 s the first time, 0.003 s
+  after. The lines are the ones `inspect` gave. A name that a file gives to
+  two classes is still left to `inspect`.
 - An `acp` agent whose model gives no answer says which model it was and
   why. OpenCode 2.4 retries a model it cannot reach for about a minute, then
   fails the prompt (`ECONNREFUSED: Unable to connect`). The firing then fell
