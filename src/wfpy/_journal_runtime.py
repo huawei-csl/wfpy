@@ -231,7 +231,10 @@ class Journal:
             # The three together, so that a firing journalled meanwhile
             # does not read the store of one entry with another's version.
             with plan._context_lock:
-                plan.context_store = store
+                # In place: a nested workflow's plan shares the run's store,
+                # and a store put on it alone was lost to the run.
+                plan.context_store.clear()
+                plan.context_store.update(store)
                 plan.context_version = context["version"]
                 plan.context_commit_seq = context["commitSeq"]
         self.record(plan, actor, taken, put, context_version, replayed=True)

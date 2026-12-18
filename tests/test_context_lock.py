@@ -8,11 +8,16 @@ changed size during iteration" and ended the run; the journal could also
 keep a store with a version it did not hold, which a resume at a step then
 restored. These check where the lock is held, not a race, so they do not
 depend on timing or on a free-threaded build.
+
+A replay puts the journalled store back in place, so that a nested
+workflow, whose plan shares the run's store, does not put it on its own
+plan alone.
 """
 
 from __future__ import annotations
 
 import copy
+import json
 import threading
 from pathlib import Path
 from typing import Any
@@ -20,15 +25,13 @@ from typing import Any
 import pytest
 
 import wfpy._journal_runtime as journal_runtime
-from wfpy import Port, action, connect, guard, run, task, workflow
+from wfpy import Port, action, connect, context, guard, run, task, workflow
 from wfpy._context_runtime import (
     _ActionContextFacade,
     _actor_context_policy,
     _build_context_view,
 )
 from wfpy.runner import FifoPlan
-
-CONTEXT_FIELDS = ("context_store", "context_version", "context_commit_seq")
 
 
 class _WatchedStore(dict[str, Any]):
@@ -123,30 +126,43 @@ def test_the_journal_encodes_the_context_under_its_lock(
     assert held == [True, True, True]
 
 
-def test_a_replayed_context_is_put_back_under_its_lock(
+def test_a_replayed_context_is_put_back_in_place_under_its_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     flow = _notes()
     out = tmp_path / "out"
     assert run(flow, out_dir=str(out), run_id="first", max_workers=1)["Out"] == [1, 2, 3]
 
-    held: list[tuple[str, bool]] = []
+    assigned: list[tuple[str, bool]] = []
+    decoded: list[_WatchedStore] = []
     replaying = threading.local()
     replay = journal_runtime.Journal.replay_firing
+    decode = journal_runtime.decode
 
     def noting_replay(self: Any, plan: Any, actor: Any) -> bool | None:
-        replaying.on = True
+        replaying.plan = plan
         try:
             return replay(self, plan, actor)
         finally:
-            replaying.on = False
+            replaying.plan = None
+
+    def noting_decode(value: Any) -> Any:
+        # The replayed store (the tokens of this flow are ints) notes when
+        # it is read into the plan's own.
+        value = decode(value)
+        plan = getattr(replaying, "plan", None)
+        if plan is not None and isinstance(value, dict):
+            value = _WatchedStore(plan._context_lock, value)
+            decoded.append(value)
+        return value
 
     def noting_setattr(self: Any, name: str, value: Any) -> None:
-        if name in CONTEXT_FIELDS and getattr(replaying, "on", False):
-            held.append((name, self._context_lock.locked()))
+        if name.startswith("context_") and getattr(replaying, "plan", None) is not None:
+            assigned.append((name, self._context_lock.locked()))
         object.__setattr__(self, name, value)
 
     monkeypatch.setattr(journal_runtime.Journal, "replay_firing", noting_replay)
+    monkeypatch.setattr(journal_runtime, "decode", noting_decode)
     monkeypatch.setattr(FifoPlan, "__setattr__", noting_setattr)
 
     outputs = run(
@@ -159,8 +175,96 @@ def test_a_replayed_context_is_put_back_under_its_lock(
     )
 
     assert outputs["Out"] == [1, 2, 3]
-    # The two firings before step 2 are replayed, each with its context.
-    assert held == [(name, True) for name in CONTEXT_FIELDS] * 2
+    # The two firings before step 2 are replayed, each with its context: the
+    # store is not rebound, its contents are read into the plan's own, and
+    # all of it under the lock.
+    assert assigned == [("context_version", True), ("context_commit_seq", True)] * 2
+    assert len(decoded) == 2
+    assert all(store.held and store.held == [True] * len(store.held) for store in decoded)
+
+
+def test_a_replayed_writer_in_a_nested_workflow_keeps_its_writes(tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+
+    @context(read=["global.*"], write=["global.*"])
+    @task
+    class Writer:
+        class Ports:
+            In = Port[int](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def write(self, x: int, ctx: Any) -> int:
+            ctx.set(f"global.k{x}", x)
+            return x
+
+    @context(read=["global.*"], write=[])
+    @task
+    class Reader:
+        class Ports:
+            In = Port[int](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def read(self, x: int, ctx: Any) -> int:
+            seen.append(sorted(ctx.view().get("global") or {}))
+            return x
+
+    @task
+    class Source:
+        _n: int = 0
+
+        class Ports:
+            Out = Port[int](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: self._n < 5)
+        def give(self) -> int:
+            self._n += 1
+            return self._n
+
+    @workflow(inputs={"In": int}, outputs={"Out": int})
+    def inner() -> None:
+        w = Writer()
+        connect("In", w.In)
+        connect(w.Out, "Out")
+
+    @workflow(outputs={"Out": int})
+    def flow() -> None:
+        s = Source()
+        n = inner()
+        r = Reader()
+        connect(s.Out, n.In)
+        connect(n.Out, r.In)
+        connect(r.Out, "Out")
+
+    def store(run_dir: Path) -> Any:
+        return json.loads((run_dir / "run.wf-context.json").read_text())["contextStore"]
+
+    out = tmp_path / "out"
+    assert run(flow, out_dir=str(out), run_id="first", max_workers=1)["Out"] == [1, 2, 3, 4, 5]
+    every_key = {"global": {f"k{x}": x for x in range(1, 6)}}
+    assert store(out / "first") == every_key
+    # Just after the third firing of the nested workflow: its writer's first
+    # three firings are replayed, the last two run.
+    steps = json.loads((out / "first" / "run.wf-queues.json").read_text())["steps"]
+    at = [i for i, entry in enumerate(steps, 1) if entry["actorInstanceName"] == "n"][2]
+
+    seen.clear()
+    outputs = run(
+        flow,
+        out_dir=str(out),
+        run_id="again",
+        resume_from=str(out / "first"),
+        at_step=at,
+        max_workers=1,
+    )
+
+    assert outputs["Out"] == [1, 2, 3, 4, 5]
+    # Put on the nested workflow's plan alone, the three replayed writes were
+    # lost to the run: it ended with k4 and k5, and the reader saw no more.
+    assert store(out / "again") == every_key
+    assert seen and seen[-1] == ["k1", "k2", "k3", "k4", "k5"]
 
 
 @pytest.mark.parametrize("mode", ["scoped", "full"])

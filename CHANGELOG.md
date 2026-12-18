@@ -378,7 +378,12 @@ and Claude Code a turn as well.
   the journal could keep a store without a commit that its version counts,
   and a resume at a step put that store back. The three reads now hold the
   lock, and a replay puts the store, its version and its commit sequence
-  back under it. One task that writes a key at each firing, beside three
+  back under it. A replay also bound the journalled store to the plan of
+  the actor it replayed. For a writer inside a nested workflow that plan
+  shares the run's store, so the replayed writes were lost to the run: five
+  writes through a nested workflow, resumed after the third, ended with the
+  fourth and the fifth only, and the readers saw no more. The store is now
+  put back in place. One task that writes a key at each firing, beside three
   tasks that work 5 ms a firing, ended so in 12 of 12 runs on the
   free-threaded build, and in none of 12 with the fix. With the GIL it did
   not fail with a store of 3,000 keys (12 runs on 3.11). With 30,000 keys
