@@ -52,6 +52,7 @@ from wfpy._agent_tools_runtime import (
     _run_python_tool,
     _sanitize_tool_name,
 )
+from wfpy._generation_runtime import GENERATION_TRANSPORTS, invoke_generation
 from wfpy._mock_agent_runtime import MOCK_TRANSPORT, invoke_mock_agent
 from wfpy.core import AgentSpec
 
@@ -264,6 +265,15 @@ def _invoke_agent(
         # Offline: no model, no network, no credentials. Returns before any
         # provider/API-key resolution so a mock graph runs on a bare install.
         return invoke_mock_agent(spec, payload_text, verbose, output_ports=output_ports)
+    if transport in GENERATION_TRANSPORTS:
+        # A generation model: no conversation, no provider, no key.
+        return invoke_generation(
+            spec,
+            payload_text,
+            plan_options=plan_options or {},
+            output_ports=output_ports or {},
+            work_dir=work_dir,
+        )
     if transport in {"opencode-cli", "opencode-acp", "claude-cli", "codex-cli"}:
         cli_tools_mode = _normalize_cli_tools_mode(spec, plan_options)
         active_cli_session_id = str(cli_session_id or "").strip()

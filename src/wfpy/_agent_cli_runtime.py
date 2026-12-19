@@ -16,6 +16,8 @@ import time
 import types
 from typing import Any
 
+from wfpy._generation_runtime import GENERATION_TRANSPORTS
+from wfpy._generation_runtime import start_summary as _generation_start_summary
 from wfpy.core import AgentSpec
 
 
@@ -41,13 +43,15 @@ def _normalize_agent_transport(spec: AgentSpec) -> str:
         # Offline: fires the actor and emits port-shaped values without a model.
         "mock": "mock",
         "offline": "mock",
+        # A generation model (image, video): `_generation_runtime`.
+        **{name: name for name in GENERATION_TRANSPORTS},
     }
     normalized = aliases.get(raw)
     if normalized is None:
         raise ValueError(
             f"Unsupported agent transport '{spec.transport}'. "
             "Supported values: http, acp (opencode-acp), opencode-cli, claude-cli, "
-            "codex-cli, mock."
+            f"codex-cli, mock, {', '.join(GENERATION_TRANSPORTS)}."
         )
     return normalized
 
@@ -996,6 +1000,8 @@ def _agent_start_summary(spec: AgentSpec, options: dict[str, Any]) -> str:
     if transport == "http":
         provider, model = _resolve_provider_model(spec)
         return f"provider={provider}, model={model}"
+    if transport in GENERATION_TRANSPORTS:
+        return _generation_start_summary(spec, options)
     model = str(spec.model or "").strip()
     if transport == "opencode-acp":
         parts = ["transport=acp"]
