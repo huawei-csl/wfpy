@@ -39,6 +39,12 @@ command line of its own, spawns OpenCode. When a connectors file declares
 env), as in a run from the IDE, which names ``opencode`` by default
 (:func:`run_default`). With no such table, OpenCode runs as ``opencode acp``
 on the model of its own configuration.
+
+The same files hold the ``[hosts.<name>]`` and ``[models.<name>]`` tables of
+generation agents (:func:`load_hosts`, :func:`load_models`). A host's
+``python`` and ``env`` are trusted as a connector's ``command`` and ``env``
+are: a checked-out project's ``.wfpy/connectors.toml`` names an executable
+that wfpy runs, and overrides the user's tables key by key.
 """
 
 from __future__ import annotations
@@ -186,6 +192,12 @@ def _positive_int(connector: str, source: str, key: str, value: Any) -> int | No
 
 
 def _read(path: Path | None) -> dict[str, dict[str, Any]]:
+    return _read_kind(path, "connectors")
+
+
+def _read_kind(path: Path | None, kind: str) -> dict[str, dict[str, Any]]:
+    """The ``[<kind>.<name>]`` tables of one file: ``connectors``, ``hosts``
+    or ``models``. The three kinds share the files and their precedence."""
     if path is None or not path.is_file():
         return {}
     with open(path, "rb") as fp:
@@ -195,9 +207,9 @@ def _read(path: Path | None) -> dict[str, dict[str, Any]]:
             # tomllib names the line, not the file: an agent that names no
             # connector reads the user's file too, and the error has to say which.
             raise ValueError(f"{path}: {exc}") from exc
-    tables = data.get("connectors", {})
-    if not isinstance(tables, dict):
-        raise ValueError(f"{path}: `connectors` must be a table of tables")
+    tables = data.get(kind, {})
+    if not isinstance(tables, dict) or not all(isinstance(v, dict) for v in tables.values()):
+        raise ValueError(f"{path}: `{kind}` must be a table of tables")
     return {str(k): dict(v) for k, v in tables.items()}
 
 
@@ -248,3 +260,255 @@ def resolve_connector(name: str, connectors: dict[str, Connector]) -> Connector:
 
 def describe_all(connectors: dict[str, Connector]) -> list[dict[str, Any]]:
     return [c.describe() for c in sorted(connectors.values(), key=lambda c: c.name)]
+
+
+# ── Model hosts and models: where a generation agent's model runs ─────────
+#
+# The same two files hold two more kinds of table, with the same precedence:
+# ``[hosts.<name>]``, a process that keeps models loaded (its interpreter, its
+# device, its environment and its limits), and ``[models.<name>]``, a model and
+# the host it runs on (docs/proposals/generation-agents.md, Configuration).
+# They are settings of the machine, not of the workflow: a workflow names a
+# model, and the files say where and how it is loaded. A later file overrides
+# an earlier table of the same name key by key; ``env`` is merged.
+#
+# A host's ``python`` and ``env`` are trusted as a connector's ``command`` and
+# ``env`` are: a project checked out with a ``.wfpy/connectors.toml`` names an
+# executable that wfpy runs, with that environment, and its tables override
+# the user's key by key. A relative ``python`` (one with a slash) in that file
+# is the project's, under the folder that holds ``.wfpy``; the user's file has
+# no such folder, and refuses one. A bare name is looked up on the PATH.
+
+#: The engines a ``[models.*]`` table may name: ``fake`` writes files from the
+#: seed with the standard library (tests and examples), ``diffusers`` loads a
+#: Hugging Face pipeline.
+MODEL_ENGINES = ("diffusers", "fake")
+_DTYPES = ("auto", "float16", "bfloat16", "float32")
+_OFFLOADS = ("none", "model", "sequential", "group")
+_FAKE_FAILS_AT = ("load", "generate")
+
+_NUMBER = (int, float)
+_HOST_KEYS: dict[str, Any] = {
+    "python": str,
+    "device": str,
+    "env": dict,
+    "max_concurrent": int,
+    "load_timeout_s": _NUMBER,
+    "cancel_grace_s": _NUMBER,
+    "wait_timeout_s": _NUMBER,
+}
+#: ``dtype`` and ``offload`` are part of a loaded model's key, and on the fake
+#: engine that is all they do.
+_MODEL_KEYS: dict[str, Any] = {
+    "engine": str,
+    "model": str,
+    "revision": str,
+    "variant": str,
+    "dtype": str,
+    "offload": str,
+    "host": str,
+}
+#: Keys of the design that come with the diffusers engine, each with what it
+#: does: a table that sets one now is refused, not read and ignored.
+_LATER_KEYS: dict[str, tuple[str, ...]] = {
+    "hosts": ("threads", "memory_mb", "headroom_mb"),
+    "models": ("vae_tiling", "download", "token_env"),
+}
+#: Keys only a table with ``engine = "fake"`` takes: what its loads and
+#: generations do, so that a test can make a host slow, fail or die on cue.
+_FAKE_KEYS: dict[str, Any] = {
+    "load_ms": int,
+    "step_ms": int,
+    "decode_ms": int,
+    "release_ms": int,
+    "fail": str,
+    "fail_at": str,
+    "crash_at_step": int,
+    "ignore_cancel": bool,
+    "stdout_noise": bool,
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class HostTable:
+    """A ``[hosts.<name>]`` table: a model host process and its limits."""
+
+    name: str
+    source: str = "default"           # default | user | workspace
+    python: str | None = None         # None: WFPY_MODEL_PYTHON, else wfpy's interpreter
+    python_where: str = ""            # the file and table that set python, for a message
+    device: str = "auto"
+    env: tuple[tuple[str, str], ...] = ()
+    max_concurrent: int = 1
+    load_timeout_s: float = 900.0
+    cancel_grace_s: float = 30.0
+    wait_timeout_s: float = 3600.0
+
+
+@dataclasses.dataclass(frozen=True)
+class ModelTable:
+    """A ``[models.<name>]`` table: a model, how it is loaded, and its host."""
+
+    name: str
+    source: str = "default"
+    engine: str = "diffusers"
+    model: str = ""                   # empty: the table's name
+    revision: str | None = None
+    variant: str | None = None
+    dtype: str = "auto"
+    offload: str = "none"
+    host: str = "default"
+    # The fake engine's keys (``_FAKE_KEYS``), sorted, so the table hashes.
+    settings: tuple[tuple[str, Any], ...] = ()
+
+
+_Merged = tuple[dict[str, Any], str, dict[str, Path | None]]
+
+
+def _merged_tables(
+    kind: str, start: str | Path | None, user: Path | None, workspace: Path | None
+) -> dict[str, _Merged]:
+    """Each ``[<kind>.<name>]`` table, the user's file then the workspace's
+    merged key by key, with the source that set it last and the file that
+    set each key."""
+    user_path = user if user is not None else user_file()
+    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    merged: dict[str, _Merged] = {}
+    for source, path in (("user", user_path), ("workspace", ws_path)):
+        for name, table in _read_kind(path, kind).items():
+            base, _, files = merged.get(name, ({}, source, {}))
+            combined = {**base, **table}
+            if isinstance(base.get("env"), dict) and isinstance(table.get("env"), dict):
+                combined["env"] = {**base["env"], **table["env"]}
+            merged[name] = (combined, source, {**files, **dict.fromkeys(table, path)})
+    return merged
+
+
+class _Table:
+    """One merged ``[<kind>.<name>]`` table, read key by key. Each error names
+    the file that set the key and the table: a setting written wrong and
+    ignored would leave the run doing what the person meant to change."""
+
+    def __init__(self, kind: str, name: str, table: dict[str, Any],
+                 files: dict[str, Path | None]) -> None:
+        self.kind, self.name, self.table, self.files = kind, name, table, files
+
+    def where(self, key: str) -> str:
+        path = self.files.get(key)
+        if path is None and self.files:
+            path = next(reversed(self.files.values()))
+        return f"{path}: [{self.kind}.{self.name}]"
+
+    def check(self, keys: dict[str, Any]) -> None:
+        """Refuse a key the table does not take, or a value of the wrong type."""
+        for key, value in self.table.items():
+            expected = keys.get(key)
+            if expected is None and key in _LATER_KEYS.get(self.kind, ()):
+                raise ValueError(
+                    f"{self.where(key)}: {key} comes with the diffusers engine, in a later "
+                    "version of wfpy, and this one does nothing with it: remove it"
+                )
+            if expected is None:
+                raise ValueError(
+                    f"{self.where(key)} has no key {key!r}; its keys are {', '.join(sorted(keys))}"
+                )
+            # A bool is an int in Python, and never a count or a time here.
+            if (isinstance(value, bool) and expected is not bool) or not isinstance(
+                value, expected
+            ):
+                raise ValueError(
+                    f"{self.where(key)}: {key} must be {_type_name(expected)}, not {value!r}"
+                )
+
+    def one_of(self, key: str, default: str, allowed: tuple[str, ...]) -> str:
+        value = self.table.get(key, default)
+        if value not in allowed:
+            raise ValueError(
+                f"{self.where(key)}: {key} must be one of {', '.join(allowed)}, not {value!r}"
+            )
+        return str(value)
+
+    def positive(self, key: str, default: Any = None) -> Any:
+        value = self.table.get(key, default)
+        if value is not None and value <= 0:
+            raise ValueError(f"{self.where(key)}: {key} must be greater than 0, not {value}")
+        return value
+
+
+def _type_name(expected: Any) -> str:
+    if expected is _NUMBER:
+        return "a number"
+    return {str: "a string", int: "an integer", bool: "true or false", dict: "a table"}[expected]
+
+
+def load_hosts(
+    start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
+) -> dict[str, HostTable]:
+    """Every ``[hosts.*]`` table a run starting at ``start`` sees."""
+    found: dict[str, HostTable] = {}
+    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    for name, (table, source, files) in _merged_tables("hosts", start, user, workspace).items():
+        read = _Table("hosts", name, table, files)
+        read.check(_HOST_KEYS)
+        env = table.get("env") or {}
+        python_file = files.get("python")
+        found[name] = HostTable(
+            name=name,
+            source=source,
+            python=_host_python(read, python_file if python_file == ws_path else None),
+            python_where=f"{read.where('python')} python",
+            device=table.get("device", "auto"),
+            env=tuple(sorted((str(k), str(v)) for k, v in env.items())),
+            max_concurrent=read.positive("max_concurrent", 1),
+            load_timeout_s=float(read.positive("load_timeout_s", 900.0)),
+            cancel_grace_s=float(read.positive("cancel_grace_s", 30.0)),
+            wait_timeout_s=float(read.positive("wait_timeout_s", 3600.0)),
+        )
+    return found
+
+
+def _host_python(read: _Table, workspace_path: Path | None) -> str | None:
+    """A host table's ``python``: absolute, a name on the PATH, or a path
+    relative to the project of the workspace file that gave it
+    (``workspace_path``, None when the user's file gave it)."""
+    value = read.table.get("python")
+    if value is None:
+        return None
+    text = os.path.expanduser(str(value))
+    if os.path.isabs(text) or ("/" not in text and os.sep not in text):
+        return text
+    if workspace_path is None:
+        raise ValueError(
+            f"{read.where('python')}: python {value!r} is a relative path, which would depend "
+            "on the folder wfpy runs in: give an absolute path, or a name on the PATH"
+        )
+    folder = workspace_path.parent
+    # The folder that holds `.wfpy`: the project's root.
+    root = folder.parent if folder.name == ".wfpy" else folder
+    return str(root / text)
+
+
+def load_models(
+    start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
+) -> dict[str, ModelTable]:
+    """Every ``[models.*]`` table a run starting at ``start`` sees."""
+    found: dict[str, ModelTable] = {}
+    for name, (table, source, files) in _merged_tables("models", start, user, workspace).items():
+        read = _Table("models", name, table, files)
+        engine = read.one_of("engine", "diffusers", MODEL_ENGINES)
+        read.check({**_MODEL_KEYS, **(_FAKE_KEYS if engine == "fake" else {})})
+        if "fail_at" in table:
+            read.one_of("fail_at", "generate", _FAKE_FAILS_AT)
+        found[name] = ModelTable(
+            name=name,
+            source=source,
+            engine=engine,
+            model=table.get("model", ""),
+            revision=table.get("revision"),
+            variant=table.get("variant"),
+            dtype=read.one_of("dtype", "auto", _DTYPES),
+            offload=read.one_of("offload", "none", _OFFLOADS),
+            host=table.get("host", "default"),
+            settings=tuple(sorted((k, table[k]) for k in _FAKE_KEYS if k in table)),
+        )
+    return found

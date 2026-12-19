@@ -441,6 +441,15 @@ class AgentSpec:
     # transport="mock" only: fixed {port: value} outputs. Ports left unlisted are
     # synthesized from their declared type.
     mock_outputs: dict[str, Any] | None = None
+    # A generation agent's options (transport="local"): size, steps, seed, ...,
+    # checked when the class is made (`_generation_runtime.OPTIONS`).
+    options: dict[str, Any] | None = None
+
+
+def _camel_name(snake: str) -> str:
+    """``ask_user`` as an IDE writes it: ``askUser``."""
+    head, *rest = snake.split("_")
+    return head + "".join(part.capitalize() for part in rest)
 
 
 def _normalize_context_scopes(raw: Any) -> list[str]:
@@ -1010,7 +1019,7 @@ def agent(
     model: str | None = None,
     provider: str | None = None,
     endpoint: str | None = None,
-    timeout_ms: int = 120_000,
+    timeout_ms: int | None = None,
     fireable_without_input: int | None = None,
     stateful: bool = True,
     ask_user: bool = False,
@@ -1056,6 +1065,7 @@ def agent(
     reasoningEffort: str | None = None,
     mock_outputs: dict[str, Any] | None = None,
     mockOutputs: dict[str, Any] | None = None,
+    options: dict[str, Any] | None = None,
 ) -> Any:
     """Decorator marking a class as an LLM agent task.
 
@@ -1117,6 +1127,22 @@ def agent(
 
     On an agent that has input ports the count is how many times it may fire
     with nothing on them, besides once for each token it is sent.
+
+    A generation agent runs an image or video model (``transport="local"``):
+    its prompt is a template of its text inputs, ``options`` holds the size,
+    the steps, the base seed and the like, and each output port is a File
+    port that gets one image or video per firing
+    (docs/proposals/generation-agents.md)::
+
+        @agent(prompt="{in.Subject}, watercolor", transport="local",
+               model="fake", options={"size": "64x64", "seed": 1})
+        class Illustrate:
+            class Ports:
+                Subject = Port[str](direction="in")
+                Image = Port[File](direction="out", ext=".png")
+
+    ``timeout_ms`` given by neither spelling is 120,000 ms, and for a
+    generation agent 600,000 ms (images) or 3,600,000 ms (video).
     """
 
     def decorator(klass: type) -> type:
@@ -1208,6 +1234,20 @@ def agent(
         if effective_variant == "None":
             effective_variant = ""
 
+        from wfpy._generation_runtime import (
+            GENERATION_TRANSPORTS,
+            check_agent_class,
+            default_timeout_ms,
+            generation_transport,
+        )
+
+        # Given by neither spelling, the limit is the transport's: unchanged
+        # for a conversing agent, longer for a model that makes a video.
+        generation = generation_transport(transport)
+        timeout = normalized["timeout_ms"]
+        if timeout is None:
+            timeout = default_timeout_ms(transport, meta.output_ports)
+
         meta.agent_spec = AgentSpec(
             prompt=prompt,
             transport=transport,
@@ -1223,7 +1263,7 @@ def agent(
             model=model,
             provider=provider,
             endpoint=endpoint,
-            timeout_ms=normalized["timeout_ms"],
+            timeout_ms=timeout,
             fireable_without_input=fire_count or 0,
             stateful=stateful,
             ask_user=normalized["ask_user"],
@@ -1242,7 +1282,41 @@ def agent(
             output_validators=parsed_validators,
             variant=effective_variant,
             mock_outputs=mock_outputs if mockOutputs is None else mockOutputs,
+            options=dict(options) if isinstance(options, dict) else options,
         )
+        if generation is not None:
+            # A model keeps no conversation: nothing to send again, nothing
+            # for the checkpoint to keep.
+            meta.agent_spec.stateful = False
+            # A refusal names the spelling the file wrote (an IDE writes
+            # camelCase), as the refusal of fireable_without_input does.
+            camel = {
+                "claude_agent": claudeAgent,
+                "use_claude_agent": useClaudeAgent,
+                "ask_user": askUser,
+                "ask_permissions": askPermissions,
+                "mcp_servers": mcpServers,
+                "mcp_server_configs": mcpServerConfigs,
+                "lsp_servers": lspServers,
+                "lsp_command": lspCommand,
+                "lsp_args": lspArgs,
+                "lsp_extra_flags": lspExtraFlags,
+                "variant": reasoningEffort,
+                "mock_outputs": mockOutputs,
+                "cli_tools_mode": cliToolsMode,
+                "output_validators": outputValidators,
+            }
+            spellings = {
+                field: _camel_name(field) if field != "variant" else "reasoningEffort"
+                for field, value in camel.items()
+                if value is not None
+            }
+            check_agent_class(klass.__name__, meta.agent_spec, meta, spellings)
+        elif options is not None:
+            raise TypeError(
+                f"{klass.__name__}: options= is for a generation agent "
+                f"(transport={GENERATION_TRANSPORTS[0]!r}); transport={transport!r} takes none"
+            )
         return klass
 
     if cls is not None:

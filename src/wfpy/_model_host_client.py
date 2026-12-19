@@ -1,0 +1,1302 @@
+"""wfpy's side of a model host (``_model_host.py``): starting, asking, ending.
+
+A model host is the first process wfpy keeps alive between firings: an ACP
+agent's process ends with each firing, and an MCP connection with each call.
+Its lifecycle is therefore its own, and lives here:
+
+- a host is started at the first firing that needs it (``HostRegistry.
+  host_for``), never when a plan is built, and one per ``[hosts.<name>]``
+  table (interpreter, device, environment) per wfpy process, shared by every
+  run in the process;
+- ``run()`` counts the runs in progress (``run_started``, ``run_finished``);
+  when the count returns to zero every host is closed. A process may run
+  several workflows at once, hence a count and not a flag. A host started
+  outside any ``run()`` (a plan executed directly) is closed at exit;
+- a host that is being closed is never handed out again: a firing that needs
+  its table waits for it to end and starts another, so two hosts of one table
+  never hold a model at once. A host whose process has exited holds no model,
+  and is replaced at once. A run interrupted while it waits, for a close or
+  for another run's start of the table, stops waiting and starts no host;
+- a run that is interrupted (Ctrl-C) cancels the requests it has in flight,
+  and no other run's, before its executor waits for its firings
+  (``Generations``). A Ctrl-C raised in the firing's own wait (a firing in a
+  control body runs on the scheduler's thread) does the same;
+- a host that dies fails every request in flight with ``ModelHostDied`` and
+  the end of its stderr; the next firing that needs one starts a new one;
+- however a host ends (closed, killed or dead), its pipes are closed and its
+  reader threads end, and the registry forgets it: the registry holds the
+  running hosts only.
+
+Every wait on a host is bounded. A firing's own limit, its ``timeout_ms``,
+counts every wait but two, which have limits of their own (docs/proposals/
+generation-agents.md, Timeouts and cancel): the load, from the host's
+``loading`` event, bounded by the table's ``load_timeout_s``, and the wait for
+the model and the device, from its ``waiting`` event, bounded by
+``wait_timeout_s``. At ``timeout_ms`` a generation is cancelled, and the
+firing waits at most ``cancel_grace_s`` more for the host to end it, a write
+included, after which the host is killed.
+
+On POSIX a host is killed with its process group, the helpers its engine
+started included. A group is signalled only while its leader, the host, has
+not been reaped: a reaped process id can be another process's by then. wfpy
+therefore waits for a host's exit without reaping it (``os.waitid`` with
+``WNOWAIT``), signals the group, then reaps. Where ``os.waitid`` is missing
+(macOS before Python 3.13), the exit is seen by reaping it, and the group of
+a host that exited by itself is not signalled: its helpers are left to end
+with their pipes.
+"""
+
+from __future__ import annotations
+
+import atexit
+import collections
+import dataclasses
+import json
+import logging
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import IO, Any, Callable, Iterator
+
+logger = logging.getLogger("wfpy.model_host")
+
+#: The host program, run by its path (``<python> -I <HOST_FILE>``).
+HOST_FILE = Path(__file__).with_name("_model_host.py")
+PROTOCOL = 1
+#: The variable that gives the host wfpy's process id: the host ends when that
+#: process is gone, also when it was gone before the host could see its parent.
+PARENT_ENV = "WFPY_MODEL_HOST_PARENT"
+#: The variable that gives the host wfpy's pid namespace (``_pid_namespace``),
+#: empty where wfpy has none: a process id means something to the host only
+#: in the same namespace, which a sandbox that unshares pids leaves.
+PID_NS_ENV = "WFPY_MODEL_HOST_PID_NS"
+#: How long a new host has to answer ``hello``.
+HELLO_TIMEOUT_S = 60.0
+#: How long ``close`` waits for a host to exit once its stdin is closed, and
+#: how long ending a host waits for its reader threads.
+CLOSE_WAIT_S = 10.0
+#: How often a reader looks up from its pipe: the longest the death of a host
+#: takes to be seen when a process the host started still holds the pipe.
+READ_POLL_S = 0.25
+#: A host's stderr as kept for the message of a failure: its last lines, each
+#: cut to its start and its end, so that a library that writes megabytes with
+#: no newline costs neither memory nor a message nobody can read.
+STDERR_TAIL = 50
+STDERR_LINE_BYTES = 1000
+#: A protocol line longer than this is no reply wfpy can read: it is dropped,
+#: and the request its start names fails. The host keeps its own lines far
+#: below it (``_model_host.MAX_LINE_BYTES``).
+STDOUT_LINE_BYTES = 1 << 20
+#: How long a cancel may take to be written: past it the host reads nothing.
+CANCEL_WRITE_S = 5.0
+_CHUNK = 65536
+#: What stands for the middle of a line too long to keep.
+_CUT = b" [cut] "
+#: The start of a reply: the host writes the id first.
+_REPLY_HEAD = re.compile(rb'\{"id":\s*(-?\d+),\s*"ok":')
+#: Whether a child's exit can be waited for without reaping it.
+_WAIT_WITHOUT_REAP = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
+#: How often a wait that has no event of its own for an interrupt (a lock,
+#: another run's close) looks at whether the run was interrupted, and how
+#: long a wait for a request sleeps at a time (``ModelHost.wait_until``).
+_INTERRUPT_POLL_S = 0.1
+
+
+def _pid_namespace() -> str | None:
+    """This process's pid namespace, as the device and inode of
+    ``/proc/self/ns/pid`` (two processes are in one namespace when both are
+    equal); None where there is none to read. ``_model_host`` has its own
+    copy: it imports nothing of wfpy."""
+    try:
+        info = os.stat("/proc/self/ns/pid")
+    except OSError:
+        return None
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+class ModelHostError(RuntimeError):
+    """A host answered a request with an error (``_model_host.ERROR_CODES``)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class ModelHostDied(RuntimeError):
+    """The host's process ended while a request was in flight."""
+
+
+class ModelHostTimeout(TimeoutError):
+    """A load, a wait, a write or a generation took longer than its limit."""
+
+
+class ModelHostStartError(RuntimeError):
+    """The host's interpreter could not be started, or ended before ``hello``."""
+
+
+class ModelHostInterrupted(RuntimeError):
+    """The run was interrupted while the request was in flight."""
+
+
+@dataclasses.dataclass(frozen=True)
+class HostSpec:
+    """What makes two hosts different: one process per spec per wfpy process."""
+
+    name: str
+    python: str
+    device: str = "auto"
+    env: tuple[tuple[str, str], ...] = ()
+    max_concurrent: int = 1
+    load_timeout_s: float = 900.0
+    cancel_grace_s: float = 30.0
+    wait_timeout_s: float = 3600.0
+    #: Where ``python`` was given, for the message of a host that cannot start.
+    python_source: str = dataclasses.field(default="", compare=False)
+
+
+class _Pending:
+    """A request in flight: its events, its reply, and who waits on them."""
+
+    def __init__(self, on_event: Callable[[dict[str, Any]], None] | None) -> None:
+        self.on_event = on_event
+        self.cond = threading.Condition()
+        self.events: set[str] = set()
+        self.done = False
+        self.interrupted = False
+        #: Its line is written, or being written: the host has it, or will
+        #: have it, and a cancel is what ends it. False while not a byte of it
+        #: is written: then a cancel would wait for a request the host never
+        #: got.
+        self.sent = False
+        self.reply: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+    def mark(self, *, event: str = "", done: bool = False, interrupted: bool = False) -> None:
+        with self.cond:
+            if event:
+                self.events.add(event)
+            self.done = self.done or done
+            self.interrupted = self.interrupted or interrupted
+            self.cond.notify_all()
+
+    def answered(self) -> bool:
+        return self.done or bool(self.events)
+
+
+class ModelHost:
+    """One host process and the requests in flight on it."""
+
+    def __init__(self, spec: HostSpec, on_end: Callable[[ModelHost], None] | None = None) -> None:
+        self.spec = spec
+        self.pid: int | None = None
+        self.python_version = ""
+        self._on_end = on_end
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._write_lock = threading.Lock()
+        self._guard = threading.Lock()
+        #: Held to signal the host's group and to reap the host: no signal
+        #: after the reap, whose process id may be another process's by then.
+        self._reap_lock = threading.Lock()
+        self._pending: dict[int, _Pending] = {}
+        self._next_id = 0
+        self._dead: ModelHostDied | None = None
+        self._stopping = threading.Event()
+        #: Being closed or killed: never handed out again.
+        self._closing = threading.Event()
+        self._finished = False
+        #: ``_finish`` has run: the host has ended, its readers with it.
+        self._ended_event = threading.Event()
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL)
+        self._readers: list[threading.Thread] = []
+        # Every event the host sent, counted by kind: tests wait on these, the
+        # protocol's own order, rather than on a sleep being long enough.
+        self._events = threading.Condition()
+        self.event_counts: collections.Counter[str] = collections.Counter()
+
+    # Starting and ending ------------------------------------------------
+
+    def start(self, generations: Generations | None = None) -> None:
+        """Start the process and say hello. A run interrupted meanwhile
+        (``generations``) stops the start at once and kills the process."""
+        env = dict(os.environ)
+        env.update(dict(self.spec.env))
+        # A Hugging Face token found on the machine is never sent by default.
+        env.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+        env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+        # Not the table's to change: the host ends when this process is gone,
+        # when it can tell that this process id is one of its own namespace.
+        env[PARENT_ENV] = str(os.getpid())
+        env[PID_NS_ENV] = _pid_namespace() or ""
+        kwargs: dict[str, Any] = {}
+        if os.name == "posix":
+            # Its own session: the Ctrl-C a terminal sends to wfpy does not
+            # reach the host in the middle of a step; wfpy cancels the run's
+            # generations itself. Its own process group too, which a kill
+            # ends with every helper the engine started.
+            kwargs["start_new_session"] = True
+        else:  # pragma: no cover - Windows is not tested
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        where = self.spec.python_source or "the host's interpreter"
+        try:
+            self._proc = subprocess.Popen(
+                [self.spec.python, "-I", str(HOST_FILE)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                **kwargs,
+            )
+        except OSError as exc:
+            raise ModelHostStartError(
+                f"model host '{self.spec.name}' cannot start {self.spec.python!r}, given by "
+                f"{where}: {exc.strerror or exc}"
+            ) from exc
+        self.pid = self._proc.pid
+        if os.name == "posix" and self._proc.stdin is not None:
+            # Writes wait on poll() with a limit: a host that stops reading
+            # cannot hold a firing, or close(), for longer than that.
+            os.set_blocking(self._proc.stdin.fileno(), False)
+        for stream, on_line, limit, kind in (
+            (self._proc.stdout, self._on_stdout, STDOUT_LINE_BYTES, "stdout"),
+            (self._proc.stderr, self._on_stderr, STDERR_LINE_BYTES, "stderr"),
+        ):
+            assert stream is not None
+            reader = threading.Thread(
+                target=self._read,
+                args=(stream, on_line, limit, kind == "stdout"),
+                name=f"wfpy-model-host-{self.spec.name}-{kind}",
+                daemon=True,
+            )
+            reader.start()
+            self._readers.append(reader)
+        try:
+            hello = self._hello(generations)
+        except ModelHostDied as exc:
+            self.kill()
+            raise ModelHostStartError(
+                f"model host '{self.spec.name}' ran {self.spec.python!r}, given by {where}, "
+                f"and it ended before it answered: {exc}"
+            ) from exc
+        except BaseException:
+            self.kill()
+            raise
+        self.python_version = str(hello.get("python") or "")
+
+    def _hello(self, generations: Generations | None) -> dict[str, Any]:
+        limit = f"HELLO_TIMEOUT_S = {HELLO_TIMEOUT_S:g} s"
+        rid = self.register()
+        try:
+            if generations is not None:
+                # A run interrupted already marks the request at once, and the
+                # wait below returns at once: the hello, a short line into an
+                # empty pipe, costs nothing to send.
+                generations.add(self, rid)
+            self.send(
+                rid,
+                {
+                    "op": "hello",
+                    "protocol": PROTOCOL,
+                    "host": self.spec.name,
+                    "device": self.spec.device,
+                    "maxConcurrent": self.spec.max_concurrent,
+                },
+                timeout=HELLO_TIMEOUT_S,
+                limit=limit,
+            )
+            pending = self.wait_until(rid, lambda p: p.done or p.interrupted, HELLO_TIMEOUT_S)
+            if not pending.done:
+                if pending.interrupted:
+                    raise ModelHostInterrupted(
+                        f"the run was interrupted while model host '{self.spec.name}' started"
+                    )
+                raise ModelHostTimeout(
+                    f"model host '{self.spec.name}' did not answer hello within {limit}"
+                )
+            return self.result(rid)
+        finally:
+            self.forget(rid)
+            if generations is not None:
+                generations.remove(self, rid)
+
+    def alive(self) -> bool:
+        """Whether the host may be handed a request: running, and not being
+        closed or killed."""
+        if self._closing.is_set():
+            return False
+        with self._guard:
+            if self._dead is not None:
+                return False
+        return self.running()
+
+    def running(self) -> bool:
+        """Whether the host's process has not exited."""
+        return self._proc is not None and not self._exited()
+
+    def begin_closing(self) -> None:
+        """From now on the host is not handed out (``HostRegistry``)."""
+        self._closing.set()
+
+    def closing(self) -> bool:
+        """Whether the host is being closed or killed, or has ended."""
+        return self._closing.is_set()
+
+    def wait_ended(
+        self, timeout: float = 3 * CLOSE_WAIT_S, generations: Generations | None = None
+    ) -> None:
+        """Wait for the host to have ended, as its closing bounds it: a close
+        waits for the write lock, then for the exit, then for the readers.
+        Past ``timeout`` it is killed. A run interrupted meanwhile
+        (``generations``) stops waiting at once, and leaves the host to the
+        close under way."""
+        deadline = time.monotonic() + timeout
+        while not self._ended_event.wait(min(_INTERRUPT_POLL_S, timeout)):
+            _refuse_if_interrupted(generations, self.spec, "closed")
+            if time.monotonic() >= deadline:
+                self.kill()
+                return
+
+    def close(self, wait_s: float = CLOSE_WAIT_S) -> None:
+        """End the host: close its stdin, which it reads as the end, then
+        kill it if it has not exited after ``wait_s``."""
+        proc = self._proc
+        if proc is None:
+            return
+        self._closing.set()
+        # A writer holds the lock for at most its own limit; one that holds it
+        # longer is stuck on a host that reads nothing, which a kill ends.
+        if not self._write_lock.acquire(timeout=CLOSE_WAIT_S):
+            self.kill()
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        finally:
+            self._write_lock.release()
+        if not self._wait_exit(wait_s):
+            self.kill()
+            return
+        self._finish()
+
+    def kill(self) -> None:
+        """Kill the host, and on POSIX every process of its group: an engine's
+        helper that held a pipe of the host would keep its reader waiting."""
+        proc = self._proc
+        if proc is None:
+            return
+        self._closing.set()
+        if os.name == "posix":
+            self._kill_group()
+        else:  # pragma: no cover - Windows is not tested
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if not self._wait_exit(CLOSE_WAIT_S):  # pragma: no cover - a kill ignored
+            logger.warning(
+                "model host %s (pid %s) did not end after a kill", self.spec.name, proc.pid
+            )
+        self._finish()
+
+    def _kill_group(self) -> None:
+        """On POSIX, kill the host's process group: the host, and the helpers
+        its engine started, which hold its pipes and have no use without it.
+        Only while the host is not reaped (see the module's docstring)."""
+        with self._reap_lock:
+            self._signal_group()
+
+    def _signal_group(self) -> None:
+        """``_kill_group``, under ``_reap_lock``."""
+        proc = self._proc
+        if os.name != "posix" or proc is None or proc.returncode is not None:
+            return
+        for send in (os.killpg, os.kill):
+            try:
+                send(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def _status(self) -> int | None:
+        """The host's exit status (a signal's is negative), without reaping
+        it; None while it runs."""
+        proc = self._proc
+        if proc is None or proc.returncode is not None:
+            return proc.returncode if proc is not None else None
+        if not _WAIT_WITHOUT_REAP:
+            with self._reap_lock:
+                return proc.poll()
+        try:
+            info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            # Reaped meanwhile: Popen has its status, or says it was lost.
+            with self._reap_lock:
+                return proc.poll()
+        if info is None:
+            return None
+        if info.si_code in (os.CLD_KILLED, os.CLD_DUMPED):
+            return -info.si_status
+        return info.si_status
+
+    def _exited(self) -> bool:
+        return self._status() is not None
+
+    def _wait_exit(self, timeout: float) -> bool:
+        """Whether the host has exited within ``timeout``, without reaping it."""
+        deadline = time.monotonic() + timeout
+        delay = 0.001
+        while not self._exited():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            time.sleep(min(delay, left))
+            delay = min(delay * 2, 0.05)
+        return True
+
+    def _finish(self) -> None:
+        """The host has ended: end what it left, reap it, stop its readers,
+        close its pipes, and let the registry forget it. Each path a host ends
+        by comes here; the first runs it, and the others wait for it to be
+        done, but for a reader, which the first one joins."""
+        with self._guard:
+            first = not self._finished
+            self._finished = True
+        if not first:
+            if threading.current_thread() not in self._readers:
+                self._ended_event.wait(3 * CLOSE_WAIT_S)
+            return
+        try:
+            proc = self._proc
+            with self._reap_lock:
+                self._signal_group()
+                if proc is not None:
+                    try:
+                        proc.wait(timeout=CLOSE_WAIT_S)
+                    except subprocess.TimeoutExpired:  # pragma: no cover - a kill ignored
+                        pass
+            self._stopping.set()
+            for reader in self._readers:
+                if reader is not threading.current_thread():
+                    reader.join(timeout=CLOSE_WAIT_S)
+            if proc is not None and proc.stdin is not None:
+                if self._write_lock.acquire(timeout=CLOSE_WAIT_S):
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                    finally:
+                        self._write_lock.release()
+            if self._on_end is not None:
+                self._on_end(self)
+        finally:
+            self._ended_event.set()
+
+    # Writing ------------------------------------------------------------
+
+    def _write(
+        self, data: bytes, timeout: float, limit: str | None, pending: _Pending | None = None
+    ) -> None:
+        """Write ``data`` to the host's stdin within ``timeout``: past it the
+        host is killed, as one that reads nothing. A line written in part, by
+        a limit or an interrupt, would break the next one: it kills the host
+        too. ``pending`` is marked sent unless not a byte of it was written.
+        An interrupt raised as ``os.write`` returns loses the count of what it
+        wrote: that line's fate is not known, and the host is killed too."""
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            raise ModelHostDied(f"model host '{self.spec.name}' was never started")
+        deadline = time.monotonic() + max(0.0, timeout)
+        if not self._write_lock.acquire(timeout=max(0.0, timeout)):
+            self._stuck(timeout, limit)
+        view = memoryview(data)
+        broken = unknown = False
+        try:
+            if pending is not None:
+                # Before the first byte: an interrupt after the last one finds
+                # the request sent, and cancels it. Unmarked below if not a
+                # byte of it was written.
+                pending.sent = True
+            if os.name != "posix":  # pragma: no cover - Windows is not tested
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                view = view[len(view) :]
+                return
+            fd = proc.stdin.fileno()
+            poller = select.poll()
+            poller.register(fd, select.POLLOUT)
+            while view:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if not poller.poll(int(min(remaining, READ_POLL_S) * 1000) + 1):
+                    continue
+                unknown = True  # until the count os.write returns is stored
+                try:
+                    view = view[os.write(fd, view) :]
+                except BlockingIOError:
+                    pass
+                unknown = False
+        except BaseException:
+            broken = unknown or 0 < len(view) < len(data)
+            if pending is not None and len(view) == len(data) and not unknown:
+                pending.sent = False
+            raise
+        finally:
+            self._write_lock.release()
+            if broken:
+                self.kill()
+        if view:
+            self._stuck(timeout, limit)
+
+    def _stuck(self, timeout: float, limit: str | None) -> None:
+        self.kill()
+        of = f" ({limit})" if limit else ""
+        raise ModelHostTimeout(
+            f"model host '{self.spec.name}' did not read a request in {timeout:.1f} s{of}; "
+            "the host was stopped"
+        )
+
+    # Requests -----------------------------------------------------------
+
+    def register(self, on_event: Callable[[dict[str, Any]], None] | None = None) -> int:
+        """A new request's id, before it is sent: what an interrupt marks."""
+        pending = _Pending(on_event)
+        with self._guard:
+            if self._dead is not None:
+                raise self._dead
+            self._next_id += 1
+            rid = self._next_id
+            self._pending[rid] = pending
+        return rid
+
+    def send(
+        self,
+        rid: int,
+        message: dict[str, Any],
+        *,
+        timeout: float,
+        limit: str | None = None,
+    ) -> None:
+        """Write request ``rid`` within ``timeout``, which ``limit`` names in
+        the message of a host that does not read it."""
+        line = json.dumps({**message, "id": rid}, default=str) + "\n"
+        with self._guard:
+            pending = self._pending.get(rid)
+        try:
+            self._write(line.encode("utf-8"), timeout, limit, pending)
+        except ModelHostTimeout:  # an OSError: before the clause below
+            self.forget(rid)
+            raise
+        except (OSError, ValueError) as exc:
+            # The host reads no more: it has died, or its stdin was closed.
+            with self._guard:
+                self._pending.pop(rid, None)
+                dead = self._dead
+            raise dead or ModelHostDied(
+                f"model host '{self.spec.name}' (pid {self.pid}) reads no more requests: "
+                f"{type(exc).__name__}: {exc}"
+            ) from None
+
+    def submit(
+        self,
+        message: dict[str, Any],
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        *,
+        timeout: float = HELLO_TIMEOUT_S,
+        limit: str | None = None,
+    ) -> int:
+        """Send a request within ``timeout`` and return its id; its reply is
+        read by ``wait``."""
+        rid = self.register(on_event)
+        try:
+            self.send(rid, message, timeout=timeout, limit=limit)
+        except BaseException:
+            self.forget(rid)
+            raise
+        return rid
+
+    def wait_until(
+        self, rid: int, ready: Callable[[_Pending], bool], timeout: float | None
+    ) -> _Pending:
+        """Request ``rid`` once ``ready`` holds of it, or after ``timeout``.
+        The wait sleeps ``_INTERRUPT_POLL_S`` at a time: on a free-threaded
+        Python, a SIGINT that reaches the main thread just before it sleeps
+        on the lock does not wake it, and is raised only once the sleep
+        ends, which would be the grace's end, or ``timeout_ms``'s."""
+        pending = self._get(rid)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with pending.cond:
+            while not ready(pending):
+                left = _INTERRUPT_POLL_S
+                if deadline is not None:
+                    left = min(left, deadline - time.monotonic())
+                    if left <= 0:
+                        break
+                pending.cond.wait(left)
+        return pending
+
+    def result(self, rid: int) -> dict[str, Any]:
+        """The reply of request ``rid``, which has ended: an error raises."""
+        pending = self._get(rid)
+        if pending.error is not None:
+            raise pending.error
+        reply = pending.reply or {}
+        if not reply.get("ok"):
+            error = reply.get("error") or {}
+            raise ModelHostError(
+                str(error.get("code") or "failed"), str(error.get("message") or "")
+            )
+        return reply
+
+    def wait(self, rid: int, timeout: float) -> dict[str, Any]:
+        """The reply to request ``rid``; ``ModelHostTimeout`` after ``timeout``."""
+        if not self.wait_until(rid, lambda p: p.done, timeout).done:
+            raise ModelHostTimeout(f"no answer from model host '{self.spec.name}' in {timeout:g} s")
+        return self.result(rid)
+
+    def wait_started(self, rid: int, timeout: float) -> bool:
+        """Whether request ``rid`` took its model and device (or ended)
+        within ``timeout``."""
+        pending = self.wait_until(rid, lambda p: p.done or "started" in p.events, timeout)
+        return pending.done or "started" in pending.events
+
+    def request(
+        self,
+        message: dict[str, Any],
+        *,
+        timeout: float,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        rid = self.submit(message, on_event, timeout=timeout)
+        try:
+            return self.wait(rid, timeout)
+        finally:
+            self.forget(rid)
+
+    def cancel(self, rid: int, timeout: float = CANCEL_WRITE_S, limit: str | None = None) -> None:
+        """Ask the host to stop request ``rid`` at the end of its step. The
+        cancel's own reply is not waited for: the request's is."""
+        try:
+            cancel_id = self.submit(
+                {"op": "cancel", "target": rid},
+                timeout=timeout,
+                limit=limit or f"CANCEL_WRITE_S = {CANCEL_WRITE_S:g} s",
+            )
+        except (ModelHostDied, ModelHostTimeout):
+            return
+        self.forget(cancel_id)
+
+    def interrupt(self, rid: int) -> None:
+        """Wake whoever waits on request ``rid``: its run was interrupted.
+        The waiter cancels a generation (``generate``); the thread that
+        interrupts writes nothing, so a host that reads nothing cannot hold
+        it."""
+        with self._guard:
+            pending = self._pending.get(rid)
+        if pending is not None:
+            pending.mark(interrupted=True)
+
+    def interrupted(self, rid: int) -> bool:
+        with self._guard:
+            pending = self._pending.get(rid)
+        return pending is not None and pending.interrupted
+
+    def in_flight(self, rid: int) -> bool:
+        """Whether request ``rid`` reached the host and has not ended."""
+        with self._guard:
+            pending = self._pending.get(rid)
+        return pending is not None and pending.sent and not pending.done
+
+    def forget(self, rid: int) -> None:
+        """Drop request ``rid``: a reply that comes later is discarded."""
+        with self._guard:
+            self._pending.pop(rid, None)
+
+    def _get(self, rid: int) -> _Pending:
+        with self._guard:
+            pending = self._pending.get(rid)
+            dead = self._dead
+        if pending is None:
+            raise dead or ModelHostDied(f"model host '{self.spec.name}': no request {rid}")
+        return pending
+
+    def wait_for_event(self, kind: str, count: int = 1, timeout: float = 30.0) -> bool:
+        """Whether the host has sent ``count`` events of ``kind`` within
+        ``timeout``: what a test waits on before it acts."""
+        with self._events:
+            return self._events.wait_for(lambda: self.event_counts[kind] >= count, timeout)
+
+    # Reading ------------------------------------------------------------
+
+    def _read(
+        self,
+        stream: IO[bytes],
+        on_line: Callable[[bytes, bool], None],
+        limit: int,
+        is_stdout: bool,
+    ) -> None:
+        """Read ``stream`` in pieces of at most 64 KiB and hand each line to
+        ``on_line``; of a line longer than ``limit``, its start and its end,
+        which says why a process died, whether it came in one piece or many.
+        The reader stops at the end of the pipe, or once the host has exited
+        and the pipe has nothing more: a process the host started may hold the
+        pipe open."""
+        keep = max(1, limit // 2)
+        buffer = bytearray()
+        head: bytes | None = None  # the start of a line longer than limit
+        try:
+            for chunk in self._chunks(stream):
+                buffer += chunk
+                while True:
+                    end = buffer.find(b"\n")
+                    if end < 0:
+                        break
+                    line = bytes(buffer[:end])
+                    del buffer[: end + 1]
+                    if head is not None:
+                        on_line(head + _CUT + line[-keep:], True)
+                        head = None
+                    elif len(line) > limit:
+                        on_line(line[:keep] + _CUT + line[-keep:], True)
+                    else:
+                        on_line(line, False)
+                if head is None and len(buffer) > limit:
+                    head = bytes(buffer[:keep])
+                if head is not None and len(buffer) > keep:
+                    del buffer[: len(buffer) - keep]
+            if (buffer or head is not None) and not is_stdout:
+                if head is not None:
+                    on_line(head + _CUT + bytes(buffer), True)
+                else:
+                    on_line(bytes(buffer), False)
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+            if is_stdout:
+                self._ended()
+
+    def _chunks(self, stream: IO[bytes]) -> Iterator[bytes]:
+        if os.name != "posix":  # pragma: no cover - Windows is not tested
+            while True:
+                chunk = stream.read1(_CHUNK)  # type: ignore[attr-defined]
+                if not chunk:
+                    return
+                yield chunk
+        fd = stream.fileno()
+        os.set_blocking(fd, False)
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        while not self._stopping.is_set():
+            if poller.poll(int(READ_POLL_S * 1000)):
+                try:
+                    chunk = os.read(fd, _CHUNK)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    return
+                yield chunk
+            elif self._exited():
+                return
+
+    def _on_stdout(self, raw: bytes, cut: bool) -> None:
+        if cut:
+            self._too_long(raw)
+            return
+        try:
+            message = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            logger.warning("model host %s: a line that is not JSON: %r", self.spec.name, raw[:200])
+            return
+        if not isinstance(message, dict):
+            return
+        rid = message.get("id")
+        if "event" in message:
+            self._event(rid, message)
+            return
+        with self._guard:
+            pending = self._pending.get(rid) if isinstance(rid, int) else None
+        if pending is None:
+            # A request wfpy gave up on (a cancel's own reply, or one past its
+            # limit): its answer is no news.
+            logger.debug("model host %s: a reply nobody waits for: %.200s", self.spec.name, raw)
+            return
+        pending.reply = message
+        pending.mark(done=True)
+
+    def _too_long(self, raw: bytes) -> None:
+        """A protocol line past ``STDOUT_LINE_BYTES``: not read. A reply's
+        start names its request, which fails with what the line starts with."""
+        head = _REPLY_HEAD.match(raw)
+        pending = None
+        if head is not None:
+            with self._guard:
+                pending = self._pending.get(int(head.group(1)))
+        if pending is None:
+            logger.warning(
+                "model host %s: a line of more than %d bytes on the protocol, dropped",
+                self.spec.name,
+                STDOUT_LINE_BYTES,
+            )
+            return
+        start = raw[:300].decode("utf-8", "replace")
+        pending.error = ModelHostError(
+            "failed",
+            f"model host '{self.spec.name}' answered with a line of more than "
+            f"{STDOUT_LINE_BYTES:,} bytes, the protocol's limit, which wfpy does not read; "
+            f"it starts: {start}",
+        )
+        pending.mark(done=True)
+
+    def _event(self, rid: Any, message: dict[str, Any]) -> None:
+        with self._guard:
+            pending = self._pending.get(rid) if isinstance(rid, int) else None
+        if pending is not None:
+            pending.mark(event=str(message.get("event")))
+            if pending.on_event is not None:
+                try:
+                    pending.on_event(message)
+                except Exception:  # noqa: BLE001 - a listener does not stop the reader
+                    logger.warning(
+                        "model host %s: an event listener failed", self.spec.name, exc_info=True
+                    )
+        with self._events:
+            self.event_counts[str(message.get("event"))] += 1
+            self._events.notify_all()
+
+    def _on_stderr(self, raw: bytes, cut: bool) -> None:
+        line = raw.decode("utf-8", "replace").rstrip()
+        # Under the guard: the tail is read by another thread when the host
+        # dies, and a deque changed while it is read raises.
+        with self._guard:
+            self._stderr_tail.append(line)
+        logger.debug("model host %s: %s", self.spec.name, line)
+
+    def _ended(self) -> None:
+        """Stdout ended, or the host exited: fail what is in flight."""
+        exited = self._wait_exit(CLOSE_WAIT_S)
+        status = self._status() if exited else None
+        # The stderr reader may be behind: give it the time to read the last
+        # lines, which say why the host died.
+        for reader in self._readers[1:]:
+            reader.join(timeout=2.0)
+        how = (
+            "is still running"
+            if status is None
+            else (
+                f"was killed by signal {-status}" if status < 0 else f"exited with status {status}"
+            )
+        )
+        with self._guard:
+            tail = "\n".join(list(self._stderr_tail)).strip()
+        message = f"model host '{self.spec.name}' (pid {self.pid}) {how}"
+        if tail:
+            message += f"; the end of its stderr:\n{tail}"
+        died = ModelHostDied(message)
+        with self._guard:
+            self._dead = died
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for item in pending:
+            item.error = died
+            item.mark(done=True)
+        if not exited:  # pragma: no cover - stdout closed, process alive
+            self.kill()
+        else:
+            self._finish()
+
+
+class HostRegistry:
+    """The running model hosts of this process, and the count of runs that
+    use them. A host that ends leaves it (``ModelHost._finish``)."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        #: One start at a time per table, each bounded by HELLO_TIMEOUT_S; not
+        #: under the guard, which a host that ends takes to leave the registry.
+        self._starting: dict[HostSpec, threading.Lock] = {}
+        self._hosts: dict[HostSpec, ModelHost] = {}
+        self._runs = 0
+        #: Called with each host before it starts. The registry holds no host
+        #: that has ended; a test that must see every host it started, ended
+        #: or not, keeps them with a listener.
+        self.on_start: list[Callable[[ModelHost], None]] = []
+
+    def host_for(
+        self, spec: HostSpec, generations: Generations | None = None
+    ) -> tuple[ModelHost, bool]:
+        """The running host for ``spec``, and whether it was started now. A
+        host being closed is not handed out: this waits for it to end, and
+        starts another; one whose process has exited already is replaced at
+        once. A run interrupted meanwhile (``generations``), while another
+        run's start of the table or a close is waited for, stops waiting at
+        once, and starts no host."""
+        with self._guard:
+            # One lock per table for the life of the process: a lock dropped
+            # while a run waits on it would let a second start begin.
+            starting = self._starting.setdefault(spec, threading.Lock())
+        while not starting.acquire(timeout=_INTERRUPT_POLL_S):
+            _refuse_if_interrupted(generations, spec, "started")
+        try:
+            with self._guard:
+                host = self._hosts.get(spec)
+                # Under the guard, which run_finished marks the hosts it closes
+                # under: a host is handed out, or known to be closing.
+                if host is not None and host.alive():
+                    return host, False
+            if host is not None:
+                # A process that has exited holds no model: its reader ends
+                # it. One still running is waited for, as its close bounds it.
+                if host.running():
+                    host.wait_ended(generations=generations)
+                self.discard(host)
+            _refuse_if_interrupted(generations, spec, "was to start")
+            host = ModelHost(spec, on_end=self.discard)
+            for listener in list(self.on_start):
+                listener(host)
+            host.start(generations)
+            with self._guard:
+                self._hosts[spec] = host
+            return host, True
+        finally:
+            starting.release()
+
+    def discard(self, host: ModelHost) -> None:
+        """Forget ``host``, which has ended: the next firing starts another."""
+        with self._guard:
+            if self._hosts.get(host.spec) is host:
+                del self._hosts[host.spec]
+
+    def hosts(self) -> list[ModelHost]:
+        with self._guard:
+            return list(self._hosts.values())
+
+    def run_started(self) -> None:
+        with self._guard:
+            self._runs += 1
+
+    def run_finished(self) -> None:
+        """The last run in the process to finish ends every host. One that
+        another run's end is closing already, or that is being killed, is
+        left to it: a run that never had a host of its own, one interrupted
+        while it waited for that close, does not wait for it again."""
+        with self._guard:
+            self._runs = max(0, self._runs - 1)
+            if self._runs:
+                return
+            hosts = self._closing(already=False)
+        for host in hosts:
+            host.close()
+
+    def close_all(self) -> None:
+        """Every host, closing or not: what wfpy waits for before it exits."""
+        with self._guard:
+            hosts = self._closing(already=True)
+        for host in hosts:
+            host.close()
+
+    def _closing(self, *, already: bool) -> list[ModelHost]:
+        """The hosts to close, marked as closing, with those being closed
+        already when ``already``; under the guard, so that no firing is
+        handed one of them from here (``host_for``)."""
+        hosts = [h for h in self._hosts.values() if already or not h.closing()]
+        for host in hosts:
+            host.begin_closing()
+        return hosts
+
+
+def _refuse_if_interrupted(generations: Generations | None, spec: HostSpec, doing: str) -> None:
+    """Raise ``ModelHostInterrupted`` if the run was interrupted while model
+    host ``spec`` was ``doing`` what the run waited for."""
+    if generations is not None and generations.interrupted:
+        raise ModelHostInterrupted(
+            f"the run was interrupted while model host '{spec.name}' {doing}"
+        )
+
+
+REGISTRY = HostRegistry()
+# A plan executed outside run() is not counted; its hosts end with wfpy, which
+# waits for them to exit, so that their models are released when it has.
+atexit.register(REGISTRY.close_all)
+
+
+class Generations:
+    """The requests a run has on its hosts: an interrupt of the run cancels
+    them, and no other run's, before the run's executor waits for its firings
+    (``runner.execute_plan``). One per run, shared by its nested workflows."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._requests: dict[tuple[int, int], tuple[ModelHost, int]] = {}
+        self.interrupted = False
+
+    def add(self, host: ModelHost, rid: int) -> None:
+        with self._guard:
+            interrupted = self.interrupted
+            if not interrupted:
+                self._requests[(id(host), rid)] = (host, rid)
+        if interrupted:
+            host.interrupt(rid)
+
+    def remove(self, host: ModelHost, rid: int) -> None:
+        with self._guard:
+            self._requests.pop((id(host), rid), None)
+
+    def interrupt(self) -> None:
+        with self._guard:
+            self.interrupted = True
+            requests = list(self._requests.values())
+        for host, rid in requests:
+            host.interrupt(rid)
+
+
+class _Clock:
+    """A firing's own time. It runs through every wait but the load and the
+    wait for the model and the device, which have limits of their own; at its
+    limit the firing gives up, and it waits at most the grace after that."""
+
+    def __init__(self, limit_s: float, grace_s: float) -> None:
+        self.limit_s = limit_s
+        self.grace_s = grace_s
+        self._spent = 0.0
+        self._since: float | None = time.monotonic()
+
+    def _used(self) -> float:
+        since = self._since
+        return self._spent + (time.monotonic() - since if since is not None else 0.0)
+
+    def pause(self) -> None:
+        self._spent = self._used()
+        self._since = None
+
+    def resume(self) -> None:
+        self._since = time.monotonic()
+
+    def remaining(self) -> float:
+        return max(0.0, self.limit_s - self._used())
+
+    def to_the_end(self) -> float:
+        """The time left to the limit and the grace after it."""
+        return max(0.0, self.limit_s + self.grace_s - self._used())
+
+
+def generate(
+    host: ModelHost,
+    load: dict[str, Any],
+    request: dict[str, Any],
+    *,
+    timeout_s: float,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_loaded: Callable[[dict[str, Any]], None] | None = None,
+    generations: Generations | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Load (once per host) and generate; the replies to both. ``on_loaded``
+    gets the load's reply before the generation is asked for, so that a log
+    says the load when it happened.
+
+    The host answers each request at once: a load with its reply, or with a
+    ``loading`` event; a generation with ``started``, or with ``waiting``.
+    A load from its ``loading`` event is bounded by ``load_timeout_s`` and
+    cannot be cancelled, so a load past it kills the host. The wait for the
+    model and the device, from ``waiting``, is bounded by ``wait_timeout_s``.
+    Everything else counts against ``timeout_s``: at that limit a generation
+    is cancelled, and a host that does not end it within ``cancel_grace_s``
+    is killed, with every model it held. An interrupt of the run cancels it
+    the same way, at once, whether it comes from another thread
+    (``generations``) or is raised in this one's wait; a second interrupt
+    during the grace kills the host.
+    """
+    spec = host.spec
+    clock = _Clock(timeout_s, spec.cancel_grace_s)
+    limit = f"timeout_ms = {int(timeout_s * 1000)}"
+    grace = f"cancel_grace_s = {spec.cancel_grace_s:g} s"
+    both = f"{limit} and {grace}"
+
+    rid = host.register()
+    try:
+        _send(host, rid, load, clock, generations, both)
+        pending = host.wait_until(rid, lambda p: p.answered() or p.interrupted, clock.remaining())
+        if "loading" in pending.events and not pending.done:
+            clock.pause()
+            pending = host.wait_until(rid, lambda p: p.done or p.interrupted, spec.load_timeout_s)
+            clock.resume()
+            if not pending.done and not pending.interrupted:
+                host.kill()
+                raise ModelHostTimeout(
+                    f"loading took longer than load_timeout_s = {spec.load_timeout_s:g} s of "
+                    f"host '{spec.name}'; the host was stopped"
+                )
+        if not pending.answered() and not pending.interrupted:
+            pending = host.wait_until(
+                rid, lambda p: p.answered() or p.interrupted, clock.to_the_end()
+            )
+            if not pending.answered() and not pending.interrupted:
+                host.kill()
+                raise ModelHostTimeout(
+                    f"model host '{spec.name}' did not answer the load within {both}; "
+                    "the host was stopped"
+                )
+        if not pending.done and not pending.interrupted:
+            pending = host.wait_until(rid, lambda p: p.done or p.interrupted, clock.to_the_end())
+        if pending.interrupted and not pending.done:
+            raise ModelHostInterrupted("the run was interrupted while the model was loading")
+        if not pending.done:
+            raise ModelHostTimeout(f"model host '{spec.name}' answered the load after {both}")
+        loaded = host.result(rid)
+    finally:
+        # A load cannot be cancelled: an interrupt here leaves it to end on the
+        # host, where the next firing finds the model loaded.
+        _drop(host, rid, generations)
+    if on_loaded is not None:
+        on_loaded(loaded)
+
+    rid = host.register(on_event)
+    # Once a cancel is under way: when the firing stops waiting for its end.
+    stop_until: list[float] = []
+    try:
+        _send(host, rid, request, clock, generations, both)
+        pending = host.wait_until(rid, lambda p: p.answered() or p.interrupted, clock.remaining())
+        if "waiting" in pending.events and not ("started" in pending.events or pending.done):
+            clock.pause()
+            pending = host.wait_until(
+                rid,
+                lambda p: p.done or p.interrupted or "started" in p.events,
+                spec.wait_timeout_s,
+            )
+            clock.resume()
+            if not (pending.done or pending.interrupted or "started" in pending.events):
+                ended = _stop(host, rid, spec.cancel_grace_s, grace, stop_until)
+                raise ModelHostTimeout(
+                    f"waited longer than wait_timeout_s = {spec.wait_timeout_s:g} s of host "
+                    f"'{spec.name}' for the model and the device"
+                    + ("" if ended is not None else "; the host was stopped")
+                )
+        if not pending.done and not pending.interrupted:
+            pending = host.wait_until(rid, lambda p: p.done or p.interrupted, clock.remaining())
+        if pending.done:
+            return loaded, host.result(rid)
+        if pending.interrupted:
+            ended = _stop(host, rid, spec.cancel_grace_s, grace, stop_until)
+            raise ModelHostInterrupted(
+                "the run was interrupted; the generation was "
+                + (
+                    "cancelled at the end of a step"
+                    if ended is not None
+                    else "stopped with its host"
+                )
+            )
+        ended = _stop(host, rid, clock.to_the_end(), both, stop_until)
+        if ended is None:
+            raise ModelHostTimeout(
+                f"took longer than {limit}, and did not stop within {grace} of host "
+                f"'{spec.name}' after it was cancelled; the host was stopped, and its models "
+                "with it"
+            )
+        if ended.get("ok"):
+            raise ModelHostTimeout(
+                f"took longer than {limit}: it ended after the limit, and its files are removed"
+            )
+        raise ModelHostTimeout(f"took longer than {limit} and was cancelled at the end of a step")
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            # An interrupt raised in this thread's own wait: a firing in a
+            # control body runs on the scheduler's thread, which a Ctrl-C
+            # reaches. It does what an interrupt from another thread does,
+            # the run's other generations included; a second one, while the
+            # first is waited on, ends the host at once.
+            if generations is not None:
+                generations.interrupt()
+            _stop_interrupted(host, rid, spec.cancel_grace_s, grace, stop_until)
+        raise
+    finally:
+        _drop(host, rid, generations)
+
+
+def _send(
+    host: ModelHost,
+    rid: int,
+    message: dict[str, Any],
+    clock: _Clock,
+    generations: Generations | None,
+    limit: str,
+) -> None:
+    """Send request ``rid``, known to the run first: an interrupt that came
+    before it is not sent at all."""
+    if generations is not None:
+        generations.add(host, rid)
+        if host.interrupted(rid):
+            raise ModelHostInterrupted("the run was interrupted before the request was sent")
+    host.send(rid, message, timeout=clock.to_the_end(), limit=f"the time left of {limit}")
+
+
+def _drop(host: ModelHost, rid: int, generations: Generations | None) -> None:
+    host.forget(rid)
+    if generations is not None:
+        generations.remove(host, rid)
+
+
+def _stop(
+    host: ModelHost, rid: int, grace_s: float, limit: str, until: list[float] | None = None
+) -> dict[str, Any] | None:
+    """Cancel request ``rid`` and wait for its end, the cancel's write
+    included, ``grace_s`` in all: its reply (``ok`` when it ended anyway), or
+    None when the host had to be killed. ``until`` gets the deadline."""
+    deadline = time.monotonic() + grace_s
+    if until is not None:
+        until.append(deadline)
+    host.cancel(rid, timeout=max(grace_s, 0.1), limit=limit)
+    return _stopped(host, rid, deadline)
+
+
+def _stopped(host: ModelHost, rid: int, deadline: float) -> dict[str, Any] | None:
+    """The end of request ``rid``, cancelled, by ``deadline``; else the host
+    is killed."""
+    try:
+        pending = host.wait_until(rid, lambda p: p.done, max(0.0, deadline - time.monotonic()))
+    except ModelHostDied:
+        return None
+    if not pending.done:
+        host.kill()
+        return None
+    if pending.error is not None:
+        return None
+    return pending.reply or {}
+
+
+def _stop_interrupted(
+    host: ModelHost, rid: int, grace_s: float, limit: str, until: list[float]
+) -> None:
+    """Stop request ``rid`` of a run interrupted in this thread: cancel it, or
+    wait out the cancel already under way (``until``). One that never reached
+    the host needs nothing; one written in part has killed it. An interrupt
+    during that wait kills the host."""
+    try:
+        if until:
+            _stopped(host, rid, until[0])
+        elif host.in_flight(rid):
+            _stop(host, rid, grace_s, limit)
+    except BaseException:
+        host.kill()
+        raise
+
+
+def host_python(table_python: str | None) -> str:
+    """The interpreter of a host: its table's ``python``, else the variable
+    ``WFPY_MODEL_PYTHON``, else wfpy's own."""
+    return table_python or os.environ.get("WFPY_MODEL_PYTHON") or sys.executable
+
+
+def host_python_source(table_python: str | None, table_where: str) -> str:
+    """Where ``host_python`` found the interpreter, for a message."""
+    if table_python:
+        return table_where
+    if os.environ.get("WFPY_MODEL_PYTHON"):
+        return "the variable WFPY_MODEL_PYTHON"
+    return "wfpy's own interpreter"

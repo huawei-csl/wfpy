@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import contextlib
 import copy
 import dataclasses
 import inspect
@@ -30,7 +31,7 @@ import threading
 import time
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,9 @@ import wfpy._validation_runtime as _val_runtime
 import wfpy._agent_staging_runtime as _staging_runtime
 import wfpy._checkpoint_runtime as _checkpoint_runtime
 import wfpy._journal_runtime as _journal_runtime
+import wfpy._model_host_client as _model_host_client
+from wfpy._generation_runtime import GENERATION_TRANSPORTS
+from wfpy._generation_runtime import parse_reply as parse_generation_reply
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
@@ -1032,9 +1036,12 @@ def execute_plan(
 
     # ── Build the parallel executor (None → ThreadPoolExecutor default) ──
     executor_ctx = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    # The requests this run has on model hosts, which an interrupt cancels; a
+    # nested workflow's plan has its parent's, in the options it copies.
+    plan.options.setdefault("_wf_generations", _model_host_client.Generations())
 
     try:
-        with executor_ctx as executor:
+        with executor_ctx as executor, _cancel_generations_on_interrupt(plan):
             in_flight: dict[concurrent.futures.Future[Any], RuntimeActor] = {}
             running_actors: set[RuntimeActor] = set()
             blocked_until_progress: dict[RuntimeActor, int] = {}
@@ -1209,6 +1216,22 @@ def execute_plan(
         outputs[port_name] = values if values else None
 
     return outputs
+
+
+@contextlib.contextmanager
+def _cancel_generations_on_interrupt(plan: FifoPlan) -> Iterator[None]:
+    """On an interrupt (Ctrl-C), cancel the run's generations before the
+    executor waits for its firings: a generation may take minutes, and is
+    cancelled at the end of its step. A failure is not an interrupt: the
+    firings in flight end as they would."""
+    try:
+        yield
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            generations = plan.options.get("_wf_generations")
+            if generations is not None:
+                generations.interrupt()
+        raise
 
 
 def _seed_inputs(plan: FifoPlan, inputs: dict[str, Any]) -> None:
@@ -1688,6 +1711,8 @@ def _step_agent(
     history_before_firing = list(actor.chat_history)
     transport_mode = _normalize_agent_transport(agent_spec)
     is_opencode_cli = transport_mode in {"opencode-cli", "opencode-acp"}
+    # A generation model converses with nobody: no tools, no repair prompt.
+    is_generation = transport_mode in GENERATION_TRANSPORTS
     opencode_session_id = ""
     if is_opencode_cli and agent_spec.stateful:
         opencode_session_id = str(actor.agent_cli_session_ids.get("opencode") or "").strip()
@@ -1789,7 +1814,7 @@ def _step_agent(
         )
 
     # Load agent tool registry (if configured)
-    _registry_path = plan.options.get("agent_tool_registry")
+    _registry_path = None if is_generation else plan.options.get("agent_tool_registry")
     _agent_registry: LoadedAgentToolRegistry | None = None
     if _registry_path:
         try:
@@ -1923,6 +1948,16 @@ def _step_agent(
             event_publish=agent_options.get("_wf_event_publish"),
         )
 
+    if is_generation:
+        # What the seeds are derived from (the instance's path, which two
+        # instances of one nested workflow do not share; the firing; the
+        # attempt), and where the files go.
+        agent_options["_wf_instance_path"] = _journal_runtime.actor_path(plan, actor)
+        agent_options["_wf_fire_count"] = actor.fire_count
+        agent_options["_wf_attempt"] = 0
+        agent_options["_wf_out_dir"] = str(_agent_files_dir(plan, out_dir))
+        agent_options["_wf_input_ports"] = meta.input_ports
+
     def _maybe_record_opencode_session_id(debug_meta: dict[str, Any]) -> None:
         nonlocal opencode_session_id
         if not is_opencode_cli:
@@ -2037,15 +2072,22 @@ def _step_agent(
     }
     for _repair_attempt in range(AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS + 1):
         try:
-            parsed_outputs = _parse_agent_outputs(
-                response_text,
-                meta.output_ports,
-                required_ports=required_output_ports,
-            )
+            if is_generation:
+                parsed_outputs = dict(parse_generation_reply(response_text, meta.output_ports))
+            else:
+                parsed_outputs = _parse_agent_outputs(
+                    response_text,
+                    meta.output_ports,
+                    required_ports=required_output_ports,
+                )
             parse_error = None
             break
         except (ValueError, json.JSONDecodeError) as exc:
             parse_error = exc
+            # A generation transport builds its reply itself: one that does not
+            # parse is its fault, and the fallback would write it into a .png.
+            if is_generation:
+                break
             # Fallback: only plain-text single-file outputs bypass parse repair.
             if _single_output_plain_text_fallback_allowed(meta.output_ports):
                 single_port = next(iter(meta.output_ports))
@@ -2148,11 +2190,7 @@ def _step_agent(
     # Route parsed outputs to queues.
     # Write File-typed outputs to the persistent run output dir so
     # viewer paths survive temp-workdir cleanup.
-    _agent_out_dir = out_dir
-    _run_out = plan.options.get("agent_debug_dir")
-    if _run_out:
-        _agent_out_dir = Path(_run_out) / "work"
-        _agent_out_dir.mkdir(parents=True, exist_ok=True)
+    _agent_out_dir = _agent_files_dir(plan, out_dir)
 
     # ── Materialize File-typed outputs to disk ───────────────────────
     _multi_output_agent = len(meta.output_ports) > 1
@@ -2297,8 +2335,50 @@ def _step_agent(
                 )
                 break
             
+            if is_generation:
+                # Nothing to tell a model: the same payload, the next attempt,
+                # hence the next seed, and the new file validated in turn.
+                print(
+                    f"[wfpy][agent] {actor.name} ({meta.name}) output validation failed, "
+                    f"generating again with a new seed (attempt {_val_attempt + 2} of "
+                    f"{_max_val_attempts})"
+                )
+                if _agent_debug_enabled(plan.options):
+                    _write_agent_debug_artifact(
+                        debug_out_dir,
+                        actor.name,
+                        f"validation_retry__{actor.fire_count}__{_val_attempt}",
+                        {"errors": val_errors, "response": response_text},
+                    )
+                retry_options = {**agent_options, "_wf_attempt": _val_attempt + 1}
+                response_text, _, retry_error, retry_debug_meta = _invoke_agent_with_timing(
+                    agent_spec,
+                    payload_text,
+                    verbose,
+                    effective_prompt=effective_prompt_for_invoke,
+                    plan_options=retry_options,
+                    work_dir=plan.work_dir,
+                    output_ports=meta.output_ports,
+                )
+                total_reply_time_ms += int(retry_debug_meta.get("replyTimeMs", 0) or 0)
+                response_debug_meta.update(retry_debug_meta)
+                response_debug_meta["replyTimeMs"] = total_reply_time_ms
+                if retry_error is not None:
+                    raise retry_error
+                parsed_outputs = dict(parse_generation_reply(response_text, meta.output_ports))
+                materialized = _materialize_agent_file_outputs(
+                    meta.output_ports,
+                    parsed_outputs,
+                    response_text,
+                    actor.name,
+                    actor.fire_count,
+                    _agent_out_dir,
+                    response_debug_meta,
+                    agent_spec,
+                    is_multi_output=_multi_output_agent,
+                )
             # For ACP mode, send a message to the agent to fix (safety net)
-            if is_opencode_cli and opencode_session_id:
+            elif is_opencode_cli and opencode_session_id:
                 error_summary = "\n".join(
                     f"  [{e['port']}] {str(e.get('stderr') or e.get('cmd') or 'validator reported failure')[:500]}"
                     for e in val_errors
@@ -2605,6 +2685,17 @@ def _step_agent(
 
     actor.fire_count += 1
     return True
+
+
+def _agent_files_dir(plan: FifoPlan, out_dir: Path) -> Path:
+    """Where an agent's File outputs are written: the run's output folder,
+    so that a viewer's paths outlive the work folder."""
+    run_out = plan.options.get("agent_debug_dir")
+    if not run_out:
+        return out_dir
+    files = Path(run_out) / "work"
+    files.mkdir(parents=True, exist_ok=True)
+    return files
 
 
 # ── Workflow (nested) actors ─────────────────────────────────────────────
@@ -3151,6 +3242,10 @@ def run(
 
         resolve_base_handler(plan.options)
 
+    # The requests this run has on model hosts: one for the run, which its
+    # nested workflows share, and which only an interrupt of this run cancels.
+    plan.options["_wf_generations"] = _model_host_client.Generations()
+
     # Load validator registry
     plan.validator_registry = load_validator_registry(
         plan.source_path,
@@ -3280,6 +3375,9 @@ def run(
 
     # Execute
     error_info: dict[str, Any] | None = None
+    # A model host lives while a run in this process does: the last run to
+    # finish ends them (`_model_host_client`).
+    _model_host_client.REGISTRY.run_started()
     try:
         outputs = execute_plan(
             plan,
@@ -3328,6 +3426,7 @@ def run(
             logger.warning("Could not write the run's checkpoint", exc_info=True)
         raise
     finally:
+        _model_host_client.REGISTRY.run_finished()
         if plan.journal is not None:
             plan.journal.close()
         if run_out_token is None:

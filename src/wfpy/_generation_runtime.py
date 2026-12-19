@@ -1,0 +1,830 @@
+"""Generation agents: an ``@agent`` whose transport runs a generation model.
+
+A generation model (an image or a video model) is an agent: the actor that
+owns the model across firings (docs/proposals/generation-agents.md). It does
+not converse. Its prompt is a template filled from its text inputs, its image
+inputs reach the model by their paths, and each output port gets one file per
+firing, written by the transport and returned as its path, which the agent
+step copies to the run's usual file name. ``_invoke_agent``'s 4-tuple is kept:
+the reply is ``{"outputs": {port: path}}``, the firing messages are empty (no
+history to keep), and the debug meta says what was generated and how.
+
+What is in one place here, so that a change of the design is a change of one
+line: the transports (``GENERATION_TRANSPORTS``), the options and which
+transport and medium take each (``OPTIONS``), the fields a generation agent
+refuses (``_REFUSED``), the default limits (``DEFAULT_TIMEOUT_MS``) and the
+seeds (``firing_seed``).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from wfpy._model_host_client import HostSpec
+    from wfpy.connectors import ModelTable
+
+#: The transports that run a generation model. ``http-media`` is reserved:
+#: the name is taken, and an agent that names it is refused until it is built.
+GENERATION_TRANSPORTS = ("local", "http-media")
+LOCAL_TRANSPORT = "local"
+_NOT_BUILT = ("http-media",)
+
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+VIDEO_EXTS = (".mp4", ".gif")
+ROLES = ("reference", "mask", "control")
+#: The longest side ``size`` takes: eight times the 1024 of the largest image
+#: of the models the proposal names, so that a mistyped size is refused when
+#: the class is made, not when it asks a model for more memory than a device
+#: has.
+MAX_SIDE = 8192
+
+#: ``timeout_ms`` when the agent gives none: a conversing agent's is unchanged.
+CONVERSING_TIMEOUT_MS = 120_000
+DEFAULT_TIMEOUT_MS = {"image": 600_000, "video": 3_600_000}
+
+_BOTH = GENERATION_TRANSPORTS
+_LOCAL = (LOCAL_TRANSPORT,)
+_HTTP = ("http-media",)
+_MEDIA = ("image", "video")
+
+
+@dataclasses.dataclass(frozen=True)
+class OptionRule:
+    """What one key of ``options=`` takes."""
+
+    kind: str  # int | number | str | size | roles | table
+    transports: tuple[str, ...]
+    media: tuple[str, ...] = _MEDIA
+    low: float | None = None
+    high: float | None = None
+
+
+#: The keys of ``options=``, by transport and medium (the proposal's table).
+OPTIONS: dict[str, OptionRule] = {
+    "size": OptionRule("size", _BOTH),
+    "seed": OptionRule("int", _BOTH, low=0),
+    "steps": OptionRule("int", _BOTH, low=1),
+    "guidance": OptionRule("number", _BOTH, low=0),
+    "negative_prompt": OptionRule("str", _BOTH),
+    "roles": OptionRule("roles", _BOTH),
+    "frames": OptionRule("int", _BOTH, media=("video",), low=1),
+    "fps": OptionRule("int", _BOTH, media=("video",), low=1),
+    "strength": OptionRule("number", _LOCAL, low=0, high=1),
+    "revision": OptionRule("str", _LOCAL),
+    "variant": OptionRule("str", _LOCAL),
+    "quality": OptionRule("str", _HTTP),
+    "background": OptionRule("str", _HTTP),
+    "moderation": OptionRule("str", _HTTP),
+    "output_compression": OptionRule("int", _HTTP, low=0, high=100),
+    "api": OptionRule("str", _HTTP),
+    "extra": OptionRule("table", _HTTP),
+}
+
+#: Fields that say the agent converses or uses tools, which a model would not
+#: do: refused when given a value other than their default, all in one message.
+_REFUSED = (
+    "claude_agent",
+    "use_claude_agent",
+    "skill",
+    "ask_user",
+    "ask_permissions",
+    "mcp_servers",
+    "mcp_server_configs",
+    "lsp_servers",
+    "lsp_command",
+    "lsp_args",
+    "lsp_extra_flags",
+    "connector",
+    "mode",
+    "variant",
+    "mock_outputs",
+)
+#: A local model is loaded by wfpy: no provider, no endpoint.
+_REFUSED_ON_LOCAL = ("provider", "endpoint")
+
+
+def generation_transport(transport: Any) -> str | None:
+    """The generation transport ``transport`` names, or None for any other."""
+    name = str(transport or "").strip().lower()
+    return name if name in GENERATION_TRANSPORTS else None
+
+
+# ── The class ─────────────────────────────────────────────────────────────
+
+
+def _placeholders() -> re.Pattern[str]:
+    """The placeholders of a tool's arguments: one spelling across wfpy, and
+    one that prose never writes by accident. Imported when first used, as that
+    module imports ``wfpy.core``."""
+    from wfpy._step_external_runtime import _PLACEHOLDER_RE
+
+    return _PLACEHOLDER_RE
+
+
+def _is_file_port(pd: Any) -> bool:
+    from wfpy._agent_validation_runtime import _is_resource_type
+
+    return bool(_is_resource_type(pd.port_type))
+
+
+def _ext(pd: Any) -> str:
+    return str(getattr(pd, "ext", "") or "").strip().lower()
+
+
+def output_medium(output_ports: dict[str, Any]) -> str | None:
+    """``image`` or ``video`` when every output is a file of that medium."""
+    exts = {_ext(pd) for pd in output_ports.values()}
+    if not output_ports or not all(_is_file_port(pd) for pd in output_ports.values()):
+        return None
+    if exts <= set(IMAGE_EXTS):
+        return "image"
+    if exts <= set(VIDEO_EXTS):
+        return "video"
+    return None
+
+
+def default_timeout_ms(transport: Any, output_ports: dict[str, Any]) -> int:
+    """``timeout_ms`` for an agent that gives none, by what it makes."""
+    if generation_transport(transport) is None:
+        return CONVERSING_TIMEOUT_MS
+    return DEFAULT_TIMEOUT_MS.get(output_medium(output_ports) or "image", CONVERSING_TIMEOUT_MS)
+
+
+def image_roles(input_ports: dict[str, Any], options: dict[str, Any]) -> dict[str, str]:
+    """The image inputs and their roles: a single one is the reference."""
+    roles = options.get("roles") or {}
+    images = [
+        name
+        for name, pd in input_ports.items()
+        if _is_file_port(pd) and (_ext(pd) in IMAGE_EXTS or name in roles)
+    ]
+    if len(images) == 1 and images[0] not in roles:
+        return {images[0]: "reference"}
+    return {name: str(roles.get(name, "")) for name in images}
+
+
+def text_ports(input_ports: dict[str, Any], options: dict[str, Any]) -> list[str]:
+    images = image_roles(input_ports, options)
+    return [name for name in input_ports if name not in images]
+
+
+def check_agent_class(
+    class_name: str, spec: Any, meta: Any, written: dict[str, str] | None = None
+) -> None:
+    """What a generation agent's decorator refuses, when the class is made.
+    ``written`` maps a field to the camelCase spelling the file gave it, which
+    is the one a refusal names."""
+    spelled = written or {}
+    transport = generation_transport(spec.transport)
+    assert transport is not None
+    where = f"{class_name}: transport={transport!r}"
+    if transport in _NOT_BUILT:
+        raise TypeError(f"{where} is reserved for a later version of wfpy and runs nothing yet")
+
+    refused = [
+        f"{spelled.get(name, name)}=" for name in _REFUSED if _given(getattr(spec, name, None))
+    ]
+    if str(spec.cli_tools_mode or "").strip().lower() in ("native", "on", "enabled"):
+        refused.append(f"{spelled.get('cli_tools_mode', 'cli_tools_mode')}=")
+    if any(getattr(v, "kind", "cmd") == "lsp" for v in spec.output_validators or []):
+        refused.append(f"{spelled.get('output_validators', 'output_validators')} of kind 'lsp'")
+    on_local = [f"{name}=" for name in _REFUSED_ON_LOCAL if _given(getattr(spec, name, None))]
+    if refused or on_local:
+        reason = "a generation model, which takes no conversation and no tools"
+        if on_local:
+            reason += ", and loads its model itself"
+        raise TypeError(f"{where} runs {reason}: remove {' and '.join(refused + on_local)}.")
+
+    if not str(spec.model or "").strip():
+        raise TypeError(
+            f"{where} needs model=: a [models.<name>] table, 'fake', a Hugging Face id or a folder"
+        )
+
+    medium = output_medium(meta.output_ports)
+    if medium is None:
+        exts = ", ".join(IMAGE_EXTS)
+        vexts = ", ".join(VIDEO_EXTS)
+        raise TypeError(
+            f"{where}: every output port must be a File port with an image extension "
+            f"({exts}), or every one a File port with a video extension ({vexts})"
+        )
+
+    options = spec.options or {}
+    _check_options(where, transport, medium, options, meta)
+    _check_inputs(where, options, meta)
+    _check_template(where, spec, options, meta)
+
+
+def _given(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (str, list, tuple, dict)):
+        return bool(value)
+    return True
+
+
+def _check_options(where: str, transport: str, medium: str, options: Any, meta: Any) -> None:
+    if not isinstance(options, dict):
+        raise TypeError(f"{where}: options= must be a dict, not {type(options).__name__}")
+    taken = [key for key, rule in OPTIONS.items() if transport in rule.transports]
+    for key, value in options.items():
+        rule = OPTIONS.get(key)
+        if rule is None or transport not in rule.transports:
+            raise TypeError(
+                f"{where}: no option {key!r}; the options it takes are {', '.join(taken)}"
+            )
+        if medium not in rule.media:
+            raise TypeError(
+                f"{where}: option {key!r} is for a video agent, and this one makes images"
+            )
+        _check_value(where, key, rule, value)
+    size = _parse_size(options["size"]) if "size" in options else None
+    if size and any(_ext(pd) == ".mp4" for pd in meta.output_ports.values()):
+        width, height = size
+        if width % 16 or height % 16:
+            raise TypeError(
+                f"{where}: an .mp4 file's size must be a multiple of 16 each way, not "
+                f"{options['size']!r} "
+                "(the writer would scale it up)"
+            )
+
+
+def _check_value(where: str, key: str, rule: OptionRule, value: Any) -> None:
+    def wrong(expected: str) -> TypeError:
+        return TypeError(f"{where}: option {key!r} must be {expected}, not {value!r}")
+
+    if rule.kind == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise wrong("an integer")
+    elif rule.kind == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise wrong("a number")
+        if not math.isfinite(value):
+            raise wrong("a finite number")
+    elif rule.kind == "str":
+        if not isinstance(value, str):
+            raise wrong("a string")
+    elif rule.kind == "size":
+        if not isinstance(value, str) or _parse_size(value) is None:
+            raise wrong("'WIDTHxHEIGHT', two positive integers")
+        if max(_parse_size(value) or (0, 0)) > MAX_SIDE:
+            raise wrong(f"at most {MAX_SIDE} on a side")
+    elif rule.kind == "roles":
+        if not isinstance(value, dict) or not all(
+            isinstance(k, str) and v in ROLES for k, v in value.items()
+        ):
+            raise wrong(f"a dict of input port to {', '.join(ROLES)}")
+    elif rule.kind == "table":
+        if not isinstance(value, dict):
+            raise wrong("a dict")
+    if rule.low is not None and value < rule.low:
+        raise wrong(f"at least {rule.low:g}")
+    if rule.high is not None and value > rule.high:
+        raise wrong(f"at most {rule.high:g}")
+
+
+def _parse_size(text: Any) -> tuple[int, int] | None:
+    match = re.fullmatch(r"\s*(\d+)\s*x\s*(\d+)\s*", str(text))
+    if match is None or not int(match.group(1)) or not int(match.group(2)):
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _check_inputs(where: str, options: dict[str, Any], meta: Any) -> None:
+    roles = options.get("roles") or {}
+    for port in roles:
+        pd = meta.input_ports.get(port)
+        if pd is None or not _is_file_port(pd):
+            raise TypeError(f"{where}: options['roles'] names {port!r}, which is not a File input")
+    images = image_roles(meta.input_ports, options)
+    unnamed = sorted(name for name, role in images.items() if not role)
+    if unnamed:
+        raise TypeError(
+            f"{where}: {len(images)} image inputs need a role each in options['roles'] "
+            f"({', '.join(ROLES)}); {', '.join(unnamed)} has none"
+        )
+    given = list(images.values())
+    for role in ROLES:
+        if given.count(role) > 1:
+            raise TypeError(f"{where}: two image inputs have the role {role!r}")
+    if "mask" in given and "reference" not in given:
+        raise TypeError(f"{where}: an image input with the role 'mask' needs one with 'reference'")
+    if "control" in given:
+        raise TypeError(
+            f"{where}: the role 'control' needs a ControlNet, which this version cannot load"
+        )
+    if "strength" in options and "reference" not in given:
+        raise TypeError(
+            f"{where}: option 'strength' is how far a result goes from its reference image, "
+            "and the agent has no image input"
+        )
+
+
+#: A brace group whose head is ``in``, ``param`` or ``out``, in any case and
+#: with spaces around it, followed by a dot or by the closing brace: what a
+#: placeholder written wrong looks like (``{IN.Subject}``, ``{ in.Subject }``,
+#: ``{param}``). Any other brace group is prose, and passes through: a dynamic
+#: prompt's ``{in a forest|on a beach}``, ``{in focus}``, ``{{in the rain}}``.
+_LIKE_A_PLACEHOLDER = re.compile(r"\{\s*(in|param|out)\s*(?:\.[^{}]*)?\}", re.IGNORECASE)
+#: A brace group that reads ``in`` or ``param``, then a separator that is not
+#: a period (or none), then a name: ``{in Subject}``, ``{in:Subject}``,
+#: ``{in_Subject}``, ``{inSubject}``. A placeholder mistyped when the name is
+#: one the class declares, an input port or a parameter; prose when it is not
+#: (``{in focus}``, ``{inside}``).
+_SEPARATED = re.compile(r"\{\s*(in|param)((?:[^\w.{}]|_)*)(\w+)\s*\}", re.IGNORECASE)
+#: ``{in.<name>`` or ``{param.<name>`` whose brace is not closed before the
+#: next one opens, or the text ends.
+_UNCLOSED = re.compile(r"\{\s*(in|param)\s*\.\s*(\w+)(?=[^{}]*(?:\{|$))", re.IGNORECASE)
+_VALID_FORM = {
+    "in": "write {in.<port>}, or {in} for the one text input",
+    "param": "write {param.<name>}",
+    "out": "a model does not read its outputs, so remove it",
+}
+
+
+def _check_template(where: str, spec: Any, options: dict[str, Any], meta: Any) -> None:
+    texts = text_ports(meta.input_ports, options)
+    images = image_roles(meta.input_ports, options)
+    params = set(meta.parameters)
+    templates = [("prompt", spec.prompt or "")] if spec.use_prompt else []
+    if options.get("negative_prompt"):
+        templates.append(("negative_prompt", str(options["negative_prompt"])))
+    for label, template in templates:
+        for near in _LIKE_A_PLACEHOLDER.finditer(template):
+            if _placeholders().fullmatch(near.group(0)) is None:
+                raise TypeError(
+                    f"{where}: the {label} has {near.group(0)}, which is not a placeholder: "
+                    f"{_VALID_FORM[near.group(1).lower()]}"
+                )
+        for typo in _SEPARATED.finditer(template):
+            head, name = typo.group(1).lower(), typo.group(3)
+            if name in (params if head == "param" else meta.input_ports):
+                raise TypeError(
+                    f"{where}: the {label} has {typo.group(0)}, which is not a placeholder: "
+                    f"write {{{head}.{name}}}"
+                )
+        for unclosed in _UNCLOSED.finditer(template):
+            head, name = unclosed.group(1).lower(), unclosed.group(2)
+            raise TypeError(
+                f"{where}: the {label} has {unclosed.group(0)} with no closing brace: "
+                f"write {{{head}.{name}}}"
+            )
+        named: set[str] = set()
+        for match in _placeholders().finditer(template):
+            kind, name = match.group(1), match.group(2)
+            if kind == "out":
+                raise TypeError(
+                    f"{where}: the {label} names {match.group(0)}; a model writes its "
+                    "outputs and does not read their paths"
+                )
+            if kind == "param":
+                if name is None:
+                    raise TypeError(
+                        f"{where}: the {label} names {{param}}; a parameter needs a name: "
+                        "{param.<name>}"
+                    )
+                if name not in params:
+                    raise TypeError(
+                        f"{where}: the {label} names {match.group(0)}, and the class has no "
+                        f"parameter {name!r}"
+                    )
+                continue
+            if name is None:
+                if len(texts) != 1:
+                    raise TypeError(
+                        f"{where}: the {label} names {{in}}, which needs exactly one text "
+                        f"input; there are {len(texts)}: write {{in.<port>}}"
+                    )
+                named.add(texts[0])
+            elif name in images:
+                raise TypeError(
+                    f"{where}: the {label} names {match.group(0)}, an image input, which is "
+                    "not text"
+                )
+            elif name not in texts:
+                raise TypeError(
+                    f"{where}: the {label} names {match.group(0)}, and no text input is "
+                    f"called {name!r}"
+                )
+            else:
+                named.add(name)
+        if label == "prompt" and named and set(texts) - named:
+            missing = ", ".join(sorted(set(texts) - named))
+            raise TypeError(
+                f"{where}: the prompt names some text inputs and not {missing}: an input "
+                "that is never used is a mistake; name it, or remove the port"
+            )
+
+
+# ── The firing ────────────────────────────────────────────────────────────
+
+
+def firing_seed(base: int, instance_path: str, fire_count: int, attempt: int, port: str) -> int:
+    """A firing's seed for one output port: the same in every run of the
+    graph, its own for each instance, firing, attempt and port. Derived from
+    the instance's path (``child/leaf``), which two instances of one nested
+    workflow do not share, as they share their local name. Thirty-one bits fit
+    any signed 32-bit seed a server takes."""
+    text = json.dumps([base, instance_path, fire_count, attempt, port])
+    return int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big") & 0x7FFFFFFF
+
+
+def render(template: str, texts: dict[str, str], params: dict[str, Any], *, append: bool) -> str:
+    """``template`` with its placeholders filled. A template that names no
+    text input gets the text inputs after it, comma separated, in port order,
+    when ``append``: ``"watercolor"`` and ``"a fox"`` give ``"watercolor, a fox"``."""
+    names_an_input = any(m.group(1) == "in" for m in _placeholders().finditer(template))
+
+    def fill(match: re.Match[str]) -> str:
+        kind, name = match.group(1), match.group(2)
+        if kind == "param" and name is not None:
+            value = params.get(name)
+            return value if isinstance(value, str) else json.dumps(value)
+        if kind == "in":
+            # An input with no token (an agent fireable without input) is the
+            # empty string: a placeholder never reaches a model as text.
+            if name is None:
+                return next(iter(texts.values()), "")
+            return texts.get(name, "")
+        return match.group(0)
+
+    filled = _placeholders().sub(fill, template).strip()
+    if names_an_input or not append:
+        return filled
+    parts = [filled, *(text.strip() for text in texts.values())]
+    return ", ".join(part for part in parts if part)
+
+
+def _text_values(
+    payload: dict[str, Any], ports: list[str], input_ports: dict[str, Any]
+) -> dict[str, str]:
+    inputs = payload.get("inputs") or {}
+    files = payload.get("fileInputs") or {}
+    values: dict[str, str] = {}
+    for port in ports:
+        if port in files:
+            entry = files[port]
+            if entry.get("binary") or "content" not in entry:
+                media = str(entry.get("mediaType") or "")
+                hint = (
+                    _image_hint(_ext(input_ports.get(port))) if media.startswith("image/") else ""
+                )
+                raise ValueError(
+                    f"input {port!r} is a text input of the prompt, and its file is binary "
+                    f"({media or 'not text'}){hint}"
+                )
+            values[port] = str(entry.get("content") or "")
+        elif port in inputs:
+            value = inputs[port]
+            values[port] = value if isinstance(value, str) else json.dumps(value, default=str)
+    return values
+
+
+def _image_hint(ext: str) -> str:
+    """What makes a port an image input, for an image on a text input."""
+    exts = ", ".join(IMAGE_EXTS)
+    if ext:
+        return (
+            f": its port's extension, {ext}, is not one of an image input's ({exts}); give "
+            "the port one of those, or a role in options['roles'], to pass it to the model "
+            "as an image"
+        )
+    return (
+        f": give the port one of the extensions of an image input ({exts}), or a role in "
+        "options['roles'], to pass it to the model as an image"
+    )
+
+
+def _image_paths(payload: dict[str, Any], roles: dict[str, str]) -> dict[str, str]:
+    files = payload.get("fileInputs") or {}
+    inputs = payload.get("inputs") or {}
+    paths: dict[str, str] = {}
+    for port, role in roles.items():
+        entry = files.get(port)
+        path = entry.get("path") if isinstance(entry, dict) else None
+        if not path:
+            raise ValueError(f"image input {port!r}: {_no_file(inputs.get(port))}")
+        paths[role] = str(Path(str(path)).resolve())
+    return paths
+
+
+def _no_file(value: Any) -> str:
+    """Why the staging gave an image input no file: the token is no path, or
+    its path is missing, a directory, or a file that cannot be read."""
+    if value is None:
+        return "no token reached it"
+    path = value.get("path") if isinstance(value, dict) else value
+    if not isinstance(path, str) or not path:
+        return f"its token is not the path of a file ({value!r})"
+    where = Path(path)
+    if not where.exists():
+        return f"its file {path} does not exist"
+    if where.is_dir():
+        return f"{path} is a directory, not a file"
+    try:
+        with open(where, "rb"):
+            pass
+    except OSError as exc:
+        return f"its file {path} cannot be read ({exc.strerror or exc})"
+    return f"its file {path} could not be read when the firing began"
+
+
+@dataclasses.dataclass(frozen=True)
+class Resolved:
+    """What a firing runs on: the model's table and its host."""
+
+    model: ModelTable
+    host: HostSpec
+
+
+def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
+    """The model an agent names, and the host it runs on, from the
+    ``[models.*]`` and ``[hosts.*]`` tables the run sees."""
+    from wfpy import connectors
+    from wfpy._model_host_client import HostSpec, host_python, host_python_source
+
+    source = options.get("source_path")
+    name = str(spec.model or "").strip()
+    tables = connectors.load_models(source)
+    table = tables.get(name)
+    if table is None:
+        if name == "fake" or name.startswith("fake:"):
+            table = connectors.ModelTable(name=name, engine="fake", model=name)
+        else:
+            folder = Path(name).expanduser()
+            model = str(folder.resolve()) if folder.is_dir() else name
+            table = connectors.ModelTable(name=name, engine="diffusers", model=model)
+    hosts = connectors.load_hosts(source)
+    host = hosts.get(table.host)
+    if host is None:
+        if table.host != "default":
+            raise ValueError(
+                f"[models.{table.name}] runs on host {table.host!r}, which no [hosts.*] table "
+                "declares"
+            )
+        host = connectors.HostTable(name="default")
+    spec_host = HostSpec(
+        name=host.name,
+        python=host_python(host.python),
+        device=host.device,
+        env=host.env,
+        max_concurrent=host.max_concurrent,
+        load_timeout_s=host.load_timeout_s,
+        cancel_grace_s=host.cancel_grace_s,
+        wait_timeout_s=host.wait_timeout_s,
+        python_source=host_python_source(host.python, host.python_where),
+    )
+    return Resolved(model=table, host=spec_host)
+
+
+def _model_id(table: ModelTable) -> str:
+    return table.model or table.name
+
+
+def describe_model(table: ModelTable) -> str:
+    model_id = _model_id(table)
+    revision = f"@{table.revision[:7]}" if table.revision else ""
+    if model_id == table.name and not revision:
+        return table.name
+    return f"{table.name} ({model_id}{revision})"
+
+
+def start_summary(spec: Any, options: dict[str, Any]) -> str:
+    """The start line's account of a generation agent. One line of a log: it
+    does not fail the firing; a table that cannot be read is reported by it."""
+    transport = generation_transport(spec.transport) or str(spec.transport)
+    try:
+        resolved = resolve(spec, options)
+    except Exception:
+        return f"transport={transport}, model={spec.model}"
+    return (
+        f"transport={transport}, model={describe_model(resolved.model)}, "
+        f"engine={resolved.model.engine}, host={resolved.host.name} ({resolved.host.device})"
+    )
+
+
+def _model_key(table: ModelTable, medium: str, revision: Any, variant: Any) -> str:
+    """What makes two loaded models different. A call's options (prompt, size,
+    steps, seed) are not in it: two agents that differ only by them share one."""
+    fields = [table.engine, _model_id(table), revision, variant, table.dtype, medium]
+    return json.dumps([*fields, table.offload, list(table.settings)], default=str)
+
+
+def invoke_generation(
+    spec: Any,
+    payload_text: str,
+    *,
+    plan_options: dict[str, Any],
+    output_ports: dict[str, Any],
+    work_dir: str | None = None,
+) -> tuple[str, list[Any], Exception | None, dict[str, Any]]:
+    """One generation, as ``_invoke_agent``'s 4-tuple."""
+    transport = generation_transport(spec.transport) or ""
+    debug_meta: dict[str, Any] = {"transport": transport}
+    instance = ""
+    name = str(spec.model or "")
+    host_name = ""
+    outputs: list[dict[str, Any]] = []
+    try:
+        payload = json.loads(payload_text)
+        instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
+        actor_name = str(payload.get("instance") or instance.rsplit("/", 1)[-1])
+        options: dict[str, Any] = dict(spec.options or {})
+        resolved = resolve(spec, plan_options)
+        table = resolved.model
+        name = table.name
+        host_name = resolved.host.name
+        medium = output_medium(output_ports) or "image"
+        fire_count = int(plan_options.get("_wf_fire_count", 0) or 0)
+        attempt = int(plan_options.get("_wf_attempt", 0) or 0)
+        base = int(options.get("seed", 0))
+        input_ports = plan_options.get("_wf_input_ports") or {}
+        texts = _text_values(payload, text_ports(input_ports, options), input_ports)
+        params = payload.get("parameters") or {}
+        template = (spec.prompt or "") if spec.use_prompt else ""
+        prompt = render(template, texts, params, append=True)
+        negative = options.get("negative_prompt")
+        negative_text = render(str(negative), texts, params, append=False) if negative else None
+        images = _image_paths(payload, image_roles(input_ports, options))
+        out_dir = Path(str(plan_options.get("_wf_out_dir") or work_dir or ".")) / "generated"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        seeds: dict[str, int] = {}
+        for port, pd in output_ports.items():
+            ext = _ext(pd)
+            seed = firing_seed(base, instance, fire_count, attempt, port)
+            seeds[port] = seed
+            path = (out_dir / f"{actor_name}__{port}__{fire_count}__a{attempt}{ext}").resolve()
+            outputs.append({"port": port, "path": str(path), "ext": ext, "seed": seed})
+        revision = table.revision or options.get("revision")
+        variant = table.variant or options.get("variant")
+        # What the transport has used already, or the load: not the call's.
+        used = ("seed", "roles", "negative_prompt", "revision", "variant")
+        call_options = {k: v for k, v in options.items() if k not in used}
+        debug_meta.update(
+            engine=table.engine,
+            model=_model_id(table),
+            modelName=table.name,
+            revision=revision,
+            prompt=prompt,
+            negativePrompt=negative_text,
+            seeds=seeds,
+            attempt=attempt,
+            options=options,
+        )
+
+        from wfpy._model_host_client import REGISTRY, generate
+
+        generations = plan_options.get("_wf_generations")
+        host, started = REGISTRY.host_for(resolved.host, generations)
+        debug_meta["host"] = {
+            "name": host.spec.name,
+            "python": host.spec.python,
+            "device": host.spec.device,
+            "pid": host.pid,
+        }
+        if started:
+            print(
+                f"[wfpy][agent] model host '{host.spec.name}' started "
+                f"(python {host.python_version}, pid {host.pid})"
+            )
+        key = _model_key(table, medium, revision, variant)
+        load = {
+            "op": "load",
+            "key": key,
+            "engine": table.engine,
+            "model": _model_id(table),
+            "revision": revision,
+            "variant": variant,
+            "dtype": table.dtype,
+            "kind": medium,
+            "offload": table.offload,
+            "settings": dict(table.settings),
+        }
+        request = {
+            "op": "generate",
+            "key": key,
+            "label": instance,
+            "prompt": prompt,
+            "negativePrompt": negative_text,
+            "options": call_options,
+            "inputs": images,
+            "outputs": outputs,
+            "parameters": {"instance": instance, "fireCount": fire_count, "attempt": attempt},
+        }
+        publish = plan_options.get("_wf_event_publish")
+
+        def on_event(event: dict[str, Any]) -> None:
+            kind = event.get("event")
+            if kind == "waiting":
+                holder = event.get("holder")
+                held = f"{holder} is generating" if holder else "another generation holds it"
+                if event.get("for") == "model":
+                    what = f"model {name}"
+                else:
+                    what = f"the device of host '{host.spec.name}'"
+                print(f"[wfpy][agent] {instance} waiting for {what} ({held})")
+            if callable(publish):
+                fields = {k: v for k, v in event.items() if k not in ("id", "event")}
+                publish({"type": f"agent.generation.{kind}", **fields})
+
+        timeout_s = float(spec.timeout_ms) / 1000.0
+
+        def on_loaded(loaded: dict[str, Any]) -> None:
+            load_ms = int(loaded.get("loadMs") or 0)
+            if load_ms:
+                took = f"{load_ms} ms" if load_ms < 1000 else f"{load_ms / 1000:.1f} s"
+                print(f"[wfpy][agent] {instance}: loaded {name} in {took}")
+
+        loaded, reply = generate(
+            host,
+            load,
+            request,
+            timeout_s=timeout_s,
+            on_event=on_event,
+            on_loaded=on_loaded,
+            generations=generations,
+        )
+        load_ms = int(loaded.get("loadMs") or 0)
+        written = {str(item["port"]): item for item in reply.get("outputs") or []}
+        for port in output_ports:
+            item = written.get(port) or {}
+            frames = f", {item.get('frames')} frames" if medium == "video" else ""
+            print(
+                f"[wfpy][agent] {instance} generated {port}: {item.get('width')}x"
+                f"{item.get('height')}{frames}, seed {seeds[port]}, "
+                f"{reply.get('inferenceMs', 0)} ms (waited {reply.get('waitMs', 0)} ms)"
+            )
+        debug_meta.update(
+            loadMs=load_ms,
+            waitMs=reply.get("waitMs"),
+            inferenceMs=reply.get("inferenceMs"),
+            steps=reply.get("steps"),
+            outputs=list(written.values()),
+        )
+        response = {"outputs": {port: str(written[port]["path"]) for port in written}}
+        return json.dumps(response), [], None, debug_meta
+    except Exception as exc:  # noqa: BLE001 - the 4-tuple carries it
+        # A generation that failed, was cancelled or was killed leaves no file,
+        # whole or in part, in the run's folders: by now its host has ended it,
+        # or is dead.
+        for output in outputs:
+            Path(output["path"]).unlink(missing_ok=True)
+        return "", [], _with_context(exc, instance, name, host_name), debug_meta
+    except BaseException:
+        # An interrupt raised in this thread (a firing of a control body runs
+        # on the scheduler's): the generation was ended as above, and the
+        # interrupt goes on to the run.
+        for output in outputs:
+            Path(output["path"]).unlink(missing_ok=True)
+        raise
+
+
+def parse_reply(response_text: str, output_ports: dict[str, Any]) -> dict[str, str]:
+    """The file of each output port, from a generation transport's reply.
+
+    Strict where a conversing agent's reply is read leniently: the transport
+    wrote the reply, so one that is not ``{"outputs": {port: path}}`` with a
+    file for every port is a fault, and no text of it may reach a port."""
+    reply = json.loads(response_text)
+    outputs = reply.get("outputs") if isinstance(reply, dict) else None
+    if not isinstance(outputs, dict):
+        raise ValueError('a generation reply must be {"outputs": {port: path}}')
+    files: dict[str, str] = {}
+    for port in output_ports:
+        path = outputs.get(port)
+        if not isinstance(path, str) or not Path(path).is_file():
+            raise ValueError(f"the generation reply has no file for output {port!r}")
+        files[port] = path
+    return files
+
+
+def _with_context(exc: Exception, instance: str, model: str, host: str) -> Exception:
+    """The same error, saying which agent, model and host it is of."""
+    from wfpy._model_host_client import (
+        ModelHostDied,
+        ModelHostError,
+        ModelHostInterrupted,
+        ModelHostStartError,
+        ModelHostTimeout,
+    )
+
+    where = f"{instance}: model '{model}'" + (f" on host '{host}'" if host else "")
+    if isinstance(exc, ModelHostError):
+        error: Exception = ModelHostError(exc.code, f"{where}: {exc}")
+    elif isinstance(exc, (ModelHostTimeout, ModelHostDied, ModelHostStartError)):
+        error = type(exc)(f"{where}: {exc}")
+    elif isinstance(exc, ModelHostInterrupted):
+        error = ModelHostInterrupted(f"{where}: {exc}")
+    else:
+        return exc
+    error.__cause__ = exc
+    return error

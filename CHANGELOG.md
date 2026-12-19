@@ -68,6 +68,81 @@ and Claude Code a turn as well.
   the file hides the same path elsewhere), and only if the file's checkout
   defines its workflow; each run is offered once, it carries `root`, and
   its description ends with the root.
+- Generation agents, the first part: an `@agent` on `transport="local"`
+  runs an image or video model in a model host, a process wfpy starts at
+  the agent's first firing and keeps for the run
+  (docs/proposals/generation-agents.md). This part has the fake engine
+  only, which writes a PNG or an animated GIF from the seed with the
+  standard library, at most 2048 by 2048 pixels a file; the diffusers
+  engine comes next, and a model it would load is refused with
+  `engine-missing`. A workflow whose output ports ask for another extension
+  (`.jpg`, `.webp`, `.mp4`) does not run on the fake engine: its firing
+  fails with `bad-options`, naming the port.
+  - The prompt is a template of the agent's text inputs and parameters, in
+    the placeholders of a tool's arguments (`{in.Port}`, `{in}`,
+    `{param.name}`), braces around a placeholder kept as a tool's are. A
+    brace group that looks like a placeholder and is not one (`{in.}`,
+    `{IN.Subject}`, `{param}`) is refused with the form to write, and any
+    other is prose (`{in a forest|on a beach}`, `{in focus}`); an input
+    with no token, on an agent fireable without input, fills the empty
+    string. `options=` holds the size, the steps, the base seed and the
+    like, in one dictionary checked when the class is made (a number is
+    finite, a size at most 8192 a side); each output port is a `File` port
+    with an image or a video extension, which gets one file per firing. A
+    field that would have the model converse or use tools (`skill=`,
+    `mcp_servers=`, ...) is refused, all in one message, in the spelling
+    the file wrote (`askUser=` or `ask_user=`).
+  - Each output's seed is derived from the base seed, the instance's path
+    (`child/leaf`), the firing, the attempt and the port: the same in every
+    run of the graph, in a resume and in a replay at a step. A failed
+    validator fires the model again with the next attempt's seed, never with
+    a repair prompt.
+  - `[hosts.<name>]` and `[models.<name>]` tables in `connectors.toml` say
+    where a model runs (the interpreter, the device, the environment, the
+    limits) and what is loaded. A key of the diffusers engine's (`threads`,
+    `memory_mb`, `headroom_mb`, `vae_tiling`, `download`, `token_env`) is
+    refused until a version acts on it. A host's `python` given as a
+    relative path is the project's, under the folder that holds `.wfpy`, and
+    is refused in the user's file; an interpreter that cannot start fails
+    the firing naming the agent, the table and the file. One host per table
+    per process, shared by the runs in it; one load per model, however many
+    agents name it; one generation at a time per model, and by default per
+    device. The last run in a process to end ends the hosts, and a run that
+    starts meanwhile waits for them to end and starts new ones; a host whose
+    wfpy is killed reads the end of its stdin and exits, or, when a process
+    wfpy forked holds that stdin, sees within a second that its parent or
+    wfpy's own process (on POSIX) is gone; a host in a pid namespace of its
+    own (a sandbox) does not watch wfpy's process, and says so on its
+    stderr. However a host ends, its pipes are
+    closed and the registry forgets it: many runs in one process leave no
+    descriptor and no thread behind.
+  - Every wait on a host is bounded. A load is bounded by `load_timeout_s`
+    from the host's word that it loads, and the wait for the model and the
+    device by `wait_timeout_s`; every other wait, a write to the host and
+    its first answer included, counts against `timeout_ms`. A generation past
+    its `timeout_ms` is cancelled at the end of a step, and a host that does
+    not stop within `cancel_grace_s` is killed with its process group. A
+    generation that ends after its limit is a timeout, and no generation
+    that fails, is cancelled or is killed leaves a file; a file a validator
+    refused stays under its attempt's name, and the file delivered is the
+    last attempt's. A host that dies fails the firing with its exit status
+    and the end of its stderr (each line kept to its start and its end), the
+    firing gives its tokens back, and the next firing starts a new host. A
+    reply too long to read (over 1 MiB, where the host writes lines of at
+    most 256 KiB) fails its request at once, naming the limit.
+  - An interrupted run (Ctrl-C) cancels its generations at the end of a step
+    before it waits for its firings, where it waited for the whole
+    generation, and a generation in a `loop()` or `if_()` body, whose wait
+    the Ctrl-C reaches itself, is cancelled the same way; a second Ctrl-C
+    within `cancel_grace_s` kills the host at once. Another run in the same
+    process keeps its host and its generations, unless a host ignores the
+    cancel and is killed after the grace. A run interrupted while its host
+    starts stops the start at once, and one interrupted while it waits for a
+    host being closed, or for another run's start of the table, stops
+    waiting at once and starts no host. A run left in a daemon thread when the
+    interpreter exits is not interrupted: the interpreter waits for its
+    firings in flight, a generation to its end, before wfpy's exit handler
+    closes the hosts.
 
 ### Changed
 - A `File` input that is not text reaches an agent by its path, and is no
@@ -111,6 +186,15 @@ and Claude Code a turn as well.
   byte, is read as text, as before. The line the run prints for the input
   names the media type and says the file was given by path. An HTTP model
   is not sent the image as an image: it is given the path only.
+- `@agent`'s `timeout_ms` is resolved when the class is made, by what the
+  agent is: 120,000 ms on a conversing transport, as before, and for a
+  generation agent 600,000 ms (images) or 3,600,000 ms (video). An agent
+  on an existing transport gets the same `AgentSpec` and the same graph
+  export as before. An explicit `timeout_ms=None` resolves as an omitted
+  one; it exported no `timeoutMs` and failed at run time on `None / 1000`.
+- A `[connectors]` table of `connectors.toml` with an entry that is not a
+  table (`opencode = 3`) raises `ValueError` naming the file, as one that is
+  not a table at all does; it raised `TypeError` with no file.
 - A plain `wfpy run` applies `[connectors.opencode]` as the IDE does. An
   `acp` agent that names no connector, in a run that names none
   (`--acp-connector`), runs OpenCode. When the user's connectors file

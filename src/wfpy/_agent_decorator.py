@@ -20,7 +20,7 @@ def _normalize_agent_kwargs(
     use_skill_hooks: bool,
     ask_user: bool,
     ask_permissions: bool,
-    timeout_ms: int,
+    timeout_ms: int | None,
     fireable_without_input: int | None,
     context_budget: int,
     truncation_strategy: str,
