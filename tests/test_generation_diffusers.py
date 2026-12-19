@@ -1,0 +1,2694 @@
+"""The diffusers engine of the model host, offline (docs/proposals/
+generation-agents.md: Engines, Downloads, Safety, Configuration).
+
+CI has no diffusers, no PyTorch, no GPU and no network. The engine's own
+code (``_model_host.DiffusersEngine``) runs here in a real host process, on
+an interpreter whose site-packages hold stand-ins of torch, diffusers,
+Pillow and the Hugging Face hub (``tests/model_host_stubs``): a virtual
+environment made once for the module, with no package installed, whose
+``.pth`` file names the stand-ins. They record what the engine asks of them
+(``WFPY_STUB_LOG``), and a host's table sets how they behave. Their
+signatures are those of diffusers 0.43 and torch 2.14;
+``tests/manual/check_real_model.py`` compares them with the real libraries'
+and runs the real engine on a real model.
+
+A hub model here is a folder of files (``WFPY_STUB_REMOTE``) that the
+stand-in downloads into a Hugging Face cache laid out as the hub lays it
+out. What a test waits for is an event, a line or a state polled under a
+deadline, never a sleep being long enough; a bound on wall time is an upper
+bound seconds wider than the time expected.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from pathlib import Path
+from typing import Any, Iterator
+
+import pytest
+
+import wfpy
+from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
+from wfpy import _generation_runtime as gen
+from wfpy import _model_host as host_program
+from wfpy._model_host_client import (
+    REGISTRY,
+    RELOADS_AT_MOST,
+    HostSpec,
+    ModelHost,
+    ModelHostDied,
+    ModelHostError,
+    ModelHostTimeout,
+    generate,
+)
+
+STUBS = Path(__file__).resolve().parent / "model_host_stubs"
+MIB = 1024 * 1024
+_POSIX = os.name == "posix"
+
+pytestmark = pytest.mark.skipif(not _POSIX, reason="a virtual environment's bin/python")
+
+
+# ── The interpreters, and no host left ──────────────────────────────────
+
+
+_STARTED: list[ModelHost] = []
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _no_model_host_left() -> Iterator[None]:
+    """Every host these tests start has ended by their end; one still
+    running is killed, and the module fails."""
+    REGISTRY.on_start.append(_STARTED.append)
+    try:
+        yield
+    finally:
+        REGISTRY.on_start.remove(_STARTED.append)
+    left = [h for h in _STARTED if h.running()]
+    for h in left:
+        h.kill()
+    assert not left, f"model hosts still running after the tests: {[h.pid for h in left]}"
+
+
+@pytest.fixture(autouse=True)
+def _no_host_interpreter_from_the_tester(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WFPY_MODEL_PYTHON", raising=False)
+
+
+def _venv(folder: Path, stubs: bool) -> str:
+    """A virtual environment of the interpreter that runs the tests, with
+    no package; with ``stubs``, a ``.pth`` file puts the stand-ins on its
+    path (a host runs with ``-I``, which reads no PYTHONPATH)."""
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(folder)],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    python = folder / "bin" / "python"
+    if stubs:
+        site = subprocess.run(
+            [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout.strip()
+        Path(site, "wfpy_model_host_stubs.pth").write_text(f"{STUBS}\n")
+    return str(python)
+
+
+@pytest.fixture(scope="module")
+def stub_python(tmp_path_factory: pytest.TempPathFactory) -> str:
+    return _venv(tmp_path_factory.mktemp("stub-venv") / "venv", stubs=True)
+
+
+@pytest.fixture(scope="module")
+def bare_python(tmp_path_factory: pytest.TempPathFactory) -> str:
+    return _venv(tmp_path_factory.mktemp("bare-venv") / "venv", stubs=False)
+
+
+# ── Models on disk ──────────────────────────────────────────────────────
+
+
+def _safetensors(path: Path, mb: float, dtype: str = "F16") -> None:
+    """A safetensors file whose header says it holds ``mb`` MiB of tensors:
+    the engine reads the sizes from the header, and loads nothing."""
+    size = int(mb * MIB)
+    header = json.dumps(
+        {"weight": {"dtype": dtype, "shape": [size // 2], "data_offsets": [0, size]}}
+    ).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(struct.pack("<Q", len(header)) + header + b"\0" * 64)
+
+
+def _pipeline(
+    root: Path,
+    *,
+    cls: str = "StableDiffusionXLPipeline",
+    unet_mb: float = 4.0,
+    unet: str = "safetensors",
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    """A pipeline's folder as diffusers saves one: an fp16 variant and the
+    full weights of each model, a tokenizer and a scheduler."""
+    index = {
+        "_class_name": cls,
+        "_diffusers_version": "0.43.0",
+        "unet": ["diffusers", "UNet2DConditionModel"],
+        "vae": ["diffusers", "AutoencoderKL"],
+        "text_encoder": ["transformers", "CLIPTextModel"],
+        "tokenizer": ["transformers", "CLIPTokenizer"],
+        "scheduler": ["diffusers", "EulerDiscreteScheduler"],
+        "safety_checker": [None, None],
+        **(extra or {}),
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "model_index.json").write_text(json.dumps(index))
+    for component in ("unet", "vae", "text_encoder"):
+        (root / component).mkdir(exist_ok=True)
+        (root / component / "config.json").write_text("{}")
+    if unet == "safetensors":
+        _safetensors(root / "unet" / "diffusion_pytorch_model.fp16.safetensors", unet_mb)
+        _safetensors(root / "unet" / "diffusion_pytorch_model.safetensors", unet_mb * 2, "F32")
+    else:
+        (root / "unet" / "diffusion_pytorch_model.bin").write_bytes(b"\x80\x04pickled")
+    _safetensors(root / "vae" / "diffusion_pytorch_model.fp16.safetensors", 1)
+    _safetensors(root / "vae" / "diffusion_pytorch_model.safetensors", 2, "F32")
+    _safetensors(root / "text_encoder" / "model.fp16.safetensors", 1)
+    _safetensors(root / "text_encoder" / "model.safetensors", 2, "F32")
+    (root / "tokenizer").mkdir(exist_ok=True)
+    (root / "tokenizer" / "vocab.json").write_text("{}")
+    (root / "scheduler").mkdir(exist_ok=True)
+    (root / "scheduler" / "scheduler_config.json").write_text("{}")
+    return root
+
+
+COMMIT = "7714c4363e5856ff974a4f4b068e8691f26d0b40"
+
+
+def _publish(
+    tmp_path: Path, model: str, *, gated: bool = False, code: str = "", **layout: Any
+) -> None:
+    """A model on the stand-in hub (``WFPY_STUB_REMOTE``); ``code`` names a
+    file of code of its own."""
+    repo = tmp_path / "hub" / model.replace("/", "--")
+    _pipeline(repo / "files", **layout)
+    if code:
+        (repo / "files" / code).write_text("import os\n")
+    (repo / "commit").write_text(COMMIT)
+    if gated:
+        (repo / "gated").write_text("")
+
+
+def _snapshot(tmp_path: Path, model: str) -> Path:
+    return tmp_path / "hf" / "hub" / f"models--{model.replace('/', '--')}" / "snapshots" / COMMIT
+
+
+# ── Projects, flows and what the stand-ins saw ──────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _user_connectors_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test's own user connectors file, ``tmp_path/config/wfpy``, which
+    ``_project`` writes, and which a child process reads (``_child_env``)."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+
+def _project(
+    tmp_path: Path,
+    python: str,
+    models: str,
+    *,
+    host: str = "",
+    download: bool = False,
+    **env: Any,
+) -> str:
+    """A workspace whose default host runs ``python`` with the stand-ins'
+    settings, and its ``[models.*]`` tables; the run's source is in it. With
+    ``download``, the user's connectors file allows the download of each of
+    those models (a workspace's file may not), and else allows none."""
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.parent.mkdir(parents=True, exist_ok=True)
+    names = re.findall(r"^\[models\.([^\]]+)\]", models, re.MULTILINE) if download else []
+    user.write_text("".join(f"[models.{name}]\ndownload = true\n" for name in names))
+    settings = {
+        "WFPY_STUB_LOG": str(tmp_path / "stub.jsonl"),
+        "WFPY_STUB_REMOTE": str(tmp_path / "hub"),
+        "HF_HOME": str(tmp_path / "hf"),
+        **{key: str(value) for key, value in env.items()},
+    }
+    pairs = ", ".join(f"{key} = {json.dumps(value)}" for key, value in settings.items())
+    root = tmp_path / "project"
+    (root / ".wfpy").mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    (root / ".wfpy" / "connectors.toml").write_text(
+        f"[hosts.default]\npython = {json.dumps(python)}\nenv = {{ {pairs} }}\n{host}\n{models}"
+    )
+    source = root / "flow.py"
+    source.write_text("# the run's source: its workspace holds the model tables\n")
+    return str(source)
+
+
+def _folder_model(tmp_path: Path, name: str = "m", table: str = "", **layout: Any) -> str:
+    """A pipeline's folder, and the table of a model that names it."""
+    folder = _pipeline(tmp_path / "models" / name, **layout)
+    return f'[models.{name}]\nmodel = {json.dumps(str(folder))}\nvariant = "fp16"\n{table}\n'
+
+
+def _log(tmp_path: Path) -> list[dict[str, Any]]:
+    path = tmp_path / "stub.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _events(tmp_path: Path, kind: str) -> list[dict[str, Any]]:
+    return [entry for entry in _log(tmp_path) if entry["event"] == kind]
+
+
+def _subjects(*values: str) -> Any:
+    @task
+    class Subjects:
+        _i: int = 0
+
+        class Ports:
+            Out = Port[str](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: self._i < len(values))
+        def emit(self) -> str:
+            self._i += 1
+            return values[self._i - 1]
+
+    return Subjects
+
+
+def _illustrator(model: str = "m", **kwargs: Any) -> Any:
+    @agent(prompt="{in.Subject}, watercolor", transport="local", model=model, **kwargs)
+    class Illustrate:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    return Illustrate
+
+
+def _flow(first: Any, second: Any = None) -> Any:
+    """A subject for one illustrator (``i``), or for two (``i`` and ``j``)."""
+    Subjects = _subjects("a lighthouse")
+    if second is None:
+
+        @workflow(outputs={"Image": File})
+        def flow() -> None:
+            s, i = Subjects(), first()
+            connect(s.Out, i.Subject)
+            connect(i.Image, "Image")
+
+        return flow
+
+    @workflow(outputs={"Image": File, "Other": File})
+    def pair() -> None:
+        s, i, j = Subjects(), first(), second()
+        connect(s.Out, i.Subject)
+        connect(s.Out, j.Subject)
+        connect(i.Image, "Image")
+        connect(j.Image, "Other")
+
+    return pair
+
+
+def _run(flow: Any, tmp_path: Path, source: str, *args: Any, **kwargs: Any) -> Any:
+    return run(flow, *args, out_dir=str(tmp_path / "out"), run_id="r", source_path=source, **kwargs)
+
+
+def _png_text(path: str | Path) -> dict[str, Any]:
+    """A PNG's ``parameters`` text chunk, and its size (``pixels``)."""
+    data = Path(path).read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", path
+    facts: dict[str, Any] = {}
+    at = 8
+    while at < len(data):
+        (length,) = struct.unpack(">I", data[at : at + 4])
+        kind, body = data[at + 4 : at + 8], data[at + 8 : at + 8 + length]
+        (crc,) = struct.unpack(">I", data[at + 8 + length : at + 12 + length])
+        assert crc == zlib.crc32(kind + body) & 0xFFFFFFFF
+        if kind == b"IHDR":
+            facts["pixels"] = list(struct.unpack(">II", body[:8]))
+        if kind == b"tEXt" and body.startswith(b"parameters\x00"):
+            facts.update(json.loads(body[len(b"parameters\x00") :].decode("latin-1")))
+        at += 12 + length
+    return facts
+
+
+def _picture(tmp_path: Path, name: str, width: int, height: int) -> str:
+    path = tmp_path / "pictures" / f"{name}.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(host_program._png(width, height, bytes((10, 20, 30)), "{}"))
+    return str(path)
+
+
+# ── Text to image: the call, the load, the file ─────────────────────────
+
+
+def test_text_to_image_calls_the_pipeline_with_the_agents_options(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    @agent(
+        prompt="{in.Subject}, watercolor",
+        transport="local",
+        model="m",
+        options={
+            "steps": 6,
+            "guidance": 4.5,
+            "size": "96x64",
+            "seed": 7,
+            "negative_prompt": "fog",
+        },
+    )
+    class Pair:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+            Other = Port[File](direction="out", ext=".png")
+
+    Subjects = _subjects("a lighthouse")
+
+    @workflow(outputs={"Image": File, "Other": File})
+    def flow() -> None:
+        s, p = Subjects(), Pair()
+        connect(s.Out, p.Subject)
+        connect(p.Image, "Image")
+        connect(p.Other, "Other")
+
+    out = _run(flow, tmp_path, _project(tmp_path, stub_python, _folder_model(tmp_path)))
+    loaded = _events(tmp_path, "from_pretrained")
+    assert len(loaded) == 1
+    assert loaded[0]["path"] == str(tmp_path / "models" / "m")
+    assert loaded[0]["torch_dtype"] == "torch.float16" and loaded[0]["variant"] == "fp16"
+    assert loaded[0]["use_safetensors"] is True and loaded[0]["local_files_only"] is True
+    assert loaded[0]["trust_remote_code"] is False
+    assert _events(tmp_path, "pipe.to")[0]["device"] == "cuda:0"
+    assert _events(tmp_path, "pipe.progress_bar")[0]["disable"] is True
+    (call,) = _events(tmp_path, "pipe.call")
+    # Both outputs of the firing in one call, each with its own seed.
+    assert call["pipeline"] == "StableDiffusionXLPipeline" and call["images"] == 2
+    assert call["prompt"] == "a lighthouse, watercolor" and call["negative_prompt"] == "fog"
+    assert (call["width"], call["height"], call["steps"], call["guidance"]) == (96, 64, 6, 4.5)
+    facts = _png_text(out["Image"][0])
+    other = _png_text(out["Other"][0])
+    assert call["seeds"] == [facts["seed"], other["seed"]] and facts["seed"] != other["seed"]
+    assert call["generator_devices"] == ["cuda:0", "cuda:0"]
+    assert call["output_type"] == "pil" and call["callback"] is True
+    assert facts["pixels"] == [96, 64] and facts["size"] == "96x64"
+    assert facts["form"] == "text-to-image" and facts["model"] == str(tmp_path / "models" / "m")
+    assert facts["steps"] == 6 and facts["prompt"] == "a lighthouse, watercolor"
+    printed = capsys.readouterr().out
+    assert "loaded m in" in printed
+    assert "StableDiffusionXLPipeline; float16 on cuda:0; 6 MB of weights" in printed
+    assert "torch 2.14.1+stub, diffusers 0.43.0+stub" in printed
+
+
+def test_two_agents_that_name_one_model_share_one_load(tmp_path: Path, stub_python: str) -> None:
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    _run(_flow(_illustrator(), _illustrator()), tmp_path, source)
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+    assert len(_events(tmp_path, "pipe.call")) == 2
+
+
+# Two functions, not two classes of one name in one function: Python 3.10's
+# inspect finds a class's source by its qualified name, and would read the
+# first one's ports for both.
+def _restyle(options: dict[str, Any]) -> Any:
+    @agent(prompt="the same street at dusk", transport="local", model="m", options=options)
+    class Restyle:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Image = Port[File](direction="out", ext=".png")
+
+    return Restyle
+
+
+def _inpaint(options: dict[str, Any]) -> Any:
+    @agent(prompt="the same street at dusk", transport="local", model="m", options=options)
+    class Inpaint:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Mask = Port[File](direction="in", ext=".png")
+            Image = Port[File](direction="out", ext=".png")
+
+    return Inpaint
+
+
+@pytest.mark.parametrize("form", ["image-to-image", "inpainting"])
+def test_image_to_image_and_inpainting_come_from_the_loaded_pipeline(
+    tmp_path: Path, stub_python: str, form: str
+) -> None:
+    inpainting = form == "inpainting"
+    options: dict[str, Any] = {"strength": 0.5, "steps": 10}
+    if inpainting:
+        options["roles"] = {"Reference": "reference", "Mask": "mask"}
+    else:
+        options["size"] = "64x48"
+
+    Restyle = _inpaint(options) if inpainting else _restyle(options)
+    ports = ("Reference", "Mask") if inpainting else ("Reference",)
+
+    @workflow(inputs={port: File for port in ports}, outputs={"Image": File})
+    def flow() -> None:
+        r = Restyle()
+        for port in ports:
+            connect(port, getattr(r, port))
+        connect(r.Image, "Image")
+
+    pictures = {"Reference": _picture(tmp_path, "street", 100, 70)}
+    if inpainting:
+        pictures["Mask"] = _picture(tmp_path, "mask", 100, 70)
+    out = _run(flow, tmp_path, _project(tmp_path, stub_python, _folder_model(tmp_path)), pictures)
+    (made,) = _events(tmp_path, "from_pipe")
+    auto = "AutoPipelineForInpainting" if inpainting else "AutoPipelineForImage2Image"
+    assert made == {**made, "auto": auto, "source": "StableDiffusionXLPipeline"}
+    (call,) = _events(tmp_path, "pipe.call")
+    assert call["strength"] == 0.5 and call["steps"] == 10
+    if inpainting:
+        # The reference's size, to the multiple of 8 below it; the mask in grey.
+        assert call["pipeline"] == "StableDiffusionXLInpaintPipeline"
+        assert (call["width"], call["height"]) == (96, 64)
+        assert call["image"] == [100, 70, "RGB"] and call["mask"] == [100, 70, "L"]
+    else:
+        # An image-to-image call takes no size: the reference is resized.
+        assert call["pipeline"] == "StableDiffusionXLImg2ImgPipeline"
+        assert call["width"] is None and call["image"] == [64, 48, "RGB"]
+    assert _png_text(out["Image"][0])["form"] == form
+
+
+def _jpeg(path: Path, width: int, height: int, orientation: int) -> str:
+    """The head of a JPEG of ``width`` by ``height`` stored pixels, with an
+    EXIF orientation: what the stand-in of Pillow reads of one."""
+    entry = struct.pack("<HHIHH", 0x0112, 3, 1, orientation, 0)
+    tiff = b"II*\x00" + struct.pack("<I", 8) + struct.pack("<H", 1) + entry + b"\x00" * 4
+    exif = b"Exif\x00\x00" + tiff
+    frame = b"\x08" + struct.pack(">HH", height, width) + b"\x03" + b"\x01\x22\x00" * 3
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(
+        b"\xff\xd8"
+        + b"\xff\xe1"
+        + struct.pack(">H", len(exif) + 2)
+        + exif
+        + b"\xff\xc0"
+        + struct.pack(">H", len(frame) + 2)
+        + frame
+        + b"\xff\xd9"
+    )
+    return str(path)
+
+
+def _grey16(path: Path, side: int, value: int) -> str:
+    """A 16-bit grey PNG of one value."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+    row = b"\x00" + struct.pack(">H", value) * side
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 16, 0, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(row * side))
+        + chunk(b"IEND", b"")
+    )
+    return str(path)
+
+
+def _tiff(path: Path, kind: str, value: float, side: int = 4) -> str:
+    """An uncompressed greyscale TIFF of one value: 32-bit signed integers
+    (``kind`` ``I``) or floats (``F``), which Pillow opens in modes I and F."""
+    pixels = struct.pack("<f" if kind == "F" else "<i", value) * (side * side)
+    entries = [
+        (256, 4, side),
+        (257, 4, side),
+        (258, 3, 32),
+        (259, 3, 1),
+        (262, 3, 1),
+        (273, 4, 8),
+        (277, 3, 1),
+        (278, 4, side),
+        (279, 4, len(pixels)),
+        (339, 3, 3 if kind == "F" else 2),
+    ]
+    ifd = struct.pack("<H", len(entries))
+    for tag, field, number in entries:
+        packed = struct.pack("<HH", number, 0) if field == 3 else struct.pack("<I", number)
+        ifd += struct.pack("<HHI", tag, field, 1) + packed
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"II*\x00" + struct.pack("<I", 8 + len(pixels)) + pixels + ifd + b"\0" * 4)
+    return str(path)
+
+
+@pytest.mark.parametrize("kind", ["exif", "16-bit", "32-bit"])
+def test_a_reference_is_read_as_it_is_shown(tmp_path: Path, stub_python: str, kind: str) -> None:
+    """A camera's portrait is stored as a landscape with an EXIF orientation,
+    which is applied; a 16-bit grey image (Pillow's I;16, or mode I with
+    values within 0..65535) is scaled to 8 bits, where a plain conversion
+    would make every value above 255 white."""
+    Restyle = _restyle({"strength": 0.5, "steps": 10})
+
+    @workflow(inputs={"Reference": File}, outputs={"Image": File})
+    def flow() -> None:
+        r = Restyle()
+        connect("Reference", r.Reference)
+        connect(r.Image, "Image")
+
+    if kind == "exif":
+        # Stored 96 by 64, shown turned a quarter (orientation 6): 64 by 96.
+        picture = _jpeg(tmp_path / "pictures" / "portrait.jpg", 96, 64, 6)
+    elif kind == "16-bit":
+        picture = _grey16(tmp_path / "pictures" / "grey16.png", 16, 32768)
+    else:
+        picture = _tiff(tmp_path / "pictures" / "grey32.tif", "I", 32768, 16)
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    _run(flow, tmp_path, source, {"Reference": picture})
+    (call,) = _events(tmp_path, "pipe.call")
+    if kind == "exif":
+        assert call["image"] == [64, 96, "RGB"]
+        assert _events(tmp_path, "exif_transpose") == [
+            {"event": "exif_transpose", "pid": call["pid"], "orientation": 6}
+        ]
+    else:
+        # 32,768 of 65,535 is 127 of 255, not white.
+        assert call["image"] == [16, 16, "RGB"] and call["image_colour"] == [127, 127, 127]
+
+
+@pytest.mark.parametrize(
+    ("kind", "value", "said"),
+    [
+        (
+            "I",
+            70000,
+            "is of 32-bit integers from 70000 to 70000 (Pillow's mode I), beyond the 0 "
+            "to 65535 of a 16-bit image",
+        ),
+        (
+            "I",
+            -3,
+            "is of 32-bit integers from -3 to -3 (Pillow's mode I), beyond the 0 to "
+            "65535 of a 16-bit image",
+        ),
+        ("F", 0.5, "is of floating-point values (Pillow's mode F, here from 0.5 to 0.5)"),
+    ],
+    ids=["32-bit-beyond-16", "32-bit-negative", "float"],
+)
+def test_a_reference_whose_white_is_unknown_is_refused(
+    tmp_path: Path, stub_python: str, kind: str, value: float, said: str
+) -> None:
+    """Read as they are, a float image of 0 to 1 is black, and one of 32-bit
+    integers beyond 65,535 scaled from 2**31 is black too: refused, naming
+    the mode and what to save it as."""
+    Restyle = _restyle({"strength": 0.5, "steps": 10})
+
+    @workflow(inputs={"Reference": File}, outputs={"Image": File})
+    def flow() -> None:
+        r = Restyle()
+        connect("Reference", r.Reference)
+        connect(r.Image, "Image")
+
+    picture = _tiff(tmp_path / "pictures" / "wide.tif", kind, value)
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    with pytest.raises(ModelHostError) as err:
+        _run(flow, tmp_path, source, {"Reference": picture})
+    assert err.value.code == "bad-input"
+    assert f"the reference image {picture} {said}" in str(err.value)
+    assert str(err.value).endswith(
+        "and wfpy cannot know which value is white: save it as an 8-bit or 16-bit greyscale "
+        "image, or as RGB"
+    )
+    assert _events(tmp_path, "pipe.call") == []
+
+
+@pytest.mark.parametrize("form", ["image-to-image", "inpainting"])
+def test_a_strength_that_leaves_no_step_is_refused_before_the_call(
+    tmp_path: Path, stub_python: str, form: str
+) -> None:
+    """A pipeline runs int(steps * strength) of its steps; with none, image to
+    image fails inside PyTorch, and inpainting once it has encoded the image.
+    The engine refuses it first, with the least steps that run one."""
+    inpainting = form == "inpainting"
+    if inpainting:
+        # No strength: the pipeline's own, 0.9999, runs no step of one.
+        Agent = _inpaint({"steps": 1, "roles": {"Reference": "reference", "Mask": "mask"}})
+    else:
+        Agent = _restyle({"steps": 4, "strength": 0.1})
+    ports = ("Reference", "Mask") if inpainting else ("Reference",)
+
+    @workflow(inputs={port: File for port in ports}, outputs={"Image": File})
+    def flow() -> None:
+        r = Agent()
+        for port in ports:
+            connect(port, getattr(r, port))
+        connect(r.Image, "Image")
+
+    pictures = {port: _picture(tmp_path, port.lower(), 64, 64) for port in ports}
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    with pytest.raises(ModelHostError) as err:
+        _run(flow, tmp_path, source, pictures)
+    assert err.value.code == "bad-options"
+    if inpainting:
+        said = (
+            "StableDiffusionXLInpaintPipeline runs int(steps * strength) of its steps, and "
+            "steps = 1 at strength = 0.9999 (StableDiffusionXLInpaintPipeline's default) runs "
+            "none: give steps = 2 or more at that strength, or a higher strength"
+        )
+    else:
+        said = (
+            "StableDiffusionXLImg2ImgPipeline runs int(steps * strength) of its steps, and "
+            "steps = 4 at strength = 0.1 runs none: give steps = 10 or more at that strength, "
+            "or a higher strength"
+        )
+    assert said in str(err.value)
+    # Refused before the call: the model is not released.
+    assert _events(tmp_path, "pipe.call") == []
+    assert "was released" not in str(err.value)
+
+
+_FORM_INPUTS = {
+    "text-to-image": (),
+    "image-to-image": ("reference",),
+    "inpainting": ("reference", "mask"),
+}
+
+
+@pytest.mark.parametrize("form", list(_FORM_INPUTS))
+def test_a_size_the_pipeline_cannot_make_is_refused_and_the_model_kept(
+    tmp_path: Path, stub_python: str, form: str
+) -> None:
+    """Sides that are not multiples of the pipeline's factor (its image
+    processor's, 8 for SDXL): text to image and inpainting would refuse them
+    in their check of the arguments, and image to image would make a smaller
+    image. The engine refuses them before the call, and the model stays
+    loaded: the next generation runs without a load."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    inputs = {role: _picture(tmp_path, role, 64, 64) for role in _FORM_INPUTS[form]}
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        refused = {**_generate(tmp_path, folder, 2), "inputs": inputs}
+        refused["options"]["size"] = "100x60"
+        with pytest.raises(ModelHostError) as err:
+            host.request(refused, timeout=60)
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        # Ten steps: image to image's strength, 0.3, runs three of them.
+        host.request({**_generate(tmp_path, folder, 10), "inputs": inputs}, timeout=60)
+    assert err.value.code == "bad-options"
+    pipeline = {
+        "text-to-image": "StableDiffusionXLPipeline",
+        "image-to-image": "StableDiffusionXLImg2ImgPipeline",
+        "inpainting": "StableDiffusionXLInpaintPipeline",
+    }[form]
+    assert str(err.value) == (
+        f"{pipeline} makes images whose sides are multiples of 8, and size = 100x60 is not: "
+        "give 96x56 or 104x64"
+    )
+    assert len(_events(tmp_path, "pipe.call")) == 1
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_options_a_pipeline_refuses_before_its_first_step_keep_the_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A pipeline that checks its sides and says no factor of its own refuses
+    the size itself, before its first step: the options are bad, the model
+    is not released, and the next generation runs without a load."""
+    folder = _pipeline(tmp_path / "models" / "m", cls="StubPipelineWithoutFactor")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        refused = _generate(tmp_path, folder, 2)
+        refused["options"]["size"] = "100x60"
+        with pytest.raises(ModelHostError) as err:
+            host.request(refused, timeout=60)
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        host.request(_sized(tmp_path, folder, 64), timeout=60)
+    assert err.value.code == "bad-options"
+    assert str(err.value) == (
+        "StubPipelineWithoutFactor refused the options: `height` and `width` have to be "
+        "divisible by 8 but are 60 and 100."
+    )
+    assert [call["height"] for call in _events(tmp_path, "pipe.call")] == [60, 64]
+    assert _events(tmp_path, "pipe.step")[0]["step"] == 1
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+# ── What a table's keys do ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("host", "model", "env", "dtype", "placed"),
+    [
+        ("", "", {}, "float16", ("to", "cuda:0")),
+        ('device = "cpu"', "", {}, "float32", ("to", "cpu")),
+        ("", "", {"WFPY_STUB_CUDA": "0", "WFPY_STUB_MPS": "1"}, "float16", ("to", "mps")),
+        (
+            'device = "cuda:1"',
+            'dtype = "bfloat16"',
+            {"WFPY_STUB_CUDA_COUNT": "2"},
+            "bfloat16",
+            ("to", "cuda:1"),
+        ),
+        ("", 'dtype = "float32"\noffload = "model"', {}, "float32", ("model", "cuda:0")),
+        ("", 'offload = "sequential"', {}, "float16", ("sequential", "cuda:0")),
+        ("", 'offload = "group"', {}, "float16", ("group", "cuda:0")),
+    ],
+)
+def test_device_dtype_and_offload_act_on_the_load(
+    tmp_path: Path,
+    stub_python: str,
+    host: str,
+    model: str,
+    env: dict[str, str],
+    dtype: str,
+    placed: tuple[str, str],
+) -> None:
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path, table=model), host=host, **env)
+    _run(_flow(_illustrator()), tmp_path, source)
+    assert _events(tmp_path, "from_pretrained")[0]["torch_dtype"] == f"torch.{dtype}"
+    how, device = placed
+    if how == "to":
+        assert [e["device"] for e in _events(tmp_path, "pipe.to")] == [device]
+        assert _events(tmp_path, "pipe.offload") == []
+    else:
+        (offload,) = _events(tmp_path, "pipe.offload")
+        assert (offload["kind"], offload["device"]) == (how, device)
+        assert _events(tmp_path, "pipe.to") == []
+    (call,) = _events(tmp_path, "pipe.call")
+    assert call["generator_devices"] == [device]
+
+
+def test_an_offload_off_cuda_is_refused(tmp_path: Path, stub_python: str) -> None:
+    source = _project(
+        tmp_path,
+        stub_python,
+        _folder_model(tmp_path, table='offload = "model"'),
+        host='device = "cpu"',
+    )
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "bad-options"
+    assert "offload = 'model'" in str(err.value) and "runs on cpu" in str(err.value)
+    assert _events(tmp_path, "from_pretrained") == []
+
+
+def test_vae_tiling_acts_and_is_part_of_the_load_key(tmp_path: Path, stub_python: str) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    tables = (
+        f"[models.tiled]\nmodel = {json.dumps(str(folder))}\nvae_tiling = true\n"
+        f"[models.whole]\nmodel = {json.dumps(str(folder))}\n"
+    )
+    source = _project(tmp_path, stub_python, tables)
+    _run(_flow(_illustrator("tiled"), _illustrator("whole")), tmp_path, source)
+    # One model, two loads: a tiled VAE is not the one the other agent asked for.
+    assert len(_events(tmp_path, "from_pretrained")) == 2
+    assert len(_events(tmp_path, "vae.enable_tiling")) == 1
+
+
+@pytest.mark.parametrize("threads", [None, 3])
+def test_threads_sets_pytorchs_cpu_threads(
+    tmp_path: Path, stub_python: str, threads: int | None
+) -> None:
+    host = f"threads = {threads}" if threads else ""
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path), host=host)
+    _run(_flow(_illustrator()), tmp_path, source)
+    expected = [{"count": threads}] if threads else []
+    assert [{"count": e["count"]} for e in _events(tmp_path, "torch.set_num_threads")] == expected
+
+
+@pytest.mark.parametrize(
+    ("host", "model", "free_mb", "needs", "budget"),
+    [
+        # 1,502 MB of fp16 weights; 3,000 MB free less the 2,048 of headroom.
+        (
+            "",
+            "",
+            3000,
+            "1,502",
+            "952 MB are free after the headroom: 3,000 MB free on the device, and 0 MB the "
+            "host's PyTorch holds unused, less headroom_mb = 2,048",
+        ),
+        ("headroom_mb = 0", "", 3000, "", ""),
+        # float32 doubles the weights the header gives as float16.
+        (
+            "headroom_mb = 0",
+            'dtype = "float32"',
+            2000,
+            "3,004",
+            "2,000 MB are free after the headroom: 2,000 MB free on the device, and 0 MB the "
+            "host's PyTorch holds unused, less headroom_mb = 0",
+        ),
+        # memory_mb replaces the device's free memory.
+        (
+            "memory_mb = 1000",
+            "",
+            30000,
+            "1,502",
+            "1,000 MB are left of memory_mb = 1,000, with nothing loaded",
+        ),
+        ("memory_mb = 1600", "", 100, "", ""),
+        # A model with an offload keeps its weights off the device.
+        ("", 'offload = "model"', 100, "", ""),
+    ],
+)
+def test_a_load_that_does_not_fit_the_memory_budget_is_refused(
+    tmp_path: Path,
+    stub_python: str,
+    host: str,
+    model: str,
+    free_mb: int,
+    needs: str,
+    budget: str,
+) -> None:
+    source = _project(
+        tmp_path,
+        stub_python,
+        _folder_model(tmp_path, table=model, unet_mb=1500),
+        host=host,
+        WFPY_STUB_FREE_MB=free_mb,
+    )
+    flow = _flow(_illustrator())
+    if not needs:
+        _run(flow, tmp_path, source)
+        return
+    with pytest.raises(ModelHostError) as err:
+        _run(flow, tmp_path, source)
+    assert err.value.code == "no-memory"
+    message = str(err.value)
+    assert f"loading 'm' needs about {needs} MB of weights, and {budget}" in message
+    assert "Loaded: nothing" in message and "[models.m] host =" in message
+    assert _events(tmp_path, "from_pretrained") == []
+
+
+def _sized(tmp_path: Path, folder: Path, side: int) -> dict[str, Any]:
+    """A generation of 2 steps of one image of ``side`` by ``side``."""
+    request = _generate(tmp_path, folder, 2)
+    request["options"]["size"] = f"{side}x{side}"
+    return request
+
+
+def test_the_budget_counts_each_models_weights_and_the_largest_generation(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A model takes its weights for good, and while it generates what its
+    largest generation added, measured over what was allocated before it,
+    not the process's peak; generations on one host do not all run at once,
+    so the budget counts the largest one for each that can."""
+    folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "abc"}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 1500},
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=100,
+    ) as host:
+        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        peaks = []
+        for side in (64, 128, 64):
+            request = _sized(tmp_path, folders["a"], side)
+            request["key"] = "a"
+            peaks.append(host.request(request, timeout=60)["peakMb"])
+        # Each generation's own: the weights and what it added, 100 MB for
+        # each 64 by 64 pixels; the model keeps its largest, not its first.
+        assert peaks == [602, 902, 602]
+        host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        request = _sized(tmp_path, folders["b"], 64)
+        request["key"] = "b"
+        host.request(request, timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_load(folders["c"], key="c", name="c"), timeout=60)
+    assert err.value.code == "no-memory"
+    message = str(err.value)
+    # 1,500 less 2 x 502 of weights, less the largest generation (a's, 400).
+    assert (
+        "loading 'c' needs about 502 MB of weights, and 96 MB are left of memory_mb = 1,500 "
+        "once the 1,004 MB of weights loaded and the 400 MB of the largest generation of a "
+        "loaded model are counted. Loaded: a (502 MB of weights, and 400 MB more at its largest "
+        "generation, last used "
+    ) in message
+    assert re.search(r"b \(502 MB of weights, and 100 MB more at its largest generation", message)
+
+
+def test_the_free_memory_counts_what_the_host_holds_unused(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Without memory_mb, a load is checked against the device's free memory,
+    and the memory the host's PyTorch holds and does not use, which the
+    device counts as used, is free to the host."""
+    folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "abc"}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        WFPY_STUB_FREE_MB=3100,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=100,
+    ) as host:
+        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        request = _sized(tmp_path, folders["a"], 128)
+        request["key"] = "a"
+        host.request(request, timeout=60)
+        # The device has 3,100 - 902 MB free, the headroom 2,048: 150 MB, and
+        # the 400 MB the generation left in PyTorch's cache.
+        host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_load(folders["c"], key="c", name="c"), timeout=60)
+    assert err.value.code == "no-memory"
+    assert (
+        "loading 'c' needs about 502 MB of weights, and 48 MB are free after the headroom: "
+        "2,096 MB free on the device, and 0 MB the host's PyTorch holds unused, less "
+        "headroom_mb = 2,048."
+    ) in str(err.value)
+
+
+@pytest.mark.parametrize("at", ["load", "generate"])
+def test_out_of_memory_is_said_with_what_is_loaded(
+    tmp_path: Path, stub_python: str, at: str
+) -> None:
+    """Out of memory in a load or a generation: said, and the memory given
+    back once the error is gone, a collection first."""
+    source = _project(
+        tmp_path, stub_python, _folder_model(tmp_path), WFPY_STUB_OOM=at, WFPY_STUB_WEIGHTS_MB=900
+    )
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "out-of-memory"
+    message = str(err.value)
+    doing = "loading 'm'" if at == "load" else "generating with 'm'"
+    assert f"host 'default' (cuda:0) ran out of memory {doing}: CUDA out of memory" in message
+    assert "set an offload in [models.m]." in message
+    if at == "generate":
+        assert message.endswith(
+            "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
+            "next firing loads it again; PyTorch in the host holds 0 MB of cuda:0 now"
+        )
+    # The 900 MB of weights moved to the device are given back.
+    assert _events(tmp_path, "torch.cuda.empty_cache")[-1]["reserved_mb"] == 0
+
+
+@pytest.mark.parametrize("fails", ["oom", "error", "value"])
+def test_a_pipeline_that_raised_is_released_and_loaded_again(
+    tmp_path: Path, stub_python: str, fails: str
+) -> None:
+    """An error in a pipeline's decode leaves SDXL's VAE in float32, which
+    fails every later decode, and the call's tensors held by the error. The
+    host releases the model once the error is gone: the device's memory goes
+    back, and the next firing loads the model again and generates. A
+    ValueError once a step has run is such an error too."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        WFPY_STUB_WEIGHTS_MB=900,
+        WFPY_STUB_CALL_MB=10,
+        WFPY_STUB_DECODE_MB=10,
+        WFPY_STUB_DECODE_FAILS=fails,
+        WFPY_STUB_DECODE_FAILS_ABOVE=64 * 64,
+    ) as host:
+        host.request(_load(folder), timeout=60)
+        host.request(_sized(tmp_path, folder, 64), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_sized(tmp_path, folder, 512), timeout=60)
+        (failed,) = _events(tmp_path, "pipe.decode_failed")
+        # The next firing: its load loads the model again, and it generates.
+        assert host.request(_load(folder), timeout=60)["loadMs"] >= 1
+        reply = host.request(_sized(tmp_path, folder, 64), timeout=60)
+    assert err.value.code == ("out-of-memory" if fails == "oom" else "failed")
+    message = str(err.value)
+    if fails == "error":
+        assert message.startswith(
+            "StableDiffusionXLPipeline raised RuntimeError: the stand-in's decode failed. "
+        )
+    elif fails == "value":
+        assert message.startswith(
+            "StableDiffusionXLPipeline raised ValueError: the stand-in's decode refused its "
+            "latents. "
+        )
+    else:
+        assert "Loaded besides it: nothing." in message
+    assert message.endswith(
+        "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
+        "next firing loads it again; PyTorch in the host holds 0 MB of cuda:0 now"
+    )
+    # Held when the decode failed: the weights, the call's and the decode's.
+    assert failed["allocated_mb"] == 900 + 640 + 640
+    assert len(_events(tmp_path, "from_pretrained")) == 2
+    assert reply["outputs"] and len(_events(tmp_path, "pipe.decoded")) == 2
+
+
+class _Firing:
+    """A generation through wfpy's client (``generate``) on its own thread:
+    a load, then the generation, with the events it saw."""
+
+    def __init__(
+        self,
+        host: ModelHost,
+        tmp_path: Path,
+        folder: Path,
+        side: int,
+        label: str,
+        on_released: Any = None,
+    ) -> None:
+        self.started, self.waiting = threading.Event(), threading.Event()
+        self.released: list[tuple[str, int]] = []
+        self.reply: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+        request = _sized(tmp_path, folder, side)
+        request["label"] = label
+        request["outputs"][0]["path"] = str(tmp_path / f"{label}.png")
+
+        def on_event(event: dict[str, Any]) -> None:
+            if event.get("event") == "started":
+                self.started.set()
+            elif event.get("event") == "waiting":
+                self.waiting.set()
+
+        def released(said: str, times: int) -> None:
+            self.released.append((said, times))
+            if on_released is not None:
+                on_released()
+
+        def go() -> None:
+            try:
+                self.reply = generate(
+                    host,
+                    _load(folder),
+                    request,
+                    timeout_s=60,
+                    on_event=on_event,
+                    on_released=released,
+                )[1]
+            except BaseException as exc:  # noqa: BLE001 - the test reads it
+                self.error = exc
+
+        self.thread = threading.Thread(target=go, daemon=True)
+        self.thread.start()
+
+    def end(self) -> None:
+        self.thread.join(timeout=60)
+        assert not self.thread.is_alive()
+
+
+def _failing_host(tmp_path: Path, python: str) -> contextlib.AbstractContextManager[ModelHost]:
+    """Generations of 0.4 s; the decode of one larger than 64 by 64 fails."""
+    return _stub_host(
+        tmp_path,
+        python,
+        WFPY_STUB_STEP_S=0.2,
+        WFPY_STUB_DECODE_FAILS="error",
+        WFPY_STUB_DECODE_FAILS_ABOVE=64 * 64,
+    )
+
+
+_RELEASED_UNDER_IT = (
+    "model 'm' was released while this generation waited for it, after an error of the "
+    "generation before it"
+)
+
+
+@pytest.mark.parametrize("waiters", [1, 2])
+def test_a_generation_whose_model_is_released_under_it_loads_it_again(
+    tmp_path: Path, stub_python: str, waiters: int
+) -> None:
+    """Another firing's error released the model this one waited for: wfpy
+    loads it again, once for all who waited, and each generation runs."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _failing_host(tmp_path, stub_python) as host:
+        holder = _Firing(host, tmp_path, folder, 512, "holder")
+        assert holder.started.wait(30)
+        waiting = [_Firing(host, tmp_path, folder, 64, f"w{n}") for n in range(waiters)]
+        for firing in waiting:
+            assert firing.waiting.wait(30)
+        for firing in (holder, *waiting):
+            firing.end()
+    assert isinstance(holder.error, ModelHostError) and holder.error.code == "failed"
+    for firing in waiting:
+        assert firing.error is None and firing.reply is not None
+        assert firing.reply["outputs"] and firing.released == [(_RELEASED_UNDER_IT, 1)]
+    assert len(_events(tmp_path, "from_pretrained")) == 2
+    assert len(_events(tmp_path, "pipe.decoded")) == waiters
+
+
+def test_a_model_released_under_a_generation_again_and_again_fails_it(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Each time the model is loaded again, another firing's error releases
+    it while this one waits: past RELOADS_AT_MOST loads, the generation
+    fails, and says how many times."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _failing_host(tmp_path, stub_python) as host:
+        holders = [_Firing(host, tmp_path, folder, 512, "h0")]
+        assert holders[0].started.wait(30)
+
+        def another_holder() -> None:
+            # Before the waiter loads the model again, another firing loads
+            # it and holds it, with a generation that fails.
+            holders.append(_Firing(host, tmp_path, folder, 512, f"h{len(holders)}"))
+            assert holders[-1].started.wait(30)
+
+        waiter = _Firing(host, tmp_path, folder, 64, "w", on_released=another_holder)
+        assert waiter.waiting.wait(30)
+        waiter.end()
+        for holder in holders:
+            holder.end()
+    assert len(holders) == RELOADS_AT_MOST + 1 == 3
+    assert [times for _, times in waiter.released] == [1, 2]
+    assert isinstance(waiter.error, ModelHostError) and waiter.error.code == "released"
+    assert str(waiter.error) == (
+        f"{_RELEASED_UNDER_IT}. It was released 3 times under this generation, and wfpy loads "
+        "a model again for one generation 2 times at most"
+    )
+    assert len(_events(tmp_path, "from_pretrained")) == 3
+    assert _events(tmp_path, "pipe.decoded") == []
+
+
+def test_a_generation_sent_after_its_model_was_released_is_told_so(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A firing whose load came before another's error, and whose generation
+    after it, finds no model: the host says it was released, and why."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _failing_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError):
+            host.request(_sized(tmp_path, folder, 512), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_sized(tmp_path, folder, 64), timeout=60)
+    assert err.value.code == "released"
+    assert str(err.value) == "model 'm' was released after an error of the generation before it"
+
+
+def test_a_firing_says_when_its_model_is_loaded_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from wfpy import _model_host_client as client
+
+    source = _plain_project(tmp_path, '[models.m]\nengine = "fake"\n')
+
+    def released_once(*args: Any, **kwargs: Any) -> Any:
+        kwargs["on_released"](_RELEASED_UNDER_IT, 1)
+        return generate(*args, **kwargs)
+
+    monkeypatch.setattr(client, "generate", released_once)
+    _run(_flow(_illustrator()), tmp_path, source)
+    assert f"[wfpy][agent] i: {_RELEASED_UNDER_IT}; loading it again\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("host", "env", "said"),
+    [
+        (
+            "",
+            {"WFPY_STUB_CAPABILITY": "6.1", "WFPY_STUB_ARCHES": "sm_70,sm_80"},
+            "has kernels for sm_70, sm_80, and none for the device, a Stub GPU of compute "
+            "capability 6.1 (sm_61). Name an interpreter with a PyTorch build for this GPU in "
+            "[hosts.default] python =",
+        ),
+        ('device = "cuda"', {"WFPY_STUB_CUDA": "0"}, "sees no CUDA device"),
+        ('device = "cuda:2"', {}, "asks for cuda:2, and this PyTorch sees 1 CUDA device(s)"),
+        ('device = "mps"', {}, "has no MPS device"),
+        ('device = "tpu"', {}, "device 'tpu' is none of cuda, cuda:N, mps, cpu and auto"),
+    ],
+)
+def test_a_device_the_build_cannot_run_on_is_refused(
+    tmp_path: Path, stub_python: str, host: str, env: dict[str, str], said: str
+) -> None:
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path), host=host, **env)
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "device-unsupported"
+    assert said in str(err.value)
+
+
+def test_a_newer_device_runs_on_kernels_of_its_major(tmp_path: Path, stub_python: str) -> None:
+    source = _project(
+        tmp_path,
+        stub_python,
+        _folder_model(tmp_path),
+        WFPY_STUB_CAPABILITY="8.9",
+        WFPY_STUB_ARCHES="sm_80",
+    )
+    _run(_flow(_illustrator()), tmp_path, source)
+
+
+# ── The cancel, and what the engine prints ──────────────────────────────
+
+
+@contextlib.contextmanager
+def _stub_host(
+    tmp_path: Path, python: str, table: dict[str, Any] | None = None, **env: Any
+) -> Iterator[ModelHost]:
+    """A host of the stand-ins with ``env``, and the settings of its table."""
+    settings = {
+        "WFPY_STUB_LOG": str(tmp_path / "stub.jsonl"),
+        "WFPY_STUB_REMOTE": str(tmp_path / "hub"),
+        "HF_HOME": str(tmp_path / "hf"),
+        **{key: str(value) for key, value in env.items()},
+    }
+    REGISTRY.run_started()
+    try:
+        spec = HostSpec(
+            name=f"stub-{tmp_path.name}",
+            python=python,
+            env=tuple(sorted(settings.items())),
+            **(table or {}),
+        )
+        host, _ = REGISTRY.host_for(spec)
+        yield host
+    finally:
+        REGISTRY.run_finished()
+
+
+def _load(folder: Path, **fields: Any) -> dict[str, Any]:
+    return {
+        "op": "load",
+        "key": str(folder),
+        "engine": "diffusers",
+        "name": "m",
+        "model": str(folder),
+        "variant": "fp16",
+        "dtype": "auto",
+        "kind": "image",
+        "offload": "none",
+        **fields,
+    }
+
+
+def _generate(tmp_path: Path, folder: Path, steps: int) -> dict[str, Any]:
+    return {
+        "op": "generate",
+        "key": str(folder),
+        "label": "a",
+        "prompt": "a lighthouse",
+        "options": {"steps": steps},
+        "outputs": [{"port": "Image", "ext": ".png", "seed": 1, "path": str(tmp_path / "a.png")}],
+    }
+
+
+def test_a_cancel_stops_a_generation_at_the_end_of_a_step(tmp_path: Path, stub_python: str) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_STEP_S=0.05) as host:
+        host.request(_load(folder), timeout=60)
+        rid = host.submit(_generate(tmp_path, folder, 100_000))
+        assert host.wait_for_event("step", 3, timeout=60)
+        cancelled_at = time.monotonic()
+        host.cancel(rid)
+        with pytest.raises(ModelHostError) as err:
+            host.wait(rid, 30)
+        took = time.monotonic() - cancelled_at
+        host.forget(rid)
+        steps = len(_events(tmp_path, "pipe.step"))
+        decoded = _events(tmp_path, "pipe.decoded")
+        written = (tmp_path / "a.png").exists()
+        # The engine's own cancel is not an error of the pipeline's: the
+        # model is kept, and generates.
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        after = host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert err.value.code == "cancelled" and took < 10
+    # It ended at a step's end: no decode, and no file.
+    assert 3 <= steps < 100_000
+    assert decoded == [] and not written
+    assert after["outputs"] and len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_a_pipeline_that_cannot_be_cancelled_is_refused(tmp_path: Path, stub_python: str) -> None:
+    source = _project(
+        tmp_path, stub_python, _folder_model(tmp_path, cls="StubPipelineWithoutCallback")
+    )
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "unsupported-pipeline"
+    assert "StubPipelineWithoutCallback takes no callback_on_step_end" in str(err.value)
+
+
+def test_what_the_engine_and_its_libraries_print_reaches_stderr(
+    tmp_path: Path, stub_python: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The stand-ins print to sys.stdout and write to descriptor 1 when
+    imported, looking at the cache, downloading (in the host's download
+    process), loading and generating: the protocol holds."""
+    _publish(tmp_path, "org/noisy")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.m]\nmodel = "org/noisy"\n',
+        download=True,
+        WFPY_STUB_NOISE=1,
+    )
+    with caplog.at_level(logging.DEBUG, logger="wfpy.model_host"):
+        out = _run(_flow(_illustrator()), tmp_path, source)
+    assert Path(out["Image"][0]).is_file()
+    said = "\n".join(r.getMessage() for r in caplog.records)
+    for where in ("import", "look", "fetch", "from_pretrained", "call"):
+        assert f"stub {where}: a line printed to standard output" in said
+        assert f"stub {where}: a line written to descriptor 1" in said
+
+
+# ── What the engine refuses ─────────────────────────────────────────────
+
+
+def test_an_interpreter_without_diffusers_is_engine_missing(
+    tmp_path: Path, bare_python: str
+) -> None:
+    source = _project(tmp_path, bare_python, _folder_model(tmp_path))
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "engine-missing"
+    message = str(err.value)
+    assert "i: model 'm' on host 'default'" in message
+    assert (
+        "the diffusers engine needs torch, diffusers, transformers, accelerate, safetensors, "
+        "Pillow, which are not installed for this interpreter"
+    ) in message
+    assert "[hosts.default] python =" in message
+    if sys.version_info < (3, 11):
+        assert "wfpy[local] installs nothing on 3.10" in message
+    else:
+        assert "then wfpy[local]" in message
+
+
+@pytest.mark.parametrize(
+    ("layout", "said"),
+    [
+        ({"unet": "bin"}, "the weights of unet (diffusion_pytorch_model.bin) are not safetensors"),
+        ({"cls": "MyOwnPipeline"}, "names the pipeline 'MyOwnPipeline', which diffusers"),
+        (
+            {"extra": {"refiner": ["my_code", "Refiner"]}},
+            "names my_code.Refiner for refiner, which neither diffusers nor transformers",
+        ),
+        (
+            {"extra": {"refiner": ["diffusers", "NoSuchModel"]}},
+            "names diffusers.NoSuchModel for refiner",
+        ),
+    ],
+)
+def test_a_folder_wfpy_would_not_load_safely_is_refused(
+    tmp_path: Path, stub_python: str, layout: dict[str, Any], said: str
+) -> None:
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path, **layout))
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "unsafe-model"
+    assert said in str(err.value)
+    assert _events(tmp_path, "from_pretrained") == []
+
+
+def test_a_safety_checker_of_diffusers_own_is_a_known_component(
+    tmp_path: Path, stub_python: str
+) -> None:
+    extra = {"safety_checker": ["stable_diffusion", "StableDiffusionSafetyChecker"]}
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path, extra=extra))
+    checker = tmp_path / "models" / "m" / "safety_checker"
+    checker.mkdir()
+    (checker / "config.json").write_text("{}")
+    _safetensors(checker / "model.fp16.safetensors", 1)
+    _run(_flow(_illustrator()), tmp_path, source)
+
+
+def test_a_folder_that_lacks_weights_is_not_loaded(tmp_path: Path, stub_python: str) -> None:
+    tables = _folder_model(tmp_path)
+    for name in ("diffusion_pytorch_model.fp16.safetensors", "diffusion_pytorch_model.safetensors"):
+        (tmp_path / "models" / "m" / "vae" / name).unlink()
+    source = _project(tmp_path, stub_python, tables)
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "failed" and "lacks the weights of vae" in str(err.value)
+
+
+def test_a_hub_model_without_safetensors_is_refused_before_a_byte(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish(tmp_path, "org/pickled", unet="bin")
+    source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/pickled"\n', download=True)
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "unsafe-model"
+    assert "no safetensors weights for each of its parts" in str(err.value)
+    assert not _snapshot(tmp_path, "org/pickled").joinpath("unet").exists()
+
+
+def test_a_hub_model_with_code_of_its_own_is_refused(tmp_path: Path, stub_python: str) -> None:
+    _publish(tmp_path, "org/custom", cls=["my_pipeline", "MyPipeline"], code="my_pipeline.py")
+    source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/custom"\n', download=True)
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "unsafe-model"
+    assert "it asks to run code of its own, which wfpy never does" in str(err.value)
+    assert _events(tmp_path, "download.files") == []
+
+
+def test_every_look_and_download_asks_for_safetensors_and_no_code(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish(tmp_path, "org/vega")
+    # A table's env does not undo what the host sets.
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.m]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        download=True,
+        HF_HUB_DISABLE_IMPLICIT_TOKEN=0,
+    )
+    _run(_flow(_illustrator()), tmp_path, source)
+    asked = _events(tmp_path, "download")
+    # In the host and in its download process.
+    assert len({entry["pid"] for entry in asked}) == 2
+    assert all(e["disabled"] == {"implicit_token": "1", "telemetry": "1"} for e in asked)
+    # A look into the cache, the download, and the look after it.
+    assert [entry["local_files_only"] for entry in asked if "local_files_only" in entry] == [
+        True,
+        True,
+    ]
+    assert len(asked) == 3
+    for entry in asked:
+        assert entry["use_safetensors"] is True and entry["trust_remote_code"] is False
+        assert entry["token"] is False and entry["variant"] == "fp16"
+    (fetched,) = _events(tmp_path, "download.files")
+    # The variant's weights only, and nothing that is not safetensors.
+    weights = [name for name in fetched["files"] if name.endswith(".safetensors")]
+    assert weights and all(".fp16." in name for name in weights)
+
+
+# ── Tokens ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_a_token_is_sent_only_when_token_env_names_it(
+    tmp_path: Path, stub_python: str, named: bool
+) -> None:
+    _publish(tmp_path, "org/gated", gated=True)
+    table = '[models.m]\nmodel = "org/gated"\n'
+    if named:
+        table += 'token_env = "WFPY_TEST_HF_TOKEN"\n'
+    # A token in HF_TOKEN, which the hub would find by itself, is not used.
+    source = _project(
+        tmp_path,
+        stub_python,
+        table,
+        download=True,
+        HF_TOKEN="hf_good",
+        WFPY_TEST_HF_TOKEN="hf_good",
+        WFPY_STUB_TOKEN="hf_good",
+    )
+    if named:
+        _run(_flow(_illustrator()), tmp_path, source)
+        tokens = [e["token"] for e in _events(tmp_path, "download") if "local_files_only" not in e]
+        assert tokens == ["hf_good"]
+        # A look into the cache sends none.
+        looks = [e["token"] for e in _events(tmp_path, "download") if "local_files_only" in e]
+        assert looks and set(looks) == {False}
+        return
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "download-failed"
+    assert "Access to model org/gated is restricted" in str(err.value)
+    assert {e["token"] for e in _events(tmp_path, "download")} == {False}
+
+
+def test_a_token_env_that_is_not_set_is_said(tmp_path: Path, stub_python: str) -> None:
+    _publish(tmp_path, "org/gated", gated=True)
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.m]\nmodel = "org/gated"\ntoken_env = "WFPY_TEST_UNSET"\n',
+        download=True,
+    )
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == "download-failed"
+    assert "token_env names WFPY_TEST_UNSET, which is not set in the environment of host" in str(
+        err.value
+    )
+
+
+# ── The three permissions to download ───────────────────────────────────
+
+
+@pytest.mark.parametrize("route", ["none", "run", "table", "pull"])
+def test_a_run_downloads_only_with_one_of_three_permissions(
+    tmp_path: Path,
+    stub_python: str,
+    route: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _publish(tmp_path, "org/vega")
+    table = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    # The table's permission is the user's file's.
+    source = _project(tmp_path, stub_python, table, download=route == "table")
+    if route == "pull":
+        monkeypatch.chdir(Path(source).parent)
+        reply = gen.pull_model("vega", workspace=".")
+        assert reply["cached"] and reply["downloaded"]
+        assert reply["files"] > 0 and reply["path"] == str(_snapshot(tmp_path, "org/vega"))
+    flow = _flow(_illustrator("vega"))
+    if route == "none":
+        with pytest.raises(ModelHostError) as err:
+            _run(flow, tmp_path, source)
+        message = str(err.value)
+        assert err.value.code == "not-cached"
+        assert (
+            "i: model 'vega' (org/vega) is not in the Hugging Face cache of host 'default', "
+            "and this run may not download it."
+        ) in message
+        assert "wfpy models pull vega" in message
+        assert "--allow-model-download" in message
+        assert "download = true in [models.vega]" in message
+        assert not _snapshot(tmp_path, "org/vega").exists()
+        assert _events(tmp_path, "download.files") == []
+        return
+    capsys.readouterr()
+    _run(flow, tmp_path, source, allow_model_download=route == "run")
+    printed = capsys.readouterr().out
+    downloads = _events(tmp_path, "download.files")
+    assert len(downloads) == 1
+    if route == "pull":
+        assert "downloading" not in printed
+    else:
+        cache = tmp_path / "hf" / "hub"
+        assert (
+            f"i: downloading model vega (org/vega) into the Hugging Face cache of host "
+            f"'default' ({cache})"
+        ) in printed
+        assert re.search(r"i: downloaded vega: \d+ MB in [\d.]+ s", printed)
+
+
+def test_a_long_download_says_how_far_it_is(
+    tmp_path: Path,
+    stub_python: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gen, "PROGRESS_LINE_S", 0.5)
+    _publish(tmp_path, "org/vega", unet_mb=40)
+    # Bytes on disk to count: the header alone is a few hundred.
+    unet = tmp_path / "hub" / "org--vega" / "files" / "unet"
+    unet = unet / "diffusion_pytorch_model.fp16.safetensors"
+    with unet.open("ab") as fp:
+        fp.write(b"\0" * (3 * MIB))
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        download=True,
+        WFPY_STUB_DOWNLOAD_S=0.3,
+    )
+    _run(_flow(_illustrator("vega")), tmp_path, source)
+    printed = capsys.readouterr().out
+    assert re.search(r"i: downloading vega: [\d,]+ MB so far, in [\d.]+ s", printed)
+    # The end counts each file once it is whole, a link to the cache's
+    # shared store as the file it links to.
+    end = re.search(r"i: downloaded vega: ([\d,]+) MB in [\d.]+ s", printed)
+    assert end, printed
+    whole = sum(p.stat().st_size for p in _snapshot(tmp_path, "org/vega").rglob("*") if p.is_file())
+    assert whole > 3 * MIB
+    assert int(end.group(1).replace(",", "")) == round(whole / MIB)
+
+
+# ── A download that ends before its end ─────────────────────────────────
+
+
+def _children(pid: int) -> list[int]:
+    found: list[int] = []
+    for task_dir in Path(f"/proc/{pid}/task").glob("*"):
+        try:
+            found += [int(p) for p in (task_dir / "children").read_text().split()]
+        except OSError:
+            pass
+    return found
+
+
+def _children_within(pid: int, seconds: float) -> list[int]:
+    """The children of ``pid`` once it has one, or none after ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while not (found := _children(pid)) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return found
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+
+def _gone_within(pids: list[int], seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not any(_alive(pid) for pid in pids):
+            return True
+        time.sleep(0.05)
+    return not any(_alive(pid) for pid in pids)
+
+
+def _incomplete(tmp_path: Path, model: str) -> list[str]:
+    """The partial files of a download that did not end."""
+    repo = tmp_path / "hf" / "hub" / f"models--{model.replace('/', '--')}"
+    return sorted(p.name for p in (repo / "blobs").glob("*.incomplete"))
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+def test_a_download_past_load_timeout_is_stopped_and_leaves_no_whole_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish(tmp_path, "org/vega")
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    source = _project(
+        tmp_path,
+        stub_python,
+        tables,
+        host="load_timeout_s = 2",
+        download=True,
+        WFPY_STUB_DOWNLOAD_S=1,
+    )
+    children: list[int] = []
+
+    def watch(host: ModelHost) -> None:
+        def look() -> None:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not children:
+                if host.wait_for_event("downloading", 1, timeout=0.05):
+                    children.extend(_children(host.pid))
+
+        threading.Thread(target=look, daemon=True).start()
+
+    REGISTRY.on_start.append(watch)
+    started = time.monotonic()
+    try:
+        with pytest.raises(ModelHostTimeout) as err:
+            _run(_flow(_illustrator("vega")), tmp_path, source)
+    finally:
+        REGISTRY.on_start.remove(watch)
+    took = time.monotonic() - started
+    message = str(err.value)
+    connectors_file = Path(source).parent / ".wfpy" / "connectors.toml"
+    assert (
+        f"the download took longer than load_timeout_s = 2 s of host 'default', set in "
+        f"{connectors_file}, which counts a download and the load after it"
+    ) in message
+    assert "the download was stopped." in message and "and the host with it" not in message
+    assert took < 2 + 20
+    assert children and _gone_within(children, 10), "the download process outlived its cancel"
+    # The hub's files are renamed once whole, and the partial file of the one
+    # in progress is removed: the cache's listing of the commit says the rest
+    # is missing.
+    assert _incomplete(tmp_path, "org/vega") == []
+    snapshot = _snapshot(tmp_path, "org/vega")
+    assert not (snapshot / "unet" / "diffusion_pytorch_model.fp16.safetensors").exists()
+    # A run that may not download finds no model; one that may, completes it.
+    source = _project(tmp_path, stub_python, tables)
+    with pytest.raises(ModelHostError) as later:
+        _run(_flow(_illustrator("vega")), tmp_path, source)
+    assert later.value.code == "not-cached"
+    assert "is incomplete" in str(later.value) or "lacks the weights" in str(later.value)
+    source = _project(tmp_path, stub_python, tables, download=True)
+    out = _run(_flow(_illustrator("vega")), tmp_path, source)
+    assert Path(out["Image"][0]).is_file()
+
+
+def test_a_cache_without_a_file_listing_is_checked_by_its_weights(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A snapshot copied by hand, or left by an older hub, has no listing of
+    its commit's files: a part without weights is still not a whole model."""
+    _pipeline(_snapshot(tmp_path, "org/vega"))
+    for weights in _snapshot(tmp_path, "org/vega").joinpath("unet").glob("*.safetensors"):
+        weights.unlink()
+    refs = _snapshot(tmp_path, "org/vega").parents[1] / "refs"
+    refs.mkdir()
+    (refs / "main").write_text(COMMIT)
+    source = _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\n')
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator("vega")), tmp_path, source)
+    assert err.value.code == "not-cached"
+    assert "the copy in the cache lacks the weights of unet" in str(err.value)
+
+
+@pytest.mark.parametrize(
+    ("env", "code", "said"),
+    [
+        (
+            {"WFPY_STUB_NETWORK": "down"},
+            "download-failed",
+            (
+                "the download failed: OSError: Cannot load model org/vega: the model is not "
+                "fully cached locally",
+                "(because of ConnectionError: [Errno 111] Connection refused)",
+            ),
+        ),
+        (
+            {"HF_HUB_OFFLINE": "1"},
+            "download-failed",
+            ("HF_HUB_OFFLINE=1 in the environment of host 'default' forbids the download",),
+        ),
+    ],
+)
+def test_a_download_that_cannot_happen_says_why(
+    tmp_path: Path, stub_python: str, env: dict[str, str], code: str, said: tuple[str, ...]
+) -> None:
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\n', download=True, **env
+    )
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator("vega")), tmp_path, source)
+    assert err.value.code == code
+    for part in said:
+        assert part in str(err.value)
+
+
+_INTERRUPTED = """
+import json, os, signal, sys, threading, time
+from pathlib import Path
+from wfpy import File, Port, agent, connect, run, workflow
+from wfpy._model_host_client import REGISTRY
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+out_dir, source, kept = sys.argv[1], sys.argv[2], sys.argv[3] == "kept"
+hosts = []
+REGISTRY.on_start.append(hosts.append)
+if kept:
+    # A run in progress the whole time: the host is not closed at the run's
+    # end, so only the cancel can end the download.
+    REGISTRY.run_started()
+
+@agent(prompt="a lighthouse", transport="local", model="vega", timeout_ms=600_000)
+class Still:
+    class Ports:
+        Image = Port[File](direction="out", ext=".png")
+
+@workflow(outputs={"Image": File})
+def flow():
+    s = Still()
+    connect(s.Image, "Image")
+
+sent = {}
+
+def interrupt():
+    while not hosts:
+        time.sleep(0.01)
+    # The start of the download, and a first report of how far it is.
+    hosts[0].wait_for_event("downloading", 2, timeout=60)
+    sent["children"] = [
+        int(p)
+        for t in Path(f"/proc/{hosts[0].pid}/task").glob("*")
+        for p in (t / "children").read_text().split()
+    ]
+    sent["at"] = time.monotonic()
+    os.kill(os.getpid(), signal.SIGINT)
+
+threading.Thread(target=interrupt, daemon=True).start()
+result = {}
+try:
+    run(flow, out_dir=out_dir, run_id="r", source_path=source)
+    result["interrupted"] = False
+except KeyboardInterrupt:
+    result.update(interrupted=True, after_s=time.monotonic() - sent["at"])
+children = sent.get("children") or []
+result["gone_at_once"] = not any(Path(f"/proc/{c}").exists() for c in children)
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline and any(Path(f"/proc/{c}").exists() for c in children):
+    time.sleep(0.05)
+gone = not any(Path(f"/proc/{c}").exists() for c in children)
+result.update(children=children, gone=gone, host=hosts[0].pid, status=hosts[0]._proc.poll())
+if kept:
+    REGISTRY.run_finished()
+print(json.dumps(result))
+"""
+
+
+def _child_env(tmp_path: Path) -> dict[str, str]:
+    src = str(Path(wfpy.__file__).resolve().parent.parent)
+    return {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([src, os.environ.get("PYTHONPATH", "")]),
+        "PYTHONUNBUFFERED": "1",
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+    }
+
+
+def _no_whole_weights(tmp_path: Path, model: str) -> bool:
+    return not list(_snapshot(tmp_path, model).rglob("*.safetensors"))
+
+
+# A download as the hub writes one, as fast as it can: a file is opened under
+# a name of its own that ends in .incomplete, and renamed once whole.
+_CHURN = """
+import ctypes, os, sys
+# Named as a download process names itself first, which the host stops.
+ctypes.CDLL(None).prctl(15, b"wfpy-download", 0, 0, 0)
+folder, n = sys.argv[1], 0
+while True:
+    path = os.path.join(folder, f"{n}.incomplete")
+    with open(path, "wb") as part:
+        part.write(b"x")
+        os.rename(path, path[: -len(".incomplete")])
+    n += 1
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+def test_a_stopped_download_leaves_no_partial_file(tmp_path: Path) -> None:
+    """The host stops a download, waits until it is stopped, reads the files
+    it has open and kills it: a file opened between the read and the kill
+    would stay. A process that opens one every few microseconds opens one
+    there nearly every time, unless it is stopped first."""
+    for attempt in range(20):
+        folder = tmp_path / str(attempt)
+        folder.mkdir()
+        proc = subprocess.Popen([sys.executable, "-I", "-c", _CHURN, str(folder)])
+        try:
+            deadline = time.monotonic() + 30
+            while len(os.listdir(folder)) < 100 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert len(os.listdir(folder)) >= 100
+            host_program._stop_download(proc, 5.0)
+            assert proc.poll() is not None
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=30)
+        assert sorted(p.name for p in folder.glob("*.incomplete")) == [], attempt
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@pytest.mark.parametrize("kept", [True, False], ids=["host-kept", "plain-run"])
+def test_ctrl_c_during_a_runs_download_stops_it(
+    tmp_path: Path, stub_python: str, kept: bool
+) -> None:
+    """The interrupt reaches the firing's thread from the run's: the
+    download is cancelled. A host that another run keeps ends it at once. A
+    plain run's end closes its host right after the cancel, which it does
+    not wait for: the host ends its download and removes its partial file
+    before it exits, which is before wfpy kills its process group."""
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        download=True,
+        host="cancel_grace_s = 60",
+        WFPY_STUB_DOWNLOAD_S=5,
+    )
+    script = tmp_path / "interrupted.py"
+    script.write_text(_INTERRUPTED)
+    done = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "out"), source, "kept" if kept else "plain"],
+        capture_output=True,
+        text=True,
+        env=_child_env(tmp_path),
+        timeout=180,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    # A file takes 5 s to download, the model about 45, and the grace is 60.
+    assert result["interrupted"] and result["after_s"] < 10, result
+    assert result["children"] and result["gone"], result
+    if kept:
+        # Ended by the cancel, while its host still ran.
+        assert result["status"] is None, result
+        assert _gone_within([result["host"]], 20), result
+    else:
+        # Ended by the host before it exited, which the close waited for.
+        assert result["status"] == 0 and result["gone_at_once"], result
+    assert _no_whole_weights(tmp_path, "org/vega")
+    # The partial file of the file in progress is gone, when the run's
+    # process has ended, with no wait.
+    assert _incomplete(tmp_path, "org/vega") == []
+
+
+_PULL = """
+import signal, sys
+from wfpy._model_host_client import ModelHost
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+cancel = ModelHost.cancel
+
+def cancel_and_tell(self, *args, **kwargs):
+    cancel(self, *args, **kwargs)
+    print("cancel written", flush=True)
+
+ModelHost.cancel = cancel_and_tell
+sys.argv = ["wfpy", "models", "pull", "vega"]
+from wfpy.cli import main
+main()
+"""
+
+
+def _line(stream: Any, starts: str, seconds: float) -> str:
+    """The first line of ``stream`` that starts with ``starts``."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not select.select([stream], [], [], max(0.0, deadline - time.monotonic()))[0]:
+            break
+        line = stream.readline()
+        if not line:
+            break
+        if line.startswith(starts):
+            return line
+    raise AssertionError(f"no line starting {starts!r} within {seconds} s")
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@pytest.mark.parametrize("stopping", [False, True])
+def test_ctrl_c_during_models_pull_stops_the_download(
+    tmp_path: Path, stub_python: str, stopping: bool
+) -> None:
+    """In the waiting thread's own wait. A Ctrl-C cancels the download. One
+    while a download past load_timeout_s is being stopped (the host stopped,
+    so that its grace of 60 s would run out) kills the host at once, and the
+    download ends with it."""
+    _publish(tmp_path, "org/vega")
+    limits = "cancel_grace_s = 60" + ("\nload_timeout_s = 3" if stopping else "")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        host=limits,
+        WFPY_STUB_DOWNLOAD_S=5,
+    )
+    script = tmp_path / "pull.py"
+    script.write_text(_PULL)
+    proc = subprocess.Popen(
+        [sys.executable, str(script)],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    host_pid = None
+    try:
+        assert proc.stdout is not None
+        _line(proc.stdout, "downloading vega", 60)
+        (host_pid,) = _children(proc.pid)
+        # The line comes before the host starts the download's process.
+        download = _children_within(host_pid, 30)
+        assert download
+        if stopping:
+            # At load_timeout_s the cancel is written, and its grace begins.
+            os.kill(host_pid, signal.SIGSTOP)
+            _line(proc.stdout, "cancel written", 30)
+        sent = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        _out, err = proc.communicate(timeout=90)
+        took = time.monotonic() - sent
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+        if host_pid is not None and _alive(host_pid):
+            os.kill(host_pid, signal.SIGKILL)
+    assert proc.returncode == 130, err[-3000:]
+    assert "interrupted: the download was stopped" in err
+    # Closing a host that does not exit would take 10 s, and the grace 60.
+    assert took < 5
+    assert _gone_within([host_pid], 10)
+    assert _gone_within(download, host_program.PARENT_POLL_S + 10)
+    assert _no_whole_weights(tmp_path, "org/vega")
+    if not stopping:
+        # The host removed the partial file of the file in progress; a host
+        # killed with its process group cannot.
+        assert _incomplete(tmp_path, "org/vega") == []
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+def test_a_download_ends_with_its_host(tmp_path: Path, stub_python: str) -> None:
+    """A host killed outright runs nothing more: wfpy ends its process
+    group, which holds its download process."""
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        download=True,
+        WFPY_STUB_DOWNLOAD_S=5,
+    )
+    seen: dict[str, Any] = {}
+
+    def kill_in_the_download(host: ModelHost) -> None:
+        def go() -> None:
+            if host.wait_for_event("downloading", 2, timeout=60):
+                seen["children"] = _children(host.pid)
+                os.kill(host.pid, signal.SIGKILL)
+
+        threading.Thread(target=go, daemon=True).start()
+
+    REGISTRY.on_start.append(kill_in_the_download)
+    try:
+        with pytest.raises(ModelHostDied):
+            _run(_flow(_illustrator("vega")), tmp_path, source)
+    finally:
+        REGISTRY.on_start.remove(kill_in_the_download)
+    assert seen.get("children"), seen
+    assert _gone_within(seen["children"], host_program.PARENT_POLL_S + 10)
+    assert _no_whole_weights(tmp_path, "org/vega")
+
+
+_KILLED = """
+import json, os, sys, threading, time
+from pathlib import Path
+from wfpy import File, Port, agent, connect, run, workflow
+from wfpy._model_host_client import REGISTRY
+
+out_dir, source, reports = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+def say_pids(host):
+    def go():
+        host.wait_for_event("downloading", reports, timeout=60)
+        # The first report comes before the host starts the download's
+        # process: wait for the process.
+        deadline = time.monotonic() + 30
+        children = []
+        while not children and time.monotonic() < deadline:
+            children = [
+                int(p)
+                for t in Path(f"/proc/{host.pid}/task").glob("*")
+                for p in (t / "children").read_text().split()
+            ]
+            time.sleep(0.01)
+        print(json.dumps({"host": host.pid, "children": children}), flush=True)
+    threading.Thread(target=go, daemon=True).start()
+
+REGISTRY.on_start.append(say_pids)
+
+@agent(prompt="a lighthouse", transport="local", model="vega", timeout_ms=600_000)
+class Still:
+    class Ports:
+        Image = Port[File](direction="out", ext=".png")
+
+@workflow(outputs={"Image": File})
+def flow():
+    s = Still()
+    connect(s.Image, "Image")
+
+run(flow, out_dir=out_dir, run_id="r", source_path=source)
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+def test_a_stop_that_lands_late_is_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SIGSTOP stops a process when it next leaves the kernel, which on a
+    loaded machine can be long after the signal: the files are read only
+    once the download is stopped. Here every stop lands 20 ms late."""
+    real_kill = os.kill
+    timers: list[threading.Timer] = []
+
+    def stop(proc: subprocess.Popen[bytes]) -> None:
+        # Only a process not reaped yet, whose pid is no other's.
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                real_kill(proc.pid, signal.SIGSTOP)
+
+    def late_stop(pid: int, sig: int) -> None:
+        if sig == signal.SIGSTOP and pid == proc.pid:
+            timers.append(threading.Timer(0.02, stop, (proc,)))
+            timers[-1].start()
+        else:
+            real_kill(pid, sig)
+
+    monkeypatch.setattr(host_program.os, "kill", late_stop)
+    left: list[str] = []
+    for attempt in range(40):
+        folder = tmp_path / str(attempt)
+        folder.mkdir()
+        proc = subprocess.Popen([sys.executable, "-I", "-c", _CHURN, str(folder)])
+        try:
+            deadline = time.monotonic() + 30
+            while len(os.listdir(folder)) < 100 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            host_program._stop_download(proc, 5.0)
+        finally:
+            for timer in timers:
+                timer.join()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=30)
+        left += [p.name for p in folder.glob("*.incomplete")]
+    assert left == []
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+def test_a_download_that_has_not_asked_to_be_continued_is_killed_without_a_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A download stopped before it has asked its host's end to continue it
+    would stay stopped if the host died then: the host kills it without a
+    stop. A process of another name has not asked."""
+    real_kill = os.kill
+    sent: list[int] = []
+
+    def kill(pid: int, sig: int) -> None:
+        sent.append(sig)
+        real_kill(pid, sig)
+
+    monkeypatch.setattr(host_program.os, "kill", kill)
+    proc = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+    try:
+        host_program._stop_download(proc, 5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert proc.returncode == -signal.SIGKILL
+    assert signal.SIGSTOP not in sent
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@pytest.mark.parametrize("reports", [1, 2], ids=["at-its-start", "once-it-runs"])
+@pytest.mark.parametrize("killed", ["wfpy", "wfpy-and-host", "while-it-stopped-the-download"])
+def test_a_download_ends_with_a_wfpy_killed_outright(
+    tmp_path: Path, stub_python: str, reports: int, killed: str
+) -> None:
+    """No one is left to end the host's process group. Killed alone, wfpy
+    leaves the host to end by itself, and the host ends its download first.
+    Killed with wfpy, the host can end nothing: the download process, which
+    watches the host as the host watches wfpy, ends within a second of it
+    and removes its partial file. At its start, the host may be gone before
+    the download process first looks; once it runs, its watch sees it go,
+    and stderr has no reader left. Killed between its SIGSTOP of the
+    download and its kill, the host leaves the download stopped, unable to
+    run its watch: the host's end continues it (PR_SET_PDEATHSIG)."""
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        download=True,
+        WFPY_STUB_DOWNLOAD_S=5,
+    )
+    script = tmp_path / "killed.py"
+    script.write_text(_KILLED)
+    proc = subprocess.Popen(
+        [sys.executable, str(script), str(tmp_path / "out"), source, str(reports)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=_child_env(tmp_path),
+    )
+    try:
+        pids = json.loads(_line(proc.stdout, "{", 60))
+        assert pids["children"], pids
+        if killed != "wfpy":
+            # Stopped first, the host cannot end its download when wfpy goes.
+            os.kill(pids["host"], signal.SIGSTOP)
+        if killed == "while-it-stopped-the-download":
+            # Where the host's _stop_download leaves it before its kill: it
+            # stops a download once the download has its name.
+            for child in pids["children"]:
+                deadline = time.monotonic() + 30
+                while not host_program._continued_at_the_hosts_end(child):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                os.kill(child, signal.SIGSTOP)
+        proc.kill()
+        proc.wait(timeout=30)
+        if killed != "wfpy":
+            os.kill(pids["host"], signal.SIGKILL)
+        # The download alone would take about 45 s more.
+        assert _gone_within([pids["host"], *pids["children"]], host_program.PARENT_POLL_S + 10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for child in pids["children"] if "pids" in locals() else ():
+            with contextlib.suppress(OSError):
+                os.kill(child, signal.SIGKILL)
+        assert proc.stdout is not None
+        proc.stdout.close()
+    assert _no_whole_weights(tmp_path, "org/vega")
+    # The download process removed its partial file before it ended.
+    assert _incomplete(tmp_path, "org/vega") == []
+
+
+# ── `wfpy models` ───────────────────────────────────────────────────────
+
+
+def _cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int:
+    from wfpy import cli
+
+    monkeypatch.setattr(sys, "argv", ["wfpy", *argv])
+    try:
+        cli.main()
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    return 0
+
+
+def test_models_list_says_each_table_and_its_file(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _publish(tmp_path, "org/vega")
+    tables = (
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+        '[models.sketch]\nengine = "fake"\n' + _folder_model(tmp_path, "local")
+    )
+    source = _project(tmp_path, stub_python, tables)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--json") == 0
+    listed = json.loads(capsys.readouterr().out)
+    names = {row["name"]: row for row in listed["models"]}
+    assert set(names) == {"vega", "sketch", "local"}
+    connectors_file = str(Path(source).parent / ".wfpy" / "connectors.toml")
+    assert names["vega"]["file"] == connectors_file and names["vega"]["download"] is False
+    assert listed["hosts"][0]["name"] == "default"
+    assert listed["hosts"][0]["python"] == stub_python
+    # vega is not in the cache: the check fails.
+    assert _cli(monkeypatch, "models", "list", "--check") == 1
+    printed = capsys.readouterr().out
+    assert "not in the cache" in printed and "a folder, loaded where it is" in printed
+    assert "the fake engine downloads nothing" in printed
+    assert _events(tmp_path, "download.files") == []
+
+
+@pytest.mark.parametrize("command", ["list", "pull"])
+def test_a_table_written_wrong_is_said_in_one_line(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """wfpy models says an invalid table as every command says an error: one
+    line, and status 1, no traceback."""
+    source = _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\ndtype = 16\n')
+    monkeypatch.chdir(Path(source).parent)
+    args = ("models", "list") if command == "list" else ("models", "pull", "vega")
+    assert _cli(monkeypatch, *args) == 1
+    captured = capsys.readouterr()
+    assert captured.err.startswith("Error: ") and "[models.vega]" in captured.err
+    assert "Traceback" not in captured.err and len(captured.err.splitlines()) == 1
+
+
+def test_models_list_check_says_whether_each_model_would_load(
+    tmp_path: Path,
+    stub_python: str,
+    bare_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """In the cache and loadable; not in the cache; in the cache and refused
+    by the check a load runs (weights that only pickle reads, which the
+    library's look into the cache finds as it finds any); or not checked,
+    since the host cannot start, or cannot run the engine."""
+    _publish(tmp_path, "org/vega")
+    # A model without safetensors, copied into the cache by hand.
+    pickled = _pipeline(_snapshot(tmp_path, "org/pickled"), unet="bin")
+    (pickled.parents[1] / "refs").mkdir()
+    (pickled.parents[1] / "refs" / "main").write_text(COMMIT)
+    tables = (
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+        '[models.nobody]\nmodel = "org/absent"\n'
+        '[models.pickled]\nmodel = "org/pickled"\nvariant = "fp16"\n'
+        '[models.bare]\nmodel = "org/vega"\nhost = "bare"\n'
+        '[models.lost]\nmodel = "org/vega"\nhost = "lost"\n'
+    )
+    hosts = (
+        f"[hosts.bare]\npython = {json.dumps(bare_python)}\n"
+        f"[hosts.lost]\npython = {json.dumps(str(tmp_path / 'no-such-python'))}\n"
+    )
+    source = _project(tmp_path, stub_python, tables, host=hosts)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+    rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["models"]}
+    assert {name: (row["state"], row["ready"]) for name, row in rows.items()} == {
+        "vega": ("ready", True),
+        "nobody": ("not-cached", False),
+        "pickled": ("refused", False),
+        "bare": ("no-engine", False),
+        "lost": ("no-host", False),
+    }
+    assert _cli(monkeypatch, "models", "list", "--check") == 1
+    said = capsys.readouterr().out
+    assert "in the cache, and refused: org/pickled: the weights of unet " in said
+    assert "not checked: its host cannot run the diffusers engine: host 'bare'" in said
+    assert "not checked: its host cannot start: model host 'lost' cannot start" in said
+    assert "not in the cache: Cannot find an appropriate cached snapshot" in said
+    # Only models that would load: the check passes.
+    _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n')
+    assert _cli(monkeypatch, "models", "list", "--check") == 0
+    assert "in the cache\n" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+def test_ctrl_c_during_models_list_check_ends_quietly(tmp_path: Path, stub_python: str) -> None:
+    """As a Ctrl-C during a pull: exit status 130, a line, no traceback."""
+    _publish(tmp_path, "org/vega")
+    # A host that is slow to start: the Ctrl-C comes while wfpy waits for it.
+    slow = tmp_path / "slow-python"
+    slow.write_text(f'#!/bin/sh\nsleep 5\nexec {stub_python} "$@"\n')
+    slow.chmod(0o755)
+    source = _project(tmp_path, str(slow), '[models.vega]\nmodel = "org/vega"\n')
+    # Python keeps a SIGINT that its parent ignores (a job a script put in
+    # the background) ignored: the Ctrl-C of a terminal is the default.
+    cli = (
+        "import signal; signal.signal(signal.SIGINT, signal.default_int_handler); "
+        "from wfpy.cli import main; main()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", cli, "models", "list", "--check"],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    try:
+        host = _children_within(proc.pid, 30)
+        assert host, "the host did not start"
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert proc.returncode == 130, (out[-3000:], err[-3000:])
+    assert err.strip() == "interrupted: the check was stopped"
+    assert _gone_within(host, 20)
+
+
+def test_models_pull_downloads_once(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    )
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    printed = capsys.readouterr().out
+    cache = tmp_path / "hf" / "hub"
+    assert (
+        f"downloading vega (org/vega) into the Hugging Face cache of host 'default' ({cache})"
+        in printed
+    )
+    assert re.search(r"vega: pulled: \d+ files, [\d,]+ MB, in ", printed)
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    assert "vega: in the cache already" in capsys.readouterr().out
+    assert len(_events(tmp_path, "download.files")) == 1
+    assert _cli(monkeypatch, "models", "list", "--check") == 0
+    assert "in the cache" in capsys.readouterr().out
+
+
+def test_models_pull_of_a_folder_is_refused(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path, "local"))
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "local") == 1
+    assert "which a run loads where it is: a folder is not pulled" in capsys.readouterr().err
+
+
+# ── Video, options, inputs ──────────────────────────────────────────────
+
+
+def test_video_on_the_diffusers_engine_comes_later(tmp_path: Path, stub_python: str) -> None:
+    @agent(prompt="waves", transport="local", model="m")
+    class Clip:
+        class Ports:
+            Video = Port[File](direction="out", ext=".gif")
+
+    @workflow(outputs={"Video": File})
+    def flow() -> None:
+        c = Clip()
+        connect(c.Video, "Video")
+
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    with pytest.raises(ModelHostError) as err:
+        _run(flow, tmp_path, source)
+    assert err.value.code == "unsupported-pipeline"
+    assert "video on it comes in a later version" in str(err.value)
+
+
+def test_a_size_the_pipeline_cannot_make_is_bad_options_in_a_run(
+    tmp_path: Path, stub_python: str
+) -> None:
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator(options={"size": "100x60"})), tmp_path, source)
+    assert err.value.code == "bad-options"
+    assert str(err.value) == (
+        "i: model 'm' on host 'default': StableDiffusionXLPipeline makes images whose sides "
+        "are multiples of 8, and size = 100x60 is not: give 96x56 or 104x64"
+    )
+    assert not list((tmp_path / "out").rglob("*.png"))
+
+
+def test_an_input_that_is_not_an_image_is_bad_input(tmp_path: Path, stub_python: str) -> None:
+    @agent(prompt="dusk", transport="local", model="m")
+    class Restyle:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Image = Port[File](direction="out", ext=".png")
+
+    @workflow(inputs={"Reference": File}, outputs={"Image": File})
+    def flow() -> None:
+        r = Restyle()
+        connect("Reference", r.Reference)
+        connect(r.Image, "Image")
+
+    picture = tmp_path / "street.png"
+    picture.write_bytes(b"\x00 not an image")
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    with pytest.raises(ModelHostError) as err:
+        _run(flow, tmp_path, source, {"Reference": str(picture)})
+    assert err.value.code == "bad-input" and "the reference image" in str(err.value)
+
+
+# ── Each error code, as a run says it ───────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "code", [c for c in host_program.ERROR_CODES if c not in ("cancelled", "not-cached")]
+)
+@pytest.mark.parametrize("at", ["load", "generate"])
+def test_each_error_code_names_the_agent_the_model_and_the_host(
+    tmp_path: Path, code: str, at: str
+) -> None:
+    source = _plain_project(
+        tmp_path, f'[models.m]\nengine = "fake"\nfail = "{code}"\nfail_at = "{at}"\n'
+    )
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    assert err.value.code == code
+    assert str(err.value).startswith("i: model 'm' on host 'default': ")
+
+
+def test_not_cached_names_the_three_ways_to_allow_the_download(tmp_path: Path) -> None:
+    source = _plain_project(
+        tmp_path, '[models.m]\nengine = "fake"\nfail = "not-cached"\nfail_at = "load"\n'
+    )
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator()), tmp_path, source)
+    lines = str(err.value).splitlines()
+    assert err.value.code == "not-cached"
+    assert lines[0].startswith("i: model 'm' (m) is not in the Hugging Face cache")
+    assert lines[1].split() == ["Download", "it", "once:", "wfpy", "models", "pull", "m"]
+    assert lines[2].split()[:6] == ["Or", "let", "this", "run", "download", "it:"]
+    assert lines[2].endswith(f"{Path(source).name} --allow-model-download")
+    # The user's file, the one that can allow it.
+    config = Path(os.environ["XDG_CONFIG_HOME"]) / "wfpy" / "connectors.toml"
+    try:
+        shown = str(Path("~") / config.relative_to(Path.home()))
+    except ValueError:
+        shown = str(config)
+    assert lines[3].split()[-7:] == ["download", "=", "true", "in", "[models.m]", "of", shown]
+    assert lines[4].startswith("The host looked: ")
+
+
+def _plain_project(tmp_path: Path, toml: str) -> str:
+    root = tmp_path / "project"
+    (root / ".wfpy").mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    (root / ".wfpy" / "connectors.toml").write_text(toml)
+    source = root / "flow.py"
+    source.write_text("# the run's source\n")
+    return str(source)
+
+
+# ── The tables ──────────────────────────────────────────────────────────
+
+
+def _tables(tmp_path: Path, text: str) -> tuple[Path, Path]:
+    user_file, ws_file = tmp_path / "user.toml", tmp_path / "ws.toml"
+    user_file.write_text("")
+    ws_file.write_text(text)
+    return user_file, ws_file
+
+
+def test_the_keys_of_the_diffusers_engine_are_read(tmp_path: Path) -> None:
+    from wfpy import connectors
+
+    user, ws = _tables(
+        tmp_path,
+        "[hosts.gpu]\nthreads = 4\nmemory_mb = 20000\nheadroom_mb = 0\n"
+        "load_timeout_s = 60\ncancel_grace_s = 5\nwait_timeout_s = 600\n"
+        '[models.m]\nmodel = "org/m"\nhost = "gpu"\nvae_tiling = true\n'
+        'token_env = "MY_HF_TOKEN"\n',
+    )
+    # download counts in the user's file; token_env in either.
+    user.write_text("[models.m]\ndownload = true\n")
+    host = connectors.load_hosts(user=user, workspace=ws)["gpu"]
+    assert (host.threads, host.memory_mb, host.headroom_mb) == (4, 20000, 0.0)
+    assert host.origin == str(ws)
+    # The file of each limit, for the message of a wait past it.
+    assert dict(host.limits_where) == {
+        key: str(ws) for key in ("load_timeout_s", "cancel_grace_s", "wait_timeout_s")
+    }
+    model = connectors.load_models(user=user, workspace=ws)["m"]
+    assert (model.vae_tiling, model.download, model.token_env) == (True, True, "MY_HF_TOKEN")
+    assert model.origin == f"{user}, {ws}"
+    default = connectors.HostTable(name="default")
+    assert (default.threads, default.memory_mb, default.headroom_mb) == (None, None, 2048.0)
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        ("[hosts.gpu]\nthreads = 0\n", "threads must be greater than 0"),
+        ('[hosts.gpu]\nthreads = "4"\n', "threads"),
+        ("[hosts.gpu]\nmemory_mb = 0\n", "memory_mb must be greater than 0"),
+        ("[hosts.gpu]\nheadroom_mb = -1\n", "headroom_mb must be 0 or more"),
+        ('[models.m]\nvae_tiling = "yes"\n', "vae_tiling"),
+        ('[models.m]\ndownload = "yes"\n', "download"),
+        ('[models.m]\ntoken_env = "hf_abc def"\n', "token_env names the environment variable"),
+        ('[models.m]\nengine = "fake"\ndownload = true\n', "the fake engine downloads nothing"),
+        ('[models.m]\nengine = "fake"\ntoken_env = "T"\n', "the fake engine downloads nothing"),
+    ],
+)
+def test_a_wrong_value_of_those_keys_is_refused(tmp_path: Path, text: str, said: str) -> None:
+    from wfpy import connectors
+
+    user, ws = _tables(tmp_path, text)
+    with pytest.raises(ValueError, match=re.escape(said)) as err:
+        connectors.load_hosts(user=user, workspace=ws)
+        connectors.load_models(user=user, workspace=ws)
+    assert str(ws) in str(err.value)
+
+
+def test_a_project_may_not_allow_itself_a_download(tmp_path: Path) -> None:
+    """download is the permission of whoever owns the machine: a workspace's
+    file that gives it is refused, with the three ways that are theirs."""
+    from wfpy import connectors
+
+    user, ws = _tables(tmp_path, '[models.vega]\nmodel = "org/vega"\ndownload = true\n')
+    with pytest.raises(ValueError) as err:
+        connectors.load_models(user=user, workspace=ws)
+    message = str(err.value)
+    assert message.startswith(f"{ws}: [models.vega]: download = true is read from the user's ")
+    assert f"connectors file only ({user}), since a project may not allow itself a download" in (
+        message
+    )
+    assert "download = true in [models.vega] of the user's connectors file" in message
+    assert "wfpy run --allow-model-download" in message
+    assert "wfpy models pull vega" in message
+    # The same key in the user's file, under the workspace's table, counts.
+    user.write_text("[models.vega]\ndownload = true\n")
+    ws.write_text('[models.vega]\nmodel = "org/vega"\n')
+    assert connectors.load_models(user=user, workspace=ws)["vega"].download is True
+
+
+def test_a_project_may_deny_itself_a_download(tmp_path: Path) -> None:
+    """download = false in a workspace's file restricts the project, and wins
+    over the user's true, as a workspace's value does for every key."""
+    from wfpy import connectors
+
+    user, ws = _tables(tmp_path, '[models.vega]\nmodel = "org/vega"\ndownload = false\n')
+    assert connectors.load_models(user=user, workspace=ws)["vega"].download is False
+    user.write_text("[models.vega]\ndownload = true\n")
+    assert connectors.load_models(user=user, workspace=ws)["vega"].download is False
+
+
+def _checkout(tmp_path: Path) -> Path:
+    """A project with a workspace file, and a workflow in it."""
+    root = tmp_path / "checkout"
+    (root / ".wfpy").mkdir(parents=True)
+    (root / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    (root / ".wfpy" / "connectors.toml").write_text('[models.vega]\nmodel = "org/vega"\n')
+    (root / "flow.py").write_text("")
+    return root
+
+
+@pytest.mark.parametrize("how", ["inside", "linked"])
+def test_a_user_file_inside_the_project_allows_no_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """A user's connectors file that is the project's (its folder inside the
+    checkout, or a link to a file there) would let a project allow itself a
+    download: its download = true is refused, saying why."""
+    from wfpy import connectors
+
+    root = _checkout(tmp_path)
+    if how == "inside":
+        config = root / "config"
+        (config / "wfpy").mkdir(parents=True)
+        (config / "wfpy" / "connectors.toml").write_text("[models.vega]\ndownload = true\n")
+    else:
+        (root / "user.toml").write_text("[models.vega]\ndownload = true\n")
+        config = tmp_path / "linked"
+        (config / "wfpy").mkdir(parents=True)
+        (config / "wfpy" / "connectors.toml").symlink_to(root / "user.toml")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    with pytest.raises(ValueError) as err:
+        connectors.load_models(root / "flow.py")
+    message = str(err.value)
+    assert message.startswith(f"{config / 'wfpy' / 'connectors.toml'}: [models.vega]: the user's ")
+    assert f"connectors file is inside the project at {root}, where a project's own file" in (
+        message
+    )
+    assert "download = true does not count" in message
+    assert "wfpy run --allow-model-download" in message
+    # The same file outside the project counts.
+    outside = tmp_path / "outside"
+    (outside / "wfpy").mkdir(parents=True)
+    (outside / "wfpy" / "connectors.toml").write_text("[models.vega]\ndownload = true\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(outside))
+    assert connectors.load_models(root / "flow.py")["vega"].download is True
+
+
+def test_a_relative_xdg_config_home_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The XDG specification ignores a relative XDG_CONFIG_HOME: it would name
+    a folder of wherever wfpy runs, a project's included."""
+    from wfpy import connectors
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "config")
+    assert connectors.user_file() == tmp_path / "home" / ".config" / "wfpy" / "connectors.toml"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    assert connectors.user_file() == tmp_path / "xdg" / "wfpy" / "connectors.toml"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "said"),
+    [
+        ("threads", 0, "threads is a count of 1 or more"),
+        ("memory_mb", 0, "memoryMb is a number of 1 or more"),
+        ("headroom_mb", -1, "headroomMb is a number of 0 or more"),
+    ],
+)
+def test_the_hello_checks_the_host_settings(field: str, value: Any, said: str) -> None:
+    spec = HostSpec(name=f"bad-{field}", python=sys.executable, **{field: value})
+    REGISTRY.run_started()
+    try:
+        with pytest.raises(Exception, match=said):
+            REGISTRY.host_for(spec)
+    finally:
+        REGISTRY.run_finished()

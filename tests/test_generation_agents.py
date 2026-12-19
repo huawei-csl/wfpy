@@ -743,10 +743,13 @@ def test_a_host_that_does_not_stop_is_killed_after_the_grace(tmp_path: Path) -> 
     )
     flow = _flow(_illustrator(model="stuck", timeout_ms=300))
     count = len(_STARTED)
-    with pytest.raises(ModelHostTimeout, match="the host was stopped"):
+    with pytest.raises(ModelHostTimeout, match="the host was stopped") as err:
         _run(flow, tmp_path, source)
     (host,) = _started_since(count)
     assert host._proc.returncode not in (0, None)
+    # The limit, its host and the file that set it.
+    connectors = Path(source).parent / ".wfpy" / "connectors.toml"
+    assert f"cancel_grace_s = 0.5 s of host 'default', set in {connectors}" in str(err.value)
 
 
 # ── A host that dies ────────────────────────────────────────────────────
@@ -1572,14 +1575,6 @@ def test_a_conversing_connector_file_is_read_as_before(tmp_path: Path) -> None:
     assert "vega" not in found and "default" not in found
 
 
-def test_a_hub_model_needs_the_diffusers_engine_this_version_lacks(tmp_path: Path) -> None:
-    flow = _flow(_illustrator(model="segmind/Segmind-Vega"))
-    with pytest.raises(Exception) as err:
-        _run(flow, tmp_path, _project(tmp_path))
-    assert getattr(err.value, "code", None) == "engine-missing"
-    assert "model 'segmind/Segmind-Vega' on host 'default'" in str(err.value)
-
-
 # ── Review: what a firing sends, and what it leaves ─────────────────────
 
 
@@ -1653,28 +1648,6 @@ def test_the_fake_engine_has_a_pixel_cap(tmp_path: Path) -> None:
 
 
 # ── Review: the tables ──────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    ("toml", "key"),
-    [
-        ("[hosts.gpu]\nthreads = 4\n", "threads"),
-        ("[hosts.gpu]\nmemory_mb = 4096\n", "memory_mb"),
-        ("[hosts.gpu]\nheadroom_mb = 1024\n", "headroom_mb"),
-        ("[models.m]\nvae_tiling = true\n", "vae_tiling"),
-        ("[models.m]\ndownload = true\n", "download"),
-        ('[models.m]\ntoken_env = "HF_TOKEN"\n', "token_env"),
-    ],
-)
-def test_a_key_of_the_diffusers_engine_is_refused_until_it_acts(
-    tmp_path: Path, toml: str, key: str
-) -> None:
-    from wfpy import connectors
-
-    user_file, ws_file = _tables(tmp_path, toml, "")
-    with pytest.raises(ValueError, match=f"{key} comes with the diffusers engine"):
-        connectors.load_hosts(user=user_file, workspace=ws_file)
-        connectors.load_models(user=user_file, workspace=ws_file)
 
 
 def test_a_relative_host_python_is_the_projects_and_refused_in_the_users_file(
@@ -1956,7 +1929,11 @@ def test_the_wait_for_a_model_is_bounded_by_wait_timeout_s(tmp_path: Path) -> No
         )
         assert second, "the wait for the model was not bounded"
         assert isinstance(second[0], ModelHostTimeout)
-        assert "waited longer than wait_timeout_s = 0.5 s" in str(second[0])
+        # A host built in code: no file, and not wfpy's default.
+        assert (
+            "waited longer than wait_timeout_s = 0.5 s of host 'wait-bound', for the model "
+            "and the device"
+        ) in str(second[0])
         assert host.alive()  # the waiting call was cancelled, the host lives
         host.cancel(first)
         with pytest.raises(ModelHostError, match="cancelled"):
@@ -2053,7 +2030,8 @@ def test_a_write_to_a_host_that_reads_nothing_has_a_deadline() -> None:
     # The settings that made the limit, and the figure rounded.
     assert str(done[0]) == (
         "model host 'frozen-write' did not read a request in 2.0 s (the time left of "
-        "timeout_ms = 1000 and cancel_grace_s = 1 s); the host was stopped"
+        "timeout_ms = 1000 and cancel_grace_s = 1 s of host 'frozen-write'); the host was "
+        "stopped"
     )
 
 

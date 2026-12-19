@@ -42,6 +42,19 @@ Changelog = "https://github.com/huawei-csl/wfpy/releases"
 # below its next major release: 1.0 removed an API the transport called, and an
 # open-ended pin handed that to every fresh install.
 agent = ["httpx>=0.27", "mcp>=1.9", "agent-client-protocol>=1.0,<2"]
+# `local` is the diffusers engine of a model host on wfpy's own interpreter
+# (docs/proposals/generation-agents.md, Installing). PyTorch is not in it: its
+# build depends on the GPU, and comes from pytorch.org's index. The bounds are
+# the versions the engine is tested with. diffusers, transformers, accelerate
+# and Pillow need Python 3.11, so on 3.10 the extra installs nothing, and a host
+# names an interpreter of 3.11 or newer in `[hosts.<name>] python`.
+local = [
+    "diffusers>=0.43; python_version >= '3.11'",
+    "transformers>=5.27; python_version >= '3.11'",
+    "accelerate>=1.16; python_version >= '3.11'",
+    "safetensors>=0.8; python_version >= '3.11'",
+    "Pillow>=13.0; python_version >= '3.11'",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
