@@ -1,0 +1,1987 @@
+# Proposal: generation models as agents
+
+**Status:** accepted. Pull request 1 (the common surface and the local
+transport on the fake engine) is built; the others are not. A prototype of the
+local transport ran inside the wfpy process and was measured on 2026-12-18.
+Its findings are quoted where they decide something.
+**Affects:** wfpy (the `@agent` decorator, the agent step, two new transports,
+a model host program, `connectors.toml`, a `wfpy models` command, the graph
+export, the rewrite engine, the sidecar, two extras); dialogram and wfpy-ide (a
+field set per transport, which they read from the sidecar).
+**Release:** 1.5.0. The pull requests are listed at the end.
+
+People now ask wfpy to run workflows that make pictures as well as text. An
+agent writes a description, a model draws it, a critic agent looks at the
+picture and sends it back, and the picture becomes the first frame of a short
+video. In each of these workflows the model that draws is one actor among
+agents, tools and checks. The run around it must resume after a failure, as
+any wfpy run does.
+
+The runtime already handles the actor side of this. A firing takes its tokens
+atomically. A `File` token is the path of a file in the run folder. The journal
+records every firing, and a resume replays it. An agent also keeps something
+across its firings: a stateful HTTP agent keeps its chat history
+(`RuntimeActor.chat_history`), and an ACP or CLI agent keeps a session id
+(`RuntimeActor.agent_cli_session_ids`).
+
+However, nothing in wfpy runs a generation model as a node:
+
+- **Every agent transport is text in and text out.** The HTTP transport reads
+  the text of a chat answer and drops anything else (`_invoke_runtime.
+  _invoke_agent`, the HTTP path). The ACP client keeps the text chunks of the
+  agent's messages (`acp_client.py`). The CLI transports read stdout. No
+  transport returns bytes.
+- **An image becomes a token only as a path that an agent wrote.** The Plotter
+  template (`templates/agent/plotter.py`) has an ACP agent with native tools
+  write a PNG and answer with its path, which `_agent_io_runtime.
+  _materialize_agent_file_outputs` copies. A language model, its turn and its
+  cost come before every image.
+- **A task or a tool that runs a model loads it at every firing.** The second
+  study (section 4.2) measured this on this project's GPU machine. A new
+  process per image took 15.5 to 16.2 s per image, against 3.8 s per image with
+  the model kept loaded. Five images took 79.4 s against 26.0 s.
+- **A model kept in a task's state becomes state the runtime saves.** After
+  each firing, the journal and the checkpoint encode every task field of the
+  actor (`_checkpoint_runtime.actor_state`). An object that is not a plain
+  value is encoded with `pickle` (`_checkpoint_runtime._encode_object`). A
+  pipeline holding 3.3 GB of weights in a field would be pickled into the
+  journal at every firing. Where pickling fails, the firing would be marked
+  `notReplayable` instead (`Journal.record`). This is inferred from the code;
+  it was not run.
+- **No process outlives a firing.** The ACP transport starts its agent process
+  at each firing and stops it when the firing ends (`acp_client.
+  invoke_opencode_acp`: `await client.start()` at line 1040, `await
+  client.stop()` in a `finally` at line 1090). It carries the session over to
+  the next process through `session/load`. MCP connections are opened and
+  closed per call (`_mcp_client.close_all_mcp_clients`, whose docstring says
+  so). A loaded model would be the first thing wfpy keeps alive between
+  firings.
+- **No setting says where a model runs.** wfpy has no setting for which Python
+  and which PyTorch build load a model, which GPU it uses, how much memory it
+  may take, or whether a run may download it.
+
+We propose to make a generation model an agent, reached through a transport of
+`@agent`. In particular, we propose:
+
+- one surface for every generation agent: the decorator's arguments, the prompt
+  as a template, the options, the inputs and outputs, the seeds, and what a
+  failed validator does (The common surface);
+- `transport="local"`: a model that wfpy loads with diffusers and keeps for the
+  run, in a model host process that wfpy starts (The local transport);
+- `transport="http-media"`: an image or video server, or a hosted API, reached
+  over the OpenAI-shaped media endpoints (The HTTP media transport);
+- video on both transports (Video);
+- what the journal, the checkpoint, the graph export, the IDE, the logs, the
+  skills and the examples see (What the rest of the system sees);
+- the pull requests of 1.5.0 in order, and what 1.5.0 does not do.
+
+## What was decided before this proposal
+
+The maintainer took five decisions. This proposal designs for them and does
+not reopen them.
+
+1. **A generation model is an agent**, reached through a transport of `@agent`.
+   It is not a new node kind, a task or a tool. The agent is the actor that
+   owns the model across firings, and a model kept in memory makes the
+   workflow faster (measured above).
+2. **1.5.0 covers three things:** local image models, image servers and hosted
+   APIs over HTTP, and video models.
+3. **A local model runs in a model host process from the first release.** wfpy
+   starts the host at the first firing that needs it and keeps it for the run.
+   The reason is measured: inside the wfpy process, one busy Python thread
+   slowed a 2 s generation to 145 s (second study, section 4.3).
+4. **A run downloads a model only when allowed.** If a model is not in the
+   local cache, the run fails with a message that names what allows the
+   download.
+5. **Binary `File` inputs are passed to any agent by path**, not read into the
+   payload as text. That change is built separately and changes
+   `_agent_staging_runtime._build_file_input_meta`; whether a file is binary
+   is decided by `_agent_staging_runtime._binary_media_type`, from the file's
+   first bytes and its size. This proposal assumes its result: a binary input appears in the payload's `fileInputs` as `{"path",
+   "sizeBytes", "binary": true, "mediaType", "note"}`, without `content`.
+
+The record of decision 3 says the host is kept "like ACP's agent process", and
+the second study says the same ("the way the ACP transport starts an agent
+process and keeps it", its summary and section 3). The code does not do that
+(the last item of the list above). The decision can still be built as made.
+The only difference is that the host's lifecycle is new code (Lifecycle,
+below), not a reuse of the ACP transport.
+
+Two studies were written for this release on 2026-12-18. Neither is in the
+repository.
+
+- **The first study (media generation)** recommended a `@generate` decorator
+  over `@task` and rejected a generation transport on `@agent`. Decision 1
+  withdraws that rejection. Its analysis of remote APIs is used below, where
+  still current.
+- **The second study (a small local image model)** measured
+  `segmind/Segmind-Vega` on a Quadro GV100 and built the prototype quoted
+  here.
+
+## What exists
+
+### An agent today
+
+An agent is a class under `@agent`. Each firing sends one request and parses
+one reply. The step is `runner._step_agent`:
+
+1. It takes one token per input port (`_dequeue_agent_inputs`).
+2. It builds a JSON payload: `instance`, `parameters`, `inputs`, `fileInputs`,
+   the context view and the output ports.
+3. It calls `_invoke_runtime._invoke_agent`.
+4. It parses the reply as `{"outputs": {port: value}}`
+   (`_parse_agent_outputs`).
+5. It writes the `File` outputs (`_materialize_agent_file_outputs`).
+6. It runs the agent's validators and the port validators.
+7. It puts one token on each output port.
+
+`_invoke_agent` returns `(response_text, firing_messages, error, debug_meta)`.
+`tests/conftest.py` and the runner tests depend on that shape.
+
+| transport | reached through | kept across firings | sends | reads back |
+| --- | --- | --- | --- | --- |
+| `http` | a POST to a chat endpoint (`_invoke_agent`'s HTTP path, with `httpx` from the `agent` extra) | the chat history of a stateful agent | the payload as the user's text | the text of the answer |
+| `acp` | an agent process over stdio, started from a connector (`connectors.py`) at each firing | the session id; the process is stopped at the end of each firing | one text block | text chunks |
+| `opencode-cli`, `claude-cli`, `codex-cli` | one command per firing (`_agent_cli_runtime.py`) | a CLI session id | the prompt as text | stdout |
+| `mock` | nothing (`_mock_agent_runtime.invoke_mock_agent`) | nothing | nothing | `mock_outputs`, or a value made from each port's type |
+
+Three facts about this code make a generation transport cheap to add:
+
+- **The `mock` transport already never converses.** `_invoke_agent` returns its
+  4-tuple before any provider or key is resolved (`_invoke_runtime.
+  _invoke_agent`, the first branch). A generation transport takes the same
+  early return.
+- **An agent already returns a file as a path.** If a value is the path of an
+  existing file, it is copied byte for byte to
+  `{actor}__{port}__{fire_count}{ext}` (`_materialize_agent_file_outputs`,
+  `shutil.copy2`). The provenance stamp skips a file that does not decode as
+  text. The prototype's PNG outputs passed through it unchanged.
+- **Some fields already belong to one transport.** `mock_outputs` is read by
+  the mock alone, `connector` and `mode` by ACP alone, `cli_tools_mode` by the
+  CLI transports, and `provider` and `endpoint` by HTTP. `AgentSpec`
+  (`core.py`) has 33 fields; a mock firing depends on four of them.
+
+### What the servers and ComfyUI do well
+
+Many programs keep an image model loaded and serve it. Each does something
+wfpy should not redo:
+
+- **They keep a model across runs.** stable-diffusion.cpp's `sd-server`
+  releases its weights after `--weight-residency-ttl` seconds of idleness; the
+  default is `-1`, which means never (its server README, read 2026-12-18).
+  Ollama keeps a model "in memory for 5 minutes" after the last request by
+  default (https://docs.ollama.com/faq, read for the second study and not
+  checked again). A wfpy run that starts after another one finds the model
+  already loaded.
+- **They serve several clients and queue their jobs.** `sd-server`'s own
+  asynchronous API answers with a job id, a queue position and a progress
+  object, holds up to 64 pending jobs by default, and refuses more with HTTP
+  429. vLLM-Omni and SGLang queue video jobs behind a scheduler (sources in The
+  HTTP media transport).
+- **They accept one request shape.** LocalAI, vLLM-Omni, `sd-server` and SGLang
+  each serve `POST /v1/images/generations` in the shape of OpenAI's Images API.
+  vLLM-Omni and SGLang also serve one job shape for video, `POST /v1/videos`
+  (sources in The HTTP media transport). A client written once reaches all of
+  them, with the differences listed in The image request.
+
+ComfyUI makes the pipeline itself the graph:
+
+- a checkpoint loader puts MODEL, CLIP and VAE values on edges;
+- a text encoder turns CLIP and text into CONDITIONING;
+- a sampler takes MODEL, CONDITIONING and a LATENT;
+- a decoder turns the LATENT into an image.
+
+That design gives three real benefits:
+
+- **Recombination without code.** Another VAE, two LoRAs at chosen strengths, a
+  ControlNet with its control image, or a second sampler for a high-resolution
+  pass is each a node and a wire.
+- **Intermediate values.** A latent can go to a second sampler without a decode
+  and an encode, and conditionings can be mixed.
+- **Caching per node, and models kept in memory.** ComfyUI re-runs only the
+  nodes whose inputs changed. It keeps models in GPU memory between prompts by
+  default ("smart memory") and frees them on `/free`
+  (https://docs.comfy.org/development/comfyui-server/startup-flags and
+  https://docs.comfy.org/development/comfyui-server/comms_routes, read for the
+  second study). Its routes "exist to serve the ComfyUI web UI", with "No
+  compatibility guarantee across releases".
+
+ComfyUI is the better tool for exploring one image's pipeline by hand. wfpy's
+place is the workflow in which the model is one actor among agents, tools and
+checks, and which must be able to resume.
+
+### Why the model does not go on an edge
+
+A wfpy token is data. Three mechanisms depend on that:
+
+- **The journal encodes every token a firing took and put** (`Journal.record`,
+  `_journal_runtime.py`). A replay decodes the tokens that were put and
+  enqueues them without running the actor (`Journal.replay_firing`).
+- **The checkpoint encodes every queue when a run fails**
+  (`_checkpoint_runtime.py`). `--resume-from` puts the tokens back into a newly
+  built plan, possibly in another process on another day.
+- **A child workflow started as `wfpy run`** (the advanced examples) receives
+  its inputs in another process.
+
+A MODEL value is a handle to GPU memory:
+
+- **Encoded,** it is either gigabytes of pickled tensors per token
+  (`_checkpoint_runtime._encode_object` falls back to `pickle.dumps`), or a
+  firing the journal cannot replay.
+- **Decoded in another process,** it is either a copy loaded again or nothing.
+- **Sent to two consumers,** one handle is one pipeline called by two workers
+  at once, and a diffusers pipeline fails then. Two threads calling one loaded
+  Vega pipeline both raised `IndexError: index 9 is out of bounds for dimension
+  0 with size 9` (second study, section 4.3). The diffusers server guide warns
+  of this: "The scheduler, in particular, is not thread-safe"
+  (https://huggingface.co/docs/diffusers/main/en/using-diffusers/create_a_server,
+  read for the second study).
+
+Hence the model belongs to an actor, as decision 1 says, and the tokens stay
+data: prompts, reference images, and the files the model writes.
+
+## The common surface
+
+Every generation agent is declared and fires the same way, on either
+transport. The transports differ only in where the model is and which options
+it takes.
+
+### The decorator
+
+A generation agent is an `@agent` whose `transport` is `local` or `http-media`.
+Its kind, image or video, comes from its output ports. Either all of them have
+an image extension, or all of them have a video extension, or the decorator
+refuses the class.
+
+```python
+@agent(
+    prompt="{in.Subject}, watercolor illustration",
+    transport="local",
+    model="vega",                       # a [models.vega] table, a hub id or a folder
+    options={"size": "1024x1024", "steps": 25, "guidance": 9.0,
+             "negative_prompt": "blurry, low quality", "seed": 1},
+)
+class Illustrate:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+```
+
+One argument is new: `options` (see The options). Each of the 33 fields of
+`AgentSpec` is used, forced, ignored or refused:
+
+| fields | on a generation agent | how it is said |
+| --- | --- | --- |
+| `prompt`, `use_prompt` | the prompt template; with `use_prompt=False` the template is dropped and the prompt is the text inputs | |
+| `model` | required: what to load, or what to ask a server for | `TypeError` when the class is made, if missing |
+| `timeout_ms` | the limit on one generation (see Timeouts and cancel) | |
+| `fireable_without_input` | as for any agent | |
+| `output_validators` of kind `cmd` | run on the file; a failure fires again with a new seed | |
+| `transport` | `local` or `http-media` | |
+| `provider`, `endpoint` | `http-media`: which server (see Endpoint, key and model) | refused on `local` |
+| `stateful` | forced to `False`: a model keeps no conversation | the export shows `stateful=false` |
+| `use_skill`, `use_skill_hooks`, `context_budget`, `truncation_strategy`, `lsp_language_id`, `lsp_severity_threshold`, `lsp_max_repair_attempts` | ignored: each acts only through a history, a skill or an LSP, and a generation agent has none of these | nothing: the export writes them, and an IDE writes them back |
+| `claude_agent`, `use_claude_agent`, `skill`, `ask_user`, `ask_permissions`, `mcp_servers`, `mcp_server_configs`, `lsp_servers`, `lsp_command`, `lsp_args`, `lsp_extra_flags`, `output_validators` of kind `lsp`, `connector`, `mode`, `cli_tools_mode`, `variant` (`reasoningEffort`), `mock_outputs` | refused when given a value other than its default | `TypeError` when the class is made |
+
+The refusal is one message. It names every refused argument and the reason,
+in the manner of the refusal of `fireable_without_input=0` in `core.agent`:
+
+```
+Illustrate: transport='local' runs a generation model, which takes no
+conversation and no tools: remove skill= and mcp_servers=.
+```
+
+What separates ignored from refused is what a reader of the file would
+believe:
+
+- `skill=` or an MCP server says that the model uses them, and it would not, so
+  they are refused.
+- A context budget left at a value the IDE wrote back tells a reader nothing
+  they would act on, so it is ignored.
+
+Only generation agents are checked. An agent on another transport is made as
+today, except that `options=` is refused on it, since no other transport reads
+it.
+
+The default of `timeout_ms` becomes `None` in the decorator's signature. When
+the class is made, `None` is replaced by the transport's default:
+
+| agent | default `timeout_ms` |
+| --- | --- |
+| conversing transports | 120,000 ms (unchanged) |
+| image agent | 600,000 ms |
+| video agent | 3,600,000 ms |
+
+`AgentSpec.timeout_ms` stays an integer, and the export writes the value in
+force. For an agent on a conversing transport, nothing changes: the same
+`AgentSpec`, and the same export, byte for byte, of every example (compared
+against the parent commit) and of an agent on each of the six transports
+(`tests/test_generation_agents.py`). The rewrite engine reads the source, not
+the `AgentSpec`, so its round trip does not see the default.
+
+### The prompt is a template
+
+An LLM agent receives its inputs in the payload and its prompt as an
+instruction. A generation model takes one string. The prompt of a generation
+agent is therefore a template. Its placeholders are those of a tool's
+arguments (`_step_external_runtime._substitute_tool_placeholders`, whose
+`_PLACEHOLDER_RE` is `\{(in|out|param)(?:\.(\w+))?\}`):
+
+- `{in.Port}` is the text of the input port `Port`.
+- `{in}` is the text of the only text input. It is refused when there are
+  several text inputs.
+- `{param.name}` is the agent's parameter `name`: an annotated field with no
+  default, which the payload already carries under `parameters`.
+- `{out.Port}` is refused: a model writes its outputs and does not read their
+  paths.
+
+A brace group whose head is `in`, `param` or `out`, in any case and with
+spaces around it, followed by a dot or by the closing brace, and that is not
+one of these placeholders (`{in.}`, `{ in.Subject }`, `{IN.Subject}`,
+`{in.Subject.x}`, `{ param }`) is refused when the class is made, and the
+message gives the form to write (`{param}` gets "a parameter needs a name:
+{param.<name>}"). Any other brace group is prose and passes through: a
+dynamic prompt's `{in a forest|on a beach}`, emphasis such as `{in focus}` or
+`{{in the rain}}`, a negative prompt's `{out of focus}`. A
+placeholder in double braces, `{{in.Subject}}`, is filled and keeps the outer
+braces (`{a fox}`), as in a tool's arguments: the tools' placeholders have no
+escape, and the template adds none.
+
+The prototype spelled a placeholder `{Port}`. We keep the tools' spelling, for
+two reasons:
+
+- One placeholder syntax across wfpy is one thing to learn and one regular
+  expression to maintain.
+- A prompt is prose. Nobody writes `{in.Port}` by accident, but `{red}` in "a
+  {red} ball" would be a placeholder in the prototype's spelling, and an error.
+
+A text input is one of:
+
+- a `str` port, which gives its value;
+- a port of another plain type, which gives its value as JSON;
+- a `File` port that is not an image, which gives its text (the payload carries
+  it as `content`).
+
+These rules are checked when the class is made:
+
+- A placeholder that names no text input is refused.
+- If the template names at least one input, every text input must be named;
+  otherwise the class is refused, because an input that is never used is a
+  mistake.
+- If the template names no input, the text inputs follow the template in the
+  order of the ports, separated by commas. For example, `"watercolor"` and an
+  input `"a fox"` give `"watercolor, a fox"`.
+
+`options["negative_prompt"]` is a template too, with the same placeholders.
+
+An agent fireable without input (`fireable_without_input`) can fire with no
+token on a text input. Each placeholder of that input is then the empty
+string, and the text around it stays: `"{in.Subject}, watercolor"` gives
+`", watercolor"`. No separator is tidied away; the model gets what the
+template says, and a placeholder never reaches it as text.
+
+### The options
+
+The options are one dictionary, `options=`, checked when the class is made:
+
+| key | type | transports | meaning |
+| --- | --- | --- | --- |
+| `size` | `"WIDTHxHEIGHT"` | both | the size of the image or of the frames; the model's or the server's default if absent |
+| `seed` | int | both | the base seed (see Seeds); default 0 |
+| `steps` | int | both | denoising steps |
+| `guidance` | float | both | classifier-free guidance scale |
+| `negative_prompt` | str (template) | both | what the model should avoid |
+| `roles` | `{port: role}` | both | what each image input is (see Inputs) |
+| `frames` | int | both, video | the number of frames |
+| `fps` | int | both, video | frames per second of the file written |
+| `strength` | float, 0 to 1 | `local` | how far an image-to-image result goes from its reference |
+| `revision`, `variant` | str | `local` | the revision and the weight variant of a hub id named in `model=` |
+| `quality`, `background`, `moderation`, `output_compression` | str or int | `http-media` | the OpenAI fields of the same names |
+| `api` | str | `http-media` | the server's dialect (see The image request) |
+| `extra` | dict | `http-media` | fields sent unchanged, at the top level of the request |
+
+- **A key the transport does not take is refused**, with the list of keys it
+  does take. A value of the wrong type is refused, and so is a number that is
+  not finite (`nan`, `inf`).
+- **A size is at most 8192 on each side** (`MAX_SIDE`): eight times the 1024
+  of the largest image of the models named here, so that a mistyped size
+  (`"10240x1024"`) is refused when the class is made, not when it asks a
+  model for more memory than a device has.
+- **A key the server does not take is an error, never dropped.** If the
+  transport takes the key and the server does not (`steps` on OpenAI's Images
+  API), the error comes when the class is made if the dialect is named in the
+  decorator, or else at the first firing. Either way it is never dropped
+  silently.
+
+The output format is not an option: it is the extension of the output port.
+
+Machine settings are not options either. Which interpreter runs the model, on
+which device, at which precision and with which cache all change from machine
+to machine, so they belong in `connectors.toml` (see Configuration). A
+workflow file says what it makes; the machine's file says where it is made.
+
+**Built as one dictionary**, as recommended; the maintainer may still choose
+named arguments before the release. The schema is one table,
+`_generation_runtime.OPTIONS`, from which the checks read each key's type,
+range, transports and kind. The reasons for the choice:
+
+- **The dictionary.** `@agent` takes 63 keyword arguments today: 33 fields and
+  their camelCase spellings (`core.agent`). Ten generation arguments with their
+  spellings would add twenty more, each meaningless on five of the seven
+  transports. A dictionary checked per transport refuses an unknown key when
+  the class is made, which is all a named argument would give. Its cost is in
+  the IDE: a dictionary is shown as one field unless the IDE draws its keys,
+  which it can do from the schema the sidecar gives (see The IDE).
+- **Named arguments** (`steps=25, size="1024x1024"`) read more plainly in a
+  signature and in a completion list. Their cost is the twenty new arguments
+  and a rule in the decorator for each.
+
+### Inputs
+
+- **Text inputs** fill the template (see above).
+- **Image inputs** are `File` ports whose extension is an image's (`.png`,
+  `.jpg`, `.jpeg`, `.webp`), or that `options["roles"]` names. The file reaches
+  the transport by its path (decision 5). A generation agent never reads it as
+  text.
+- **On `local` the host opens the file the token names.** The staging copies
+  a file input under the run's `work/agent-inputs/` for the ACP and CLI
+  transports only, so a generation agent gets no copy. A file on an image
+  input that is not an image fails the firing with `bad-input`, which names
+  the role and the path. A text file there is one: the staging gives its path
+  beside its content, and the content is not read.
+- **A single image input needs no role.** It is the reference image of an
+  image-to-image generation, or the first frame of a video.
+- **Two or more image inputs each need a role**, given in `options["roles"]`:
+
+| role | local | http-media |
+| --- | --- | --- |
+| `reference` | image to image (`AutoPipelineForImage2Image.from_pipe` on the loaded pipeline); the first frame of an image-to-video model | the image of an edit request |
+| `mask` | inpainting (`AutoPipelineForInpainting.from_pipe`); needs a `reference` | the mask of an edit request, where the server takes one |
+| `control` | a ControlNet's control image; needs a ControlNet in the options | refused |
+
+The `control` role is part of the surface so that its name is fixed now. Its
+ControlNet weights are not in 1.5.0 (see What 1.5.0 does not do), so the role
+is refused when the class is made. `options["strength"]` needs a `reference`.
+
+A `File` input without an image extension and without a role is a text input.
+Whether its file is binary is known only when it fires: a binary file there
+fails the firing with a `ValueError` that names the port and the media type.
+For an image, the message names the extensions of an image input (`.png`,
+`.jpg`, `.jpeg`, `.webp`), and the port's own when it has another one, or a
+role: a GIF on a `.gif` port, which is a video extension, needs a role. An
+image input that has no file when it fires says why: its path does not exist,
+is a directory, or cannot be read (with the system's reason).
+
+### Outputs
+
+Each output port is a `File` port with an image extension (`.png`, `.jpg`,
+`.jpeg`, `.webp`) or a video extension (`.mp4`, `.gif`). One firing puts one
+token on each port, as every firing in wfpy does
+(`tests/test_shipped_skill_claims.py`,
+`test_one_firing_is_one_token_whatever_produces_counts`).
+
+- Two images per firing are two ports, each with its own seed.
+- Four images from one prompt are four firings, or four ports.
+
+The step chooses where each file is written. The path is under the folder
+where `_step_agent` writes an agent's files today (`<run>/work`, or the nested
+workflow's own folder):
+
+```
+generated/{actor}__{port}__{fire_count}__a{attempt}{ext}
+```
+
+The step passes the folder to the transport (`_wf_out_dir`), which names
+the files, writes them and returns their paths. `_materialize_agent_file_outputs` then copies each file to
+`{actor}__{port}__{fire_count}{ext}`, as it does for any agent.
+
+The copy is kept rather than having the transport write the final path,
+because `shutil.copy2` raises `SameFileError` when a file is copied onto
+itself. The files under `generated/` also stay, so every attempt that ended
+well is kept under its attempt's name (`__a{attempt}`), the ones a
+validator refused included, also when a later attempt is interrupted. The
+file delivered is the last attempt's. The cost is one copy per output.
+
+### Seeds
+
+A firing's seed is derived, never drawn at random:
+
+```
+seed = first 4 bytes of SHA-256(JSON [base, instance path, fire count, attempt, port])
+       as a big-endian integer, masked to 31 bits
+```
+
+- **base** is `options["seed"]`, 0 by default.
+- **instance path** is the actor's path through the nested workflows it is in,
+  as the journal names it (`_journal_runtime.actor_path`: `child/leaf`). The
+  prototype used the local actor name (the payload's `instance`). Two
+  instances of one nested workflow share that name, so both drew the same
+  image. The path differs between them.
+- **fire count** is the actor's `fire_count` when it fires. It counts from 0,
+  is kept by the checkpoint and the journal, and is not reset between firings
+  of a nested workflow, whose sub-plan lives for the whole run
+  (`_step_workflow`). This existing count is the seeds' only state: nothing is
+  added to `_checkpoint_runtime.actor_state`, and a resume and a replay at a
+  step give the first run's seeds (tested).
+- **attempt** is 0, then 1, 2 and so on for each new generation after a failed
+  validator.
+- **port** is the output port's name.
+
+The same graph therefore gives the same seeds in every run, and each firing
+and each attempt gets its own seed. Thirty-one bits fit a signed 32-bit
+integer, which every server we read accepts. The step passes the instance
+path, the fire count and the attempt to the transport as private keys of the
+options it already gives `_invoke_agent`. The keys are `_wf_instance_path`,
+`_wf_fire_count` and `_wf_attempt`, beside `_wf_env` and `_wf_event_publish`
+(`runner._step_agent`), together with `_wf_out_dir`, the folder chosen above,
+and `_wf_input_ports`, which tells text inputs from image inputs.
+
+A seed promises the same picture, not the same file. The second study (section
+4.4) measured this: with one seed and one setting, two processes gave images
+that differed in 85 to 92 per cent of their pixels, by 1.5 to 2.2 levels out of
+255 on average. The two were the same picture to the eye, and
+`torch.use_deterministic_algorithms(True)` did not make them equal. Only the
+file recorded in the journal gives the same bytes again (see The journal, the
+checkpoint and replay).
+
+On `http-media`, a server that takes no seed (OpenAI's Images API) receives
+none. The seed is still derived and recorded, so the debug meta has the same
+shape on both transports.
+
+### A failed validator
+
+When an LLM agent's output fails a validator, the agent is sent a repair
+prompt (`_step_agent`, the validator loop; on the non-ACP transports the repair
+prompt replaces the payload). A model cannot read a repair prompt, and the
+payload would be lost.
+
+A generation agent instead calls the transport again with the same payload and
+the next attempt number, which gives the next seed. It then validates the new
+file. The number of attempts is the existing rule:
+`_agent_validation_runtime._max_validator_attempts`, the largest
+`max_repair_attempts` of the agent's validators, plus one.
+
+After the last attempt, the last file is delivered with the warning every
+agent gives today ("delivering best-effort output", `runner.py:2291`).
+
+A reply that does not parse is a fault of the transport, which builds the
+reply itself. The step reads it with `_generation_runtime.parse_reply`, which
+needs a file for every output port, and raises otherwise. It does not take the
+plain-text fallback (`_single_output_plain_text_fallback_allowed`, which
+`_parse_agent_outputs` itself takes for a single `File` output), which would
+write the reply's text into a `.png`.
+
+### What is skipped
+
+A generation firing goes through `_step_agent`, but does none of the
+following:
+
+- it sends no runtime instruction (`_build_agent_runtime_instruction` is not
+  called);
+- it keeps no history: the transport returns no messages and `stateful` is
+  `False`, so nothing goes into the checkpoint's `chatHistory`;
+- it calls no tools or MCP servers, loads no skill, and does not ask the user
+  (all refused);
+- it does not patch the shared context: the reply has no patch, so
+  `_extract_agent_context_patch` returns `None`;
+- it sends no repair prompt, for a parse failure or for a validator (above).
+
+It still builds the context view and the payload. Neither takes a measurable
+time compared with a generation.
+
+### What is recorded
+
+- **The debug meta** of the 4-tuple carries:
+  - the transport, and the engine or the server;
+  - the model as resolved: id and revision, or the server's model name;
+  - the host: interpreter and device;
+  - the rendered prompt and negative prompt;
+  - the seed of each port, and the attempt;
+  - the options in force;
+  - the times: `loadMs`, `waitMs`, `inferenceMs`;
+  - for `http-media` only: the endpoint (without its key) and the server's
+    `usage`.
+
+  It is written under `agent-debug/` with `--agent-debug`, as for every agent.
+- **The file.** A PNG written by the local transport carries a `parameters`
+  text chunk with the same facts as JSON, which is the convention other image
+  tools follow. Other formats carry nothing in 1.5.0. The `http-media`
+  transport never changes the bytes a server returns. A provider's file may
+  carry a signed provenance mark, and re-encoding the file or adding a chunk
+  can break it.
+- **The start and finish lines** (see The start line and the logs).
+
+### The 4-tuple and the agent step
+
+`_invoke_agent` returns what it returns today:
+`(json.dumps({"outputs": {port: path}}), [], error, debug_meta)`. The changes
+to the step are few; the prototype counted them:
+
+- in `_invoke_agent`: one early return per generation transport, beside the
+  mock's;
+- in `_normalize_agent_transport` (`_agent_cli_runtime.py`): the two
+  transports and their aliases (`local`; `http-media`);
+- in `_step_agent`:
+  - the private options above;
+  - no tool registry and no MCP discovery for a generation firing;
+  - a branch in the parse loop: raise, with no repair and no fallback;
+  - a branch in the validator loop: fire again with the next attempt;
+  - where an agent's files go, now one helper (`_agent_files_dir`) for the
+    first attempt and the later ones;
+- in `_agent_cli_runtime._agent_start_summary`: the start line;
+- in `core.agent`: the checks of the class, and `stateful=False`;
+- in `runner.run`: the start and the end of a run, which the model hosts count
+  (see Lifecycle).
+
+### What a user writes
+
+```python
+from wfpy import File, Port, agent, connect, workflow
+
+
+@agent(prompt="Write one sentence describing a picture of the subject.",
+       transport="acp")
+class Describe:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Prompt = Port[str](direction="out")
+
+
+@agent(prompt="{in.Prompt}, watercolor illustration", transport="local",
+       model="vega", options={"size": "1024x1024", "steps": 25, "seed": 1})
+class Illustrate:
+    class Ports:
+        Prompt = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+
+@agent(prompt="the same scene at dusk", transport="local", model="vega",
+       options={"steps": 25, "strength": 0.5})
+class Restyle:
+    class Ports:
+        Reference = Port[File](direction="in", ext=".png")
+        Image = Port[File](direction="out", ext=".png")
+
+
+@workflow(inputs={"Subject": str}, outputs={"Day": File, "Dusk": File})
+def illustrated(Subject):
+    d, i, r = Describe(), Illustrate(), Restyle()
+    connect("Subject", d.Subject)
+    connect(d.Prompt, i.Prompt)
+    connect(i.Image, r.Reference)
+    connect(i.Image, "Day")
+    connect(r.Image, "Dusk")
+```
+
+The two image agents share one loaded model. The first image waits for the
+model to load; the second does not.
+
+## The local transport
+
+`transport="local"` loads a model from Hugging Face with diffusers and keeps it
+for the run, in a process of its own.
+
+### The model host
+
+**A model host is a Python process that wfpy starts and owns.** It holds the
+loaded models, generates on request and writes the files. It ends when wfpy
+tells it to, or when wfpy's end of its pipes closes. Three facts, measured or
+read, put the model in a host rather than in the wfpy process:
+
+1. **The Python lock.** A wfpy run is a thread pool: every task's action,
+   every agent's payload and reply, and the scheduler all run as threads of one
+   process. The second study (section 4.3) measured one 10-step image:
+
+   | setting | time |
+   | --- | --- |
+   | alone | 1.99 s |
+   | with one pure-Python busy loop in another thread of the same process | 145.26 s |
+   | with the same loop in another process | 2.00 s |
+
+   Through the prototype, an illustrator's first firing took 13.1 s in a run
+   alone, and 41.7 s beside a `@task` that computed for 30 s.
+2. **Python and PyTorch versions.**
+   - diffusers 0.43.0, transformers 5.27.1 and torch 2.16.0 each require
+     Python 3.11 or newer (https://pypi.org/pypi/diffusers/json and the
+     others, read 2026-12-18). diffusers 0.41.0 was the last release to accept
+     Python 3.10. wfpy supports 3.10.
+   - The PyTorch build depends on the GPU. "PyTorch 2.14 is the last release
+     with a prebuilt wheel" for Maxwell, Pascal and Volta GPUs
+     (https://dev-discuss.pytorch.org/t/notice-cuda-12-6-wheels-will-no-longer-be-published-from-pytorch-2-15-drops-maxwell-pascal-volta/3432,
+     read 2026-12-18).
+   - The environment rebuilt for this proposal on a Quadro GV100 runs
+     `torch 2.14.1+cu126`, whose `torch.cuda.get_arch_list()` includes `sm_70`.
+     A default `pip install torch` would install a build that does not.
+3. **Failure.** A CUDA out-of-memory error, a driver fault or a crash in a
+   native extension ends the process it happens in. In a host, it fails one
+   firing. In the wfpy process, it ends the run, possibly before the
+   checkpoint is written.
+
+**The host is one file of wfpy, run by its path.** `src/wfpy/_model_host.py`
+imports only the standard library. An engine imports what it needs (torch,
+diffusers, Pillow) when it is first used. wfpy starts the host as
+
+```
+<python> -I <path of wfpy/_model_host.py>
+```
+
+and not as `python -m wfpy.model_host`, for two reasons:
+
+- The host's interpreter is usually another environment, in which wfpy is not
+  installed.
+- The file that runs is always the one from the wfpy that runs the workflow, so
+  both ends of the protocol are the same version.
+
+`-I` keeps the working directory, the user's site directory and the `PYTHON*`
+variables out of the host's imports. The file is limited to Python 3.10
+syntax, since the `fake` engine runs on wfpy's own interpreter.
+
+**Which interpreter runs a host** is chosen in this order:
+
+1. the `python` key of its `[hosts.<name>]` table;
+2. the variable `WFPY_MODEL_PYTHON`;
+3. wfpy's own interpreter (`sys.executable`).
+
+The host reports its Python version when it starts. An engine reports its
+packages and the device when it is first used. A mismatch is reported then,
+with the interpreter's path:
+
+```
+host 'default' (/usr/bin/python3.10): the diffusers engine needs diffusers,
+which is not installed for this interpreter. Name an interpreter with
+diffusers and the PyTorch build for this GPU in [hosts.default] python =
+(Python 3.11 or newer), or install wfpy[local] for this one.
+```
+
+On CUDA, the engine compares the device's compute capability with
+`torch.cuda.get_arch_list()`. It refuses a build that has no kernels for the
+device, and names both. Without that check, the first operator fails with a
+message about kernel images that names neither.
+
+### The protocol
+
+wfpy and the host exchange JSON objects, one per line. wfpy writes to the
+host's stdin and reads its stdout.
+
+- **stderr** is read by a wfpy thread, in pieces of at most 64 KiB, and logged
+  at debug level. Its last 50 lines are kept for error messages, each cut to
+  its first and last 500 bytes: a library that writes megabytes with no
+  newline costs neither memory nor a message nobody can read, and the end of
+  a line is where an error says why.
+- **stdout** is reserved for the protocol. At start-up, the host keeps the file
+  descriptor of stdout for the protocol and points descriptor 1 at stderr. A
+  library that prints therefore cannot break a protocol line.
+- **A line has a bound on each side.** wfpy reads lines of up to 1 MiB
+  (`STDOUT_LINE_BYTES`). The host writes lines of at most 256 KiB
+  (`MAX_LINE_BYTES`), each starting with its `id`: an error's message longer
+  than 4,000 characters keeps its start and its end, a reply that would be
+  longer is replaced by a `failed` error that says so, and such an event is
+  not sent. A longer line, which only a host that is not wfpy's would write,
+  is not read; the request its start names fails at once with an error that
+  names the limit, rather than at its time limit.
+- **A request has no size limit.** A prompt of 4 MiB goes to the host whole.
+  What protects wfpy from a host that does not read is the time limit of the
+  write: a request waits for the pipe at most the time left of its own limit,
+  and a generation's cancel at most the time left of its grace.
+
+No image or video crosses the pipe. wfpy names the files to read and the files
+to write, which are on the same file system. The host writes only to the
+output paths named in a request. It refuses a path that is not absolute, or
+whose extension is not that of its port.
+
+Every request carries an `id`, and every reply carries the `id` it answers and
+`ok`. Requests may overlap. The host reads them on its main thread and runs
+each `load`, `generate` and `release` on a thread of its own, so that it can
+read a `cancel` while a generation runs. The table gives the fields of pull
+request 1; `pipeline`, `weightsMb`, `download` and `pull` come with the
+diffusers engine.
+
+| request (wfpy to host) | what the host does | reply |
+| --- | --- | --- |
+| `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ...}` | checks the protocol version and records the device and the number of slots | `python`, `pid`, `protocol`, `executable` |
+| `{"op": "load", "key": ..., "engine": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "settings": {...}}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` first, when it loads or waits for another request's load of the key; `settings` are the fake engine's table keys | `loadMs` (0 if it was already loaded), `engine`; `pipeline` (its class) and `weightsMb` from the diffusers engine |
+| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}}` | waits for the model's lock and a slot on the device; generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs`, `steps` |
+| `{"op": "cancel", "target": <id>}` | marks request `target`; the generation stops at the end of its current step | `ok` at once; request `target` ends with the error `cancelled` |
+| `{"op": "release", "key": ...}` | drops the model and empties the device's cache | `ok` |
+| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ...}` | downloads into the cache (see Downloads) | `files`, `bytes`, `path` |
+
+The host answers every request at once, with its reply or with an event, so
+that wfpy can tell a host that works from one that does not answer. A `load`
+that loads sends `loading` first. A `generate` sends events before its reply,
+each with the request's `id`:
+
+- `waiting`, with `for` (`model` or `device`) and, for a model, `holder` (the
+  label of the request that holds it), when it has to wait;
+- `started`, with `waitMs`, when it holds the model and a slot;
+- `step`, with `step` and `steps`, after each step.
+
+wfpy publishes them on the run's event stream as agent events
+(`agent.generation.step` and so on). `loading` and `waiting` are also where
+the two waits that `timeout_ms` does not count begin (see Timeouts and
+cancel). Tests wait on these events, or poll a state under a deadline. The
+sleeps left in them stand for a slow host: an interpreter that starts 2 to 30 s
+late, a host stopped for 1.5 s. Where a pass needs such a sleep to outlast
+something, it outlasts it many times over (a start of 20 s against one of under
+1 s), and a bound on wall time is an upper bound seconds wider than the time
+expected.
+
+An error is `{"id": ..., "ok": false, "error": {"code": ..., "message": ...}}`.
+Each code comes with a message written for the person who reads the run's log:
+
+| code | when |
+| --- | --- |
+| `bad-request` | a request the host cannot read (a fault of wfpy) |
+| `bad-options` | the pipeline refused the options (a size or frame count it does not take); the pipeline's message is quoted |
+| `engine-missing` | the engine's packages cannot be imported by the host's interpreter |
+| `device-unsupported` | the PyTorch build has no kernels for the device |
+| `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps (see Video) |
+| `not-cached` | the model is not in the cache, and the request did not allow a download |
+| `download-failed` | the download was allowed and failed (the network error is quoted) |
+| `unsafe-model` | the model has no safetensors weights, or names a pipeline class that diffusers does not define |
+| `no-memory` | a load that does not fit (see The pool in the host) |
+| `out-of-memory` | the device ran out of memory during a load or a generation |
+| `bad-input` | a reference or a mask that cannot be read as an image |
+| `cancelled` | the request was cancelled |
+| `failed` | any other exception: its type and message; the traceback goes to stderr |
+
+A message the host cannot read gets `bad-request`, and the host goes on: one
+that is not JSON or not an object, an `id` or a cancel's `target` that is
+neither an integer nor a string, a `maxConcurrent` that is not a count, a
+`generate` whose `id` is in flight already, and any exception a message
+raises. A last line that the end of stdin cut short is not run. A `cancel`
+read before the request it names is kept for it, the last 256 such cancels
+at most.
+
+When wfpy closes the host's stdin, the host releases every model and exits
+with status 0.
+
+### Timeouts and cancel
+
+A GPU call cannot be interrupted in the middle of a step. diffusers calls
+`callback_on_step_end` after each step, and its pipelines check an `interrupt`
+flag at the top of the step loop (`pipeline_stable_diffusion_xl.py` in
+diffusers 0.43.0: `if self.interrupt: continue`). That flag skips the remaining
+steps but still decodes the latent. The host instead raises an exception from
+the callback when its request is marked. This ends the call before the decode,
+which takes 0.84 s for Vega at 1024 by 1024 (measured).
+
+**No wait on a host is unbounded.** `timeout_ms` counts every wait of the
+firing on its host but the two below: the writes of its requests, the host's
+first answer to each, and the generation itself. When the limit passes:
+
+1. wfpy sends `cancel` and waits 30 s for the reply (`cancel_grace_s` in the
+   host's table).
+2. A cancelled generation stops within one step: 0.115 s for Vega at 1024 by
+   1024 on this machine, several seconds for a video model.
+3. If no reply comes within the grace time, wfpy kills the host. The host loses
+   every model it held (see When the host dies).
+
+Either way, the firing raises a `TimeoutError` that names the agent, the model
+and the limit, and gives its tokens back. A generation that ends during the
+grace, in the decode after its last step that a cancel does not stop, is a
+timeout too, said as one that "ended after the limit", and its files are
+removed. More generally, a generation that fails, is cancelled or is killed
+leaves no file in the run's folders: the engine writes at the path it is
+given, with the port's extension that an image library reads to choose the
+format, and wfpy removes the path once the call has ended without success,
+an interrupt included. A file a validator refused is not such a file: its
+generation ended well, and it stays under its attempt's name (see
+Outputs).
+A wfpy killed outright in the middle of a write can leave the part written.
+
+A host that reads nothing (a frozen main thread, a stopped process) holds no
+firing longer than this: a write to its stdin waits on `poll` with the time
+left to the limit and the grace, and past it the host is killed, as is a host
+that has not answered a request by then. Ending a host does not wait on it
+either: `close` takes the lock of the writes for at most 10 s, and kills the
+host when it cannot.
+
+Two waits are not counted against `timeout_ms`, and the message at their
+limit names it (`load_timeout_s`, `wait_timeout_s`):
+
+- **The wait for the model's lock or the device's slot,** from the host's
+  `waiting` event. That time belongs to another firing's generation, which is
+  limited by that firing's own `timeout_ms`. It has its own bound,
+  `wait_timeout_s` in the host's table (3600 by default); past it the request
+  is cancelled and the firing raises.
+- **The load,** from the host's `loading` event. It is limited by
+  `load_timeout_s` in the host's table (900 by default). A load cannot be
+  cancelled, because `from_pretrained` offers no hook, so a load that runs
+  past its limit kills the host.
+
+### One host per what
+
+**There is one host per `[hosts.<name>]` table per wfpy process**, shared by
+every run in that process. A table names an interpreter, a device and an
+environment. Agents whose models name the same host share its process and its
+memory. A machine with two GPUs declares two tables, one per device, and each
+model names the table it runs on.
+
+With no table, a model runs on the host `default`: wfpy's interpreter (or
+`WFPY_MODEL_PYTHON`) and the device `auto`. `auto` means the first CUDA device,
+else Apple's MPS, else the CPU.
+
+The two alternatives are worse:
+
+- **One host per run** would load a model again for each `run()` in a process
+  that runs several at once.
+- **One host per model** would load the libraries once per model (2 s for
+  `import torch`, measured). It would also not see the memory that other models
+  take on the same device.
+
+### When the host dies
+
+A wfpy thread reads the host's stdout. When it reaches the end of the file:
+
+1. It fails every request in flight on that host with `ModelHostDied`. The
+   message gives the exit status (or the signal) and the last lines of the
+   host's stderr.
+2. The firing raises, and `_atomic_firing` gives its tokens back (`runner.py`).
+3. The run fails as it would for any agent that raises, and writes its
+   checkpoint.
+
+The next firing that needs a host that died starts it again, in a resumed run
+or in another run of the same process.
+
+wfpy does not retry a firing whose host died. A crash that comes from the
+model, such as an out-of-memory error that kills the process or a driver fault,
+happens again on the same inputs. A person should read the message and decide.
+
+If the wfpy process ends without closing the pipes (a `SIGKILL`), the host
+reaches the end of its stdin and exits by itself. A process that wfpy forked
+holds the write end of that stdin too (`multiprocessing` forks on Linux up to
+Python 3.13), and a wfpy killed while one lives would leave the host waiting.
+The host therefore also watches its parent and wfpy. It ends once
+`os.getppid()` differs from the parent it read when it started, and once
+wfpy's own process, whose pid wfpy gives it in `WFPY_MODEL_HOST_PARENT`, no
+longer exists. It looks at both when it starts, then every second
+(`PARENT_POLL_S`). The parent is the process that started the host, so the
+first watch does not see past an interpreter given as a wrapper script that
+does not `exec`, nor a wfpy that died before the host read its parent (by
+then its parent is another process); the second sees both. A pid can be
+reused: a wfpy whose pid another process took within that second is seen by
+the first watch and the end of stdin only. `prctl(PR_SET_PDEATHSIG)` is not
+used: it fires when the thread that started the child ends, and wfpy starts
+hosts from the threads of its pool.
+
+wfpy's pid means something only in wfpy's pid namespace. A host started
+through a sandbox that gives it a namespace of its own (`bwrap --unshare-pid`,
+firejail, nsjail, `apptainer --pid`) would find no such process and end at
+once. wfpy therefore also gives the identity of its namespace (the device and
+inode of `/proc/self/ns/pid`) in `WFPY_MODEL_HOST_PID_NS`, and the host
+watches wfpy's pid only when its own namespace is the same, or when neither
+side has one. Otherwise it says once on its stderr that it does not watch it,
+and ends with its parent or the end of its stdin.
+
+The host is started in its own session (`start_new_session=True`), so the
+Ctrl-C that a terminal sends to wfpy does not reach the host in the middle of a
+step: wfpy cancels the run's generations itself (see Lifecycle). A kill ends
+the host's process group, which holds the helpers its engine started (an
+ffmpeg, a compile worker), and wfpy's readers of the host's pipes stop once the
+host has exited even if a helper in a session of its own still holds them.
+
+The group is signalled only while its leader, the host, is not reaped: a
+reaped pid can be another process's by then. wfpy waits for the host's exit
+without reaping it (`os.waitid` with `WNOWAIT`), signals the group, and then
+reaps the host, under one lock. Where `os.waitid` is missing (macOS before
+Python 3.13), the exit is seen by reaping it, and the helpers of a host that
+exited by itself are not killed.
+
+On Windows, which wfpy does not test, the host gets a process group of its own
+(`CREATE_NEW_PROCESS_GROUP`) instead, a kill ends the host alone, and the
+pipes are read and written without a time limit. A parent's id does not
+change there when the parent exits, and the watch of wfpy's own process does
+not run, since `os.kill(pid, 0)` ends a process on Windows rather than ask
+whether it exists: only the end of stdin ends a host whose wfpy is gone.
+Windows has no fork. Nothing else in the host or its
+client is POSIX-only (`os.dup2` of the standard descriptors works on Windows
+too).
+
+### The pool in the host
+
+**The key of a loaded model** is `(engine, model, revision, variant, dtype,
+kind, offload)`, and for the fake engine its table's keys. The device is the
+host's, and a host has one device. Once they exist, the options that change
+the weights (a LoRA, another VAE, a ControlNet) join the key. Options that change only one
+call are not part of it: the prompt, the size, the steps, the guidance, the
+seed and the strength. Two agents that name the same key share one loaded
+model. The prototype loaded once for two agents, both in its test and in the
+run with the real model (one load, six images).
+
+**One call at a time per loaded model**, under a lock per key, because
+concurrent calls on one pipeline fail (measured, above). The image-to-image and
+inpainting pipelines are made from the loaded one with `from_pipe`, which
+shares its weights and gives each pipeline its own scheduler. They also share
+the key's lock, since they share its modules.
+
+**One generation at a time per device**, by default: `max_concurrent = 1` in
+the host's table. Two models on one GPU can run together where memory allows,
+but they share the same compute. With the default, the second one waits, and
+a line of the waiting firing says so.
+
+**The memory budget.** Before a load on CUDA, the host estimates the memory the
+weights need. The estimate is the size of the safetensors files it will read,
+scaled by the ratio of the loaded dtype to the stored dtype; each file's header
+gives the dtype of every tensor. The host compares that estimate with one of:
+
+- the device's free memory (`torch.cuda.mem_get_info`) less a headroom
+  (`headroom_mb`, 2048 by default);
+- or, when the host's table sets `memory_mb`, that figure less what the host's
+  loaded models take.
+
+A load that does not fit is refused with `no-memory`. For example (the figures
+are illustrative):
+
+```
+host 'default' (cuda:1): loading 'cogvideox' needs about 13,400 MB of weights
+and 11,900 MB are free after the headroom. Loaded: vega (9,540 MB at its peak,
+last used 2 s ago). Name another host for 'cogvideox' in [models.cogvideox]
+host =, or give the host more memory.
+```
+
+The figure that matters is the peak, not the weights. Vega's weights are
+3.3 GB, but its process peaked at 9,540 MiB of GPU memory at 1024 by 1024
+(second study, section 4.2). The host therefore records each model's peak at
+its first generation (`torch.cuda.max_memory_reserved`) and names it in the
+message. A generation that runs out of memory anyway fails with
+`out-of-memory`, which names the loaded models the same way. A model loaded
+with CPU offload (see Video) skips the check, since its weights do not stay on
+the device. The host evicts nothing in 1.5.0 (see What 1.5.0 does not do).
+
+### Lifecycle
+
+- **A host starts at the first firing that needs it, never at plan build.**
+  `wfpy plan`, the sidecar, and a run that fails before the agent fires load
+  nothing. A model on an `if_` branch that is not taken is never loaded. A
+  resume that replays every firing of a model from the journal never starts its
+  host. The first firing pays for the start and the load: about 2 s for the
+  libraries and 2.1 to 4.2 s for Vega's weights (measured).
+- **A host ends with the last run in the process.** `run()` counts the runs in
+  progress: `run_started` before `execute_plan`, and `run_finished` in its
+  `finally` (`runner.run`). When the count
+  returns to zero, wfpy closes every host's stdin, waits 10 s, and then ends any
+  host that remains. It is a count rather than a flag because a process may run
+  several workflows at once. Nothing in wfpy does this today (see What
+  exists), so it is new code.
+- **An interrupted run cancels its own generations.** `execute_plan` keeps
+  the requests the run has on its hosts (`Generations`, one per run, shared by
+  its nested workflows). On a Ctrl-C, before the executor waits for the
+  firings in flight, it wakes each of them: a generation is cancelled at the
+  end of its step, with the usual grace and kill, and a load in progress is
+  left to finish on the host. A run interrupted in the middle of a 100 s
+  generation raised `KeyboardInterrupt` 100.7 s after it started; it now
+  does after 1.0 s, the two steps of 200 ms before the interrupt included.
+  Another run in the same process keeps its host and its generations, unless
+  a host ignores the cancel and has to be killed. A Ctrl-C raised in a
+  generation's own wait does the same: a firing in a `loop()` or `if_()`
+  body runs on the scheduler's thread, which the signal reaches. The cancel
+  is sent, the generation is waited for up to the grace, the host is killed
+  if it ignores the cancel, the outputs are removed, and the interrupt goes
+  on. A second Ctrl-C within that grace kills the host at once. The waits
+  for a request sleep 0.1 s at a time (`_INTERRUPT_POLL_S`): on a
+  free-threaded Python, a SIGINT that reaches the main thread just before it
+  sleeps on a lock does not wake it, and would be raised only at the end of
+  that sleep, the grace's or `timeout_ms`'s. A run
+  interrupted while its host starts stops the start at once and kills the
+  host it was starting; one table's start does not hold another's. A run
+  interrupted while it waits, for a host being closed or for another run's
+  start of the same table, stops waiting at once and starts no host; the
+  close or the start it waited for goes on.
+- **A run that fails** (not an interrupt) lets its firings in flight end as
+  they would, so it can wait as long as a generation's `timeout_ms` plus the
+  grace, where a conversing agent's default was 120 s. The generation's file
+  is in the checkpoint's queues, and a resume carries on with it.
+- **A host being closed is not handed out.** A run that starts while the
+  last run closes the host waits for that host to end, bounded by the close's
+  own limits (10 s for the lock of the writes, 10 s for the exit, then a
+  kill), and starts a new one: two hosts of one table never hold a model at
+  once. A host whose process has exited holds no model: it is replaced at
+  once, without a wait. The end of a run leaves a host being closed already
+  to the close under way, so a run interrupted while it waited for that close
+  does not wait for it again; wfpy's exit still waits for every host. A
+  request written to a host whose stdin is closed fails at once with
+  `ModelHostDied`.
+- **A run left in a daemon thread when the interpreter exits is not
+  interrupted.** The interpreter waits for the threads of every executor
+  before it runs the exit handlers (`concurrent.futures` joins them from
+  `threading._register_atexit`, which is private, and no public hook runs
+  earlier), so the process waits for the generation in flight to end, 100 s
+  in the measure above, and wfpy's exit handler then closes the hosts.
+- **However a host ends** (closed, killed, or dead), its three pipes are
+  closed, its reader threads end, and the registry forgets it: the registry
+  holds the running hosts only. 200 runs in one process leave the count of
+  descriptors, of threads and of `ModelHost` objects where it was; it grew by
+  two descriptors a run before.
+- **Nested workflows** run in the parent's process through sub-plans
+  (`_step_workflow`, `_run_sub_plan`), so their agents use the same hosts.
+- **Children started as `wfpy run` subprocesses** (the advanced examples) are
+  other processes, with their own hosts and their own copy of a model. On one
+  GPU, a parent and a child that name the same model hold it twice (see What
+  1.5.0 does not do).
+
+### Configuration
+
+There are two kinds of settings, kept in two places, in the way ACP already
+splits its settings between the decorator and its connector:
+
+- **In the decorator: what the node makes.** The model, given as a name, a hub
+  id or a folder, and the options.
+- **In `connectors.toml`: where it runs.** Two new kinds of table sit beside
+  `[connectors.<name>]`. They live in the same two files and follow the same
+  precedence (`connectors.load_connectors`): the user's file is read first,
+  then the workspace's `.wfpy/connectors.toml`. A later table overrides an
+  earlier one of the same name, key by key.
+
+```toml
+# ~/.config/wfpy/connectors.toml: this machine
+[hosts.default]
+python = "/data/venvs/diffusers/bin/python"   # Python 3.11+, the PyTorch build for this GPU
+device = "cuda:1"
+env = { HF_HOME = "/data/hf" }
+
+[hosts.cpu]
+python = "/data/venvs/diffusers/bin/python"
+device = "cpu"
+threads = 8
+
+# .wfpy/connectors.toml: the project
+[models.vega]
+engine = "diffusers"
+model = "segmind/Segmind-Vega"
+revision = "7714c4363e5856ff974a4f4b068e8691f26d0b40"
+variant = "fp16"
+dtype = "float16"
+host = "default"
+```
+
+| `[hosts.<name>]` key | default | meaning |
+| --- | --- | --- |
+| `python` | `WFPY_MODEL_PYTHON`, else wfpy's interpreter | the host's interpreter |
+| `device` | `auto` | `cuda`, `cuda:N`, `mps`, `cpu` or `auto` |
+| `env` | none | variables added to the host's environment (`HF_HOME`, `CUDA_VISIBLE_DEVICES`) |
+| `threads` | PyTorch's default | CPU threads (`torch.set_num_threads`) |
+| `max_concurrent` | 1 | generations at once on the device |
+| `memory_mb`, `headroom_mb` | none, 2048 | the memory budget |
+| `load_timeout_s`, `cancel_grace_s`, `wait_timeout_s` | 900, 30, 3600 | the limits on a load, on a cancel, and on the wait for a model or a slot |
+
+| `[models.<name>]` key | default | meaning |
+| --- | --- | --- |
+| `engine` | `diffusers` | `diffusers` or `fake` on `local`; `http` on `http-media` |
+| `model` | the table's name | a hub id or a folder; the server's model name for `http` |
+| `revision`, `variant`, `dtype` | none (the hub's default branch), none, `auto` | what is loaded (`auto`: float16 on CUDA, float32 on the CPU) |
+| `offload`, `vae_tiling` | `none`, `false` | memory savings for large models (see Video) |
+| `host` | `default` | the `[hosts.*]` table it runs on |
+| `download` | `false` | whether this machine allows a run to download it (see Downloads) |
+| `token_env` | none | the variable that holds a Hugging Face token, for a model that needs one |
+| `endpoint`, `api`, `api_key_env` | none, `openai`, none | for `engine = "http"` (see The HTTP media transport) |
+
+Pull request 1 acts on `python`, `device`, `env`, `max_concurrent` and the
+three limits of a host, and on `engine`, `model`, `revision`, `variant`,
+`dtype`, `offload` and `host` of a model. The other keys of the two tables
+(`threads`, `memory_mb`, `headroom_mb`, `vae_tiling`, `download`,
+`token_env`) come with the diffusers engine; until then a table that sets one
+is refused, with a message that says so, so that a key written now is never
+read and ignored. On the fake engine, `dtype` and `offload` are part of the
+loaded model's key, and that is all they do.
+
+A host's `python` and `env` are trusted as a connector's `command` and `env`
+are: a project checked out with a `.wfpy/connectors.toml` names an executable
+that wfpy runs, with that environment, and its tables override the user's key
+by key. A `python` that is a bare name is looked up on the `PATH`. One that is
+a relative path (it has a slash) is the project's, resolved against the folder
+that holds `.wfpy`; the user's file has no such folder and refuses one. An
+interpreter that cannot be started fails the firing with a message that names
+the agent, the host's table and the file that gave the interpreter.
+
+An agent's `model=` is resolved in this order:
+
+1. the name of a `[models.*]` table;
+2. `fake` or `fake:<label>`, which selects the fake engine (see Engines);
+3. a folder that exists;
+4. a hub id (`organisation/name`).
+
+A table's name takes precedence over a hub id, so a workspace can pin the
+revision of a model that a workflow names by its id. A key that a table does
+not take is refused, with the file and the table named, in the way
+`connectors._from_table` refuses a bad `stuck_timeout_ms`.
+
+`connectors._read` reads only the `connectors` table of a file today. It is
+generalized to read any named kind of table (`connectors`, `hosts`, `models`)
+from the same files. `wfpy connectors` is joined by `wfpy models` (below).
+
+### Downloads
+
+This section makes decision 4 exact.
+
+**A load never downloads unless allowed.** The host loads with
+`from_pretrained(..., local_files_only=True)`. If the model is not in the
+cache, the firing fails with the code `not-cached`, and wfpy raises with this
+message (filled in with the table's name, the id, the revision and the host):
+
+```
+model 'vega' (segmind/Segmind-Vega at 7714c43) is not in the Hugging Face
+cache of host 'default' (HF_HOME=/data/hf), and this run may not download it.
+  Download it once:              wfpy models pull vega
+  Or let this run download it:   wfpy run illustrate.py --allow-model-download
+  Or allow it on this machine:   download = true in [models.vega]
+```
+
+**Three things allow a download:**
+
+- **The command `wfpy models pull <name or id> [--revision R]`.** It starts the
+  model's host, downloads the model, prints the files and their total size,
+  and exits. This is how a machine is prepared, and it is the first line of the
+  message.
+- **The run option `allow_model_download=True`** (`wfpy run
+  --allow-model-download`). It allows the downloads of that run only.
+- **The key `download = true`** in a `[models.*]` table. This is a standing
+  permission from the person who owns the machine's file.
+
+`wfpy models list` prints the tables (`[models.*]` and `[hosts.*]`) and the
+file each one comes from. With `--check`, it also says whether each model is in
+its host's cache.
+
+**The host downloads, never wfpy itself.** The download runs in the host's
+environment, where `huggingface_hub` is installed, into that environment's
+cache (`HF_HOME`). It uses diffusers' `DiffusionPipeline.download`
+(`pipeline_utils.py`, diffusers 0.43.0), which selects the files of a pipeline
+for one variant and accepts `use_safetensors` and `trust_remote_code`. It is
+called with `use_safetensors=True`, `trust_remote_code=False`, and no token
+unless `token_env` names one. A run that downloads says so on its log line
+before the download starts, naming the model and the host.
+
+**What CI sees.** The test suite uses the `fake` engine, which needs no cache
+and no network. If CI runs a workflow with a diffusers model, it fails at its
+agent's first firing with the message above. The run's checkpoint lets it
+resume once the model has been pulled.
+
+**What an offline machine sees.** The same message. A machine without network
+can get a model in two ways:
+
+- run `wfpy models pull` on a machine with network, and copy the cache folder
+  over;
+- name a folder in `model=`.
+
+A download that was allowed and fails says why (`download-failed`, with the
+network error). If the host's environment sets `HF_HUB_OFFLINE=1`, the message
+says that this variable forbids the download.
+
+### Engines
+
+- **`diffusers`.**
+  - Images go through `AutoPipelineForText2Image`, with
+    `AutoPipelineForImage2Image` and `AutoPipelineForInpainting` made from it by
+    `from_pipe`.
+  - Video goes through the pipeline class that the model's `model_index.json`
+    names (see Video).
+  - The model is loaded with `use_safetensors=True`, with the variant and dtype
+    of its table, and moved to the device (or given the offload of its table).
+  - The pipeline's progress bar is turned off.
+- **`fake`.** A standard-library engine for tests and examples.
+  - For an image port, it writes a valid PNG: an `IHDR`, a `tEXt` chunk with
+    the request, an `IDAT` and an `IEND`, each with its CRC. The colour comes
+    from the seed.
+  - For a video port it writes an animated GIF, whose frames also come from
+    the seed. It writes `.png` and `.gif` files only: a workflow whose output
+    ports ask for another extension (`.jpg`, `.webp`, `.mp4`), which the
+    decorator accepts, does not run on the fake engine. Its firing fails with
+    `bad-options`, which names the port and the two extensions, before any
+    step. A file is at most 2048 by 2048 pixels (a GIF's frames counted
+    together), refused the same way.
+  - It runs in a host started with wfpy's own interpreter. The test suite can
+    therefore test the process, the protocol, cancelling, the death of a host
+    and the seeds on every Python version in CI, with nothing installed.
+  - Its model's table sets what its loads and generations do, so that a
+    test can cancel one, make it fail with any error code, or kill its host:
+    `load_ms` and `step_ms` (a negative time blocks, up to 600 s),
+    `decode_ms` (the time after the last step, which a cancel does not end,
+    as a pipeline's decode), `release_ms`, `fail` with `fail_at` (`load` or `generate`), `crash_at_step` (the host
+    exits with status 70 after that step), `ignore_cancel` (a step runs its
+    whole time when cancelled, as a GPU step does, and the call ends at the
+    step's end), and `stdout_noise` (a line printed to standard output). These keys are refused
+    on a table of another engine. They are the machine's settings, like any
+    table's, not options of the agent.
+
+An engine is chosen by the model's table (`engine`), not by the agent. The same
+workflow can therefore run on the fake engine in CI and on diffusers on a GPU
+machine, through the workspace's file, as long as its output ports ask for
+`.png` or `.gif`: one that asks for `.jpg`, `.webp` or `.mp4` runs on diffusers
+only.
+
+### Installing
+
+**There are two extras.** Neither pins PyTorch, because the right build depends
+on the GPU:
+
+| Install | Package | Version | Used for |
+| --- | --- | --- | --- |
+| `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the diffusers engine of a host on wfpy's own interpreter |
+| `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
+| `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
+| `wfpy[local]` | `safetensors` | `>=0.8`, on Python 3.11 and newer | reading the weights |
+| `wfpy[local]` | `Pillow` | `>=13.0`, on Python 3.11 and newer | reading reference images, writing PNG |
+| `wfpy[video]` | `imageio` | `>=2.38`, on Python 3.11 and newer | writing MP4 (`diffusers.utils.export_to_video`) |
+| `wfpy[video]` | `imageio-ffmpeg` | `>=0.8`, on Python 3.11 and newer | the ffmpeg that `imageio` runs |
+
+- **The bounds are the versions the build is tested with.** A lower bound is
+  lowered only after a test run at that version.
+- **Each requirement carries the marker `python_version >= '3.11'`.** This
+  means `pip install "wfpy[local]"` succeeds on Python 3.10 and installs
+  nothing more; the host then says what is missing (above).
+- **The README's Dependencies table gains the rows above.**
+  `tests/test_dependency_docs.py` reads the bound before the marker, so the
+  rows match `pyproject.toml`. The table also gains one sentence: "The `local`
+  extra does not install PyTorch: install the build for your GPU from
+  https://pytorch.org first; on a Volta or older NVIDIA GPU that is
+  `torch==2.14.1` from the CUDA 12.6 index."
+
+A host on another interpreter does not need wfpy installed. Its environment
+needs PyTorch, then `diffusers transformers accelerate safetensors Pillow`
+(and `imageio imageio-ffmpeg` for MP4). The README lists these under the
+transport.
+
+### Safety
+
+- **Safetensors only.** Every load passes `use_safetensors=True`, so no pickle
+  file is ever read. A model without safetensors weights fails with
+  `unsafe-model`.
+- **No remote code.** `trust_remote_code` is always `False`, and
+  `custom_pipeline` is never passed. A model whose `model_index.json` names a
+  class that diffusers does not define is refused before the load.
+- **No token unless configured.** The host's environment sets
+  `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` and `HF_HUB_DISABLE_TELEMETRY=1`. The host
+  passes `token=False` unless the model's table names `token_env`. A token
+  found on the machine is never used by default.
+- **No download unless allowed** (see Downloads).
+- **No writes outside the paths of a request** (see The protocol).
+- **What a model makes is not checked.** A local model has no moderation of its
+  own, and wfpy adds none. An image validator can check the output.
+
+## The HTTP media transport
+
+`transport="http-media"` sends requests to a server that keeps its own model:
+an image or video server on this machine or on the network, or a hosted API.
+
+### Its name, and the `http` transport beside it
+
+`http` stays the conversing transport (chat completions). `http-media` is a
+separate transport, not a mode of `http`. It shares how the provider, the
+endpoint and the key are resolved, and nothing else: not the request, the
+reply or the retries. It uses `httpx` from the `agent` extra, as `http` does
+(`_invoke_runtime._invoke_agent` imports it at the start of its HTTP path).
+
+**Built as `http-media`**, as recommended; the maintainer may still choose
+another before the release. The names live in one constant,
+`_generation_runtime.GENERATION_TRANSPORTS`. Pull request 1 reserves the name:
+an agent that names it is refused until pull request 4 builds it.
+
+| name | for | against |
+| --- | --- | --- |
+| `http-media` | says HTTP and covers both images and video | names no shape |
+| `openai-images` | names the request shape | the same transport carries video, which OpenAI no longer serves (its Videos API was shut down on 2026-09-24, see Video) |
+| `http-images` | plain | wrong for video |
+
+### Endpoint, key and model
+
+- **`model=`** is resolved in this order:
+  1. a `[models.<name>]` table with `engine = "http"`;
+  2. `provider/model`, split as `_agent_request_runtime.
+     _resolve_provider_model` splits a chat model;
+  3. a bare model name, together with `endpoint=`.
+- **The endpoint** is a base URL ending before `/images`, for example
+  `http://127.0.0.1:8080/v1`. It is taken from, in order:
+  1. `endpoint=` on the decorator;
+  2. the table's `endpoint`;
+  3. the provider's default, from a new table `_MEDIA_PROVIDER_DEFAULTS`
+     beside `_PROVIDER_DEFAULTS` (`_agent_tools_runtime.py`). In 1.5.0 only
+     `openai` has a default: `https://api.openai.com/v1`, with `api =
+     "openai"`.
+
+  `WF_AGENT_ENDPOINT` and the `endpoint` of `config.json`
+  (`_agent_io_runtime._read_agent_config`) are not read. They name a chat
+  endpoint, and a chat endpoint asked for an image answers 404.
+- **The key** is taken from the table's `api_key_env`, else from
+  `_resolve_api_key(provider)` for a known provider (`OPENAI_API_KEY` for
+  `openai`, `_API_KEY_ENV`), else none. A key is sent as
+  `Authorization: Bearer <key>`. If no key is configured, no header is sent.
+  The key is never written to the debug meta or the logs.
+
+### The image request
+
+The dialect of the server is `options["api"]`, or the table's `api`:
+`openai` (the default), `localai`, `vllm-omni`, `sd-server` or `sglang`. A
+dialect is a small table in `_http_media_runtime.py`. It holds:
+
+- the field name the server uses for each common option, or "not taken";
+- how an edit is encoded;
+- which reply fields carry the image.
+
+The table below was read from each server's documentation on 2026-12-18:
+
+| | OpenAI Images | LocalAI 5.2.0 | vLLM-Omni 0.34.0 | sd-server (master-1257, 2026-12-17) | SGLang 1.0.0 |
+| --- | --- | --- | --- | --- | --- |
+| route | `POST /v1/images/generations` | same | same | same | same |
+| `steps` | not taken | `step` (generations), `steps` (edits) | `num_inference_steps` | `sample_params.sample_steps`, inside `<sd_cpp_extra_args>{json}</sd_cpp_extra_args>` in the prompt | only fields the loaded model declares |
+| `seed` | not taken | `seed` (honoured per its source) | `seed` | `seed`, inside the prompt's extra arguments | only if the model declares it |
+| `negative_prompt` | not taken | `negative_prompt` | `negative_prompt` | inside the prompt's extra arguments | only if the model declares it |
+| `guidance` | not taken | not verified | `guidance_scale` | `guidance.txt_cfg`, inside the prompt's extra arguments | only if the model declares it |
+| format | `output_format` (png, webp, jpeg) | by the response | b64 only | `output_format` | b64, or `url` only with persistent storage (else 400) |
+| reply | `data[].b64_json`, always for GPT image models | `b64_json` or `url` (under `/generated-images`) | `data[].b64_json` | `data[].b64_json` | `data[].b64_json` |
+| edits | JSON: `images[]` of `{image_url}` (data URLs allowed, 1 to 16), `mask` `{image_url}` | multipart: `image`, `mask` | multipart | the same fields as generations | not verified |
+| auth | Bearer | `--api-keys`, Bearer | not verified | Bearer or `X-Api-Key` | Bearer |
+
+How the request is built:
+
+- **Every request** carries `model` and `prompt`. It carries `size` when the
+  options set it, and `output_format` from the port's extension where the
+  dialect takes it.
+- **`response_format: "b64_json"`** is sent where the dialect takes it.
+  OpenAI calls the field legacy for its GPT image models, which always return
+  base64, so it is not sent there.
+- **A dialect that takes a seed gets one request per output port**, each with
+  that port's seed.
+- **A dialect that takes no seed (OpenAI) gets one request** with `n` equal to
+  the number of output ports.
+- **`options["extra"]`** is merged into the body last.
+- **A common option that the dialect does not take is refused.** This happens
+  when the class is made if the dialect is in the decorator, or at the first
+  firing if it comes from a table.
+
+### From the reply to a File token
+
+- **`b64_json`** is decoded and checked against the port's extension by its
+  first bytes:
+
+  | format | signature |
+  | --- | --- |
+  | PNG | `\x89PNG\r\n\x1a\n` |
+  | JPEG | `\xff\xd8\xff` |
+  | WebP | `RIFF`, then `WEBP` at offset 8 |
+  | GIF | `GIF8` |
+  | MP4 | `ftyp` at offset 4 |
+
+  A mismatch is an error that names both formats. wfpy does not convert the
+  file. The bytes are written to the path the step chose under `generated/`,
+  and the step copies them as for the local transport.
+- **`url`** is fetched with a GET, within the same timeout. A relative URL is
+  resolved against the endpoint. The key is sent only if the URL's origin
+  (scheme, host and port) is the endpoint's.
+- **The server's bytes are never re-encoded.**
+- **The reply's `usage`** goes to the debug meta and to the finish line. This
+  is token counts for OpenAI: "usage" with input and output tokens, and no cost
+  field. A `revised_prompt` goes to the debug meta.
+
+### Timeouts, retries and cost
+
+- **Timeout.** `timeout_ms` is the `httpx` timeout of each request: 600 s by
+  default for an image. OpenAI's guide says "Complex prompts may take up to 2
+  minutes"
+  (https://developers.openai.com/api/docs/guides/image-generation, read
+  2026-12-18).
+- **Retried**, at most three attempts:
+  - a connect error;
+  - HTTP 429 with code `rate_limit_exceeded` or `slow_down`;
+  - HTTP 502, 503 and 504.
+
+  The wait comes from `Retry-After` when the server gives it (capped at 60 s),
+  else 2, 4 and 8 s.
+- **Not retried:**
+  - **a read timeout,** because the server may have generated and billed the
+    image, so a retry could pay twice;
+  - **HTTP 500,** for the same reason;
+  - **429 `credit_balance_exhausted` and the spend-limit codes;**
+  - **400 `moderation_blocked`,** because the same prompt is refused again; the
+    message quotes `moderation_details`;
+  - **401, 403 and 404.**
+
+  The codes are from https://developers.openai.com/api/docs/guides/rate-limits
+  and the image API reference, read 2026-12-18.
+- **Cost.**
+  - wfpy computes no money. OpenAI returns token counts and no cost. Prices
+    change: the first study's price table already names models that are now
+    retired (DALL-E on 2026-05-12, `gpt-image-1` on 2026-10-23, `gpt-image-1-
+    mini` and `gpt-image-1.5` on 2026-12-01, per
+    https://developers.openai.com/api/docs/deprecations, read 2026-12-18).
+  - The finish line prints the usage as the server gave it. The run record
+    gains nothing in 1.5.0; phase 1 of `observability.md` would carry it.
+  - An attempt after a failed validator is another paid image. Its start line
+    says "attempt 2 of 3". On a server that takes no seed, the new attempt
+    differs only by the server's own randomness.
+
+### Job-style APIs
+
+**Images: none in 1.5.0.** OpenAI's Images API has no background mode, and its
+Batch API's 24-hour window does not fit a firing (deprecations and background
+pages, read 2026-12-18). sd-server's native `/sdcpp/v1/img_gen` and xAI's
+deferred images are not used; the synchronous routes of the same servers are.
+
+**Video: every remote video API is job-style.** They are covered in Video.
+
+## Video
+
+### Local video, through the same host
+
+A video agent is a generation agent whose output ports have a video
+extension. The diffusers engine loads the pipeline class named in the model's
+`model_index.json`. That class must be one diffusers defines (see Safety).
+Text-to-video uses no image input. Image-to-video uses one, which is passed as
+the pipeline's `image`.
+
+Video pipelines in diffusers 0.43.0, from their `__call__` signatures
+(https://github.com/huggingface/diffusers/blob/v0.43.0/src/diffusers/pipelines/,
+read 2026-12-18):
+
+| pipeline | default size | default frames | steps, guidance | frame count argument | frame rate argument | step callback |
+| --- | --- | --- | --- | --- | --- | --- |
+| `WanPipeline`, `WanImageToVideoPipeline` | 832 by 480 | 81 | 50, 5.0 | `num_frames` | none | yes |
+| `CogVideoXPipeline`, `CogVideoXImageToVideoPipeline` | from the transformer's config (720 by 480 for 2b) | 49 | 50, 6 | `num_frames` | none | yes |
+| `LTXPipeline`, `LTXImageToVideoPipeline` | 704 by 512 | 161 | 50, 3 | `num_frames` | `frame_rate` (25) | yes |
+| `SanaVideoPipeline` | 832 by 480 | 81 | 50, 6.0 | `frames` | none | yes |
+| `Kandinsky5T2VPipeline` | 768 by 512 | 121 | 50, 5.0 | `num_frames` | none | yes |
+| `MotifVideoPipeline` | 1280 by 736 | 121 | 50, no `guidance_scale` | `num_frames` | none | yes |
+| `HunyuanVideo15Pipeline` | | 121 | 50, no `guidance_scale` | `num_frames` | none | **no** |
+
+The engine maps the options onto a pipeline by reading its call's signature:
+
+- `size` becomes `height` and `width`;
+- `frames` becomes `num_frames` or `frames`, whichever the call takes;
+- `fps` becomes `frame_rate` where the call takes it, and is always the frame
+  rate of the file written;
+- `steps` becomes `num_inference_steps`;
+- `guidance` becomes `guidance_scale`, and is refused with `bad-options` where
+  the call has no such argument;
+- the seed becomes a `torch.Generator`.
+
+Two kinds of constraint are left to the pipeline:
+
+- **Sizes.** Wan raises `ValueError` if the height or width is not divisible by
+  16, and LTX does the same for 32. The host turns these errors into
+  `bad-options`, quoting the pipeline.
+- **Frame counts.** Wan logs a warning and rounds a frame count that is not
+  4k+1. The reply records the frames written, and the finish line says so when
+  they differ from the options.
+
+A pipeline whose call does not take `callback_on_step_end` cannot be cancelled
+between steps (`HunyuanVideo15Pipeline`, and modular pipelines, which "don't
+carry the `callback_on_step_end` and `interrupt` mechanism" per
+https://huggingface.co/docs/diffusers/en/using-diffusers/callback, read
+2026-12-18). The host refuses such a pipeline with `unsupported-pipeline` in
+1.5.0. Otherwise a timeout of a minutes-long generation would have to kill the
+host.
+
+**Small, ungated video models with permissive licences.** The figures in this
+table come from the model cards (https://huggingface.co/<id>) and the hub API
+(https://huggingface.co/api/models/<id>), read 2026-12-18. None of them was
+downloaded or run for this proposal.
+
+| model | licence | download | memory (card) | time (card) | dtype the card asks for |
+| --- | --- | --- | --- | --- | --- |
+| `zai-org/CogVideoX-2b` | Apache-2.0 | 13.8 GB | "from 4GB" in FP16 with diffusers' optimizations, about 3 times more without | about 90 s on one A100, 45 s on one H100, 50 steps, 49 frames at 720 by 480 | FP16 ("trained with FP16") |
+| `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | Apache-2.0 | 28.9 GB, of which the UMT5 text encoder in F32 is 22.7 GB | 8.19 GB (the original repository's code, with offload) | 5 s of 480p in about 4 minutes on an RTX 4090 (same) | bf16, VAE in fp32 |
+| `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | Apache-2.0 | 34.2 GB | at least 24 GB, with offload | 5 s of 720p in under 9 minutes on one consumer GPU | bf16 |
+| `Efficient-Large-Model/SANA-Video_2B_480p_diffusers` | Apache-2.0 | 14.0 GB | not stated | 5 s of 720p in 71 s, or 29 s with NVFP4, on an RTX 5090 | bf16 or fp32 |
+| `kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers` | MIT | 23.9 GB (with `.bin`, Flax and TF copies, which `use_safetensors=True` does not read; not verified) | not stated | not stated | bf16 |
+| `Motif-Technologies/Motif-Video-2B` | Apache-2.0, which the card's source marks as a placeholder ("TODO: confirm final license") | 17.3 GB | about 30 GB; 19 GB with model offload; 15 GB adding FP8 | 14.75 s per step on an RTX 4090 | bf16 |
+
+Excluded:
+
+- **LTX-Video**, whose licences are "academic or research purposes only"
+  (2B v0.9) or the LTXV Open Weights License, which requires a paid licence of
+  companies with annual revenues of at least 10 million dollars (v0.9.6 and
+  later);
+- **AnyFlow**, whose licence is non-commercial;
+- **HunyuanVideo 1.5**, which has a custom licence and 8.3B parameters.
+
+**The model to check 1.5.0 with is `CogVideoX-2b`.** Volta GPUs have no bf16
+tensor cores: the NVIDIA Ampere tuning guide lists 16-bit tensor core inputs
+as "Volta: FP16" and "Ampere: FP16 / BFloat16"
+(https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html, read
+2026-12-18). Every other card in the table asks for bf16. CogVideoX-2b was
+trained in FP16, and its card recommends "the precision the model was trained
+with". It is also the smallest download. Its time on this project's GV100 is
+not known; the card's A100 figure is the nearest one. Wan 2.1 1.3B is the
+second check, on a GPU with bf16 (Ampere or newer). Neither model was
+downloaded: the brief for this proposal allowed one model, the image model.
+
+**Memory.** A video model is larger than Vega, and diffusers offers ways to
+trade time for memory (https://huggingface.co/docs/diffusers/en/optimization/memory,
+read 2026-12-18):
+
+| table key | diffusers call | the docs say |
+| --- | --- | --- |
+| `offload = "model"` | `enable_model_cpu_offload()` | a "faster alternative" to sequential offload, with smaller savings; 19 GB against 33 GB for CogVideoX-5b (CogVideoX page) |
+| `offload = "sequential"` | `enable_sequential_cpu_offload()` | "extremely slow"; under 4 GB against about 33 GB for CogVideoX |
+| `offload = "group"` | `enable_group_offload(...)` | with `use_stream=True`, needs "2x the amount of memory as the model size" of CPU memory |
+| `vae_tiling = true` | `pipe.vae.enable_tiling()` | 11 GB with model offload for CogVideoX |
+
+Offload is a machine setting: it goes in the model's table, not in the
+decorator, and it is part of the model's key. Offload installs hooks and must
+not be combined with `.to(device)` ("Don't move the pipeline to CUDA before
+calling" it), so the engine does one or the other. The diffusers memory page
+says `AutoencoderKLWan` supports neither slicing nor tiling, but its v0.43.0
+source defines `enable_tiling()`. The engine calls `enable_tiling()` where the
+VAE defines it, and says that it is absent otherwise.
+
+**What writes the file.**
+
+- **`.mp4`** is written by `diffusers.utils.export_to_video`
+  (`export_utils.py`, diffusers 0.43.0). It writes through imageio's ffmpeg
+  plugin with `libx264` and `yuv420p`, quality 5 of 10
+  (https://imageio.readthedocs.io/en/stable/_autosummary/imageio.plugins.ffmpeg.html,
+  read 2026-12-18). It needs `imageio` and `imageio-ffmpeg`. The
+  `imageio-ffmpeg` wheel ships its own ffmpeg (68 MB for manylinux x86_64,
+  downloaded here).
+- **Without imageio,** diffusers falls back to OpenCV's `mp4v` writer
+  (`_legacy_export_to_video`), which never calls `video_writer.release()`.
+  **With imageio but without imageio-ffmpeg,** it raises after the generation.
+  Both failures would come after minutes of GPU work. The host therefore
+  imports `imageio_ffmpeg` when it loads a video model for an `.mp4` port, and
+  fails with `engine-missing`, naming `wfpy[video]`, before any generation.
+- **imageio scales a frame up** to a multiple of 16 (`macro_block_size=16`).
+  wfpy therefore refuses, when the class is made, a `size` for an `.mp4` port
+  that is not a multiple of 16 in both directions.
+- **`.gif`** is written by `export_to_gif`, with Pillow and no extra.
+- **`.webm`** is not in 1.5.0.
+
+imageio 2.38.1 and later require Python 3.11 (https://pypi.org/pypi/imageio/json,
+read 2026-12-18). The `video` extra carries the same marker as `local`.
+
+### Remote video
+
+Every remote video API is a job: submit, wait, fetch. The APIs differ in every
+part, as the table below shows (each read 2026-12-18; sources at the end):
+
+| service | submit | wait | cancel | how long the result is kept |
+| --- | --- | --- | --- | --- |
+| vLLM-Omni 0.34.0 | `POST /v1/videos` (multipart) | `GET /v1/videos/{id}`: `queued`, `in_progress`, `completed`; content at `/content` | `DELETE /v1/videos/{id}` | a time set by an environment variable |
+| SGLang 1.0.0 | `POST /v1/videos` | `GET /v1/videos/{id}`: `queued`, `in_progress`, `completed`, `failed` | `DELETE` | not verified |
+| sd-server | `POST /sdcpp/v1/vid_gen`, answered 202 | `GET /sdcpp/v1/jobs/{id}` | its cancel route | 600 s after completion |
+| fal | `POST https://queue.fal.run/{owner}/{app}` | `GET .../requests/{id}/status`: `IN_QUEUE`, `IN_PROGRESS`, `COMPLETED` (a failure is also `COMPLETED`, with `error`) | `PUT .../cancel` (200 removed, 202 signalled, 400 already complete) | 1 hour; 6 minutes for results of 10 KB or more |
+| Replicate | `POST /v1/predictions` (`Prefer: wait` up to 60 s) | `GET /v1/predictions/{id}`: `starting`, `processing`, `succeeded`, `failed`, `canceled`, `aborted` | `POST .../cancel` | inputs, outputs and logs removed after an hour |
+| Runway | `POST /v1/text_to_video`, `/v1/image_to_video` | `GET /v1/tasks/{id}`, no more often than every 5 s | `DELETE /v1/tasks/{id}`, which does not guarantee that generation stops | output URLs expire within 24 to 48 hours |
+| Gemini API (Omni Flash) | `POST /v1beta/interactions` with `background=true` | `GET /v1beta/interactions/{id}`: `in_progress`, `completed`, `failed`, `cancelled` | `POST .../{id}/cancel` | 55 days on the paid tier, 1 day on the free tier; files 48 hours |
+| OpenAI | the Videos API and Sora 2 were shut down on 2026-09-24, with no replacement | | | |
+
+**Remote video in 1.5.0: one dialect, last and droppable**, as recommended:
+the `/v1/videos` shape that vLLM-Omni and SGLang share, in the last pull
+request of the release, which can be dropped. That shape needs no account, can be tested
+against a loopback stub, and is the one the two self-hosted servers agree on.
+The hosted services each need a dialect of their own, and none is in 1.5.0.
+
+- **The alternative** is no remote video in 1.5.0. That costs nothing now, and
+  decision 2's "video models" is then met by the local transport alone.
+- **The other alternative** is a hosted service in 1.5.0. Its cost is an
+  account and paid calls to test it, and a dialect that may change: two of the
+  services above changed their API this year (the OpenAI and Gemini rows).
+
+**How a job firing waits, is cancelled and resumes:**
+
+- **Submit.** The firing sends the job and stores its id on the actor in a new
+  field, `RuntimeActor.media_job`. The field holds the id, the endpoint, the
+  attempt, a digest of the firing's inputs, and the time of submission. It is
+  added to `_checkpoint_runtime.actor_state` and `restore_actor_state`, which
+  CLAUDE.md requires of new per-actor state.
+- **Wait.** The firing polls every 5 s until the job is `completed` or
+  `failed`, then fetches the content into the chosen path. Five seconds is
+  Runway's stated minimum and fits the others. The whole wait is limited by
+  `timeout_ms`. The firing clears `media_job` before it ends, so a journal
+  entry never holds one.
+- **Cancel on timeout.** When `timeout_ms` passes, the firing sends `DELETE`
+  for the job and raises.
+- **Cancel when the run stops for another reason** (another actor failed, or
+  Ctrl-C). The job is left running. Its id stays in the actor's state, which
+  the checkpoint keeps.
+- **Resume.** A firing first reads `media_job`. If the job matches the inputs'
+  digest and the attempt, the firing polls that job instead of submitting a new
+  one. If the server answers 404 (the job expired), the firing submits again,
+  with a warning that the earlier job may have been paid for.
+- **A `SIGKILL` writes no checkpoint,** so the job is lost, and may have been
+  paid for.
+
+### What changes for minutes-long firings
+
+- **The default `timeout_ms`** of a video agent is 3,600,000 ms (see The
+  decorator).
+- **A worker is held.** The firing's thread waits on a pipe or between polls.
+  The default pool is `min(32, os.cpu_count() + 4)` threads (`execute_plan`'s
+  docstring), so other actors keep firing. With `max_workers=1`, nothing else
+  runs meanwhile.
+- **The GPU limit.** With `max_concurrent = 1`, an image agent on the same host
+  waits behind a video, and its start line says what it waits for. Two hosts
+  on two devices keep them apart.
+- **Progress.** The host's step events go to the event stream, so a long
+  firing shows where it is.
+- **A failure loses the work done.** A firing that fails after four minutes is
+  run again on resume, from the start, with the same seed: the same picture,
+  not the same bytes.
+
+### What 1.5.0 promises for video, and what it does not
+
+1.5.0 promises:
+
+- a local video model whose diffusers pipeline takes `callback_on_step_end`;
+- text to video, or image to video from one reference image;
+- MP4 output (with `wfpy[video]`) or GIF output;
+- running on the device of its host, cancelled between steps;
+- and, if the last pull request lands, the `/v1/videos` dialect.
+
+1.5.0 does not promise:
+
+- audio (LTX-2 writes it through PyAV, `encode_video`);
+- video to video, long multi-prompt video, frame interpolation or upscaling;
+- the hosted video services;
+- any figure for time or memory on a particular GPU: no video model was run
+  for this proposal.
+
+## What the rest of the system sees
+
+### The journal, the checkpoint and replay
+
+- **The journal.** A generation firing is journalled like any wrapped firing.
+  The entry holds the tokens it took (strings and `File` paths), the tokens it
+  put (the `File` paths of the files it wrote), and its `actor_state`
+  (`fireCount`, and no chat history).
+- **Replay at a step** (`Journal.replay_firing`) enqueues the recorded `File`
+  tokens again. Their paths are absolute, under the earlier run's folder
+  (`run()` resolves the output folder, `runner.py:3030`). No file is copied, no
+  host is started, and no model is loaded. The earlier run's folder must still
+  exist, as it must today for any agent's file. A test replays every firing of
+  a generation agent and checks that no host starts.
+- **The checkpoint.** A failed run's checkpoint holds the queues. The firing
+  that failed gave its tokens back, so a resume fires it again. Its
+  `fire_count` is restored, so it gets the same seed. Neither the host nor the
+  model is in the checkpoint.
+- **A remote video job in progress** is in the checkpoint through `media_job`
+  (see Remote video).
+
+### The graph export and the rewrite engine
+
+- **`options`** is exported by `_graph_export._build_agent_meta` as one
+  argument, `options`, whose value is JSON, in the way `mcpServerConfigs` and
+  `outputValidators` are exported today.
+- **The rewrite engine writes it back** through
+  `merge_definition_annotation_args`, which checks argument names against the
+  decorator's signature (`_wfpy_decorator_keywords`).
+- **A defect in the round trip.** `_normalize_python_literal_name`
+  (`rewrite.py`) turns `true`, `false` and `null` into Python only at the top
+  level of a value. The export's own comment on `outputValidators` relies on
+  validator configs containing "no booleans/None". An `options` value with a
+  boolean or `null` inside it (`"extra": {"enable_safety_checker": false}`)
+  would therefore be written back as `false`, which Python does not read. The
+  fix is to normalize at any depth, with a round-trip test that has a boolean
+  and a `null` inside a nested dictionary.
+- **`transport`** is already exported when it is not `http`, and `timeoutMs`
+  always (`_build_agent_meta`, line 488). The value written is the one in
+  force.
+- **The static export** (`_static_plan.py`, from
+  `RewriteEngine.export_workflow_graph`) builds agent metas without an
+  `AgentSpec`. How it carries `options` will be checked when that pull request
+  is written. `tests/test_static_plan.py` holds the static export to the
+  runtime's on every example, so the new example is checked there.
+
+### The IDE
+
+The IDE draws an agent's fields from the export. For a generation agent, most
+of them mean nothing (see The decorator). The requirement, stated here and not
+built in 1.5.0:
+
+- **The sidecar gains a feature, `agentTransports`**, in `sidecar.FEATURES`
+  (`sidecar.py`). It gives, per transport, the fields that are used, ignored
+  and refused, and the option schema: each key, its type, its transports and
+  its kind (image or video).
+- **The IDE draws the field set of the node's transport**, and the keys of
+  `options` as fields.
+- **The IDE never writes back a refused field.**
+
+wfpy-ide and dialogram read the feature. Until they do, a generation agent is
+drawn as any agent, with `options` as one JSON field.
+
+### The start line and the logs
+
+| transport | start line |
+| --- | --- |
+| `local` | `transport=local, model=vega (segmind/Segmind-Vega@7714c43), engine=diffusers, host=default (cuda:1)`, the device as the host's table names it |
+| `http-media` | `endpoint=https://api.openai.com/v1 (openai), model=gpt-image-2.6-flare, api=openai` |
+
+- **The start line** comes from `_agent_start_summary`; its content per
+  transport is in the table above.
+- **A firing that waits** adds `r waiting for model vega (i is generating)`,
+  naming each firing by its instance path.
+- **The first firing on a host** adds `model host 'default' started (python
+  3.14.4, pid N)`, then `i: loaded vega in 4.2 s`.
+- **A run that downloads** says so before the download starts.
+- **The finish line** gives each port's size, frames and seed, and the times;
+  for `http-media` it also gives the usage.
+- **The host's stderr** goes to the logger `wfpy.model_host` at debug level,
+  and its last 50 lines, each cut to its start and its end, go into the
+  message of any error.
+
+### Shipped skills
+
+`wfpy-agent-nodes` (`src/wfpy/skills/wfpy-agent-nodes/SKILL.md`) gains a
+section on generation agents. Each sentence in it is held by a small workflow
+in `tests/test_shipped_skill_claims.py`, on the fake engine:
+
+- the prompt is a template with `{in.Port}`, and a placeholder that names no
+  input is refused;
+- one firing is one file per port;
+- a failed validator fires again with a new seed, and never sends a repair
+  prompt;
+- a model that is not cached fails with the command that pulls it;
+- `skill=` on a generation agent is refused when the class is made.
+
+### Examples
+
+The new tutorial example uses the fake engine (`model="fake:watercolor"`), so
+it stays offline, with no credentials and no extra, as `tests/test_examples.py`
+requires. Its docstring's `Run it::` block names the real model to use on a
+machine with a GPU, after `wfpy models pull`.
+
+The fake engine writes the same bytes for the same request, so the
+`EXPECTATIONS` table could compare a hash of the file. A new compare mode,
+`png`, instead checks the signature, the width and the height. That mode does
+not break if the fake engine's chunk changes.
+
+**The example's number is settled in pull request 7.** Main has examples 01 to
+17. The 2.0 branch (timed tokens) adds 18 to 21.
+
+- **We recommend 18 on main.** The 2.0 branch then renumbers its four examples
+  when it takes 1.5.0. That costs four renames and four entries in the
+  `EXPECTATIONS` table, on the branch that is not yet released.
+- **The alternative is 22.** That leaves a gap from 18 to 21 in the 1.5.0
+  release.
+
+## The pull requests of 1.5.0
+
+Each pull request is tested offline. Its tests run on every Python version in
+CI unless the row says otherwise.
+
+| # | contents | offline tests | leaves for the next |
+| --- | --- | --- | --- |
+| 1 | The common surface and the local transport on the fake engine: `core.agent`'s checks, `options`, and the default of `timeout_ms`; `_generation_runtime.py` (the template, the seeds, the option schema, dispatch); `_model_host.py` (the protocol, the pool, the fake engine and its PNG and GIF); `_model_host_client.py` (start, requests, cancel, interrupt, host death, run counting, the bounds on every wait); reading `[hosts.*]` and `[models.*]`; the branches in `_step_agent`; the start line | refusals; template rules; seeds by instance path, fire count, attempt and port; two agents and one load; a cancel within one fake step; a killed host gives the firing's tokens back and the next run starts it again; validator retries with a new seed; journal replay starts no host; the last run's end ends the host; an interrupt cancels the run's generations and no other run's, in a control body too; a host being closed is not handed out; a PNG, JPEG and WebP through the staging reach the host by their own paths; a host whose wfpy is killed while a fork holds its stdin ends, also before it read its parent; every wait bounded; many runs leave no descriptor or thread | the diffusers engine |
+| 2 | The diffusers image engine (text to image, image to image, inpainting); the download rule; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; `test_dependency_docs.py` | the export |
+| 3 | The export and rewrite of `options`, rewrite's normalization at any depth, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the sidecar feature's content; `test_static_plan.py` | nothing |
+| 4 | `http-media` for images: the dialects, generations and edits, retries, fetching a URL, the usage | a loopback `http.server` stub per dialect; the retry and no-retry codes; the key withheld from another origin; a format mismatch. Needs `httpx`: runs in CI's `test-agent` job | video |
+| 5 | Local video: the video branch of the diffusers engine, MP4 and GIF writing, offload and tiling, the `video` extra | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
+| 6 (droppable) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
+| 7 | The example, the skill section and its tests, the README section, the CHANGELOG, the version 1.5.0 | `test_examples.py` with the `png` mode; `test_shipped_skill_claims.py`; `test_version.py` | nothing |
+
+The example and the skill come last because their text describes the whole
+surface. Pull request 1 could carry them, at the cost of rewriting them in
+pull requests 2 and 4.
+
+Checks on the real model are not part of CI. Each of pull requests 2 and 5
+comes with a script and its output on this project's GV100. For 2, that is
+Vega: one image, image to image, a cancel, a host killed in the middle of a
+step, and two agents sharing one load. For 5, that is CogVideoX-2b, if its
+download is allowed.
+
+## What 1.5.0 does not do
+
+| limit | what would lift it |
+| --- | --- |
+| No eviction: a load that does not fit is refused | evicting the least recently used idle model, using the peak recorded for each model |
+| A host is not shared across processes: a `wfpy run` child or a second terminal loads its own copy | a host reached over a socket, which is the wfpy 2.0 service direction |
+| No LoRA, ControlNet, VAE swap or IP-Adapter; the `control` role is only a name | weight options in the key and in the options |
+| Two firings on one model never share a batch | a batching window in the host |
+| The same seed gives the same picture, not the same bytes, across runs | nothing in wfpy; the journal's file is the only copy of the bytes |
+| One model never spans several GPUs | `device = "balanced"` with diffusers' device map |
+| Hosted video APIs (fal, Replicate, Runway, the Gemini API, xAI), xAI's images and job-style image APIs are not supported | one dialect each |
+| ComfyUI is not a transport | a ComfyUI dialect, whose routes carry "No compatibility guarantee across releases" |
+| No audio | `encode_video` with PyAV |
+| Pipelines that cannot be cancelled between steps are refused | cancelling by killing the host, said on the start line |
+| No `.webm` | another imageio writer |
+| No cost in money | phase 1 of `observability.md`, with a price table someone keeps |
+| No moderation of local output | a validator |
+| MPS and CPU hosts are designed but not measured; no Apple machine was available | a run on one |
+| Windows is not tested; the host is started in a process group of its own there, a kill ends the host alone, its pipes are read and written with no time limit, the watch of wfpy's own process does not run, and only the end of its stdin ends a host whose wfpy is gone | a CI job on Windows |
+| Where `os.waitid` is missing (macOS before Python 3.13), the helpers of a host that exited by itself are not killed | a pidfd or a kqueue watch of the host's exit |
+| A wfpy whose pid another process took within a second is not seen gone by the host's second watch | a pidfd held by the host, where the platform has one |
+| A host in a pid namespace other than wfpy's (a sandbox with `--unshare-pid`) does not watch wfpy's pid: it ends with its parent or the end of its stdin, so a wfpy killed while a fork of it holds that stdin leaves the host running, unless the sandbox ends with wfpy (`bwrap --die-with-parent`) | wfpy's pid as the host's namespace sees it, which only the sandbox knows |
+| A second Ctrl-C while an interrupted generation's outputs are removed can leave one of them on disk | removing the outputs with the interrupt held off |
+| A run left in a daemon thread at the interpreter's exit waits for its generation in flight to end | a public hook that runs before the interpreter joins the executors' threads |
+| A wfpy killed outright in the middle of a file's write can leave the part written | writing under another name and renaming, with the format given to the image library |
+
+## What is still open
+
+1. **The four items once marked "to decide"** are built to the
+   recommendations (`options` as a dictionary, the name `http-media`, remote
+   video last and droppable) or left to pull request 7 (the example's number).
+   The maintainer may change any of them before the release; each lives in one
+   place in the code.
+2. **The download of CogVideoX-2b (13.8 GB)** for the video check. The brief
+   for this proposal allowed one model.
+3. **Whether `wfpy models pull` should also accept a folder**, and copy it into
+   the cache.
+4. **Whether a host's `env` may set `HF_TOKEN`.** We say it must not, and that
+   `token_env` is the only route, so that a token appears in one place.
+5. **The merge with 2.0.** A generation firing is a measured firing like any
+   agent's (`timed-tokens.md`, phase 3). Nothing in this proposal reads the
+   clock. That is to be checked when 1.5.0 is merged into the 2.0 branch.
+6. **The `parameters` chunk.** Other tools read a text form, which differs
+   between tools; wfpy writes JSON. Whether to also write the common text form
+   is open.
+
+## Sources
+
+Read on 2026-12-18 unless marked otherwise.
+
+- OpenAI image generation:
+  - https://developers.openai.com/api/reference/resources/images/methods/generate
+  - https://developers.openai.com/api/reference/resources/images/methods/edit
+  - https://developers.openai.com/api/docs/guides/image-generation
+  - https://developers.openai.com/api/docs/guides/rate-limits
+  - https://developers.openai.com/api/docs/deprecations
+  - https://developers.openai.com/api/docs/guides/video-generation (the shutdown of the Videos API)
+- LocalAI 5.2.0:
+  - https://localai.io/docs/models/capabilities/vision/image-generation/
+  - its `image.go` and `request.go` on GitHub
+- vLLM-Omni 0.34.0:
+  - https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/image_generation_api/
+  - `image_edit_api/`
+  - `videos_api/`
+- stable-diffusion.cpp server (master-1257-9496c7b):
+  - https://github.com/leejet/stable-diffusion.cpp/tree/master/examples/server
+  - its `api.md`
+- SGLang 1.0.0: https://docs.sglang.io/diffusion/api/openai_api.html
+- xAI: https://docs.grok.com
+- Gemini API:
+  - https://aistudio.google.com/docs/video
+  - `/docs/omni`
+  - `/docs/background-execution`
+  - `/docs/interactions-overview`
+  - `/docs/files`
+  - `/docs/deprecations`
+
+  The older https://ai.google.dev pages redirect there.
+- fal:
+  - https://fal.ai/docs/api-reference/inference-api/queue/submit (and `status`, `result`, `cancel`)
+  - https://fal.ai/docs/documentation/model-apis/inference/webhooks
+- Replicate:
+  - https://api.replicate.com/openapi.json
+  - https://replicate.com/docs/topics/predictions/create-a-prediction
+  - https://replicate.com/docs/topics/predictions/data-retention
+- Runway:
+  - https://docs.dev.runwayml.com/ai-context.md
+  - https://docs.dev.runwayml.com/openapi.json
+  - https://docs.dev.runwayml.com/assets/outputs
+- diffusers 0.43.0:
+  - https://github.com/huggingface/diffusers/tree/v0.43.0 (`pipelines/__init__.py`, the video pipelines, `utils/export_utils.py`, `utils/import_utils.py`, `models/autoencoders/autoencoder_kl_wan.py`, `pipelines/pipeline_utils.py`)
+  - https://huggingface.co/docs/diffusers/en/optimization/memory
+  - https://huggingface.co/docs/diffusers/en/using-diffusers/callback
+  - https://huggingface.co/docs/diffusers/en/api/pipelines/wan, `cogvideox`, `ltx_video`, `hunyuan_video15`
+- imageio:
+  - https://imageio.readthedocs.io/en/stable/_autosummary/imageio.plugins.ffmpeg.html
+  - https://github.com/imageio/imageio/blob/v2.38.2/imageio/plugins/__init__.py
+- PyPI:
+  - https://pypi.org/pypi/diffusers/json
+  - https://pypi.org/pypi/torch/json
+  - https://pypi.org/pypi/imageio/json
+  - https://pypi.org/pypi/imageio-ffmpeg/json
+- Model cards and hub API: https://huggingface.co/<id> and https://huggingface.co/api/models/<id>, for each model in the video table and for `segmind/Segmind-Vega`.
+- PyTorch:
+  - https://dev-discuss.pytorch.org/t/notice-cuda-12-6-wheels-will-no-longer-be-published-from-pytorch-2-15-drops-maxwell-pascal-volta/3432
+  - https://dev-discuss.pytorch.org/t/dropping-volta-support-from-cuda-12-8-binaries-for-release-2-11/3290
+- NVIDIA: https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html
+- Read for the second study and not read again: the ComfyUI server pages, the diffusers server guide, and the Ollama FAQ (URLs above).
+- Measured on 2026-12-18, on a Quadro GV100 (compute capability 7.0, 32 GB), with Python 3.14.4, torch 2.14.1+cu126 and diffusers 0.43.0: the second study's sections 4.2 to 4.4, and the rebuild for this proposal (one image at 1024 by 1024, 25 steps, in 4.39 s).
