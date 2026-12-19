@@ -624,7 +624,9 @@ def _string_value(node: cst.CSTNode | None) -> str | None:
 def _string_constant(node: cst.CSTNode) -> str | None:
     """The value of a string literal, plain (`"Out"`, `'Out'`) or written in
     parts (`"O" "ut"`), else None; None too for one Python refuses to read
-    (`"\\N{BOGUS}"`), which libcst parses."""
+    and libcst parses: one with a NUL character, one with a `\\N{...}` name
+    newer than this Python's Unicode data, and before libcst 1.10 one with
+    any escape Python refuses (`"\\N{BOGUS}"`, `"\\x4"`)."""
     if isinstance(node, (cst.SimpleString, cst.ConcatenatedString)):
         try:
             # An escape Python does not know (`"C:\\dir"`) warns as it is

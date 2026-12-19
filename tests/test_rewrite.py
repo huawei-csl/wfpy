@@ -1615,9 +1615,43 @@ def test_python_literal_writes_a_float_that_is_not_finite_as_the_call_that_makes
         assert back == value or (math.isnan(value) and math.isnan(back))
 
 
-def test_delete_edge_reads_a_port_name_written_in_parts_and_passes_over_a_bad_escape(
+def test_delete_edge_reads_a_port_name_written_in_parts_and_passes_over_one_python_cannot_read(
     tmp_path: Path,
 ) -> None:
+    """A string Python refuses to read names no port, in the file or in what
+    the IDE gives, and is no crash. libcst parses a NUL character in a
+    string, 1.9 and 1.10 alike, and Python refuses it on every version."""
+    source = r"""
+from wfpy import workflow, connect
+
+
+@workflow
+def demo():
+    a = A()
+    connect(a.out, "Out<NUL>")
+    connect(a.out, "O" "ut")
+""".replace("<NUL>", "\x00")
+    engine = _engine_from_source(tmp_path, source)
+    # The IDE's string, which Python refuses, against "O" "ut", which it reads.
+    with pytest.raises(RewriteError, match="Edge not found"):
+        engine.delete_edge(workflow="demo", from_expr="a.out", to_expr="'Out\x00'")
+    engine.delete_edge(workflow="demo", from_expr="a.out", to_expr="'Out'")
+    engine.save()
+    body = Path(engine.file_path).read_text(encoding="utf-8").split("def demo", 1)[1]
+    assert '"O" "ut"' not in body
+    assert '"Out\x00"' in body
+
+
+def test_a_delete_passes_over_an_escape_python_refuses_or_refuses_the_file_as_python_does(
+    tmp_path: Path,
+) -> None:
+    """`"\\N{NO SUCH NAME}"` is a literal Python refuses. libcst before 1.10
+    parses it, and a delete passes over it. libcst 1.10 refuses it, and the
+    file is one with a syntax fault: a delete is refused and nothing is
+    written, and the export draws the rest of the file with Python's error
+    at the line. Which of the two is asked of the parser, not its version."""
+    from wfpy.sidecar import _handle_request
+
     source = r"""
 from wfpy import workflow, connect
 
@@ -1628,14 +1662,42 @@ def demo():
     connect(a.out, "\N{NO SUCH NAME}")
     connect(a.out, "O" "ut")
 """
-    engine = _engine_from_source(tmp_path, source)
-    engine.delete_edge(workflow="demo", from_expr="a.out", to_expr="'Out'")
-    with pytest.raises(RewriteError, match="Edge not found"):
-        engine.delete_edge(workflow="demo", from_expr="a.out", to_expr=r"'\N{BOGUS}'")
-    engine.save()
-    body = Path(engine.file_path).read_text(encoding="utf-8").split("def demo", 1)[1]
-    assert '"O" "ut"' not in body
-    assert "NO SUCH NAME" in body
+    path = tmp_path / "wf.py"
+    path.write_text(source, encoding="utf-8")
+    try:
+        cst.parse_module(source)
+        parsed = True
+    except cst.ParserSyntaxError:
+        parsed = False
+
+    delete = _handle_request(
+        {
+            "file": str(path),
+            "op": "wfpy.deleteEdge",
+            "args": {"workflow": "demo", "from_expr": "a.out", "to_expr": "'Out'"},
+        }
+    )
+    body = path.read_text(encoding="utf-8")
+    if parsed:
+        assert delete.status == "ok"
+        assert '"O" "ut"' not in body
+        assert "NO SUCH NAME" in body
+        return
+    assert delete.status == "error"
+    assert body == source
+
+    export = _handle_request(
+        {"file": str(path), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "demo"}}
+    )
+    assert export.status == "ok"
+    graph = (export.diagnostic or {})["graph"]
+    assert graph["partial"] is True
+    errors = [(error["code"], error["location"]["line"]) for error in graph["errors"]]
+    assert errors == [("syntax_error", 8)]
+    assert "unknown Unicode character name" in graph["errors"][0]["message"]
+    # The connect on the next line is drawn.
+    assert [edge["location"]["line"] for edge in graph["edges"]] == [9]
+    assert path.read_text(encoding="utf-8") == source
 
 
 def test_delete_edge_takes_one_of_two_connects_of_one_pair(tmp_path: Path) -> None:
