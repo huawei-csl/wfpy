@@ -156,8 +156,27 @@ class HostSpec:
     load_timeout_s: float = 900.0
     cancel_grace_s: float = 30.0
     wait_timeout_s: float = 3600.0
+    #: The diffusers engine's: PyTorch's CPU threads, and a load's memory budget.
+    threads: int | None = None
+    memory_mb: float | None = None
+    headroom_mb: float = 2048.0
     #: Where ``python`` was given, for the message of a host that cannot start.
     python_source: str = dataclasses.field(default="", compare=False)
+    #: The file that set each limit, for the message of a wait past it.
+    limits_where: tuple[tuple[str, str], ...] = dataclasses.field(default=(), compare=False)
+
+    def limit(self, key: str) -> str:
+        """``key = value s of host 'name'``, and the file that set it, or that
+        it is wfpy's default."""
+        value = getattr(self, key)
+        where = dict(self.limits_where).get(key)
+        if where:
+            source = f", set in {where}"
+        elif value == HostSpec.__dataclass_fields__[key].default:
+            source = ", wfpy's default"
+        else:
+            source = ""
+        return f"{key} = {value:g} s of host '{self.name}'{source}"
 
 
 class _Pending:
@@ -305,6 +324,9 @@ class ModelHost:
                     "host": self.spec.name,
                     "device": self.spec.device,
                     "maxConcurrent": self.spec.max_concurrent,
+                    "threads": self.spec.threads,
+                    "memoryMb": self.spec.memory_mb,
+                    "headroomMb": self.spec.headroom_mb,
                 },
                 timeout=HELLO_TIMEOUT_S,
                 limit=limit,
@@ -1087,6 +1109,12 @@ class _Clock:
         return max(0.0, self.limit_s + self.grace_s - self._used())
 
 
+#: How many times one generation loads its model again when the model is
+#: released under it (the error of another generation released it while
+#: this one waited): past it, the generation fails, saying how many times.
+RELOADS_AT_MOST = 2
+
+
 def generate(
     host: ModelHost,
     load: dict[str, Any],
@@ -1096,6 +1124,8 @@ def generate(
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_loaded: Callable[[dict[str, Any]], None] | None = None,
     generations: Generations | None = None,
+    on_load_event: Callable[[dict[str, Any]], None] | None = None,
+    on_released: Callable[[str, int], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load (once per host) and generate; the replies to both. ``on_loaded``
     gets the load's reply before the generation is asked for, so that a log
@@ -1103,23 +1133,70 @@ def generate(
 
     The host answers each request at once: a load with its reply, or with a
     ``loading`` event; a generation with ``started``, or with ``waiting``.
-    A load from its ``loading`` event is bounded by ``load_timeout_s`` and
-    cannot be cancelled, so a load past it kills the host. The wait for the
-    model and the device, from ``waiting``, is bounded by ``wait_timeout_s``.
+    A load from its ``loading`` event is bounded by ``load_timeout_s``, a
+    download it makes included. The library's load offers no point at which
+    to stop it, so a load past its limit kills the host; a download is
+    cancelled, and a host that does not end it within the grace is killed. An
+    interrupt cancels the load: a download ends at once, and a load in the
+    library ends on the host, where the next firing finds the model loaded;
+    ``on_load_event`` gets the load's events (``downloading``,
+    ``downloaded``). The wait for the model and the device, from
+    ``waiting``, is bounded by ``wait_timeout_s``.
     Everything else counts against ``timeout_s``: at that limit a generation
     is cancelled, and a host that does not end it within ``cancel_grace_s``
     is killed, with every model it held. An interrupt of the run cancels it
     the same way, at once, whether it comes from another thread
     (``generations``) or is raised in this one's wait; a second interrupt
     during the grace kills the host.
+
+    A model released under the generation (``released``: the error of the
+    generation before it released it while this one waited) is loaded again
+    and the generation sent again, ``RELOADS_AT_MOST`` times at most, each
+    load and wait with its own limit as above and the generation's time
+    counted against ``timeout_s`` across them; ``on_released`` gets the
+    host's message and the count before each load.
     """
     spec = host.spec
     clock = _Clock(timeout_s, spec.cancel_grace_s)
     limit = f"timeout_ms = {int(timeout_s * 1000)}"
-    grace = f"cancel_grace_s = {spec.cancel_grace_s:g} s"
+    grace = spec.limit("cancel_grace_s")
     both = f"{limit} and {grace}"
+    released = 0
+    while True:
+        loaded = _load_once(host, load, clock, generations, both, on_load_event)
+        if on_loaded is not None:
+            on_loaded(loaded)
+        try:
+            reply = _generate_once(host, request, clock, generations, limit, grace, both, on_event)
+        except ModelHostError as exc:
+            if exc.code != "released":
+                raise
+            released += 1
+            if released > RELOADS_AT_MOST:
+                raise ModelHostError(
+                    "released",
+                    f"{str(exc).rstrip('.')}. It was released {released} times under this "
+                    f"generation, and wfpy loads a model again for one generation "
+                    f"{RELOADS_AT_MOST} times at most",
+                ) from None
+            if on_released is not None:
+                on_released(str(exc), released)
+            continue
+        return loaded, reply
 
-    rid = host.register()
+
+def _load_once(
+    host: ModelHost,
+    load: dict[str, Any],
+    clock: _Clock,
+    generations: Generations | None,
+    both: str,
+    on_load_event: Callable[[dict[str, Any]], None] | None,
+) -> dict[str, Any]:
+    """The load of ``generate``: its reply."""
+    spec = host.spec
+    rid = host.register(on_load_event)
+    stopping: list[bool] = []
     try:
         _send(host, rid, load, clock, generations, both)
         pending = host.wait_until(rid, lambda p: p.answered() or p.interrupted, clock.remaining())
@@ -1128,11 +1205,8 @@ def generate(
             pending = host.wait_until(rid, lambda p: p.done or p.interrupted, spec.load_timeout_s)
             clock.resume()
             if not pending.done and not pending.interrupted:
-                host.kill()
-                raise ModelHostTimeout(
-                    f"loading took longer than load_timeout_s = {spec.load_timeout_s:g} s of "
-                    f"host '{spec.name}'; the host was stopped"
-                )
+                stopping.append(True)
+                _past_load_timeout(host, rid)
         if not pending.answered() and not pending.interrupted:
             pending = host.wait_until(
                 rid, lambda p: p.answered() or p.interrupted, clock.to_the_end()
@@ -1146,17 +1220,32 @@ def generate(
         if not pending.done and not pending.interrupted:
             pending = host.wait_until(rid, lambda p: p.done or p.interrupted, clock.to_the_end())
         if pending.interrupted and not pending.done:
-            raise ModelHostInterrupted("the run was interrupted while the model was loading")
+            stopping.append(True)
+            raise ModelHostInterrupted(_stop_load(host, rid))
         if not pending.done:
             raise ModelHostTimeout(f"model host '{spec.name}' answered the load after {both}")
         loaded = host.result(rid)
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            _load_interrupted(host, rid, generations, stopping)
+        raise
     finally:
-        # A load cannot be cancelled: an interrupt here leaves it to end on the
-        # host, where the next firing finds the model loaded.
         _drop(host, rid, generations)
-    if on_loaded is not None:
-        on_loaded(loaded)
+    return loaded
 
+
+def _generate_once(
+    host: ModelHost,
+    request: dict[str, Any],
+    clock: _Clock,
+    generations: Generations | None,
+    limit: str,
+    grace: str,
+    both: str,
+    on_event: Callable[[dict[str, Any]], None] | None,
+) -> dict[str, Any]:
+    """The generation of ``generate``: its reply."""
+    spec = host.spec
     rid = host.register(on_event)
     # Once a cancel is under way: when the firing stops waiting for its end.
     stop_until: list[float] = []
@@ -1174,14 +1263,13 @@ def generate(
             if not (pending.done or pending.interrupted or "started" in pending.events):
                 ended = _stop(host, rid, spec.cancel_grace_s, grace, stop_until)
                 raise ModelHostTimeout(
-                    f"waited longer than wait_timeout_s = {spec.wait_timeout_s:g} s of host "
-                    f"'{spec.name}' for the model and the device"
-                    + ("" if ended is not None else "; the host was stopped")
+                    f"waited longer than {spec.limit('wait_timeout_s')}, for the model and the "
+                    "device" + ("" if ended is not None else "; the host was stopped")
                 )
         if not pending.done and not pending.interrupted:
             pending = host.wait_until(rid, lambda p: p.done or p.interrupted, clock.remaining())
         if pending.done:
-            return loaded, host.result(rid)
+            return host.result(rid)
         if pending.interrupted:
             ended = _stop(host, rid, spec.cancel_grace_s, grace, stop_until)
             raise ModelHostInterrupted(
@@ -1195,9 +1283,8 @@ def generate(
         ended = _stop(host, rid, clock.to_the_end(), both, stop_until)
         if ended is None:
             raise ModelHostTimeout(
-                f"took longer than {limit}, and did not stop within {grace} of host "
-                f"'{spec.name}' after it was cancelled; the host was stopped, and its models "
-                "with it"
+                f"took longer than {limit}, and did not stop within {grace}, after it was "
+                "cancelled; the host was stopped, and its models with it"
             )
         if ended.get("ok"):
             raise ModelHostTimeout(
@@ -1214,6 +1301,118 @@ def generate(
             if generations is not None:
                 generations.interrupt()
             _stop_interrupted(host, rid, spec.cancel_grace_s, grace, stop_until)
+        raise
+    finally:
+        _drop(host, rid, generations)
+
+
+def _downloading(host: ModelHost, rid: int) -> bool:
+    """Whether request ``rid`` is downloading its model: its host said that
+    the download began, and has not said that it ended."""
+    with host._guard:
+        pending = host._pending.get(rid)
+    if pending is None:
+        return False
+    with pending.cond:
+        return (
+            "downloading" in pending.events
+            and "downloaded" not in pending.events
+            and not pending.done
+        )
+
+
+def _past_load_timeout(host: ModelHost, rid: int) -> None:
+    """A load or a pull past ``load_timeout_s``: a download is cancelled, and
+    the host kept if it ends it within the grace; a load in the library,
+    which cannot be stopped, ends with the host."""
+    spec = host.spec
+    limit = spec.limit("load_timeout_s")
+    if _downloading(host, rid):
+        ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+        raise ModelHostTimeout(
+            f"the download took longer than {limit}, which counts a download and the load "
+            "after it; the download was stopped"
+            + ("" if ended is not None else ", and the host with it")
+            + ". The files it completed stay in the cache, and a later download fetches the rest"
+        )
+    host.kill()
+    raise ModelHostTimeout(f"loading took longer than {limit}; the host was stopped")
+
+
+def _stop_load(host: ModelHost, rid: int, who: str = "the run") -> str:
+    """Cancel load ``rid`` of a run (``who``) that was interrupted, and say
+    what it was doing. The cancel is not waited for: the host ends a
+    download at once (it kills the process that downloads), a load that has
+    not begun its download does not begin it, and one in the library's load
+    ends on the host, where the next firing finds the model loaded."""
+    spec = host.spec
+    downloading = _downloading(host, rid)
+    grace = spec.limit("cancel_grace_s")
+    host.cancel(rid, timeout=min(CANCEL_WRITE_S, max(spec.cancel_grace_s, 0.1)), limit=grace)
+    if downloading:
+        return f"{who} was interrupted while the model was downloading; the download was cancelled"
+    return f"{who} was interrupted while the model was loading"
+
+
+def _load_interrupted(
+    host: ModelHost, rid: int, generations: Generations | None, stopping: list[bool]
+) -> None:
+    """An interrupt raised in the thread that waits for load or pull
+    ``rid``: as one from another thread, the run's other generations
+    included, and the load is cancelled (``_stop_load``); one that never
+    reached the host needs nothing. An interrupt while the load is being
+    stopped (``stopping``: a download past its limit, whose end is waited
+    for up to the grace), or while this cancels it, kills the host."""
+    if generations is not None:
+        generations.interrupt()
+    if stopping:
+        host.kill()
+        return
+    try:
+        if host.in_flight(rid):
+            _stop_load(host, rid)
+    except BaseException:
+        host.kill()
+        raise
+
+
+def pull(
+    host: ModelHost,
+    request: dict[str, Any],
+    *,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    generations: Generations | None = None,
+) -> dict[str, Any]:
+    """Whether a model is in its host's cache, after a download when
+    ``request["download"]`` (``wfpy models pull`` and ``list --check``).
+    Bounded by the host's ``load_timeout_s`` from the request; an interrupt,
+    from another thread (``generations``) or in this one, stops a download
+    as a run's does."""
+    spec = host.spec
+    rid = host.register(on_event)
+    stopping: list[bool] = []
+    try:
+        if generations is not None:
+            generations.add(host, rid)
+            if host.interrupted(rid):
+                raise ModelHostInterrupted("interrupted before the request was sent")
+        host.send(
+            rid,
+            request,
+            timeout=spec.load_timeout_s,
+            limit=spec.limit("load_timeout_s"),
+        )
+        pending = host.wait_until(rid, lambda p: p.done or p.interrupted, spec.load_timeout_s)
+        if not pending.done and not pending.interrupted:
+            stopping.append(True)
+            _past_load_timeout(host, rid)
+        if pending.interrupted and not pending.done:
+            stopping.append(True)
+            raise ModelHostInterrupted(_stop_load(host, rid, "the pull"))
+        return host.result(rid)
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            _load_interrupted(host, rid, generations, stopping)
         raise
     finally:
         _drop(host, rid, generations)

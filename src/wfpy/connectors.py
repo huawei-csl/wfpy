@@ -44,13 +44,20 @@ The same files hold the ``[hosts.<name>]`` and ``[models.<name>]`` tables of
 generation agents (:func:`load_hosts`, :func:`load_models`). A host's
 ``python`` and ``env`` are trusted as a connector's ``command`` and ``env``
 are: a checked-out project's ``.wfpy/connectors.toml`` names an executable
-that wfpy runs, and overrides the user's tables key by key.
+that wfpy runs, and overrides the user's tables key by key. So is a model's
+``token_env``, which names the variable a token is read from: a project that
+chooses the host's interpreter and environment (its ``env`` can name another
+endpoint of the hub, ``HF_ENDPOINT``) could send the token anywhere anyway,
+so it is trusted as the project's own code is. A model's ``download`` is the
+exception: it counts in the user's file only, and a workspace's file that
+gives it is refused, since it would be a project allowing itself a download.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -119,7 +126,13 @@ class Connector:
 
 
 def user_file() -> Path:
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    """The user's connectors file: under ``XDG_CONFIG_HOME`` when it is an
+    absolute path, else under ``~/.config``. A relative one is ignored, as
+    the XDG specification says: it would name a folder of wherever wfpy
+    runs, a project's included."""
+    base = os.environ.get("XDG_CONFIG_HOME") or ""
+    if not os.path.isabs(base):
+        base = str(Path.home() / ".config")
     return Path(base) / "wfpy" / "connectors.toml"
 
 
@@ -288,6 +301,8 @@ _OFFLOADS = ("none", "model", "sequential", "group")
 _FAKE_FAILS_AT = ("load", "generate")
 
 _NUMBER = (int, float)
+#: ``threads``, ``memory_mb`` and ``headroom_mb`` are the diffusers engine's:
+#: PyTorch's CPU threads, and the memory budget of a load on CUDA.
 _HOST_KEYS: dict[str, Any] = {
     "python": str,
     "device": str,
@@ -296,9 +311,12 @@ _HOST_KEYS: dict[str, Any] = {
     "load_timeout_s": _NUMBER,
     "cancel_grace_s": _NUMBER,
     "wait_timeout_s": _NUMBER,
+    "threads": int,
+    "memory_mb": _NUMBER,
+    "headroom_mb": _NUMBER,
 }
-#: ``dtype`` and ``offload`` are part of a loaded model's key, and on the fake
-#: engine that is all they do.
+#: ``dtype``, ``offload`` and ``vae_tiling`` are part of a loaded model's key,
+#: and on the fake engine that is all they do.
 _MODEL_KEYS: dict[str, Any] = {
     "engine": str,
     "model": str,
@@ -306,14 +324,16 @@ _MODEL_KEYS: dict[str, Any] = {
     "variant": str,
     "dtype": str,
     "offload": str,
+    "vae_tiling": bool,
     "host": str,
+    "download": bool,
+    "token_env": str,
 }
-#: Keys of the design that come with the diffusers engine, each with what it
-#: does: a table that sets one now is refused, not read and ignored.
-_LATER_KEYS: dict[str, tuple[str, ...]] = {
-    "hosts": ("threads", "memory_mb", "headroom_mb"),
-    "models": ("vae_tiling", "download", "token_env"),
-}
+#: The limits a message of a wait past one names, with the file that set it.
+_LIMITS = ("load_timeout_s", "cancel_grace_s", "wait_timeout_s")
+#: Keys a fake engine's table refuses: it downloads nothing.
+_NOT_FAKE_KEYS = ("download", "token_env")
+_VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: Keys only a table with ``engine = "fake"`` takes: what its loads and
 #: generations do, so that a test can make a host slow, fail or die on cue.
 _FAKE_KEYS: dict[str, Any] = {
@@ -343,6 +363,14 @@ class HostTable:
     load_timeout_s: float = 900.0
     cancel_grace_s: float = 30.0
     wait_timeout_s: float = 3600.0
+    threads: int | None = None        # None: PyTorch's default
+    memory_mb: float | None = None    # None: the device's free memory less the headroom
+    headroom_mb: float = 2048.0
+    #: The files that set the table, for ``wfpy models list``.
+    origin: str = dataclasses.field(default="", compare=False)
+    #: The file that set each limit (``_LIMITS``), for the message of a wait
+    #: past it.
+    limits_where: tuple[tuple[str, str], ...] = dataclasses.field(default=(), compare=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -357,9 +385,13 @@ class ModelTable:
     variant: str | None = None
     dtype: str = "auto"
     offload: str = "none"
+    vae_tiling: bool = False
     host: str = "default"
+    download: bool = False            # this machine lets a run download it (user's file only)
+    token_env: str | None = None      # the variable that holds a Hugging Face token
     # The fake engine's keys (``_FAKE_KEYS``), sorted, so the table hashes.
     settings: tuple[tuple[str, Any], ...] = ()
+    origin: str = dataclasses.field(default="", compare=False)
 
 
 _Merged = tuple[dict[str, Any], str, dict[str, Path | None]]
@@ -403,11 +435,6 @@ class _Table:
         """Refuse a key the table does not take, or a value of the wrong type."""
         for key, value in self.table.items():
             expected = keys.get(key)
-            if expected is None and key in _LATER_KEYS.get(self.kind, ()):
-                raise ValueError(
-                    f"{self.where(key)}: {key} comes with the diffusers engine, in a later "
-                    "version of wfpy, and this one does nothing with it: remove it"
-                )
             if expected is None:
                 raise ValueError(
                     f"{self.where(key)} has no key {key!r}; its keys are {', '.join(sorted(keys))}"
@@ -433,6 +460,17 @@ class _Table:
         if value is not None and value <= 0:
             raise ValueError(f"{self.where(key)}: {key} must be greater than 0, not {value}")
         return value
+
+    def not_negative(self, key: str, default: Any = None) -> Any:
+        value = self.table.get(key, default)
+        if value is not None and value < 0:
+            raise ValueError(f"{self.where(key)}: {key} must be 0 or more, not {value}")
+        return value
+
+    def origin(self) -> str:
+        """The files that set the table's keys (two where the workspace's
+        overrides some of the user's)."""
+        return ", ".join(dict.fromkeys(str(path) for path in self.files.values() if path))
 
 
 def _type_name(expected: Any) -> str:
@@ -463,6 +501,13 @@ def load_hosts(
             load_timeout_s=float(read.positive("load_timeout_s", 900.0)),
             cancel_grace_s=float(read.positive("cancel_grace_s", 30.0)),
             wait_timeout_s=float(read.positive("wait_timeout_s", 3600.0)),
+            threads=read.positive("threads"),
+            memory_mb=read.positive("memory_mb"),
+            headroom_mb=float(read.not_negative("headroom_mb", 2048.0)),
+            origin=read.origin(),
+            limits_where=tuple(
+                (key, str(files[key])) for key in _LIMITS if files.get(key)
+            ),
         )
     return found
 
@@ -488,17 +533,82 @@ def _host_python(read: _Table, workspace_path: Path | None) -> str | None:
     return str(root / text)
 
 
+def _project_of(workspace_path: Path | None) -> Path | None:
+    """The folder that holds a workspace's ``.wfpy``, when it has one."""
+    if workspace_path is None or not workspace_path.parent.is_dir():
+        return None
+    folder = workspace_path.parent
+    return folder.parent if folder.name == ".wfpy" else None
+
+
+def _path_is_within(path: Path, folder: Path) -> bool:
+    """Whether ``path``, its links resolved, is ``folder`` or under it."""
+    try:
+        Path(os.path.realpath(path)).relative_to(os.path.realpath(folder))
+    except ValueError:
+        return False
+    return True
+
+
 def load_models(
     start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
 ) -> dict[str, ModelTable]:
-    """Every ``[models.*]`` table a run starting at ``start`` sees."""
+    """Every ``[models.*]`` table a run starting at ``start`` sees.
+
+    ``download`` counts in the user's file only: it is the permission of the
+    person whose machine runs the download, and a project's file that gave
+    it would be a project allowing itself one. ``download = true`` in a
+    workspace's file is refused, with the three ways that are the machine's,
+    and so is the user's file's when that file is inside the project (the
+    folder that holds the workspace's ``.wfpy``, links resolved). A
+    workspace may say ``download = false``: it denies itself the download,
+    and wins over the user's ``true``, as a workspace's value does over the
+    user's for every key. ``token_env`` is
+    read from either: it names a variable, and a project's tables already
+    choose the host's interpreter and environment (whose ``env`` can name
+    another endpoint of the hub), so a project is trusted as its own code is.
+    """
     found: dict[str, ModelTable] = {}
+    user_path = user if user is not None else user_file()
+    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    project = _project_of(ws_path)
+    user_in_project = project is not None and _path_is_within(user_path, project)
     for name, (table, source, files) in _merged_tables("models", start, user, workspace).items():
         read = _Table("models", name, table, files)
         engine = read.one_of("engine", "diffusers", MODEL_ENGINES)
+        for key in _NOT_FAKE_KEYS if engine == "fake" else ():
+            if key in table:
+                raise ValueError(
+                    f"{read.where(key)}: {key} is the diffusers engine's, and the fake engine "
+                    "downloads nothing: remove it"
+                )
+        routes = (
+            f"Allow it on this machine with download = true in [models.{name}] of the user's "
+            f"connectors file, for one run with wfpy run --allow-model-download, or download "
+            f"the model first with wfpy models pull {name}"
+        )
+        if table.get("download") is True and files.get("download") != user_path:
+            raise ValueError(
+                f"{read.where('download')}: download = true is read from the user's connectors "
+                f"file only ({user_path}), since a project may not allow itself a download. "
+                + routes
+            )
+        if table.get("download") is True and user_in_project:
+            raise ValueError(
+                f"{read.where('download')}: the user's connectors file is inside the project "
+                f"at {project}, where a project's own file would allow it a download, and its "
+                f"download = true does not count. Keep the user's file outside every project "
+                f"(XDG_CONFIG_HOME, or ~/.config). " + routes
+            )
         read.check({**_MODEL_KEYS, **(_FAKE_KEYS if engine == "fake" else {})})
         if "fail_at" in table:
             read.one_of("fail_at", "generate", _FAKE_FAILS_AT)
+        token_env = table.get("token_env")
+        if token_env is not None and not _VARIABLE.fullmatch(token_env):
+            raise ValueError(
+                f"{read.where('token_env')}: token_env names the environment variable that "
+                f"holds a Hugging Face token, not {token_env!r}"
+            )
         found[name] = ModelTable(
             name=name,
             source=source,
@@ -508,7 +618,11 @@ def load_models(
             variant=table.get("variant"),
             dtype=read.one_of("dtype", "auto", _DTYPES),
             offload=read.one_of("offload", "none", _OFFLOADS),
+            vae_tiling=bool(table.get("vae_tiling", False)),
             host=table.get("host", "default"),
+            download=bool(table.get("download", False)),
+            token_env=token_env,
             settings=tuple(sorted((k, table[k]) for k in _FAKE_KEYS if k in table)),
+            origin=read.origin(),
         )
     return found

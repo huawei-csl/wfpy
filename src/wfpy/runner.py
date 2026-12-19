@@ -3033,6 +3033,7 @@ def run(
     elicit_timeout_ms: int = 600_000,
     elicit_default: str | None = None,
     elicit_require: bool = False,
+    allow_model_download: bool = False,
 ) -> dict[str, Any]:
     """Run a @workflow-decorated function or class.
 
@@ -3099,6 +3100,10 @@ def run(
             firings the run had completed by the step are replayed from its
             journal instead of run.
         context_seed: Optional initial context seed object.
+        allow_model_download: Let this run download a generation agent's model
+            that is not in its host's cache (``wfpy run
+            --allow-model-download``). Without it, or ``download = true`` in
+            the model's table, such a firing fails and says how to allow it.
 
     Returns:
         A dict of output port name → list of output values.
@@ -3209,6 +3214,7 @@ def run(
             "elicit_default": elicit_default,
             "elicit_require": elicit_require,
             "_elicitation_handler": elicitation_handler,
+            "allow_model_download": allow_model_download,
         }.items()
         if v is not None
     }

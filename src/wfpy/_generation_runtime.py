@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import re
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -581,7 +582,11 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
         load_timeout_s=host.load_timeout_s,
         cancel_grace_s=host.cancel_grace_s,
         wait_timeout_s=host.wait_timeout_s,
+        threads=host.threads,
+        memory_mb=host.memory_mb,
+        headroom_mb=host.headroom_mb,
         python_source=host_python_source(host.python, host.python_where),
+        limits_where=host.limits_where,
     )
     return Resolved(model=table, host=spec_host)
 
@@ -616,7 +621,7 @@ def _model_key(table: ModelTable, medium: str, revision: Any, variant: Any) -> s
     """What makes two loaded models different. A call's options (prompt, size,
     steps, seed) are not in it: two agents that differ only by them share one."""
     fields = [table.engine, _model_id(table), revision, variant, table.dtype, medium]
-    return json.dumps([*fields, table.offload, list(table.settings)], default=str)
+    return json.dumps([*fields, table.offload, table.vae_tiling, list(table.settings)], default=str)
 
 
 def invoke_generation(
@@ -634,6 +639,8 @@ def invoke_generation(
     name = str(spec.model or "")
     host_name = ""
     outputs: list[dict[str, Any]] = []
+    table: ModelTable | None = None
+    revision: Any = None
     try:
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
@@ -697,16 +704,23 @@ def invoke_generation(
                 f"(python {host.python_version}, pid {host.pid})"
             )
         key = _model_key(table, medium, revision, variant)
+        # A download needs one of three permissions: the table's, this run's,
+        # or a `wfpy models pull` before the run (which leaves nothing to do).
+        download = bool(table.download or plan_options.get("allow_model_download"))
         load = {
             "op": "load",
             "key": key,
             "engine": table.engine,
+            "name": table.name,
             "model": _model_id(table),
             "revision": revision,
             "variant": variant,
             "dtype": table.dtype,
             "kind": medium,
             "offload": table.offload,
+            "vaeTiling": table.vae_tiling,
+            "download": download,
+            "tokenEnv": table.token_env,
             "settings": dict(table.settings),
         }
         request = {
@@ -737,12 +751,27 @@ def invoke_generation(
                 publish({"type": f"agent.generation.{kind}", **fields})
 
         timeout_s = float(spec.timeout_ms) / 1000.0
+        said = _DownloadLines(f"[wfpy][agent] {instance}", table, host.spec.name)
+
+        def on_load_event(event: dict[str, Any]) -> None:
+            said.event(event)
+            if callable(publish) and event.get("event") in ("downloading", "downloaded"):
+                fields = {k: v for k, v in event.items() if k not in ("id", "event")}
+                publish({"type": f"agent.generation.{event['event']}", **fields})
 
         def on_loaded(loaded: dict[str, Any]) -> None:
             load_ms = int(loaded.get("loadMs") or 0)
             if load_ms:
                 took = f"{load_ms} ms" if load_ms < 1000 else f"{load_ms / 1000:.1f} s"
-                print(f"[wfpy][agent] {instance}: loaded {name} in {took}")
+                details = _load_details(loaded)
+                print(f"[wfpy][agent] {instance}: loaded {name} in {took}{details}")
+                for note in loaded.get("notes") or []:
+                    print(f"[wfpy][agent] {instance}: {note}")
+
+        def on_released(said: str, times: int) -> None:
+            # Another firing's error released the model this one waited for.
+            again = "again" if times == 1 else f"again ({times} times)"
+            print(f"[wfpy][agent] {instance}: {said}; loading it {again}")
 
         loaded, reply = generate(
             host,
@@ -752,6 +781,8 @@ def invoke_generation(
             on_event=on_event,
             on_loaded=on_loaded,
             generations=generations,
+            on_load_event=on_load_event,
+            on_released=on_released,
         )
         load_ms = int(loaded.get("loadMs") or 0)
         written = {str(item["port"]): item for item in reply.get("outputs") or []}
@@ -770,6 +801,11 @@ def invoke_generation(
             steps=reply.get("steps"),
             outputs=list(written.values()),
         )
+        for field in ("pipeline", "weightsMb", "device", "dtype", "offload", "packages"):
+            if field in loaded:
+                debug_meta[field] = loaded[field]
+        if "peakMb" in reply:
+            debug_meta["peakMb"] = reply["peakMb"]
         response = {"outputs": {port: str(written[port]["path"]) for port in written}}
         return json.dumps(response), [], None, debug_meta
     except Exception as exc:  # noqa: BLE001 - the 4-tuple carries it
@@ -778,6 +814,10 @@ def invoke_generation(
         # or is dead.
         for output in outputs:
             Path(output["path"]).unlink(missing_ok=True)
+        if table is not None and getattr(exc, "code", None) == "not-cached":
+            source = plan_options.get("source_path")
+            error = _not_cached(exc, instance, table, revision, host_name, source)
+            return "", [], error, debug_meta
         return "", [], _with_context(exc, instance, name, host_name), debug_meta
     except BaseException:
         # An interrupt raised in this thread (a firing of a control body runs
@@ -828,3 +868,216 @@ def _with_context(exc: Exception, instance: str, model: str, host: str) -> Excep
         return exc
     error.__cause__ = exc
     return error
+
+
+# ── Downloads: what a run says of them, and `wfpy models` ─────────────────
+
+#: How often a download that goes on says how far it is, in the run's log;
+#: its events (``agent.generation.downloading``) come every second.
+PROGRESS_LINE_S = 10.0
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _megabytes(count: Any) -> str:
+    return f"{int(count or 0) / (1024 * 1024):,.0f} MB"
+
+
+class _DownloadLines:
+    """The lines a download writes to the run's log: one before it starts,
+    naming the model and the host, one every ``PROGRESS_LINE_S`` while it
+    goes on, and one at its end."""
+
+    def __init__(self, prefix: str, table: ModelTable, host: str) -> None:
+        self.prefix = prefix
+        self.table = table
+        self.host = host
+        self.began = False
+        self.last = 0.0
+
+    def event(self, event: dict[str, Any]) -> None:
+        kind = event.get("event")
+        if kind == "downloading" and not self.began:
+            self.began = True
+            self.last = time.monotonic()
+            print(
+                f"{self.prefix}: downloading model {describe_model(self.table)} into the Hugging "
+                f"Face cache of host '{self.host}' ({event.get('cache')})"
+            )
+        elif kind == "downloading" and time.monotonic() - self.last >= PROGRESS_LINE_S:
+            self.last = time.monotonic()
+            print(
+                f"{self.prefix}: downloading {self.table.name}: {_megabytes(event.get('bytes'))} "
+                f"so far, in {event.get('seconds')} s"
+            )
+        elif kind == "downloaded":
+            print(
+                f"{self.prefix}: downloaded {self.table.name}: {_megabytes(event.get('bytes'))} "
+                f"in {event.get('seconds')} s"
+            )
+
+
+def _load_details(loaded: dict[str, Any]) -> str:
+    """What a load reply says of the model beyond its time: its pipeline,
+    device and packages, from the diffusers engine."""
+    details = []
+    if loaded.get("pipeline"):
+        details.append(str(loaded["pipeline"]))
+    if loaded.get("device"):
+        offload = loaded.get("offload")
+        placed = f"{loaded.get('dtype')} on {loaded['device']}"
+        details.append(placed + (f", offload {offload}" if offload not in (None, "none") else ""))
+    if loaded.get("weightsMb"):
+        details.append(f"{int(loaded['weightsMb']):,} MB of weights")
+    packages = loaded.get("packages") or {}
+    if packages:
+        details.append(", ".join(f"{k} {v}" for k, v in packages.items()))
+    return f" ({'; '.join(details)})" if details else ""
+
+
+def _shown_path(path: str) -> str:
+    """A workflow's path as a command line would give it: relative to the
+    working folder when it is under it."""
+    try:
+        return str(Path(path).resolve().relative_to(Path.cwd()))
+    except ValueError:
+        return str(path)
+
+
+def _home_path(path: Path) -> str:
+    """A path under the home folder as ``~/...``."""
+    try:
+        return str(Path("~") / path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
+def _not_cached(
+    exc: Exception, instance: str, table: ModelTable, revision: Any, host: str, source: Any
+) -> Exception:
+    """A model this run may not download, with the three ways to allow it."""
+    from wfpy import connectors
+    from wfpy._model_host_client import ModelHostError
+
+    model_id = _model_id(table)
+    at = f" at {str(revision)[:7]}" if revision else ""
+    # The name resolves as the agent's model= does: the table, or the hub id.
+    pull = f"wfpy models pull {table.name}"
+    if revision and not table.revision:
+        pull += f" --revision {revision}"
+    table_name = table.name if _BARE_KEY.fullmatch(table.name) else json.dumps(table.name)
+    workflow = _shown_path(str(source)) if source else "<workflow>.py"
+    message = (
+        f"{instance}: model '{table.name}' ({model_id}{at}) is not in the Hugging Face cache of "
+        f"host '{host}', and this run may not download it.\n"
+        f"  Download it once:              {pull}\n"
+        f"  Or let this run download it:   wfpy run {workflow} --allow-model-download\n"
+        f"  Or allow it on this machine:   download = true in [models.{table_name}] of "
+        f"{_home_path(connectors.user_file())}\n"
+        f"The host looked: {exc}"
+    )
+    error = ModelHostError("not-cached", message)
+    error.__cause__ = exc
+    return error
+
+
+def _pull_request(table: ModelTable, revision: str | None, download: bool) -> dict[str, Any]:
+    return {
+        "op": "pull",
+        "engine": table.engine,
+        "model": _model_id(table),
+        "revision": revision or table.revision,
+        "variant": table.variant,
+        "tokenEnv": table.token_env,
+        "download": download,
+    }
+
+
+def pull_model(
+    name: str,
+    *,
+    workspace: str,
+    revision: str | None = None,
+    download: bool = True,
+    say: Any = print,
+) -> dict[str, Any]:
+    """``wfpy models pull``: the model an agent's ``model=name`` would load,
+    put in its host's cache (or, with ``download`` false, whether it is
+    there). The host is started and ended here. A folder is not pulled: it
+    is loaded where it is."""
+    import types
+
+    from wfpy._model_host_client import REGISTRY, Generations, pull
+
+    resolved = resolve(types.SimpleNamespace(model=name), {"source_path": workspace})
+    table = resolved.model
+    if table.engine == "fake":
+        return {"cached": True, "engine": "fake", "files": 0, "bytes": 0, "downloaded": False}
+    model_id = _model_id(table)
+    if Path(model_id).is_absolute():
+        raise ValueError(
+            f"model {name!r} is the folder {model_id}, which a run loads where it is: a folder is "
+            "not pulled"
+        )
+    said: list[float] = []
+
+    def on_event(event: dict[str, Any]) -> None:
+        if event.get("event") == "downloading" and not said:
+            said.append(time.monotonic())
+            say(
+                f"downloading {describe_model(table)} into the Hugging Face cache of host "
+                f"'{resolved.host.name}' ({event.get('cache')})"
+            )
+        elif event.get("event") == "downloading" and time.monotonic() - said[-1] >= PROGRESS_LINE_S:
+            said.append(time.monotonic())
+            say(f"  {_megabytes(event.get('bytes'))} so far, in {event.get('seconds')} s")
+        elif event.get("event") == "downloaded":
+            say(f"  {_megabytes(event.get('bytes'))} in {event.get('seconds')} s")
+
+    generations = Generations()
+    REGISTRY.run_started()
+    try:
+        host, _ = REGISTRY.host_for(resolved.host, generations)
+        reply = pull(
+            host,
+            _pull_request(table, revision, download),
+            on_event=on_event,
+            generations=generations,
+        )
+    finally:
+        REGISTRY.run_finished()
+    return {**reply, "engine": table.engine, "host": resolved.host.name}
+
+
+def model_tables(workspace: str) -> dict[str, Any]:
+    """The ``[models.*]`` and ``[hosts.*]`` tables a run from ``workspace``
+    sees, each with the file that set it (``wfpy models list``)."""
+    from wfpy import connectors
+
+    models = connectors.load_models(workspace)
+    hosts = connectors.load_hosts(workspace)
+    return {
+        "models": [
+            {
+                "name": t.name,
+                "engine": t.engine,
+                "model": _model_id(t),
+                "revision": t.revision,
+                "variant": t.variant,
+                "dtype": t.dtype,
+                "offload": t.offload,
+                "host": t.host,
+                "download": t.download,
+                "file": t.origin,
+            }
+            for t in sorted(models.values(), key=lambda t: t.name)
+        ],
+        "hosts": [
+            {
+                "name": h.name,
+                "python": h.python,
+                "device": h.device,
+                "file": h.origin,
+            }
+            for h in sorted(hosts.values(), key=lambda h: h.name)
+        ],
+    }

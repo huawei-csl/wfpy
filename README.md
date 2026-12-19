@@ -51,11 +51,26 @@ extra:
 | `wfpy[agent]` | `httpx` | `>=0.27` | the HTTP API transport of an `@agent` |
 | `wfpy[agent]` | `mcp` | `>=1.9` | MCP tools for an agent |
 | `wfpy[agent]` | `agent-client-protocol` | `>=1.0,<2` | the ACP transport (the package is imported as `acp`) |
+| `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the diffusers engine of a model host on wfpy's own interpreter |
+| `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
+| `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
+| `wfpy[local]` | `safetensors` | `>=0.8`, on Python 3.11 and newer | reading the weights |
+| `wfpy[local]` | `Pillow` | `>=13.0`, on Python 3.11 and newer | reading reference images, writing the images |
 | `wfpy[dev]` | `pytest`, `pytest-asyncio`, `mypy`, `ruff` | | the tests, the type check, the lint |
 
 A workflow of tasks and tools needs the core only. The `agent` extra adds what
 an `@agent` needs for the HTTP API transport, for MCP tools and for the ACP
-transport.
+transport. The `local` extra adds the diffusers engine of a generation agent on
+the `local` transport.
+
+The `local` extra does not install PyTorch: install the build for your GPU from
+https://pytorch.org first; on a Volta or older NVIDIA GPU that is
+`torch==2.14.1` from the CUDA 12.6 index. Its packages need Python 3.11 or
+newer, so on Python 3.10 `pip install "wfpy[local]"` installs nothing more.
+There, make an environment of Python 3.11 or newer with PyTorch and
+`diffusers transformers accelerate safetensors Pillow` (wfpy need not be
+installed in it), and name its interpreter in `[hosts.<name>] python` of
+`connectors.toml`: the model host runs on that interpreter, and wfpy on 3.10.
 
 An agent on the `acp` transport needs one thing more, which `pip` does not
 install: a connector, the command wfpy spawns. Most are Node.js packages; they

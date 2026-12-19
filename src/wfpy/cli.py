@@ -454,6 +454,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         resume_context_from=getattr(args, "resume_context_from", None),
         resume_from=getattr(args, "resume_from", None),
         at_step=getattr(args, "at_step", None),
+        allow_model_download=getattr(args, "allow_model_download", False),
     )
 
     # Print outputs
@@ -539,6 +540,122 @@ def cmd_connectors(args: argparse.Namespace) -> None:
         print(f"{r['name']:<10} {'yes' if r['available'] else 'no':<10} {r['source']:<11} "
               f"{r['model'] or '-':<10} {r['mode'] or '-':<12} {stuck:<12} {r['command']}")
     print(f"user file: {user_file()}" + (f"  workspace file: {workspace_file(root)}" if root else ""))
+
+
+def cmd_models(args: argparse.Namespace) -> None:
+    """`wfpy models list|pull`: the generation models and their hosts."""
+    import json as _json
+
+    from wfpy._generation_runtime import model_tables, pull_model
+
+    if args.models_command == "pull":
+        try:
+            reply = pull_model(args.name, workspace=args.workspace, revision=args.revision)
+        except KeyboardInterrupt:
+            print(
+                "interrupted: the download was stopped. The files it completed stay in the "
+                "cache, and a later pull fetches the rest",
+                file=sys.stderr,
+            )
+            sys.exit(130)
+        except (ValueError, RuntimeError, TimeoutError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if reply.get("engine") == "fake":
+            print(f"{args.name}: the fake engine downloads nothing")
+            return
+        what = "pulled" if reply.get("downloaded") else "in the cache already"
+        print(
+            f"{args.name}: {what}: {reply.get('files')} files, "
+            f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
+        )
+        return
+
+    try:
+        tables = model_tables(args.workspace)
+    except ValueError as exc:
+        # A table written wrong: said as every command says an error.
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if args.check:
+        try:
+            for row in tables["models"]:
+                row.update(_model_check(row, args.workspace))
+        except KeyboardInterrupt:
+            print("interrupted: the check was stopped", file=sys.stderr)
+            sys.exit(130)
+    # With --check, a model that would not load fails the command.
+    status = 1 if args.check and not all(row["ready"] for row in tables["models"]) else 0
+    if args.json:
+        print(_json.dumps(tables, indent=1))
+        if status:
+            sys.exit(status)
+        return
+    print(f"{'model':<16} {'engine':<10} {'host':<10} {'download':<9} model / file")
+    for row in tables["models"]:
+        revision = f" at {str(row['revision'])[:7]}" if row["revision"] else ""
+        print(
+            f"{row['name']:<16} {row['engine']:<10} {row['host']:<10} "
+            f"{'yes' if row['download'] else 'no':<9} {row['model']}{revision}"
+        )
+        if "state" in row:
+            said = _CHECK_SAID[row["state"]]
+            print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        print(f"{'':<47} {row['file']}")
+    print(f"\n{'host':<16} {'device':<10} python / file")
+    for row in tables["hosts"]:
+        print(f"{row['name']:<16} {row['device']:<10} {row['python'] or '(wfpy own)'}")
+        print(f"{'':<27} {row['file']}")
+    if not any(row["name"] == "default" for row in tables["hosts"]):
+        print(f"{'default':<16} {'auto':<10} (no table: WFPY_MODEL_PYTHON, else wfpy's own)")
+    if status:
+        sys.exit(status)
+
+
+#: What `wfpy models list --check` says of a model, by its state.
+_CHECK_SAID = {
+    "ready": "in the cache",
+    "not-cached": "not in the cache",
+    "refused": "in the cache, and refused",
+    "no-host": "not checked: its host cannot start",
+    "no-engine": "not checked: its host cannot run the diffusers engine",
+    "unchecked": "not checked",
+}
+
+
+def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
+    """Whether a model of `wfpy models list --check` would load: its host
+    looks into its cache and runs the check a load runs on what it finds
+    (safetensors only, no code of the model's own). ``state`` is a key of
+    ``_CHECK_SAID``; ``ready`` whether a run would load it."""
+    from wfpy._generation_runtime import pull_model
+    from wfpy._model_host_client import ModelHostDied, ModelHostError, ModelHostStartError
+
+    def said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
+        return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
+
+    if row["engine"] == "fake":
+        return said("ready", "the fake engine downloads nothing", True)
+    folder = Path(str(row["model"]))
+    if folder.is_absolute():
+        if folder.is_dir():
+            return said("ready", "a folder, loaded where it is", True)
+        return said("not-cached", "a folder that does not exist", False)
+    try:
+        reply = pull_model(row["name"], workspace=workspace, download=False)
+    except (ModelHostStartError, ModelHostDied) as exc:
+        return said("no-host", str(exc))
+    except ModelHostError as exc:
+        if exc.code == "unsafe-model":
+            return said("refused", str(exc), True)
+        if exc.code == "engine-missing":
+            return said("no-engine", str(exc))
+        return said("unchecked", str(exc))
+    except (ValueError, RuntimeError, TimeoutError) as exc:
+        return said("unchecked", str(exc))
+    if reply.get("cached"):
+        return said("ready", "", True)
+    return said("not-cached", str(reply.get("reason") or ""), False)
 
 
 def cmd_skills(args: argparse.Namespace) -> None:
@@ -1015,6 +1132,14 @@ def main() -> None:
         "(the step the IDE's stepper shows) instead of from where it stopped. "
         "The firings up to it are replayed, not run.",
     )
+    run_parser.add_argument(
+        "--allow-model-download",
+        action="store_true",
+        help="Let this run download a generation agent's model that is not in its host's "
+        "Hugging Face cache (safetensors only, no token unless the model's table names "
+        "token_env). Without it a model must be in the cache: `wfpy models pull`, or "
+        "download = true in its [models.*] table",
+    )
     run_parser.add_argument("--verbose", "-v", action="store_true", help="Verbose logging")
     run_parser.set_defaults(func=cmd_run)
 
@@ -1050,6 +1175,44 @@ def main() -> None:
     connectors_parser.add_argument("--workspace", default=".", help="A path inside the workspace (default: .)")
     connectors_parser.add_argument("--json", action="store_true", help="One JSON list instead of a table")
     connectors_parser.set_defaults(func=cmd_connectors)
+
+    # ── models ──
+    models_parser = subparsers.add_parser(
+        "models",
+        help="List the generation models and their hosts, or download a model into its "
+        "host's cache",
+    )
+    models_sub = models_parser.add_subparsers(dest="models_command", required=True)
+    models_list = models_sub.add_parser(
+        "list", help="The [models.*] and [hosts.*] tables a run sees, and the file of each"
+    )
+    models_list.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    models_list.add_argument(
+        "--check",
+        action="store_true",
+        help="Also say whether each model would load: in its host's cache, and safe to load "
+        "(starts its host); the exit status is then 1 when one would not",
+    )
+    models_list.add_argument(
+        "--json", action="store_true", help="One JSON object instead of tables"
+    )
+    models_list.set_defaults(func=cmd_models)
+    models_pull = models_sub.add_parser(
+        "pull",
+        help="Download a model into its host's Hugging Face cache, as a run would load it",
+        description="Download a model, named as an agent's model= names it (a [models.*] "
+        "table, or a hub id), into the Hugging Face cache of the host it runs on: "
+        "safetensors only, for the table's variant, no token unless the table names "
+        "token_env. A folder is not pulled: a run loads it where it is.",
+    )
+    models_pull.add_argument("name", help="A [models.*] table's name, or a hub id")
+    models_pull.add_argument("--revision", default=None, help="The revision (default: the table's)")
+    models_pull.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    models_pull.set_defaults(func=cmd_models)
 
     # ── skills ──
     skills_parser = subparsers.add_parser(

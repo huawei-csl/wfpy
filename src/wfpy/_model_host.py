@@ -28,10 +28,21 @@ load        loads the model of ``key`` unless it is loaded; event
 generate    takes the model's lock and a slot of the device, generates,
             writes each output file; events ``waiting``, ``started``,
             ``step``; answers ``outputs``, ``waitMs``, ``inferenceMs``
-cancel      marks request ``target``: it ends with ``cancelled`` at the end
-            of its current step
+cancel      marks request ``target``: a generation ends with ``cancelled``
+            at the end of its current step; a load stops its download, or
+            does not start one, and is otherwise left to end
 release     drops the model of ``key``
+pull        says whether a model is in the cache, and downloads it first
+            when ``download`` is true; event ``checking`` at once, then
+            ``downloading`` and ``downloaded``; answers ``cached``,
+            ``path``, ``files``, ``bytes``
 ==========  ===============================================================
+
+A load that may download (``download`` true) and has to downloads before it
+loads, with the events of a pull. The download runs in a process of its own,
+the host's child (``<python> -I <this file> --download``), so that a cancel
+ends it at once, which nothing inside a library's download allows, and the
+models the host holds stay loaded.
 
 An error is ``{"id": ..., "ok": false, "error": {"code": ..., "message":
 ...}}``, the codes those of ``ERROR_CODES``. A message the host cannot read
@@ -86,9 +97,15 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import importlib.util
+import inspect
 import json
+import math
 import os
+import re
+import signal
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -112,6 +129,7 @@ ERROR_CODES = (
     "out-of-memory",
     "bad-input",
     "cancelled",
+    "released",
     "failed",
 )
 
@@ -128,6 +146,9 @@ _POLL_S = 0.2
 PARENT_POLL_S = 1.0
 #: The variable in which wfpy gives the host its own process id.
 PARENT_ENV = "WFPY_MODEL_HOST_PARENT"
+#: What a process does before it ends because its parent is gone: a host ends
+#: its downloads, and a download process removes its partial files.
+_AT_END: list[Callable[[], None]] = []
 #: The variable in which wfpy gives the host its pid namespace (``_pid_namespace``).
 PID_NS_ENV = "WFPY_MODEL_HOST_PID_NS"
 #: The longest line the host writes, a quarter of what wfpy reads
@@ -144,15 +165,31 @@ _EARLY_CANCELS = 256
 #: thousand by two thousand, which a test never needs, and a mistyped size
 #: would otherwise ask of the memory.
 _FAKE_MAX_PIXELS = 2048 * 2048
+#: How often a download says how far it is (the event ``downloading``).
+DOWNLOAD_REPORT_S = 1.0
+#: The argument that makes this file a download process (``_download_main``).
+DOWNLOAD_ARG = "--download"
+#: How long a host that ends (the end of its stdin, or its parent gone) waits,
+#: in all, for its downloads to end and their partial files to be removed
+#: (``_end_downloads``): well within the ten seconds wfpy gives a closing host
+#: before it kills its process group.
+DOWNLOAD_END_S = 3.0
+#: How long the host waits for a download it stopped (SIGSTOP) to be stopped,
+#: before it reads the files the download has open.
+STOPPED_WAIT_S = 0.5
+_MIB = 1024 * 1024
 
 
 class HostError(Exception):
-    """A failure with one of ``ERROR_CODES``, said to wfpy as it is."""
+    """A failure with one of ``ERROR_CODES``, said to wfpy as it is. One that
+    a model's pipeline raised is ``untrusted``: the host releases the model
+    before it answers (``Host._release_untrusted``)."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, untrusted: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.untrusted = untrusted
 
 
 class Cancelled(Exception):
@@ -160,7 +197,8 @@ class Cancelled(Exception):
 
 
 class Request:
-    """A ``generate`` in progress: what a ``cancel`` marks."""
+    """A ``generate``, ``load`` or ``pull`` in progress: what a ``cancel``
+    marks."""
 
     def __init__(self, rid: Any, label: str) -> None:
         self.id = rid
@@ -171,15 +209,51 @@ class Request:
 class Loaded:
     """A loaded model and the lock that lets one call at a time use it: a
     diffusers pipeline keeps per-call state in its scheduler, and two calls on
-    one pipeline fail."""
+    one pipeline fail. ``name`` is its table's, for a message. What it takes
+    of the device is its weights there (``device_weights_mb``) and, while it
+    generates, what a generation adds to them: the most any of its
+    generations added (``call_mb``). A model released while a generation
+    waited for it is ``released``, and ``why`` says by what."""
 
-    def __init__(self, key: str, engine: Engine, model: Any, load_ms: int) -> None:
+    def __init__(self, key: str, engine: Engine, model: Any, load_ms: int, name: str = "") -> None:
         self.key = key
         self.engine = engine
         self.model = model
         self.load_ms = load_ms
+        self.name = name or key
         self.call_lock = threading.Lock()
         self.holder = ""
+        self.last_used = time.monotonic()
+        self.released = False
+        self.why = ""
+
+    def weights_mb(self) -> int:
+        return int(getattr(self.model, "device_weights_mb", 0) or 0)
+
+    def call_mb(self) -> int | None:
+        value = getattr(self.model, "call_mb", None)
+        return None if value is None else int(value)
+
+    def size(self) -> str:
+        """What the model takes, for a message: ``3,141 MB of weights, and
+        6,017 MB more at its largest generation``."""
+        weights = f"{self.weights_mb():,} MB of weights"
+        call = self.call_mb()
+        if call is None:
+            return f"{weights}, no generation yet"
+        return f"{weights}, and {call:,} MB more at its largest generation"
+
+
+class Job:
+    """What an engine's load or pull may use of the host: its settings, the
+    request's cancel, and a way to send the request's events."""
+
+    def __init__(self, host: Host, cancel: Request) -> None:
+        self.host = host
+        self.cancel = cancel
+
+    def send(self, event: str, **fields: Any) -> None:
+        self.host.send({"id": self.cancel.id, "event": event, **fields})
 
 
 class Engine:
@@ -187,7 +261,12 @@ class Engine:
 
     name = ""
 
-    def load(self, request: dict[str, Any]) -> Any:
+    def load(self, request: dict[str, Any], job: Job) -> Any:
+        raise NotImplementedError
+
+    def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
+        """Whether the model is in the engine's cache, after a download when
+        ``request["download"]``: ``cached``, ``path``, ``files``, ``bytes``."""
         raise NotImplementedError
 
     def generate(
@@ -201,6 +280,11 @@ class Engine:
 
     def release(self, model: Any) -> None:
         return None
+
+    def memory_now(self, model: Any) -> str:
+        """What the host holds of the model's device, for a message; empty
+        where the engine cannot tell."""
+        return ""
 
 
 # ── The fake engine ──────────────────────────────────────────────────────
@@ -227,12 +311,16 @@ class FakeEngine(Engine):
 
     name = "fake"
 
-    def load(self, request: dict[str, Any]) -> Any:
+    def load(self, request: dict[str, Any], job: Job) -> Any:
         settings = dict(request.get("settings") or {})
         if settings.get("fail") and settings.get("fail_at") == "load":
             raise HostError(str(settings["fail"]), _told_to_fail(settings))
         _block(int(settings.get("load_ms", 0)), None, ignore_cancel=True)
         return FakeModel(str(request.get("model", "")), settings)
+
+    def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
+        # Nothing to download: its model is written from the seed.
+        return {"cached": True, "path": None, "files": 0, "bytes": 0, "downloaded": False}
 
     def generate(
         self,
@@ -477,17 +565,1461 @@ def _lzw_literals(pixels: bytes) -> bytes:
     return bytes(out)
 
 
+# ── The diffusers engine ─────────────────────────────────────────────────
+
+#: What the diffusers engine imports, as modules and as the distributions a
+#: message names: a host that lacks one says which.
+_DIFFUSERS_NEEDS = (
+    ("torch", "torch"),
+    ("diffusers", "diffusers"),
+    ("transformers", "transformers"),
+    ("accelerate", "accelerate"),
+    ("safetensors", "safetensors"),
+    ("PIL", "Pillow"),
+)
+#: An image generation's form, by the roles of its image inputs; the forms
+#: other than text to image are made from the loaded pipeline by these auto
+#: pipelines of diffusers, with ``from_pipe``, which shares its weights.
+_FORMS = {
+    frozenset(): "text-to-image",
+    frozenset({"reference"}): "image-to-image",
+    frozenset({"reference", "mask"}): "inpainting",
+}
+_FROM_PIPE = {
+    "image-to-image": "AutoPipelineForImage2Image",
+    "inpainting": "AutoPipelineForInpainting",
+}
+#: The options the engine maps onto an image pipeline's call.
+_IMAGE_OPTIONS = ("size", "steps", "guidance", "strength")
+#: The files a component's weights may be in. Only safetensors are read; a
+#: component with weights in another of these only is refused.
+_WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".msgpack", ".h5", ".onnx", ".gguf")
+#: The bytes of one element of each floating type a safetensors header
+#: names, and of each dtype a table may ask for.
+_FLOAT_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
+_DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2}
+_OFFLOADS = ("none", "model", "sequential", "group")
+_HEADER_LIMIT = 100 * _MIB
+
+
+class DiffusersModel:
+    """A loaded pipeline, and those made from it with ``from_pipe``, which
+    share its weights and so its lock (``Loaded.call_lock``)."""
+
+    def __init__(
+        self,
+        host: Host,
+        label: str,
+        device: str,
+        dtype: str,
+        offload: str,
+        pipe: Any,
+        weights_mb: int,
+        notes: list[str],
+    ) -> None:
+        self.host = host
+        self.label = label
+        self.device = device
+        self.dtype = dtype
+        self.offload = offload
+        self.pipelines: dict[str, Any] = {"text-to-image": pipe}
+        self.weights_mb = weights_mb
+        #: The weights the model keeps on the device between its calls: none
+        #: with an offload, which keeps them in the CPU's memory.
+        self.device_weights_mb = weights_mb if offload == "none" else 0
+        #: The most memory one of its generations allocated on the device over
+        #: what was allocated before it (CUDA only); None before the first.
+        self.call_mb: int | None = None
+        self.notes = notes
+
+    def pipeline(self, diffusers: Any, form: str) -> Any:
+        """The pipeline of ``form``, made from the loaded one at its first
+        use; under the model's lock."""
+        if form not in self.pipelines:
+            auto = getattr(diffusers, _FROM_PIPE[form])
+            try:
+                made = auto.from_pipe(self.pipelines["text-to-image"])
+            except ValueError as exc:
+                raise HostError(
+                    "unsupported-pipeline",
+                    f"{self.label}: diffusers makes no {form} pipeline from "
+                    f"{type(self.pipelines['text-to-image']).__name__}: {exc}",
+                ) from None
+            _check_cancellable(made, self.label)
+            made.set_progress_bar_config(disable=True)
+            self.pipelines[form] = made
+        return self.pipelines[form]
+
+    def describe(self, packages: dict[str, str]) -> dict[str, Any]:
+        return {
+            "pipeline": type(self.pipelines["text-to-image"]).__name__,
+            "weightsMb": self.weights_mb,
+            "device": self.device,
+            "dtype": self.dtype,
+            "offload": self.offload,
+            "packages": packages,
+            "notes": self.notes,
+        }
+
+
 class DiffusersEngine(Engine):
-    """Hugging Face diffusers pipelines: not in this version of the host."""
+    """Hugging Face diffusers image pipelines: text to image through
+    ``AutoPipelineForText2Image``, and image to image and inpainting made
+    from the loaded pipeline with ``from_pipe``.
+
+    Its packages are imported at its first use, so that a host on an
+    interpreter without them answers ``engine-missing`` with what it lacks. A
+    load reads safetensors only, never runs code that comes with a model, and
+    never downloads unless the request allows it; a download runs in a
+    process of its own (``_download_main``), which a cancel ends."""
 
     name = "diffusers"
 
-    def load(self, request: dict[str, Any]) -> Any:
-        raise HostError(
-            "engine-missing",
-            "the diffusers engine is not in this version of the model host: "
-            "name a model of the fake engine (model='fake' or engine = \"fake\")",
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._torch: Any = None
+        self._diffusers: Any = None
+        self.packages: dict[str, str] = {}
+
+    # The packages and the device ------------------------------------------
+
+    def _modules(self, host: Host) -> tuple[Any, Any]:
+        with self._guard:
+            if self._torch is None:
+                missing = [
+                    dist
+                    for module, dist in _DIFFUSERS_NEEDS
+                    if importlib.util.find_spec(module) is None
+                ]
+                if missing:
+                    raise HostError("engine-missing", _missing_message(host, missing))
+                try:
+                    torch = importlib.import_module("torch")
+                    diffusers = importlib.import_module("diffusers")
+                except Exception as exc:  # noqa: BLE001 - a broken install says why
+                    traceback.print_exc()
+                    raise HostError(
+                        "engine-missing",
+                        f"host '{host.name}' ({sys.executable}): the packages of the diffusers "
+                        f"engine are installed and do not import: {type(exc).__name__}: {exc}",
+                    ) from None
+                if host.threads:
+                    torch.set_num_threads(int(host.threads))
+                self.packages = {
+                    "torch": str(getattr(torch, "__version__", "")),
+                    "diffusers": str(getattr(diffusers, "__version__", "")),
+                }
+                self._torch, self._diffusers = torch, diffusers
+            return self._torch, self._diffusers
+
+    def _device(self, host: Host) -> str:
+        """The device the host's table names, checked: one this PyTorch can
+        run on, with kernels for it."""
+        torch = self._torch
+        wanted = (host.device or "auto").strip().lower()
+        if wanted == "auto":
+            if torch.cuda.is_available():
+                wanted = "cuda"
+            else:
+                return "mps" if _mps(torch) else "cpu"
+        if wanted == "cpu":
+            return "cpu"
+        if wanted == "mps":
+            if not _mps(torch):
+                raise HostError(
+                    "device-unsupported",
+                    f"host '{host.name}' asks for mps, and this PyTorch build "
+                    f"({torch.__version__}) has no MPS device",
+                )
+            return "mps"
+        if wanted != "cuda" and not re.fullmatch(r"cuda:\d+", wanted):
+            raise HostError(
+                "device-unsupported",
+                f"host '{host.name}': device {host.device!r} is none of cuda, cuda:N, mps, cpu "
+                "and auto",
+            )
+        if not torch.cuda.is_available():
+            raise HostError(
+                "device-unsupported",
+                f"host '{host.name}' asks for {wanted}, and this PyTorch build "
+                f"({torch.__version__}) sees no CUDA device (torch.cuda.is_available() is False)",
+            )
+        index = torch.cuda.current_device() if wanted == "cuda" else int(wanted[5:])
+        count = torch.cuda.device_count()
+        if index >= count:
+            raise HostError(
+                "device-unsupported",
+                f"host '{host.name}' asks for cuda:{index}, and this PyTorch sees {count} CUDA "
+                "device(s) (CUDA_VISIBLE_DEVICES renumbers them)",
+            )
+        device = f"cuda:{index}"
+        major, minor = (int(part) for part in torch.cuda.get_device_capability(index))
+        arches = [str(arch) for arch in torch.cuda.get_arch_list()]
+        if not _has_kernels(arches, major, minor):
+            raise HostError(
+                "device-unsupported",
+                f"host '{host.name}' ({device}): this PyTorch build (torch {torch.__version__}) "
+                f"has kernels for {', '.join(arches) or 'no GPU'}, and none for the device, a "
+                f"{torch.cuda.get_device_name(index)} of compute capability {major}.{minor} "
+                f"(sm_{major}{minor}). Name an interpreter with a PyTorch build for this GPU in "
+                f"[hosts.{host.name}] python =; for a Volta, Pascal or Maxwell GPU that is "
+                "torch 2.14.1 from the CUDA 12.6 index",
+            )
+        return device
+
+    # The cache and the download -------------------------------------------
+
+    def _cached(self, request: dict[str, Any]) -> tuple[str | None, str]:
+        """The model's folder in the Hugging Face cache, whole, or None and
+        why not. Nothing is downloaded: ``local_files_only``."""
+        kwargs = _hub_kwargs(request, token=False)
+        try:
+            folder = str(
+                self._diffusers.DiffusionPipeline.download(
+                    str(request.get("model")), local_files_only=True, **kwargs
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - not cached, or not safe: said either way
+            code, message = _download_failure(exc)
+            if code == "unsafe-model":
+                raise HostError(code, f"{_model_label(request)}: {message}") from None
+            return None, _first_line(exc)
+        try:
+            missing = _missing_weights(folder, _model_index(folder, _model_label(request)))
+        except HostError as exc:
+            return None, exc.message
+        if missing:
+            return None, f"the copy in the cache lacks the weights of {', '.join(missing)}"
+        return folder, ""
+
+    def _folder(self, request: dict[str, Any], job: Job) -> str:
+        """The folder to load: a folder ``model`` names, or the model's in
+        the cache, downloaded first if it is not there and the request
+        allows it."""
+        model = str(request.get("model") or "")
+        label = _model_label(request)
+        if os.path.isabs(model):
+            if not os.path.isdir(model):
+                raise HostError("failed", f"the folder {model} does not exist on this host")
+            return model
+        folder, why = self._cached(request)
+        if folder is None:
+            if not request.get("download"):
+                raise HostError(
+                    "not-cached",
+                    f"{label} is not in the Hugging Face cache of host '{job.host.name}' "
+                    f"({_hub_cache()}): {why}",
+                )
+            self._download(request, job)
+            folder, why = self._cached(request)
+            if folder is None:
+                raise HostError(
+                    "download-failed",
+                    f"{label} was downloaded, and the cache of host '{job.host.name}' still "
+                    f"lacks it: {why}",
+                )
+        return folder
+
+    def _download(self, request: dict[str, Any], job: Job) -> None:
+        """Download the model into the cache, in a process of its own that a
+        cancel ends at once. The Hugging Face hub writes each file under a
+        temporary name and renames it once whole, so a download ended at any
+        point leaves whole files and pieces, never a file that reads as whole:
+        the cache check (``_cached``) then finds the model incomplete."""
+        host = job.host
+        label = _model_label(request)
+        offline = os.environ.get("HF_HUB_OFFLINE", "")
+        if offline.strip().lower() in ("1", "on", "yes", "true"):
+            raise HostError(
+                "download-failed",
+                f"HF_HUB_OFFLINE={offline} in the environment of host '{host.name}' forbids the "
+                f"download of {label}: remove it from the host's environment, or copy the "
+                "model's folder of the Hugging Face cache from a machine that has it",
+            )
+        token_env = request.get("tokenEnv")
+        if token_env and not os.environ.get(str(token_env)):
+            raise HostError(
+                "download-failed",
+                f"token_env names {token_env}, which is not set in the environment of host "
+                f"'{host.name}': set it, or remove token_env if {label} needs no token",
+            )
+        cache = _hub_cache()
+        blobs = os.path.join(_repo_folder(cache, str(request.get("model"))), "blobs")
+        before = _blob_bytes(blobs)
+        job.send(
+            "downloading",
+            model=request.get("model"),
+            revision=request.get("revision"),
+            cache=cache,
+            bytes=0,
+            seconds=0,
         )
+        if job.cancel.cancelled.is_set():
+            raise Cancelled()
+        started = time.monotonic()
+        # The hub's progress bars would fill the host's stderr with carriage
+        # returns: the events say how far the download is instead.
+        env = dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS="1")
+        proc = subprocess.Popen(
+            [sys.executable, "-I", os.path.abspath(__file__), DOWNLOAD_ARG, str(os.getpid())],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=env,
+        )
+        download = _Download(proc)
+        out = b""
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            fields = ("model", "revision", "variant", "tokenEnv")
+            try:
+                proc.stdin.write(json.dumps({k: request.get(k) for k in fields}).encode("utf-8"))
+                proc.stdin.close()
+            except OSError:
+                pass  # it ended at once: its status says how
+            next_report = started + DOWNLOAD_REPORT_S
+            while proc.poll() is None:
+                if job.cancel.cancelled.wait(_POLL_S):
+                    raise Cancelled()
+                if time.monotonic() >= next_report:
+                    job.send(
+                        "downloading",
+                        bytes=max(0, _blob_bytes(blobs) - before),
+                        seconds=round(time.monotonic() - started, 1),
+                    )
+                    next_report += DOWNLOAD_REPORT_S
+            out = proc.stdout.read()
+        finally:
+            download.end(DOWNLOAD_END_S)
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    stream.close()
+        answer = _last_json(out)
+        if not answer.get("ok"):
+            raise HostError(
+                str(answer.get("code") or "download-failed"),
+                f"{label}: "
+                + str(
+                    answer.get("message")
+                    or f"the download process ended with status {proc.returncode} and no answer"
+                ),
+            )
+        job.send(
+            "downloaded",
+            bytes=max(0, _blob_bytes(blobs) - before),
+            seconds=round(time.monotonic() - started, 1),
+            path=answer.get("path"),
+        )
+
+    def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
+        self._modules(job.host)
+        if os.path.isabs(str(request.get("model") or "")):
+            raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
+        label = _model_label(request)
+        folder, why = self._cached(request)
+        downloaded = False
+        if folder is None and request.get("download"):
+            self._download(request, job)
+            folder, why = self._cached(request)
+            if folder is None:
+                raise HostError(
+                    "download-failed",
+                    f"{label} was downloaded, and the cache of host '{job.host.name}' still "
+                    f"lacks it: {why}",
+                )
+            downloaded = True
+        if folder is None:
+            return {"cached": False, "reason": why, "cache": _hub_cache()}
+        _check_folder(folder, _model_index(folder, label), label, self._diffusers)
+        files, size = _folder_size(folder)
+        return {
+            "cached": True,
+            "path": folder,
+            "files": files,
+            "bytes": size,
+            "downloaded": downloaded,
+            "cache": _hub_cache(),
+        }
+
+    # Loading ----------------------------------------------------------------
+
+    def load(self, request: dict[str, Any], job: Job) -> Any:
+        host = job.host
+        torch, diffusers = self._modules(host)
+        label = _model_label(request)
+        name = str(request.get("name") or request.get("model") or "")
+        if (request.get("kind") or "image") != "image":
+            raise HostError(
+                "unsupported-pipeline",
+                f"{label}: the diffusers engine of this version of wfpy makes images; video on "
+                "it comes in a later version",
+            )
+        device = self._device(host)
+        offload = str(request.get("offload") or "none")
+        if offload not in _OFFLOADS:
+            raise HostError("bad-request", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
+        if offload != "none" and not device.startswith("cuda"):
+            raise HostError(
+                "bad-options",
+                f"{label}: offload = {offload!r} keeps the weights in the CPU's memory between "
+                f"uses of a GPU, and host '{host.name}' runs on {device}: set offload = "
+                f'"none" in [models.{name}], or name a CUDA host for it',
+            )
+        dtype_name = _dtype_name(str(request.get("dtype") or "auto"), device)
+        folder = self._folder(request, job)
+        index = _model_index(folder, label)
+        components = _check_folder(folder, index, label, diffusers)
+        variant = str(request.get("variant") or "") or None
+        weights_mb = _weights_mb(folder, components, variant, _DTYPE_BYTES[dtype_name])
+        if offload == "none" and device.startswith("cuda"):
+            # A model with an offload keeps its weights off the device.
+            _check_memory(host, torch, device, name, weights_mb)
+        if job.cancel.cancelled.is_set():
+            raise Cancelled()
+        kwargs: dict[str, Any] = {
+            "torch_dtype": getattr(torch, dtype_name),
+            "use_safetensors": True,
+            "local_files_only": True,
+            "trust_remote_code": False,
+        }
+        if variant:
+            kwargs["variant"] = variant
+        oom = _oom_types(torch)
+        notes: list[str] = []
+        pipe: Any = None
+        failed: HostError | None = None
+        try:
+            pipe = diffusers.AutoPipelineForText2Image.from_pretrained(folder, **kwargs)
+            _check_cancellable(pipe, label)
+            pipe.set_progress_bar_config(disable=True)
+            if offload == "none":
+                pipe.to(device)
+            elif offload == "model":
+                pipe.enable_model_cpu_offload(device=device)
+            elif offload == "sequential":
+                pipe.enable_sequential_cpu_offload(device=device)
+            else:
+                pipe.enable_group_offload(
+                    onload_device=torch.device(device), offload_type="leaf_level"
+                )
+            if request.get("vaeTiling"):
+                vae = getattr(pipe, "vae", None)
+                if vae is not None and callable(getattr(vae, "enable_tiling", None)):
+                    vae.enable_tiling()
+                else:
+                    notes.append(
+                        f"vae_tiling: {type(pipe).__name__} has no VAE that tiles; it is not tiled"
+                    )
+        except HostError:
+            raise
+        except oom as exc:
+            failed = HostError("out-of-memory", _oom_message(host, device, "loading", name, exc))
+        except ValueError as exc:
+            # AutoPipelineForText2Image knows no text-to-image class for it.
+            failed = HostError(
+                "unsupported-pipeline",
+                f"{label}: diffusers has no text-to-image pipeline for it: {exc}",
+            )
+        except Exception as exc:  # noqa: BLE001 - said, once the memory is given back
+            traceback.print_exc()
+            failed = HostError("failed", f"{label}: the load raised {type(exc).__name__}: {exc}")
+        if failed is not None:
+            # Here, once the handler has ended: the error's traceback held
+            # the load's frames, and the tensors in them.
+            pipe = None
+            _free_memory(torch, device)
+            raise failed
+        return DiffusersModel(host, label, device, dtype_name, offload, pipe, weights_mb, notes)
+
+    def describe(self, model: Any) -> dict[str, Any]:
+        result: dict[str, Any] = model.describe(self.packages)
+        return result
+
+    # Generating -------------------------------------------------------------
+
+    def generate(
+        self,
+        model: Any,
+        request: dict[str, Any],
+        cancel: Request,
+        on_step: Callable[[int, int], None],
+    ) -> dict[str, Any]:
+        torch = self._torch
+        inputs = {str(role): str(path) for role, path in (request.get("inputs") or {}).items()}
+        form = _FORMS.get(frozenset(inputs))
+        if form is None:
+            raise HostError(
+                "bad-options",
+                "the diffusers engine takes a reference image, or a reference and a mask, as its "
+                f"image inputs, not {', '.join(sorted(inputs))}",
+            )
+        options = dict(request.get("options") or {})
+        unknown = sorted(set(options) - set(_IMAGE_OPTIONS))
+        if unknown:
+            raise HostError(
+                "bad-options",
+                f"the diffusers engine takes no option {', '.join(unknown)} for an image; it "
+                f"takes {', '.join(_IMAGE_OPTIONS)}",
+            )
+        outputs = list(request.get("outputs") or [])
+        pipe = model.pipeline(self._diffusers, form)
+        pil = importlib.import_module("PIL.Image")
+        ops = importlib.import_module("PIL.ImageOps")
+        images = {role: _open_image(pil, ops, role, path) for role, path in inputs.items()}
+        call = _call_arguments(pipe, request, options, images, outputs, model.device, torch)
+        _check_size(pipe, options)
+        _check_strength(pipe, call, options)
+        stepped = [False]
+
+        def step_end(pipeline: Any, step: int, timestep: Any, tensors: dict[str, Any]) -> Any:
+            # Called by the pipeline after each step: a cancelled request ends
+            # here, before the decode an interrupt flag would still run.
+            stepped[0] = True
+            total = getattr(pipeline, "num_timesteps", None) or call.get("num_inference_steps") or 0
+            on_step(int(step) + 1, int(total))
+            return tensors
+
+        call["callback_on_step_end"] = step_end
+        cuda = model.device.startswith("cuda")
+        before = 0
+        if cuda:
+            torch.cuda.reset_peak_memory_stats(model.device)
+            before = int(torch.cuda.memory_allocated(model.device))
+        oom = _oom_types(torch)
+        name = type(pipe).__name__
+        failed: HostError | None = None
+        try:
+            result = pipe(**call)
+        except (Cancelled, HostError):
+            # The engine's own cancel, at the end of a step, before the
+            # decode: the pipeline is called again as it is (a cancel and
+            # then a generation, on a real model: tests/manual).
+            raise
+        except oom as exc:
+            said = _oom_message(
+                model.host, model.device, "generating with", _name_of(model), exc, model
+            )
+            failed = HostError("out-of-memory", said, untrusted=True)
+        except ValueError as exc:
+            if stepped[0]:
+                failed = HostError("failed", f"{name} raised ValueError: {exc}", untrusted=True)
+            else:
+                # Before its first step, a pipeline refuses the options it
+                # cannot run: diffusers checks its arguments before any
+                # module runs (check_inputs), and the steps a strength
+                # leaves after the prompt's encoding, which changes nothing
+                # of the model. The model stays loaded: were it left in a
+                # bad state all the same, its next call would fail with
+                # another error, which releases it.
+                failed = HostError("bad-options", f"{name} refused the options: {exc}")
+        except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
+            traceback.print_exc()
+            said = f"{name} raised {type(exc).__name__}: {exc}"
+            failed = HostError("failed", said, untrusted=True)
+        if failed is not None:
+            # Raised once the handler has ended, so that the error, whose
+            # traceback holds the call's frames and the tensors in them, is
+            # gone when the host releases the model.
+            raise failed
+        if cuda:
+            added = max(0, int(torch.cuda.max_memory_allocated(model.device)) - before) // _MIB
+            model.call_mb = max(model.call_mb or 0, added)
+        made = list(getattr(result, "images", None) or [])
+        if len(made) != len(outputs):
+            raise HostError(
+                "failed",
+                f"{type(pipe).__name__} made {len(made)} images for {len(outputs)} outputs",
+            )
+        steps = getattr(pipe, "num_timesteps", None) or call.get("num_inference_steps")
+        png = importlib.import_module("PIL.PngImagePlugin")
+        written = [
+            _save_image(png, image, output, request, options, model.label, form, steps)
+            for output, image in zip(outputs, made)
+        ]
+        reply: dict[str, Any] = {
+            "outputs": written,
+            "steps": steps,
+            "pipeline": name,
+        }
+        if cuda:
+            # This generation's: the model's weights on the device, and what
+            # the generation added to them.
+            reply["peakMb"] = model.device_weights_mb + added
+        return reply
+
+    def release(self, model: Any) -> None:
+        model.pipelines.clear()
+        _free_memory(self._torch, model.device)
+
+    def memory_now(self, model: Any) -> str:
+        torch = self._torch
+        if torch is None or not model.device.startswith("cuda"):
+            return ""
+        held = int(torch.cuda.memory_reserved(model.device)) // _MIB
+        return f"PyTorch in the host holds {held:,} MB of {model.device} now"
+
+
+def _missing_message(host: Host, missing: list[str]) -> str:
+    version = ".".join(str(part) for part in sys.version_info[:2])
+    names = ", ".join(missing)
+    are = "is" if len(missing) == 1 else "are"
+    head = (
+        f"host '{host.name}' ({sys.executable}, Python {version}): the diffusers engine needs "
+        f"{names}, which {are} not installed for this interpreter."
+    )
+    where = f"[hosts.{host.name}] python ="
+    if sys.version_info < (3, 11):
+        return (
+            f"{head} diffusers needs Python 3.11 or newer, so wfpy[local] installs nothing on "
+            f"{version}: name an interpreter of Python 3.11 or newer with diffusers and the "
+            f"PyTorch build for this GPU in {where}"
+        )
+    return (
+        f"{head} Name an interpreter with diffusers and the PyTorch build for this GPU in "
+        f"{where} (Python 3.11 or newer), or install them for this one: PyTorch from "
+        "https://pytorch.org, then wfpy[local] (or diffusers transformers accelerate "
+        "safetensors Pillow, where wfpy is not installed)"
+    )
+
+
+def _mps(torch: Any) -> bool:
+    backend = getattr(getattr(torch, "backends", None), "mps", None)
+    return bool(backend is not None and backend.is_available())
+
+
+def _has_kernels(arches: list[str], major: int, minor: int) -> bool:
+    """Whether a build with kernels for ``arches`` runs on a device of
+    compute capability ``major.minor``: a binary for ``sm_XY`` runs on the
+    devices of major X and a minor of Y or more, and PTX for ``compute_XY``
+    is compiled for any device of XY or more."""
+    for arch in arches:
+        match = re.match(r"(sm|compute)_(\d+)", arch)
+        if match is None:
+            continue
+        value = int(match.group(2))
+        arch_major, arch_minor = divmod(value, 10)
+        if match.group(1) == "sm" and arch_major == major and arch_minor <= minor:
+            return True
+        if match.group(1) == "compute" and value <= major * 10 + minor:
+            return True
+    return False
+
+
+def _dtype_name(dtype: str, device: str) -> str:
+    """The table's dtype; ``auto`` is float32 on the CPU and float16 on a GPU."""
+    if dtype == "auto":
+        return "float32" if device == "cpu" else "float16"
+    if dtype not in _DTYPE_BYTES:
+        raise HostError(
+            "bad-request", f"dtype {dtype!r} is none of auto, {', '.join(_DTYPE_BYTES)}"
+        )
+    return dtype
+
+
+def _hub_kwargs(request: dict[str, Any], *, token: Any) -> dict[str, Any]:
+    """What a look into the cache or a download is asked with: safetensors
+    only, no code of the model's own, and a token only when given."""
+    kwargs: dict[str, Any] = {
+        "revision": request.get("revision") or None,
+        "use_safetensors": True,
+        "trust_remote_code": False,
+        "token": token,
+    }
+    if request.get("variant"):
+        kwargs["variant"] = request.get("variant")
+    return kwargs
+
+
+#: What diffusers 0.43 says when it refuses a model for wfpy's own reasons:
+#: weights that are not all safetensors (``use_safetensors=True``), and code
+#: of the model's own (``trust_remote_code=False``). Matched as they are
+#: written, since a message of the hub may name a safetensors file for
+#: another reason (an incomplete snapshot lists the files it lacks).
+_NO_SAFETENSORS = "Could not find the necessary `safetensors` weights"
+_REMOTE_CODE = "Pass `trust_remote_code=True`"
+
+
+def _download_failure(exc: BaseException) -> tuple[str, str]:
+    """The error code and message of a failed download or look into the
+    cache: a model without safetensors weights, or one that asks for code of
+    its own, is unsafe; anything else is the download's failure, with what
+    caused it (the network's error, which diffusers chains)."""
+    text = f"{type(exc).__name__}: {exc}"
+    cause = exc.__cause__ or exc.__context__
+    if cause is not None and str(cause) and str(cause) not in text:
+        text += f" (because of {type(cause).__name__}: {cause})"
+    if _NO_SAFETENSORS in str(exc):
+        return (
+            "unsafe-model",
+            f"it has no safetensors weights for each of its parts, and wfpy reads no other: {text}",
+        )
+    if _REMOTE_CODE in str(exc):
+        return "unsafe-model", f"it asks to run code of its own, which wfpy never does: {text}"
+    return "download-failed", f"the download failed: {text}"
+
+
+def _model_label(request: dict[str, Any]) -> str:
+    revision = str(request.get("revision") or "")
+    return str(request.get("model") or "") + (f" at {revision[:7]}" if revision else "")
+
+
+def _name_of(model: DiffusersModel) -> str:
+    for entry in model.host.loaded_entries():
+        if entry.model is model:
+            return entry.name
+    return model.label
+
+
+def _first_line(exc: BaseException) -> str:
+    lines = str(exc).strip().splitlines()
+    return lines[0] if lines else type(exc).__name__
+
+
+def _hub_cache() -> str:
+    """The Hugging Face cache this host reads and downloads into, as the hub
+    finds it (``HF_HUB_CACHE``, ``HF_HOME``); diffusers needs the hub, so it
+    is there once the engine's packages are."""
+    constants = importlib.import_module("huggingface_hub.constants")
+    return str(constants.HF_HUB_CACHE)
+
+
+def _repo_folder(cache: str, model: str) -> str:
+    return os.path.join(cache, "models--" + model.replace("/", "--"))
+
+
+def _blob_bytes(folder: str) -> int:
+    """The bytes under a repository's ``blobs`` folder, files being written
+    included: what a download has fetched so far. A whole file can be a link
+    to the cache's shared store (huggingface_hub 2.8), and counts as the file
+    it links to."""
+    total = 0
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file():
+                        total += entry.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        return 0
+    return total
+
+
+def _partials(pid: int) -> list[str]:
+    """The partial files (``*.incomplete``) that process ``pid`` has open,
+    where ``/proc`` says: those of a download in progress. huggingface_hub
+    2.8 gives each a name of its own and removes it if the download raises,
+    but never takes one up again, so a download that is killed must remove
+    its own."""
+    found = []
+    try:
+        names = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return []
+    for name in names:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{name}")
+        except OSError:
+            continue
+        if target.endswith(".incomplete") and os.path.isabs(target):
+            found.append(target)
+    return found
+
+
+def _remove(paths: list[str]) -> None:
+    for path in paths:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _folder_size(folder: str) -> tuple[int, int]:
+    count = size = 0
+    for root, _dirs, names in os.walk(folder, followlinks=True):
+        for name in names:
+            try:
+                size += os.stat(os.path.join(root, name)).st_size
+                count += 1
+            except OSError:
+                pass
+    return count, size
+
+
+def _last_json(out: bytes) -> dict[str, Any]:
+    for line in reversed(out.decode("utf-8", "replace").splitlines()):
+        try:
+            answer = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(answer, dict):
+            return answer
+    return {}
+
+
+def _model_index(folder: str, label: str) -> dict[str, Any]:
+    try:
+        with open(os.path.join(folder, "model_index.json"), encoding="utf-8") as fp:
+            index = json.load(fp)
+    except (OSError, ValueError) as exc:
+        raise HostError(
+            "failed", f"{label}: no model_index.json can be read in {folder}: {exc}"
+        ) from None
+    if not isinstance(index, dict):
+        raise HostError("failed", f"{label}: the model_index.json in {folder} is not an object")
+    return index
+
+
+def _components(index: dict[str, Any]) -> dict[str, tuple[Any, Any]]:
+    """The components a pipeline's ``model_index.json`` lists, each with its
+    library and class; ``[null, null]`` is a component left out."""
+    found = {}
+    for key, value in index.items():
+        if key.startswith("_") or not isinstance(value, list) or len(value) != 2:
+            continue
+        if value[0] is None and value[1] is None:
+            continue
+        found[key] = (value[0], value[1])
+    return found
+
+
+def _weights_of(folder: str, component: str) -> tuple[list[str], list[str]]:
+    """A component's safetensors files, and its weight files of other kinds."""
+    try:
+        names = os.listdir(os.path.join(folder, component))
+    except OSError:
+        return [], []
+    safe = sorted(n for n in names if n.endswith(".safetensors"))
+    other = sorted(n for n in names if n.endswith(_WEIGHT_EXTS) and not n.endswith(".safetensors"))
+    return safe, other
+
+
+def _is_model(folder: str, component: str) -> bool:
+    """A component with a ``config.json`` is a model, which has weights; a
+    scheduler, a tokenizer or a feature extractor has its own config file."""
+    return os.path.isfile(os.path.join(folder, component, "config.json"))
+
+
+def _missing_weights(folder: str, index: dict[str, Any]) -> list[str]:
+    """The components of the folder that are not all there: a folder that is
+    missing, or a model's without a weight file. A download stopped before
+    its end leaves such a folder."""
+    missing = []
+    for component in _components(index):
+        if not os.path.isdir(os.path.join(folder, component)):
+            missing.append(component)
+        elif _is_model(folder, component) and not any(_weights_of(folder, component)):
+            missing.append(component)
+    return missing
+
+
+def _check_folder(folder: str, index: dict[str, Any], label: str, diffusers: Any) -> list[str]:
+    """Refuse a model wfpy would not load as it is (``unsafe-model``): one
+    whose pipeline or components are classes that diffusers and transformers
+    do not define, which only code of the model's own would, or one with
+    weights that are not safetensors, which only pickle reads. A model whose
+    parts are not all there is not loaded either. The components to load."""
+    pipeline = index.get("_class_name")
+    version = getattr(diffusers, "__version__", "")
+    if not isinstance(pipeline, str) or not isinstance(getattr(diffusers, pipeline, None), type):
+        raise HostError(
+            "unsafe-model",
+            f"{label}: its model_index.json names the pipeline {pipeline!r}, which diffusers "
+            f"{version} does not define; wfpy runs no code that comes with a model "
+            "(trust_remote_code is never set)",
+        )
+    components = _components(index)
+    for component, (library, cls) in components.items():
+        known = isinstance(library, str) and (
+            library in ("diffusers", "transformers") or _pipeline_module(library)
+        )
+        if not known or (
+            library == "diffusers" and not isinstance(getattr(diffusers, str(cls), None), type)
+        ):
+            raise HostError(
+                "unsafe-model",
+                f"{label}: its model_index.json names {library}.{cls} for {component}, which "
+                "neither diffusers nor transformers defines; wfpy runs no code that comes with "
+                "a model (trust_remote_code is never set)",
+            )
+    unsafe = []
+    for component in components:
+        safe, other = _weights_of(folder, component)
+        if other and not safe:
+            unsafe.append(f"{component} ({', '.join(other)})")
+    if unsafe:
+        raise HostError(
+            "unsafe-model",
+            f"{label}: the weights of {'; '.join(unsafe)} are not safetensors, and wfpy reads no "
+            "other kind, since only pickle reads them",
+        )
+    missing = _missing_weights(folder, index)
+    if missing:
+        raise HostError("failed", f"{label}: {folder} lacks the weights of {', '.join(missing)}")
+    return list(components)
+
+
+def _pipeline_module(library: str) -> bool:
+    """Whether ``library`` names a module of ``diffusers.pipelines``, as a
+    component of a pipeline that diffusers defines may (a safety checker of
+    ``stable_diffusion``)."""
+    if not re.fullmatch(r"[A-Za-z_]\w*", library):
+        return False
+    try:
+        return importlib.util.find_spec(f"diffusers.pipelines.{library}") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _variant_of(name: str) -> str | None:
+    """The variant a weight file is of: ``fp16`` of
+    ``diffusion_pytorch_model.fp16.safetensors``, its shards included."""
+    stem = re.sub(r"-\d{5}-of-\d{5}", "", name[: -len(".safetensors")])
+    parts = stem.split(".")
+    return parts[1] if len(parts) > 1 else None
+
+
+def _weights_mb(folder: str, components: list[str], variant: str | None, itemsize: int) -> int:
+    """The memory the weights a load reads take once loaded, in MiB: their
+    tensors' sizes, from each safetensors header, at the loaded dtype."""
+    total = 0
+    for component in components:
+        safe, _ = _weights_of(folder, component)
+        chosen = [n for n in safe if _variant_of(n) == variant] if variant else []
+        if not chosen:
+            chosen = [n for n in safe if _variant_of(n) is None]
+        for name in chosen:
+            total += _tensor_bytes(os.path.join(folder, component, name), itemsize)
+    return int(round(total / _MIB))
+
+
+def _tensor_bytes(path: str, itemsize: int) -> int:
+    """The bytes of a safetensors file's tensors at ``itemsize`` bytes an
+    element for the floating ones; the file's size where its header cannot
+    be read."""
+    try:
+        with open(path, "rb") as fp:
+            (length,) = struct.unpack("<Q", fp.read(8))
+            if length > _HEADER_LIMIT:
+                raise ValueError(f"a header of {length} bytes")
+            header = json.loads(fp.read(length))
+        total = 0
+        for key, tensor in header.items():
+            if key == "__metadata__":
+                continue
+            start, end = tensor["data_offsets"]
+            stored = _FLOAT_BYTES.get(tensor["dtype"])
+            total += (end - start) * itemsize // stored if stored else end - start
+        return int(total)
+    except (OSError, ValueError, KeyError, TypeError, struct.error):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+
+
+def _check_memory(host: Host, torch: Any, device: str, name: str, weights_mb: int) -> None:
+    """Refuse a load whose weights do not fit (``no-memory``). With the
+    host's ``memory_mb``: in what is left of it once the loaded models'
+    weights are counted, and the largest generations of them, one for each
+    generation ``max_concurrent`` lets run at once. Without it: in the
+    device's free memory, the memory the host's PyTorch holds and does not
+    use counted as free, less the headroom. The message gives the figures."""
+    loaded = host.loaded_entries()
+    if host.memory_mb is not None:
+        weights = sum(entry.weights_mb() for entry in loaded)
+        calls = sorted((entry.call_mb() or 0 for entry in loaded), reverse=True)
+        calls = calls[: host.max_concurrent]
+        left = int(host.memory_mb) - weights - sum(calls)
+        largest = (
+            "the largest generation of a loaded model"
+            if host.max_concurrent == 1
+            else f"the {host.max_concurrent} largest generations of loaded models "
+            f"(max_concurrent = {host.max_concurrent})"
+        )
+        have = f"{max(left, 0):,} MB are left of memory_mb = {int(host.memory_mb):,}" + (
+            f" once the {weights:,} MB of weights loaded and the {sum(calls):,} MB of "
+            f"{largest} are counted"
+            if loaded
+            else ", with nothing loaded"
+        )
+    else:
+        free, _total = torch.cuda.mem_get_info(device)
+        unused = max(
+            0, int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device))
+        )
+        left = int((free + unused) // _MIB) - int(host.headroom_mb)
+        have = (
+            f"{max(left, 0):,} MB are free after the headroom: {int(free // _MIB):,} MB free on "
+            f"the device, and {unused // _MIB:,} MB the host's PyTorch holds unused, less "
+            f"headroom_mb = {int(host.headroom_mb):,}"
+        )
+    if weights_mb > left:
+        raise HostError(
+            "no-memory",
+            f"host '{host.name}' ({device}): loading '{name}' needs about {weights_mb:,} MB of "
+            f"weights, and {have}. Loaded: {_loaded_listing(loaded)}. Name another host for "
+            f"'{name}' in [models.{name}] host =, or give the host more memory.",
+        )
+
+
+def _loaded_listing(loaded: list[Loaded]) -> str:
+    now = time.monotonic()
+    return (
+        ", ".join(
+            f"{entry.name} ({entry.size()}, last used {int(now - entry.last_used)} s ago)"
+            for entry in loaded
+        )
+        or "nothing"
+    )
+
+
+def _oom_types(torch: Any) -> tuple[type[BaseException], ...]:
+    found: list[type[BaseException]] = []
+    for owner in (torch, getattr(torch, "cuda", None)):
+        oom = getattr(owner, "OutOfMemoryError", None)
+        if isinstance(oom, type) and issubclass(oom, BaseException) and oom not in found:
+            found.append(oom)
+    return tuple(found) or (MemoryError,)
+
+
+def _oom_message(
+    host: Host, device: str, doing: str, name: str, exc: BaseException, model: Any = None
+) -> str:
+    """The message of an out-of-memory error; what is loaded besides
+    ``model``, which the host releases."""
+    loaded = [entry for entry in host.loaded_entries() if entry.model is not model]
+    return (
+        f"host '{host.name}' ({device}) ran out of memory {doing} '{name}': {_first_line(exc)}. "
+        f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. Give "
+        f"the host more memory, ask for a smaller size, or set an offload in [models.{name}]."
+    )
+
+
+def _free_memory(torch: Any, device: str) -> None:
+    """Give the device's memory that nothing holds back to it: a collection
+    first, for the tensors that only a cycle of references holds (a pipeline
+    and its hooks, an error and its traceback), then PyTorch's cache."""
+    importlib.import_module("gc").collect()
+    if torch is not None and device.startswith("cuda"):
+        torch.cuda.empty_cache()
+
+
+def _check_cancellable(pipe: Any, label: str) -> None:
+    """Refuse a pipeline that cannot be cancelled between its steps: its
+    call takes no ``callback_on_step_end``."""
+    try:
+        params = inspect.signature(pipe.__call__).parameters
+    except (TypeError, ValueError):
+        params = {}  # type: ignore[assignment]
+    if "callback_on_step_end" not in params:
+        raise HostError(
+            "unsupported-pipeline",
+            f"{label}: {type(pipe).__name__} takes no callback_on_step_end, so a generation "
+            "could not be cancelled between its steps, and wfpy runs only pipelines that can be",
+        )
+
+
+#: Pillow's modes of a 16-bit greyscale image (a 16-bit PNG), each value from
+#: 0 to 65535. Converted as they are, every value above 255 is white.
+_16_BIT_MODES = ("I;16", "I;16L", "I;16B", "I;16N")
+
+
+def _open_image(pil: Any, ops: Any, role: str, path: str) -> Any:
+    """An input image as it is shown, in the mode the pipeline takes: its
+    EXIF orientation applied (a camera stores a portrait as a landscape and
+    an orientation), and a 16-bit greyscale image scaled to 8 bits
+    (``_to_8_bits``). An image whose white wfpy cannot know is refused."""
+    try:
+        with pil.open(path) as stored:
+            image = ops.exif_transpose(stored)
+            if image.mode in (*_16_BIT_MODES, "I", "F"):
+                image = _to_8_bits(image, role, path)
+            return image.convert("L" if role == "mask" else "RGB")
+    except HostError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - whatever the library says of the file
+        raise HostError(
+            "bad-input",
+            f"the {role} image {path} cannot be read as an image: {type(exc).__name__}: {exc}",
+        ) from None
+
+
+def _to_8_bits(image: Any, role: str, path: str) -> Any:
+    """A greyscale image of more than 8 bits, scaled to 0..255 from 0..65535:
+    one of the 16-bit modes, or mode ``I`` (32-bit integers, which a 16-bit
+    PNG opens in with some versions of Pillow) when its values are within
+    0..65535. Mode ``I`` with values outside that range, and mode ``F``
+    (floating point, white at 1.0 in one file and at 255 in another), are
+    refused (``bad-input``): read as they are, they would be black or white."""
+    convert = "save it as an 8-bit or 16-bit greyscale image, or as RGB"
+    if image.mode == "F":
+        low, high = image.getextrema()
+        raise HostError(
+            "bad-input",
+            f"the {role} image {path} is of floating-point values (Pillow's mode F, here from "
+            f"{low:g} to {high:g}), and wfpy cannot know which value is white: {convert}",
+        )
+    if image.mode != "I":
+        image = image.convert("I")
+    low, high = image.getextrema()
+    if low < 0 or high > 65535:
+        raise HostError(
+            "bad-input",
+            f"the {role} image {path} is of 32-bit integers from {low} to {high} (Pillow's mode "
+            f"I), beyond the 0 to 65535 of a 16-bit image, and wfpy cannot know which value is "
+            f"white: {convert}",
+        )
+    return image.point(lambda value: value * (255 / 65535))
+
+
+def _size_factor(pipe: Any) -> int:
+    """The number a pipeline's sides are multiples of: its image processor's
+    scale factor (16 for FLUX, whose latents are packed two by two), and its
+    VAE's scale factor times its transformer's patch size where it has one
+    (16 for Stable Diffusion 3); 8 for SDXL, 1 for a pipeline that says
+    neither."""
+    factors = [1]
+    processor = getattr(getattr(pipe, "image_processor", None), "config", None)
+    factors.append(getattr(processor, "vae_scale_factor", None) or 1)
+    vae = getattr(pipe, "vae_scale_factor", None) or 1
+    denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+    patch = getattr(getattr(denoiser, "config", None), "patch_size", None)
+    factors.append(vae * (patch if isinstance(patch, int) and patch > 0 else 1))
+    factor = 1
+    for value in factors:
+        if isinstance(value, int) and value > 0:
+            factor = math.lcm(factor, value)
+    return factor
+
+
+def _check_size(pipe: Any, options: dict[str, Any]) -> None:
+    """Refuse (``bad-options``) a size whose sides are not multiples of the
+    pipeline's factor, before the pipeline is called: text to image and
+    inpainting refuse it in their check of the arguments, and image to image
+    makes an image smaller than the size asked for."""
+    if not options.get("size"):
+        return
+    width, height = _size(options, (0, 0))
+    factor = _size_factor(pipe)
+    if width % factor == 0 and height % factor == 0:
+        return
+
+    def down(side: int) -> int:
+        return max(factor, side - side % factor)
+
+    def up(side: int) -> int:
+        return side + (-side) % factor
+
+    raise HostError(
+        "bad-options",
+        f"{type(pipe).__name__} makes images whose sides are multiples of {factor}, and size = "
+        f"{width}x{height} is not: give {down(width)}x{down(height)} or {up(width)}x{up(height)}",
+    )
+
+
+def _check_strength(pipe: Any, call: dict[str, Any], options: dict[str, Any]) -> None:
+    """Refuse (``bad-options``) an image-to-image or inpainting call that
+    would run none of its steps, before the pipeline is called: it runs
+    ``int(steps * strength)`` of them, and with none, image to image fails
+    inside PyTorch and inpainting refuses once it has encoded the image."""
+    params = inspect.signature(pipe.__call__).parameters
+    if "strength" not in params:
+        return
+    name = type(pipe).__name__
+    strength = call.get("strength", params["strength"].default)
+    if "num_inference_steps" in call:
+        steps = call["num_inference_steps"]
+    elif "num_inference_steps" in params:
+        steps = params["num_inference_steps"].default
+    else:
+        return
+    if not isinstance(strength, (int, float)) or not isinstance(steps, int):
+        return
+    if not 0 < strength <= 1:
+        raise HostError(
+            "bad-options", f"{name} takes a strength above 0 and at most 1, not {strength:g}"
+        )
+    if int(steps * strength) >= 1:
+        return
+    least = max(1, int(1 / strength))
+    while int(least * strength) < 1:
+        least += 1
+    default = f" ({name}'s default)"
+    steps_said = f"steps = {steps}" + ("" if "steps" in options else default)
+    strength_said = f"strength = {strength:g}" + ("" if "strength" in options else default)
+    raise HostError(
+        "bad-options",
+        f"{name} runs int(steps * strength) of its steps, and {steps_said} at {strength_said} "
+        f"runs none: give steps = {least} or more at that strength, or a higher strength",
+    )
+
+
+def _call_arguments(
+    pipe: Any,
+    request: dict[str, Any],
+    options: dict[str, Any],
+    images: dict[str, Any],
+    outputs: list[dict[str, Any]],
+    device: str,
+    torch: Any,
+) -> dict[str, Any]:
+    """A pipeline call from a request, by the call's signature: an option the
+    call does not take is refused (``bad-options``), never dropped."""
+    params = inspect.signature(pipe.__call__).parameters
+    name = type(pipe).__name__
+    call: dict[str, Any] = {"prompt": str(request.get("prompt") or "")}
+
+    def put(arg: str, value: Any, given_by: str) -> None:
+        if arg not in params:
+            raise HostError("bad-options", f"{name} takes no {arg}, which {given_by} gives")
+        call[arg] = value
+
+    if request.get("negativePrompt") is not None:
+        put("negative_prompt", str(request["negativePrompt"]), "the negative prompt")
+    size = _size(options, (0, 0)) if options.get("size") else None
+    if size is not None:
+        if "height" in params and "width" in params:
+            call["width"], call["height"] = size
+        else:
+            # An image-to-image call makes an image of its reference's size.
+            for role in images:
+                images[role] = images[role].resize(size)
+    elif "mask" in images and "height" in params:
+        # Inpainting would make an image of the model's own size: it keeps
+        # the reference's, to the multiple of the pipeline's factor below it.
+        width, height = images["reference"].size
+        factor = _size_factor(pipe)
+        call["width"], call["height"] = width - width % factor, height - height % factor
+    if "steps" in options:
+        put("num_inference_steps", int(options["steps"]), "options['steps']")
+    if "guidance" in options:
+        put("guidance_scale", float(options["guidance"]), "options['guidance']")
+    if "strength" in options:
+        put("strength", float(options["strength"]), "options['strength']")
+    if "reference" in images:
+        put("image", images["reference"], "a reference image")
+    if "mask" in images:
+        put("mask_image", images["mask"], "a mask")
+    put("num_images_per_prompt", len(outputs), "a firing's outputs")
+    generators = [
+        torch.Generator(device=device).manual_seed(int(output["seed"])) for output in outputs
+    ]
+    put("generator", generators, "the seeds")
+    put("output_type", "pil", "the files")
+    return call
+
+
+def _save_image(
+    png: Any,
+    image: Any,
+    output: dict[str, Any],
+    request: dict[str, Any],
+    options: dict[str, Any],
+    label: str,
+    form: str,
+    steps: Any,
+) -> dict[str, Any]:
+    """Write one image at the path the request gives, in the format of its
+    extension; a PNG carries the generation's parameters."""
+    path = str(output["path"])
+    if os.path.splitext(path)[1].lower() == ".png":
+        facts = {
+            "model": label,
+            "form": form,
+            "prompt": request.get("prompt", ""),
+            "negativePrompt": request.get("negativePrompt"),
+            "seed": int(output["seed"]),
+            "steps": steps,
+            "port": output.get("port"),
+            **{key: options[key] for key in ("size", "guidance", "strength") if key in options},
+            **(request.get("parameters") or {}),
+        }
+        info = png.PngInfo()
+        info.add_text("parameters", json.dumps(facts, sort_keys=True))
+        image.save(path, pnginfo=info)
+    else:
+        image.save(path)
+    width, height = image.size
+    return {"port": output.get("port"), "path": path, "width": width, "height": height, "frames": 1}
+
+
+class _Download:
+    """A download process of the host's, ended once, with its partial files:
+    by its worker (done, cancelled or failed), or by the host's own end
+    (``_end_downloads``), whichever comes first. A host that ends leaves no
+    download to be killed with its process group, which would leave the
+    partial file of each file in progress for good (the hub never reuses
+    one's name)."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self.proc = proc
+        self._lock = threading.Lock()
+        self._ended = False
+        with _DOWNLOADS_GUARD:
+            _DOWNLOADS.add(self)
+        if _DOWNLOADS_ENDING.is_set():
+            # The host began to end after its look at the downloads.
+            self.end(DOWNLOAD_END_S)
+
+    def end(self, timeout: float) -> None:
+        """Kill the process if it runs, and remove its partial files; wait
+        no longer than ``timeout`` for an end under way on another thread."""
+        if not self._lock.acquire(timeout=max(0.0, timeout)):
+            return
+        try:
+            if not self._ended:
+                self._ended = True
+                _stop_download(self.proc, timeout)
+        finally:
+            self._lock.release()
+            with _DOWNLOADS_GUARD:
+                _DOWNLOADS.discard(self)
+
+
+_DOWNLOADS: set[_Download] = set()
+_DOWNLOADS_GUARD = threading.Lock()
+_DOWNLOADS_ENDING = threading.Event()
+
+
+def _stop_download(proc: subprocess.Popen[bytes], timeout: float) -> None:
+    """Stop a download process that runs, kill it, and remove its partial
+    files. It is stopped (SIGSTOP) before its descriptors are read, so that
+    it opens no file between the read and the kill: a dead process has no
+    descriptors to read."""
+    if proc.poll() is not None:
+        return
+    stop = getattr(signal, "SIGSTOP", None)
+    # A download that has not asked to be continued by the host's end, which
+    # it does before it opens a file, is killed without a stop: a host that
+    # died in the stop would leave it stopped for good.
+    if stop is not None and _continued_at_the_hosts_end(proc.pid):
+        try:
+            os.kill(proc.pid, stop)
+        except OSError:
+            pass
+        else:
+            _wait_stopped(proc.pid, min(STOPPED_WAIT_S, max(0.0, timeout)))
+    partials = _partials(proc.pid)
+    proc.kill()
+    try:
+        proc.wait(timeout=max(0.1, timeout))
+    except subprocess.TimeoutExpired:
+        # Killed and not yet gone (a write the kernel finishes first): it
+        # writes nothing more, and its files go now.
+        pass
+    _remove(partials)
+
+
+def _wait_stopped(pid: int, timeout: float) -> None:
+    """Wait until process ``pid`` is stopped or gone, ``timeout`` at most: a
+    SIGSTOP stops a process when it next leaves the kernel, not when
+    ``kill`` returns, and a file it opens before then is one to remove."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as stat:
+                # The state follows the command's name, which is in brackets.
+                state = stat.read().rpartition(b")")[2].split()[0]
+        except (OSError, IndexError):
+            return
+        if state in (b"T", b"t", b"Z", b"X") or time.monotonic() >= deadline:
+            return
+        time.sleep(0.001)
+
+
+def _end_downloads() -> None:
+    """End every download of the host, within ``DOWNLOAD_END_S`` in all: the
+    host is ending, by the end of its stdin or its parent gone."""
+    _DOWNLOADS_ENDING.set()
+    deadline = time.monotonic() + DOWNLOAD_END_S
+    with _DOWNLOADS_GUARD:
+        running = list(_DOWNLOADS)
+    for download in running:
+        download.end(deadline - time.monotonic())
+
+
+def _continued_by_the_hosts_end() -> None:
+    """Have Linux send this process SIGCONT when its host ends (prctl
+    ``PR_SET_PDEATHSIG``). A host that dies between its SIGSTOP of a
+    download and its kill (``_stop_download``) would leave the download
+    stopped for good, its partial file open, and unable to run its watch:
+    continued, the watch sees the host gone, removes the partial files and
+    ends the process. The signal is sent when the thread that started the
+    process ends: the host's thread of the download, which waits for it and
+    ends it before it returns, or with the whole host. To a process that
+    runs, SIGCONT does nothing. A host already gone when this asks is seen
+    by the look that follows (``_end_if_gone``). Once asked, the process
+    takes the name ``DOWNLOAD_NAME``: the host stops only a download that
+    has it, so that none is left stopped before it asked."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        if prctl(_PR_SET_PDEATHSIG, signal.SIGCONT, 0, 0, 0) == 0:
+            prctl(_PR_SET_NAME, DOWNLOAD_NAME.encode(), 0, 0, 0)
+    except (OSError, AttributeError):
+        pass
+
+
+#: Linux's prctl options: the signal a process gets when its parent ends,
+#: and the process's name.
+_PR_SET_PDEATHSIG = 1
+_PR_SET_NAME = 15
+#: The name of a download process that its host's end continues.
+DOWNLOAD_NAME = "wfpy-download"
+
+
+def _continued_at_the_hosts_end(pid: int) -> bool:
+    """Whether download ``pid`` has asked to be continued by its host's end
+    (``_continued_by_the_hosts_end``): its name says so."""
+    try:
+        with open(f"/proc/{pid}/comm", "rb") as comm:
+            return comm.read().strip() == DOWNLOAD_NAME.encode()
+    except OSError:
+        return False
+
+
+def _download_main(host: int) -> None:
+    """A download process (``DiffusersEngine._download``): reads its request
+    on stdin, downloads into the Hugging Face cache, and writes one JSON line,
+    its answer, on the stdout it was given. What a library prints goes to its
+    stderr, the host's. It ends with its host, pid ``host``: its parent is
+    watched, as a host watches wfpy. The host gives its pid rather than this
+    reading it, since a host that died before this read it would leave the
+    parent this read (a subreaper, or init) and nothing to see change."""
+    _continued_by_the_hosts_end()
+    parent = host
+    answer_fd = os.dup(1)
+    os.dup2(2, 1)
+    _AT_END.append(lambda: _remove(_partials(os.getpid())))
+    _end_if_gone(parent, None, "the model host")
+    threading.Thread(
+        target=_watch_parent, args=(parent, None, "the model host"), name="parent", daemon=True
+    ).start()
+    try:
+        request = json.loads(sys.stdin.read() or "{}")
+        diffusers = importlib.import_module("diffusers")
+        token_env = request.get("tokenEnv")
+        # No token unless the table names the variable that holds one.
+        token = os.environ.get(str(token_env)) if token_env else False
+        path = diffusers.DiffusionPipeline.download(
+            str(request.get("model")), **_hub_kwargs(request, token=token)
+        )
+        answer: dict[str, Any] = {"ok": True, "path": str(path)}
+    except BaseException as exc:  # noqa: BLE001 - said to the host, whatever it is
+        traceback.print_exc()
+        code, message = _download_failure(exc)
+        if len(message) > MAX_ERROR_CHARS:
+            half = MAX_ERROR_CHARS // 2
+            message = message[:half] + " [cut] " + message[-half:]
+        answer = {"ok": False, "code": code, "message": message}
+    with os.fdopen(answer_fd, "w", encoding="utf-8") as out:
+        out.write(json.dumps(answer) + "\n")
+    sys.stderr.flush()
+    os._exit(0)
 
 
 ENGINES: dict[str, Engine] = {"fake": FakeEngine(), "diffusers": DiffusersEngine()}
@@ -502,13 +2034,21 @@ class Host:
         self._write_lock = threading.Lock()
         self._guard = threading.Lock()
         self._loaded: dict[str, Loaded] = {}
+        #: A model released, by its key: its name, and by what.
+        self._released: dict[str, tuple[str, str]] = {}
         self._load_locks: dict[str, threading.Lock] = {}
         self._requests: dict[Any, Request] = {}
         # A cancel can be read before the request it names has started.
         self._early_cancels: collections.OrderedDict[Any, None] = collections.OrderedDict()
         self._slots = threading.Semaphore(1)
+        self.max_concurrent = 1
         self.name = ""
         self.device = "auto"
+        # The diffusers engine's settings of the host's table: PyTorch's CPU
+        # threads, and the memory budget of a load (The pool in the host).
+        self.threads: int | None = None
+        self.memory_mb: float | None = None
+        self.headroom_mb: float = 2048.0
 
     # Writing ------------------------------------------------------------
 
@@ -588,7 +2128,7 @@ class Host:
                 return
             self.cancel(target)
             self.reply(rid)
-        elif op in ("load", "generate", "release"):
+        elif op in ("load", "generate", "release", "pull"):
             worker = threading.Thread(
                 target=self.run,
                 args=(op, rid, message),
@@ -605,6 +2145,8 @@ class Host:
                 result = self.load(rid, message)
             elif op == "generate":
                 result = self.generate(rid, message)
+            elif op == "pull":
+                result = self.pull(rid, message)
             else:
                 result = self.release(message)
             self.reply(rid, **result)
@@ -630,9 +2172,29 @@ class Host:
         if isinstance(slots, bool) or not isinstance(slots, int) or slots < 1:
             self.fail(rid, "bad-request", f"maxConcurrent is a count of 1 or more, not {slots!r}")
             return
+        threads = message.get("threads")
+        if threads is not None and (
+            isinstance(threads, bool) or not isinstance(threads, int) or threads < 1
+        ):
+            self.fail(rid, "bad-request", f"threads is a count of 1 or more, not {threads!r}")
+            return
+        memory = message.get("memoryMb")
+        headroom = message.get("headroomMb", 2048)
+        for field, value, lowest in (("memoryMb", memory, 1), ("headroomMb", headroom, 0)):
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float)) or value < lowest
+            ):
+                self.fail(
+                    rid, "bad-request", f"{field} is a number of {lowest} or more, not {value!r}"
+                )
+                return
         self.name = str(message.get("host") or "")
         self.device = str(message.get("device") or "auto")
         self._slots = threading.Semaphore(slots)
+        self.max_concurrent = slots
+        self.threads = threads
+        self.memory_mb = memory
+        self.headroom_mb = float(2048 if headroom is None else headroom)
         version = ".".join(str(part) for part in sys.version_info[:3])
         self.reply(
             rid, python=version, pid=os.getpid(), protocol=PROTOCOL, executable=sys.executable
@@ -648,6 +2210,27 @@ class Host:
         if request is not None:
             request.cancelled.set()
 
+    def _begin(self, rid: Any, label: str, what: str) -> Request:
+        """Register request ``rid``, which a cancel can then mark; one read
+        before it is kept for it."""
+        request = Request(rid, label)
+        with self._guard:
+            if rid in self._requests:
+                raise HostError("bad-request", f"a {what} with id {rid!r} is in flight")
+            self._requests[rid] = request
+            if rid in self._early_cancels:
+                del self._early_cancels[rid]
+                request.cancelled.set()
+        return request
+
+    def _end(self, rid: Any) -> None:
+        with self._guard:
+            self._requests.pop(rid, None)
+
+    def loaded_entries(self) -> list[Loaded]:
+        with self._guard:
+            return list(self._loaded.values())
+
     def load(self, rid: Any, message: dict[str, Any]) -> dict[str, Any]:
         key = str(message.get("key") or "")
         engine = ENGINES.get(str(message.get("engine") or ""))
@@ -658,22 +2241,53 @@ class Host:
             if loaded is not None:
                 return {"loadMs": 0, "engine": engine.name}
             lock = self._load_locks.setdefault(key, threading.Lock())
-        # From here the request is the load, with a limit of its own in wfpy
-        # (load_timeout_s): say so at once.
-        self.send({"id": rid, "event": "loading"})
-        # Two agents that name one model and fire at once load it once: the
-        # second waits on the first's load, not on every other model's.
-        with lock:
-            with self._guard:
-                loaded = self._loaded.get(key)
-            if loaded is not None:
-                return {"loadMs": 0, "engine": engine.name}
-            started = time.monotonic()
-            model = engine.load(message)
-            load_ms = int((time.monotonic() - started) * 1000)
-            with self._guard:
-                self._loaded[key] = Loaded(key, engine, model, load_ms)
-        return {"loadMs": max(1, load_ms), "engine": engine.name}
+        # A cancel stops the load before its download or in it, and not in
+        # the library's load, which offers no point at which to stop.
+        request = self._begin(rid, str(message.get("name") or key), "load")
+        try:
+            # From here the request is the load, with a limit of its own in
+            # wfpy (load_timeout_s): say so at once.
+            self.send({"id": rid, "event": "loading"})
+            # Two agents that name one model and fire at once load it once:
+            # the second waits on the first's load, not on every other
+            # model's, and stops waiting when cancelled.
+            self._acquire(lock, request)
+            try:
+                with self._guard:
+                    loaded = self._loaded.get(key)
+                if loaded is not None:
+                    return {"loadMs": 0, "engine": engine.name}
+                if request.cancelled.is_set():
+                    raise Cancelled()
+                started = time.monotonic()
+                model = engine.load(message, Job(self, request))
+                load_ms = int((time.monotonic() - started) * 1000)
+                name = str(message.get("name") or message.get("model") or key)
+                with self._guard:
+                    self._loaded[key] = Loaded(key, engine, model, load_ms, name)
+                    self._released.pop(key, None)
+            finally:
+                lock.release()
+        finally:
+            self._end(rid)
+        reply: dict[str, Any] = {"loadMs": max(1, load_ms), "engine": engine.name}
+        describe = getattr(engine, "describe", None)
+        if describe is not None:
+            reply.update(describe(model))
+        return reply
+
+    def pull(self, rid: Any, message: dict[str, Any]) -> dict[str, Any]:
+        engine = ENGINES.get(str(message.get("engine") or ""))
+        if engine is None:
+            raise HostError("bad-request", f"no engine {message.get('engine')!r}")
+        request = self._begin(rid, str(message.get("model") or ""), "pull")
+        try:
+            # It answers at once, as every request does, before the engine's
+            # packages are imported.
+            self.send({"id": rid, "event": "checking"})
+            return engine.pull(message, Job(self, request))
+        finally:
+            self._end(rid)
 
     def release(self, message: dict[str, Any]) -> dict[str, Any]:
         key = str(message.get("key") or "")
@@ -682,10 +2296,20 @@ class Host:
         if loaded is None:
             return {"released": False}
         with loaded.call_lock:
-            with self._guard:
-                self._loaded.pop(key, None)
+            self._forget(loaded, "by a release")
             loaded.engine.release(loaded.model)
         return {"released": True}
+
+    def _forget(self, loaded: Loaded, why: str) -> None:
+        """Take a model out of the pool, and keep why: a generation that
+        waited for it, or whose load came before the release and its request
+        after, is told so (``released``), and wfpy loads the model again."""
+        with self._guard:
+            if self._loaded.get(loaded.key) is loaded:
+                del self._loaded[loaded.key]
+            loaded.released = True
+            loaded.why = why
+            self._released[loaded.key] = (loaded.name, why)
 
     def release_all(self) -> None:
         with self._guard:
@@ -701,24 +2325,21 @@ class Host:
         key = str(message.get("key") or "")
         with self._guard:
             loaded = self._loaded.get(key)
+            why = self._released.get(key)
+        if loaded is None and why is not None:
+            # Released between this firing's load and its generation.
+            raise HostError("released", f"model '{why[0]}' was released {why[1]}")
         if loaded is None:
             raise HostError("bad-request", f"no model loaded for {key!r}: send load first")
         outputs = message.get("outputs") or []
         for output in outputs:
             _check_output(output)
-        request = Request(rid, str(message.get("label") or rid))
-        with self._guard:
-            if rid in self._requests:
-                raise HostError("bad-request", f"a generation with id {rid!r} is in flight")
-            self._requests[rid] = request
-            if rid in self._early_cancels:
-                del self._early_cancels[rid]
-                request.cancelled.set()
+        request = self._begin(rid, str(message.get("label") or rid), "generation")
         try:
             return self._generate(loaded, request, message)
         finally:
-            with self._guard:
-                self._requests.pop(rid, None)
+            loaded.last_used = time.monotonic()
+            self._end(rid)
 
     def _generate(
         self, loaded: Loaded, request: Request, message: dict[str, Any]
@@ -730,6 +2351,15 @@ class Host:
             )
             self._acquire(loaded.call_lock, request)
         try:
+            if loaded.released:
+                # wfpy loads it again and sends this generation again
+                # (_model_host_client.generate): it fails for its own error,
+                # not for another firing's.
+                raise HostError(
+                    "released",
+                    f"model '{loaded.name}' was released while this generation waited for it, "
+                    f"{loaded.why}",
+                )
             if not self._slots.acquire(blocking=False):
                 self.send({"id": request.id, "event": "waiting", "for": "device"})
                 self._acquire(self._slots, request)
@@ -744,7 +2374,20 @@ class Host:
                     if request.cancelled.is_set():
                         raise Cancelled()
 
-                result = loaded.engine.generate(loaded.model, message, request, on_step)
+                failed: HostError | None = None
+                try:
+                    result = loaded.engine.generate(loaded.model, message, request, on_step)
+                except HostError as exc:
+                    if not exc.untrusted:
+                        raise
+                    failed = HostError(exc.code, exc.message)
+                if failed is not None:
+                    # Once the handler has ended: the engine's error held the
+                    # frames of the call, and the pipeline in them.
+                    said = failed.message.rstrip()
+                    failed.message = said + ("" if said.endswith(".") else ".")
+                    failed.message += self._release_untrusted(loaded)
+                    raise failed
                 result["waitMs"] = wait_ms
                 result["inferenceMs"] = int((time.monotonic() - running) * 1000)
                 return result
@@ -753,6 +2396,24 @@ class Host:
                 self._slots.release()
         finally:
             loaded.call_lock.release()
+
+    def _release_untrusted(self, loaded: Loaded) -> str:
+        """Release a model whose pipeline raised, under its lock, and say so.
+        wfpy does not call such a pipeline again: an error inside it can leave
+        it in a state the next call fails in (SDXL's VAE left in float32 by an
+        error in the decode it was upcast for), and its tensors on the
+        device. The next firing loads the model again."""
+        self._forget(loaded, "after an error of the generation before it")
+        try:
+            loaded.engine.release(loaded.model)
+            now = loaded.engine.memory_now(loaded.model)
+        except Exception:  # noqa: BLE001 - the error to say is the generation's
+            traceback.print_exc()
+            now = ""
+        return (
+            f" wfpy does not call a pipeline again once it has raised: '{loaded.name}' was "
+            f"released, and its next firing loads it again{'; ' + now if now else ''}"
+        )
 
     def _acquire(self, lock: Any, request: Request) -> None:
         """Wait for a model or a device, and stop waiting when cancelled."""
@@ -826,23 +2487,40 @@ def _exists(pid: int) -> bool:
     return True
 
 
-def _end_if_gone(parent: int, wfpy: int | None) -> None:
+def _end_if_gone(parent: int, wfpy: int | None, who: str = "wfpy") -> None:
     """End the host if its parent, or wfpy, is gone (see the module's
-    docstring)."""
+    docstring); a download process, if its host (``who``) is."""
     if os.getppid() != parent or (wfpy is not None and not _exists(wfpy)):
-        sys.stderr.write(f"model host: wfpy (pid {wfpy or parent}) is gone; ending\n")
-        sys.stderr.flush()
+        try:
+            sys.stderr.write(f"model host: {who} (pid {wfpy or parent}) is gone; ending\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            # The reader of stderr went with wfpy: the end must not wait on it.
+            pass
+        for step in _AT_END:
+            try:
+                step()
+            except Exception:
+                pass
         os._exit(0)
 
 
-def _watch_parent(parent: int, wfpy: int | None) -> None:
+def _watch_parent(parent: int, wfpy: int | None, who: str = "wfpy") -> None:
     """``_end_if_gone`` every ``PARENT_POLL_S``, after ``main``'s own look."""
     while True:
         time.sleep(PARENT_POLL_S)
-        _end_if_gone(parent, wfpy)
+        _end_if_gone(parent, wfpy, who)
 
 
 def main() -> None:
+    # The hub sends no token it finds on the machine (a token goes only where
+    # a table's token_env names it), and reports nothing: set here, so that
+    # the table's env cannot undo it, and a download process inherits it.
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    if sys.argv[1:2] == [DOWNLOAD_ARG]:
+        _download_main(int(sys.argv[2]))
+        return
     parent = os.getppid()
     # Keep stdout for the protocol and make descriptor 1 stderr, before any
     # engine is imported: nothing printed can then reach the protocol.
@@ -852,12 +2530,16 @@ def main() -> None:
     wfpy = _wfpy_pid()
     # Before any request is read: a host whose wfpy is gone already ends now,
     # and one that answers hello has seen it alive.
+    # A host whose parent is gone ends its downloads first, as one whose
+    # stdin ends does.
+    _AT_END.append(_end_downloads)
     _end_if_gone(parent, wfpy)
     threading.Thread(target=_watch_parent, args=(parent, wfpy), name="parent", daemon=True).start()
     host = Host(out)
     try:
         host.serve(sys.stdin.buffer)
     finally:
+        _end_downloads()
         host.release_all()
         out.flush()
     # Not a return: a generation still running on a thread must not keep the

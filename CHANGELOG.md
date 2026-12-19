@@ -74,8 +74,7 @@ and Claude Code a turn as well.
   (docs/proposals/generation-agents.md). This part has the fake engine
   only, which writes a PNG or an animated GIF from the seed with the
   standard library, at most 2048 by 2048 pixels a file; the diffusers
-  engine comes next, and a model it would load is refused with
-  `engine-missing`. A workflow whose output ports ask for another extension
+  engine is the second part (below). A workflow whose output ports ask for another extension
   (`.jpg`, `.webp`, `.mp4`) does not run on the fake engine: its firing
   fails with `bad-options`, naming the port.
   - The prompt is a template of the agent's text inputs and parameters, in
@@ -99,9 +98,7 @@ and Claude Code a turn as well.
     a repair prompt.
   - `[hosts.<name>]` and `[models.<name>]` tables in `connectors.toml` say
     where a model runs (the interpreter, the device, the environment, the
-    limits) and what is loaded. A key of the diffusers engine's (`threads`,
-    `memory_mb`, `headroom_mb`, `vae_tiling`, `download`, `token_env`) is
-    refused until a version acts on it. A host's `python` given as a
+    limits) and what is loaded. A host's `python` given as a
     relative path is the project's, under the folder that holds `.wfpy`, and
     is refused in the user's file; an interpreter that cannot start fails
     the firing naming the agent, the table and the file. One host per table
@@ -143,6 +140,111 @@ and Claude Code a turn as well.
     interpreter exits is not interrupted: the interpreter waits for its
     firings in flight, a generation to its end, before wfpy's exit handler
     closes the hosts.
+- Generation agents, the second part: the diffusers engine, the engine of a
+  `[models.*]` table by default. It makes images from text, from a
+  reference image (`strength`), and by inpainting a reference under a mask,
+  with the table's `dtype`, `offload` (`model`, `sequential` or `group`, on
+  CUDA) and `vae_tiling`, and the host's `threads`. `wfpy models list`
+  prints the `[models.*]` and `[hosts.*]` tables and the file of each, and
+  `wfpy models pull <name>` downloads a model. What would otherwise
+  surprise:
+  - `pip install "wfpy[local]"` installs diffusers, transformers,
+    accelerate, safetensors and Pillow, and no PyTorch: install the build
+    for the GPU first. On Python 3.10 it installs nothing at all, since
+    diffusers needs 3.11 or newer: the host then runs on an interpreter of
+    Python 3.11 or newer, named in `[hosts.<name>] python`, which needs no
+    wfpy. A host whose interpreter lacks a package fails the firing with
+    `engine-missing`, naming the interpreter and the way out.
+  - A model is loaded from the Hugging Face cache of the host's interpreter
+    (its `HF_HOME`, which a host's `env` may set), and a download goes
+    there. A run downloads no model unless one of three things allows it:
+    `wfpy models pull <name>` beforehand, `wfpy run --allow-model-download`
+    (`run(allow_model_download=True)`) for that run, or `download = true`
+    in the model's table of the user's connectors file. A workspace's
+    `.wfpy/connectors.toml` that sets `download = true` is refused when its
+    table is read, since a project may not allow itself a download; one
+    that sets `download = false` denies the project the download, over the
+    user's `true`. The user's file counts only outside the project: one
+    inside the folder that holds the workspace's `.wfpy` (a link to a file
+    there included) is refused as the project's would be, and a relative
+    `XDG_CONFIG_HOME` is ignored, as the XDG specification says. Where the
+    home folder is itself the checkout and the project has no `.wfpy`, wfpy
+    cannot tell the two apart. A model not in the cache fails the firing
+    with `not-cached` and the three ways.
+  - A download, `wfpy models pull` included, counts within the host's
+    `load_timeout_s` (900 s by default). It runs in a process of the
+    host's, which a cancel or a Ctrl-C kills; the files it completed stay,
+    and the next download fetches the rest. A Ctrl-C during a run's load
+    stops the run at once: a download is cancelled, and a load from the
+    cache, which the library cannot stop, ends in the host, which keeps the
+    model for a later firing when another run keeps the host, and ends with
+    the host otherwise.
+  - The partial file of a stopped download (a name that ends in
+    `.incomplete`, which huggingface_hub never takes up again) is removed:
+    by the host when it stops the download, and when the host ends by the
+    end of its stdin or its parent gone (a wfpy killed outright included),
+    within 3 s; and by the download's own process, within a second, when
+    its host is gone without ending it (a host killed or crashed, one that
+    had stopped the download to read its files included: on Linux the
+    host's end continues it). One can still be left when wfpy kills the
+    host with its process group (a second Ctrl-C, a host that does not stop
+    within `cancel_grace_s`, or one that does not exit within the 10 s a
+    close gives it; after a host that died, a download that has not ended
+    2 s later, and at once when it died while wfpy closed it), on a system
+    without `/proc`, when the download is killed in the moment after the
+    hub has finished a file and before it renames it, and when a download
+    blocked in the kernel for more than half a second (a slow or network
+    file system) opens a file after the host has read which files it holds.
+  - A token on the machine (`HF_TOKEN`, the hub's login file) is not sent:
+    the host passes `token=False` unless the model's table names a variable
+    in `token_env`, whose value is the token then.
+  - Only models whose every part has safetensors weights, and that bring
+    no code of their own (a pipeline or a component class that diffusers
+    and transformers do not define), are loaded; others are refused with
+    `unsafe-model`, at the load and at a download. `wfpy models list
+    --check` says of each model whether its host would load it: in the
+    cache, in the cache and refused (with the reason), not in the cache, or
+    not checked because its host cannot start or cannot run the engine; the
+    exit status is then 1 when one would not load.
+  - On CUDA, the memory budget is checked when a model loads, and only
+    then: a load that does not fit is refused with `no-memory`, which gives
+    the figures, and a generation is never refused for memory. Without
+    `memory_mb`, the free memory of the device, and what the host's PyTorch
+    holds unused, less `headroom_mb` (2048 by default), must hold the
+    model's weights; with `memory_mb`, what is left of it once the loaded
+    models' weights and their largest generations so far are counted. A
+    generation larger than the model's earlier ones (a first one, or a
+    larger size) can take the host past `memory_mb`, with no message. The
+    figures are PyTorch's allocated memory; nvidia-smi
+    shows about 400 MiB more, the CUDA context and PyTorch's cache. The
+    figure of a generation that ran beside another on the same device is
+    approximate, since the peak PyTorch reports is the process's.
+  - A model whose pipeline raised an error during a generation (out of
+    memory, any error once a step has run, any error but a `ValueError`
+    before one) is released before the firing fails, and its next firing
+    loads it again: such an error can leave the pipeline in a state the
+    next call fails in, and its memory held. The message says so. A
+    `ValueError` before the first step is the pipeline's check of its
+    options: `bad-options`, and the model kept. A generation that waited
+    for the model while another's error released it does not fail for that
+    error: wfpy loads the model again and sends it again, two times at most
+    for one generation, and the log says so. A cancel at the end of a step
+    keeps the model. A size whose sides are not multiples of the pipeline's
+    factor (8 for SDXL), and an image to image or inpainting whose
+    `strength` times `steps` is below 1, which runs no step, are refused
+    with `bad-options` before the call, naming the sizes or the least
+    `steps` that work.
+  - A reference image is read as it is shown: its EXIF orientation is
+    applied, and a 16-bit greyscale image (Pillow's `I;16` modes, or mode
+    `I` with values from 0 to 65535) is scaled from 0..65535 to 8 bits. An
+    image of 32-bit integers beyond that range, or of floating-point values
+    (mode `F`), is refused with `bad-input`: wfpy cannot know which of its
+    values is white.
+  - A PNG carries a `parameters` text chunk, in JSON: the model (its hub id
+    and revision, or the path of its folder), the form, the prompt and the
+    negative prompt, the seed, the steps, the port, the size, guidance and
+    strength given, the instance, the firing and the attempt. A file that
+    is shared carries them. A JPEG or a WebP carries none.
 
 ### Changed
 - A `File` input that is not text reaches an agent by its path, and is no
