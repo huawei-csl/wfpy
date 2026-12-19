@@ -401,6 +401,23 @@ and Claude Code a turn as well.
   else OpenCode when it is installed, with the `[connectors.opencode]` table
   of a connectors file when one has it) and its model. Task, tool and viewer
   classes keep `Port[Any]`.
+- What the IDE and `wfpy plan --format graph --best-effort` do with a
+  workflow file that holds a string literal Python refuses depends on the
+  libcst installed. libcst 1.10.0 reads Python with Ruff's parser and
+  refuses such a literal as Python does: an unknown or malformed `\N{...}`
+  name, a cut `\x`, `\u` or `\U` escape, a bytes literal next to a text
+  literal. The file is then one with a syntax fault. An edit from the IDE
+  is refused and the file is not written, and the diagram and the plan are
+  drawn without the statement, with Python's error at its line. libcst
+  1.9.0 parsed the escapes, so an edit went through and the diagram showed
+  the literal's text as a port name (`\N{NO SUCH NAME}`). It refused a
+  bytes literal next to a text literal with an error that neither the
+  export nor the plan handled: the diagram was lost and the plan ended on a
+  traceback. libcst 1.10.0 also refuses two forms that Python runs: a line
+  that holds only a backslash before a statement, and, on Python 3.10 and
+  3.11, a generator without parentheses in an f-string's field
+  (`f"{x for x in y}"`). The IDE draws no node of such a file and gives
+  libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
 - An `acp` agent whose model gives no answer says which model it was and
