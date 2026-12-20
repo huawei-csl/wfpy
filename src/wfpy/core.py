@@ -1305,6 +1305,7 @@ def agent(
                 "mock_outputs": mockOutputs,
                 "cli_tools_mode": cliToolsMode,
                 "output_validators": outputValidators,
+                "use_prompt": usePrompt,
             }
             spellings = {
                 field: _camel_name(field) if field != "variant" else "reasoningEffort"

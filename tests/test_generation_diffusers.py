@@ -402,6 +402,36 @@ def test_text_to_image_calls_the_pipeline_with_the_agents_options(
     assert "torch 2.14.1+stub, diffusers 0.43.0+stub" in printed
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [{"prompt": ""}, {"prompt": "{in.Subject} in oil", "usePrompt": False}],
+    ids=["empty", "usePrompt=False"],
+)
+def test_with_no_template_the_pipeline_gets_the_text_inputs_in_port_order(
+    tmp_path: Path, stub_python: str, fields: dict[str, Any]
+) -> None:
+    @agent(transport="local", model="m", options={"steps": 2, "size": "64x64"}, **fields)
+    class Untemplated:
+        class Ports:
+            Place = Port[str](direction="in")
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    Subjects, Places = _subjects("a lighthouse"), _subjects("a cliff")
+
+    @workflow(outputs={"Image": File})
+    def flow() -> None:
+        s, p, u = Subjects(), Places(), Untemplated()
+        connect(s.Out, u.Subject)
+        connect(p.Out, u.Place)
+        connect(u.Image, "Image")
+
+    out = _run(flow, tmp_path, _project(tmp_path, stub_python, _folder_model(tmp_path)))
+    (call,) = _events(tmp_path, "pipe.call")
+    assert call["prompt"] == "a cliff, a lighthouse" and call["negative_prompt"] is None
+    assert _png_text(out["Image"][0])["prompt"] == "a cliff, a lighthouse"
+
+
 def test_two_agents_that_name_one_model_share_one_load(tmp_path: Path, stub_python: str) -> None:
     source = _project(tmp_path, stub_python, _folder_model(tmp_path))
     _run(_flow(_illustrator(), _illustrator()), tmp_path, source)

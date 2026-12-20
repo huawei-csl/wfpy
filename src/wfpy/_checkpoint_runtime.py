@@ -385,7 +385,13 @@ def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
     history = decode(entry["chatHistory"]) if "chatHistory" in entry else []
     sessions = dict(entry.get("agentCliSessionIds") or {})
     if not spec.stateful:
-        actor.chat_history = bound_chat_history(history, spec.context_budget)
+        from wfpy._generation_runtime import generation_transport
+
+        # A model keeps no history, and a generation agent's context budget
+        # is not read (a value no conversing agent takes is accepted there).
+        if generation_transport(spec.transport) is None:
+            history = bound_chat_history(history, spec.context_budget)
+        actor.chat_history = history
         actor.agent_cli_session_ids = {}
         return
     if not resumes_conversation(actor, entry):
