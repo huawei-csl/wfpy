@@ -1,0 +1,772 @@
+"""A Ctrl-C in a wait of the model host client leaves nothing held.
+
+The main thread waits on a model host: a firing in a ``loop()`` or ``if_()``
+body runs on the scheduler's thread, ``wfpy models pull`` on the main thread,
+and a run's end closes its hosts there. A ``KeyboardInterrupt`` is raised
+between any two instructions of that thread. Raised inside
+``threading.Condition.wait`` after it has given its lock up, it made the
+``with`` around the wait release a lock it did not hold: ``RuntimeError:
+cannot release un-acquired lock`` replaced the interrupt, which wfpy then
+took for an ordinary error and cancelled nothing. Raised just after a lock
+was taken, it left the lock held, and the host's reader blocked for ever at
+its next mark.
+
+The first test raises the interrupt at each point of each wait in turn where
+CPython handles a signal (``sys.settrace`` with opcode events, and
+``sys.setprofile``'s return from a function of C): every point a signal can
+land on, deterministically. The second sends real SIGINTs from another
+process into ``ModelHost.wait_until``, the way a terminal does.
+"""
+
+from __future__ import annotations
+
+import _thread
+import contextlib
+import dis
+import gc
+import os
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import types
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+
+from wfpy import _model_host_client as client
+
+#: The longest a check may take: each is microseconds when nothing is held,
+#: and for ever when something is.
+BOUND_S = 10.0
+
+
+class _Injected(KeyboardInterrupt):
+    """The interrupt raised at a point a signal is handled."""
+
+
+#: The instructions after which CPython handles a pending signal: a call,
+#: and a backward jump; and a frame's entry. From Python 3.11 on, a call
+#: from Python to a Python function has no check as it returns, but one into
+#: C that calls Python (a ``__hash__``) has, and a tracer cannot tell the two
+#: apart: the points after every call are a few more than a signal can land
+#: on, never fewer.
+_CALLS = {
+    name for name in dis.opname if name.startswith("CALL") and not name.startswith("CALL_INTRINSIC")
+}
+_BACKWARD = {
+    name
+    for name in dis.opname
+    if name in ("JUMP_BACKWARD", "JUMP_ABSOLUTE") or name.startswith("POP_JUMP_BACKWARD")
+}
+
+_HANDLERS: dict[types.CodeType, list[tuple[int, int, int]]] = {}
+
+
+def _handler(code: types.CodeType, offset: int) -> int | None:
+    """The handler of the exception table of ``code`` that an exception at
+    ``offset`` goes to (None: none; always None before Python 3.11, whose
+    blocks are pushed and popped by instructions)."""
+    if code not in _HANDLERS:
+        entries = getattr(dis.Bytecode(code), "exception_entries", [])
+        _HANDLERS[code] = [(e.start, e.end, e.target) for e in entries]
+    for start, end, target in _HANDLERS[code]:
+        if start <= offset < end:
+            return target
+    return None
+
+
+def _interrupt_at(n: int, action: Callable[[], Any]) -> tuple[bool, BaseException | None]:
+    """Run ``action`` with a KeyboardInterrupt raised at the ``n``-th point
+    of it where CPython handles a pending signal (none if ``n`` is 0): a
+    frame's entry, the instruction after a call or a backward jump, and the
+    return of a function of C. The count of points is in
+    ``_interrupt_at.points``. Whether it was raised, and what ``action``
+    raised.
+
+    A point is an ``opcode`` event of ``sys.settrace``: raised there, the
+    exception is the one a signal handler raises as that instruction
+    begins, the previous one done. Not every instruction is a point: one a
+    signal cannot land on (the loads that begin the exit of a ``with``)
+    would show a fault no Ctrl-C can make. A point is also a ``c_return``
+    event of ``sys.setprofile``: raised there, the exception is the call's
+    own, its work done, as CPython raises a signal handled as a call into C
+    ends. The two differ where the call ends a block: from Python 3.14 a
+    ``with`` calls ``__enter__`` as a call of its own, and an interrupt as
+    it returns is outside the ``with``, the lock taken."""
+    points = 0
+    hit = False
+
+    # Its own calls (the tracer's and the profiler's setting) are no points.
+    own = sys._getframe()
+
+    def profiler(frame: types.FrameType, event: str, arg: Any) -> None:
+        nonlocal points, hit
+        if event == "c_return" and frame is not own:
+            points += 1
+            if points == n:
+                hit = True
+                raise _Injected()
+
+    # Per frame: the instruction before, and its offset.
+    before: dict[int, tuple[str, int] | None] = {}
+
+    def tracer(frame: types.FrameType, event: str, arg: Any) -> Any:
+        nonlocal points, hit
+        # On every event: Python 3.13 drops it, set on the call alone, for
+        # the frames a C function calls.
+        frame.f_trace_opcodes = True
+        if event == "call":
+            before[id(frame)] = None
+            return tracer
+        if event == "return":
+            before.pop(id(frame), None)
+            return tracer
+        if event != "opcode":
+            return tracer
+        last = before.get(id(frame))
+        code = frame.f_code
+        before[id(frame)] = (dis.opname[code.co_code[frame.f_lasti]], frame.f_lasti)
+        # Raised here, the exception is this instruction's; a signal handled
+        # as a call ends raises it as the call's, from Python 3.11 by the
+        # call's place in the exception table. Where the two places have
+        # different handlers (a call that ends a ``try``), this is no point:
+        # the return of a function of C is (``profiler``).
+        after_call = last is not None and last[0] in _CALLS
+        if after_call and _handler(code, last[1]) != _handler(code, frame.f_lasti):
+            after_call = False
+        # A backward jump checks as it jumps; one not taken (Python 3.11's
+        # conditional ones) checks nothing.
+        jumped_back = last is not None and last[0] in _BACKWARD and frame.f_lasti < last[1]
+        if last is None or after_call or jumped_back:
+            points += 1
+            if points == n:
+                hit = True
+                raise _Injected()
+        return tracer
+
+    previous = sys.gettrace()
+    previous_profile = sys.getprofile()
+    # No collection during the action: one would run finalizers and weakref
+    # callbacks there (a thread of an earlier pass leaving threading's
+    # WeakSet of threads), whose points are not the wait's, and an interrupt
+    # raised in one is ignored as unraisable.
+    collecting = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    sys.setprofile(profiler)
+    sys.settrace(tracer)
+    try:
+        action()
+        raised = None
+    except BaseException as exc:  # noqa: BLE001 - what the action raised is the result
+        raised = exc
+    finally:
+        sys.settrace(previous)
+        sys.setprofile(previous_profile)
+        if collecting:
+            gc.enable()
+    _interrupt_at.points = points  # type: ignore[attr-defined]
+    return hit, raised
+
+
+def _opcode_events_work() -> bool:
+    def probe() -> int:
+        total = 0
+        for i in range(3):
+            total += abs(i)
+        return total
+
+    # Python 3.12 traces the opcodes of a code object from its second run.
+    _interrupt_at(0, probe)
+    _interrupt_at(0, probe)
+    return bool(getattr(_interrupt_at, "points", 0))
+
+
+def _in_thread(call: Callable[[], Any], bound: float = BOUND_S) -> bool:
+    """Whether ``call`` returned within ``bound`` in another thread."""
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    worker.join(bound)
+    return not worker.is_alive()
+
+
+def _wakers_in(root: object) -> list[client._Wakers]:
+    """The ``_Wakers`` that ``root`` reaches through the attributes of the
+    client's objects and of this file's, and through containers."""
+    seen: set[int] = set()
+    found: list[client._Wakers] = []
+    stack: list[object] = [root]
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, client._Wakers):
+            found.append(obj)
+        elif isinstance(obj, dict):
+            stack.extend(obj.values())
+        elif isinstance(obj, (list, tuple, set)):
+            stack.extend(obj)
+        elif type(obj).__module__ in (client.__name__, __name__) and hasattr(obj, "__dict__"):
+            stack.extend(vars(obj).values())
+    return found
+
+
+def _check(case: _Case) -> str:
+    """``case.check()``, on a thread of its own: the client's locks are
+    ``RLock``s, which the thread an interrupt left holding one takes again,
+    and only another thread finds held."""
+    said: list[str] = []
+    if not _in_thread(lambda: said.append(case.check()), 3 * BOUND_S):
+        return "the check is blocked: a lock was left held"
+    return said[0] if said else "the check raised"
+
+
+class _Case:
+    """One wait: ``setup`` makes its objects, ``run`` waits, ``check`` says
+    what is wrong after an interrupt (empty: nothing)."""
+
+    def setup(self) -> None:
+        raise NotImplementedError
+
+    def run(self) -> None:
+        raise NotImplementedError
+
+    def check(self) -> str:
+        raise NotImplementedError
+
+    def ended(self, raised: BaseException | None) -> bool:
+        """Whether ``raised`` is the wait's own end, with no interrupt."""
+        return raised is None
+
+
+class _WaitUntil(_Case):
+    """``ModelHost.wait_until``: a request's wait, three looks at it."""
+
+    def setup(self) -> None:
+        self.host = client.ModelHost(client.HostSpec(name="waits", python=sys.executable))
+        self.rid = self.host.register()
+        self.looks = 0
+
+    def run(self) -> None:
+        def ready(pending: client._Pending) -> bool:
+            self.looks += 1
+            return self.looks > 2
+
+        self.host.wait_until(self.rid, ready, 60)
+
+    def check(self) -> str:
+        pending = self.host._get(self.rid)
+        if not _in_thread(lambda: pending.mark(done=True)):
+            return "the reader's mark is blocked: a lock was left held"
+        if not self.host.wait_until(self.rid, lambda p: p.done, BOUND_S).done:
+            return "the next wait does not see the mark"
+        return ""
+
+
+class _Flipping:
+    """A run's ``Generations``, interrupted from its second look on."""
+
+    def __init__(self) -> None:
+        self.looks = 0
+
+    @property
+    def interrupted(self) -> bool:
+        self.looks += 1
+        return self.looks > 1
+
+
+class _WaitEnded(_Case):
+    """``ModelHost.wait_ended``: the wait for another run's close of a host,
+    on the host's latch, which a run interrupted leaves."""
+
+    def setup(self) -> None:
+        self.host = client.ModelHost(client.HostSpec(name="waits", python=sys.executable))
+        self.generations = _Flipping()
+
+    def run(self) -> None:
+        self.host.wait_ended(60, generations=self.generations)  # type: ignore[arg-type]
+
+    def ended(self, raised: BaseException | None) -> bool:
+        return isinstance(raised, client.ModelHostInterrupted)
+
+    def check(self) -> str:
+        ended = self.host._ended_event
+        if not _in_thread(ended.set):
+            return "the end's set() is blocked: a lock was left held"
+        if not ended.wait(BOUND_S):
+            return "the next wait does not see the end"
+        return ""
+
+
+class _StartLock(_Case):
+    """``HostRegistry.host_for``: the lock of a table's start, taken and
+    given back with a host that runs already."""
+
+    def setup(self) -> None:
+        self.registry = client.HostRegistry()
+        self.spec = client.HostSpec(name="waits", python=sys.executable)
+        host = types.SimpleNamespace(alive=lambda: True)
+        self.registry._hosts[self.spec] = host  # type: ignore[assignment]
+
+    def run(self) -> None:
+        self.registry.host_for(self.spec)
+
+    def check(self) -> str:
+        done: list[Any] = []
+        if not _in_thread(lambda: done.append(self.registry.host_for(self.spec))) or not done:
+            return "the table's start lock was left held"
+        return ""
+
+
+class _FakeProc:
+    """A host process for ``_write`` and ``close``: a pipe for its stdin,
+    and an exit that is already there."""
+
+    def __init__(self) -> None:
+        self.read_fd, write_fd = os.pipe()
+        os.set_blocking(write_fd, False)
+        self.stdin = os.fdopen(write_fd, "wb", buffering=0)
+        self.pid = -1
+        self.returncode: int | None = None
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.returncode = 0
+        return 0
+
+    def drain(self) -> None:
+        os.set_blocking(self.read_fd, False)
+        try:
+            while os.read(self.read_fd, 65536):
+                pass
+        except BlockingIOError:
+            pass
+
+    def free(self) -> None:
+        self.stdin.close()
+        os.close(self.read_fd)
+
+
+class _Write(_Case):
+    """``ModelHost._write``: a request's line, under the write lock."""
+
+    def setup(self) -> None:
+        self.host = client.ModelHost(client.HostSpec(name="waits", python=sys.executable))
+        self.proc = _FakeProc()
+        self.host._proc = self.proc  # type: ignore[assignment]
+        # A line written in part kills the host: nothing to kill here.
+        self.host.kill = lambda: None  # type: ignore[method-assign]
+
+    def run(self) -> None:
+        self.host._write(b'{"op": "hello"}\n', 60, None)
+
+    def check(self) -> str:
+        try:
+            if self.host._write_lock.locked():
+                return "the write lock was left held"
+            return ""
+        finally:
+            self.proc.drain()
+            self.proc.free()
+
+
+class _WriteBehind(_Write):
+    """``ModelHost._write`` while another writer holds the write claim: the
+    wait for it ends at its limit, and whatever the interrupt cut, the claim
+    stays with its holder."""
+
+    def setup(self) -> None:
+        super().setup()
+        self.holder = object()
+        self.host._write_lock.held[self.holder] = True
+
+    def run(self) -> None:
+        # A limit of 0: one look at the claim, the same in every pass.
+        self.host._write(b'{"op": "hello"}\n', 0, None)
+
+    def ended(self, raised: BaseException | None) -> bool:
+        return isinstance(raised, client.ModelHostTimeout)
+
+    def check(self) -> str:
+        try:
+            if self.host._write_lock.held != {self.holder: True}:
+                return "the claim of the writer that held it was taken from it"
+            return ""
+        finally:
+            self.proc.drain()
+            self.proc.free()
+
+
+class _Close(_Case):
+    """``ModelHost.close`` of a host that has exited: the write lock, the
+    closing latch, and ``_finish``'s end."""
+
+    def setup(self) -> None:
+        self.host = client.ModelHost(client.HostSpec(name="waits", python=sys.executable))
+        self.proc = _FakeProc()
+        self.proc.returncode = 0
+        self.host._proc = self.proc  # type: ignore[assignment]
+
+    def run(self) -> None:
+        self.host.close(wait_s=60)
+
+    def check(self) -> str:
+        try:
+            if self.host._write_lock.locked():
+                return "the write lock was left held"
+            for name in ("_closing", "_stopping", "_ended_event"):
+                if not _in_thread(getattr(self.host, name).set):
+                    return f"{name}.set() is blocked: a lock was left held"
+            return ""
+        finally:
+            if not self.proc.stdin.closed:
+                self.proc.free()
+            else:
+                os.close(self.proc.read_fd)
+
+
+CASES: dict[str, Callable[[], _Case]] = {
+    "wait_until": _WaitUntil,
+    "wait_ended": _WaitEnded,
+    "start lock": _StartLock,
+    "write": _Write,
+    "write behind another": _WriteBehind,
+    "close": _Close,
+}
+
+
+@pytest.mark.skipif(not _opcode_events_work(), reason="no opcode events from sys.settrace")
+@pytest.mark.parametrize("name", list(CASES))
+def test_an_interrupt_at_any_point_of_a_wait_leaves_nothing_held(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each pass raises the interrupt at the next point, until a pass ends
+    with no interrupt: every point of the wait, once."""
+    if name in ("write", "write behind another", "close") and os.name != "posix":
+        pytest.skip("a pipe and poll")
+    # Short sleeps: each wait goes round its loop, and sleeps, in a pass.
+    monkeypatch.setattr(client, "_INTERRUPT_POLL_S", 1e-6)
+
+    # Every wait leaves its waiters' list as it found it: a lock left in it
+    # is a lock more for every wait of a host's life.
+    def left() -> str:
+        waiting = sum(len(wakers._waiters) for wakers in _wakers_in(case))
+        return f"{waiting} waiter(s) left listed" if waiting else ""
+
+    make = CASES[name]
+    # Two passes with no interrupt: the points of one pass.
+    for _ in range(2):
+        case = make()
+        case.setup()
+        _, raised = _interrupt_at(0, case.run)
+        assert case.ended(raised), raised
+        assert _check(case) == ""
+        assert left() == ""
+    points = getattr(_interrupt_at, "points", 0)
+    assert points > 0
+    n = 0
+    while True:
+        n += 1
+        assert n <= 10 * points, f"{name} is still interrupted at point {n} of about {points}"
+        case = make()
+        case.setup()
+        hit, raised = _interrupt_at(n, case.run)
+        if not hit:
+            # Past the last point: the wait ended by itself.
+            assert case.ended(raised), raised
+            assert _check(case) == ""
+            assert left() == ""
+            break
+        assert isinstance(raised, _Injected), (
+            f"an interrupt at point {n} of {points} of {name} raised {raised!r} in its place"
+        )
+        wrong = _check(case) or left()
+        assert wrong == "", f"an interrupt at point {n} of {points} of {name}: {wrong}"
+    assert n > points * 0.9, (n, points)
+
+
+#: The child of the second test: a SIGINT from another process, as a
+#: terminal sends it, at a random moment of ``ModelHost.wait_until``.
+_SIGINTS = textwrap.dedent(
+    """
+    import os, signal, subprocess, sys, threading
+    from wfpy import _model_host_client as client
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    client._INTERRUPT_POLL_S = 1e-5  # many trips round the wait per signal
+    host = client.ModelHost(client.HostSpec(name="sigint", python=sys.executable))
+    rid = host.register()
+    sender = subprocess.Popen(
+        [sys.executable, "-c", '''
+    import os, random, signal, sys, time
+    pid = int(sys.argv[1])
+    while sys.stdin.read(1):
+        until = time.perf_counter() + random.uniform(0, 0.0003)
+        while time.perf_counter() < until:
+            pass
+        os.kill(pid, signal.SIGINT)
+    ''', str(os.getpid())],
+        stdin=subprocess.PIPE, text=True, bufsize=0,
+    )
+    counts = {}
+    for _ in range(int(sys.argv[1])):
+        try:
+            sender.stdin.write("x")
+            # Ended by the signal only: 60 s is far past its 0.3 ms.
+            host.wait_until(rid, lambda p: False, 60)
+            what = "no interrupt"
+        except KeyboardInterrupt:
+            what = "KeyboardInterrupt"
+        except BaseException as exc:
+            what = type(exc).__name__ + ": " + str(exc)
+        counts[what] = counts.get(what, 0) + 1
+    sender.stdin.close()
+    sender.wait(30)
+    pending = host._get(rid)
+    marker = threading.Thread(target=pending.mark, kwargs={"done": True}, daemon=True)
+    marker.start()
+    marker.join(10)
+    if marker.is_alive():
+        counts["lock left held"] = 1
+    print(counts, flush=True)
+    """
+)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not hasattr(os, "kill"), reason="a SIGINT from another process"
+)
+def test_a_sigint_from_another_process_into_wait_until_is_a_keyboard_interrupt(
+    tmp_path: Path,
+) -> None:
+    interrupts = 3000
+    script = tmp_path / "sigints.py"
+    script.write_text(_SIGINTS)
+    env = dict(os.environ)
+    source = str(Path(client.__file__).resolve().parents[1])
+    env["PYTHONPATH"] = os.pathsep.join([source, env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
+    done = subprocess.run(
+        [sys.executable, *_interpreter_flags(), str(script), str(interrupts)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    assert done.stdout.strip() == str({"KeyboardInterrupt": interrupts}), done.stdout
+
+
+def _interpreter_flags() -> list[str]:
+    """The flags that make a child the interpreter this one is: without
+    the GIL, when this one runs without it."""
+    if not getattr(sys, "_is_gil_enabled", lambda: True)():
+        return ["-X", "gil=0"]
+    return []
+
+
+@pytest.mark.parametrize("what", ["mark", "latch", "claim", "event"])
+def test_a_change_wakes_its_waiter_at_once(what: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A waiter sleeps on a lock of its own: the change of what it waits on
+    releases it, and it does not sleep out its poll."""
+    monkeypatch.setattr(client, "_INTERRUPT_POLL_S", 60.0)
+    host = client.ModelHost(client.HostSpec(name="wakes", python=sys.executable))
+    rid = host.register()
+    pending = host._get(rid)
+    latch = client._Latch()
+    claim = client._Claim()
+    holder = object()
+    assert claim.acquire(holder, 0)
+    waiters = {
+        "mark": pending.wakers,
+        "latch": latch._wakers,
+        "claim": claim._wakers,
+        "event": host._event_wakers,
+    }[what]
+    done: list[bool] = []
+
+    def wait() -> None:
+        if what == "mark":
+            done.append(host.wait_until(rid, lambda p: p.done, 120).done)
+        elif what == "latch":
+            done.append(latch.wait(120))
+        elif what == "claim":
+            done.append(claim.acquire(object(), 120))
+        else:
+            done.append(host.wait_for_event("loading", 1, 120))
+
+    waiter = threading.Thread(target=wait, daemon=True)
+    waiter.start()
+    deadline = time.monotonic() + BOUND_S
+    while not waiters._waiters and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert waiters._waiters, "the waiter never began to wait"
+    if what == "mark":
+        pending.mark(done=True)
+    elif what == "latch":
+        latch.set()
+    elif what == "claim":
+        if claim.held.pop(holder, False):
+            claim.wake()
+    else:
+        host._event(rid, {"event": "loading", "id": rid})
+    waiter.join(BOUND_S)
+    assert not waiter.is_alive() and done == [True]
+
+
+def test_a_change_as_the_state_is_read_wakes_the_waiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A waiter's lock is listed before it first reads the state: a change
+    that comes between that read and its sleep releases it, and the sleep
+    ends at once rather than at the end of its poll."""
+    monkeypatch.setattr(client, "_INTERRUPT_POLL_S", 60.0)
+    wakers = client._Wakers()
+    reads: list[bool] = []
+
+    def ready() -> bool:
+        if not reads:
+            # The state as read: not ready; then the change, and its wake.
+            reads.append(False)
+            wakers.wake()
+            return False
+        reads.append(True)
+        return True
+
+    started = time.monotonic()
+    assert wakers.wait_for(ready, 120)
+    assert time.monotonic() - started < BOUND_S and reads == [False, True]
+
+
+def test_a_wait_reads_its_state_again_every_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A state that changes with no wake (another thread's flag) is seen
+    within ``_INTERRUPT_POLL_S``; on a free-threaded Python a SIGINT that
+    comes just before the sleep is raised only when the sleep ends, and the
+    poll bounds that too."""
+    monkeypatch.setattr(client, "_INTERRUPT_POLL_S", 0.01)
+    reads: list[None] = []
+
+    def ready() -> bool:
+        reads.append(None)
+        return len(reads) > 3
+
+    started = time.monotonic()
+    assert client._Wakers().wait_for(ready, BOUND_S)
+    assert time.monotonic() - started < BOUND_S / 2
+
+
+def test_a_waiter_woken_twice_before_it_sleeps_again_is_no_error() -> None:
+    """Two changes can come before a waiter has read the state again: the
+    second wake finds its lock released already, which is no error, or the
+    thread that changes the state (the host's reader) would raise."""
+    wakers = client._Wakers()
+    waiter = _thread.allocate_lock()
+    waiter.acquire()
+    wakers._waiters.append(waiter)
+    wakers.wake()
+    wakers.wake()
+    assert not waiter.locked()
+
+
+class _Meeting(dict):  # type: ignore[type-arg]
+    """A claim's ``held``: each look at whether it is empty waits, 0.5 s at
+    most, until the other thread looks too. Two threads that took the claim
+    unguarded would both find it empty; with the claim's lock, the second
+    look waits for the first to be done, and the meeting times out."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.looks = threading.Barrier(2)
+
+    def __len__(self) -> int:
+        with contextlib.suppress(threading.BrokenBarrierError):
+            self.looks.wait(0.5)
+        return dict.__len__(self)
+
+
+def test_two_threads_that_contend_for_a_claim_never_both_hold_it() -> None:
+    """Two threads ask for a claim at once: one holds it, and the other
+    only once it is given back. Each, once it holds the claim, waits 0.5 s
+    at most for the other to hold it too, then reads who holds it."""
+    claim = client._Claim()
+    claim.held = _Meeting()
+    holding = threading.Barrier(2)
+    seen: list[list[object]] = []
+    errors: list[BaseException] = []
+
+    def contend() -> None:
+        token = object()
+        try:
+            assert claim.acquire(token, BOUND_S)
+            with contextlib.suppress(threading.BrokenBarrierError):
+                holding.wait(0.5)
+            seen.append(list(claim.held))
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+        finally:
+            if claim.held.pop(token, False):
+                claim.wake()
+
+    threads = [threading.Thread(target=contend, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(3 * BOUND_S)
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert [len(holders) for holders in seen] == [1, 1], "two threads held the claim at once"
+    assert dict(claim.held) == {} and claim._wakers._waiters == []
+
+
+class _Gate:
+    """A latch's lock, which holds the setter until the waiter has read the
+    state once after a wake that came before the set: an order the threads
+    take only now and then, made to happen every time."""
+
+    def __init__(self, latch: client._Latch) -> None:
+        self.real = latch._lock
+        self.woken = threading.Event()
+        self.read_after = threading.Event()
+        wake = latch._wakers.wake
+
+        def woke() -> None:
+            self.woken.set()
+            wake()
+
+        latch._wakers.wake = woke  # type: ignore[method-assign]
+
+    def __enter__(self) -> None:
+        if self.woken.is_set():
+            self.read_after.wait(BOUND_S)
+        self.real.__enter__()
+
+    def __exit__(self, *exc: object) -> None:
+        self.real.__exit__(*exc)
+
+
+def test_a_latch_is_set_before_its_waiters_are_woken(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wake before the set would let the waiter read the latch unset and
+    sleep out its poll: the set comes first."""
+    monkeypatch.setattr(client, "_INTERRUPT_POLL_S", 60.0)
+    latch = client._Latch()
+    gate = _Gate(latch)
+    latch._lock = gate  # type: ignore[assignment]
+    read = latch.is_set
+
+    def is_set() -> bool:
+        value = read()
+        if gate.woken.is_set():
+            gate.read_after.set()
+        return value
+
+    latch.is_set = is_set  # type: ignore[method-assign]
+    done: list[bool] = []
+    waiter = threading.Thread(target=lambda: done.append(latch.wait(120)), daemon=True)
+    waiter.start()
+    deadline = time.monotonic() + BOUND_S
+    while not latch._wakers._waiters and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert latch._wakers._waiters, "the waiter never began to wait"
+    latch.set()
+    waiter.join(BOUND_S)
+    assert not waiter.is_alive() and done == [True]

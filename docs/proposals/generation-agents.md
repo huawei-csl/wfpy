@@ -1164,12 +1164,33 @@ nothing in 1.5.0 (see What 1.5.0 does not do).
   is sent, the generation is waited for up to the grace, the host is killed
   if it ignores the cancel, the outputs are removed, and the interrupt goes
   on. A second Ctrl-C within that grace kills the host at once. The waits
-  for a request sleep 0.1 s at a time (`_INTERRUPT_POLL_S`): on a
-  free-threaded Python, a SIGINT that reaches the main thread just before it
-  sleeps on a lock does not wake it, and would be raised only at the end of
-  that sleep, the grace's or `timeout_ms`'s. A run
-  interrupted while its host starts stops the start at once and kills the
-  host it was starting; one table's start does not hold another's. A run
+  of the client that the main thread can be in hold no lock that another
+  thread takes while they sleep: a `KeyboardInterrupt` comes between any two
+  instructions of that thread, and in `threading.Condition.wait` or
+  `threading.Event.wait` it can come after the lock is given up and before
+  it is taken back (then `RuntimeError: cannot release un-acquired lock`
+  replaces it, and nothing is cancelled), or just after the lock is taken
+  (then the lock stays held, and the host's reader blocks for ever). A
+  waiter sleeps on a lock of its own, which the reader releases, and reads
+  the request's state without a lock (not on a `queue.SimpleQueue`, whose
+  first `get` with a timeout CPython 3.10, 3.11 and 3.12 were found to
+  leave blocked for minutes under SIGINTs, 1 or 2 times in 20,000 on each,
+  and 3.13 and 3.14 never); a lock held across a span is held by a token that
+  the span's `finally` gives back in one call into C. A lock taken for a few
+  lines is taken by `with` on a `_Guard`, not on a `threading.Lock`: from
+  Python 3.14 a `with` calls `__enter__` as a call of its own, and an
+  interrupt handled as that call returns is outside the `with`, the lock
+  taken (2,264 of 5,000 interrupts of a loop of `with lock:` on 3.14.4, none
+  on 3.10 to 3.13). A `_Guard`'s `__enter__` is Python and gives the lock
+  back when the interrupt comes after the acquire; a call from Python to
+  Python has no check as it returns, unless a frame evaluator of PEP 523 (a
+  debugger's or a profiler's) is installed, which makes it a return from C
+  and reopens the window on 3.14. Each wait sleeps 0.1 s
+  at a time (`_INTERRUPT_POLL_S`): on a free-threaded Python, a SIGINT that
+  reaches the main thread just before it sleeps does not wake it, and would
+  be raised only at the end of that sleep, the grace's or `timeout_ms`'s. A
+  run interrupted while its host starts stops the start at once and kills
+  the host it was starting; one table's start does not hold another's. A run
   interrupted while it waits, for a host being closed or for another run's
   start of the same table, stops waiting at once and starts no host; the
   close or the start it waited for goes on.
