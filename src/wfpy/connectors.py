@@ -329,8 +329,9 @@ _MODEL_KEYS: dict[str, Any] = {
     "download": bool,
     "token_env": str,
 }
-#: The limits a message of a wait past one names, with the file that set it.
-_LIMITS = ("load_timeout_s", "cancel_grace_s", "wait_timeout_s")
+#: The limits a message of a wait past one names, with the file that set it,
+#: and the memory settings a generation past one is said to have gone past.
+_LIMITS = ("load_timeout_s", "cancel_grace_s", "wait_timeout_s", "memory_mb", "headroom_mb")
 #: Keys a fake engine's table refuses: it downloads nothing.
 _NOT_FAKE_KEYS = ("download", "token_env")
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -368,8 +369,8 @@ class HostTable:
     headroom_mb: float = 2048.0
     #: The files that set the table, for ``wfpy models list``.
     origin: str = dataclasses.field(default="", compare=False)
-    #: The file that set each limit (``_LIMITS``), for the message of a wait
-    #: past it.
+    #: The file that set each limit and memory setting (``_LIMITS``), for the
+    #: message of a wait, or the line of a generation, past it.
     limits_where: tuple[tuple[str, str], ...] = dataclasses.field(default=(), compare=False)
 
 
@@ -534,8 +535,9 @@ def _host_python(read: _Table, workspace_path: Path | None) -> str | None:
 
 
 def _project_of(workspace_path: Path | None) -> Path | None:
-    """The folder that holds a workspace's ``.wfpy``, when it has one."""
-    if workspace_path is None or not workspace_path.parent.is_dir():
+    """The folder that holds, or would hold, a workspace's ``.wfpy``: the
+    project's root, whether or not its ``.wfpy`` folder exists."""
+    if workspace_path is None:
         return None
     folder = workspace_path.parent
     return folder.parent if folder.name == ".wfpy" else None
@@ -560,7 +562,8 @@ def load_models(
     it would be a project allowing itself one. ``download = true`` in a
     workspace's file is refused, with the three ways that are the machine's,
     and so is the user's file's when that file is inside the project (the
-    folder that holds the workspace's ``.wfpy``, links resolved). A
+    run's project root, ``workspace_root``, whether or not it has a
+    ``.wfpy`` folder, links resolved). A
     workspace may say ``download = false``: it denies itself the download,
     and wins over the user's ``true``, as a workspace's value does over the
     user's for every key. ``token_env`` is
@@ -598,7 +601,10 @@ def load_models(
                 f"{read.where('download')}: the user's connectors file is inside the project "
                 f"at {project}, where a project's own file would allow it a download, and its "
                 f"download = true does not count. Keep the user's file outside every project "
-                f"(XDG_CONFIG_HOME, or ~/.config). " + routes
+                f"(XDG_CONFIG_HOME names its folder; ~/.config is inside the project when the "
+                f"home folder is), allow the download for one run with wfpy run "
+                f"--allow-model-download, or download the model first with wfpy models pull "
+                f"{name}"
             )
         read.check({**_MODEL_KEYS, **(_FAKE_KEYS if engine == "fake" else {})})
         if "fail_at" in table:

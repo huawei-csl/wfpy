@@ -44,6 +44,7 @@ from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy._model_host_client import (
+    CLOSE_WAIT_S,
     REGISTRY,
     RELOADS_AT_MOST,
     HostSpec,
@@ -956,6 +957,120 @@ def test_the_free_memory_counts_what_the_host_holds_unused(
     ) in str(err.value)
 
 
+@pytest.mark.parametrize("setting", ["memory_mb", "headroom_mb"])
+def test_a_generation_past_the_budget_is_said_with_its_figures(
+    tmp_path: Path, stub_python: str, setting: str
+) -> None:
+    """A load is held to the budget, a generation cannot be (its size is
+    known once it has run): one that went past it is said in its reply, with
+    the figures, and the one under it is not. The measure is the memory the
+    host held of the device, its cache included, not what it allocated. The
+    host gives the cache back after a generation past the budget: a small
+    one after it is not said, and a large one again is."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    if setting == "memory_mb":
+        table: dict[str, Any] = {"memory_mb": 1000}
+        env = {"WFPY_STUB_WEIGHTS_MB": 502, "WFPY_STUB_CALL_MB": 100}
+    else:
+        table = {}
+        env = {"WFPY_STUB_FREE_MB": 3100, "WFPY_STUB_WEIGHTS_MB": 502, "WFPY_STUB_CALL_MB": 100}
+    with _stub_host(tmp_path, stub_python, table, **env) as host:
+        host.request(_load(folder), timeout=60)
+        sides = (64, 192, 64, 192)
+        replies = [host.request(_sized(tmp_path, folder, side), timeout=60) for side in sides]
+    assert "overBudget" not in replies[0]
+    # 502 MB of weights and 100 MB of the call's, the cache given back.
+    assert "overBudget" not in replies[2], replies[2]["overBudget"]
+    past = replies[1]["overBudget"]
+    assert replies[3]["overBudget"] == past
+    # 502 MB of weights, and 100 MB for each of the 9 tiles of 64 by 64.
+    if setting == "memory_mb":
+        assert past == {
+            "setting": "memory_mb",
+            "limitMb": 1000,
+            "overMb": 402,
+            "peakMb": 1402,
+            "allocatedMb": 1402,
+            "device": "cuda:0",
+            "heldAfterMb": 502,
+            "message": f"host 'stub-{tmp_path.name}' (cuda:0) went past memory_mb = 1,000 by "
+            "402 MB: PyTorch in the host held 1,402 MB of the device at this generation's peak "
+            "(1,402 MB of it allocated), the loaded models' weights included; it gave "
+            "PyTorch's cache back after the generation, and holds 502 MB of the device now",
+        }
+    else:
+        # The device's 3,100 MB, less the 1,402 the host took at the peak.
+        assert past == {
+            "setting": "headroom_mb",
+            "limitMb": 2048,
+            "freeMb": 1698,
+            "overMb": 350,
+            "peakMb": 1402,
+            "allocatedMb": 1402,
+            "device": "cuda:0",
+            "heldAfterMb": 502,
+            "message": f"host 'stub-{tmp_path.name}' (cuda:0) left 1,698 MB of the device free "
+            "at this generation's peak, 350 MB less than headroom_mb = 2,048: PyTorch in the "
+            "host held 1,402 MB of the device at this generation's peak (1,402 MB of it "
+            "allocated), the loaded models' weights included; it gave PyTorch's cache back "
+            "after the generation, and holds 502 MB of the device now",
+        }
+
+
+def test_the_budget_holds_the_memory_the_host_held_not_what_it_allocated(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The budget is held to what PyTorch in the host held of the device at
+    the generation's peak, not to what it had allocated in it: an allocator
+    that reserves in blocks of 1,000 MB holds 2,000 MB where 1,402 MB are
+    allocated, which passes memory_mb = 1,500 though the allocated memory
+    does not."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    env = {"WFPY_STUB_WEIGHTS_MB": 502, "WFPY_STUB_CALL_MB": 100, "WFPY_STUB_BLOCK_MB": 1000}
+    with _stub_host(tmp_path, stub_python, {"memory_mb": 1500}, **env) as host:
+        host.request(_load(folder), timeout=60)
+        replies = [host.request(_sized(tmp_path, folder, side), timeout=60) for side in (64, 192)]
+    assert "overBudget" not in replies[0]
+    assert replies[1]["overBudget"] == {
+        "setting": "memory_mb",
+        "limitMb": 1500,
+        "overMb": 500,
+        "peakMb": 2000,
+        "allocatedMb": 1402,
+        "device": "cuda:0",
+        "heldAfterMb": 1000,
+        "message": f"host 'stub-{tmp_path.name}' (cuda:0) went past memory_mb = 1,500 by "
+        "500 MB: PyTorch in the host held 2,000 MB of the device at this generation's peak "
+        "(1,402 MB of it allocated), the loaded models' weights included; it gave "
+        "PyTorch's cache back after the generation, and holds 1,000 MB of the device now",
+    }
+
+
+def test_a_runs_generation_past_memory_mb_names_the_file_that_set_it(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = _project(
+        tmp_path,
+        stub_python,
+        _folder_model(tmp_path),
+        host="memory_mb = 1000",
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=100,
+    )
+    _run(_flow(_illustrator(options={"size": "192x192", "steps": 2})), tmp_path, source)
+    connectors = Path(source).parent / ".wfpy" / "connectors.toml"
+    said = [line for line in capsys.readouterr().out.splitlines() if "memory budget" in line]
+    assert said == [
+        "[wfpy][agent] i: the generation with model 'm' took host 'default' past its memory "
+        f"budget (memory_mb, set in {connectors}): host 'default' (cuda:0) went past memory_mb "
+        "= 1,000 by 402 MB: PyTorch in the host held 1,402 MB of the device at this "
+        "generation's peak (1,402 MB of it allocated), the loaded models' weights included; "
+        "it gave PyTorch's cache back after the generation, and holds 502 MB of the device "
+        "now. It generated; a larger generation, or another model loaded beside it, may run "
+        "out of the device's memory"
+    ]
+
+
 @pytest.mark.parametrize("at", ["load", "generate"])
 def test_out_of_memory_is_said_with_what_is_loaded(
     tmp_path: Path, stub_python: str, at: str
@@ -1844,7 +1959,9 @@ while True:
     with open(path, "wb") as part:
         part.write(b"x")
         os.rename(path, path[: -len(".incomplete")])
-    n += 1
+    # A thousand names, each written again: a churn that is not ended fills
+    # no disk (one left half a second an attempt took every inode of /tmp).
+    n = (n + 1) % 1000
 """
 
 
@@ -1863,7 +1980,7 @@ def test_a_stopped_download_leaves_no_partial_file(tmp_path: Path) -> None:
             while len(os.listdir(folder)) < 100 and time.monotonic() < deadline:
                 time.sleep(0.005)
             assert len(os.listdir(folder)) >= 100
-            host_program._stop_download(proc, 5.0)
+            host_program._stop_download(proc, 5.0, str(folder))
             assert proc.poll() is not None
         finally:
             if proc.poll() is None:
@@ -1951,22 +2068,30 @@ def _line(stream: Any, starts: str, seconds: float) -> str:
 
 
 @pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
-@pytest.mark.parametrize("stopping", [False, True])
+@pytest.mark.parametrize("stopping", ["no", "past-load-timeout", "second-ctrl-c"])
 def test_ctrl_c_during_models_pull_stops_the_download(
-    tmp_path: Path, stub_python: str, stopping: bool
+    tmp_path: Path, stub_python: str, stopping: str
 ) -> None:
     """In the waiting thread's own wait. A Ctrl-C cancels the download. One
     while a download past load_timeout_s is being stopped (the host stopped,
-    so that its grace of 60 s would run out) kills the host at once, and the
-    download ends with it."""
+    so that its grace of 60 s would run out) kills the host at once, with
+    its process group; a second one, after a first that cancelled the
+    download of a stopped host, comes in the close of the host, which kills
+    it once its wait ends. The partial file goes with the host each time."""
     _publish(tmp_path, "org/vega")
-    limits = "cancel_grace_s = 60" + ("\nload_timeout_s = 3" if stopping else "")
+    timeout = "\nload_timeout_s = 3" if stopping == "past-load-timeout" else ""
+    limits = "cancel_grace_s = 60" + timeout
     source = _project(
         tmp_path,
         stub_python,
         '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
         host=limits,
-        WFPY_STUB_DOWNLOAD_S=5,
+        # 7 s a file: the group is stopped mid-file, its partial file open.
+        # At 5 s a file, the close's 10 s ended at the end of the second
+        # file, and a stop between the hub's close of a whole partial file
+        # and its rename, a limit wfpy keeps (the file is held by no
+        # process), left it in 2 runs of 49 on the free-threaded 3.14.
+        WFPY_STUB_DOWNLOAD_S=7,
     )
     script = tmp_path / "pull.py"
     script.write_text(_PULL)
@@ -1987,9 +2112,16 @@ def test_ctrl_c_during_models_pull_stops_the_download(
         # The line comes before the host starts the download's process.
         download = _children_within(host_pid, 30)
         assert download
-        if stopping:
-            # At load_timeout_s the cancel is written, and its grace begins.
+        deadline = time.monotonic() + 30
+        while not _incomplete(tmp_path, "org/vega") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert _incomplete(tmp_path, "org/vega"), "the download wrote no partial file"
+        if stopping != "no":
             os.kill(host_pid, signal.SIGSTOP)
+            if stopping == "second-ctrl-c":
+                proc.send_signal(signal.SIGINT)
+            # The cancel is written (at load_timeout_s, or by the first
+            # Ctrl-C), and its grace begins.
             _line(proc.stdout, "cancel written", 30)
         sent = time.monotonic()
         proc.send_signal(signal.SIGINT)
@@ -2003,15 +2135,22 @@ def test_ctrl_c_during_models_pull_stops_the_download(
             os.kill(host_pid, signal.SIGKILL)
     assert proc.returncode == 130, err[-3000:]
     assert "interrupted: the download was stopped" in err
-    # Closing a host that does not exit would take 10 s, and the grace 60.
-    assert took < 5
+    if stopping == "second-ctrl-c":
+        # The first Ctrl-C cancelled the download without a wait, and the
+        # pull's end closes the host, which a stopped host does not end: the
+        # second one comes in that close, and wfpy's exit closes it again,
+        # killing it after the close's 10 s.
+        assert took < CLOSE_WAIT_S + 5
+    else:
+        # Closing a host that does not exit would take 10 s, and the grace 60.
+        assert took < 5
     assert _gone_within([host_pid], 10)
     assert _gone_within(download, host_program.PARENT_POLL_S + 10)
     assert _no_whole_weights(tmp_path, "org/vega")
-    if not stopping:
-        # The host removed the partial file of the file in progress; a host
-        # killed with its process group cannot.
-        assert _incomplete(tmp_path, "org/vega") == []
+    # Removed by the host, which ended its download; or by wfpy, which
+    # stopped the host's group and read the download's open files before
+    # it killed them.
+    assert _incomplete(tmp_path, "org/vega") == []
 
 
 @pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
@@ -2045,6 +2184,406 @@ def test_a_download_ends_with_its_host(tmp_path: Path, stub_python: str) -> None
     assert seen.get("children"), seen
     assert _gone_within(seen["children"], host_program.PARENT_POLL_S + 10)
     assert _no_whole_weights(tmp_path, "org/vega")
+
+
+@contextlib.contextmanager
+def _in_a_download(
+    tmp_path: Path, stub_python: str, table: dict[str, Any] | None = None
+) -> Iterator[tuple[ModelHost, str, list[int]]]:
+    """A host of the stand-ins in a download of org/vega, with the request's
+    id and the download's process, once that process has a partial file."""
+    _publish(tmp_path, "org/vega")
+    with _stub_host(tmp_path, stub_python, table, WFPY_STUB_DOWNLOAD_S=5) as host:
+        load = _load(tmp_path, key="vega", name="vega", model="org/vega", download=True)
+        rid = host.submit(load)
+        assert host.wait_for_event("downloading", 1, timeout=60)
+        assert host.pid is not None
+        download = _children_within(host.pid, 30)
+        deadline = time.monotonic() + 30
+        while not _incomplete(tmp_path, "org/vega") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert download and _incomplete(tmp_path, "org/vega"), "the download never began"
+        yield host, rid, download
+
+
+def _ended_with_its_host(tmp_path: Path, host: ModelHost, download: list[int]) -> None:
+    """Once the host's end has returned: no process of its download, and no
+    partial file, with no wait (``_end_group`` waits for them)."""
+    assert host.pid is not None and not _alive(host.pid)
+    assert not any(_alive(pid) for pid in download), download
+    assert _incomplete(tmp_path, "org/vega") == []
+    assert _no_whole_weights(tmp_path, "org/vega")
+
+
+def _churning(folder: Path) -> subprocess.Popen[bytes]:
+    """A download as fast as it can (``_CHURN``), in a process group of its
+    own, once it has written 100 files."""
+    folder.mkdir()
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-c", _CHURN, str(folder)], start_new_session=True
+    )
+    deadline = time.monotonic() + 30
+    while len(os.listdir(folder)) < 100 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(os.listdir(folder)) >= 100
+    return proc
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@pytest.mark.parametrize("late", [False, True], ids=["at-once", "stop-lands-late"])
+def test_the_end_of_a_hosts_group_leaves_no_partial_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: bool
+) -> None:
+    """wfpy stops the group, waits until each process of it is stopped,
+    reads their open files, kills the group, and removes them: a file
+    opened between the read and the kill would stay, and a process that
+    opens one every few microseconds opens one there nearly every time
+    unless it is stopped first. With ``late``, a stop lands 20 ms after
+    wfpy has read the group's members (some 30 ms of /proc), as on a loaded
+    machine: read at once, the files would be a running process's."""
+    from wfpy import _model_host_client as client
+
+    real_killpg = os.killpg
+    real_members = client._group_members
+    timers: list[threading.Timer] = []
+    asked: list[int] = []
+
+    def stop(proc: subprocess.Popen[bytes]) -> None:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                real_killpg(proc.pid, signal.SIGSTOP)
+
+    def late_stop(group: int, sig: int) -> None:
+        if sig == signal.SIGSTOP:
+            asked.append(group)
+        else:
+            real_killpg(group, sig)
+
+    def members_then_stop(group: int) -> list[int]:
+        found = real_members(group)
+        if group in asked:
+            timers.append(threading.Timer(0.02, stop, (proc,)))
+            timers[-1].start()
+        return found
+
+    if late:
+        monkeypatch.setattr(client.os, "killpg", late_stop)
+        monkeypatch.setattr(client, "_group_members", members_then_stop)
+    left: list[str] = []
+    for attempt in range(20):
+        proc = _churning(tmp_path / str(attempt))
+        try:
+            client._end_group(proc.pid, "churn", [str(tmp_path)])
+        finally:
+            for timer in timers:
+                timer.join()
+            if proc.poll() is None:
+                proc.wait(timeout=30)
+        assert proc.returncode == -signal.SIGKILL
+        left += [p.name for p in (tmp_path / str(attempt)).glob("*.incomplete")]
+    assert left == []
+
+
+#: A process that holds open the files it is given, and says so.
+_HOLDER = """
+import sys, time
+held = [open(path, "rb") for path in sys.argv[1:]]
+print("held", flush=True)
+time.sleep(120)
+"""
+
+
+class _HostDied(BaseException):
+    """The host's end, as the kill of its download returns."""
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@pytest.mark.parametrize("case", ["link", "outside", "renamed"])
+@pytest.mark.parametrize("by", ["wfpy", "host"])
+def test_only_a_partial_file_of_the_hosts_cache_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by: str, case: str
+) -> None:
+    """A process of the host's group can hold open any file: a partial file
+    is removed only if it is in the cache the host downloads into, and only
+    while its path names the file the process holds. ``link``: a link in
+    the cache to a user's file whose name ends in .incomplete; ``outside``:
+    such a file outside the cache; ``renamed``: the partial file is renamed
+    away after the read, and another file takes its name. The partial file
+    of the cache the process holds goes in the first two cases."""
+    from wfpy import _model_host_client as client
+
+    cache = tmp_path / "hub"
+    blobs = cache / "models--org--vega" / "blobs"
+    blobs.mkdir(parents=True)
+    partial = blobs / "a1b2.c3d4.incomplete"
+    partial.write_bytes(b"part")
+    held = [partial]
+    kept: list[Path] = []
+    if case == "link":
+        thesis = tmp_path / "my notes" / "thesis.incomplete"
+        thesis.parent.mkdir()
+        thesis.write_text("a user's file")
+        (blobs / "e5f6.a7b8.incomplete").symlink_to(thesis)
+        held.append(blobs / "e5f6.a7b8.incomplete")
+        kept.append(thesis)
+    elif case == "outside":
+        other = tmp_path / "elsewhere" / "draft.incomplete"
+        other.parent.mkdir()
+        other.write_text("a user's file")
+        held.append(other)
+        kept.append(other)
+    else:
+        kept.append(partial)
+
+    def swap() -> None:
+        # Renamed away, its name taken by another file.
+        partial.rename(partial.with_name("moved"))
+        partial.write_text("another file")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-c", _HOLDER, *map(str, held)],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline() == b"held\n"
+        if by == "wfpy":
+            if case == "renamed":
+                read = client._open_partials
+
+                def read_then_swap(pid: int, roots: list[str]) -> list[tuple[str, int, int]]:
+                    found = read(pid, roots)
+                    swap()
+                    return found
+
+                monkeypatch.setattr(client, "_open_partials", read_then_swap)
+            client._end_group(proc.pid, "vega", [str(cache)])
+        else:
+            if case == "renamed":
+                read_host = host_program._partials
+
+                def host_read_then_swap(pid: int, root: str) -> list[tuple[str, int, int]]:
+                    found = read_host(pid, root)
+                    swap()
+                    return found
+
+                monkeypatch.setattr(host_program, "_partials", host_read_then_swap)
+            host_program._stop_download(proc, 5.0, str(cache))
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        proc.stdout.close()  # type: ignore[union-attr]
+    assert proc.returncode == -signal.SIGKILL
+    for path in kept:
+        assert path.exists(), f"{path.name} was removed"
+    if case == "renamed":
+        assert partial.read_text() == "another file"
+        assert partial.with_name("moved").exists()
+    else:
+        assert not partial.exists(), "the partial file of the cache was left"
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+def test_the_end_of_a_group_writes_the_trace_that_wfpy_group_end_trace_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``WFPY_GROUP_END_TRACE``, read as the client is imported, names a file
+    that the end of a group writes its steps to: the processes and their
+    states, each partial file read and whether it was taken, each removal
+    and its result."""
+    from wfpy import _model_host_client as client
+
+    trace = tmp_path / "trace.log"
+    src = str(Path(client.__file__).resolve().parents[1])
+    read = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from wfpy import _model_host_client as c; print(c._GROUP_END_TRACE)",
+        ],
+        env={**os.environ, "WFPY_GROUP_END_TRACE": str(trace), "PYTHONPATH": src},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert read.stdout.strip() == str(trace), read.stderr[-2000:]
+    monkeypatch.setattr(client, "_GROUP_END_TRACE", str(trace))
+    cache = tmp_path / "hub"
+    cache.mkdir()
+    partial = cache / "a1b2.c3d4.incomplete"
+    outside = tmp_path / "draft.incomplete"
+    for path in (partial, outside):
+        path.write_bytes(b"part")
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-c", _HOLDER, str(partial), str(outside)],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline() == b"held\n"
+        client._end_group(proc.pid, "vega", [str(cache)])
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        proc.stdout.close()  # type: ignore[union-attr]
+    text = trace.read_text()
+    assert f"host vega: group {proc.pid}: members {proc.pid} T;" in text, text
+    assert f"{partial}: taken" in text, text
+    assert f"{outside}: outside the host's caches" in text, text
+    assert f"unlink {partial}: removed" in text, text
+    assert not partial.exists() and outside.exists()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+def test_a_host_killed_as_it_kills_its_download_leaves_no_partial_file(
+    tmp_path: Path,
+) -> None:
+    """A dead download has no descriptors to read, and a host killed once it
+    has killed its download (a second Ctrl-C, a host past
+    ``cancel_grace_s``) would take the paths it read with it: the host
+    removes the files before the kill, while the download is stopped."""
+    partial = tmp_path / "a1b2.c3d4.incomplete"
+    partial.write_bytes(b"part")
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-c", _HOLDER, str(partial)], stdout=subprocess.PIPE
+    )
+    real_kill = proc.kill
+
+    def kill_then_die() -> None:
+        real_kill()
+        raise _HostDied()
+
+    proc.kill = kill_then_die  # type: ignore[method-assign]
+    try:
+        assert proc.stdout is not None and proc.stdout.readline() == b"held\n"
+        with pytest.raises(_HostDied):
+            host_program._stop_download(proc, 5.0, str(tmp_path))
+    finally:
+        real_kill()
+        proc.wait(timeout=30)
+        proc.stdout.close()  # type: ignore[union-attr]
+    assert not partial.exists()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+def test_a_host_that_was_asked_no_download_is_killed_without_a_stop(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading a group from /proc costs tens of milliseconds: a host asked no
+    load that may download has no download to read, and its group is
+    killed at once."""
+    from wfpy import _model_host_client as client
+
+    ended: list[int] = []
+    end_group = client._end_group
+    monkeypatch.setattr(
+        client,
+        "_end_group",
+        lambda group, host, caches: (ended.append(group), end_group(group, host, caches)),
+    )
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        pid = host.pid
+    assert pid is not None and _gone_within([pid], 10) and ended == []
+    with _in_a_download(tmp_path, stub_python) as (host, _rid, _download):
+        host.kill()
+    assert ended and set(ended) == {host.pid}
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@pytest.mark.parametrize("how", ["past-a-close", "exited-while-closed"])
+def test_a_host_ended_by_wfpy_leaves_no_partial_file(
+    tmp_path: Path, stub_python: str, how: str
+) -> None:
+    """The hub never takes up a partial file a killed download left, and the
+    download cannot remove it when it is killed with its host's group: wfpy
+    stops the group, reads the files it has open, kills it, and removes
+    them. Past the wait of a close (here a stopped host, which reads no
+    end), and for a host that exited while it was closed, killed alone here,
+    whose download wfpy kills before its own watch of the host looks."""
+    with _in_a_download(tmp_path, stub_python) as (host, _rid, download):
+        assert host.pid is not None
+        if how == "past-a-close":
+            os.kill(host.pid, signal.SIGSTOP)
+            host.close(wait_s=0.2)
+        else:
+            os.kill(host.pid, signal.SIGKILL)
+            host.close()
+        _ended_with_its_host(tmp_path, host, download)
+
+
+#: A group's leader with a child of its own in the group, which, unlike a
+#: download, does not end with it: it prints the child's pid.
+_LEADER = """
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(120)"])
+print(child.pid, flush=True)
+time.sleep(120)
+"""
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+def test_the_end_of_a_group_waits_for_a_kill_that_lands_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SIGKILL ends a process when the kernel next runs it, which on a
+    loaded machine can be after its group's leader, the host, has ended:
+    ``_end_group`` waits for the group's processes to be gone
+    (``GROUP_GONE_WAIT_S`` at most), and none is left when it returns. Here
+    the leader dies at once and the rest of its group 0.1 s later."""
+    from wfpy import _model_host_client as client
+
+    timers: list[threading.Timer] = []
+
+    def kill_group(group: int) -> None:
+        # The group, never the leader's pid again.
+        with contextlib.suppress(OSError):
+            os.killpg(group, signal.SIGKILL)
+
+    def late_kill(group: int) -> None:
+        with contextlib.suppress(OSError):
+            os.kill(group, signal.SIGKILL)
+        timers.append(threading.Timer(0.1, kill_group, (group,)))
+        timers[-1].start()
+
+    monkeypatch.setattr(client, "_kill", late_kill)
+    leader = subprocess.Popen(
+        [sys.executable, "-I", "-c", _LEADER], stdout=subprocess.PIPE, start_new_session=True
+    )
+    assert leader.stdout is not None
+    child = 0
+    try:
+        child = int(leader.stdout.readline())
+        client._end_group(leader.pid, "group", [str(tmp_path)])
+        assert client._state(child) in (b"", b"Z", b"X"), "a process of the group is left"
+    finally:
+        for timer in timers:
+            timer.join()
+        # Before the leader is reaped: its pid, the group's, is no other's.
+        kill_group(leader.pid)
+        leader.wait(timeout=30)
+        leader.stdout.close()
+    assert _gone_within([child], 10)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+def test_a_download_past_cancel_grace_s_leaves_no_partial_file(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A host that does not end a cancelled download within cancel_grace_s
+    is killed with its group: the download's partial file goes too."""
+    from wfpy import _model_host_client as client
+
+    table = {"load_timeout_s": 600.0, "cancel_grace_s": 0.5}
+    with _in_a_download(tmp_path, stub_python, table) as (host, rid, download):
+        assert host.pid is not None
+        os.kill(host.pid, signal.SIGSTOP)
+        ended = client._stop(host, rid, 0.5, host.spec.limit("cancel_grace_s"))
+        assert not ended
+        _ended_with_its_host(tmp_path, host, download)
 
 
 _KILLED = """
@@ -2121,7 +2660,7 @@ def test_a_stop_that_lands_late_is_waited_for(
             deadline = time.monotonic() + 30
             while len(os.listdir(folder)) < 100 and time.monotonic() < deadline:
                 time.sleep(0.005)
-            host_program._stop_download(proc, 5.0)
+            host_program._stop_download(proc, 5.0, str(folder))
         finally:
             for timer in timers:
                 timer.join()
@@ -2134,7 +2673,7 @@ def test_a_stop_that_lands_late_is_waited_for(
 
 @pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
 def test_a_download_that_has_not_asked_to_be_continued_is_killed_without_a_stop(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A download stopped before it has asked its host's end to continue it
     would stay stopped if the host died then: the host kills it without a
@@ -2149,7 +2688,7 @@ def test_a_download_that_has_not_asked_to_be_continued_is_killed_without_a_stop(
     monkeypatch.setattr(host_program.os, "kill", kill)
     proc = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
     try:
-        host_program._stop_download(proc, 5.0)
+        host_program._stop_download(proc, 5.0, str(tmp_path))
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -2547,9 +3086,17 @@ def test_the_keys_of_the_diffusers_engine_are_read(tmp_path: Path) -> None:
     host = connectors.load_hosts(user=user, workspace=ws)["gpu"]
     assert (host.threads, host.memory_mb, host.headroom_mb) == (4, 20000, 0.0)
     assert host.origin == str(ws)
-    # The file of each limit, for the message of a wait past it.
+    # The file of each limit, for the message of a wait past it, and of each
+    # memory setting, for the line of a generation past it.
     assert dict(host.limits_where) == {
-        key: str(ws) for key in ("load_timeout_s", "cancel_grace_s", "wait_timeout_s")
+        key: str(ws)
+        for key in (
+            "load_timeout_s",
+            "cancel_grace_s",
+            "wait_timeout_s",
+            "memory_mb",
+            "headroom_mb",
+        )
     }
     model = connectors.load_models(user=user, workspace=ws)["m"]
     assert (model.vae_tiling, model.download, model.token_env) == (True, True, "MY_HF_TOKEN")
@@ -2660,6 +3207,42 @@ def test_a_user_file_inside_the_project_allows_no_download(
     (outside / "wfpy" / "connectors.toml").write_text("[models.vega]\ndownload = true\n")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(outside))
     assert connectors.load_models(root / "flow.py")["vega"].download is True
+
+
+@pytest.mark.parametrize("marked_by", [".wfpy", ".git", "pyproject.toml"])
+def test_a_home_folder_that_is_the_project_allows_no_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marked_by: str
+) -> None:
+    """Where the home folder is the run's project root (a container, a CI
+    job), the user's ~/.config/wfpy/connectors.toml is a file of the
+    project, whether or not the project has a .wfpy folder: its download =
+    true is refused, and the message names the two other ways."""
+    from wfpy import connectors
+
+    home = tmp_path / "checkout"
+    (home / ".config" / "wfpy").mkdir(parents=True)
+    grant = '[models.vega]\nmodel = "org/vega"\ndownload = true\n'
+    (home / ".config" / "wfpy" / "connectors.toml").write_text(grant)
+    if marked_by == ".wfpy":
+        (home / ".git").mkdir()
+        (home / ".wfpy").mkdir()
+        (home / ".wfpy" / "connectors.toml").write_text("")
+    elif marked_by == ".git":
+        (home / ".git").mkdir()
+    else:
+        (home / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    (home / "flow.py").write_text("")
+    # ~/.config, named as the tests name a user's folder (conftest.py).
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    assert connectors.user_file() == home / ".config" / "wfpy" / "connectors.toml"
+    with pytest.raises(ValueError) as err:
+        connectors.load_models(home / "flow.py")
+    message = str(err.value)
+    assert f"connectors file is inside the project at {home}, where" in message
+    assert "wfpy run --allow-model-download" in message
+    assert "wfpy models pull vega" in message
+    assert "download = true in [models.vega] of the user's connectors file" not in message
 
 
 def test_a_relative_xdg_config_home_is_ignored(

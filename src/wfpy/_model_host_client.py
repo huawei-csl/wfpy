@@ -52,6 +52,19 @@ therefore waits for a host's exit without reaping it (``os.waitid`` with
 (macOS before Python 3.13), the exit is seen by reaping it, and the group of
 a host that exited by itself is not signalled: its helpers are left to end
 with their pipes.
+
+A model's download runs in a process of the host's group, and the Hugging
+Face hub never takes up a partial file (``*.incomplete``) that a killed
+download leaves. On Linux the group is therefore stopped first (SIGSTOP),
+the partial files its processes have open are read from ``/proc``, the group
+is killed, and those files are removed (``_end_group``), whichever way wfpy
+kills the host: a Ctrl-C while a download is being stopped, a host past
+``cancel_grace_s`` or past the 10 s of a close, or one that died. A file is
+removed only if it is in a Hugging Face cache that the host named for a
+download (its ``downloading`` event), and only if its path still names the
+file the process has open (the same device and inode): a process of the
+group can hold open any file, and in a sandbox with a mount namespace of its
+own, the path ``/proc`` gives can name another file in wfpy's.
 """
 
 from __future__ import annotations
@@ -71,7 +84,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import IO, Any, Callable, Iterator
+from typing import IO, Any, Callable, Collection, Iterator
 
 logger = logging.getLogger("wfpy.model_host")
 
@@ -173,21 +186,24 @@ class HostSpec:
     headroom_mb: float = 2048.0
     #: Where ``python`` was given, for the message of a host that cannot start.
     python_source: str = dataclasses.field(default="", compare=False)
-    #: The file that set each limit, for the message of a wait past it.
+    #: The file that set each limit, for the message of a wait past it, and
+    #: each memory setting, for the line of a generation past it.
     limits_where: tuple[tuple[str, str], ...] = dataclasses.field(default=(), compare=False)
 
     def limit(self, key: str) -> str:
         """``key = value s of host 'name'``, and the file that set it, or that
         it is wfpy's default."""
-        value = getattr(self, key)
+        return f"{key} = {getattr(self, key):g} s of host '{self.name}'{self.source(key)}"
+
+    def source(self, key: str) -> str:
+        """``, set in <file>`` for a setting a connectors file set,
+        ``, wfpy's default`` for one at its default, else nothing."""
         where = dict(self.limits_where).get(key)
         if where:
-            source = f", set in {where}"
-        elif value == HostSpec.__dataclass_fields__[key].default:
-            source = ", wfpy's default"
-        else:
-            source = ""
-        return f"{key} = {value:g} s of host '{self.name}'{source}"
+            return f", set in {where}"
+        if getattr(self, key) == HostSpec.__dataclass_fields__[key].default:
+            return ", wfpy's default"
+        return ""
 
 
 class _Guard(_thread.RLock):  # type: ignore[misc]  # final in typeshed alone
@@ -382,6 +398,15 @@ class _Pending:
 
 class ModelHost:
     """One host process and the requests in flight on it."""
+
+    #: A request that may download was sent: the host's group may hold a
+    #: download, whose partial files its end removes (``_end_group``).
+    _may_download = False
+    #: The Hugging Face caches the host named for its downloads (the
+    #: ``cache`` of a ``downloading`` event): the only folders whose partial
+    #: files the end of its group removes. Replaced, never changed in place,
+    #: so that the end reads it without a lock.
+    _download_caches: frozenset[str] = frozenset()
 
     def __init__(self, spec: HostSpec, on_end: Callable[[ModelHost], None] | None = None) -> None:
         self.spec = spec
@@ -616,15 +641,29 @@ class ModelHost:
             self._signal_group()
 
     def _signal_group(self) -> None:
-        """``_kill_group``, under ``_reap_lock``."""
+        """``_kill_group``, under ``_reap_lock``: on Linux, with the partial
+        files of the group's downloads removed (``_end_group``)."""
         proc = self._proc
+        if _GROUP_END_TRACE:
+            _trace(
+                f"host {self.spec.name}: _signal_group from "
+                f"{' < '.join(_callers(2, 6))}; returncode "
+                f"{None if proc is None else proc.returncode}; _may_download "
+                f"{self._may_download}; caches {sorted(self._download_caches)}"
+            )
         if os.name != "posix" or proc is None or proc.returncode is not None:
             return
-        for send in (os.killpg, os.kill):
+        if not self._may_download:
+            _kill(proc.pid)
+        elif not _GROUP_END_TRACE:
+            _end_group(proc.pid, self.spec.name, self._download_caches)
+        else:
             try:
-                send(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
+                _end_group(proc.pid, self.spec.name, self._download_caches)
+            except BaseException as exc:
+                _trace(f"host {self.spec.name}: _end_group raised {exc!r}")
+                raise
+            _trace(f"host {self.spec.name}: _end_group returned")
 
     def _status(self) -> int | None:
         """The host's exit status (a signal's is negative), without reaping
@@ -796,6 +835,9 @@ class ModelHost:
         """Write request ``rid`` within ``timeout``, which ``limit`` names in
         the message of a host that does not read it."""
         line = json.dumps({**message, "id": rid}, default=str) + "\n"
+        if message.get("download"):
+            # Before the write: the host may start a download once it reads it.
+            self._may_download = True
         with self._guard:
             pending = self._pending.get(rid)
         try:
@@ -1059,6 +1101,11 @@ class ModelHost:
         pending.mark(done=True)
 
     def _event(self, rid: Any, message: dict[str, Any]) -> None:
+        cache = message.get("cache")
+        if message.get("event") == "downloading" and isinstance(cache, str) and cache:
+            # Sent before the host starts the download's process, which
+            # opens its first partial file after its imports.
+            self._download_caches = self._download_caches | {cache}
         with self._guard:
             pending = self._pending.get(rid) if isinstance(rid, int) else None
         if pending is not None:
@@ -1114,6 +1161,208 @@ class ModelHost:
             self.kill()
         else:
             self._finish()
+
+
+#: How long the end of a host's group waits for its processes to be stopped
+#: before it reads their files (as the host's own ``STOPPED_WAIT_S``), and
+#: then for its killed processes to be gone.
+GROUP_STOPPED_WAIT_S = 0.5
+GROUP_GONE_WAIT_S = 2.0
+#: Where Linux says which processes there are, and what each has open.
+_PROC = Path("/proc")
+#: A file that the end of a host's group writes its steps to, when set: the
+#: way it was called, the processes it saw and their states, each file it
+#: read and whether it took it, each removal and its result.
+_GROUP_END_TRACE = os.environ.get("WFPY_GROUP_END_TRACE", "")
+
+
+def _trace(text: str) -> None:
+    """A line of the group end's trace (``WFPY_GROUP_END_TRACE``)."""
+    try:
+        with open(_GROUP_END_TRACE, "a", encoding="utf-8") as trace:
+            trace.write(f"{time.time():.6f} pid {os.getpid()} {text}\n")
+    except OSError:
+        pass
+
+
+def _callers(skip: int, depth: int) -> list[str]:
+    """The names of the functions that called, nearest first."""
+    names: list[str] = []
+    frame: Any = sys._getframe(skip)
+    while frame is not None and len(names) < depth:
+        names.append(f"{frame.f_code.co_name}:{frame.f_lineno}")
+        frame = frame.f_back
+    return names
+
+
+def _kill(group: int) -> None:
+    """SIGKILL to process group ``group`` and to its leader."""
+    for send in (os.killpg, os.kill):
+        try:
+            send(group, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _end_group(group: int, host: str, caches: Collection[str]) -> None:
+    """Kill process group ``group``, a host's, and remove the partial files
+    (``*.incomplete``) of the downloads in it. The Hugging Face hub gives each
+    file in progress a partial file of its own and never takes one up again,
+    and a download killed with the group cannot remove its own: on Linux the
+    group is stopped first, so that no process of it opens a file between the
+    read and the kill, then its processes' open partial files are read from
+    ``/proc``, the group is killed, and the files are removed: those in one
+    of ``caches`` (the Hugging Face caches the host named for its
+    downloads) whose path names the file the process holds (``_open_partials``,
+    ``_unlink_partial``). The killed processes are waited for,
+    ``GROUP_GONE_WAIT_S`` at most. Elsewhere, and where ``/proc`` cannot be
+    read, the group is killed and nothing removed. Called only while the
+    host, the group's leader, is not reaped: its process id and its group's
+    are no other's."""
+    members: list[int] = []
+    partials: list[tuple[str, int, int]] = []
+    roots = _real_folders(caches)
+    try:
+        if (_PROC / "self" / "fd").is_dir():
+            try:
+                os.killpg(group, signal.SIGSTOP)
+            except OSError as exc:
+                if _GROUP_END_TRACE:
+                    _trace(f"host {host}: group {group}: no stop ({exc})")
+            else:
+                members = _group_members(group)
+                deadline = time.monotonic() + GROUP_STOPPED_WAIT_S
+                for pid in members:
+                    _wait_stopped(pid, deadline)
+                if _GROUP_END_TRACE:
+                    states = ", ".join(f"{pid} {_state(pid).decode() or 'gone'}" for pid in members)
+                    _trace(f"host {host}: group {group}: members {states}; caches {roots}")
+                for pid in members:
+                    partials += _open_partials(pid, roots)
+    finally:
+        # Whatever came of the read: a group left stopped would hold its
+        # files, and its host, for good.
+        _kill(group)
+    for path, device, inode in partials:
+        result = _unlink_partial(path, device, inode)
+        if _GROUP_END_TRACE:
+            _trace(f"host {host}: group {group}: unlink {path}: {result}")
+    deadline = time.monotonic() + GROUP_GONE_WAIT_S
+    left = [pid for pid in members if pid != group]
+    while left and time.monotonic() < deadline:
+        time.sleep(0.01)
+        left = [pid for pid in left if _state(pid) not in (b"", b"Z", b"X")]
+    if left:  # pragma: no cover - a kill the kernel has not carried out
+        logger.warning(
+            "model host %s: process(es) %s of its group still run %g s after a kill",
+            host,
+            ", ".join(map(str, left)),
+            GROUP_GONE_WAIT_S,
+        )
+
+
+def _group_members(group: int) -> list[int]:
+    """The processes of process group ``group``, as ``/proc`` lists them."""
+    found = []
+    for entry in _PROC.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_bytes().rpartition(b")")[2].split()
+        except OSError:
+            continue
+        # After the name: the state, the parent, the process group.
+        if len(fields) > 2 and fields[2] == str(group).encode():
+            found.append(int(entry.name))
+    return found
+
+
+def _state(pid: int) -> bytes:
+    """Process ``pid``'s state letter (``T`` stopped, ``Z`` dead and not
+    reaped); empty when it is gone."""
+    try:
+        fields = (_PROC / str(pid) / "stat").read_bytes().rpartition(b")")[2].split()
+    except OSError:
+        return b""
+    return fields[0] if fields else b""
+
+
+def _wait_stopped(pid: int, deadline: float) -> None:
+    """Wait until process ``pid`` is stopped or gone, ``deadline`` at most: a
+    SIGSTOP stops a process when it next leaves the kernel, not when
+    ``killpg`` returns, and a file it opens before then is one to remove."""
+    while _state(pid) not in (b"", b"T", b"t", b"Z", b"X") and time.monotonic() < deadline:
+        time.sleep(0.001)
+
+
+def _real_folders(folders: Collection[str]) -> list[str]:
+    """``folders``, each with its links resolved: absolute ones only."""
+    return sorted({os.path.realpath(f) for f in folders if os.path.isabs(f)})
+
+
+def _is_under(path: str, roots: list[str]) -> bool:
+    """Whether ``path``, its links resolved, is in one of ``roots``."""
+    real = os.path.realpath(path)
+    for root in roots:
+        try:
+            if os.path.commonpath([real, root]) == root and real != root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _open_partials(pid: int, roots: list[str]) -> list[tuple[str, int, int]]:
+    """The partial files of the Hugging Face hub (``*.incomplete``) that
+    process ``pid`` has open in one of ``roots``, each with the device and
+    the inode of the file the process holds, read while it is stopped: the
+    removal takes a path only while it names that file (``_unlink_partial``).
+    ``/proc`` gives the path in the process's mount namespace, which in a
+    sandbox can name another file in wfpy's."""
+    found = []
+    fds = _PROC / str(pid) / "fd"
+    try:
+        names = os.listdir(fds)
+    except OSError as exc:
+        if _GROUP_END_TRACE:
+            _trace(f"process {pid}: no descriptors read ({exc})")
+        return []
+    for name in names:
+        try:
+            target = os.readlink(fds / name)
+        except OSError:
+            continue
+        if not (target.endswith(".incomplete") and os.path.isabs(target)):
+            continue
+        why = "taken"
+        if not _is_under(target, roots):
+            why = "outside the host's caches"
+        else:
+            try:
+                held = os.stat(fds / name)
+            except OSError as exc:
+                why = f"not read ({exc.strerror})"
+            else:
+                found.append((target, held.st_dev, held.st_ino))
+        if _GROUP_END_TRACE:
+            _trace(f"process {pid}: fd {name} {target}: {why}")
+    return found
+
+
+def _unlink_partial(path: str, device: int, inode: int) -> str:
+    """Remove ``path`` if it is still file ``inode`` of ``device``; what came
+    of it, for the trace."""
+    try:
+        now = os.stat(path, follow_symlinks=False)
+    except OSError as exc:
+        return f"left: {exc.strerror}"
+    if (now.st_dev, now.st_ino) != (device, inode):
+        return "left: the path names another file now"
+    try:
+        os.unlink(path)
+    except OSError as exc:
+        return f"failed: {exc.strerror}"
+    return "removed"
 
 
 class HostRegistry:

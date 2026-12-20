@@ -21,19 +21,31 @@ What it does, and prints, with every local path replaced by a name:
 5. a Ctrl-C in the middle of a generation;
 6. a cancel at a step, then a generation on the model it left loaded;
 7. a host killed in the middle of a step;
-8. with ``--pull-cache``, a run that may download into that empty folder:
-   stopped by a Ctrl-C in its download, then listed, then pulled to its
-   end, then listed;
+8. with ``--pull-cache``, a run that may download into that folder, which
+   holds no weights of the model (an empty one, or one of a download that
+   was stopped):
+   stopped by a Ctrl-C in its download; a pull whose host is stopped,
+   interrupted twice; a run whose host is killed alone in its download;
+   each followed by the partial files and download processes left; then
+   listed, pulled to its end, and listed;
 9. with ``--memory-cases``, which take most of a GPU of 32 GB: a generation
    out of memory and the one after it, a generation that waited for the
    model while another ran out of memory with it, and the memory budget
-   with ``memory_mb`` and with ``headroom_mb``, beside nvidia-smi's figures.
+   with ``memory_mb`` and with ``headroom_mb``, beside nvidia-smi's figures;
+10. with ``--over-budget``, a host of ``memory_mb = 20000`` that generates
+   at 2048 by 2048, then at 512 by 512, then at 1024 by 1024: the run's
+   line for the generation past the budget, and none for the two after it,
+   since the host gave PyTorch's cache back; nvidia-smi after each.
+
+``--only download`` or ``--only over-budget`` runs that part alone (after
+the drift check of 1).
 
 Run it::
 
     python tests/manual/check_real_model.py --python <interpreter of the host> \\
         --device cuda --gpu-index <the GPU as nvidia-smi numbers it> \\
-        --work <an empty folder> [--pull-cache <an empty folder>] [--memory-cases]
+        --work <an empty folder> [--pull-cache <a folder>] [--memory-cases] \\
+        [--over-budget] [--only download|over-budget]
 
 The host's interpreter needs PyTorch and ``diffusers transformers accelerate
 safetensors Pillow``; this one needs wfpy. ``segmind/Segmind-Vega`` at
@@ -870,10 +882,111 @@ def _blob_bytes(cache: Path) -> int:
     return total
 
 
+def _children(pid: int) -> list[int]:
+    found: list[int] = []
+    for task in Path(f"/proc/{pid}/task").glob("*"):
+        try:
+            found += [int(p) for p in (task / "children").read_text().split()]
+        except OSError:
+            pass
+    return found
+
+
+def _running(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rpartition(")")[2].split()[0] not in ("Z", "X")
+
+
+def _left(cache: Path, pids: list[int]) -> str:
+    """The partial files in ``cache``, and which of ``pids`` still run."""
+    pieces = [p.name for p in cache.rglob("*.incomplete")]
+    running = [pid for pid in pids if _running(pid)]
+    return f"{len(pieces)} partial files (.incomplete), {len(running)} of its processes running"
+
+
+def _download_started(proc: subprocess.Popen[str], seconds: float = 300) -> tuple[int, list[int]]:
+    """Once ``proc``, a wfpy, has said how far its download is: its host,
+    and the host's download process."""
+    assert proc.stdout is not None
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        if "so far" in line:
+            (host,) = _children(proc.pid)
+            return host, _children(host)
+    raise SystemExit("the download never said how far it was")
+
+
+def _spawn(args: list[str], root: Path, env: dict[str, str]) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        args,
+        cwd=str(root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+
+PULL_SCRIPT = r"""
+import signal, sys
+signal.signal(signal.SIGINT, signal.default_int_handler)
+sys.argv = ["wfpy", "models", "pull", "vega"]
+from wfpy.cli import main
+main()
+"""
+
+
+def check_download_ends(root: Path, source: Path, cache: Path, work: Path) -> None:
+    """A pull whose host is stopped, interrupted twice; a run whose host is
+    killed alone during its download."""
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    env.pop("HF_TOKEN", None)
+    script = root / "pull.py"
+    script.write_text(PULL_SCRIPT)
+    proc = _spawn([sys.executable, str(script)], root, env)
+    host, download = _download_started(proc)
+    os.kill(host, signal.SIGSTOP)
+    before = _left(cache, download)
+    proc.send_signal(signal.SIGINT)
+    time.sleep(1)
+    sent = time.monotonic()
+    proc.send_signal(signal.SIGINT)
+    _out, err = proc.communicate(timeout=120)
+    took = time.monotonic() - sent
+    say(
+        f"a pull, its host stopped, two Ctrl-C: before them {before}; exit status "
+        f"{proc.returncode} {took:.2f} s after the second; then {_left(cache, [host, *download])}"
+    )
+    for line in lines(err, "interrupted"):
+        say(f"  {line.strip()}")
+
+    run_args = [sys.executable, str(root / "download_run.py"), str(work / "out"), str(source)]
+    proc = _spawn(run_args, root, env)
+    host, download = _download_started(proc)
+    before = _left(cache, download)
+    killed = time.monotonic()
+    os.kill(host, signal.SIGKILL)
+    out, err = proc.communicate(timeout=120)
+    took = time.monotonic() - killed
+    say(
+        f"a run, its host killed alone in the download: before it {before}; exit status "
+        f"{proc.returncode} {took:.2f} s later; then {_left(cache, [host, *download])}"
+    )
+    for line in lines(err, "ModelHostDied", "died", "exited")[-2:]:
+        say(f"  {line.strip()[:300]}")
+
+
 def check_download(python: str, device: str, work: Path, cache: Path) -> None:
-    say("\n## 8. A run's download into an empty cache, stopped, listed, pulled, listed")
-    if any(cache.iterdir()):
-        raise SystemExit("--pull-cache must be an empty folder")
+    say("\n## 8. A run's download into a cache without the model, stopped, listed, pulled")
+    if any(p.suffix == ".safetensors" for p in cache.rglob("*") if "snapshots" in p.parts):
+        raise SystemExit("--pull-cache must not hold the model's weights")
     root = work / "pull-project"
     # The one host that may reach the hub: its own cache, online.
     source = project(root, python, device, {"HF_HOME": str(cache), "HF_HUB_OFFLINE": "0"})
@@ -912,6 +1025,7 @@ def check_download(python: str, device: str, work: Path, cache: Path) -> None:
         f"Ctrl-C: exit status {proc.returncode} {after:.2f} s later; when it ended: "
         f"{len(whole)} whole weight files, {len(pieces)} partial files (.incomplete)"
     )
+    check_download_ends(root, source, cache, work)
     for args in (["models", "list", "--check"], ["models", "pull", "vega"]):
         started = time.monotonic()
         done = wfpy_cli(args, root, env)
@@ -1009,6 +1123,72 @@ def check_memory(work: Path, python: str, device: str, gpu: GpuMemory) -> None:
             host.close()
 
 
+OVER_BUDGET_SCRIPT = r"""
+import sys
+import subprocess
+from wfpy import File, Port, agent, connect, run, workflow
+from wfpy._model_host_client import REGISTRY
+
+
+def flow_of(side):
+    @agent(prompt="a lighthouse on a rocky coast at dusk, watercolor", transport="local",
+           model="vega", options={"steps": 4, "size": f"{side}x{side}"})
+    class Still:
+        class Ports:
+            Image = Port[File](direction="out", ext=".png")
+
+    @workflow(outputs={"Image": File})
+    def flow():
+        s = Still()
+        connect(s.Image, "Image")
+
+    return flow
+
+
+def used(index):
+    done = subprocess.run(
+        ["nvidia-smi", f"--id={index}", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, timeout=30,
+    )
+    return done.stdout.strip() or "unknown"
+
+
+# One host for the three runs: the model loads once, at 2048 by 2048.
+REGISTRY.run_started()
+try:
+    for side in (2048, 512, 1024):
+        print(f"== {side}x{side}", flush=True)
+        run(flow_of(side), out_dir=sys.argv[1], run_id=f"over-{side}", source_path=sys.argv[2])
+        print(f"== nvidia-smi after {side}x{side}: {used(sys.argv[3])} MiB used", flush=True)
+finally:
+    REGISTRY.run_finished()
+"""
+
+
+def check_over_budget(work: Path, python: str, device: str, gpu: GpuMemory) -> None:
+    say("\n## 10. A generation past memory_mb")
+    root = work / "over-project"
+    source = project(root, python, device, {"HF_HUB_OFFLINE": "1"})
+    toml = root / ".wfpy" / "connectors.toml"
+    toml.write_text(toml.read_text().replace("[hosts.gpu]\n", "[hosts.gpu]\nmemory_mb = 20000\n"))
+    script = root / "over_run.py"
+    script.write_text(OVER_BUDGET_SCRIPT)
+    with gpu.sampled():
+        done = subprocess.run(
+            [sys.executable, str(script), str(work / "over-out"), str(source), str(gpu.index)],
+            cwd=str(root),
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+            capture_output=True,
+            text=True,
+            timeout=3600,
+        )
+    for line in lines(done.stdout, "memory budget", "== ", "loaded"):
+        say(line.strip())
+    say(f"exit status {done.returncode}; nvidia-smi: at most {gpu.peak:,} MiB used during the run")
+    if done.returncode:
+        say(done.stderr[-3000:])
+
+
 def main() -> int:
     if sys.argv[1:] == ["--drift"]:
         return 1 if drift() else 0
@@ -1017,10 +1197,16 @@ def main() -> int:
     parser.add_argument("--device", default="cuda", help="the host's device")
     parser.add_argument("--gpu-index", type=int, default=None, help="the GPU, for nvidia-smi")
     parser.add_argument("--work", required=True, type=Path, help="an empty folder")
-    parser.add_argument("--pull-cache", type=Path, default=None, help="an empty folder")
+    parser.add_argument(
+        "--pull-cache", type=Path, default=None, help="a folder without the model's weights"
+    )
     parser.add_argument(
         "--memory-cases", action="store_true", help="out of memory and the budget (32 GB)"
     )
+    parser.add_argument(
+        "--over-budget", action="store_true", help="a generation past memory_mb = 20000"
+    )
+    parser.add_argument("--only", choices=["download", "over-budget"], default=None)
     parser.add_argument("--steps", type=int, default=25)
     parser.add_argument("--size", default="1024x1024")
     args = parser.parse_args()
@@ -1033,7 +1219,7 @@ def main() -> int:
     if os.environ.get("HF_HOME"):
         SCRUB.add(os.environ["HF_HOME"], "<HF_HOME>")
     if args.pull_cache is not None:
-        SCRUB.add(args.pull_cache.resolve(), "<empty cache>")
+        SCRUB.add(args.pull_cache.resolve(), "<pull cache>")
     gpu = GpuMemory(args.gpu_index)
     say(f"GPU memory used before: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
 
@@ -1051,9 +1237,15 @@ def main() -> int:
 
     # The user's connectors file is not read: the tables are the project's.
     os.environ["XDG_CONFIG_HOME"] = str(work / "config")
-    if args.pull_cache is not None:
+    if args.pull_cache is not None and args.only in (None, "download"):
         args.pull_cache.mkdir(parents=True, exist_ok=True)
         check_download(args.python, args.device, work, args.pull_cache.resolve())
+    if args.only == "over-budget" or (args.only is None and args.over_budget):
+        check_over_budget(work, args.python, args.device, gpu)
+    if args.only is not None:
+        time.sleep(1)
+        say(f"\nGPU memory used after: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
+        return 0
 
     source = project(work / "project", args.python, args.device, {})
     say("\n## 2. wfpy models list --check")

@@ -826,7 +826,7 @@ it can read a `cancel` while a generation or a download runs.
 | --- | --- | --- |
 | `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ..., "threads": ..., "memoryMb": ..., "headroomMb": ...}` | checks the protocol version and records the device, the number of slots, PyTorch's CPU threads and the memory budget (see The pool in the host) | `python`, `pid`, `protocol`, `executable` |
 | `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` first, when it loads or waits for another request's load of the key; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys | `loadMs` (0 if it was already loaded), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes` |
-| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}}` | waits for the model's lock and a slot on the device; generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs`, `steps`; `pipeline` and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it |
+| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}}` | waits for the model's lock and a slot on the device; generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs`, `steps`; `pipeline` and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `freeMb` for the headroom, `device`, `message`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
 | `{"op": "release", "key": ...}` | drops the model and empties the device's cache | `ok` |
 | `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ...}` | says whether the model is in the cache, after a download when `download` is true (see Downloads); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`; `cache` |
@@ -835,7 +835,8 @@ The host answers every request at once, with its reply or with an event, so
 that wfpy can tell a host that works from one that does not answer. A `load`
 that loads sends `loading` first, and a `pull` sends `checking`. A download,
 in a load or a pull, sends `downloading` when it starts (with the model, the
-revision and the cache), then every second with `bytes` and `seconds` so far,
+revision and the cache, the only folder in which wfpy's end of the host's
+group removes partial files), then every second with `bytes` and `seconds` so far,
 and `downloaded` at its end. A `generate` sends events before its reply,
 each with the request's `id`:
 
@@ -1092,8 +1093,9 @@ third model of Vega with "0 MB are left", and a host with `headroom_mb =
 (`max_concurrent` above 1) can make a model's figure larger than its own,
 since the peak PyTorch reports is the process's: the figure is approximate
 there, and errs toward a refusal. The figures are PyTorch's allocated
-memory; nvidia-smi shows about 400 MiB more for the host, its CUDA context
-and PyTorch's cache.
+memory. nvidia-smi shows more for the host: the cache PyTorch keeps, which
+after a large generation is gigabytes until it is given back, and the CUDA
+context of the host's process, 400 to 612 MiB on the GV100.
 
 A load that does not fit is refused with `no-memory`, with the figures used.
 For example (the weights of 'cogvideox' are illustrative; Vega's are
@@ -1118,9 +1120,47 @@ The three load, and the host then holds 20,318 MiB by nvidia-smi: more than
 budget keeps room for the largest generation known, and the bfloat16 model's
 first added 6,017 MB, where the largest known had added 3,244 (see What
 1.5.0 does not do). For the same reason, a generation larger than a loaded
-model's earlier ones takes the host past `memory_mb` with no message: in the
-second round of the review, a model first used at 512 by 512 and then at
-2048 by 2048 took a host of `memory_mb = 20000` to 26,928 MiB.
+model's earlier ones can take the host past its budget: in the second round
+of the review, a model first used at 512 by 512 and then at 2048 by 2048
+took a host of `memory_mb = 20000` to 26,928 MiB.
+
+Such a generation is said once it has run. After each generation on CUDA
+the host compares the memory PyTorch in it held of the device at the
+generation's peak (`torch.cuda.max_memory_reserved`, the loaded models'
+weights and PyTorch's cache included; nvidia-smi shows the CUDA context of
+the host's process on top, 400 to 612 MiB on the GV100) with
+`memory_mb`, or, without it, the device's memory left free at that peak with
+`headroom_mb`; the free memory is read after the peak. It is the memory
+held, not the memory allocated (which the load's figures are): at 2048 by
+2048, Vega's generation allocated 15,633 MB at its peak and held 26,548 MB.
+PyTorch keeps that cache until it is given back, and a later generation's
+peak would start from it: once the files of a generation past the budget
+are written, the host gives the cache back (a collection, then
+`torch.cuda.empty_cache`), so that a later generation is said only if its
+own peak goes past the budget. A generation past it still gives its files,
+and its reply carries `overBudget`: the setting, the limit, the peak held
+and allocated, by how much, what the host holds once the cache is given
+back, and a message with those figures. The run says it in one line, with the host, the setting
+and the file that set it:
+
+```
+[wfpy][agent] still: the generation with model 'vega' took host 'gpu' past
+its memory budget (memory_mb, set in <work>/.wfpy/connectors.toml): host
+'gpu' (cuda:0) went past memory_mb = 20,000 by <N> MB: PyTorch in the host
+held <M> MB of the device at this generation's peak (<A> MB of it
+allocated), the loaded models' weights included; it gave PyTorch's cache
+back after the generation, and holds <H> MB of the device now. It
+generated; a larger generation, or another model loaded beside it, may run
+out of the device's memory
+```
+
+The generation is not refused beforehand: the host knows a generation's
+size once it has run, and an estimate from the pixels would be a guess that
+the model, its dtype and its options each move. An exact check before a
+generation is possible only for a shape the host has seen: the peak a model
+reached at a size, a count of images and its options, kept by the host,
+would let it refuse a second generation of that shape that would not fit
+(see What 1.5.0 does not do).
 
 A generation that runs out of memory anyway fails with `out-of-memory`,
 which names the other loaded models the same way, and the model is released
@@ -1352,7 +1392,14 @@ name of its own and never takes one up again, so a partial file left behind
 stays in the cache for good, up to the size of the file. The host removes
 those of a download it ends: it stops the download's process (`SIGSTOP`),
 waits until it is stopped, reads which files it has open (`/proc/<pid>/fd`,
-on Linux), kills it, and removes them. It ends its downloads so on a cancel,
+on Linux), removes them, and kills it. The files go before the kill, while
+the download is stopped: a host killed between its kill of the download and
+the removal would take the paths with it, and a dead process has no files
+to read. A file is removed only if it is in the Hugging Face cache of the
+download, and only if its path still names the file the process holds (the
+same device and inode as the descriptor's): the process can hold open a
+link to any file, and in a sandbox with a mount namespace of its own, the
+path `/proc` gives can name another file. It ends its downloads so on a cancel,
 past `load_timeout_s`, and when it ends itself by the end of its stdin or its
 parent gone, before it exits, within 3 s in all (`DOWNLOAD_END_S`): a run
 that a Ctrl-C ends closes its host right after the cancel, which it does not
@@ -1368,21 +1415,35 @@ asks first (`prctl(PR_SET_PDEATHSIG, SIGCONT)`) to be continued when the
 host's thread that started it ends, which is the host's end, since that
 thread waits for the download and ends it before it returns; it then names
 itself `wfpy-download`, and the host stops only a download of that name, so
-that none is stopped before it asked. A partial
-file, a name that ends in `.incomplete`, can still be left by a download
-killed with its host's process group, which wfpy does on a second Ctrl-C, to
-a host that does not stop within `cancel_grace_s`, to one that does not exit
-within the 10 s a close gives it, and to the group of a host that died, once
-it has read the host's last lines of stderr, which it waits for up to 2 s,
-or at once when the host died while wfpy closed it (a
-wfpy killed outright kills nothing: its host reads the end of its stdin and
-ends its downloads); a host killed alone during a run's download of the
-stand-ins left no partial file in 5 runs of 5. It can also be left on a
-system without `/proc`, by a kill in the moment after the hub has written
-a whole file and closed it, before it renames it, and by a download that a
-call blocked in the kernel for more than `STOPPED_WAIT_S` (0.5 s; a slow
-or network file system) keeps from stopping: the host reads its files when
-the wait ends, and a file it opens after that read is not removed. The size
+that none is stopped before it asked. wfpy kills a host with its process group, which holds the host's
+download: on a Ctrl-C while a download is being stopped, to a host that
+does not stop within `cancel_grace_s`, to one that does not exit within the
+10 s a close gives it, and to the group of a host that died, once it has
+read the host's last lines of stderr, which it waits for up to 2 s, or at
+once when the host died while wfpy closed it. A download killed so cannot
+remove its partial file. On Linux, wfpy does for the group what the host
+does for its download: it stops the group (`SIGSTOP` to the group), waits
+until each of its processes is stopped (`GROUP_STOPPED_WAIT_S`, 0.5 s),
+reads which partial files they have open, kills the group, removes those
+files, and waits for the killed processes to be gone (`GROUP_GONE_WAIT_S`,
+2 s, after which it logs a warning naming them). It removes a file only in
+a cache the host named for a download (the `cache` of its `downloading`
+event, kept for each host), and only while its path names the file the
+process held when it was stopped (the same device and inode): a process of
+the group can hold open a link to a user's file whose name ends in
+`.incomplete`, which the first version removed. `WFPY_GROUP_END_TRACE`
+names a file that the end of a group writes its steps to: the way it was
+called, the processes and their states, each file read and whether it was
+taken, each removal and its result. It reads the group only
+for a host it has sent a request that may download; the read costs tens of
+milliseconds. A wfpy killed outright kills nothing: its host reads the end
+of its stdin and ends its downloads. A partial file can still be left on a
+system without `/proc`, by a kill in the moment after the hub has written a
+whole file and closed it, before it renames it, and by a download that a
+call blocked in the kernel for more than `STOPPED_WAIT_S` or
+`GROUP_STOPPED_WAIT_S` (0.5 s; a slow or network file system) keeps from
+stopping: its files are read when the wait ends, and a file it opens after
+that read is not removed. The size
 a download reports counts a file that the hub has moved to its shared store
 (a link in the repository's `blobs`) as the file it links to.
 
@@ -1662,11 +1723,20 @@ transport.
   of the project's own code, which a run executes anyway; a project not
   trusted is not run.
 - **No download unless allowed** (see Downloads), and a workspace's file
-  cannot allow one, nor a user's file inside the project. Where the home
-  folder is itself the checkout (a container, a CI job) and the project has
-  no `.wfpy`, wfpy cannot tell the user's file from the project's: the
-  user's `~/.config/wfpy/connectors.toml` is then a file of the checkout,
-  and its `download = true` counts.
+  cannot allow one, nor a user's file inside the project: the run's project
+  root (the first folder up with a `pyproject.toml` or a `.git`), whether or
+  not it has a `.wfpy` folder, links resolved. Two cases are left. A user
+  whose home folder is itself the project root of the run (a container, a
+  CI job) is refused, since `~/.config/wfpy/connectors.toml` is then a file
+  of the project, and told the two other ways: `wfpy run
+  --allow-model-download` for one run, or `wfpy models pull` first (or a
+  `XDG_CONFIG_HOME` outside the project). And a run from a subfolder that
+  is a project of its own (its own `pyproject.toml`) inside a checkout that
+  is the home folder is not seen: its project root is the subfolder, the
+  user's file is outside it, and its `download = true` counts. wfpy does
+  not look further up for a `.git` around the project root: a project
+  inside the home folder's own repository (a home folder kept in git) would
+  then refuse every user's file.
 - **No writes outside the paths of a request** (see The protocol).
 - **What a model makes is not checked.** A local model has no moderation of its
   own, and wfpy adds none. An image validator can check the output.
@@ -2177,7 +2247,7 @@ CI unless the row says otherwise.
 | 2 | The diffusers image engine (text to image, image to image, inpainting), with its dtype, offloads, VAE tiling, threads and memory budget; the download rule, a download in a process of the host's and its bound; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks; `tests/manual/check_real_model.py` | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; the engine's own logic against stub pipelines (`tests/model_host_stubs`: a small `diffusers`, `torch` and hub on the host's path, which the script's `--drift` holds to the real libraries); a Ctrl-C, a limit, a killed host and a killed wfpy during a download, and a plain run's Ctrl-C, whose host ends the download before it exits; a pipeline that raised released, and the memory given back; a refusal before the first step that keeps the model, and a generation whose model another's error released, loaded again; each model's memory figures; a reference's orientation, depth and the modes refused; a size that is not a multiple of the pipeline's factor, and a strength that leaves no step; a download its host stopped when the host died; which file may allow a download; what `list --check` says and its status; `test_dependency_docs.py` | the export |
 | 3 | The export and rewrite of `options`, rewrite's normalization at any depth, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the sidecar feature's content; `test_static_plan.py` | nothing |
 | 4 | `http-media` for images: the dialects, generations and edits, retries, fetching a URL, the usage | a loopback `http.server` stub per dialect; the retry and no-retry codes; the key withheld from another origin; a format mismatch. Needs `httpx`: runs in CI's `test-agent` job | video |
-| 5 | Local video: the video branch of the diffusers engine, MP4 and GIF writing, the `video` extra (the offloads and the VAE's tiling act from pull request 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
+| 5 | Local video: the video branch of the diffusers engine, MP4 and GIF writing, the `video` extra (the offloads and the VAE's tiling act from pull request 2); the size check's factor (`_size_factor`) read from a video pipeline, which names it `vae_scale_factor_spatial` and its processor `video_processor`, and whose transformer can give `patch_size` as a tuple (Wan's is (1, 2, 2)): read against diffusers 0.43.0, the factor that pull request 2 computes would come out 1 for Wan and 2 for HunyuanVideo (whose `patch_size` is the int 2), where both need 16 (the spatial factor of 8 times the spatial patch of 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
 | 6 (droppable) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
 | 7 | The example, the skill section and its tests, the README section, the CHANGELOG, the version 1.5.0 | `test_examples.py` with the `png` mode; `test_shipped_skill_claims.py`; `test_version.py` | nothing |
 
@@ -2201,7 +2271,7 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
 | limit | what would lift it |
 | --- | --- |
 | No eviction: a load that does not fit is refused | evicting the least recently used idle model, using the figures recorded for each model |
-| The memory budget is checked when a model loads: a generation is never refused for memory, and with `memory_mb`, the generation of a model being loaded is counted as the largest known, so its first, or one larger than its earlier ones, can take the host past `memory_mb` with no message. Its figures are PyTorch's allocated memory (nvidia-smi shows about 400 MiB more), approximate for a generation that overlaps another | a figure of each model's generation kept from an earlier run or given in its table, and a check before each generation of its size against the figures |
+| The memory budget is checked when a model loads: a generation is never refused for memory, and with `memory_mb`, the generation of a model being loaded is counted as the largest known, so its first, or one larger than its earlier ones, can take the host past its budget, which is said once the generation has run (`overBudget`, and a line of the run), and the host then gives PyTorch's cache back. The load's figures are PyTorch's allocated memory, a generation's its reserved memory (nvidia-smi shows the CUDA context on top, 400 to 612 MiB on the GV100, and, for the load's, the cache), approximate for a generation that overlaps another; without `memory_mb` the free memory is read after the generation's peak | the peak each model reached at each shape (size, count, options) kept by the host, and a refusal before a generation of a shape it has seen that would not fit; a figure of each model's generation kept from an earlier run or given in its table |
 | A generation whose model is released under it more than two times (each by another generation's error) fails | nothing: a model that fails each time is not worth a third load for one generation |
 | A partial file can be left by a download blocked in the kernel for more than `STOPPED_WAIT_S` (a slow or network file system), which opens a file after the host has read its files; and off Linux, by a host that dies between the stop of a download and its kill, which leaves the download stopped | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
 | Where the home folder is itself the checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and its `download = true` counts | nothing wfpy can see: such a project is trusted as the user |

@@ -866,7 +866,7 @@ class DiffusersEngine(Engine):
             stdout=subprocess.PIPE,
             env=env,
         )
-        download = _Download(proc)
+        download = _Download(proc, cache)
         out = b""
         try:
             assert proc.stdin is not None and proc.stdout is not None
@@ -1120,9 +1120,11 @@ class DiffusersEngine(Engine):
             # traceback holds the call's frames and the tensors in them, is
             # gone when the host releases the model.
             raise failed
+        past: dict[str, Any] | None = None
         if cuda:
             added = max(0, int(torch.cuda.max_memory_allocated(model.device)) - before) // _MIB
             model.call_mb = max(model.call_mb or 0, added)
+            past = _past_the_budget(model.host, torch, model.device)
         made = list(getattr(result, "images", None) or [])
         if len(made) != len(outputs):
             raise HostError(
@@ -1144,6 +1146,20 @@ class DiffusersEngine(Engine):
             # This generation's: the model's weights on the device, and what
             # the generation added to them.
             reply["peakMb"] = model.device_weights_mb + added
+        if past is not None:
+            # PyTorch keeps what it reserved until it is given back, and each
+            # later generation's peak would start from it: given back now,
+            # with the outputs written, a later generation is said only if
+            # its own peak goes past the budget.
+            del result, made
+            _free_memory(torch, model.device)
+            after = int(torch.cuda.memory_reserved(model.device)) // _MIB
+            past["heldAfterMb"] = after
+            past["message"] += (
+                f"; it gave PyTorch's cache back after the generation, and holds {after:,} MB "
+                "of the device now"
+            )
+            reply["overBudget"] = past
         return reply
 
     def release(self, model: Any) -> None:
@@ -1305,31 +1321,50 @@ def _blob_bytes(folder: str) -> int:
     return total
 
 
-def _partials(pid: int) -> list[str]:
-    """The partial files (``*.incomplete``) that process ``pid`` has open,
-    where ``/proc`` says: those of a download in progress. huggingface_hub
-    2.8 gives each a name of its own and removes it if the download raises,
-    but never takes one up again, so a download that is killed must remove
-    its own."""
+def _partials(pid: int, cache: str) -> list[tuple[str, int, int]]:
+    """The partial files (``*.incomplete``) that process ``pid`` has open in
+    the Hugging Face cache ``cache``, where ``/proc`` says: those of a
+    download in progress, each with the device and the inode of the file
+    the process holds. huggingface_hub 2.8 gives each a name of its own and
+    removes it if the download raises, but never takes one up again, so a
+    download that is killed must remove its own. A file outside the cache
+    is none of the download's (the process can hold open a link to any
+    file), and ``_remove`` takes a path only while it names the file the
+    process holds: in a sandbox with a mount namespace of its own, the path
+    ``/proc`` gives can name another file in the host's. Read while the
+    process is stopped."""
     found = []
+    root = os.path.realpath(cache) if os.path.isabs(cache) else ""
     try:
         names = os.listdir(f"/proc/{pid}/fd")
     except OSError:
         return []
     for name in names:
+        fd = f"/proc/{pid}/fd/{name}"
         try:
-            target = os.readlink(f"/proc/{pid}/fd/{name}")
+            target = os.readlink(fd)
         except OSError:
             continue
-        if target.endswith(".incomplete") and os.path.isabs(target):
-            found.append(target)
+        if not (target.endswith(".incomplete") and os.path.isabs(target) and root):
+            continue
+        real = os.path.realpath(target)
+        if real == root or os.path.commonpath([real, root]) != root:
+            continue
+        try:
+            held = os.stat(fd)
+        except OSError:
+            continue
+        found.append((target, held.st_dev, held.st_ino))
     return found
 
 
-def _remove(paths: list[str]) -> None:
-    for path in paths:
+def _remove(partials: list[tuple[str, int, int]]) -> None:
+    """Remove each partial file whose path still names the file read."""
+    for path, device, inode in partials:
         try:
-            os.unlink(path)
+            now = os.stat(path, follow_symlinks=False)
+            if (now.st_dev, now.st_ino) == (device, inode):
+                os.unlink(path)
         except OSError:
             pass
 
@@ -1561,6 +1596,66 @@ def _check_memory(host: Host, torch: Any, device: str, name: str, weights_mb: in
             f"weights, and {have}. Loaded: {_loaded_listing(loaded)}. Name another host for "
             f"'{name}' in [models.{name}] host =, or give the host more memory.",
         )
+
+
+def _past_the_budget(host: Host, torch: Any, device: str) -> dict[str, Any] | None:
+    """Whether the generation that has just ended took the host past its
+    budget, which ``_check_memory`` holds a load to and no generation is
+    refused for (its size is known once it has run): the figures, and a
+    message that says them, or None. The measure is the memory PyTorch in the
+    host held of ``device`` at the generation's peak (reserved: what the
+    device gave PyTorch, its cache and the loaded models' weights included),
+    not what it had allocated in it: at 2048 by 2048, Vega's generation
+    allocated 15,633 MB at its peak and held 26,548. It leaves out the CUDA
+    context of the host's process, which nvidia-smi shows on top (400 to
+    612 MiB on a Volta GPU). With ``memory_mb``: that peak above it. Without
+    it: the device's memory left free at that peak below ``headroom_mb``;
+    the free memory is read now, after the peak, and a program that took or
+    gave back memory meanwhile moves the figure by as much. The peak is the
+    one since this generation began, and holds what a generation that
+    overlapped it took too, and the cache that an earlier generation inside
+    the budget left. A generation past the budget gives the cache back once
+    its outputs are written (``generate``), so the next one's peak is its
+    own."""
+    held = int(torch.cuda.max_memory_reserved(device)) // _MIB
+    allocated = int(torch.cuda.max_memory_allocated(device)) // _MIB
+    peak = (
+        f"PyTorch in the host held {held:,} MB of the device at this generation's peak "
+        f"({allocated:,} MB of it allocated), the loaded models' weights included"
+    )
+    figures: dict[str, Any] = {"peakMb": held, "allocatedMb": allocated, "device": device}
+    if host.memory_mb is not None:
+        limit = int(host.memory_mb)
+        over = held - limit
+        if over <= 0:
+            return None
+        said = f"host '{host.name}' ({device}) went past memory_mb = {limit:,} by {over:,} MB: "
+        said += peak
+        return {
+            "setting": "memory_mb",
+            "limitMb": limit,
+            "overMb": over,
+            **figures,
+            "message": said,
+        }
+    free, _total = torch.cuda.mem_get_info(device)
+    left = int((int(free) + int(torch.cuda.memory_reserved(device))) // _MIB) - held
+    limit = int(host.headroom_mb)
+    over = limit - left
+    if over <= 0:
+        return None
+    said = (
+        f"host '{host.name}' ({device}) left {max(left, 0):,} MB of the device free at this "
+        f"generation's peak, {over:,} MB less than headroom_mb = {limit:,}: {peak}"
+    )
+    return {
+        "setting": "headroom_mb",
+        "limitMb": limit,
+        "freeMb": max(left, 0),
+        "overMb": over,
+        **figures,
+        "message": said,
+    }
 
 
 def _loaded_listing(loaded: list[Loaded]) -> str:
@@ -1852,8 +1947,9 @@ class _Download:
     partial file of each file in progress for good (the hub never reuses
     one's name)."""
 
-    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+    def __init__(self, proc: subprocess.Popen[bytes], cache: str) -> None:
         self.proc = proc
+        self.cache = cache
         self._lock = threading.Lock()
         self._ended = False
         with _DOWNLOADS_GUARD:
@@ -1870,7 +1966,7 @@ class _Download:
         try:
             if not self._ended:
                 self._ended = True
-                _stop_download(self.proc, timeout)
+                _stop_download(self.proc, timeout, self.cache)
         finally:
             self._lock.release()
             with _DOWNLOADS_GUARD:
@@ -1882,11 +1978,14 @@ _DOWNLOADS_GUARD = threading.Lock()
 _DOWNLOADS_ENDING = threading.Event()
 
 
-def _stop_download(proc: subprocess.Popen[bytes], timeout: float) -> None:
-    """Stop a download process that runs, kill it, and remove its partial
-    files. It is stopped (SIGSTOP) before its descriptors are read, so that
-    it opens no file between the read and the kill: a dead process has no
-    descriptors to read."""
+def _stop_download(proc: subprocess.Popen[bytes], timeout: float, cache: str) -> None:
+    """Stop a download process that runs, remove its partial files in
+    ``cache``, and kill it. It is stopped (SIGSTOP) before its descriptors
+    are read, so that it opens no file between the read and the kill: a
+    dead process has no descriptors to read. The files go before the kill,
+    while the process is stopped: a host killed between its kill of the
+    download and the removal would leave them, and no one could read them
+    from the dead process."""
     if proc.poll() is not None:
         return
     stop = getattr(signal, "SIGSTOP", None)
@@ -1900,15 +1999,14 @@ def _stop_download(proc: subprocess.Popen[bytes], timeout: float) -> None:
             pass
         else:
             _wait_stopped(proc.pid, min(STOPPED_WAIT_S, max(0.0, timeout)))
-    partials = _partials(proc.pid)
+    _remove(_partials(proc.pid, cache))
     proc.kill()
     try:
         proc.wait(timeout=max(0.1, timeout))
     except subprocess.TimeoutExpired:
         # Killed and not yet gone (a write the kernel finishes first): it
-        # writes nothing more, and its files go now.
+        # writes nothing more.
         pass
-    _remove(partials)
 
 
 def _wait_stopped(pid: int, timeout: float) -> None:
@@ -1994,7 +2092,15 @@ def _download_main(host: int) -> None:
     parent = host
     answer_fd = os.dup(1)
     os.dup2(2, 1)
-    _AT_END.append(lambda: _remove(_partials(os.getpid())))
+    # The cache the download writes in, once the hub is imported: until
+    # then it has opened no partial file.
+    caches: list[str] = []
+
+    def remove_own() -> None:
+        for cache in caches:
+            _remove(_partials(os.getpid(), cache))
+
+    _AT_END.append(remove_own)
     _end_if_gone(parent, None, "the model host")
     threading.Thread(
         target=_watch_parent, args=(parent, None, "the model host"), name="parent", daemon=True
@@ -2002,6 +2108,7 @@ def _download_main(host: int) -> None:
     try:
         request = json.loads(sys.stdin.read() or "{}")
         diffusers = importlib.import_module("diffusers")
+        caches.append(_hub_cache())
         token_env = request.get("tokenEnv")
         # No token unless the table names the variable that holds one.
         token = os.environ.get(str(token_env)) if token_env else False
