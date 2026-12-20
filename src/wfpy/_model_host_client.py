@@ -36,6 +36,14 @@ the model and the device, from its ``waiting`` event, bounded by
 firing waits at most ``cancel_grace_s`` more for the host to end it, a write
 included, after which the host is killed.
 
+The main thread waits here too (a firing in a control body, ``wfpy models
+pull``, a run's close of its hosts), and a Ctrl-C raises KeyboardInterrupt
+between any two of its instructions. No wait of this module sleeps in a
+``threading.Condition`` or ``threading.Event``, and no lock of it is left
+held, wherever CPython raises the interrupt (``_Guard``, ``_Wakers``,
+``_Latch``, ``_Claim``). The standard library's own locks, in ``Popen.wait`` as a host
+is reaped and in ``logging``, are not this module's to change.
+
 On POSIX a host is killed with its process group, the helpers its engine
 started included. A group is signalled only while its leader, the host, has
 not been reaped: a reaped process id can be another process's by then. wfpy
@@ -48,6 +56,7 @@ with their pipes.
 
 from __future__ import annotations
 
+import _thread
 import atexit
 import collections
 import dataclasses
@@ -104,7 +113,9 @@ _REPLY_HEAD = re.compile(rb'\{"id":\s*(-?\d+),\s*"ok":')
 _WAIT_WITHOUT_REAP = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
 #: How often a wait that has no event of its own for an interrupt (a lock,
 #: another run's close) looks at whether the run was interrupted, and how
-#: long a wait for a request sleeps at a time (``ModelHost.wait_until``).
+#: long every wait of this module sleeps at a time (``_Wakers.wait_for``): on
+#: a free-threaded Python, a SIGINT that reaches the main thread just before
+#: it sleeps does not wake it, and is raised only once the sleep ends.
 _INTERRUPT_POLL_S = 0.1
 
 
@@ -179,12 +190,171 @@ class HostSpec:
         return f"{key} = {value:g} s of host '{self.name}'{source}"
 
 
+class _Guard(_thread.RLock):  # type: ignore[misc]  # final in typeshed alone
+    """The lock of this module, taken by ``with`` alone, never while a thread
+    waits, and never twice by one thread.
+
+    From Python 3.14 a ``with`` calls ``__enter__`` as a call of its own,
+    and CPython handles a pending signal as that call returns, before the
+    ``with`` has begun: with a ``threading.Lock``, a Ctrl-C there leaves the
+    lock held, the ``with``'s exit never runs, and the host's reader blocks
+    for ever at its next mark (2,264 of 5,000 interrupts of a loop of
+    ``with lock:`` on 3.14.4). Before 3.14 the lock was taken in the
+    instruction that begins the ``with``, which also opens its protected
+    block: on 3.10, where a call of a Python ``__enter__`` is a call of the
+    interpreter's own, it still returns inside that one instruction. Here
+    ``__enter__`` is Python: a signal is handled as it begins, before the
+    lock is taken, and after the acquire, inside its ``try``, which gives
+    the lock back. From 3.11 a call from Python to Python runs in the
+    caller's loop and has no check as it returns. A frame evaluator of PEP
+    523 (some debuggers and profilers install one) makes that return a
+    return from C again, which reopens the window on 3.14. ``__exit__`` is
+    the C lock's own release, which an interrupt does not cut; an ``RLock``
+    knows its owner, so the release of a lock the thread does not hold
+    raises rather than releasing another thread's."""
+
+    def __enter__(self, blocking: bool = True, timeout: float = -1) -> bool:
+        try:
+            return self.acquire(blocking, timeout)
+        except BaseException:
+            try:
+                self.release()
+            except RuntimeError:  # interrupted in the acquire: not taken
+                pass
+            raise
+
+
+class _Wakers:
+    """The threads that wait for a state another thread changes, each on a
+    lock of its own: the waits of this module that the main thread can be
+    in, which a Ctrl-C interrupts.
+
+    A ``KeyboardInterrupt`` is raised between any two instructions of the
+    main thread. Raised in ``threading.Condition.wait`` after it has given
+    its lock up and before it takes it back, it makes the ``with`` around the
+    wait release a lock it does not hold, and ``RuntimeError: cannot release
+    un-acquired lock`` replaces the interrupt; raised just after
+    ``Condition.__enter__`` took the lock, it leaves the lock held, and the
+    reader that marks the request next blocks for ever. ``threading.Event``
+    waits on such a ``Condition``. Here no lock that another thread takes
+    is held while a thread waits: the waiter holds a lock of its own, made
+    for the wait, sleeps in ``acquire(True, timeout)`` on it, and reads the
+    state bare; the thread that changes the state releases every waiter's
+    lock (``wake``). A lock of the waiter's own that an interrupt leaves
+    either way is dropped with the wait, and a wake that an interrupt loses
+    costs nothing: the state is read again.
+
+    Not ``queue.SimpleQueue.get(timeout=...)``, which a first version used:
+    on CPython up to 3.12, under SIGINTs from another process, the first
+    ``get`` of a new queue with a timeout of 10 µs was found blocked for
+    minutes, in this module and in a loop that did nothing else (1 to 2 of
+    20,000 interrupts on each of 3.10, 3.11 and 3.12, none on 3.13 and
+    3.14). A lock's ``acquire`` with a timeout was not, in the same runs."""
+
+    def __init__(self) -> None:
+        self._waiters: list[_thread.LockType] = []
+
+    def wake(self) -> None:
+        """Wake every waiter, after the state it waits on has changed."""
+        for waiter in list(self._waiters):
+            try:
+                waiter.release()
+            except RuntimeError:  # woken already, and not yet asleep again
+                pass
+
+    def wait_for(self, ready: Callable[[], bool], timeout: float | None) -> bool:
+        """Whether ``ready`` holds, at once or within ``timeout`` (None: no
+        limit). Sleeps ``_INTERRUPT_POLL_S`` at a time."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        # Taken at once (it is new): a wake releases it, and the sleep, which
+        # takes it again, ends.
+        waiter = _thread.allocate_lock()
+        waiter.acquire()
+        try:
+            # Before the state is read: a change after the read wakes it.
+            self._waiters.append(waiter)
+            while not ready():
+                left = _INTERRUPT_POLL_S
+                if deadline is not None:
+                    left = min(left, deadline - time.monotonic())
+                    if left <= 0:
+                        return False
+                waiter.acquire(True, left)
+            return True
+        finally:
+            try:
+                self._waiters.remove(waiter)
+            except ValueError:  # interrupted before it was added
+                pass
+
+
+class _Latch:
+    """``threading.Event``'s set, is_set and wait, waited on as ``_Wakers``
+    waits, and set under a ``_Guard``."""
+
+    def __init__(self) -> None:
+        self._lock = _Guard()
+        self._set = False
+        self._wakers = _Wakers()
+
+    def set(self) -> None:
+        with self._lock:
+            self._set = True
+        self._wakers.wake()
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._wakers.wait_for(self.is_set, timeout)
+
+
+class _Claim:
+    """A lock held across a span that a ``finally`` ends, on a thread that a
+    Ctrl-C interrupts. ``threading.Lock.acquire`` returns True and the
+    interrupt is raised before the caller has stored it: the caller cannot
+    tell that it holds the lock, which nobody releases then. Here the holder
+    is a token the caller made before it asked, inside its ``try``, and its
+    ``finally`` gives back what that token holds, wherever the interrupt
+    landed: ``held.pop(token, False)``, written in the ``finally`` itself,
+    one call into C, which an interrupt does not cut (a method of Python
+    can be interrupted as it begins, the lock still held), then ``wake``.
+    A token that holds nothing gives back nothing."""
+
+    def __init__(self) -> None:
+        self._lock = _Guard()
+        #: The token that holds the claim, its one key.
+        self.held: dict[object, bool] = {}
+        self._wakers = _Wakers()
+
+    def acquire(self, token: object, timeout: float | None) -> bool:
+        """Whether ``token`` holds the claim, taken within ``timeout``."""
+
+        def take() -> bool:
+            with self._lock:
+                if not self.held:
+                    self.held[token] = True
+                return token in self.held
+
+        return self._wakers.wait_for(take, timeout)
+
+    def wake(self) -> None:
+        """Wake the waiters, after ``held.pop``: one that is not woken (an
+        interrupt between the two) sees it within ``_INTERRUPT_POLL_S``."""
+        self._wakers.wake()
+
+    def locked(self) -> bool:
+        return bool(self.held)
+
+
 class _Pending:
     """A request in flight: its events, its reply, and who waits on them."""
 
     def __init__(self, on_event: Callable[[dict[str, Any]], None] | None) -> None:
         self.on_event = on_event
-        self.cond = threading.Condition()
+        #: Taken by ``mark`` alone, never while a thread waits (``_Wakers``).
+        self.lock = _Guard()
+        self.wakers = _Wakers()
         self.events: set[str] = set()
         self.done = False
         self.interrupted = False
@@ -197,12 +367,14 @@ class _Pending:
         self.error: BaseException | None = None
 
     def mark(self, *, event: str = "", done: bool = False, interrupted: bool = False) -> None:
-        with self.cond:
+        with self.lock:
             if event:
                 self.events.add(event)
-            self.done = self.done or done
-            self.interrupted = self.interrupted or interrupted
-            self.cond.notify_all()
+            if done:
+                self.done = True
+            if interrupted:
+                self.interrupted = True
+        self.wakers.wake()
 
     def answered(self) -> bool:
         return self.done or bool(self.events)
@@ -217,25 +389,30 @@ class ModelHost:
         self.python_version = ""
         self._on_end = on_end
         self._proc: subprocess.Popen[bytes] | None = None
-        self._write_lock = threading.Lock()
-        self._guard = threading.Lock()
+        #: Held by one writer at a time: a ``_Claim``, for the main thread
+        #: writes too, and an interrupt must not leave it held.
+        self._write_lock = _Claim()
+        self._guard = _Guard()
         #: Held to signal the host's group and to reap the host: no signal
         #: after the reap, whose process id may be another process's by then.
-        self._reap_lock = threading.Lock()
+        self._reap_lock = _Guard()
         self._pending: dict[int, _Pending] = {}
         self._next_id = 0
         self._dead: ModelHostDied | None = None
-        self._stopping = threading.Event()
+        # Latches, not threading.Event: the main thread sets and waits on
+        # them, and an Event's lock can be left held by an interrupt there.
+        self._stopping = _Latch()
         #: Being closed or killed: never handed out again.
-        self._closing = threading.Event()
+        self._closing = _Latch()
         self._finished = False
         #: ``_finish`` has run: the host has ended, its readers with it.
-        self._ended_event = threading.Event()
+        self._ended_event = _Latch()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL)
         self._readers: list[threading.Thread] = []
         # Every event the host sent, counted by kind: tests wait on these, the
         # protocol's own order, rather than on a sleep being long enough.
-        self._events = threading.Condition()
+        self._events = _Guard()
+        self._event_wakers = _Wakers()
         self.event_counts: collections.Counter[str] = collections.Counter()
 
     # Starting and ending ------------------------------------------------
@@ -392,16 +569,20 @@ class ModelHost:
         self._closing.set()
         # A writer holds the lock for at most its own limit; one that holds it
         # longer is stuck on a host that reads nothing, which a kill ends.
-        if not self._write_lock.acquire(timeout=CLOSE_WAIT_S):
-            self.kill()
-            return
+        token = object()
+        taken = False
         try:
-            if proc.stdin is not None:
+            taken = self._write_lock.acquire(token, CLOSE_WAIT_S)
+            if taken and proc.stdin is not None:
                 proc.stdin.close()
         except OSError:
             pass
         finally:
-            self._write_lock.release()
+            if self._write_lock.held.pop(token, False):
+                self._write_lock.wake()
+        if not taken:
+            self.kill()
+            return
         if not self._wait_exit(wait_s):
             self.kill()
             return
@@ -507,13 +688,15 @@ class ModelHost:
                 if reader is not threading.current_thread():
                     reader.join(timeout=CLOSE_WAIT_S)
             if proc is not None and proc.stdin is not None:
-                if self._write_lock.acquire(timeout=CLOSE_WAIT_S):
-                    try:
+                token = object()
+                try:
+                    if self._write_lock.acquire(token, CLOSE_WAIT_S):
                         proc.stdin.close()
-                    except OSError:
-                        pass
-                    finally:
-                        self._write_lock.release()
+                except OSError:
+                    pass
+                finally:
+                    if self._write_lock.held.pop(token, False):
+                        self._write_lock.wake()
             if self._on_end is not None:
                 self._on_end(self)
         finally:
@@ -534,11 +717,14 @@ class ModelHost:
         if proc is None or proc.stdin is None:
             raise ModelHostDied(f"model host '{self.spec.name}' was never started")
         deadline = time.monotonic() + max(0.0, timeout)
-        if not self._write_lock.acquire(timeout=max(0.0, timeout)):
-            self._stuck(timeout, limit)
         view = memoryview(data)
         broken = unknown = False
+        # Asked inside the try: the finally gives back what the token holds,
+        # also when an interrupt comes as the lock is taken.
+        token = object()
         try:
+            if not self._write_lock.acquire(token, max(0.0, timeout)):
+                self._stuck(timeout, limit)
             if pending is not None:
                 # Before the first byte: an interrupt after the last one finds
                 # the request sent, and cancels it. Unmarked below if not a
@@ -570,7 +756,9 @@ class ModelHost:
                 pending.sent = False
             raise
         finally:
-            self._write_lock.release()
+            # One call into C (``_Claim``): given back wherever it was cut.
+            if self._write_lock.held.pop(token, False):
+                self._write_lock.wake()
             if broken:
                 self.kill()
         if view:
@@ -647,20 +835,14 @@ class ModelHost:
         self, rid: int, ready: Callable[[_Pending], bool], timeout: float | None
     ) -> _Pending:
         """Request ``rid`` once ``ready`` holds of it, or after ``timeout``.
-        The wait sleeps ``_INTERRUPT_POLL_S`` at a time: on a free-threaded
-        Python, a SIGINT that reaches the main thread just before it sleeps
-        on the lock does not wake it, and is raised only once the sleep
-        ends, which would be the grace's end, or ``timeout_ms``'s."""
+        The main thread waits here, and a Ctrl-C interrupts it: the wait
+        holds no lock (``_Wakers``), and sleeps ``_INTERRUPT_POLL_S`` at a
+        time, for on a free-threaded Python a SIGINT that reaches the main
+        thread just before it sleeps does not wake it, and is raised only
+        once the sleep ends, which would be the grace's end, or
+        ``timeout_ms``'s."""
         pending = self._get(rid)
-        deadline = None if timeout is None else time.monotonic() + timeout
-        with pending.cond:
-            while not ready(pending):
-                left = _INTERRUPT_POLL_S
-                if deadline is not None:
-                    left = min(left, deadline - time.monotonic())
-                    if left <= 0:
-                        break
-                pending.cond.wait(left)
+        pending.wakers.wait_for(lambda: ready(pending), timeout)
         return pending
 
     def result(self, rid: int) -> dict[str, Any]:
@@ -751,8 +933,7 @@ class ModelHost:
     def wait_for_event(self, kind: str, count: int = 1, timeout: float = 30.0) -> bool:
         """Whether the host has sent ``count`` events of ``kind`` within
         ``timeout``: what a test waits on before it acts."""
-        with self._events:
-            return self._events.wait_for(lambda: self.event_counts[kind] >= count, timeout)
+        return self._event_wakers.wait_for(lambda: self.event_counts[kind] >= count, timeout)
 
     # Reading ------------------------------------------------------------
 
@@ -891,7 +1072,7 @@ class ModelHost:
                     )
         with self._events:
             self.event_counts[str(message.get("event"))] += 1
-            self._events.notify_all()
+        self._event_wakers.wake()
 
     def _on_stderr(self, raw: bytes, cut: bool) -> None:
         line = raw.decode("utf-8", "replace").rstrip()
@@ -940,10 +1121,10 @@ class HostRegistry:
     use them. A host that ends leaves it (``ModelHost._finish``)."""
 
     def __init__(self) -> None:
-        self._guard = threading.Lock()
+        self._guard = _Guard()
         #: One start at a time per table, each bounded by HELLO_TIMEOUT_S; not
         #: under the guard, which a host that ends takes to leave the registry.
-        self._starting: dict[HostSpec, threading.Lock] = {}
+        self._starting: dict[HostSpec, _Claim] = {}
         self._hosts: dict[HostSpec, ModelHost] = {}
         self._runs = 0
         #: Called with each host before it starts. The registry holds no host
@@ -963,10 +1144,13 @@ class HostRegistry:
         with self._guard:
             # One lock per table for the life of the process: a lock dropped
             # while a run waits on it would let a second start begin.
-            starting = self._starting.setdefault(spec, threading.Lock())
-        while not starting.acquire(timeout=_INTERRUPT_POLL_S):
-            _refuse_if_interrupted(generations, spec, "started")
+            starting = self._starting.setdefault(spec, _Claim())
+        # Asked inside the try: the finally gives back what the token holds,
+        # also when an interrupt comes as the lock is taken.
+        token = object()
         try:
+            while not starting.acquire(token, _INTERRUPT_POLL_S):
+                _refuse_if_interrupted(generations, spec, "started")
             with self._guard:
                 host = self._hosts.get(spec)
                 # Under the guard, which run_finished marks the hosts it closes
@@ -988,7 +1172,9 @@ class HostRegistry:
                 self._hosts[spec] = host
             return host, True
         finally:
-            starting.release()
+            # One call into C (``_Claim``): given back wherever it was cut.
+            if starting.held.pop(token, False):
+                starting.wake()
 
     def discard(self, host: ModelHost) -> None:
         """Forget ``host``, which has ended: the next firing starts another."""
@@ -1055,7 +1241,7 @@ class Generations:
     (``runner.execute_plan``). One per run, shared by its nested workflows."""
 
     def __init__(self) -> None:
-        self._guard = threading.Lock()
+        self._guard = _Guard()
         self._requests: dict[tuple[int, int], tuple[ModelHost, int]] = {}
         self.interrupted = False
 
@@ -1313,7 +1499,7 @@ def _downloading(host: ModelHost, rid: int) -> bool:
         pending = host._pending.get(rid)
     if pending is None:
         return False
-    with pending.cond:
+    with pending.lock:
         return (
             "downloading" in pending.events
             and "downloaded" not in pending.events

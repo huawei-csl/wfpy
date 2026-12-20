@@ -3073,7 +3073,7 @@ def test_a_close_that_comes_while_the_host_ends_returns_once_it_has_ended() -> N
         in_end, close_waits = threading.Event(), threading.Event()
         order: list[str] = []
 
-        class Ended(threading.Event):
+        class Ended(client._Latch):
             def wait(self, timeout: float | None = None) -> bool:
                 close_waits.set()
                 return super().wait(timeout)
