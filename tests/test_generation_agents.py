@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterator
 import pytest
 
 import wfpy
-from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
+from wfpy import File, Port, action, agent, connect, guard, if_, loop, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
@@ -1149,6 +1149,369 @@ def test_a_parameter_fills_its_placeholder(tmp_path: Path) -> None:
 
     out = _run(flow, tmp_path, _project(tmp_path))
     assert _png_facts(out["Image"][0])["prompt"] == "a fox in ink"
+
+
+# ── An agent with no template ───────────────────────────────────────────
+
+#: The ways to give no template: the prompt is then the text inputs.
+_NO_TEMPLATE: dict[str, dict[str, Any]] = {
+    "empty": {"prompt": ""},
+    "blank": {"prompt": " \n "},
+    "usePrompt=False": {"prompt": "{in.Subject} in oil", "usePrompt": False},
+    "use_prompt=False": {"prompt": "{in.Subject} in oil", "use_prompt": False},
+}
+
+
+def _untemplated(**fields: Any) -> Any:
+    """Two text inputs, Place declared before Subject."""
+
+    @agent(transport="local", model="fake", **fields)
+    class Untemplated:
+        class Ports:
+            Place = Port[str](direction="in")
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    return Untemplated
+
+
+def _untemplated_flow(untemplated: Any, body: str = "", breaker: Any = None) -> Any:
+    """Counts 1, 2 (1 alone into an ``if_()`` body; 1, 2, 3 with a breaker)
+    made into a subject and a place for ``untemplated``, in the workflow's
+    own scope or in the body of a ``loop()`` or an ``if_()``."""
+    last = 1 if body == "if" else 3 if breaker is not None else 2
+
+    @task
+    class Count:
+        _n: int = 0
+
+        class Ports:
+            Out = Port[int](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: self._n < last)
+        def go(self) -> int:
+            self._n += 1
+            return self._n
+
+    @task
+    class Words:
+        class Ports:
+            In = Port[int](direction="in")
+            Subject = Port[str](direction="out")
+            Place = Port[str](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Subject": 1, "Place": 1})
+        def go(self, n: int) -> dict[str, str]:
+            return {"Subject": f"a fox {n}", "Place": f"a hill {n}"}
+
+    @task
+    class Keep:
+        _n: int = 0
+
+        class Ports:
+            In = Port[File](direction="in")
+            Out = Port[File](direction="out", ext=".png")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, image: Any) -> Any:
+            self._n += 1
+            if breaker is not None and breaker.broken and self._n == 2:
+                raise RuntimeError("broken on the second image")
+            return image
+
+    def wire(start: Any) -> None:
+        w, g, k = Words(), untemplated(), Keep()
+        connect(start, w.In)
+        connect(w.Subject, g.Subject)
+        connect(w.Place, g.Place)
+        connect(g.Image, k.In)
+        connect(k.Out, "Image")
+
+    @workflow(outputs={"Image": File})
+    def flow() -> None:
+        if body == "loop":
+            lp = loop([1, 2])
+            with lp:
+                wire(lp.item)
+        elif body == "if":
+            c = Count()
+            cond = if_(True)
+            with cond.then:
+                wire(c.Out)
+        else:
+            c = Count()
+            wire(c.Out)
+
+    return flow
+
+
+def _prompts(out: Any) -> list[str]:
+    return [_png_facts(path)["prompt"] for path in out["Image"]]
+
+
+@pytest.mark.parametrize("body", ["", "loop", "if"], ids=["workflow", "loop", "if"])
+@pytest.mark.parametrize("form", list(_NO_TEMPLATE))
+def test_with_no_template_the_prompt_is_the_text_inputs_in_port_order(
+    tmp_path: Path, form: str, body: str
+) -> None:
+    flow = _untemplated_flow(_untemplated(**_NO_TEMPLATE[form]), body)
+    out = _run(flow, tmp_path, _project(tmp_path))
+    expected = ["a hill 1, a fox 1"] if body == "if" else ["a hill 1, a fox 1", "a hill 2, a fox 2"]
+    assert _prompts(out) == expected
+
+
+def test_a_resume_and_a_replay_of_an_agent_with_no_template_give_the_same_prompts(
+    tmp_path: Path,
+) -> None:
+    """The restore of a generation agent reads no context budget either:
+    ``"abc"`` fails a conversing agent's run (the bound of its history), and
+    is ignored here, in a run, a resume and a replay from the journal."""
+    source = _project(tmp_path)
+    expected = [f"a hill {n}, a fox {n}" for n in (1, 2, 3)]
+    breaker = _Breaker()
+    flow = _untemplated_flow(_untemplated(prompt="", context_budget="abc"), breaker=breaker)
+    out_dir = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="broken on the second image"):
+        _run(flow, tmp_path, source, "failed", max_workers=1)
+    breaker.broken = False
+    resumed = _run(
+        flow, tmp_path, source, "resumed", resume_from=str(out_dir / "failed"), max_workers=1
+    )
+    assert _prompts(resumed) == expected
+
+    clean = _run(flow, tmp_path, source, "clean", max_workers=1)
+    assert _prompts(clean) == expected
+    steps = json.loads((out_dir / "clean" / "run.wf-queues.json").read_text())["steps"]
+    for step in (len(steps) // 2, len(steps)):
+        replayed = _run(
+            flow,
+            tmp_path,
+            source,
+            f"at{step}",
+            resume_from=str(out_dir / "clean"),
+            at_step=step,
+            max_workers=1,
+        )
+        assert _prompts(replayed) == expected
+
+
+_GIVES_NO_PROMPT = "and the agent has no text input, so the model would be given no prompt"
+_OR_A_TEXT_INPUT = "or give the agent a text input, whose text is then the prompt"
+
+
+@pytest.mark.parametrize(
+    ("fields", "says"),
+    [
+        ({"prompt": ""}, f"the prompt is blank {_GIVES_NO_PROMPT}: write a prompt"),
+        ({"prompt": "  "}, f"the prompt is blank {_GIVES_NO_PROMPT}: write a prompt"),
+        (
+            {"prompt": "a harbour", "usePrompt": False},
+            f"usePrompt=False drops the prompt {_GIVES_NO_PROMPT}: remove usePrompt=False",
+        ),
+        (
+            {"prompt": "", "use_prompt": False},
+            f"use_prompt=False drops the prompt {_GIVES_NO_PROMPT}: write a prompt and "
+            "remove use_prompt=False",
+        ),
+        # A negative prompt is not a prompt.
+        (
+            {"prompt": "", "options": {"negative_prompt": "fog"}},
+            f"the prompt is blank {_GIVES_NO_PROMPT}: write a prompt",
+        ),
+    ],
+)
+def test_no_template_and_no_text_input_is_refused_when_the_class_is_made(
+    fields: dict[str, Any], says: str
+) -> None:
+    with pytest.raises(TypeError) as err:
+
+        @agent(transport="local", model="fake", **fields)
+        class Restyle:
+            class Ports:
+                Ref = Port[File](direction="in", ext=".png")
+                Image = Port[File](direction="out", ext=".png")
+
+    assert str(err.value) == f"Restyle: transport='local': {says}, {_OR_A_TEXT_INPUT}"
+
+
+def test_an_agent_with_no_input_and_no_template_is_refused_and_a_parameter_is_a_template() -> None:
+    with pytest.raises(TypeError, match=_GIVES_NO_PROMPT):
+
+        @agent(transport="local", model="fake", fireable_without_input=1)
+        class Still:
+            class Ports:
+                Image = Port[File](direction="out", ext=".png")
+
+    @agent(prompt="{param.style}", transport="local", model="fake")
+    class Styled:
+        style: str
+
+        class Ports:
+            Image = Port[File](direction="out", ext=".png")
+
+    assert Styled._wfpy_meta.agent_spec.prompt == "{param.style}"
+
+
+# ── The fields a generation agent does not read ─────────────────────────
+
+
+def _tools_mode_of_a_conversing_run(value: Any) -> str | None:
+    """What a conversing agent's run reads ``cli_tools_mode=value`` as, or
+    None for a value its run fails on."""
+    from types import SimpleNamespace
+
+    from wfpy._agent_cli_runtime import _normalize_cli_tools_mode
+
+    try:
+        return _normalize_cli_tools_mode(SimpleNamespace(cli_tools_mode=value))  # type: ignore[arg-type]
+    except ValueError:
+        return None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "",
+        "wfpy-none",
+        "NONE",
+        " off ",
+        "disabled",
+        "native",
+        "On",
+        " enabled ",
+        "garbage",
+        " ",
+        "wfpy_none",
+    ],
+)
+def test_a_tools_mode_is_taken_only_when_a_conversing_run_reads_it_as_the_default(
+    value: Any,
+) -> None:
+    """Every spelling of the default is taken, and anything else refused:
+    ``native`` says the model runs tools, and a value that is no mode fails a
+    conversing agent's run, so it is refused here, not accepted to fail."""
+    if _tools_mode_of_a_conversing_run(value) == "wfpy-none":
+        assert _illustrator(cliToolsMode=value)._wfpy_meta.agent_spec.cli_tools_mode is not None
+    else:
+        with pytest.raises(TypeError, match="no conversation and no tools: remove cliToolsMode="):
+            _illustrator(cliToolsMode=value)
+        with pytest.raises(TypeError, match="remove cli_tools_mode="):
+            _illustrator(cli_tools_mode=value)
+
+
+def test_a_generation_agent_reads_no_tools_mode_of_the_run(tmp_path: Path) -> None:
+    """The run's ``--agent-cli-tools-mode`` is the conversing agents': a
+    value no conversing agent runs with does not fail a generation agent's
+    firing, nor its debug record, which says it read none."""
+    assert _tools_mode_of_a_conversing_run("garbage") is None
+    source = _project(tmp_path)
+    # An agent's own mode, when it is one, is read before the run's: with
+    # none given (None), the firing would read the run's.
+    out = _run(
+        _flow(_illustrator(cli_tools_mode=None)),
+        tmp_path,
+        source,
+        "own-none",
+        agent_cli_tools_mode="garbage",
+    )
+    assert _prompts(out) == ["a fox, watercolor"]
+    # The debug record reads the run's first.
+    out = _run(
+        _flow(_illustrator()),
+        tmp_path,
+        source,
+        "r",
+        agent_cli_tools_mode="garbage",
+        agent_debug=True,
+    )
+    assert _prompts(out) == ["a fox, watercolor"]
+    debug = tmp_path / "out" / "r" / "agent-debug"
+    request = json.loads((debug / "i__request__0.json").read_text())
+    assert request["agentSpec"]["cliToolsMode"] is None
+    assert request["agentSpec"]["effectivePrompt"] == "{in.Subject}, watercolor"
+
+
+#: Each field a generation agent ignores, or forces, at a value that no
+#: conversing agent runs with where there is one (``context_budget``: the bound
+#: of its history fails), and at an unusual one where there is none.
+_IGNORED_AT_ODD_VALUES: dict[str, dict[str, Any]] = {
+    "context_budget-text": {"context_budget": "abc"},
+    "context_budget-none": {"context_budget": None},
+    "context_budget-negative": {"contextBudget": -5},
+    "truncation_strategy": {"truncationStrategy": "garbage"},
+    "use_skill": {"use_skill": "maybe"},
+    "use_skill_hooks": {"useSkillHooks": False},
+    "lsp_language_id": {"lspLanguageId": 5},
+    "lsp_severity_threshold": {"lspSeverityThreshold": "garbage"},
+    "lsp_max_repair_attempts": {"lsp_max_repair_attempts": "x"},
+    "stateful": {"stateful": "garbage"},
+}
+
+
+@pytest.mark.parametrize("label", list(_IGNORED_AT_ODD_VALUES))
+def test_a_field_said_ignored_or_forced_is_not_read_by_a_run(tmp_path: Path, label: str) -> None:
+    fields = _IGNORED_AT_ODD_VALUES[label]
+    cls = _illustrator(**fields)
+    assert cls._wfpy_meta.agent_spec.stateful is False
+    out = _run(_flow(cls, ("a fox", "a hare")), tmp_path, _project(tmp_path))
+    assert _prompts(out) == ["a fox, watercolor", "a hare, watercolor"]
+
+
+def test_a_restore_of_a_generation_agent_does_not_bound_its_history_by_the_budget() -> None:
+    """A checkpoint writes a history or sessions only when an agent has them,
+    which a generation agent never does: one written while the class was a
+    conversing agent (its transport changed before the resume) is put back
+    without reading the budget, and without its sessions."""
+    from types import SimpleNamespace
+
+    from wfpy import _checkpoint_runtime as checkpoint
+
+    cls = _illustrator(context_budget="abc")
+    actor = SimpleNamespace(
+        kind="agent",
+        meta=cls._wfpy_meta,
+        instance=cls(),
+        chat_history=[],
+        agent_cli_session_ids={},
+        agent_fire_budget=None,
+    )
+    said = [{"role": "user", "content": "a fox"}, {"role": "assistant", "content": "ok"}]
+    checkpoint.restore_actor_state(
+        actor, {"chatHistory": said, "agentCliSessionIds": {"opencode": "s1"}}
+    )
+    assert actor.chat_history == said and actor.agent_cli_session_ids == {}
+
+
+@pytest.mark.parametrize("budget", ["abc", None])
+def test_a_context_budget_ignored_here_fails_a_conversing_agents_run(
+    tmp_path: Path, budget: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What makes ``context_budget="abc"`` and ``None`` above values a
+    conversing agent refuses: its run (its reply made up here, no model)
+    fails on them."""
+    monkeypatch.setattr(
+        "wfpy.runner._invoke_agent",
+        lambda *a, **k: ('{"Out": "ok"}', [{"role": "assistant", "content": "ok"}], None, {}),
+    )
+
+    @agent(prompt="say {in.Subject}", context_budget=budget)
+    class Talk:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+    Subjects = _subjects("a fox")
+
+    @workflow(outputs={"Out": str})
+    def flow() -> None:
+        s, t = Subjects(), Talk()
+        connect(s.Out, t.Subject)
+        connect(t.Out, "Out")
+
+    with pytest.raises(TypeError, match="not supported between instances"):
+        _run(flow, tmp_path, _project(tmp_path))
 
 
 # ── An agent on an existing transport is made as before ─────────────────

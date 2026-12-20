@@ -272,7 +272,7 @@ One argument is new: `options` (see The options). Each of the 33 fields of
 
 | fields | on a generation agent | how it is said |
 | --- | --- | --- |
-| `prompt`, `use_prompt` | the prompt template; with `use_prompt=False` the template is dropped and the prompt is the text inputs | |
+| `prompt`, `use_prompt` | the prompt template; with `use_prompt=False`, or a prompt that is empty or only spaces, there is no template and the prompt is the text inputs (see The prompt is a template) | `TypeError` when the class is made, for an agent with no template and no text input |
 | `model` | required: what to load, or what to ask a server for | `TypeError` when the class is made, if missing |
 | `timeout_ms` | the limit on one generation (see Timeouts and cancel) | |
 | `fireable_without_input` | as for any agent | |
@@ -280,7 +280,7 @@ One argument is new: `options` (see The options). Each of the 33 fields of
 | `transport` | `local` or `http-media` | |
 | `provider`, `endpoint` | `http-media`: which server (see Endpoint, key and model) | refused on `local` |
 | `stateful` | forced to `False`: a model keeps no conversation | the export shows `stateful=false` |
-| `use_skill`, `use_skill_hooks`, `context_budget`, `truncation_strategy`, `lsp_language_id`, `lsp_severity_threshold`, `lsp_max_repair_attempts` | ignored: each acts only through a history, a skill or an LSP, and a generation agent has none of these | nothing: the export writes them, and an IDE writes them back |
+| `use_skill`, `use_skill_hooks`, `context_budget`, `truncation_strategy`, `lsp_language_id`, `lsp_severity_threshold`, `lsp_max_repair_attempts` | ignored: each acts only through a history, a skill or an LSP, and a generation agent has none of these; its run does not act on them, whatever the value the class takes | nothing: the export writes them, and an IDE writes them back |
 | `claude_agent`, `use_claude_agent`, `skill`, `ask_user`, `ask_permissions`, `mcp_servers`, `mcp_server_configs`, `lsp_servers`, `lsp_command`, `lsp_args`, `lsp_extra_flags`, `output_validators` of kind `lsp`, `connector`, `mode`, `cli_tools_mode`, `variant` (`reasoningEffort`), `mock_outputs` | refused when given a value other than its default | `TypeError` when the class is made |
 
 The refusal is one message. It names every refused argument and the reason,
@@ -290,6 +290,18 @@ in the manner of the refusal of `fireable_without_input=0` in `core.agent`:
 Illustrate: transport='local' runs a generation model, which takes no
 conversation and no tools: remove skill= and mcp_servers=.
 ```
+
+`cli_tools_mode` is taken when a conversing agent reads it as its default,
+`wfpy-none` (spelled `none`, `disabled` or `off` too, in any case); any other
+value is refused, `native` and a value that is no mode alike, which would
+fail a conversing agent's run. A generation agent's run reads no tools mode,
+the run's `--agent-cli-tools-mode` included.
+
+An ignored field is not acted on, whatever its value: a value a conversing
+agent's run fails on, such as `context_budget="abc"` (the bound of its
+history), fails neither a firing nor a resume of a generation agent. A
+camelCase `contextBudget` or `lspMaxRepairAttempts` that is not an integer
+is refused when the class is made, for every agent, by its conversion.
 
 What separates ignored from refused is what a reader of the file would
 believe:
@@ -371,6 +383,14 @@ These rules are checked when the class is made:
 - If the template names no input, the text inputs follow the template in the
   order of the ports, separated by commas. For example, `"watercolor"` and an
   input `"a fox"` give `"watercolor, a fox"`.
+- With no template (`use_prompt=False`, or a prompt that is empty or only
+  spaces), the prompt is the text inputs alone, in the order of the ports,
+  separated by commas: inputs `"a fox"` and `"a hill"` give `"a fox, a
+  hill"`. Each text is taken without the spaces around it, and an empty one
+  is left out. The order of the ports is the order of the prompt, so an
+  editor that reorders the ports of such an agent changes its prompt. An
+  agent with no template and no text input would give the model no prompt at
+  any firing, and is refused; a negative prompt is not a prompt.
 
 `options["negative_prompt"]` is a template too, with the same placeholders.
 
@@ -378,7 +398,8 @@ An agent fireable without input (`fireable_without_input`) can fire with no
 token on a text input. Each placeholder of that input is then the empty
 string, and the text around it stays: `"{in.Subject}, watercolor"` gives
 `", watercolor"`. No separator is tidied away; the model gets what the
-template says, and a placeholder never reaches it as text.
+template says, and a placeholder never reaches it as text. With no template,
+such a firing gives the model the empty prompt.
 
 ### The options
 

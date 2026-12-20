@@ -52,6 +52,7 @@ import wfpy._journal_runtime as _journal_runtime
 import wfpy._model_host_client as _model_host_client
 from wfpy._generation_runtime import GENERATION_TRANSPORTS
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
+from wfpy._generation_runtime import prompt_template as generation_template
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
@@ -1723,7 +1724,14 @@ def _step_agent(
     if transport_mode == "opencode-cli" and opencode_session_id:
         prior_history_for_request = None
 
-    effective_prompt, skill_debug_meta = _build_effective_agent_prompt(agent_spec, plan)
+    if is_generation:
+        # A model takes no instructions: its prompt is the template filled
+        # from the text inputs, or the text inputs alone when there is no
+        # template (`invoke_generation`). No skill, no profile, no hooks.
+        effective_prompt = generation_template(agent_spec)
+        skill_debug_meta: dict[str, Any] = {}
+    else:
+        effective_prompt, skill_debug_meta = _build_effective_agent_prompt(agent_spec, plan)
     claude_profile = (
         skill_debug_meta.get("claudeAgentProfile")
         if isinstance(skill_debug_meta.get("claudeAgentProfile"), dict)
@@ -1790,7 +1798,11 @@ def _step_agent(
                 "payload": payload_text,
                 "agentSpec": {
                     "transport": agent_spec.transport,
-                    "cliToolsMode": _normalize_cli_tools_mode(agent_spec, plan.options),
+                    "cliToolsMode": (
+                        None
+                        if is_generation
+                        else _normalize_cli_tools_mode(agent_spec, plan.options)
+                    ),
                     "cliToolsModeConfigured": agent_spec.cli_tools_mode,
                     "model": agent_spec.model,
                     "prompt": agent_spec.prompt,
@@ -1912,11 +1924,17 @@ def _step_agent(
 
     # ── Per-agent options: let agent_spec.cli_tools_mode override global CLI setting ──
     agent_options = dict(plan.options)
-    if str(agent_spec.cli_tools_mode or "").strip().lower() in ("native", "wfpy-none", "none", "disabled", "off", "on", "enabled"):
-        agent_options["agent_cli_tools_mode"] = agent_spec.cli_tools_mode
-    agent_cli_tools_mode = _normalize_cli_tools_mode(agent_spec, agent_options)
-    if agent_cli_tools_mode == "native" and not agent_options.get("agent_cli_opencode_native_args"):
-        agent_options["agent_cli_opencode_native_args"] = "--dangerously-skip-permissions"
+    # A generation agent runs no tools, and reads no tools mode: neither its
+    # own (refused when the class is made, unless it is the default) nor the
+    # run's `--agent-cli-tools-mode`, which is the conversing agents'.
+    if not is_generation:
+        if str(agent_spec.cli_tools_mode or "").strip().lower() in ("native", "wfpy-none", "none", "disabled", "off", "on", "enabled"):
+            agent_options["agent_cli_tools_mode"] = agent_spec.cli_tools_mode
+        agent_cli_tools_mode = _normalize_cli_tools_mode(agent_spec, agent_options)
+        if agent_cli_tools_mode == "native" and not agent_options.get(
+            "agent_cli_opencode_native_args"
+        ):
+            agent_options["agent_cli_opencode_native_args"] = "--dangerously-skip-permissions"
 
     # Inject workflow @config env so agent subprocesses (bash/bisheng/validation scripts)
     # inherit CANN_HOME, LD_LIBRARY_PATH, etc.
@@ -2055,12 +2073,15 @@ def _step_agent(
         response_text = normalized_response_text
         response_debug_meta["responseNormalized"] = True
 
-    _record_agent_chat_history(
-        actor,
-        agent_spec,
-        firing_messages,
-        verbose=verbose,
-    )
+    # A model's firing has no messages, and a generation agent's context
+    # budget is not read: there is no history to keep or to bound.
+    if not is_generation:
+        _record_agent_chat_history(
+            actor,
+            agent_spec,
+            firing_messages,
+            verbose=verbose,
+        )
 
     # Parse structured outputs (with repair re-prompts)
     parse_error: Exception | None = None
@@ -2631,7 +2652,11 @@ def _step_agent(
                 "payload": payload_text,
                 "agentSpec": {
                     "transport": agent_spec.transport,
-                    "cliToolsMode": _normalize_cli_tools_mode(agent_spec, plan.options),
+                    "cliToolsMode": (
+                        None
+                        if is_generation
+                        else _normalize_cli_tools_mode(agent_spec, plan.options)
+                    ),
                     "cliToolsModeConfigured": agent_spec.cli_tools_mode,
                     "model": agent_spec.model,
                     "prompt": agent_spec.prompt,

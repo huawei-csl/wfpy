@@ -84,13 +84,25 @@ and Claude Code a turn as well.
     `{IN.Subject}`, `{param}`) is refused with the form to write, and any
     other is prose (`{in a forest|on a beach}`, `{in focus}`); an input
     with no token, on an agent fireable without input, fills the empty
-    string. `options=` holds the size, the steps, the base seed and the
+    string. With no template (`prompt=""`, a prompt of spaces, or
+    `use_prompt=False`), the prompt is the text inputs, in the order of the
+    ports, separated by commas, as it follows a template that names no
+    input; an agent with no template and no text input is refused when the
+    class is made. `options=` holds the size, the steps, the base seed and the
     like, in one dictionary checked when the class is made (a number is
     finite, a size at most 8192 a side); each output port is a `File` port
     with an image or a video extension, which gets one file per firing. A
     field that would have the model converse or use tools (`skill=`,
     `mcp_servers=`, ...) is refused, all in one message, in the spelling
-    the file wrote (`askUser=` or `ask_user=`).
+    the file wrote (`askUser=` or `ask_user=`), and so is a `cli_tools_mode`
+    a conversing agent would not read as its default, `wfpy-none` (`native`,
+    or a value that is no mode). A field without meaning for a model
+    (`context_budget`, `truncation_strategy`, `use_skill`,
+    `use_skill_hooks`, the LSP shorthand's language, severity and repair
+    count) is not acted on, whatever its value: a value a conversing
+    agent's run fails on (`context_budget="abc"`) fails neither a firing
+    nor a resume of a generation agent, and the run's
+    `--agent-cli-tools-mode` is not read by one.
   - Each output's seed is derived from the base seed, the instance's path
     (`child/leaf`), the firing, the attempt and the port: the same in every
     run of the graph, in a resume and in a replay at a step. A failed

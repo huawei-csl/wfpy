@@ -109,6 +109,12 @@ _REFUSED = (
 )
 #: A local model is loaded by wfpy: no provider, no endpoint.
 _REFUSED_ON_LOCAL = ("provider", "endpoint")
+#: The values of ``cli_tools_mode`` a generation agent takes: those
+#: ``_agent_cli_runtime._normalize_cli_tools_mode`` reads as the default,
+#: ``wfpy-none`` (nothing given is the default). Any other value is refused:
+#: ``native`` says the model runs tools, and a value that is no mode would
+#: fail a conversing agent's run.
+_CLI_TOOLS_DEFAULT = ("wfpy-none", "none", "disabled", "off")
 
 
 def generation_transport(transport: Any) -> str | None:
@@ -176,6 +182,13 @@ def text_ports(input_ports: dict[str, Any], options: dict[str, Any]) -> list[str
     return [name for name in input_ports if name not in images]
 
 
+def prompt_template(spec: Any) -> str:
+    """The template a firing fills: the prompt, or nothing when ``use_prompt``
+    drops it. With no template (nothing but spaces counts as none), the prompt
+    is the text inputs, in the order of the ports (``render``)."""
+    return str(spec.prompt or "") if spec.use_prompt else ""
+
+
 def check_agent_class(
     class_name: str, spec: Any, meta: Any, written: dict[str, str] | None = None
 ) -> None:
@@ -192,7 +205,7 @@ def check_agent_class(
     refused = [
         f"{spelled.get(name, name)}=" for name in _REFUSED if _given(getattr(spec, name, None))
     ]
-    if str(spec.cli_tools_mode or "").strip().lower() in ("native", "on", "enabled"):
+    if str(spec.cli_tools_mode or "wfpy-none").strip().lower() not in _CLI_TOOLS_DEFAULT:
         refused.append(f"{spelled.get('cli_tools_mode', 'cli_tools_mode')}=")
     if any(getattr(v, "kind", "cmd") == "lsp" for v in spec.output_validators or []):
         refused.append(f"{spelled.get('output_validators', 'output_validators')} of kind 'lsp'")
@@ -221,6 +234,7 @@ def check_agent_class(
     _check_options(where, transport, medium, options, meta)
     _check_inputs(where, options, meta)
     _check_template(where, spec, options, meta)
+    _check_a_prompt_is_given(where, spec, options, meta, spelled)
 
 
 def _given(value: Any) -> bool:
@@ -424,6 +438,26 @@ def _check_template(where: str, spec: Any, options: dict[str, Any], meta: Any) -
                 f"{where}: the prompt names some text inputs and not {missing}: an input "
                 "that is never used is a mistake; name it, or remove the port"
             )
+
+
+def _check_a_prompt_is_given(
+    where: str, spec: Any, options: dict[str, Any], meta: Any, spelled: dict[str, str]
+) -> None:
+    """An agent with no template takes its prompt from its text inputs; one
+    with neither would give the model no prompt at any firing."""
+    if prompt_template(spec).strip() or text_ports(meta.input_ports, options):
+        return
+    written = str(spec.prompt or "").strip()
+    if spec.use_prompt:
+        said, fix = "the prompt is blank", "write a prompt"
+    else:
+        name = spelled.get("use_prompt", "use_prompt")
+        said = f"{name}=False drops the prompt"
+        fix = f"remove {name}=False" if written else f"write a prompt and remove {name}=False"
+    raise TypeError(
+        f"{where}: {said} and the agent has no text input, so the model would be given no "
+        f"prompt: {fix}, or give the agent a text input, whose text is then the prompt"
+    )
 
 
 # ── The firing ────────────────────────────────────────────────────────────
@@ -657,8 +691,7 @@ def invoke_generation(
         input_ports = plan_options.get("_wf_input_ports") or {}
         texts = _text_values(payload, text_ports(input_ports, options), input_ports)
         params = payload.get("parameters") or {}
-        template = (spec.prompt or "") if spec.use_prompt else ""
-        prompt = render(template, texts, params, append=True)
+        prompt = render(prompt_template(spec), texts, params, append=True)
         negative = options.get("negative_prompt")
         negative_text = render(str(negative), texts, params, append=False) if negative else None
         images = _image_paths(payload, image_roles(input_ports, options))
