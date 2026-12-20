@@ -620,6 +620,41 @@ and Claude Code a turn as well.
   told to run `py_compile` on `kernel.cpp`. Each command is given as a shell
   line, quoted (a script given to `python -c` is one argument), in a fenced
   block, and the repair message asks to fix "the output".
+- The shared context is read under its lock wherever a firing reads it. A
+  run with parallel workers no longer ends with "dictionary changed size
+  during iteration" when one firing reads the context while another worker
+  commits to it. `_apply_context_patch` changes the store under
+  `plan._context_lock`. Three readers ran on other workers without it. The
+  journal (`run.wf-journal.jsonl`) keeps the whole store with each firing
+  during which the context changed. The context view that an internal task
+  or an agent is given before it fires (`_build_context_view`) walks the
+  whole store under the default policy. `ctx.get` reads one value. A commit
+  that landed during such a read raised, and the run ended. In addition,
+  the journal could keep a store without a commit that its version counts,
+  and a resume at a step put that store back. The three reads now hold the
+  lock, and a replay puts the store, its version and its commit sequence
+  back under it. A replay also bound the journalled store to the plan of
+  the actor it replayed. For a writer inside a nested workflow that plan
+  shares the run's store, so the replayed writes were lost to the run: five
+  writes through a nested workflow, resumed after the third, ended with the
+  fourth and the fifth only, and the readers saw no more. The store is now
+  put back in place. One task that writes a key at each firing, beside three
+  tasks that work 5 ms a firing, ended so in 12 of 12 runs on the
+  free-threaded build, and in none of 12 with the fix. With the GIL it did
+  not fail with a store of 3,000 keys (12 runs on 3.11). With 30,000 keys
+  it failed in 12 of 12 runs, and in none of 8 with the fix. The cost is in
+  the view. It now holds the lock for its whole walk of the store: 7 ms for
+  3,000 keys and 72 ms for 30,000 on 3.11, or 13 ms and 135 ms when the
+  keys are in the task's read scopes. Views therefore no longer run side by
+  side. With no commit at all, the same free-threaded run takes three and a
+  half times as long (5.8 s to 20.4 s); with the GIL its time does not
+  change. The journal holds the lock for one encode of the store, 1.6 ms
+  for 3,000 keys, and `ctx.get` for one value. Not fixed here: a resume at
+  a step can put an older store back after a newer one, since each actor's
+  replayed firings carry their own copy of the whole store. Two tasks that
+  write disjoint keys in parallel are still refused by the baseVersion
+  check, and the run ends. A nested workflow copies the context version
+  from its parent at each firing and never writes it back.
 
 ### Documentation
 - A Codex session is opened in its own CLI with `codex resume <id>` (a
