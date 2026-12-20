@@ -449,6 +449,21 @@ range, transports and kind. The reasons for the choice:
   input that is not an image fails the firing with `bad-input`, which names
   the role and the path. A text file there is one: the staging gives its path
   beside its content, and the content is not read.
+- **An image is read as it is shown.** Its EXIF orientation is applied
+  first (`PIL.ImageOps.exif_transpose`): a camera stores a portrait as a
+  landscape with an orientation, and a plain read gave the model the
+  landscape. A 16-bit greyscale image (Pillow's `I;16` modes, and mode `I`
+  with every value from 0 to 65,535, which some versions of Pillow open a
+  16-bit PNG in) is scaled from 0..65,535 to 8 bits before it is made RGB,
+  or a mask L: Pillow's conversion clips such a value to 255, which made a
+  16-bit reference white: on Vega, image to image from a grey gradient of 0
+  to 65,535 made an image of mean grey 254.1 of 255, and makes one of 127.3
+  with the scaling. An image wfpy cannot know the white of is refused with
+  `bad-input`, which names its mode and asks for an 8-bit or 16-bit
+  greyscale image or an RGB one: mode `I` with a value outside 0..65,535,
+  and mode `F` (floating point, white at 1.0 in one file and at 255 in
+  another). Read as they were, a float image of 0 to 1 came out black, and
+  one of 32-bit integers up to 100,000 all 0.
 - **A single image input needs no role.** It is the reference image of an
   image-to-image generation, or the first frame of a video.
 - **Two or more image inputs each need a role**, given in `options["roles"]`:
@@ -747,16 +762,29 @@ packages and the device when it is first used. A mismatch is reported then,
 with the interpreter's path:
 
 ```
-host 'default' (/usr/bin/python3.10): the diffusers engine needs diffusers,
-which is not installed for this interpreter. Name an interpreter with
-diffusers and the PyTorch build for this GPU in [hosts.default] python =
-(Python 3.11 or newer), or install wfpy[local] for this one.
+host 'default' (/usr/bin/python3.10, Python 3.10): the diffusers engine needs
+torch, diffusers, transformers, accelerate, safetensors, Pillow, which are not
+installed for this interpreter. diffusers needs Python 3.11 or newer, so
+wfpy[local] installs nothing on 3.10: name an interpreter of Python 3.11 or
+newer with diffusers and the PyTorch build for this GPU in [hosts.default]
+python =
 ```
+
+On Python 3.11 and newer, the message ends instead with the two ways out:
+name such an interpreter, or install PyTorch and then `wfpy[local]` for this
+one. A package that is installed and fails to import is said as such, with
+its error.
 
 On CUDA, the engine compares the device's compute capability with
 `torch.cuda.get_arch_list()`. It refuses a build that has no kernels for the
-device, and names both. Without that check, the first operator fails with a
-message about kernel images that names neither.
+device, and names both, with the device's name and the interpreter to change
+(`[hosts.<name>] python =`). A binary for `sm_XY` runs on a device of major X
+and a minor of Y or more, and PTX for `compute_XY` on any device of XY or
+more. Without that check, the first operator fails with a message about
+kernel images that names neither. It also refuses a device the build does not
+see: `cuda` where `torch.cuda.is_available()` is false, a `cuda:N` past
+`torch.cuda.device_count()` (which `CUDA_VISIBLE_DEVICES` renumbers), and
+`mps` where the build has none.
 
 ### The protocol
 
@@ -791,23 +819,24 @@ whose extension is not that of its port.
 
 Every request carries an `id`, and every reply carries the `id` it answers and
 `ok`. Requests may overlap. The host reads them on its main thread and runs
-each `load`, `generate` and `release` on a thread of its own, so that it can
-read a `cancel` while a generation runs. The table gives the fields of pull
-request 1; `pipeline`, `weightsMb`, `download` and `pull` come with the
-diffusers engine.
+each `load`, `generate`, `pull` and `release` on a thread of its own, so that
+it can read a `cancel` while a generation or a download runs.
 
 | request (wfpy to host) | what the host does | reply |
 | --- | --- | --- |
-| `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ...}` | checks the protocol version and records the device and the number of slots | `python`, `pid`, `protocol`, `executable` |
-| `{"op": "load", "key": ..., "engine": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "settings": {...}}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` first, when it loads or waits for another request's load of the key; `settings` are the fake engine's table keys | `loadMs` (0 if it was already loaded), `engine`; `pipeline` (its class) and `weightsMb` from the diffusers engine |
-| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}}` | waits for the model's lock and a slot on the device; generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs`, `steps` |
-| `{"op": "cancel", "target": <id>}` | marks request `target`; the generation stops at the end of its current step | `ok` at once; request `target` ends with the error `cancelled` |
+| `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ..., "threads": ..., "memoryMb": ..., "headroomMb": ...}` | checks the protocol version and records the device, the number of slots, PyTorch's CPU threads and the memory budget (see The pool in the host) | `python`, `pid`, `protocol`, `executable` |
+| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` first, when it loads or waits for another request's load of the key; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys | `loadMs` (0 if it was already loaded), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes` |
+| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}}` | waits for the model's lock and a slot on the device; generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs`, `steps`; `pipeline` and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it |
+| `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
 | `{"op": "release", "key": ...}` | drops the model and empties the device's cache | `ok` |
-| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ...}` | downloads into the cache (see Downloads) | `files`, `bytes`, `path` |
+| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ...}` | says whether the model is in the cache, after a download when `download` is true (see Downloads); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`; `cache` |
 
 The host answers every request at once, with its reply or with an event, so
 that wfpy can tell a host that works from one that does not answer. A `load`
-that loads sends `loading` first. A `generate` sends events before its reply,
+that loads sends `loading` first, and a `pull` sends `checking`. A download,
+in a load or a pull, sends `downloading` when it starts (with the model, the
+revision and the cache), then every second with `bytes` and `seconds` so far,
+and `downloaded` at its end. A `generate` sends events before its reply,
 each with the request's `id`:
 
 - `waiting`, with `for` (`model` or `device`) and, for a model, `holder` (the
@@ -831,18 +860,19 @@ Each code comes with a message written for the person who reads the run's log:
 | code | when |
 | --- | --- |
 | `bad-request` | a request the host cannot read (a fault of wfpy) |
-| `bad-options` | the pipeline refused the options (a size or frame count it does not take); the pipeline's message is quoted |
+| `bad-options` | the pipeline refused the options before its first step (a size or frame count it does not take), and the pipeline's message is quoted; or the engine refused them before the call (a size that is not a multiple of the pipeline's factor, a `strength` that leaves no step). The model is kept |
 | `engine-missing` | the engine's packages cannot be imported by the host's interpreter |
 | `device-unsupported` | the PyTorch build has no kernels for the device |
-| `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps (see Video) |
+| `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps, diffusers makes no pipeline of the form asked (text to image, image to image, inpainting), or the model is asked for video, which the engine makes from pull request 5 (see Video) |
 | `not-cached` | the model is not in the cache, and the request did not allow a download |
 | `download-failed` | the download was allowed and failed (the network error is quoted) |
-| `unsafe-model` | the model has no safetensors weights, or names a pipeline class that diffusers does not define |
+| `unsafe-model` | the model has no safetensors weights for each of its parts, asks for code of its own, or names a pipeline or a component class that diffusers and transformers do not define (see Safety) |
 | `no-memory` | a load that does not fit (see The pool in the host) |
-| `out-of-memory` | the device ran out of memory during a load or a generation |
-| `bad-input` | a reference or a mask that cannot be read as an image |
+| `out-of-memory` | the device ran out of memory during a load or a generation; after a generation's, the model is released (see Engines) |
+| `bad-input` | a reference or a mask that cannot be read as an image, or whose white wfpy cannot know (32-bit integers beyond 0..65,535, floating point) |
 | `cancelled` | the request was cancelled |
-| `failed` | any other exception: its type and message; the traceback goes to stderr |
+| `released` | a generation's model was released while it waited for it (by the error of the generation before it), or between its load and its request: wfpy loads the model again and sends the generation again (see Engines) |
+| `failed` | any other exception: its type and message; the traceback goes to stderr. After a pipeline's, the model is released (see Engines) |
 
 A message the host cannot read gets `bad-request`, and the host goes on: one
 that is not JSON or not an object, an `id` or a cancel's `target` that is
@@ -897,17 +927,30 @@ either: `close` takes the lock of the writes for at most 10 s, and kills the
 host when it cannot.
 
 Two waits are not counted against `timeout_ms`, and the message at their
-limit names it (`load_timeout_s`, `wait_timeout_s`):
+limit names it (`load_timeout_s`, `wait_timeout_s`). The message of each of
+the three limits of a host's table (these two and `cancel_grace_s`) gives
+its value, its host, and the file that set it, or says that it is wfpy's
+default:
+
+```
+illustrate: model 'vega' on host 'default': waited longer than
+wait_timeout_s = 60 s of host 'default', set in
+/work/project/.wfpy/connectors.toml, for the model and the device
+```
 
 - **The wait for the model's lock or the device's slot,** from the host's
   `waiting` event. That time belongs to another firing's generation, which is
   limited by that firing's own `timeout_ms`. It has its own bound,
   `wait_timeout_s` in the host's table (3600 by default); past it the request
   is cancelled and the firing raises.
-- **The load,** from the host's `loading` event. It is limited by
-  `load_timeout_s` in the host's table (900 by default). A load cannot be
-  cancelled, because `from_pretrained` offers no hook, so a load that runs
-  past its limit kills the host.
+- **The load,** from the host's `loading` event, a download it makes
+  included. It is limited by `load_timeout_s` in the host's table (900 by
+  default), and the message at the limit names the file that set it. The
+  library's load cannot be cancelled, because `from_pretrained` offers no
+  hook, so a load that runs past its limit kills the host. A download past
+  it is cancelled instead: the host kills the process that downloads, and is
+  killed itself only if it has not answered within `cancel_grace_s`. An
+  interrupt cancels a load without waiting for it (see Lifecycle).
 
 ### One host per what
 
@@ -1000,7 +1043,7 @@ too).
 ### The pool in the host
 
 **The key of a loaded model** is `(engine, model, revision, variant, dtype,
-kind, offload)`, and for the fake engine its table's keys. The device is the
+kind, offload, vae_tiling)`, and for the fake engine its table's keys. The device is the
 host's, and a host has one device. Once they exist, the options that change
 the weights (a LoRA, another VAE, a ControlNet) join the key. Options that change only one
 call are not part of it: the prompt, the size, the steps, the guidance, the
@@ -1019,34 +1062,73 @@ the host's table. Two models on one GPU can run together where memory allows,
 but they share the same compute. With the default, the second one waits, and
 a line of the waiting firing says so.
 
-**The memory budget.** Before a load on CUDA, the host estimates the memory the
-weights need. The estimate is the size of the safetensors files it will read,
-scaled by the ratio of the loaded dtype to the stored dtype; each file's header
-gives the dtype of every tensor. The host compares that estimate with one of:
+**The memory budget.** The budget is checked when a model loads, and only
+then: a generation is never refused for memory. Before a load on CUDA, the
+host estimates the memory the weights need. The estimate is the size of the tensors in the safetensors files
+it will read (those of the table's variant, where a part has them), scaled by
+the ratio of the loaded dtype to the stored dtype; each file's header gives the
+dtype and the size of every tensor, and nothing else of the file is read. The
+host compares that estimate with one of:
 
-- the device's free memory (`torch.cuda.mem_get_info`) less a headroom
-  (`headroom_mb`, 2048 by default);
-- or, when the host's table sets `memory_mb`, that figure less what the host's
-  loaded models take.
+- without `memory_mb` in the host's table: the device's free memory
+  (`torch.cuda.mem_get_info`), with the memory the host's PyTorch holds and
+  does not use (`torch.cuda.memory_reserved` less
+  `torch.cuda.memory_allocated`, which the device counts as used and the
+  load can take), less a headroom (`headroom_mb`, 2048 by default);
+- with `memory_mb`: that figure, less the weights of the loaded models, less
+  the largest generation of a loaded model (the `max_concurrent` largest,
+  when more than one generation may run at once).
 
-A load that does not fit is refused with `no-memory`. For example (the figures
-are illustrative):
+A model's figures are its own: its weights on the device (none with an
+offload), and what its largest generation allocated over what was allocated
+before it (`torch.cuda.max_memory_allocated` after the call, less
+`torch.cuda.memory_allocated` before it, the peak reset at the call's start),
+the highest over its generations. They are not the process's. The first
+version of the engine took the process's reserved memory at a model's first
+generation, which counted the models loaded before it and the cache PyTorch
+kept: a host with `memory_mb = 20000` that held 12,790 MiB in all refused a
+third model of Vega with "0 MB are left", and a host with `headroom_mb =
+20000` refused a second when 22,781 MiB were free. Generations that overlap
+(`max_concurrent` above 1) can make a model's figure larger than its own,
+since the peak PyTorch reports is the process's: the figure is approximate
+there, and errs toward a refusal. The figures are PyTorch's allocated
+memory; nvidia-smi shows about 400 MiB more for the host, its CUDA context
+and PyTorch's cache.
+
+A load that does not fit is refused with `no-memory`, with the figures used.
+For example (the weights of 'cogvideox' are illustrative; Vega's are
+measured):
 
 ```
-host 'default' (cuda:1): loading 'cogvideox' needs about 13,400 MB of weights
-and 11,900 MB are free after the headroom. Loaded: vega (9,540 MB at its peak,
-last used 2 s ago). Name another host for 'cogvideox' in [models.cogvideox]
-host =, or give the host more memory.
+host 'default' (cuda:0): loading 'cogvideox' needs about 13,400 MB of
+weights, and 10,474 MB are left of memory_mb = 20,000 once the 6,282 MB of
+weights loaded and the 3,244 MB of the largest generation of a loaded model
+are counted. Loaded: vega (3,141 MB of weights, and 3,244 MB more at its
+largest generation, last used 2 s ago), vega-tiled (3,141 MB of weights,
+and 3,234 MB more at its largest generation, last used 1 s ago). Name
+another host for 'cogvideox' in [models.cogvideox] host =, or give the host
+more memory.
 ```
 
-The figure that matters is the peak, not the weights. Vega's weights are
-3.3 GB, but its process peaked at 9,540 MiB of GPU memory at 1024 by 1024
-(second study, section 4.2). The host therefore records each model's peak at
-its first generation (`torch.cuda.max_memory_reserved`) and names it in the
-message. A generation that runs out of memory anyway fails with
-`out-of-memory`, which names the loaded models the same way. A model loaded
-with CPU offload (see Video) skips the check, since its weights do not stay on
-the device. The host evicts nothing in 1.5.0 (see What 1.5.0 does not do).
+Measured on the GV100 with the case of the review, `memory_mb = 20000`, at
+1024 by 1024: Vega in float16 6,385 MB (3,141 of weights and 3,244 at its
+generation), the same with the VAE's tiling 6,375, and in bfloat16 9,158.
+The three load, and the host then holds 20,318 MiB by nvidia-smi: more than
+`memory_mb`, because a model's generation is known only once it has run. The
+budget keeps room for the largest generation known, and the bfloat16 model's
+first added 6,017 MB, where the largest known had added 3,244 (see What
+1.5.0 does not do). For the same reason, a generation larger than a loaded
+model's earlier ones takes the host past `memory_mb` with no message: in the
+second round of the review, a model first used at 512 by 512 and then at
+2048 by 2048 took a host of `memory_mb = 20000` to 26,928 MiB.
+
+A generation that runs out of memory anyway fails with `out-of-memory`,
+which names the other loaded models the same way, and the model is released
+(see Engines). A load that runs out of memory gives back what it had moved
+to the device once its error is gone: a collection first (a pipeline and its
+hooks hold each other), then PyTorch's cache. A model loaded with an offload
+skips the check, since its weights do not stay on the device. The host evicts
+nothing in 1.5.0 (see What 1.5.0 does not do).
 
 ### Lifecycle
 
@@ -1068,7 +1150,11 @@ the device. The host evicts nothing in 1.5.0 (see What 1.5.0 does not do).
   its nested workflows). On a Ctrl-C, before the executor waits for the
   firings in flight, it wakes each of them: a generation is cancelled at the
   end of its step, with the usual grace and kill, and a load in progress is
-  left to finish on the host. A run interrupted in the middle of a 100 s
+  cancelled without a wait. A download stops at once, since the host kills the
+  process that downloads; a load that has not begun its download does not
+  begin it; and one in the library's load, which offers no point at which to
+  stop, ends on the host, where the next firing finds the model loaded. A
+  Ctrl-C while a download past its limit is being stopped kills the host. A run interrupted in the middle of a 100 s
   generation raised `KeyboardInterrupt` 100.7 s after it started; it now
   does after 1.0 s, the two steps of 200 ms before the interrupt included.
   Another run in the same process keeps its host and its generations, unless
@@ -1168,21 +1254,27 @@ host = "default"
 | --- | --- | --- |
 | `engine` | `diffusers` | `diffusers` or `fake` on `local`; `http` on `http-media` |
 | `model` | the table's name | a hub id or a folder; the server's model name for `http` |
-| `revision`, `variant`, `dtype` | none (the hub's default branch), none, `auto` | what is loaded (`auto`: float16 on CUDA, float32 on the CPU) |
-| `offload`, `vae_tiling` | `none`, `false` | memory savings for large models (see Video) |
+| `revision`, `variant`, `dtype` | none (the hub's default branch), none, `auto` | what is loaded (`auto`: float16 on CUDA and MPS, float32 on the CPU) |
+| `offload`, `vae_tiling` | `none`, `false` | memory savings for large models: `model`, `sequential` or `group` CPU offload, on CUDA only, and the VAE's tiling (see Engines and Video) |
 | `host` | `default` | the `[hosts.*]` table it runs on |
-| `download` | `false` | whether this machine allows a run to download it (see Downloads) |
+| `download` | `false` | whether this machine allows a run to download it; read from the user's file only (see Downloads) |
 | `token_env` | none | the variable that holds a Hugging Face token, for a model that needs one |
 | `endpoint`, `api`, `api_key_env` | none, `openai`, none | for `engine = "http"` (see The HTTP media transport) |
 
-Pull request 1 acts on `python`, `device`, `env`, `max_concurrent` and the
-three limits of a host, and on `engine`, `model`, `revision`, `variant`,
-`dtype`, `offload` and `host` of a model. The other keys of the two tables
-(`threads`, `memory_mb`, `headroom_mb`, `vae_tiling`, `download`,
-`token_env`) come with the diffusers engine; until then a table that sets one
-is refused, with a message that says so, so that a key written now is never
-read and ignored. On the fake engine, `dtype` and `offload` are part of the
-loaded model's key, and that is all they do.
+Every key of the two tables is acted on, and one that a table does not take
+is refused, so that a key written is never read and ignored. `threads` sets
+PyTorch's CPU threads when the diffusers engine is first used; `memory_mb` and
+`headroom_mb` are the memory budget of a load on CUDA (see The pool in the
+host); `vae_tiling` tiles the VAE, or says in the load's line that the
+pipeline has no VAE that tiles; `download` and `token_env` are described under
+Downloads. `download = true` is read from the user's file only: a
+workspace's file that sets it is refused when its table is read, and one
+that sets `download = false` denies the project the download, over the
+user's `true`. `threads` must be 1 or more, `memory_mb` more than 0,
+`headroom_mb` 0 or more, and `token_env` the name of a variable. The fake engine's table
+refuses `download` and `token_env`, since it downloads nothing; on it
+`dtype`, `offload` and `vae_tiling` are part of the loaded model's key, and
+that is all they do.
 
 A host's `python` and `env` are trusted as a connector's `command` and `env`
 are: a project checked out with a `.wfpy/connectors.toml` names an executable
@@ -1219,36 +1311,143 @@ cache, the firing fails with the code `not-cached`, and wfpy raises with this
 message (filled in with the table's name, the id, the revision and the host):
 
 ```
-model 'vega' (segmind/Segmind-Vega at 7714c43) is not in the Hugging Face
-cache of host 'default' (HF_HOME=/data/hf), and this run may not download it.
+illustrate: model 'vega' (segmind/Segmind-Vega at 7714c43) is not in the
+Hugging Face cache of host 'default', and this run may not download it.
   Download it once:              wfpy models pull vega
   Or let this run download it:   wfpy run illustrate.py --allow-model-download
-  Or allow it on this machine:   download = true in [models.vega]
+  Or allow it on this machine:   download = true in [models.vega] of ~/.config/wfpy/connectors.toml
+The host looked: segmind/Segmind-Vega at 7714c43 is not in the Hugging Face
+cache of host 'default' (/data/hf/hub): <the hub's own reason>
 ```
+
+A model in the cache whose download did not end is not in it: the hub lists
+the commit's files before it fetches them, and writes each one under a
+temporary name that it renames once the file is whole, so a download stopped
+at any point leaves a snapshot that the hub calls incomplete. The host also
+checks that each part of the model that has a `config.json` has a weight
+file, for a copy that has no such listing (one copied by hand). A later
+download fetches the rest. huggingface_hub 2.8 gives each temporary file a
+name of its own and never takes one up again, so a partial file left behind
+stays in the cache for good, up to the size of the file. The host removes
+those of a download it ends: it stops the download's process (`SIGSTOP`),
+waits until it is stopped, reads which files it has open (`/proc/<pid>/fd`,
+on Linux), kills it, and removes them. It ends its downloads so on a cancel,
+past `load_timeout_s`, and when it ends itself by the end of its stdin or its
+parent gone, before it exits, within 3 s in all (`DOWNLOAD_END_S`): a run
+that a Ctrl-C ends closes its host right after the cancel, which it does not
+wait for, and the host must not exit first. The first version of the engine
+did, and a Ctrl-C during a run's download left the partial file in each of
+eight runs of the review's case. A download process also removes its own
+when it ends because its host is gone without ending it (a host killed or
+crashed, alone or with wfpy), within a second (`PARENT_POLL_S`). That holds
+for a download the host had stopped, between its `SIGSTOP` and its kill,
+when the host died: a stopped process cannot run its watch, and the host,
+its session's leader, is not there to continue it. On Linux, the download
+asks first (`prctl(PR_SET_PDEATHSIG, SIGCONT)`) to be continued when the
+host's thread that started it ends, which is the host's end, since that
+thread waits for the download and ends it before it returns; it then names
+itself `wfpy-download`, and the host stops only a download of that name, so
+that none is stopped before it asked. A partial
+file, a name that ends in `.incomplete`, can still be left by a download
+killed with its host's process group, which wfpy does on a second Ctrl-C, to
+a host that does not stop within `cancel_grace_s`, to one that does not exit
+within the 10 s a close gives it, and to the group of a host that died, once
+it has read the host's last lines of stderr, which it waits for up to 2 s,
+or at once when the host died while wfpy closed it (a
+wfpy killed outright kills nothing: its host reads the end of its stdin and
+ends its downloads); a host killed alone during a run's download of the
+stand-ins left no partial file in 5 runs of 5. It can also be left on a
+system without `/proc`, by a kill in the moment after the hub has written
+a whole file and closed it, before it renames it, and by a download that a
+call blocked in the kernel for more than `STOPPED_WAIT_S` (0.5 s; a slow
+or network file system) keeps from stopping: the host reads its files when
+the wait ends, and a file it opens after that read is not removed. The size
+a download reports counts a file that the hub has moved to its shared store
+(a link in the repository's `blobs`) as the file it links to.
 
 **Three things allow a download:**
 
 - **The command `wfpy models pull <name or id> [--revision R]`.** It starts the
   model's host, downloads the model, prints the files and their total size,
-  and exits. This is how a machine is prepared, and it is the first line of the
-  message.
+  and exits; a model in the cache already is not downloaded again. This is how
+  a machine is prepared, and it is the first line of the message. The name is
+  resolved as an agent's `model=` is, from the workspace of the folder it runs
+  in (`--workspace` names another). A folder is not pulled: a run loads it
+  where it is, and a copy into the cache would need a commit id that no hub
+  gave it. A Ctrl-C stops the download and exits with status 130.
 - **The run option `allow_model_download=True`** (`wfpy run
   --allow-model-download`). It allows the downloads of that run only.
-- **The key `download = true`** in a `[models.*]` table. This is a standing
-  permission from the person who owns the machine's file.
+- **The key `download = true`** in a `[models.*]` table of the user's
+  connectors file (`~/.config/wfpy/connectors.toml`). This is a standing
+  permission from the person who owns the machine. A workspace's file
+  cannot give it: a project checked out would allow itself a download. One
+  that sets `download = true` is refused when the table is read:
+
+```
+.wfpy/connectors.toml: [models.vega]: download = true is read from the
+user's connectors file only (~/.config/wfpy/connectors.toml), since a
+project may not allow itself a download. Allow it on this machine with
+download = true in [models.vega] of the user's connectors file, for one run
+with wfpy run --allow-model-download, or download the model first with wfpy
+models pull vega
+```
+
+  A workspace's `download = false` is read: the project denies itself the
+  download, and wins over the user's `true`, as a workspace's value does for
+  every key. The user's file counts only outside the project: one that is
+  inside the folder that holds the workspace's `.wfpy`, links resolved (a
+  `XDG_CONFIG_HOME` in the checkout, a link to a file there), is a file the
+  project could write, and its `download = true` is refused, saying so. A
+  relative `XDG_CONFIG_HOME` is ignored, as the XDG specification says: it
+  would name a folder of wherever wfpy runs.
 
 `wfpy models list` prints the tables (`[models.*]` and `[hosts.*]`) and the
-file each one comes from. With `--check`, it also says whether each model is in
-its host's cache.
+file each one comes from; `--json` prints them as one object. A table
+written wrong is said in one line, `Error:` and the file, with status 1, as
+`wfpy models pull` and every other command say an error; a file with one
+invalid table is refused as a whole. With `--check`,
+it also says whether each model would load, by asking its host, which it
+starts; it downloads nothing. The host runs the check a load runs, on the
+copy in its cache, and each model is said to be:
+
+- in the cache;
+- in the cache, and refused, with the reason (`unsafe-model`: weights that
+  only pickle reads, or a class of the model's own). diffusers' own look
+  into the cache refuses nothing there, so the check is the engine's;
+- not in the cache, with the hub's reason (a copy whose download did not
+  end is not in it);
+- not checked, because its host cannot start, or cannot run the diffusers
+  engine (a package missing), with the reason.
+
+With `--check`, the exit status is 1 when a model would not load, and 0 when
+every one would; without it, `wfpy models list` exits with 0. A Ctrl-C ends
+the check with status 130 and one line, as it ends a pull.
 
 **The host downloads, never wfpy itself.** The download runs in the host's
 environment, where `huggingface_hub` is installed, into that environment's
 cache (`HF_HOME`). It uses diffusers' `DiffusionPipeline.download`
 (`pipeline_utils.py`, diffusers 0.43.0), which selects the files of a pipeline
 for one variant and accepts `use_safetensors` and `trust_remote_code`. It is
-called with `use_safetensors=True`, `trust_remote_code=False`, and no token
-unless `token_env` names one. A run that downloads says so on its log line
-before the download starts, naming the model and the host.
+called with `use_safetensors=True`, `trust_remote_code=False`, and
+`token=False` unless `token_env` names a variable, whose value is then the
+token: a token in `HF_TOKEN` or in the hub's token file is never sent. A host's
+`env` may hold any variable, `HF_TOKEN` included; only `token_env` makes one a
+token. A run that downloads says so on its log line before the download
+starts, naming the model, the host and the cache; it says how far it is every
+10 s, and its end with the size and the time. The run's event stream gets
+`agent.generation.downloading` every second and `agent.generation.downloaded`.
+
+**The download runs in a process of its own,** which the host starts with its
+own interpreter (`<python> -I _model_host.py --download <host's pid>`) and
+which writes nothing but its answer on its stdout; what the hub prints goes to
+the host's stderr. A cancel kills that process at once, so the host keeps
+every model it holds, and removes its partial files (above). The download counts within the load's `load_timeout_s`
+(see Timeouts and cancel), and a Ctrl-C cancels it. The process is in the
+host's process group, which wfpy ends when it kills the host, and it watches
+the host as the host watches wfpy: it ends within a second of the host's end
+when no one is left to end the group (a wfpy killed outright). It compares its
+parent with the pid the host gave it, not with one it reads, since a host that
+died before the read would leave nothing to see change.
 
 **What CI sees.** The test suite uses the `fake` engine, which needs no cache
 and no network. If CI runs a workflow with a diffusers model, it fails at its
@@ -1271,12 +1470,82 @@ says that this variable forbids the download.
 - **`diffusers`.**
   - Images go through `AutoPipelineForText2Image`, with
     `AutoPipelineForImage2Image` and `AutoPipelineForInpainting` made from it by
-    `from_pipe`.
+    `from_pipe` at their first use. The image inputs choose the form: none is
+    text to image, a reference is image to image, a reference and a mask are
+    inpainting.
   - Video goes through the pipeline class that the model's `model_index.json`
-    names (see Video).
-  - The model is loaded with `use_safetensors=True`, with the variant and dtype
-    of its table, and moved to the device (or given the offload of its table).
-  - The pipeline's progress bar is turned off.
+    names (see Video), from pull request 5; until then a video agent on this
+    engine fails with `unsupported-pipeline`.
+  - The model is loaded with `use_safetensors=True`, `local_files_only=True`
+    and `trust_remote_code=False`, with the variant and dtype of its table
+    (`auto` is float16 on CUDA and MPS, float32 on the CPU), and moved to the
+    device, or given the offload of its table: `model` and `sequential` are
+    diffusers' CPU offloads, `group` its group offload at leaf level. An
+    offload needs CUDA, and is refused with `bad-options` on another device.
+  - A pipeline whose call takes no `callback_on_step_end` is refused with
+    `unsupported-pipeline`, since a generation on it could not be cancelled.
+  - A firing's outputs are one call, with `num_images_per_prompt` and a
+    generator per output's seed, on the device. The options map to the call's
+    arguments (`size` to `width` and `height`, `steps`, `guidance`,
+    `strength`), and one the pipeline's call does not take is refused with
+    `bad-options`, never dropped. An image-to-image call takes no size, so a
+    `size` resizes the reference; inpainting without a `size` keeps the
+    reference's, to the multiple of the pipeline's factor below it.
+  - A `size` whose sides are not multiples of the pipeline's factor is
+    refused with `bad-options` before the call, naming the sizes below and
+    above that are: the factor is that of its image processor (16 for FLUX,
+    whose latents are packed two by two), and its VAE's times its
+    transformer's patch size where it has one (16 for Stable Diffusion 3); 8
+    for SDXL. Text to image and inpainting refuse such a size in their own
+    check, and image to image makes an image smaller than asked.
+  - A `ValueError` of the pipeline before its first step is `bad-options`,
+    with the pipeline's message, and the model is kept: it is diffusers'
+    check of its arguments, before any module runs (`check_inputs`), or of
+    the steps a strength leaves, after the prompt's encoding, which changes
+    nothing of the model. A model left in a bad state all the same would fail
+    its next call with another error, which releases it.
+  - Image to image and inpainting run `int(steps * strength)` of their
+    steps. With none, image to image failed inside PyTorch ("cannot reshape
+    tensor of 0 elements") and inpainting with its own `ValueError`, each
+    once it had encoded the prompt: the engine refuses such options with
+    `bad-options` before the call, naming the two options and the least
+    `steps` that runs a step at that strength (10 at a strength of 0.1).
+  - **A pipeline that raised is not called again.** After an error of the
+    pipeline's call (out of memory, any error once a step has run, any error
+    but a `ValueError` before one), the host releases the model before it
+    answers, and the message says so, with the memory PyTorch holds then; the
+    next firing loads the model again. A generation that waited for the
+    model is answered `released`, and wfpy loads the model again (once for
+    all who waited) and sends the generation again, `RELOADS_AT_MOST` (2)
+    times at most for one generation; past that it fails, saying how many
+    times the model was released under it. Each load is bounded by
+    `load_timeout_s` from its `loading` event, each wait by
+    `wait_timeout_s`, and the generation's time is counted against
+    `timeout_ms` across the attempts; an interrupt stops each wait. The
+    run's log says that the model was released and is loaded again. A
+    generation whose load came before such a release and whose request came
+    after it is told `released` too. An error can leave a pipeline in a
+    state that fails every later call: SDXL upcasts its VAE to float32 for
+    the decode and casts it back after it, so an out-of-memory error in the
+    decode left it in float32, and each later generation failed with "Input
+    type (c10::Half) and bias type (float) should be the same". It also held
+    the call's tensors: after an out-of-memory error at 3584 by 3584, the
+    host held 29,088 MiB until the model was released. Released, it holds 400
+    MiB (its CUDA context), and the next generation loads Vega again in 2.3 s
+    and makes its image. The engine's error keeps the pipeline's message
+    only, and the cache is emptied once the error is gone, a collection
+    first. The one exception is the engine's own cancel at the end of a step,
+    which raises before the decode: the model is kept, and a generation after
+    a cancel on the same loaded model makes a whole image (on Vega, in the
+    manual script).
+  - A PNG gets the `parameters` text chunk; a JPEG or a WebP is written by
+    its extension.
+  - The pipeline's progress bar is turned off. What the engine and its
+    libraries print goes to the host's stderr, the download's process
+    included.
+  - The load's line in the run's log names the pipeline, the dtype and the
+    device, the size of the weights, and the versions of torch and
+    diffusers.
 - **`fake`.** A standard-library engine for tests and examples.
   - For an image port, it writes a valid PNG: an `IHDR`, a `tEXt` chunk with
     the request, an `IDAT` and an `IEND`, each with its CRC. The colour comes
@@ -1328,12 +1597,16 @@ on the GPU:
 - **Each requirement carries the marker `python_version >= '3.11'`.** This
   means `pip install "wfpy[local]"` succeeds on Python 3.10 and installs
   nothing more; the host then says what is missing (above).
-- **The README's Dependencies table gains the rows above.**
+- **The README's Dependencies table gains the rows above** (those of `local`
+  in pull request 2, those of `video` in pull request 5).
   `tests/test_dependency_docs.py` reads the bound before the marker, so the
-  rows match `pyproject.toml`. The table also gains one sentence: "The `local`
-  extra does not install PyTorch: install the build for your GPU from
+  rows match `pyproject.toml`. The table is followed by: "The `local` extra
+  does not install PyTorch: install the build for your GPU from
   https://pytorch.org first; on a Volta or older NVIDIA GPU that is
-  `torch==2.14.1` from the CUDA 12.6 index."
+  `torch==2.14.1` from the CUDA 12.6 index." It also says what a user on
+  Python 3.10 does: make an environment of Python 3.11 or newer with PyTorch
+  and the five packages, without wfpy, and name its interpreter in
+  `[hosts.<name>] python`.
 
 A host on another interpreter does not need wfpy installed. Its environment
 needs PyTorch, then `diffusers transformers accelerate safetensors Pillow`
@@ -1347,12 +1620,32 @@ transport.
   `unsafe-model`.
 - **No remote code.** `trust_remote_code` is always `False`, and
   `custom_pipeline` is never passed. A model whose `model_index.json` names a
-  class that diffusers does not define is refused before the load.
-- **No token unless configured.** The host's environment sets
-  `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` and `HF_HUB_DISABLE_TELEMETRY=1`. The host
-  passes `token=False` unless the model's table names `token_env`. A token
-  found on the machine is never used by default.
-- **No download unless allowed** (see Downloads).
+  pipeline or a component class that diffusers does not define, a component
+  of a library other than diffusers and transformers (or a module of
+  `diffusers.pipelines`, as a safety checker is), is refused before the load,
+  as is a download that diffusers refuses for code of the model's own.
+  diffusers' two refusals are recognised by their own words ("Could not find
+  the necessary `safetensors` weights", "Pass `trust_remote_code=True`"),
+  which `tests/manual/check_real_model.py` holds to diffusers' source.
+- **No token unless configured.** The host sets
+  `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` and `HF_HUB_DISABLE_TELEMETRY=1` in its own
+  environment when it starts, over what its table's `env` says, so the
+  process that downloads has them too. The host passes `token=False` unless
+  the model's table names `token_env`. A token found on the machine is never
+  used by default.
+- **`token_env` is read from a workspace's file too.** It names a variable,
+  not a token, and a project already chooses its hosts' interpreter and
+  environment: a workspace whose table names `token_env = "HF_TOKEN"` sends
+  the user's token to the hub, and a workspace's host `env` can name another
+  endpoint (`HF_ENDPOINT`), to which that token then goes. The trust is that
+  of the project's own code, which a run executes anyway; a project not
+  trusted is not run.
+- **No download unless allowed** (see Downloads), and a workspace's file
+  cannot allow one, nor a user's file inside the project. Where the home
+  folder is itself the checkout (a container, a CI job) and the project has
+  no `.wfpy`, wfpy cannot tell the user's file from the project's: the
+  user's `~/.config/wfpy/connectors.toml` is then a file of the checkout,
+  and its `download = true` counts.
 - **No writes outside the paths of a request** (see The protocol).
 - **What a model makes is not checked.** A local model has no moderation of its
   own, and wfpy adds none. An image validator can check the output.
@@ -1609,13 +1902,14 @@ read 2026-12-18):
 
 | table key | diffusers call | the docs say |
 | --- | --- | --- |
-| `offload = "model"` | `enable_model_cpu_offload()` | a "faster alternative" to sequential offload, with smaller savings; 19 GB against 33 GB for CogVideoX-5b (CogVideoX page) |
-| `offload = "sequential"` | `enable_sequential_cpu_offload()` | "extremely slow"; under 4 GB against about 33 GB for CogVideoX |
-| `offload = "group"` | `enable_group_offload(...)` | with `use_stream=True`, needs "2x the amount of memory as the model size" of CPU memory |
+| `offload = "model"` | `enable_model_cpu_offload(device=<the device>)` | a "faster alternative" to sequential offload, with smaller savings; 19 GB against 33 GB for CogVideoX-5b (CogVideoX page) |
+| `offload = "sequential"` | `enable_sequential_cpu_offload(device=<the device>)` | "extremely slow"; under 4 GB against about 33 GB for CogVideoX |
+| `offload = "group"` | `enable_group_offload(onload_device=<the device>, offload_type="leaf_level")`, without streams | with `use_stream=True`, needs "2x the amount of memory as the model size" of CPU memory |
 | `vae_tiling = true` | `pipe.vae.enable_tiling()` | 11 GB with model offload for CogVideoX |
 
 Offload is a machine setting: it goes in the model's table, not in the
-decorator, and it is part of the model's key. Offload installs hooks and must
+decorator, and it is part of the model's key. The four keys act from pull
+request 2, on an image model too. Offload installs hooks and must
 not be combined with `.to(device)` ("Don't move the pipeline to CUDA before
 calling" it), so the engine does one or the other. The diffusers memory page
 says `AutoencoderKLWan` supports neither slicing nor tiling, but its v0.43.0
@@ -1859,10 +2153,10 @@ CI unless the row says otherwise.
 | # | contents | offline tests | leaves for the next |
 | --- | --- | --- | --- |
 | 1 | The common surface and the local transport on the fake engine: `core.agent`'s checks, `options`, and the default of `timeout_ms`; `_generation_runtime.py` (the template, the seeds, the option schema, dispatch); `_model_host.py` (the protocol, the pool, the fake engine and its PNG and GIF); `_model_host_client.py` (start, requests, cancel, interrupt, host death, run counting, the bounds on every wait); reading `[hosts.*]` and `[models.*]`; the branches in `_step_agent`; the start line | refusals; template rules; seeds by instance path, fire count, attempt and port; two agents and one load; a cancel within one fake step; a killed host gives the firing's tokens back and the next run starts it again; validator retries with a new seed; journal replay starts no host; the last run's end ends the host; an interrupt cancels the run's generations and no other run's, in a control body too; a host being closed is not handed out; a PNG, JPEG and WebP through the staging reach the host by their own paths; a host whose wfpy is killed while a fork holds its stdin ends, also before it read its parent; every wait bounded; many runs leave no descriptor or thread | the diffusers engine |
-| 2 | The diffusers image engine (text to image, image to image, inpainting); the download rule; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; `test_dependency_docs.py` | the export |
+| 2 | The diffusers image engine (text to image, image to image, inpainting), with its dtype, offloads, VAE tiling, threads and memory budget; the download rule, a download in a process of the host's and its bound; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks; `tests/manual/check_real_model.py` | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; the engine's own logic against stub pipelines (`tests/model_host_stubs`: a small `diffusers`, `torch` and hub on the host's path, which the script's `--drift` holds to the real libraries); a Ctrl-C, a limit, a killed host and a killed wfpy during a download, and a plain run's Ctrl-C, whose host ends the download before it exits; a pipeline that raised released, and the memory given back; a refusal before the first step that keeps the model, and a generation whose model another's error released, loaded again; each model's memory figures; a reference's orientation, depth and the modes refused; a size that is not a multiple of the pipeline's factor, and a strength that leaves no step; a download its host stopped when the host died; which file may allow a download; what `list --check` says and its status; `test_dependency_docs.py` | the export |
 | 3 | The export and rewrite of `options`, rewrite's normalization at any depth, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the sidecar feature's content; `test_static_plan.py` | nothing |
 | 4 | `http-media` for images: the dialects, generations and edits, retries, fetching a URL, the usage | a loopback `http.server` stub per dialect; the retry and no-retry codes; the key withheld from another origin; a format mismatch. Needs `httpx`: runs in CI's `test-agent` job | video |
-| 5 | Local video: the video branch of the diffusers engine, MP4 and GIF writing, offload and tiling, the `video` extra | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
+| 5 | Local video: the video branch of the diffusers engine, MP4 and GIF writing, the `video` extra (the offloads and the VAE's tiling act from pull request 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
 | 6 (droppable) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
 | 7 | The example, the skill section and its tests, the README section, the CHANGELOG, the version 1.5.0 | `test_examples.py` with the `png` mode; `test_shipped_skill_claims.py`; `test_version.py` | nothing |
 
@@ -1872,15 +2166,24 @@ pull requests 2 and 4.
 
 Checks on the real model are not part of CI. Each of pull requests 2 and 5
 comes with a script and its output on this project's GV100. For 2, that is
-Vega: one image, image to image, a cancel, a host killed in the middle of a
-step, and two agents sharing one load. For 5, that is CogVideoX-2b, if its
-download is allowed.
+Vega: one image, image to image, inpainting, references read as they are
+shown, a strength refused, a Ctrl-C, a cancel and a generation after it on
+the same loaded model, a host killed in the middle of a step, two agents
+sharing one load, a run's download stopped by a Ctrl-C, `wfpy models list
+--check` and `pull`, and, behind an option, an out-of-memory error and the
+memory budget; the script is `tests/manual/check_real_model.py`, which also
+compares the stand-ins of the offline tests (`tests/model_host_stubs`) with
+the real libraries, and the library text they copy. For 5, that is CogVideoX-2b, if its download is allowed.
 
 ## What 1.5.0 does not do
 
 | limit | what would lift it |
 | --- | --- |
-| No eviction: a load that does not fit is refused | evicting the least recently used idle model, using the peak recorded for each model |
+| No eviction: a load that does not fit is refused | evicting the least recently used idle model, using the figures recorded for each model |
+| The memory budget is checked when a model loads: a generation is never refused for memory, and with `memory_mb`, the generation of a model being loaded is counted as the largest known, so its first, or one larger than its earlier ones, can take the host past `memory_mb` with no message. Its figures are PyTorch's allocated memory (nvidia-smi shows about 400 MiB more), approximate for a generation that overlaps another | a figure of each model's generation kept from an earlier run or given in its table, and a check before each generation of its size against the figures |
+| A generation whose model is released under it more than two times (each by another generation's error) fails | nothing: a model that fails each time is not worth a third load for one generation |
+| A partial file can be left by a download blocked in the kernel for more than `STOPPED_WAIT_S` (a slow or network file system), which opens a file after the host has read its files; and off Linux, by a host that dies between the stop of a download and its kill, which leaves the download stopped | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
+| Where the home folder is itself the checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and its `download = true` counts | nothing wfpy can see: such a project is trusted as the user |
 | A host is not shared across processes: a `wfpy run` child or a second terminal loads its own copy | a host reached over a socket, which is the wfpy 2.0 service direction |
 | No LoRA, ControlNet, VAE swap or IP-Adapter; the `control` role is only a name | weight options in the key and in the options |
 | Two firings on one model never share a batch | a batching window in the host |
@@ -1912,9 +2215,13 @@ download is allowed.
 2. **The download of CogVideoX-2b (13.8 GB)** for the video check. The brief
    for this proposal allowed one model.
 3. **Whether `wfpy models pull` should also accept a folder**, and copy it into
-   the cache.
-4. **Whether a host's `env` may set `HF_TOKEN`.** We say it must not, and that
-   `token_env` is the only route, so that a token appears in one place.
+   the cache. Decided in pull request 2: it does not. A run loads a folder
+   where it is, and a copy into the hub's cache would need a commit id that no
+   hub gave it.
+4. **Whether a host's `env` may set `HF_TOKEN`.** Decided in pull request 2:
+   it may, and it is not used. The host passes `token=False` unless a table's
+   `token_env` names a variable, so a token is sent from one place only,
+   whatever the environment holds.
 5. **The merge with 2.0.** A generation firing is a measured firing like any
    agent's (`timed-tokens.md`, phase 3). Nothing in this proposal reads the
    clock. That is to be checked when 1.5.0 is merged into the 2.0 branch.

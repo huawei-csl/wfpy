@@ -1,0 +1,1079 @@
+"""The diffusers engine on a real model and a real GPU: the check that pull
+request 2 of 1.5.0 comes with (docs/proposals/generation-agents.md, The pull
+requests of 1.5.0). It is not part of the test suite: pytest collects no
+file of this name, and CI has no GPU, no model and no network.
+
+What it does, and prints, with every local path replaced by a name:
+
+1. compares the stand-ins of ``tests/model_host_stubs`` with the real
+   libraries of the host's interpreter: every name they define exists there,
+   every parameter of theirs is one the real function takes, and the image
+   pipelines take the same arguments the engine looks for (``height``,
+   ``width``, ``strength``, ``callback_on_step_end`` and the rest); the two
+   messages of diffusers the host recognises are still diffusers' own;
+2. ``wfpy models list --check``;
+3. one run of four agents on one model: two text to image (one load between
+   them), one image to image and one inpainting from the first image;
+4. references read as they are shown (a JPEG with an EXIF orientation, a
+   16-bit grey PNG), and a strength that leaves no step, refused; then, on
+   one host, a size refused before the call for each of the three forms,
+   each followed by a generation of that form on the model it kept;
+5. a Ctrl-C in the middle of a generation;
+6. a cancel at a step, then a generation on the model it left loaded;
+7. a host killed in the middle of a step;
+8. with ``--pull-cache``, a run that may download into that empty folder:
+   stopped by a Ctrl-C in its download, then listed, then pulled to its
+   end, then listed;
+9. with ``--memory-cases``, which take most of a GPU of 32 GB: a generation
+   out of memory and the one after it, a generation that waited for the
+   model while another ran out of memory with it, and the memory budget
+   with ``memory_mb`` and with ``headroom_mb``, beside nvidia-smi's figures.
+
+Run it::
+
+    python tests/manual/check_real_model.py --python <interpreter of the host> \\
+        --device cuda --gpu-index <the GPU as nvidia-smi numbers it> \\
+        --work <an empty folder> [--pull-cache <an empty folder>] [--memory-cases]
+
+The host's interpreter needs PyTorch and ``diffusers transformers accelerate
+safetensors Pillow``; this one needs wfpy. ``segmind/Segmind-Vega`` at
+revision 7714c43 must be in the Hugging Face cache of the host's
+environment (``HF_HOME``), unless ``--pull-cache`` comes first and the
+network is there. The prompts describe landscapes only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import contextlib
+import importlib
+import importlib.util
+import inspect
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from pathlib import Path
+from typing import Any, Iterator
+
+HERE = Path(__file__).resolve().parent
+STUBS = HERE.parent / "model_host_stubs"
+HOST_FILE = HERE.parents[1] / "src" / "wfpy" / "_model_host.py"
+MODEL = "segmind/Segmind-Vega"
+REVISION = "7714c4363e5856ff974a4f4b068e8691f26d0b40"
+PROMPT = "a lighthouse on a rocky coast at dusk, watercolor"
+
+
+# ── 1. The stand-ins against the real libraries (run on the host's python) ──
+
+#: The arguments of an image pipeline's call the engine branches on, or
+#: passes: the stand-in and the real pipeline must agree on each.
+ENGINE_ARGUMENTS = (
+    "prompt",
+    "negative_prompt",
+    "height",
+    "width",
+    "num_inference_steps",
+    "guidance_scale",
+    "strength",
+    "image",
+    "mask_image",
+    "num_images_per_prompt",
+    "generator",
+    "output_type",
+    "callback_on_step_end",
+)
+#: Names of the stand-ins with no real counterpart: a pipeline that cannot
+#: be cancelled, which no diffusers pipeline of 0.43 is, and one that says
+#: no factor of its sides.
+STUB_ONLY = {"diffusers.StubPipelineWithoutCallback", "diffusers.StubPipelineWithoutFactor"}
+SKIPPED_METHODS = {"__init__", "__repr__", "__str__", "__enter__", "__exit__"}
+
+
+def _stub_modules() -> Iterator[tuple[str, Path]]:
+    for path in sorted(STUBS.rglob("*.py")):
+        if path.name == "_wfpy_stub.py":
+            continue
+        parts = list(path.relative_to(STUBS).with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        yield ".".join(parts), path
+
+
+def _defined(tree: ast.Module) -> Iterator[tuple[str, ast.AST]]:
+    """The public names a stand-in module defines: functions, classes and
+    their methods, and assigned names."""
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+            yield node.name, node
+        elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            yield node.name, node
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name not in SKIPPED_METHODS:
+                    if not item.name.startswith("_") or item.name == "__call__":
+                        yield f"{node.name}.{item.name}", item
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and not target.id.startswith("_"):
+                    if target.id != "__version__":
+                        yield target.id, node
+
+
+def _parameters(node: ast.FunctionDef) -> list[str]:
+    names = [a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs]
+    return [n for n in names if n not in ("self", "cls")]
+
+
+def drift() -> int:
+    """Compare the stand-ins with the libraries of this interpreter; the
+    number of differences."""
+    differences: list[str] = []
+    checked = 0
+    for module_name, path in _stub_modules():
+        try:
+            real_module = importlib.import_module(module_name)
+        except ImportError as exc:
+            differences.append(f"{module_name}: the real module does not import: {exc}")
+            continue
+        for name, node in _defined(ast.parse(path.read_text())):
+            if f"{module_name}.{name.split('.')[0]}" in STUB_ONLY:
+                continue
+            checked += 1
+            real: Any = real_module
+            try:
+                for part in name.split("."):
+                    real = getattr(real, part)
+            except AttributeError:
+                differences.append(f"{module_name}.{name}: not in the real library")
+                continue
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            try:
+                signature = inspect.signature(real)
+            except (TypeError, ValueError):
+                continue  # a builtin: its existence is what can be checked
+            params = signature.parameters
+            positional = [p for p in params.values() if p.name != "self"]
+            if positional and all(p.kind is p.POSITIONAL_ONLY for p in positional):
+                # A builtin of PyTorch, called by position: its count is what holds.
+                if len(_parameters(node)) > len(positional):
+                    differences.append(f"{module_name}.{name}: the stand-in takes more arguments")
+                continue
+            takes_any = any(p.kind is p.VAR_KEYWORD for p in params.values())
+            for param in _parameters(node):
+                if param not in params and not takes_any:
+                    differences.append(
+                        f"{module_name}.{name}: the stand-in takes {param}, the real one does not"
+                    )
+            if name.endswith(".__call__") and module_name == "diffusers":
+                stub_params = set(_parameters(node))
+                for argument in ENGINE_ARGUMENTS:
+                    if (argument in stub_params) != (argument in params):
+                        differences.append(
+                            f"{module_name}.{name}: {argument} is "
+                            + (
+                                "in the stand-in only"
+                                if argument in stub_params
+                                else "in the real one only"
+                            )
+                        )
+    # The two messages of diffusers the host matches, as diffusers writes them.
+    spec = importlib.util.spec_from_file_location("wfpy_model_host", HOST_FILE)
+    assert spec is not None and spec.loader is not None
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+    sources = {
+        host._NO_SAFETENSORS: "diffusers.pipelines.pipeline_loading_utils",
+        host._REMOTE_CODE: "diffusers.utils.dynamic_modules_utils",
+    }
+    # What the stand-in pipelines copy of SDXL's, and the engine's strength
+    # check counts on: the steps a strength runs, the refusals, the upcast.
+    xl = "diffusers.pipelines.stable_diffusion_xl.pipeline_stable_diffusion_xl"
+    copied = [
+        (
+            "init_timestep = min(int(num_inference_steps * strength), num_inference_steps)",
+            f"{xl}_img2img",
+        ),
+        (
+            "init_timestep = min(int(num_inference_steps * strength), num_inference_steps)",
+            f"{xl}_inpaint",
+        ),
+        ("The value of strength should in [0.0, 1.0] but is", f"{xl}_img2img"),
+        ("the number of pipeline", f"{xl}_inpaint"),
+        ("steps is {num_inference_steps} which is < 1 and not appropriate", f"{xl}_inpaint"),
+        ("needs_upcasting = self.vae.dtype == torch.float16 and self.vae.config.force_upcast", xl),
+        # The sides: SDXL's check of them, its factor, and image to image's cut.
+        ("`height` and `width` have to be divisible by 8 but are {height} and {width}.", xl),
+        (
+            "`height` and `width` have to be divisible by 8 but are {height} and {width}.",
+            f"{xl}_inpaint",
+        ),
+        ("self.image_processor = VaeImageProcessor(vae_scale_factor=self.vae_scale_factor)", xl),
+        (
+            "x - x % self.config.vae_scale_factor for x in (width, height)",
+            "diffusers.image_processor",
+        ),
+    ]
+    for text, module_name in [*sources.items(), *copied]:
+        checked += 1
+        if text not in inspect.getsource(importlib.import_module(module_name)):
+            differences.append(f"{module_name} no longer says {text!r}")
+    versions = ", ".join(
+        f"{name} {importlib.import_module(name).__version__}"
+        for name in ("diffusers", "torch", "PIL", "huggingface_hub", "transformers")
+    )
+    print(f"stand-ins: {checked} names and messages checked against {versions}")
+    for difference in differences:
+        print(f"  DIFFERS: {difference}")
+    if not differences:
+        print("  no difference")
+    return len(differences)
+
+
+# ── The runs (on wfpy's python) ──────────────────────────────────────────
+
+
+class Scrub:
+    """Every local path of the run replaced by a name, for the output."""
+
+    def __init__(self) -> None:
+        self.paths: list[tuple[str, str]] = []
+
+    def add(self, path: str | Path, name: str) -> None:
+        self.paths.append((str(path), name))
+        self.paths.sort(key=lambda pair: -len(pair[0]))
+
+    def __call__(self, text: str) -> str:
+        for path, name in self.paths:
+            text = text.replace(path, name)
+        return re.sub(r"\(pid \d+\)|pid \d+", "pid N", text)
+
+
+SCRUB = Scrub()
+
+
+def say(text: str = "") -> None:
+    print(SCRUB(text), flush=True)
+
+
+class GpuMemory:
+    """The memory used on one GPU, as nvidia-smi gives it, sampled."""
+
+    def __init__(self, index: int | None) -> None:
+        self.index = index
+        self.peak = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def now(self) -> int | None:
+        if self.index is None:
+            return None
+        done = subprocess.run(
+            [
+                "nvidia-smi",
+                f"--id={self.index}",
+                "--query-gpu=memory.used",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return int(done.stdout.strip()) if done.returncode == 0 else None
+
+    def processes(self) -> list[str]:
+        if self.index is None:
+            return []
+        uuid = subprocess.run(
+            ["nvidia-smi", f"--id={self.index}", "--query-gpu=uuid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+        apps = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout
+        return [line for line in apps.splitlines() if line.startswith(uuid)]
+
+    @contextlib.contextmanager
+    def sampled(self) -> Iterator[GpuMemory]:
+        self.peak = 0
+        self._stop.clear()
+
+        def sample() -> None:
+            while not self._stop.wait(0.5):
+                used = self.now()
+                if used is not None:
+                    self.peak = max(self.peak, used)
+
+        self._thread = threading.Thread(target=sample, daemon=True)
+        self._thread.start()
+        try:
+            yield self
+        finally:
+            self._stop.set()
+            self._thread.join(10)
+
+
+@contextlib.contextmanager
+def captured() -> Iterator[io.StringIO]:
+    """wfpy's lines, kept to be read and printed."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        yield out
+
+
+def mask_png(path: Path, side: int) -> None:
+    """A mask of ``side`` by ``side``: white in a centred square of half the
+    side, black elsewhere."""
+    rows = []
+    for y in range(side):
+        inside = side // 4 <= y < 3 * side // 4
+        row = bytearray(side)
+        if inside:
+            row[side // 4 : 3 * side // 4] = b"\xff" * (side // 2)
+        rows.append(b"\x00" + bytes(row))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        return struct.pack(">I", len(data)) + kind + data + crc
+
+    header = struct.pack(">IIBBBBB", side, side, 8, 0, 0, 0, 0)
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(b"".join(rows)))
+        + chunk(b"IEND", b"")
+    )
+
+
+def project(root: Path, python: str, device: str, env: dict[str, str]) -> Path:
+    (root / ".wfpy").mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text("[project]\nname = 'check'\n")
+    pairs = ", ".join(f"{k} = {json.dumps(v)}" for k, v in env.items())
+    (root / ".wfpy" / "connectors.toml").write_text(
+        f"[hosts.gpu]\npython = {json.dumps(python)}\ndevice = {json.dumps(device)}\n"
+        f"env = {{ {pairs} }}\n\n"
+        f'[models.vega]\nmodel = "{MODEL}"\nrevision = "{REVISION}"\nvariant = "fp16"\n'
+        'dtype = "float16"\nhost = "gpu"\n'
+    )
+    source = root / "check_flow.py"
+    source.write_text("# the runs' source: its workspace holds the tables\n")
+    return source
+
+
+def wfpy_cli(args: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=3600,
+    )
+
+
+def lines(text: str, *needles: str) -> list[str]:
+    return [line for line in text.splitlines() if any(n in line for n in needles)]
+
+
+def check_images(source: Path, out_dir: Path, gpu: GpuMemory, steps: int, size: str) -> None:
+    from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
+
+    side = int(size.split("x")[0])
+    mask = out_dir.parent / "mask.png"
+    mask_png(mask, side)
+
+    @task
+    class Subject:
+        _sent: bool = False
+
+        class Ports:
+            Out = Port[str](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: not self._sent)
+        def go(self) -> str:
+            self._sent = True
+            return PROMPT
+
+    @task
+    class Mask:
+        _sent: bool = False
+
+        class Ports:
+            Out = Port[File](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: not self._sent)
+        def go(self) -> str:
+            self._sent = True
+            return str(mask)
+
+    options = {"steps": steps, "size": size, "guidance": 5.0}
+
+    @agent(prompt="{in.Subject}", transport="local", model="vega", options=options)
+    class Painter:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    @agent(
+        prompt="{in.Subject}",
+        transport="local",
+        model="vega",
+        options={**options, "seed": 1},
+    )
+    class SecondPainter:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    @agent(
+        prompt="the same coast at night under a full moon, oil painting",
+        transport="local",
+        model="vega",
+        options={"steps": steps, "strength": 0.6},
+    )
+    class Night:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Image = Port[File](direction="out", ext=".png")
+
+    @agent(
+        prompt="a sailing boat on a calm sea",
+        transport="local",
+        model="vega",
+        options={"steps": steps, "roles": {"Reference": "reference", "Mask": "mask"}},
+    )
+    class Boat:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Mask = Port[File](direction="in", ext=".png")
+            Image = Port[File](direction="out", ext=".png")
+
+    @workflow(outputs={"First": File, "Second": File, "Night": File, "Boat": File})
+    def images() -> None:
+        s, m = Subject(), Mask()
+        first, second, night, boat = Painter(), SecondPainter(), Night(), Boat()
+        connect(s.Out, first.Subject)
+        connect(s.Out, second.Subject)
+        connect(first.Image, night.Reference)
+        connect(first.Image, boat.Reference)
+        connect(m.Out, boat.Mask)
+        connect(first.Image, "First")
+        connect(second.Image, "Second")
+        connect(night.Image, "Night")
+        connect(boat.Image, "Boat")
+
+    say(f"\n## 3. Four agents on one model ({size}, {steps} steps)")
+    started = time.monotonic()
+    with gpu.sampled(), captured() as log:
+        out = run(images, out_dir=str(out_dir), run_id="images", source_path=str(source))
+    took = time.monotonic() - started
+    text = log.getvalue()
+    for line in lines(text, "started (python", "loaded vega", "generated", "waiting for"):
+        say(line)
+    loads = len(lines(text, "loaded vega in"))
+    say(f"loads of vega: {loads}; images: {sum(len(v) for v in out.values())}; run: {took:.1f} s")
+    say(f"GPU memory used, sampled every 0.5 s: at most {gpu.peak:,} MiB")
+    for port, paths in out.items():
+        data = Path(paths[0]).read_bytes()
+        say(f"{port}: a PNG of {len(data):,} bytes")
+        shown = out_dir.parent / f"{port.lower()}.png"
+        shutil.copyfile(paths[0], shown)
+
+
+def check_interrupt(source: Path, out_dir: Path, gpu: GpuMemory, size: str) -> None:
+    from wfpy import File, Port, agent, connect, run, workflow
+    from wfpy._model_host_client import REGISTRY
+
+    @agent(prompt=PROMPT, transport="local", model="vega", options={"steps": 400, "size": size})
+    class Long:
+        class Ports:
+            Image = Port[File](direction="out", ext=".png")
+
+    @workflow(outputs={"Image": File})
+    def long() -> None:
+        g = Long()
+        connect(g.Image, "Image")
+
+    say("\n## 5. A Ctrl-C in the middle of a generation of 400 steps")
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    hosts: list[Any] = []
+    sent: dict[str, float] = {}
+
+    def interrupt() -> None:
+        while not hosts:
+            time.sleep(0.01)
+        hosts[0].wait_for_event("step", 5, timeout=600)
+        sent["at"] = time.monotonic()
+        sent["steps"] = hosts[0].event_counts["step"]
+        os.kill(os.getpid(), signal.SIGINT)
+
+    REGISTRY.on_start.append(hosts.append)
+    threading.Thread(target=interrupt, daemon=True).start()
+    try:
+        with gpu.sampled(), captured():
+            run(long, out_dir=str(out_dir), run_id="interrupted", source_path=str(source))
+        say("NOT interrupted")
+    except KeyboardInterrupt:
+        after = time.monotonic() - sent["at"]
+        say(f"interrupted at step {int(sent['steps'])}: KeyboardInterrupt {after:.2f} s later")
+    finally:
+        REGISTRY.on_start.remove(hosts.append)
+    say(f"steps the host ran: {hosts[0].event_counts['step']}")
+    left = sorted(p.name for p in (out_dir / "interrupted").rglob("*.png"))
+    say(f"files left by the generation: {left or 'none'}")
+    say(f"host still running: {hosts[0].running()}; GPU processes now: {len(gpu.processes())}")
+
+
+def check_kill(source: Path, out_dir: Path, gpu: GpuMemory, size: str) -> None:
+    from wfpy import File, Port, agent, connect, run, workflow
+    from wfpy._model_host_client import REGISTRY, ModelHostDied
+
+    @agent(prompt=PROMPT, transport="local", model="vega", options={"steps": 400, "size": size})
+    class Long:
+        class Ports:
+            Image = Port[File](direction="out", ext=".png")
+
+    @workflow(outputs={"Image": File})
+    def long() -> None:
+        g = Long()
+        connect(g.Image, "Image")
+
+    say("\n## 7. The host killed in the middle of a step")
+    seen: dict[str, Any] = {}
+
+    def kill(host: Any) -> None:
+        def go() -> None:
+            host.wait_for_event("step", 5, timeout=600)
+            seen["at"] = time.monotonic()
+            seen["host"] = host
+            os.kill(host.pid, signal.SIGKILL)
+
+        threading.Thread(target=go, daemon=True).start()
+
+    REGISTRY.on_start.append(kill)
+    try:
+        with captured():
+            run(long, out_dir=str(out_dir), run_id="killed", source_path=str(source))
+        say("NOT failed")
+    except ModelHostDied as exc:
+        after = time.monotonic() - seen["at"]
+        say(f"the run failed {after:.2f} s after the kill: {str(exc).splitlines()[0]}")
+    finally:
+        REGISTRY.on_start.remove(kill)
+    left = sorted(p.name for p in (out_dir / "killed").rglob("*.png"))
+    say(f"files left by the generation: {left or 'none'}")
+    deadline = time.monotonic() + 30
+    while gpu.processes() and time.monotonic() < deadline:
+        time.sleep(0.5)
+    say(f"GPU processes now: {len(gpu.processes())}; memory used: {gpu.now()} MiB")
+
+
+# What the host's interpreter, which has Pillow, makes and reads of images.
+PICTURES = r"""
+import json, sys
+from pathlib import Path
+from PIL import Image
+folder = Path(sys.argv[1])
+if sys.argv[2] == "make":
+    folder.mkdir(parents=True, exist_ok=True)
+    # Stored 768 by 512, shown turned a quarter (EXIF orientation 6): a portrait.
+    stored = Image.new("RGB", (768, 512), (190, 70, 60))
+    stored.paste((40, 90, 170), (0, 0, 384, 512))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    stored.save(folder / "portrait-exif6.jpg", exif=exif)
+    # A 16-bit grey gradient, 0 to 65,535 from left to right.
+    grey = Image.new("I;16", (512, 512))
+    grey.putdata([x * 128 for y in range(512) for x in range(512)])
+    grey.save(folder / "grey16.png")
+else:
+    facts = {}
+    for path in sys.argv[3:]:
+        with Image.open(path) as image:
+            # Read plainly: a 16-bit image's mean is that of its values clipped.
+            grey = image.convert("L")
+            flat = getattr(grey, "get_flattened_data", grey.getdata)
+            mean = round(sum(flat()) / (image.size[0] * image.size[1]), 1)
+            facts[Path(path).name] = {"size": list(image.size), "mode": image.mode, "mean": mean}
+    print(json.dumps(facts))
+"""
+
+
+def pictures(python: str, folder: Path, *paths: Path) -> dict[str, Any]:
+    """Make the references in ``folder``, or (with paths) say the size, mode
+    and mean grey of each image."""
+    args = ["read", *map(str, paths)] if paths else ["make"]
+    done = subprocess.run(
+        [python, "-I", "-c", PICTURES, str(folder), *args],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if done.returncode != 0:
+        raise SystemExit(done.stderr[-2000:])
+    return json.loads(done.stdout) if paths else {}
+
+
+def check_references(source: Path, out_dir: Path, python: str) -> None:
+    from wfpy import File, Port, agent, connect, run, workflow
+    from wfpy._model_host_client import ModelHostError
+
+    say("\n## 4. References as they are shown, and a strength that leaves no step")
+    refs = out_dir.parent / "references"
+    pictures(python, refs)
+    options = {"steps": 8, "strength": 0.5}
+
+    def restyle(name: str, opts: dict[str, Any]) -> Any:
+        @agent(prompt="the same scene as a woodcut", transport="local", model="vega", options=opts)
+        class Restyle:
+            class Ports:
+                Reference = Port[File](direction="in", ext=".png")
+                Image = Port[File](direction="out", ext=".png")
+
+        Restyle.__name__ = name
+        return Restyle
+
+    Exif, Grey = restyle("Exif", options), restyle("Grey", options)
+
+    @workflow(inputs={"Photo": File, "Grey": File}, outputs={"Exif": File, "Grey": File})
+    def references() -> None:
+        e, g = Exif(), Grey()
+        connect("Photo", e.Reference)
+        connect("Grey", g.Reference)
+        connect(e.Image, "Exif")
+        connect(g.Image, "Grey")
+
+    inputs = {"Photo": str(refs / "portrait-exif6.jpg"), "Grey": str(refs / "grey16.png")}
+    with captured():
+        out = run(references, inputs, out_dir=str(out_dir), run_id="refs", source_path=str(source))
+    made = pictures(python, refs, refs / "portrait-exif6.jpg", refs / "grey16.png")
+    for name, fact in made.items():
+        say(f"reference {name}: stored {fact['size'][0]}x{fact['size'][1]} {fact['mode']}")
+    for port, paths in out.items():
+        shown = out_dir.parent / f"ref-{port.lower()}.png"
+        shutil.copyfile(paths[0], shown)
+        (fact,) = pictures(python, refs, shown).values()
+        say(f"{port}: {fact['size'][0]}x{fact['size'][1]}, mean grey {fact['mean']}")
+
+    Low = restyle("Low", {"steps": 4, "strength": 0.1})
+
+    @workflow(inputs={"Photo": File}, outputs={"Image": File})
+    def low() -> None:
+        r = Low()
+        connect("Photo", r.Reference)
+        connect(r.Image, "Image")
+
+    try:
+        with captured():
+            run(
+                low,
+                {"Photo": inputs["Photo"]},
+                out_dir=str(out_dir),
+                run_id="low",
+                source_path=str(source),
+            )
+        say("strength 0.1 at 4 steps: NOT refused")
+    except ModelHostError as exc:
+        say(f"strength 0.1 at 4 steps: {exc.code}: {str(exc).splitlines()[-1]}")
+
+
+def check_refusals(work: Path, python: str, device: str) -> None:
+    say("\n## 4b. A size refused before the call, then a generation on the kept model")
+    folder = work / "refusals"
+    folder.mkdir(parents=True, exist_ok=True)
+    refs = work / "out" / "references"
+    pictures(python, refs)
+    reference = str(refs / "portrait-exif6.jpg")
+    mask = folder / "mask.png"
+    mask_png(mask, 512)
+    forms = {
+        "text to image": {},
+        "image to image": {"reference": reference},
+        "inpainting": {"reference": reference, "mask": str(mask)},
+    }
+    host = _host(python, device)
+    try:
+        say(f"first: {_try(host, 'vega', folder / 'first.png', '512x512', 8)}")
+        for form, inputs in forms.items():
+            name = form.replace(" ", "-")
+            said = _try(host, "vega", folder / f"{name}-refused.png", "100x60", 8, inputs)
+            say(f"{form} at 100x60: {said}")
+            said = _try(host, "vega", folder / f"{name}.png", "512x512", 8, inputs)
+            say(f"{form} at 512x512, next: {said}")
+    finally:
+        host.close()
+    made = [folder / f"{f.replace(' ', '-')}.png" for f in forms]
+    for name, fact in pictures(python, folder, *made).items():
+        say(f"{name}: {fact['size'][0]}x{fact['size'][1]} {fact['mode']}, mean grey {fact['mean']}")
+    left = sorted(p.name for p in folder.glob("*-refused.png"))
+    say(f"files of the refused generations: {left or 'none'}")
+
+
+def _load_request(key: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "op": "load",
+        "key": key,
+        "engine": "diffusers",
+        "name": key,
+        "model": MODEL,
+        "revision": REVISION,
+        "variant": "fp16",
+        "dtype": "float16",
+        "kind": "image",
+        "offload": "none",
+        "vaeTiling": False,
+        "download": False,
+        "tokenEnv": None,
+        "settings": {},
+        **fields,
+    }
+
+
+def _generate_request(
+    key: str,
+    path: Path,
+    size: str | None,
+    steps: int,
+    seed: int = 1,
+    inputs: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    path.unlink(missing_ok=True)
+    return {
+        "op": "generate",
+        "key": key,
+        "label": path.stem,
+        "prompt": PROMPT,
+        "negativePrompt": None,
+        "options": {"steps": steps, **({"size": size} if size else {})},
+        "inputs": dict(inputs or {}),
+        "outputs": [{"port": "Image", "ext": ".png", "seed": seed, "path": str(path)}],
+        "parameters": {},
+    }
+
+
+def _host(python: str, device: str, name: str = "gpu", **table: Any) -> Any:
+    from wfpy._model_host_client import HostSpec, ModelHost
+
+    host = ModelHost(HostSpec(name=name, python=python, device=device, **table))
+    host.start()
+    return host
+
+
+def _try(
+    host: Any,
+    key: str,
+    path: Path,
+    size: str | None,
+    steps: int,
+    inputs: dict[str, str] | None = None,
+    on_released: Any = None,
+    **load: Any,
+) -> str:
+    """Load ``key`` and generate one image with it; what came of it."""
+    from wfpy._model_host_client import ModelHostError, generate
+
+    started = time.monotonic()
+    try:
+        loaded, reply = generate(
+            host,
+            _load_request(key, **load),
+            _generate_request(key, path, size, steps, inputs=inputs),
+            timeout_s=600,
+            on_released=on_released,
+        )
+    except ModelHostError as exc:
+        return f"{exc.code} after {time.monotonic() - started:.1f} s: {exc}"
+    return (
+        f"ok in {time.monotonic() - started:.1f} s (load {loaded.get('loadMs')} ms, "
+        f"peakMb {reply.get('peakMb')})"
+    )
+
+
+def check_cancel_then_generate(work: Path, python: str, device: str, size: str) -> None:
+    say("\n## 6. A cancel at a step, then a generation on the model it left loaded")
+    folder = work / "cancel"
+    folder.mkdir(parents=True, exist_ok=True)
+    host = _host(python, device)
+    try:
+        say(f"before: {_try(host, 'vega', folder / 'before.png', size, 25)}")
+        rid = host.submit(_generate_request("vega", folder / "cancelled.png", size, 400))
+        host.wait_for_event("step", host.event_counts["step"] + 3, timeout=600)
+        host.cancel(rid)
+        try:
+            host.wait(rid, 120)
+            say("the cancelled generation: NOT cancelled")
+        except Exception as exc:  # noqa: BLE001 - said
+            say(f"the cancelled generation: {exc}")
+        host.forget(rid)
+        say(f"after: {_try(host, 'vega', folder / 'after.png', size, 25)}")
+    finally:
+        host.close()
+    facts = pictures(python, folder, folder / "before.png", folder / "after.png")
+    for name, fact in facts.items():
+        say(f"{name}: {fact['size'][0]}x{fact['size'][1]} {fact['mode']}, mean grey {fact['mean']}")
+    say(f"the cancelled one left a file: {(folder / 'cancelled.png').exists()}")
+
+
+RUN_SCRIPT = r"""
+import signal, sys
+from wfpy import File, Port, agent, connect, run, workflow
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+@agent(prompt="a lighthouse", transport="local", model="vega", options={"steps": 4})
+class Still:
+    class Ports:
+        Image = Port[File](direction="out", ext=".png")
+
+
+@workflow(outputs={"Image": File})
+def flow():
+    s = Still()
+    connect(s.Image, "Image")
+
+
+try:
+    run(flow, out_dir=sys.argv[1], run_id="download", source_path=sys.argv[2],
+        allow_model_download=True)
+except KeyboardInterrupt:
+    print("KeyboardInterrupt", flush=True)
+    sys.exit(130)
+"""
+
+
+def _blob_bytes(cache: Path) -> int:
+    """The bytes of the model's files in the cache, each once."""
+    seen, total = set(), 0
+    for path in cache.rglob("*"):
+        if path.is_file() and "snapshots" in path.parts:
+            real = path.resolve()
+            if real not in seen:
+                seen.add(real)
+                total += real.stat().st_size
+    return total
+
+
+def check_download(python: str, device: str, work: Path, cache: Path) -> None:
+    say("\n## 8. A run's download into an empty cache, stopped, listed, pulled, listed")
+    if any(cache.iterdir()):
+        raise SystemExit("--pull-cache must be an empty folder")
+    root = work / "pull-project"
+    # The one host that may reach the hub: its own cache, online.
+    source = project(root, python, device, {"HF_HOME": str(cache), "HF_HUB_OFFLINE": "0"})
+    script = root / "download_run.py"
+    script.write_text(RUN_SCRIPT)
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    env.pop("HF_TOKEN", None)
+    proc = subprocess.Popen(
+        [sys.executable, str(script), str(work / "out"), str(source)],
+        cwd=str(root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    shown: list[str] = []
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        if "download" in line:
+            shown.append(line.rstrip())
+        if "so far" in line:
+            break
+    sent = time.monotonic()
+    proc.send_signal(signal.SIGINT)
+    out, err = proc.communicate(timeout=120)
+    after = time.monotonic() - sent
+    pieces = [p.name for p in cache.rglob("*.incomplete")]
+    for line in shown + lines(out, "download", "KeyboardInterrupt"):
+        say(line)
+    whole = [p.name for p in cache.rglob("*.safetensors") if "snapshots" in p.parts]
+    say(
+        f"Ctrl-C: exit status {proc.returncode} {after:.2f} s later; when it ended: "
+        f"{len(whole)} whole weight files, {len(pieces)} partial files (.incomplete)"
+    )
+    for args in (["models", "list", "--check"], ["models", "pull", "vega"]):
+        started = time.monotonic()
+        done = wfpy_cli(args, root, env)
+        took = time.monotonic() - started
+        progress = lines(done.stdout, "so far")
+        for line in done.stdout.splitlines():
+            if ("cache" in line or "pull" in args) and line not in progress[1:-1]:
+                say(line.strip())
+        say(f"wfpy {' '.join(args)}: exit status {done.returncode} in {took:.1f} s")
+    say(f"the model's files in the cache: {_blob_bytes(cache) / (1024 * 1024):,.0f} MB")
+    done = wfpy_cli(["models", "list", "--check"], root, env)
+    for line in lines(done.stdout, "cache"):
+        say(line.strip())
+    say(f"wfpy models list --check: exit status {done.returncode}")
+
+
+def check_memory(work: Path, python: str, device: str, gpu: GpuMemory) -> None:
+    folder = work / "memory"
+    folder.mkdir(parents=True, exist_ok=True)
+    say("\n## 9a. A generation out of memory, and the one after it")
+    host = _host(python, device)
+    try:
+        say(f"1024x1024: {_try(host, 'k16', folder / 'before.png', '1024x1024', 4)}")
+        say(f"  nvidia-smi: {gpu.now():,} MiB used")
+        say(f"3584x3584: {_try(host, 'k16', folder / 'oom.png', '3584x3584', 1)}")
+        say(f"  nvidia-smi: {gpu.now():,} MiB used, the host running: {host.running()}")
+        say(f"1024x1024 again: {_try(host, 'k16', folder / 'after.png', '1024x1024', 4)}")
+        say(f"  nvidia-smi: {gpu.now():,} MiB used")
+    finally:
+        host.close()
+    for name, fact in pictures(python, folder, folder / "before.png", folder / "after.png").items():
+        say(f"{name}: {fact['size'][0]}x{fact['size'][1]}, mean grey {fact['mean']}")
+
+    say("\n## 9b. A generation that waits for the model while another runs out of memory")
+    host = _host(python, device)
+    try:
+        say(f"warm: {_try(host, 'k16', folder / 'warm.png', '512x512', 4)}")
+        said: dict[str, str] = {}
+
+        def big() -> None:
+            said["big"] = _try(host, "k16", folder / "big.png", "3584x3584", 1)
+
+        holder = threading.Thread(target=big)
+        before = host.event_counts["started"]
+        holder.start()
+        host.wait_for_event("started", before + 1, timeout=120)
+        released: list[str] = []
+        waited = time.monotonic()
+        said["waiter"] = _try(
+            host,
+            "k16",
+            folder / "waiter.png",
+            "512x512",
+            4,
+            on_released=lambda text, times: released.append(f"{times}: {text}"),
+        )
+        holder.join(timeout=600)
+        say(f"3584x3584: {said['big']}")
+        say(f"512x512, sent while it ran: {said['waiter']}")
+        say(f"  it waited and generated in {time.monotonic() - waited:.1f} s in all")
+        for line in released:
+            say(f"  released under it: {line}; loaded again")
+        say(f"  nvidia-smi: {gpu.now():,} MiB used")
+    finally:
+        host.close()
+    for name, fact in pictures(python, folder, folder / "waiter.png").items():
+        say(f"{name}: {fact['size'][0]}x{fact['size'][1]}, mean grey {fact['mean']}")
+
+    say("\n## 9c. The memory budget")
+    cases = [
+        ({"memory_mb": 12000}, [("a", "1024x1024", {}), ("b", "512x512", {"vaeTiling": True})]),
+        (
+            {"memory_mb": 20000},
+            [
+                ("x", "1024x1024", {}),
+                ("y", "1024x1024", {"vaeTiling": True}),
+                ("z", "1024x1024", {"dtype": "bfloat16"}),
+            ],
+        ),
+        (
+            {"headroom_mb": 20000},
+            [("p", "1024x1024", {}), ("q", "512x512", {"vaeTiling": True})],
+        ),
+    ]
+    for table, models in cases:
+        host = _host(python, device, **table)
+        try:
+            say(f"host with {table}:")
+            for key, size, load in models:
+                with gpu.sampled():
+                    said = _try(host, key, folder / f"{key}.png", size, 4, **load)
+                say(f"  {key} at {size}: {said}")
+                say(f"    nvidia-smi: {gpu.now():,} MiB used now, at most {gpu.peak:,} MiB")
+        finally:
+            host.close()
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--drift"]:
+        return 1 if drift() else 0
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--python", required=True, help="the host's interpreter")
+    parser.add_argument("--device", default="cuda", help="the host's device")
+    parser.add_argument("--gpu-index", type=int, default=None, help="the GPU, for nvidia-smi")
+    parser.add_argument("--work", required=True, type=Path, help="an empty folder")
+    parser.add_argument("--pull-cache", type=Path, default=None, help="an empty folder")
+    parser.add_argument(
+        "--memory-cases", action="store_true", help="out of memory and the budget (32 GB)"
+    )
+    parser.add_argument("--steps", type=int, default=25)
+    parser.add_argument("--size", default="1024x1024")
+    args = parser.parse_args()
+    work = args.work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    SCRUB.add(work, "<work>")
+    SCRUB.add(args.python, "<host python>")
+    SCRUB.add(sys.executable, "<wfpy python>")
+    SCRUB.add(Path.home(), "~")
+    if os.environ.get("HF_HOME"):
+        SCRUB.add(os.environ["HF_HOME"], "<HF_HOME>")
+    if args.pull_cache is not None:
+        SCRUB.add(args.pull_cache.resolve(), "<empty cache>")
+    gpu = GpuMemory(args.gpu_index)
+    say(f"GPU memory used before: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
+
+    say("## 1. The stand-ins against the real libraries")
+    done = subprocess.run(
+        [args.python, "-I", str(Path(__file__).resolve()), "--drift"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    for line in done.stdout.splitlines():
+        say(line)
+    if done.returncode not in (0, 1):
+        say(done.stderr[-2000:])
+
+    # The user's connectors file is not read: the tables are the project's.
+    os.environ["XDG_CONFIG_HOME"] = str(work / "config")
+    if args.pull_cache is not None:
+        args.pull_cache.mkdir(parents=True, exist_ok=True)
+        check_download(args.python, args.device, work, args.pull_cache.resolve())
+
+    source = project(work / "project", args.python, args.device, {})
+    say("\n## 2. wfpy models list --check")
+    listed = wfpy_cli(["models", "list", "--check"], source.parent, dict(os.environ))
+    for line in listed.stdout.splitlines():
+        say(line)
+    say(f"exit status {listed.returncode}")
+    out_dir = work / "out"
+    check_images(source, out_dir, gpu, args.steps, args.size)
+    check_references(source, out_dir, args.python)
+    check_refusals(work, args.python, args.device)
+    check_interrupt(source, out_dir, gpu, args.size)
+    check_cancel_then_generate(work, args.python, args.device, args.size)
+    check_kill(source, out_dir, gpu, args.size)
+    if args.memory_cases:
+        check_memory(work, args.python, args.device, gpu)
+    time.sleep(1)
+    say(f"\nGPU memory used after: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
