@@ -4,7 +4,10 @@ allocator on it. Memory a stand-in pipeline holds (``Memory``) is allocated
 while the object lives and reserved until ``empty_cache`` gives back what
 nothing allocates: as with the real allocator, a tensor that an error's
 traceback still holds, or a cycle of references that no collection has
-broken yet, keeps its memory however often the cache is emptied."""
+broken yet, keeps its memory however often the cache is emptied. With
+``WFPY_STUB_BLOCK_MB``, the allocator reserves in blocks of that size, as
+the real one reserves segments: what it holds can then pass what is
+allocated within one generation, with no cache left from an earlier one."""
 
 from __future__ import annotations
 
@@ -19,6 +22,12 @@ _GUARD = threading.RLock()
 _STATE = {"allocated": 0, "reserved": 0, "peak": 0, "peak_reserved": 0}
 
 
+def _in_blocks(size: int) -> int:
+    """``size`` rounded up to the allocator's blocks (``WFPY_STUB_BLOCK_MB``)."""
+    block = int(stub.number("BLOCK_MB", 0) * stub.MIB)
+    return -(-size // block) * block if block > 0 else size
+
+
 class _Memory:
     """``mb`` MiB allocated on the device while this object lives."""
 
@@ -26,7 +35,7 @@ class _Memory:
         self.size = int(mb * stub.MIB)
         with _GUARD:
             _STATE["allocated"] += self.size
-            _STATE["reserved"] = max(_STATE["reserved"], _STATE["allocated"])
+            _STATE["reserved"] = max(_STATE["reserved"], _in_blocks(_STATE["allocated"]))
             _STATE["peak"] = max(_STATE["peak"], _STATE["allocated"])
             _STATE["peak_reserved"] = max(_STATE["peak_reserved"], _STATE["reserved"])
 
@@ -98,7 +107,7 @@ def reset_peak_memory_stats(device: Any = None) -> None:
 
 def empty_cache() -> None:
     with _GUARD:
-        _STATE["reserved"] = _STATE["allocated"]
+        _STATE["reserved"] = _in_blocks(_STATE["allocated"])
     stub.record(
         "torch.cuda.empty_cache",
         allocated_mb=_STATE["allocated"] // stub.MIB,

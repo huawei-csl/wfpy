@@ -186,15 +186,19 @@ and Claude Code a turn as well.
     within 3 s; and by the download's own process, within a second, when
     its host is gone without ending it (a host killed or crashed, one that
     had stopped the download to read its files included: on Linux the
-    host's end continues it). One can still be left when wfpy kills the
-    host with its process group (a second Ctrl-C, a host that does not stop
-    within `cancel_grace_s`, or one that does not exit within the 10 s a
-    close gives it; after a host that died, a download that has not ended
-    2 s later, and at once when it died while wfpy closed it), on a system
-    without `/proc`, when the download is killed in the moment after the
-    hub has finished a file and before it renames it, and when a download
-    blocked in the kernel for more than half a second (a slow or network
-    file system) opens a file after the host has read which files it holds.
+    host's end continues it). When wfpy kills a host with its process group
+    (a Ctrl-C while a download is being stopped, a host that does not stop
+    within `cancel_grace_s`, one that does not exit within the 10 s a close
+    gives it, one that died), on Linux it stops the group first, reads the
+    partial files its processes hold open, kills it, removes them, and
+    waits up to 2 s for the killed processes to be gone. Only a file in a
+    Hugging Face cache that the host named for its download is removed,
+    and only while its path names the file the process holds: a link to a
+    user's file is never followed. One can still be
+    left on a system without `/proc`, when the download is killed in the
+    moment after the hub has finished a file and before it renames it, and
+    when a download blocked in the kernel for more than half a second (a
+    slow or network file system) opens a file after its files were read.
   - A token on the machine (`HF_TOKEN`, the hub's login file) is not sent:
     the host passes `token=False` unless the model's table names a variable
     in `token_env`, whose value is the token then.
@@ -214,11 +218,18 @@ and Claude Code a turn as well.
     model's weights; with `memory_mb`, what is left of it once the loaded
     models' weights and their largest generations so far are counted. A
     generation larger than the model's earlier ones (a first one, or a
-    larger size) can take the host past `memory_mb`, with no message. The
-    figures are PyTorch's allocated memory; nvidia-smi
-    shows about 400 MiB more, the CUDA context and PyTorch's cache. The
-    figure of a generation that ran beside another on the same device is
-    approximate, since the peak PyTorch reports is the process's.
+    larger size) can take the host past its budget, measured by the memory
+    PyTorch in the host held at the generation's peak, its cache included:
+    it still generates, its reply says so with the figures (`overBudget`),
+    and the run prints one line naming the host, the setting, the file
+    that set it, and by how much. The host then gives PyTorch's cache
+    back, and the line says what it holds after that: a later generation
+    is said only if its own peak goes past the budget. The load's figures
+    are PyTorch's allocated memory, a generation's its reserved memory;
+    nvidia-smi shows the CUDA context of the host's process on top (400
+    to 612 MiB on a Volta GPU), and, beside the load's, PyTorch's cache.
+    The figure of a generation that ran beside another on the same device
+    is approximate, since the peak PyTorch reports is the process's.
   - A model whose pipeline raised an error during a generation (out of
     memory, any error once a step has run, any error but a `ValueError`
     before one) is released before the firing fails, and its next firing

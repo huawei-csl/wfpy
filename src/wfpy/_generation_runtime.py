@@ -806,6 +806,9 @@ def invoke_generation(
                 debug_meta[field] = loaded[field]
         if "peakMb" in reply:
             debug_meta["peakMb"] = reply["peakMb"]
+        past = reply.get("overBudget")
+        if isinstance(past, dict):
+            print(f"[wfpy][agent] {instance}: {_over_budget(past, host.spec, name)}")
         response = {"outputs": {port: str(written[port]["path"]) for port in written}}
         return json.dumps(response), [], None, debug_meta
     except Exception as exc:  # noqa: BLE001 - the 4-tuple carries it
@@ -914,6 +917,18 @@ class _DownloadLines:
                 f"{self.prefix}: downloaded {self.table.name}: {_megabytes(event.get('bytes'))} "
                 f"in {event.get('seconds')} s"
             )
+
+
+def _over_budget(past: dict[str, Any], spec: Any, model: str) -> str:
+    """The line of a generation that took its host past its memory budget:
+    the host's message, with the file that set the setting."""
+    setting = str(past.get("setting") or "")
+    source = spec.source(setting) if setting in ("memory_mb", "headroom_mb") else ""
+    return (
+        f"the generation with model '{model}' took host '{spec.name}' past its memory budget "
+        f"({setting}{source}): {past.get('message')}. It generated; a larger generation, or "
+        "another model loaded beside it, may run out of the device's memory"
+    )
 
 
 def _load_details(loaded: dict[str, Any]) -> str:
