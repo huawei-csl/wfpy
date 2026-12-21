@@ -265,9 +265,42 @@ and Claude Code a turn as well.
     values is white.
   - A PNG carries a `parameters` text chunk, in JSON: the model (its hub id
     and revision, or the path of its folder), the form, the prompt and the
-    negative prompt, the seed, the steps, the port, the size, guidance and
-    strength given, the instance, the firing and the attempt. A file that
-    is shared carries them. A JPEG or a WebP carries none.
+    negative prompt, the seed, the steps, the port, the size, guidance,
+    strength, sampler and extra arguments given, the instance, the firing
+    and the attempt. A file that is shared carries them. A JPEG or a WebP
+    carries none.
+  - A negative prompt can take its text from an input port
+    (`negative_prompt = "{in.Avoid}"`): an input it names is used, and a
+    prompt that names some inputs must leave none that neither names. With
+    a prompt that names no input, only the inputs the negative prompt does
+    not name follow it. A class whose prompt names some inputs was refused
+    as leaving the negative prompt's input unused. A class whose prompt
+    names no input was accepted, and the inputs its negative prompt names
+    were added to the prompt as well; they no longer are.
+  - A negative prompt the pipeline did not use is said: at a guidance of 1
+    or below, diffusers turns classifier-free guidance off and drops the
+    negative prompt without a word. Read from the pipeline after the call
+    (`do_classifier_free_guidance`), it is put in the reply
+    (`negativePromptUnused`), and the run prints one line naming the agent
+    and the guidance, and what to do. Not a refusal.
+  - `options["sampler"]` on `local`: one of ten samplers of wfpy's table
+    (`euler`, `euler-a`, `heun`, `dpm++-2m` and `dpm++-2m-sde`, each also
+    `-karras`, `unipc`, `ddim`, `lcm`), made from the model's own scheduler's
+    configuration for one call; the model's own is back after it. One the
+    model's scheduler does not list as compatible is refused with
+    `bad-options` before any step, naming those it takes. A flow-matching
+    model (its scheduler a flow-match class, or configured with
+    `prediction_type = "flow_prediction"` or `use_flow_sigmas`, as Sana's
+    is) takes none of them: on Sana, `dpm++-2m-karras` made a black picture.
+  - An output of one colour, every pixel the same value, is not delivered:
+    the firing fails with the new code `blank-output`, which names the
+    likely causes (numbers that were not finite at the model's dtype, or a
+    sampler or `extra` argument that does not suit the model) and what to
+    do. The model is kept.
+  - `options["extra"]` on `local`: arguments given to the pipeline's call as
+    written (`guidance_rescale`, `clip_skip`). A name the call does not
+    declare is refused with `bad-options` before any step; one wfpy sets
+    itself, or a value that is not JSON, when the class is made.
 
 ### Changed
 - A `File` input that is not text reaches an agent by its path, and is no

@@ -760,6 +760,329 @@ def test_options_a_pipeline_refuses_before_its_first_step_keep_the_model(
     assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
+# ── A negative prompt the pipeline did not use ──────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("options", "env", "said"),
+    [
+        (
+            {"guidance": 1.0, "negative_prompt": "fog"},
+            {},
+            "[wfpy][agent] i: the negative prompt was not used: StableDiffusionXLPipeline ran "
+            "without classifier-free guidance at guidance 1, and drops the negative prompt "
+            "without it: raise options['guidance'] above 1, or remove options['negative_prompt']",
+        ),
+        ({"guidance": 7.0, "negative_prompt": "fog"}, {}, None),
+        ({"guidance": 1.0}, {}, None),
+        # A UNet that takes the guidance as an input runs none at any scale:
+        # it is the pipeline that says so, not a rule of wfpy's.
+        (
+            {"guidance": 7.0, "negative_prompt": "fog"},
+            {"WFPY_STUB_TIME_COND_PROJ_DIM": 256},
+            "[wfpy][agent] i: the negative prompt was not used: StableDiffusionXLPipeline ran "
+            "without classifier-free guidance at guidance 7, and drops the negative prompt "
+            "without it; it does not run it for this model: remove options['negative_prompt']",
+        ),
+    ],
+    ids=["guidance-1", "guidance-7", "no-negative", "guidance-as-input"],
+)
+def test_a_negative_prompt_the_pipeline_did_not_use_is_said(
+    tmp_path: Path,
+    stub_python: str,
+    capsys: pytest.CaptureFixture[str],
+    options: dict[str, Any],
+    env: dict[str, Any],
+    said: str | None,
+) -> None:
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path), **env)
+    options = {"steps": 2, "size": "64x64", **options}
+    out = _run(_flow(_illustrator(options=options)), tmp_path, source)
+    lines = [line for line in capsys.readouterr().out.splitlines() if "was not used" in line]
+    assert lines == ([said] if said else [])
+    (call,) = _events(tmp_path, "pipe.call")
+    assert call["negative_prompt"] == options.get("negative_prompt")
+    assert Path(out["Image"][0]).is_file()
+
+
+def test_a_pipeline_that_does_not_say_its_guidance_is_not_said_to_drop_anything() -> None:
+    class Plain:
+        pass
+
+    class Raising:
+        @property
+        def do_classifier_free_guidance(self) -> bool:
+            raise RuntimeError("no unet")
+
+    request = {"negativePrompt": "fog"}
+    assert host_program._negative_prompt_unused(Plain(), request) is None
+    assert host_program._negative_prompt_unused(Raising(), request) is None
+
+
+# ── The sampler ─────────────────────────────────────────────────────────
+
+
+def _schedulers(tmp_path: Path) -> list[dict[str, Any]]:
+    """The scheduler each call ran with: its class and what a sampler sets."""
+    keys = ("_class_name", "use_karras_sigmas", "algorithm_type", "timestep_spacing")
+    return [
+        {key: call["scheduler"].get(key) for key in keys if key in call["scheduler"]}
+        for call in _events(tmp_path, "pipe.call")
+    ]
+
+
+def _leading(folder: Path) -> Path:
+    """The model's own scheduler configured as SDXL's is: a sampler keeps
+    what it does not set."""
+    config = {"timestep_spacing": "leading", "steps_offset": 1, "use_karras_sigmas": True}
+    (folder / "scheduler" / "scheduler_config.json").write_text(json.dumps(config))
+    return folder
+
+
+@pytest.mark.parametrize("form", list(_FORM_INPUTS))
+def test_a_sampler_is_one_calls_and_the_models_own_scheduler_comes_back(
+    tmp_path: Path, stub_python: str, form: str
+) -> None:
+    folder = _leading(_pipeline(tmp_path / "models" / "m"))
+    inputs = {role: _picture(tmp_path, role, 64, 64) for role in _FORM_INPUTS[form]}
+
+    def generation(**options: Any) -> dict[str, Any]:
+        request = {**_generate(tmp_path, folder, 10), "inputs": inputs}
+        request["options"].update(options)
+        return request
+
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        host.request(generation(sampler="dpm++-2m-sde"), timeout=60)
+        facts = _png_text(tmp_path / "a.png")
+        host.request(generation(), timeout=60)
+        host.request(generation(sampler="euler"), timeout=60)
+        # Text to image after the others: the model's own scheduler.
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    own = {"_class_name": "EulerDiscreteScheduler", "use_karras_sigmas": True}
+    assert _schedulers(tmp_path) == [
+        {
+            "_class_name": "DPMSolverMultistepScheduler",
+            "algorithm_type": "sde-dpmsolver++",
+            "use_karras_sigmas": False,
+            "timestep_spacing": "leading",
+        },
+        {**own, "timestep_spacing": "leading"},
+        {**own, "use_karras_sigmas": False, "timestep_spacing": "leading"},
+        {**own, "timestep_spacing": "leading"},
+    ]
+    assert facts["sampler"] == "dpm++-2m-sde" and facts["form"] == form
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_the_models_own_scheduler_comes_back_after_a_cancel_and_a_refusal(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m", cls="StubPipelineWithoutFactor")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_STEP_S=0.05) as host:
+        host.request(_load(folder), timeout=60)
+        cancelled = _generate(tmp_path, folder, 100_000)
+        cancelled["options"]["sampler"] = "unipc"
+        rid = host.submit(cancelled)
+        assert host.wait_for_event("step", 2, timeout=60)
+        host.cancel(rid)
+        with pytest.raises(ModelHostError) as stopped:
+            host.wait(rid, 30)
+        host.forget(rid)
+        # A size the pipeline refuses itself, before its first step.
+        refused = _generate(tmp_path, folder, 2)
+        refused["options"].update(sampler="ddim", size="100x60")
+        with pytest.raises(ModelHostError) as bad:
+            host.request(refused, timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert stopped.value.code == "cancelled" and bad.value.code == "bad-options"
+    names = [scheduler["_class_name"] for scheduler in _schedulers(tmp_path)]
+    assert names == ["UniPCMultistepScheduler", "DDIMScheduler", "EulerDiscreteScheduler"]
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_a_sampler_the_models_scheduler_does_not_take_is_refused_before_a_step(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        refused = _generate(tmp_path, folder, 2)
+        refused["options"]["sampler"] = "lcm"
+        with pytest.raises(ModelHostError) as err:
+            host.request(refused, timeout=60)
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert err.value.code == "bad-options"
+    assert str(err.value) == (
+        "StableDiffusionXLPipeline runs EulerDiscreteScheduler, and sampler 'lcm' "
+        "(LCMScheduler) is not among the schedulers it can be replaced by; the samplers this "
+        "model takes are euler, euler-a, heun, dpm++-2m, dpm++-2m-karras, dpm++-2m-sde, "
+        "dpm++-2m-sde-karras, unipc, ddim"
+    )
+    assert len(_events(tmp_path, "pipe.call")) == 1
+
+
+#: Sana's scheduler, as its folder configures it: diffusers' multistep
+#: scheduler on flow sigmas, which the table's entries would break (Karras
+#: sigmas over them give numbers that are not finite: a black image).
+_SANA_SCHEDULER = {
+    "prediction_type": "flow_prediction",
+    "use_flow_sigmas": True,
+    "flow_shift": 3.0,
+    "use_karras_sigmas": False,
+}
+
+
+def _flow_model(folder: Path, scheduler: str) -> Path:
+    _pipeline(folder, extra={"scheduler": ["diffusers", scheduler]})
+    config = _SANA_SCHEDULER if scheduler == "DPMSolverMultistepScheduler" else {"shift": 3.0}
+    (folder / "scheduler" / "scheduler_config.json").write_text(json.dumps(config))
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "said"),
+    [
+        ("DPMSolverMultistepScheduler", "prediction_type = 'flow_prediction'"),
+        ("FlowMatchEulerDiscreteScheduler", "a flow-match scheduler class"),
+    ],
+)
+def test_a_flow_matching_model_takes_no_sampler_and_is_kept(
+    tmp_path: Path, stub_python: str, scheduler: str, said: str
+) -> None:
+    folder = _flow_model(tmp_path / "models" / "m", scheduler)
+    errors = []
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        for sampler in ("dpm++-2m-karras", "euler"):
+            refused = _generate(tmp_path, folder, 2)
+            refused["options"]["sampler"] = sampler
+            with pytest.raises(ModelHostError) as err:
+                host.request(refused, timeout=60)
+            errors.append(err.value)
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert [error.code for error in errors] == ["bad-options"] * 2
+    assert str(errors[0]) == (
+        f"StableDiffusionXLPipeline runs a flow-matching model ({scheduler} with {said}), and a "
+        "flow-matching model takes no sampler of wfpy's table, 'dpm++-2m-karras' included: it "
+        "runs with its own scheduler; remove options['sampler']"
+    )
+    # Refused before the call; the plain call ran with the model's own.
+    (call,) = _events(tmp_path, "pipe.call")
+    assert call["scheduler"]["_class_name"] == scheduler
+    assert (tmp_path / "a.png").is_file()
+
+
+def test_an_image_of_one_colour_is_not_delivered_and_the_model_is_kept(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A pipeline whose numbers were not finite makes a black image without
+    an error (the stand-in, for a prompt that holds WFPY_STUB_NONFINITE, as
+    a model that overflows in float16 on some inputs)."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_NONFINITE="overflow") as host:
+        host.request(_load(folder), timeout=60)
+        blank = _generate(tmp_path, folder, 2)
+        blank["prompt"] = "a lighthouse that overflows"
+        blank["options"]["extra"] = {"guidance_rescale": 0.7}
+        with pytest.raises(ModelHostError) as err:
+            host.request(blank, timeout=60)
+        written = (tmp_path / "a.png").exists()
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert err.value.code == "blank-output" and not written
+    assert str(err.value) == (
+        "StableDiffusionXLPipeline made an image of one colour for output 'Image' (every pixel "
+        "0, 0, 0), and it was not delivered. Either the model's numbers were not finite at "
+        'float16: set dtype = "float32" (or "bfloat16", where the device runs it) in '
+        "[models.m]; or options['extra'] does not suit the model: remove it. The model stays "
+        "loaded"
+    )
+    assert (tmp_path / "a.png").is_file()
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_an_image_is_of_one_colour_only_when_every_band_is() -> None:
+    class Picture:
+        def __init__(self, extrema: Any) -> None:
+            self.extrema = extrema
+
+        def getextrema(self) -> Any:
+            return self.extrema
+
+    class Model:
+        dtype = "float16"
+        label = "m"
+        host = type("H", (), {"loaded_entries": staticmethod(lambda: [])})()
+
+    def blank(extrema: Any) -> bool:
+        try:
+            host_program._check_not_blank(Picture(extrema), {"port": "Image"}, {}, Model(), "P")
+        except host_program.HostError as exc:
+            return exc.code == "blank-output"
+        return False
+
+    # One band that varies is a picture (a red gradient on black).
+    assert not blank(((0, 200), (0, 0), (0, 0)))
+    assert not blank((3, 9))  # a greyscale image's (min, max)
+    assert blank(((7, 7), (7, 7), (7, 7)))
+    assert blank((0, 0))
+
+
+def test_two_agents_on_one_model_each_run_their_own_sampler(
+    tmp_path: Path, stub_python: str
+) -> None:
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    first = _illustrator(options={"steps": 2, "sampler": "euler-a"})
+    second = _illustrator(options={"steps": 2, "sampler": "heun"})
+    out = _run(_flow(first, second), tmp_path, source)
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+    names = sorted(scheduler["_class_name"] for scheduler in _schedulers(tmp_path))
+    assert names == ["EulerAncestralDiscreteScheduler", "HeunDiscreteScheduler"]
+    samplers = {_png_text(out[port][0])["sampler"] for port in ("Image", "Other")}
+    assert samplers == {"euler-a", "heun"}
+
+
+# ── Extra arguments of the call ─────────────────────────────────────────
+
+
+def test_extra_arguments_reach_the_call_as_written(tmp_path: Path, stub_python: str) -> None:
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    options = {"steps": 2, "extra": {"guidance_rescale": 0.7}}
+    out = _run(_flow(_illustrator(options=options)), tmp_path, source)
+    (call,) = _events(tmp_path, "pipe.call")
+    assert call["guidance_rescale"] == 0.7 and call["dropped"] == []
+    assert _png_text(out["Image"][0])["extra"] == {"guidance_rescale": 0.7}
+
+
+def test_an_extra_argument_the_call_does_not_name_is_refused_and_the_model_kept(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """SDXL's call takes any keyword (``**kwargs``) and drops one it does not
+    know: the engine reads the arguments it names."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        errors = []
+        for extra in ({"true_cfg_scale": 4.0}, {"kwargs": {}}, {"guidance_scale": 2.0}):
+            refused = _generate(tmp_path, folder, 2)
+            refused["options"]["extra"] = extra
+            with pytest.raises(ModelHostError) as err:
+                host.request(refused, timeout=60)
+            errors.append(err.value)
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert [error.code for error in errors] == ["bad-options"] * 3
+    assert [str(error) for error in errors] == [
+        "StableDiffusionXLPipeline takes no true_cfg_scale, which options['extra'] gives",
+        "StableDiffusionXLPipeline takes no kwargs, which options['extra'] gives",
+        "options['extra'] gives guidance_scale, which the engine sets itself",
+    ]
+    assert len(_events(tmp_path, "pipe.call")) == 1
+
+
 # ── What a table's keys do ──────────────────────────────────────────────
 
 

@@ -377,22 +377,26 @@ A text input is one of:
 These rules are checked when the class is made:
 
 - A placeholder that names no text input is refused.
-- If the template names at least one input, every text input must be named;
-  otherwise the class is refused, because an input that is never used is a
-  mistake.
-- If the template names no input, the text inputs follow the template in the
-  order of the ports, separated by commas. For example, `"watercolor"` and an
-  input `"a fox"` give `"watercolor, a fox"`.
+- `options["negative_prompt"]` is a template too, with the same placeholders
+  and the same checks, and an input it names is used: `negative_prompt =
+  "{in.Avoid}"` takes what to avoid from the port `Avoid`.
+- If the prompt names at least one input, every text input must be named by
+  the prompt or by the negative prompt; otherwise the class is refused,
+  because an input that is never used is a mistake. The message names the
+  inputs that neither names. An input named by both is used by both.
+- If the prompt names no input, the text inputs that the negative prompt
+  does not name follow the prompt in the order of the ports, separated by
+  commas. For example, `"watercolor"` and an input `"a fox"` give
+  `"watercolor, a fox"`; an input the negative prompt names is not added.
 - With no template (`use_prompt=False`, or a prompt that is empty or only
-  spaces), the prompt is the text inputs alone, in the order of the ports,
+  spaces), the prompt is those text inputs alone, in the order of the ports,
   separated by commas: inputs `"a fox"` and `"a hill"` give `"a fox, a
   hill"`. Each text is taken without the spaces around it, and an empty one
   is left out. The order of the ports is the order of the prompt, so an
   editor that reorders the ports of such an agent changes its prompt. An
-  agent with no template and no text input would give the model no prompt at
-  any firing, and is refused; a negative prompt is not a prompt.
-
-`options["negative_prompt"]` is a template too, with the same placeholders.
+  agent with no template and no text input outside the negative prompt
+  would give the model no prompt at any firing, and is refused; a negative
+  prompt is not a prompt.
 
 An agent fireable without input (`fireable_without_input`) can fire with no
 token on a text input. Each placeholder of that input is then the empty
@@ -417,9 +421,10 @@ The options are one dictionary, `options=`, checked when the class is made:
 | `fps` | int | both, video | frames per second of the file written |
 | `strength` | float, 0 to 1 | `local` | how far an image-to-image result goes from its reference |
 | `revision`, `variant` | str | `local` | the revision and the weight variant of a hub id named in `model=` |
+| `sampler` | str, a name of wfpy's table | `local` | the scheduler of one call (see Engines): `euler`, `euler-a`, `heun`, `dpm++-2m`, `dpm++-2m-karras`, `dpm++-2m-sde`, `dpm++-2m-sde-karras`, `unipc`, `ddim`, `lcm`; the model's own if absent |
 | `quality`, `background`, `moderation`, `output_compression` | str or int | `http-media` | the OpenAI fields of the same names |
 | `api` | str | `http-media` | the server's dialect (see The image request) |
-| `extra` | dict | `http-media` | fields sent unchanged, at the top level of the request |
+| `extra` | dict | both | on `http-media`, fields sent unchanged, at the top level of the request; on `local`, arguments given to the pipeline's call as written (see Engines) |
 
 - **A key the transport does not take is refused**, with the list of keys it
   does take. A value of the wrong type is refused, and so is a number that is
@@ -847,7 +852,7 @@ it can read a `cancel` while a generation or a download runs.
 | --- | --- | --- |
 | `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ..., "threads": ..., "memoryMb": ..., "headroomMb": ...}` | checks the protocol version and records the device, the number of slots, PyTorch's CPU threads and the memory budget (see The pool in the host) | `python`, `pid`, `protocol`, `executable` |
 | `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` first, when it loads or waits for another request's load of the key; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys | `loadMs` (0 if it was already loaded), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes` |
-| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}}` | waits for the model's lock and a slot on the device; generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs`, `steps`; `pipeline` and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `freeMb` for the headroom, `device`, `message`) |
+| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}}` | waits for the model's lock and a slot on the device; generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs`, `steps`; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `freeMb` for the headroom, `device`, `message`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
 | `{"op": "release", "key": ...}` | drops the model and empties the device's cache | `ok` |
 | `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ...}` | says whether the model is in the cache, after a download when `download` is true (see Downloads); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`; `cache` |
@@ -893,6 +898,7 @@ Each code comes with a message written for the person who reads the run's log:
 | `out-of-memory` | the device ran out of memory during a load or a generation; after a generation's, the model is released (see Engines) |
 | `bad-input` | a reference or a mask that cannot be read as an image, or whose white wfpy cannot know (32-bit integers beyond 0..65,535, floating point) |
 | `cancelled` | the request was cancelled |
+| `blank-output` | a generation made an output of one colour, every pixel the same value: its numbers were likely not finite at the model's dtype, or a `sampler` or `extra` argument does not suit the model. Nothing is written, and the model is kept (see Engines) |
 | `released` | a generation's model was released while it waited for it (by the error of the generation before it), or between its load and its request: wfpy loads the model again and sends the generation again (see Engines) |
 | `failed` | any other exception: its type and message; the traceback goes to stderr. After a pipeline's, the model is released (see Engines) |
 
@@ -1076,8 +1082,11 @@ run with the real model (one load, six images).
 **One call at a time per loaded model**, under a lock per key, because
 concurrent calls on one pipeline fail (measured, above). The image-to-image and
 inpainting pipelines are made from the loaded one with `from_pipe`, which
-shares its weights and gives each pipeline its own scheduler. They also share
-the key's lock, since they share its modules.
+shares its weights and its scheduler (the same object: checked on Vega with
+diffusers 0.43). They also share the key's lock, since they share its
+modules. A `sampler` and `extra` change one call, not the weights, and are
+not part of the key: two agents with different samplers share one loaded
+model, and each call runs its own (see Engines).
 
 **One generation at a time per device**, by default: `max_concurrent = 1` in
 the host's table. Two models on one GPU can run together where memory allows,
@@ -1594,6 +1603,73 @@ says that this variable forbids the download.
     `bad-options`, never dropped. An image-to-image call takes no size, so a
     `size` resizes the reference; inpainting without a `size` keeps the
     reference's, to the multiple of the pipeline's factor below it.
+  - **`sampler`** names a scheduler of wfpy's table (`SAMPLERS` in the
+    host), each a scheduler class of diffusers and the values it sets:
+    `euler` (`EulerDiscreteScheduler`), `euler-a`
+    (`EulerAncestralDiscreteScheduler`), `heun` (`HeunDiscreteScheduler`),
+    `dpm++-2m` and `dpm++-2m-sde` (`DPMSolverMultistepScheduler`, with
+    `algorithm_type` `dpmsolver++` or `sde-dpmsolver++`, order 2), each also
+    `-karras` (`use_karras_sigmas`; the others set it false), `unipc`
+    (`UniPCMultistepScheduler`), `ddim` (`DDIMScheduler`) and `lcm`
+    (`LCMScheduler`). For each call that names one, the engine makes the
+    scheduler from the configuration of the call's pipeline's own scheduler
+    (`from_config`) with the entry's values over it, so that what the entry
+    does not set (the betas, the timestep spacing, the prediction type) is
+    the model's. It replaces the pipeline's scheduler for that call only:
+    the model's own is back after the call, also when it is cancelled or
+    raises. A class the model's scheduler does not list among its
+    `compatibles` is refused with `bad-options` before any step, with the
+    samplers of the table the model takes, and the model is kept: on Vega,
+    whose scheduler is `EulerDiscreteScheduler`, every name but `lcm`.
+    `compatibles` names classes only, and says nothing of whether an entry's
+    values suit the model's configuration: Sana's scheduler is
+    `DPMSolverMultistepScheduler` set for flow matching (`prediction_type =
+    "flow_prediction"`, `use_flow_sigmas = true`, `flow_shift = 3.0`), and
+    `dpm++-2m-karras` over it made a black picture without an error. So a
+    flow-matching model takes no sampler of the table: where the model's
+    scheduler is a flow-match class (`FlowMatch...`, `FlowMap...`) or its
+    configuration has `prediction_type = "flow_prediction"` or
+    `use_flow_sigmas = true`, every sampler is refused with `bad-options`
+    before any step, saying that the model is a flow-matching model and runs
+    with its own scheduler; the model is kept. Without the option, the call
+    runs with the model's own scheduler, as before the option existed.
+  - **`extra`** gives arguments to the call as written: a table of names and
+    JSON values (no placeholder is filled in them), such as SDXL's
+    `guidance_rescale` or `clip_skip`. A name the call's signature does not
+    name is refused with `bad-options`, naming the pipeline and the name,
+    before any step: SDXL's call also takes `**kwargs` and drops a name it
+    does not know, so the engine reads the names it declares. A name the
+    engine sets itself (`prompt`, `negative_prompt`, `width`, `height`,
+    `num_inference_steps`, `guidance_scale`, `strength`, `image`,
+    `mask_image`, `num_images_per_prompt`, `generator`, `output_type`,
+    `return_dict`, the step callback and its tensor inputs, and the
+    deprecated `callback` and `callback_steps`) is refused when the class is
+    made, with the option to use in its place, and so is a value that is not
+    JSON. A bad value is the pipeline's to refuse, by the rules below.
+  - **A picture of one colour is not delivered.** A pipeline whose numbers
+    were not finite (a model that overflows in float16, or a sampler or an
+    `extra` argument that does not suit it) makes a black image without an
+    error. After the call, an output whose every pixel is the same value in
+    each band (Pillow's `getextrema`, one pass in C over the image) fails the
+    firing with `blank-output` before any file is written. The message names
+    the two likely causes and what to do: set `dtype` to `float32` (or
+    `bfloat16`, where the device runs it) in the model's table, or remove the
+    `sampler` or `extra` given. The pipeline did not raise, so the model is
+    kept, and the next call on it gives its picture (Sana, with the check of
+    flow matching turned off for the test, then a plain call).
+  - **A negative prompt the pipeline did not use is said.** A diffusers
+    pipeline uses the negative prompt only with classifier-free guidance,
+    which it turns off at a guidance of 1 or below (and, on SDXL, for a UNet
+    that takes the guidance as an input), without a word. After a call that
+    was given a negative prompt, the engine reads the pipeline's
+    `do_classifier_free_guidance`; when it is false, the reply carries
+    `negativePromptUnused` (the pipeline and the guidance it ran at), and
+    the run prints one line for that firing, as it does for `overBudget`:
+    `[wfpy][agent] gen: the negative prompt was not used:
+    StableDiffusionXLPipeline ran without classifier-free guidance at
+    guidance 1, and drops the negative prompt without it: raise
+    options['guidance'] above 1, or remove options['negative_prompt']`. It is
+    not a refusal. A pipeline without that attribute is said nothing of.
   - A `size` whose sides are not multiples of the pipeline's factor is
     refused with `bad-options` before the call, naming the sizes below and
     above that are: the factor is that of its image processor (16 for FLUX,
@@ -1641,8 +1717,9 @@ says that this variable forbids the download.
     which raises before the decode: the model is kept, and a generation after
     a cancel on the same loaded model makes a whole image (on Vega, in the
     manual script).
-  - A PNG gets the `parameters` text chunk; a JPEG or a WebP is written by
-    its extension.
+  - A PNG gets the `parameters` text chunk, with the options of the call
+    (`size`, `guidance`, `strength`, `sampler`, `extra`); a JPEG or a WebP is
+    written by its extension.
   - The pipeline's progress bar is turned off. What the engine and its
     libraries print goes to the host's stderr, the download's process
     included.
@@ -2299,6 +2376,10 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
 | A host is not shared across processes: a `wfpy run` child or a second terminal loads its own copy | a host reached over a socket, which is the wfpy 2.0 service direction |
 | No LoRA, ControlNet, VAE swap or IP-Adapter; the `control` role is only a name | weight options in the key and in the options |
 | Two firings on one model never share a batch | a batching window in the host |
+| A negative prompt the pipeline drops is said only by a pipeline that has `do_classifier_free_guidance` (SDXL's, Stable Diffusion's and Stable Diffusion 3's among them); FLUX, whose negative prompt works only with `true_cfg_scale` above 1 (`do_true_cfg`, a local of its call), is said nothing of | a rule for each such family, read from its pipeline |
+| The values of `options["extra"]` are passed as written: no placeholder is filled in them, so a second prompt (`prompt_2`) cannot take an input's text, and a tensor argument (`latents`, `prompt_embeds`) cannot be given | placeholders in `extra`, checked as the templates are |
+| A sampler is one of ten names of wfpy's table; a scheduler or a setting outside it cannot be chosen, and a flow-matching model (Sana, Stable Diffusion 3, FLUX) takes no sampler of the table | more entries in `SAMPLERS`, and entries for flow-matching schedulers |
+| An output of one colour is refused as a sign of numbers that were not finite, so a prompt that truly asks for one flat colour is refused too; a picture broken in another way (noise, stripes) is delivered | a check the user can turn off, and finer signs of a broken picture |
 | The same seed gives the same picture, not the same bytes, across runs | nothing in wfpy; the journal's file is the only copy of the bytes |
 | One model never spans several GPUs | `device = "balanced"` with diffusers' device map |
 | Hosted video APIs (fal, Replicate, Runway, the Gemini API, xAI), xAI's images and job-style image APIs are not supported | one dialect each |

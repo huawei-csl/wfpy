@@ -56,11 +56,28 @@ _HTTP = ("http-media",)
 _MEDIA = ("image", "video")
 
 
+#: The names ``options["sampler"]`` takes: wfpy's table of samplers, each a
+#: scheduler of diffusers and the configuration it sets
+#: (``_model_host.SAMPLERS``, which holds the same names).
+SAMPLERS = (
+    "euler",
+    "euler-a",
+    "heun",
+    "dpm++-2m",
+    "dpm++-2m-karras",
+    "dpm++-2m-sde",
+    "dpm++-2m-sde-karras",
+    "unipc",
+    "ddim",
+    "lcm",
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class OptionRule:
     """What one key of ``options=`` takes."""
 
-    kind: str  # int | number | str | size | roles | table
+    kind: str  # int | number | str | size | roles | table | sampler
     transports: tuple[str, ...]
     media: tuple[str, ...] = _MEDIA
     low: float | None = None
@@ -80,12 +97,36 @@ OPTIONS: dict[str, OptionRule] = {
     "strength": OptionRule("number", _LOCAL, low=0, high=1),
     "revision": OptionRule("str", _LOCAL),
     "variant": OptionRule("str", _LOCAL),
+    "sampler": OptionRule("sampler", _LOCAL),
     "quality": OptionRule("str", _HTTP),
     "background": OptionRule("str", _HTTP),
     "moderation": OptionRule("str", _HTTP),
     "output_compression": OptionRule("int", _HTTP, low=0, high=100),
     "api": OptionRule("str", _HTTP),
-    "extra": OptionRule("table", _HTTP),
+    "extra": OptionRule("table", _BOTH),
+}
+
+#: The arguments of a pipeline's call that the local transport sets itself,
+#: which ``options["extra"]`` may not set, each with what to use in its
+#: place (empty: nothing, the transport's own).
+OWNED_ARGUMENTS = {
+    "prompt": "the agent's prompt=",
+    "negative_prompt": "options['negative_prompt']",
+    "width": "options['size']",
+    "height": "options['size']",
+    "num_inference_steps": "options['steps']",
+    "guidance_scale": "options['guidance']",
+    "strength": "options['strength']",
+    "image": "an image input with the role 'reference'",
+    "mask_image": "an image input with the role 'mask'",
+    "num_images_per_prompt": "one output port for each image",
+    "generator": "options['seed']",
+    "output_type": "the output port's extension",
+    "return_dict": "",
+    "callback_on_step_end": "",
+    "callback_on_step_end_tensor_inputs": "",
+    "callback": "",
+    "callback_steps": "",
 }
 
 #: Fields that say the agent converses or uses tools, which a model would not
@@ -189,6 +230,28 @@ def prompt_template(spec: Any) -> str:
     return str(spec.prompt or "") if spec.use_prompt else ""
 
 
+def inputs_named(template: str, texts: list[str]) -> set[str]:
+    """The text inputs a template names: ``{in.Port}``, and ``{in}`` for the
+    one text input. A template checked when its class was made names no
+    other."""
+    named: set[str] = set()
+    for match in _placeholders().finditer(template):
+        if match.group(1) != "in":
+            continue
+        if match.group(2) is None:
+            named.update(texts[:1] if len(texts) == 1 else [])
+        elif match.group(2) in texts:
+            named.add(match.group(2))
+    return named
+
+
+def negative_inputs(options: dict[str, Any], texts: list[str]) -> set[str]:
+    """The text inputs the negative prompt names: they are used by it, and
+    are not added to a prompt that names no input."""
+    negative = options.get("negative_prompt")
+    return inputs_named(str(negative), texts) if negative else set()
+
+
 def check_agent_class(
     class_name: str, spec: Any, meta: Any, written: dict[str, str] | None = None
 ) -> None:
@@ -262,6 +325,8 @@ def _check_options(where: str, transport: str, medium: str, options: Any, meta: 
                 f"{where}: option {key!r} is for a video agent, and this one makes images"
             )
         _check_value(where, key, rule, value)
+    if transport == LOCAL_TRANSPORT and "extra" in options:
+        _check_extra(where, options["extra"])
     size = _parse_size(options["size"]) if "size" in options else None
     if size and any(_ext(pd) == ".mp4" for pd in meta.output_ports.values()):
         width, height = size
@@ -301,10 +366,57 @@ def _check_value(where: str, key: str, rule: OptionRule, value: Any) -> None:
     elif rule.kind == "table":
         if not isinstance(value, dict):
             raise wrong("a dict")
+    elif rule.kind == "sampler":
+        if value not in SAMPLERS:
+            raise wrong(f"one of {', '.join(SAMPLERS)}")
     if rule.low is not None and value < rule.low:
         raise wrong(f"at least {rule.low:g}")
     if rule.high is not None and value > rule.high:
         raise wrong(f"at most {rule.high:g}")
+
+
+def _check_extra(where: str, extra: dict[str, Any]) -> None:
+    """``options["extra"]`` on the local transport: arguments of the
+    pipeline's call, given as written. One the transport sets itself, and a
+    value that cannot cross the host's protocol as JSON, are refused here;
+    one the pipeline's call does not take is refused by the host."""
+    for key, value in extra.items():
+        said = f"options['extra'][{key!r}]"
+        if not isinstance(key, str) or not key.isidentifier():
+            raise TypeError(f"{where}: {said} is not the name of an argument")
+        if key in OWNED_ARGUMENTS:
+            instead = OWNED_ARGUMENTS[key]
+            use = f": use {instead}" if instead else ""
+            raise TypeError(f"{where}: {said} is an argument the transport sets itself{use}")
+        bad = _not_json(value)
+        if bad is not None:
+            raise TypeError(
+                f"{where}: {said} holds {bad}, which is not a JSON value (a string, a finite "
+                "number, a boolean, None, or a list or dict of those)"
+            )
+
+
+def _not_json(value: Any) -> str | None:
+    """What of ``value`` is not a JSON value, or None."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return None
+    if isinstance(value, float):
+        return None if math.isfinite(value) else repr(value)
+    if isinstance(value, list):
+        for item in value:
+            bad = _not_json(item)
+            if bad is not None:
+                return bad
+        return None
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                return f"the key {key!r}"
+            bad = _not_json(item)
+            if bad is not None:
+                return bad
+        return None
+    return f"a {type(value).__name__}"
 
 
 def _parse_size(text: Any) -> tuple[int, int] | None:
@@ -393,7 +505,6 @@ def _check_template(where: str, spec: Any, options: dict[str, Any], meta: Any) -
                 f"{where}: the {label} has {unclosed.group(0)} with no closing brace: "
                 f"write {{{head}.{name}}}"
             )
-        named: set[str] = set()
         for match in _placeholders().finditer(template):
             kind, name = match.group(1), match.group(2)
             if kind == "out":
@@ -419,7 +530,6 @@ def _check_template(where: str, spec: Any, options: dict[str, Any], meta: Any) -
                         f"{where}: the {label} names {{in}}, which needs exactly one text "
                         f"input; there are {len(texts)}: write {{in.<port>}}"
                     )
-                named.add(texts[0])
             elif name in images:
                 raise TypeError(
                     f"{where}: the {label} names {match.group(0)}, an image input, which is "
@@ -430,22 +540,30 @@ def _check_template(where: str, spec: Any, options: dict[str, Any], meta: Any) -
                     f"{where}: the {label} names {match.group(0)}, and no text input is "
                     f"called {name!r}"
                 )
-            else:
-                named.add(name)
-        if label == "prompt" and named and set(texts) - named:
-            missing = ", ".join(sorted(set(texts) - named))
-            raise TypeError(
-                f"{where}: the prompt names some text inputs and not {missing}: an input "
-                "that is never used is a mistake; name it, or remove the port"
-            )
+    # An input the negative prompt names is used. A prompt that names some
+    # inputs must name every other one; a prompt that names none is followed
+    # by the inputs the negative prompt does not name (``render``).
+    named = inputs_named(prompt_template(spec), texts)
+    negative = negative_inputs(options, texts)
+    unused = set(texts) - named - negative
+    if named and unused:
+        missing = ", ".join(sorted(unused))
+        nor = ", and neither does the negative prompt" if negative else ""
+        raise TypeError(
+            f"{where}: the prompt names some text inputs and not {missing}{nor}: an input "
+            "that is never used is a mistake; name it, or remove the port"
+        )
 
 
 def _check_a_prompt_is_given(
     where: str, spec: Any, options: dict[str, Any], meta: Any, spelled: dict[str, str]
 ) -> None:
-    """An agent with no template takes its prompt from its text inputs; one
-    with neither would give the model no prompt at any firing."""
-    if prompt_template(spec).strip() or text_ports(meta.input_ports, options):
+    """An agent with no template takes its prompt from its text inputs that
+    the negative prompt does not name; one with neither would give the model
+    no prompt at any firing: a negative prompt is not a prompt."""
+    texts = text_ports(meta.input_ports, options)
+    negative = negative_inputs(options, texts)
+    if prompt_template(spec).strip() or set(texts) - negative:
         return
     written = str(spec.prompt or "").strip()
     if spec.use_prompt:
@@ -454,9 +572,14 @@ def _check_a_prompt_is_given(
         name = spelled.get("use_prompt", "use_prompt")
         said = f"{name}=False drops the prompt"
         fix = f"remove {name}=False" if written else f"write a prompt and remove {name}=False"
+    if texts:
+        has = "every text input of the agent is in the negative prompt"
+        other = "a text input the negative prompt does not name"
+    else:
+        has, other = "the agent has no text input", "a text input"
     raise TypeError(
-        f"{where}: {said} and the agent has no text input, so the model would be given no "
-        f"prompt: {fix}, or give the agent a text input, whose text is then the prompt"
+        f"{where}: {said} and {has}, so the model would be given no prompt: {fix}, or give "
+        f"the agent {other}, whose text is then the prompt"
     )
 
 
@@ -473,10 +596,19 @@ def firing_seed(base: int, instance_path: str, fire_count: int, attempt: int, po
     return int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big") & 0x7FFFFFFF
 
 
-def render(template: str, texts: dict[str, str], params: dict[str, Any], *, append: bool) -> str:
+def render(
+    template: str,
+    texts: dict[str, str],
+    params: dict[str, Any],
+    *,
+    append: bool,
+    leave_out: set[str] | frozenset[str] = frozenset(),
+) -> str:
     """``template`` with its placeholders filled. A template that names no
     text input gets the text inputs after it, comma separated, in port order,
-    when ``append``: ``"watercolor"`` and ``"a fox"`` give ``"watercolor, a fox"``."""
+    when ``append``: ``"watercolor"`` and ``"a fox"`` give ``"watercolor, a fox"``.
+    The inputs of ``leave_out`` (those the negative prompt names) are not
+    added."""
     names_an_input = any(m.group(1) == "in" for m in _placeholders().finditer(template))
 
     def fill(match: re.Match[str]) -> str:
@@ -495,7 +627,8 @@ def render(template: str, texts: dict[str, str], params: dict[str, Any], *, appe
     filled = _placeholders().sub(fill, template).strip()
     if names_an_input or not append:
         return filled
-    parts = [filled, *(text.strip() for text in texts.values())]
+    added = (text.strip() for name, text in texts.items() if name not in leave_out)
+    parts = [filled, *added]
     return ", ".join(part for part in parts if part)
 
 
@@ -689,9 +822,11 @@ def invoke_generation(
         attempt = int(plan_options.get("_wf_attempt", 0) or 0)
         base = int(options.get("seed", 0))
         input_ports = plan_options.get("_wf_input_ports") or {}
-        texts = _text_values(payload, text_ports(input_ports, options), input_ports)
+        names = text_ports(input_ports, options)
+        texts = _text_values(payload, names, input_ports)
         params = payload.get("parameters") or {}
-        prompt = render(prompt_template(spec), texts, params, append=True)
+        avoided = negative_inputs(options, names)
+        prompt = render(prompt_template(spec), texts, params, append=True, leave_out=avoided)
         negative = options.get("negative_prompt")
         negative_text = render(str(negative), texts, params, append=False) if negative else None
         images = _image_paths(payload, image_roles(input_ports, options))
@@ -842,6 +977,9 @@ def invoke_generation(
         past = reply.get("overBudget")
         if isinstance(past, dict):
             print(f"[wfpy][agent] {instance}: {_over_budget(past, host.spec, name)}")
+        unused = reply.get("negativePromptUnused")
+        if isinstance(unused, dict):
+            print(f"[wfpy][agent] {instance}: {_negative_unused(unused)}")
         response = {"outputs": {port: str(written[port]["path"]) for port in written}}
         return json.dumps(response), [], None, debug_meta
     except Exception as exc:  # noqa: BLE001 - the 4-tuple carries it
@@ -962,6 +1100,20 @@ def _over_budget(past: dict[str, Any], spec: Any, model: str) -> str:
         f"({setting}{source}): {past.get('message')}. It generated; a larger generation, or "
         "another model loaded beside it, may run out of the device's memory"
     )
+
+
+def _negative_unused(unused: dict[str, Any]) -> str:
+    """The line of a generation whose pipeline ran without classifier-free
+    guidance, and so without the negative prompt it was given."""
+    guidance = unused.get("guidance")
+    at = f" at guidance {guidance:g}" if isinstance(guidance, (int, float)) else ""
+    said = (
+        f"the negative prompt was not used: {unused.get('pipeline')} ran without "
+        f"classifier-free guidance{at}, and drops the negative prompt without it"
+    )
+    if isinstance(guidance, (int, float)) and guidance > 1:
+        return f"{said}; it does not run it for this model: remove options['negative_prompt']"
+    return f"{said}: raise options['guidance'] above 1, or remove options['negative_prompt']"
 
 
 def _load_details(loaded: dict[str, Any]) -> str:

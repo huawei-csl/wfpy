@@ -103,6 +103,8 @@ ENGINE_ARGUMENTS = (
     "generator",
     "output_type",
     "callback_on_step_end",
+    # Given through options['extra'] in the tests: an argument SDXL's call has.
+    "guidance_rescale",
 )
 #: Names of the stand-ins with no real counterpart: a pipeline that cannot
 #: be cancelled, which no diffusers pipeline of 0.43 is, and one that says
@@ -234,6 +236,31 @@ def drift() -> int:
             "x - x % self.config.vae_scale_factor for x in (width, height)",
             "diffusers.image_processor",
         ),
+        # When SDXL's pipelines drop the negative prompt, and what a
+        # scheduler can be replaced by (the engine's sampler).
+        *(
+            (
+                "return self._guidance_scale > 1 and self.unet.config.time_cond_proj_dim is None",
+                module,
+            )
+            for module in (xl, f"{xl}_img2img", f"{xl}_inpaint")
+        ),
+        (
+            "compatible_classes_str = list(set([cls.__name__] + cls._compatibles))",
+            "diffusers.schedulers.scheduling_utils",
+        ),
+        # A multistep scheduler's flow sigmas, which its Karras sigmas come
+        # before (the stand-in's black image), and a flow-match class that
+        # lists no other scheduler.
+        (
+            "elif self.config.use_flow_sigmas:",
+            "diffusers.schedulers.scheduling_dpmsolver_multistep",
+        ),
+        (
+            "if self.config.use_karras_sigmas:",
+            "diffusers.schedulers.scheduling_dpmsolver_multistep",
+        ),
+        ("_compatibles = []", "diffusers.schedulers.scheduling_flow_match_euler_discrete"),
     ]
     for text, module_name in [*sources.items(), *copied]:
         checked += 1

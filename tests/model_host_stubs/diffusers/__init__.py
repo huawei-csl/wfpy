@@ -21,6 +21,18 @@ to image and inpainting in their check of the arguments, before any step,
 and image to image makes the image smaller, and a decode after one an error
 left with its VAE in float32 fails as SDXL's does. ``WFPY_STUB_DECODE_FAILS``
 fails a decode, after the steps (``oom``, ``error`` or ``value``).
+
+A pipeline has the scheduler its folder names, made from its configuration,
+and the pipelines made with ``from_pipe`` share it, as the real ones do; a
+call records the configuration of the scheduler it ran with. As SDXL's
+pipelines, a call keeps its guidance, and ``do_classifier_free_guidance`` is
+false at a guidance of 1 or below, or when the UNet takes the guidance as an
+input (``WFPY_STUB_TIME_COND_PROJ_DIM``). An image a call makes spreads
+around its colour, as a picture does, and is black and of one colour where
+the numbers were not finite: Karras sigmas over flow sigmas, which a real
+multistep scheduler turns into numbers that are not finite, or a prompt
+that holds ``WFPY_STUB_NONFINITE``, which stands for a model overflowing in
+float16 on some inputs.
 """
 
 from __future__ import annotations
@@ -251,12 +263,156 @@ class AutoencoderKL:
         stub.record("vae.enable_tiling")
 
 
+class _UNetConfig:
+    def __init__(self) -> None:
+        # Set in a UNet distilled to take the guidance as an input (LCM's):
+        # SDXL's pipelines then run no classifier-free guidance at any scale.
+        dim = stub.setting("TIME_COND_PROJ_DIM")
+        self.time_cond_proj_dim = int(dim) if dim else None
+
+
 class UNet2DConditionModel:
-    pass
+    def __init__(self) -> None:
+        self.config = _UNetConfig()
 
 
-class EulerDiscreteScheduler:
-    pass
+# ── Schedulers ───────────────────────────────────────────────────────────
+
+
+class _FrozenDict(dict):  # type: ignore[type-arg]
+    """A scheduler's configuration: a dict whose keys are attributes too."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+#: diffusers' KarrasDiffusionSchedulers: what each of these schedulers lists
+#: as the schedulers it can be replaced by (``_compatibles``); LCM's lists
+#: itself alone.
+_KARRAS = [
+    "DDIMScheduler",
+    "DDPMScheduler",
+    "PNDMScheduler",
+    "LMSDiscreteScheduler",
+    "EulerDiscreteScheduler",
+    "HeunDiscreteScheduler",
+    "EulerAncestralDiscreteScheduler",
+    "DPMSolverMultistepScheduler",
+    "DPMSolverSinglestepScheduler",
+    "KDPM2DiscreteScheduler",
+    "KDPM2AncestralDiscreteScheduler",
+    "DEISMultistepScheduler",
+    "UniPCMultistepScheduler",
+    "DPMSolverSDEScheduler",
+    "EDMEulerScheduler",
+]
+
+
+class ConfigMixin:
+    """As diffusers': ``from_config`` makes an object of this class from
+    another's configuration, the keyword arguments over it, and the keys
+    this class does not take ignored."""
+
+    _defaults: dict[str, Any] = {}
+
+    def __init__(self, **values: Any) -> None:
+        self.config = _FrozenDict(
+            {
+                "_class_name": type(self).__name__,
+                **self._defaults,
+                **{k: v for k, v in values.items() if k in self._defaults},
+            }
+        )
+
+    @classmethod
+    def from_config(
+        cls, config: Any = None, return_unused_kwargs: bool = False, **kwargs: Any
+    ) -> Any:
+        merged = {**dict(config or {}), **kwargs}
+        made = cls(**{k: v for k, v in merged.items() if k in cls._defaults})
+        stub.record("scheduler.from_config", cls=cls.__name__, **dict(made.config))
+        return made
+
+
+class SchedulerMixin:
+    """As diffusers': ``compatibles`` are the classes of ``_compatibles``
+    that diffusers defines, and the scheduler's own."""
+
+    _compatibles: list[str] = []
+
+    @property
+    def compatibles(self) -> list[Any]:
+        names = set([type(self).__name__, *self._compatibles])
+        return [globals()[name] for name in sorted(names) if name in globals()]
+
+
+_COMMON = {
+    "num_train_timesteps": 1000,
+    "beta_start": 0.0001,
+    "beta_end": 0.02,
+    "beta_schedule": "linear",
+    "prediction_type": "epsilon",
+    "timestep_spacing": "linspace",
+    "steps_offset": 0,
+}
+
+
+class EulerDiscreteScheduler(SchedulerMixin, ConfigMixin):
+    _compatibles = _KARRAS
+    _defaults = {**_COMMON, "use_karras_sigmas": False}
+
+
+class EulerAncestralDiscreteScheduler(SchedulerMixin, ConfigMixin):
+    _compatibles = _KARRAS
+    _defaults = dict(_COMMON)
+
+
+class HeunDiscreteScheduler(SchedulerMixin, ConfigMixin):
+    _compatibles = _KARRAS
+    _defaults = {**_COMMON, "use_karras_sigmas": False}
+
+
+class DPMSolverMultistepScheduler(SchedulerMixin, ConfigMixin):
+    _compatibles = _KARRAS
+    _defaults = {
+        **_COMMON,
+        "solver_order": 2,
+        "algorithm_type": "dpmsolver++",
+        "use_karras_sigmas": False,
+        "use_flow_sigmas": False,
+        "flow_shift": 1.0,
+    }
+
+
+class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
+    _compatibles = _KARRAS
+    _defaults = {
+        **_COMMON,
+        "solver_order": 2,
+        "use_karras_sigmas": False,
+        "use_flow_sigmas": False,
+        "flow_shift": 1.0,
+    }
+
+
+class DDIMScheduler(SchedulerMixin, ConfigMixin):
+    _compatibles = _KARRAS
+    _defaults = {**_COMMON, "clip_sample": True, "set_alpha_to_one": True}
+
+
+class FlowMatchEulerDiscreteScheduler(SchedulerMixin, ConfigMixin):
+    """FLUX's and Stable Diffusion 3's: it lists no other scheduler."""
+
+    _compatibles: list[str] = []
+    _defaults = {"num_train_timesteps": 1000, "shift": 1.0}
+
+
+class LCMScheduler(SchedulerMixin, ConfigMixin):
+    _compatibles: list[str] = []
+    _defaults = {**_COMMON, "beta_start": 0.00085, "beta_end": 0.012}
 
 
 # ── Pipelines ────────────────────────────────────────────────────────────
@@ -272,6 +428,9 @@ class DiffusionPipeline:
         self.path = path
         self.dtype = dtype or torch.float32
         self.vae = AutoencoderKL(self.dtype)
+        self.unet = UNet2DConditionModel()
+        #: The scheduler the model's folder names (``from_pretrained``).
+        self.scheduler: Any = None
         # SDXL's: 2 ** (len(vae.config.block_out_channels) - 1).
         self.vae_scale_factor = 8
         self.image_processor = VaeImageProcessor(vae_scale_factor=self.vae_scale_factor)
@@ -368,15 +527,20 @@ class DiffusionPipeline:
         generators = generator if isinstance(generator, list) else [generator]
         count = int(call.get("num_images_per_prompt") or 1)
         image, mask = call.get("image"), call.get("mask_image")
+        scheduler = self.scheduler
+        self._prompt = call.get("prompt")
         stub.record(
             "pipe.call",
             pipeline=type(self).__name__,
+            scheduler=dict(scheduler.config) if scheduler is not None else None,
             prompt=call.get("prompt"),
             negative_prompt=call.get("negative_prompt"),
             height=call.get("height"),
             width=call.get("width"),
             steps=call.get("num_inference_steps"),
             guidance=call.get("guidance_scale"),
+            guidance_rescale=call.get("guidance_rescale"),
+            dropped=sorted(call.get("kwargs") or {}),
             strength=call.get("strength"),
             images=count,
             seeds=[g.seed for g in generators if g is not None],
@@ -409,6 +573,10 @@ class DiffusionPipeline:
         strength = call.get("strength")
         if strength is not None and not 0 <= strength <= 1:
             raise ValueError(f"The value of strength should in [0.0, 1.0] but is {strength}")
+        if "guidance_scale" in call:
+            # Set once the arguments are checked, as SDXL's pipelines do; read
+            # by do_classifier_free_guidance after the call.
+            self._guidance_scale = call["guidance_scale"]
         # What the call allocates on the device while it runs:
         # WFPY_STUB_CALL_MB for each image of 64 by 64 pixels.
         tiles = count * width * height / (64 * 64)
@@ -437,10 +605,23 @@ class DiffusionPipeline:
                 callback(self, index, 1000 - index, {"latents": None})
         self._decode(width, height, tiles)
         del working
-        images = [
-            Image.new("RGB", (width, height), ((g.seed or 0) % 256, 128, 64)) for g in generators
-        ]
+        images = [self._image(width, height, g) for g in generators]
         return _Output(images)
+
+    def _image(self, width: int, height: int, generator: Any) -> Any:
+        """An image of the seed's colour whose values spread, as a picture's
+        do; black and of one colour where the numbers were not finite: a
+        multistep scheduler given Karras sigmas over flow sigmas (as a real
+        one computes them), or a prompt that holds ``WFPY_STUB_NONFINITE`` (a
+        model overflowing in float16 on some inputs)."""
+        config = self.scheduler.config if self.scheduler is not None else {}
+        broken = bool(config.get("use_flow_sigmas") and config.get("use_karras_sigmas"))
+        overflow = stub.setting("NONFINITE")
+        if broken or (overflow and overflow in str(self._prompt)):
+            return Image.new("RGB", (width, height), (0, 0, 0))
+        image = Image.new("RGB", (width, height), ((generator.seed or 0) % 256, 128, 64))
+        image.spread = 40
+        return image
 
     def _held(self, mb: float) -> Any:
         on_device = str(self._device or "").startswith("cuda")
@@ -483,6 +664,14 @@ class StableDiffusionXLPipeline(DiffusionPipeline):
     def num_timesteps(self) -> int | None:
         return self._num_timesteps
 
+    @property
+    def guidance_scale(self) -> float:
+        return self._guidance_scale
+
+    @property
+    def do_classifier_free_guidance(self) -> bool:
+        return self._guidance_scale > 1 and self.unet.config.time_cond_proj_dim is None
+
     def __call__(
         self,
         prompt: Any = None,
@@ -494,9 +683,12 @@ class StableDiffusionXLPipeline(DiffusionPipeline):
         num_images_per_prompt: int = 1,
         generator: Any = None,
         output_type: str = "pil",
+        guidance_rescale: float = 0.0,
         callback_on_step_end: Any = None,
         callback_on_step_end_tensor_inputs: Any = None,
+        **kwargs: Any,
     ) -> _Output:
+        # As SDXL's: a keyword its call does not name is taken, and dropped.
         return self._run(locals())
 
 
@@ -504,6 +696,14 @@ class StableDiffusionXLImg2ImgPipeline(DiffusionPipeline):
     @property
     def num_timesteps(self) -> int | None:
         return self._num_timesteps
+
+    @property
+    def guidance_scale(self) -> float:
+        return self._guidance_scale
+
+    @property
+    def do_classifier_free_guidance(self) -> bool:
+        return self._guidance_scale > 1 and self.unet.config.time_cond_proj_dim is None
 
     def __call__(
         self,
@@ -516,9 +716,12 @@ class StableDiffusionXLImg2ImgPipeline(DiffusionPipeline):
         num_images_per_prompt: int = 1,
         generator: Any = None,
         output_type: str = "pil",
+        guidance_rescale: float = 0.0,
         callback_on_step_end: Any = None,
         callback_on_step_end_tensor_inputs: Any = None,
+        **kwargs: Any,
     ) -> _Output:
+        # As SDXL's: a keyword its call does not name is taken, and dropped.
         return self._run(locals())
 
 
@@ -526,6 +729,14 @@ class StableDiffusionXLInpaintPipeline(DiffusionPipeline):
     @property
     def num_timesteps(self) -> int | None:
         return self._num_timesteps
+
+    @property
+    def guidance_scale(self) -> float:
+        return self._guidance_scale
+
+    @property
+    def do_classifier_free_guidance(self) -> bool:
+        return self._guidance_scale > 1 and self.unet.config.time_cond_proj_dim is None
 
     def __call__(
         self,
@@ -541,9 +752,12 @@ class StableDiffusionXLInpaintPipeline(DiffusionPipeline):
         num_images_per_prompt: int = 1,
         generator: Any = None,
         output_type: str = "pil",
+        guidance_rescale: float = 0.0,
         callback_on_step_end: Any = None,
         callback_on_step_end_tensor_inputs: Any = None,
+        **kwargs: Any,
     ) -> _Output:
+        # As SDXL's: a keyword its call does not name is taken, and dropped.
         return self._run(locals())
 
 
@@ -588,11 +802,18 @@ class AutoPipelineForText2Image:
         stub.noise("from_pretrained")
         time.sleep(stub.number("LOAD_S", 0))
         with builtins.open(os.path.join(str(pretrained_model_or_path), "model_index.json")) as fp:
-            name = json.load(fp).get("_class_name")
+            index = json.load(fp)
+        name = index.get("_class_name")
         pipeline = _TEXT2IMAGE.get(name)
         if pipeline is None:
             raise ValueError(f"AutoPipeline can't find a pipeline linked to {name} for None")
-        return pipeline(str(pretrained_model_or_path), kwargs.get("torch_dtype"))
+        made = pipeline(str(pretrained_model_or_path), kwargs.get("torch_dtype"))
+        scheduler = index.get("scheduler") or [None, None]
+        if scheduler[1] in globals():
+            path = os.path.join(str(pretrained_model_or_path), "scheduler", "scheduler_config.json")
+            with builtins.open(path, encoding="utf-8") as fp:
+                made.scheduler = globals()[scheduler[1]].from_config(json.load(fp))
+        return made
 
 
 def _from_pipe(auto: str, pipeline: Any) -> DiffusionPipeline:
@@ -603,6 +824,7 @@ def _from_pipe(auto: str, pipeline: Any) -> DiffusionPipeline:
     # As the real from_pipe: the components, and so the weights, are shared.
     other = made(pipeline.path, pipeline.dtype)
     other.vae, other._device, other._weights = pipeline.vae, pipeline._device, pipeline._weights
+    other.unet, other.scheduler = pipeline.unet, pipeline.scheduler
     return other
 
 
