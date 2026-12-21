@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import json
 import os
+import re
 import sys
 import warnings
 import types as _pytypes
@@ -498,60 +499,52 @@ def extract_ports(
         for klass in reversed(getattr(ports_cls, "__mro__", ()))
         for name in vars(klass)
     }
-    source_map: dict[str, tuple[str, int]] = {}
-    try:
-        import inspect
+    # The order is the class's own: its body's namespace keeps the order in
+    # which the names were first bound, whether or not its source can be read.
+    # The names it inherits follow, in `dir()`'s alphabetical order.
+    own = _own_names(ports_cls)
+    ordered = own + [name for name in dir(ports_cls) if name not in own]
+    # Only the line of each port is read from the source, and only by a parse,
+    # once for each class that writes a port.
+    lines_of: dict[int, dict[str, tuple[str, int]]] = {}
 
-        src_lines, src_start = inspect.getsourcelines(ports_cls)
-        for idx, line in enumerate(src_lines):
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if "=" in stripped:
-                left = stripped.split("=", 1)[0].strip()
-                if left.isidentifier():
-                    source_map[left] = (
-                        inspect.getsourcefile(ports_cls) or "",
-                        src_start + idx,
-                    )
-    except Exception:
-        source_map = {}
-    ordered: list[str] = []
-    if source_map:
-        ordered = [
-            name for name, _ in sorted(source_map.items(), key=lambda item: item[1][1])
-        ]
-    for attr_name in dir(ports_cls):
-        if attr_name in ordered:
-            continue
-        ordered.append(attr_name)
+    def lines(holder: object) -> dict[str, tuple[str, int]]:
+        if id(holder) not in lines_of:
+            lines_of[id(holder)] = _assigned_lines(holder)
+        return lines_of[id(holder)]
 
     for attr_name in ordered:
         if attr_name.startswith("_"):
             continue
         val = getattr(ports_cls, attr_name)
+        at = lines(ports_cls).get(attr_name) if attr_name in own else None
         if isinstance(val, PortDescriptor):
             if val.name is None:
                 val.name = attr_name
             val.attr_name = attr_name
-            if attr_name in source_map:
-                val.source_file, val.source_line = source_map[attr_name]
+            if at is not None:
+                val.source_file, val.source_line = at
             result[attr_name] = val
         elif isinstance(val, PortFactory):
             desc = val._as_descriptor(attr_name)
-            if attr_name in source_map:
-                desc.source_file, desc.source_line = source_map[attr_name]
+            if at is not None:
+                desc.source_file, desc.source_line = at
             result[attr_name] = desc
-            setattr(ports_cls, attr_name, desc)  # replace factory with descriptor
+            # The descriptor replaces the factory where the factory is: in the
+            # class that writes it, so that a `Ports` that inherits it does
+            # not come to hold it itself (its place in the order would move).
+            setattr(written_in.get(attr_name, ports_cls), attr_name, desc)
     for attr_name, desc in result.items():
         if desc.direction in ("in", "out") or desc._direction_warned:
             continue
         name = desc.name or attr_name
+        holder = written_in.get(attr_name, ports_cls)
         _warn_port_without_direction(
             cls,
-            written_in.get(attr_name, ports_cls),
+            holder,
             attr_name,
             desc,
+            lines(holder).get(attr_name),
             port_side_by_name(name) if taken_for is None else taken_for.get(name),
             "by its name" if taken_for is None else "by the workflow's inputs= and outputs=",
         )
@@ -588,31 +581,211 @@ def port_without_direction_notice(
     return text
 
 
-def _port_line(holder: object, attr_name: str) -> tuple[str, int] | None:
-    """The file and line at which the class ``holder`` assigns ``attr_name``
-    in its own body, read from its source. ``None`` when that cannot be read."""
+def _own_names(holder: object) -> list[str]:
+    """The names ``holder`` holds itself, in the order they were first bound:
+    a class body's namespace keeps it. Empty for an object without one."""
     try:
-        import ast
-        import inspect
-        import textwrap
+        return list(vars(holder))
+    except TypeError:
+        return []
 
-        file = inspect.getsourcefile(holder)  # type: ignore[arg-type]
-        lines, start = inspect.getsourcelines(holder)  # type: ignore[arg-type]
-        tree = ast.parse(textwrap.dedent("".join(lines)))
-    except Exception:
-        return None
-    if not file or not tree.body or not isinstance(tree.body[0], ast.ClassDef):
-        return None
-    for stmt in tree.body[0].body:
+
+def _bound_names(target: ast.expr) -> list[str]:
+    """The names an assignment to ``target`` binds: ``A``, ``A, B``, ``[A, B]``."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for element in target.elts for name in _bound_names(element)]
+    return []
+
+
+def _statement_bindings(body: list[ast.stmt], found: dict[str, int]) -> None:
+    """Into ``found``, the line of the last statement of ``body`` that may
+    bind each name in the scope ``body`` belongs to: by an assignment, an
+    import, a ``for``, a ``with ... as`` or a ``(name := ...)`` standing as a
+    statement. The blocks of an ``if``, ``for``, ``while``, ``try``, ``with``
+    or ``match`` are that scope; the body of a ``def`` or ``class`` is not."""
+    for stmt in body:
+        names: list[str] = []
         if isinstance(stmt, ast.Assign):
-            targets = stmt.targets
+            names = [name for target in stmt.targets for name in _bound_names(target)]
         elif isinstance(stmt, ast.AnnAssign):
-            targets = [stmt.target]
-        else:
+            # `A: T` alone binds nothing.
+            if stmt.value is not None:
+                names = _bound_names(stmt.target)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            names = [alias.asname or alias.name.split(".")[0] for alias in stmt.names]
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            names = _bound_names(stmt.target)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            names = [
+                name
+                for item in stmt.items
+                if item.optional_vars is not None
+                for name in _bound_names(item.optional_vars)
+            ]
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.NamedExpr):
+            names = _bound_names(stmt.value.target)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        if any(isinstance(t, ast.Name) and t.id == attr_name for t in targets):
-            return file, start + stmt.lineno - 1
-    return None
+        for name in names:
+            found[name] = stmt.lineno
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(stmt, field, None)
+            if isinstance(block, list):
+                _statement_bindings(block, found)
+        for part in (*getattr(stmt, "handlers", ()), *getattr(stmt, "cases", ())):
+            _statement_bindings(part.body, found)
+
+
+# The name wfpy's own parse of a class is compiled under. A warning the
+# compiler gives for that text (an invalid escape in a string: a
+# `SyntaxWarning`, a `DeprecationWarning` before Python 3.12) is about the
+# user's file, which Python has compiled and warned of already; one turned
+# into an error would fail the parse. It is ignored for that name alone.
+_PARSE_FILENAME = "<wfpy: the ports of a class>"
+_PARSE_MODULE = re.escape(_PARSE_FILENAME) + r"\Z"
+
+
+def _parse_source(text: str) -> ast.Module:
+    """``text`` parsed under wfpy's own name, with a filter that ignores the
+    warnings of that name first among the filters in force. Not by
+    ``catch_warnings()``, which changes the filters of every thread while it
+    lasts unless warnings follow the context (from Python 3.14, by default
+    in the free-threaded build only): one filter, put first only when it is
+    not (``filterwarnings`` takes an equal one out before it puts it
+    first). It is not there at the first parse, nor after a
+    ``catch_warnings()`` that ended (pytest's around each test) or a
+    ``resetwarnings()``, and not first after a filter added since (pytest's
+    ``filterwarnings = error``, a ``-W error`` that a program sets again).
+    It matches no warning but this parse's."""
+    get_filters = getattr(warnings, "_get_filters", None)  # 3.14: the context's
+    filters = get_filters() if get_filters is not None else warnings.filters
+    first = filters[0] if filters else None
+    if not (
+        first is not None
+        and first[0] == "ignore"
+        and first[2] is Warning
+        and getattr(first[3], "pattern", None) == _PARSE_MODULE
+    ):
+        warnings.filterwarnings("ignore", module=_PARSE_MODULE)
+    return ast.parse(text, _PARSE_FILENAME)
+
+
+def _class_in_block(holder: type) -> tuple[ast.ClassDef | None, int]:
+    """From Python 3.13: the ``class`` statement of ``holder`` in the block of
+    lines ``inspect`` gives for it (from the line the class records, its
+    first decorator's), and the number to add to a line of that block for a
+    line of the file. ``inspect`` parses nothing there; the block is parsed
+    here, under wfpy's own name."""
+    import inspect
+
+    try:
+        lines, start = inspect.getsourcelines(holder)
+    except Exception:
+        return None, 0
+    text = "".join(lines)
+    # A nested class (a `Ports` inside a task) is parsed as the block of an
+    # `if`, not dedented: a string or a bracket in it may go on at column 0.
+    # Its indentation is the white space after the last form feed, which
+    # sets the column back to 0.
+    lead = text[: len(text) - len(text.lstrip(" \t\f"))]
+    indented = bool(lead.rsplit("\f", 1)[-1])
+    try:
+        tree = _parse_source("if 1:\n" + text if indented else text)
+    except Exception:
+        return None, 0
+    body = tree.body[0].body if indented else tree.body  # type: ignore[attr-defined]
+    statement = body[0] if body else None
+    if not isinstance(statement, ast.ClassDef) or statement.name != holder.__name__:
+        return None, 0
+    return statement, start - 2 if indented else start - 1
+
+
+# Before Python 3.13: the last file parsed for the lines of its classes, its
+# lines as `linecache` holds them (a new list when the file changes), and
+# the first `class` statement of each qualified name in it. A file's classes
+# are read one after the other as it is imported.
+_parsed: tuple[list[str], dict[str, ast.ClassDef]] | None = None
+
+
+def _classes_by_name(tree: ast.Module) -> dict[str, ast.ClassDef]:
+    """The first ``class`` statement of each qualified name in ``tree``, in
+    the order ``inspect`` visits the nodes before Python 3.13. A statement
+    is only ever in the block of another, of an ``except`` or of a
+    ``case``: no expression is visited."""
+    found: dict[str, ast.ClassDef] = {}
+    holders = (ast.stmt, ast.excepthandler, ast.match_case)
+
+    def visit(parent: ast.AST, scope: str) -> None:
+        for node in ast.iter_child_nodes(parent):
+            if not isinstance(node, holders):
+                continue
+            inner = scope
+            if isinstance(node, ast.ClassDef):
+                found.setdefault(scope + node.name, node)
+                inner = scope + node.name + "."
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                inner = scope + node.name + ".<locals>."
+            visit(node, inner)
+
+    visit(tree, "")
+    return found
+
+
+def _class_in_file(holder: type, file: str) -> ast.ClassDef | None:
+    """Before Python 3.13: the ``class`` statement of ``holder`` in ``file``,
+    the one ``inspect`` finds, the first of its qualified name in the order
+    of the source. ``inspect`` parses the file for it under the name
+    ``<unknown>``, which a warning of the user's own parse has too; the file
+    is parsed here, under wfpy's own name, and ``inspect`` is not asked."""
+    import linecache
+
+    global _parsed
+    linecache.checkcache(file)
+    module = sys.modules.get(holder.__module__)
+    lines = linecache.getlines(file, module.__dict__ if module is not None else None)
+    last = _parsed
+    if last is not None and last[0] is lines:
+        classes = last[1]
+    else:
+        try:
+            classes = _classes_by_name(_parse_source("".join(lines)))
+        except Exception:
+            return None
+        _parsed = (lines, classes)
+    return classes.get(holder.__qualname__)
+
+
+def _assigned_lines(holder: object) -> dict[str, tuple[str, int]]:
+    """The file and line of the statement that binds each name in the body of
+    the class ``holder``, read by a parse of its source; of a name bound more
+    than once, the last such statement. A name no statement of the body
+    binds (one set on the class after it was made) has no line. Empty when
+    there is no file to read, or no ``class`` statement of this class's name
+    where ``inspect`` would find it: before Python 3.13 the first of its
+    qualified name in the file (for the second of two classes of one name,
+    the first one), from 3.13 the one at the line the class records (for a
+    file changed since the import, whatever the new text has there)."""
+    import inspect
+
+    if not isinstance(holder, type):
+        return {}
+    try:
+        file = inspect.getsourcefile(holder)
+    except Exception:
+        return {}
+    if file is None:
+        return {}
+    if sys.version_info >= (3, 13):
+        statement, shift = _class_in_block(holder)
+    else:
+        statement, shift = _class_in_file(holder, file), 0
+    if statement is None:
+        return {}
+    found: dict[str, int] = {}
+    _statement_bindings(statement.body, found)
+    return {name: (file, shift + line) for name, line in found.items()}
 
 
 _WFPY_DIR = os.path.dirname(os.path.abspath(__file__)) + os.sep
@@ -623,12 +796,14 @@ def _warn_port_without_direction(
     holder: object,
     attr_name: str,
     desc: PortDescriptor,
+    at: tuple[str, int] | None,
     side: str | None,
     by: str,
 ) -> None:
     """Warn of a port whose direction is not stated, at the line that
     declares it. ``holder`` is what writes the port: the ``Ports`` of ``cls``,
-    the one that extends, or whatever else ``cls.Ports`` is.
+    the one that extends, or whatever else ``cls.Ports`` is. ``at`` is the
+    line ``holder``'s source gives the port, read with the others.
 
     A ``FutureWarning`` and not a ``DeprecationWarning``: Python shows the
     second only for code run as ``__main__``, and a workflow file is loaded by
@@ -644,7 +819,6 @@ def _warn_port_without_direction(
         where = f"{cls.__name__}.Ports.{attr_name}"
     message = port_without_direction_notice(where, side, by)
 
-    at = _port_line(holder, attr_name)
     if at is None and desc.source_file and desc.source_line:
         at = (desc.source_file, desc.source_line)
     module_name = str(getattr(holder, "__module__", None) or cls.__module__)
