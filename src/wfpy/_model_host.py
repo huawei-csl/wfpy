@@ -130,6 +130,7 @@ ERROR_CODES = (
     "bad-input",
     "cancelled",
     "released",
+    "blank-output",
     "failed",
 )
 
@@ -589,8 +590,59 @@ _FROM_PIPE = {
     "image-to-image": "AutoPipelineForImage2Image",
     "inpainting": "AutoPipelineForInpainting",
 }
-#: The options the engine maps onto an image pipeline's call.
-_IMAGE_OPTIONS = ("size", "steps", "guidance", "strength")
+#: The options the engine maps onto an image pipeline's call (``extra``: its
+#: arguments as written), and the sampler.
+_IMAGE_OPTIONS = ("size", "steps", "guidance", "strength", "sampler", "extra")
+#: The arguments of a call the engine sets itself, or would, which
+#: ``options["extra"]`` may not give (``_generation_runtime.OWNED_ARGUMENTS``
+#: refuses them when the class is made).
+_OWNED_ARGUMENTS = (
+    "prompt",
+    "negative_prompt",
+    "width",
+    "height",
+    "num_inference_steps",
+    "guidance_scale",
+    "strength",
+    "image",
+    "mask_image",
+    "num_images_per_prompt",
+    "generator",
+    "output_type",
+    "return_dict",
+    "callback_on_step_end",
+    "callback_on_step_end_tensor_inputs",
+    "callback",
+    "callback_steps",
+)
+#: The samplers of ``options["sampler"]`` (``_generation_runtime.SAMPLERS``
+#: holds the same names): a scheduler class of diffusers, made for one call
+#: from the configuration of the pipeline's own scheduler with these values
+#: set over it. A value an entry does not set is the model's own.
+SAMPLERS: dict[str, tuple[str, dict[str, Any]]] = {
+    "euler": ("EulerDiscreteScheduler", {"use_karras_sigmas": False}),
+    "euler-a": ("EulerAncestralDiscreteScheduler", {}),
+    "heun": ("HeunDiscreteScheduler", {"use_karras_sigmas": False}),
+    "dpm++-2m": (
+        "DPMSolverMultistepScheduler",
+        {"algorithm_type": "dpmsolver++", "solver_order": 2, "use_karras_sigmas": False},
+    ),
+    "dpm++-2m-karras": (
+        "DPMSolverMultistepScheduler",
+        {"algorithm_type": "dpmsolver++", "solver_order": 2, "use_karras_sigmas": True},
+    ),
+    "dpm++-2m-sde": (
+        "DPMSolverMultistepScheduler",
+        {"algorithm_type": "sde-dpmsolver++", "solver_order": 2, "use_karras_sigmas": False},
+    ),
+    "dpm++-2m-sde-karras": (
+        "DPMSolverMultistepScheduler",
+        {"algorithm_type": "sde-dpmsolver++", "solver_order": 2, "use_karras_sigmas": True},
+    ),
+    "unipc": ("UniPCMultistepScheduler", {"use_karras_sigmas": False}),
+    "ddim": ("DDIMScheduler", {}),
+    "lcm": ("LCMScheduler", {}),
+}
 #: The files a component's weights may be in. Only safetensors are read; a
 #: component with weights in another of these only is refused.
 _WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".msgpack", ".h5", ".onnx", ".gguf")
@@ -1068,6 +1120,7 @@ class DiffusersEngine(Engine):
         call = _call_arguments(pipe, request, options, images, outputs, model.device, torch)
         _check_size(pipe, options)
         _check_strength(pipe, call, options)
+        sampler = _sampler(self._diffusers, pipe, options)
         stepped = [False]
 
         def step_end(pipeline: Any, step: int, timestep: Any, tensors: dict[str, Any]) -> Any:
@@ -1087,7 +1140,12 @@ class DiffusersEngine(Engine):
         oom = _oom_types(torch)
         name = type(pipe).__name__
         failed: HostError | None = None
+        # The sampler is this call's: the model's own scheduler is back after
+        # it, whether it ends, is cancelled or raises.
+        own = pipe.scheduler if sampler is not None else None
         try:
+            if sampler is not None:
+                pipe.scheduler = sampler
             result = pipe(**call)
         except (Cancelled, HostError):
             # The engine's own cancel, at the end of a step, before the
@@ -1115,6 +1173,9 @@ class DiffusersEngine(Engine):
             traceback.print_exc()
             said = f"{name} raised {type(exc).__name__}: {exc}"
             failed = HostError("failed", said, untrusted=True)
+        finally:
+            if sampler is not None:
+                pipe.scheduler = own
         if failed is not None:
             # Raised once the handler has ended, so that the error, whose
             # traceback holds the call's frames and the tensors in them, is
@@ -1131,6 +1192,8 @@ class DiffusersEngine(Engine):
                 "failed",
                 f"{type(pipe).__name__} made {len(made)} images for {len(outputs)} outputs",
             )
+        for output, image in zip(outputs, made):
+            _check_not_blank(image, output, options, model, name)
         steps = getattr(pipe, "num_timesteps", None) or call.get("num_inference_steps")
         png = importlib.import_module("PIL.PngImagePlugin")
         written = [
@@ -1146,6 +1209,9 @@ class DiffusersEngine(Engine):
             # This generation's: the model's weights on the device, and what
             # the generation added to them.
             reply["peakMb"] = model.device_weights_mb + added
+        unused = _negative_prompt_unused(pipe, request)
+        if unused is not None:
+            reply["negativePromptUnused"] = unused
         if past is not None:
             # PyTorch keeps what it reserved until it is given back, and each
             # later generation's peak would start from it: given back now,
@@ -1902,7 +1968,138 @@ def _call_arguments(
     ]
     put("generator", generators, "the seeds")
     put("output_type", "pil", "the files")
+    # options['extra']: arguments given as written, each one the call names
+    # (a call's **kwargs would take any name, and SDXL's drops those it does
+    # not know), and none the engine sets itself.
+    named = {arg for arg, p in params.items() if p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)}
+    for arg, value in dict(options.get("extra") or {}).items():
+        if arg in call or arg in _OWNED_ARGUMENTS:
+            raise HostError(
+                "bad-options", f"options['extra'] gives {arg}, which the engine sets itself"
+            )
+        if arg not in named:
+            raise HostError("bad-options", f"{name} takes no {arg}, which options['extra'] gives")
+        call[arg] = value
     return call
+
+
+def _check_not_blank(
+    image: Any, output: dict[str, Any], options: dict[str, Any], model: Any, pipeline: str
+) -> None:
+    """Refuse (``blank-output``) an image of one colour, every pixel the same
+    value in each band (Pillow's ``getextrema``, one pass in C): what a
+    pipeline makes, without an error, of numbers that were not finite. The
+    pipeline did not raise, so the model is kept; nothing is written."""
+    extrema = image.getextrema()
+    bands = extrema if isinstance(extrema[0], tuple) else (extrema,)
+    if any(low != high for low, high in bands):
+        return
+    value = ", ".join(str(low) for low, _ in bands)
+    table = _name_of(model)
+    given = [f"options['{key}']" for key in ("sampler", "extra") if options.get(key)]
+    suits = " or ".join(given) if given else "an option of the agent"
+    raise HostError(
+        "blank-output",
+        f"{pipeline} made an image of one colour for output {output.get('port')!r} (every pixel "
+        f"{value}), and it was not delivered. Either the model's numbers were not finite at "
+        f'{model.dtype}: set dtype = "float32" (or "bfloat16", where the device runs it) '
+        f"in [models.{table}]; or {suits} does not suit the model: remove it. The model stays "
+        "loaded",
+    )
+
+
+def _sampler(diffusers: Any, pipe: Any, options: dict[str, Any]) -> Any:
+    """The scheduler of ``options["sampler"]`` for one call of ``pipe``, or
+    None without the option: the entry's class of ``SAMPLERS``, made from
+    the configuration of the pipeline's own scheduler with the entry's values
+    over it. Refused (``bad-options``), before any step: every sampler on a
+    flow-matching model (``_flow_matching``), whose settings the table's
+    entries would break, and a class the pipeline's scheduler does not list
+    among its ``compatibles``, with the samplers of the table it takes."""
+    chosen = options.get("sampler")
+    if chosen is None:
+        return None
+    name = type(pipe).__name__
+    entry = SAMPLERS.get(str(chosen))
+    if entry is None:
+        raise HostError(
+            "bad-options", f"no sampler {chosen!r}; the samplers are {', '.join(SAMPLERS)}"
+        )
+    own = getattr(pipe, "scheduler", None)
+    compatibles = getattr(own, "compatibles", None)
+    if own is None or compatibles is None:
+        raise HostError(
+            "bad-options",
+            f"{name} has no scheduler that lists the schedulers it can be replaced by, so it "
+            "takes no sampler: remove options['sampler']",
+        )
+    flow = _flow_matching(own)
+    if flow:
+        raise HostError(
+            "bad-options",
+            f"{name} runs a flow-matching model ({type(own).__name__} with {flow}), and a "
+            f"flow-matching model takes no sampler of wfpy's table, {chosen!r} included: it "
+            "runs with its own scheduler; remove options['sampler']",
+        )
+    listed = {getattr(cls, "__name__", "") for cls in compatibles}
+    if entry[0] not in listed:
+        taken = [key for key, (cls, _) in SAMPLERS.items() if cls in listed]
+        raise HostError(
+            "bad-options",
+            f"{name} runs {type(own).__name__}, and sampler {chosen!r} ({entry[0]}) is not "
+            f"among the schedulers it can be replaced by; the samplers this model takes are "
+            f"{', '.join(taken) or 'none'}",
+        )
+    return getattr(diffusers, entry[0]).from_config(own.config, **entry[1])
+
+
+#: The schedulers of diffusers 0.43 that are flow matching by their class:
+#: ``FlowMatchEulerDiscreteScheduler``, ``FlowMatchHeunDiscreteScheduler``,
+#: ``FlowMatchLCMScheduler``, ``FlowMapEulerDiscreteScheduler``.
+_FLOW_CLASSES = ("FlowMatch", "FlowMap")
+
+
+def _flow_matching(scheduler: Any) -> str:
+    """What says that ``scheduler`` runs a flow-matching model, or "": a
+    flow-match class, or a configuration with ``prediction_type`` =
+    ``"flow_prediction"`` or ``use_flow_sigmas`` true (diffusers' multistep
+    schedulers, as Sana's ``DPMSolverMultistepScheduler`` is configured)."""
+    cls = type(scheduler).__name__
+    if cls.startswith(_FLOW_CLASSES):
+        return "a flow-match scheduler class"
+    config = getattr(scheduler, "config", None) or {}
+    try:
+        prediction = config.get("prediction_type")
+        sigmas = config.get("use_flow_sigmas")
+    except AttributeError:
+        return ""
+    if prediction == "flow_prediction":
+        return "prediction_type = 'flow_prediction'"
+    if sigmas is True:
+        return "use_flow_sigmas = true"
+    return ""
+
+
+def _negative_prompt_unused(pipe: Any, request: dict[str, Any]) -> dict[str, Any] | None:
+    """What the reply says when a call was sent a negative prompt and ran
+    without classifier-free guidance, which a diffusers pipeline needs to use
+    it and turns off without a word (at a guidance of 1 or below, on SDXL).
+    Read from the pipeline after its call (``do_classifier_free_guidance``,
+    which diffusers sets from the call's guidance and the model); a pipeline
+    without that attribute is not said to have dropped anything."""
+    if not str(request.get("negativePrompt") or "").strip():
+        return None
+    try:
+        guided = getattr(pipe, "do_classifier_free_guidance", None)
+        guidance = getattr(pipe, "guidance_scale", None)
+    except Exception:  # noqa: BLE001 - a property of the pipeline's own: nothing is said
+        return None
+    if guided is not False:
+        return None
+    unused: dict[str, Any] = {"pipeline": type(pipe).__name__}
+    if isinstance(guidance, (int, float)) and not isinstance(guidance, bool):
+        unused["guidance"] = float(guidance)
+    return unused
 
 
 def _save_image(
@@ -1927,7 +2124,11 @@ def _save_image(
             "seed": int(output["seed"]),
             "steps": steps,
             "port": output.get("port"),
-            **{key: options[key] for key in ("size", "guidance", "strength") if key in options},
+            **{
+                key: options[key]
+                for key in ("size", "guidance", "strength", "sampler", "extra")
+                if key in options
+            },
             **(request.get("parameters") or {}),
         }
         info = png.PngInfo()

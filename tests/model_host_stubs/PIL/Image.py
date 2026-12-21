@@ -2,7 +2,9 @@
 uncompressed little-endian TIFF file, and writes a PNG of one colour (with
 its text chunks) or a fixed small JPEG or WebP, by the extension of the path.
 
-An image is of one colour, the first pixel's where the stand-in reads it. As
+An image is of one colour, the first pixel's where the stand-in reads it;
+one a pipeline made has values that spread around it (``spread``), which
+``getextrema`` gives. As
 Pillow does, a 16-bit grey PNG opens in mode ``I;16``, and converting it to
 ``RGB`` or ``L`` clips every value above 255 to white; a TIFF of 32-bit
 integers opens in mode ``I`` and one of floats in mode ``F``, clipped the same
@@ -50,6 +52,9 @@ class Image:
         self.size = (int(size[0]), int(size[1]))
         self.colour = tuple(colour)
         self._exif = dict(exif or {})
+        #: How far the values of an image a pipeline made spread from its
+        #: colour (``getextrema``): 0 for an image of one colour.
+        self.spread = 0
 
     def __enter__(self) -> Image:
         return self
@@ -83,9 +88,12 @@ class Image:
         return Image(self.mode, size, self.colour, self._exif)
 
     def getextrema(self) -> Any:
+        def band(c: Any) -> tuple[Any, Any]:
+            return (c, c + self.spread) if c + self.spread <= 255 else (c - self.spread, c)
+
         if self.mode in _WIDE or self.mode == "L":
-            return (self.colour[0], self.colour[0])
-        return tuple((c, c) for c in self.colour)
+            return band(self.colour[0])
+        return tuple(band(c) for c in self.colour)
 
     def point(self, lut: Any, mode: str | None = None) -> Image:
         """``lut`` a function: applied to each value, kept as an integer."""

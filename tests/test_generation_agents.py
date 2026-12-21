@@ -272,6 +272,48 @@ def test_an_option_of_the_wrong_type_or_range_is_refused(options: dict[str, Any]
         _illustrator(options=options)
 
 
+def test_a_sampler_is_a_name_of_wfpys_table() -> None:
+    for name in gen.SAMPLERS:
+        _illustrator(options={"sampler": name})
+    with pytest.raises(TypeError) as err:
+        _illustrator(options={"sampler": "dpmpp_2m"})
+    assert str(err.value) == (
+        "Illustrate: transport='local': option 'sampler' must be one of "
+        f"{', '.join(gen.SAMPLERS)}, not 'dpmpp_2m'"
+    )
+    # The host's table has the same names, and only the local transport
+    # takes the option.
+    assert tuple(host_program.SAMPLERS) == gen.SAMPLERS
+    assert gen.OPTIONS["sampler"].transports == ("local",)
+
+
+def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
+    _illustrator(
+        options={"extra": {"guidance_rescale": 0.7, "clip_skip": None, "timesteps": [999, 500]}}
+    )
+    refused = {
+        "guidance_scale": ": use options['guidance']",
+        "width": ": use options['size']",
+        "generator": ": use options['seed']",
+        "callback_on_step_end": "",
+        "return_dict": "",
+    }
+    for key, use in refused.items():
+        with pytest.raises(TypeError) as err:
+            _illustrator(options={"extra": {key: 1}})
+        assert str(err.value) == (
+            f"Illustrate: transport='local': options['extra'][{key!r}] is an argument the "
+            f"transport sets itself{use}"
+        )
+    for value, bad in [(float("nan"), "nan"), ({1, 2}, "a set"), ((1, 2), "a tuple")]:
+        with pytest.raises(TypeError, match=re.escape(f"holds {bad}, which is not a JSON value")):
+            _illustrator(options={"extra": {"eta": value}})
+    with pytest.raises(TypeError, match="is not the name of an argument"):
+        _illustrator(options={"extra": {"not a name": 1}})
+    # The transport's own arguments are one list, the host's and wfpy's.
+    assert set(host_program._OWNED_ARGUMENTS) == set(gen.OWNED_ARGUMENTS)
+
+
 def test_a_size_takes_up_to_its_bound_on_a_side() -> None:
     _illustrator(options={"size": f"{gen.MAX_SIDE}x8"})
 
@@ -495,8 +537,140 @@ def test_the_firing_renders_the_template_and_the_negative_prompt(tmp_path: Path)
     )
     out = _run(flow, tmp_path, source)
     facts = _png_facts(out["Image"][0])
-    assert facts["prompt"] == "a {red} kite, rain"
+    # Subject is the negative prompt's: it does not follow a prompt that
+    # names no input.
+    assert facts["prompt"] == "a {red} kite"
     assert facts["negativePrompt"] == "no rain"
+
+
+# ── A negative prompt fed by an input ───────────────────────────────────
+
+
+def _avoiding(prompt: str, negative: str, **fields: Any) -> Any:
+    @agent(
+        prompt=prompt,
+        transport="local",
+        model="fake",
+        options={"negative_prompt": negative},
+        **fields,
+    )
+    class Avoiding:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Avoid = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    return Avoiding
+
+
+def _three_texts(prompt: str, negative: str) -> Any:
+    @agent(prompt=prompt, transport="local", model="fake", options={"negative_prompt": negative})
+    class Three:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Place = Port[str](direction="in")
+            Avoid = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    return Three
+
+
+def test_an_input_the_negative_prompt_names_is_used() -> None:
+    _avoiding("{in.Subject}", "{in.Avoid}")
+    _avoiding("{in.Subject}", "blurry, {in.Avoid}")
+    # Named by both, it is used by both.
+    _avoiding("{in.Subject} and {in.Avoid}", "{in.Avoid}")
+    _avoiding("watercolor", "{in.Avoid}")
+    _avoiding("", "{in.Avoid}")
+
+
+@pytest.mark.parametrize(
+    ("make", "says"),
+    [
+        (
+            lambda: _avoiding("{in.Subject}", "fog"),
+            "the prompt names some text inputs and not Avoid: an input that is never used",
+        ),
+        (
+            lambda: _three_texts("{in.Subject}", "{in.Avoid}"),
+            "the prompt names some text inputs and not Place, and neither does the negative "
+            "prompt: an input that is never used",
+        ),
+        (
+            lambda: _avoiding("{in.Subject}", "{in}"),
+            "the negative_prompt names {in}, which needs exactly one text input; there are 2",
+        ),
+        (
+            lambda: _avoiding("{in.Subject}", "{in.Avoid"),
+            "the negative_prompt has {in.Avoid with no closing brace",
+        ),
+    ],
+)
+def test_an_input_neither_template_names_is_refused(make: Callable[[], Any], says: str) -> None:
+    with pytest.raises(TypeError, match=re.escape(says)):
+        make()
+
+
+def test_a_negative_prompt_that_takes_every_text_input_leaves_no_prompt() -> None:
+    with pytest.raises(TypeError, match="every text input of the agent is in the negative"):
+
+        @agent(transport="local", model="fake", options={"negative_prompt": "{in}"})
+        class OnlyAvoid:
+            class Ports:
+                Avoid = Port[str](direction="in")
+                Image = Port[File](direction="out", ext=".png")
+
+    with pytest.raises(TypeError) as err:
+        _avoiding("", "{in.Avoid}, {in.Subject}")
+    assert str(err.value) == (
+        "Avoiding: transport='local': the prompt is blank and every text input of the agent is "
+        "in the negative prompt, so the model would be given no prompt: write a prompt, or give "
+        "the agent a text input the negative prompt does not name, whose text is then the prompt"
+    )
+    with pytest.raises(TypeError, match="usePrompt=False drops the prompt and every text input"):
+        _avoiding("{in.Subject}", "{in.Avoid}, {in.Subject}", usePrompt=False)
+
+
+def test_render_leaves_out_the_inputs_of_the_negative_prompt() -> None:
+    texts = {"Subject": "a fox", "Avoid": "fog", "Place": "a hill"}
+    left = {"Avoid"}
+    assert gen.render("", texts, {}, append=True, leave_out=left) == "a fox, a hill"
+    assert gen.render("ink", texts, {}, append=True, leave_out=left) == "ink, a fox, a hill"
+    # A template that names an input appends nothing, as before.
+    assert gen.render("{in.Avoid}", texts, {}, append=True, leave_out=left) == "fog"
+    assert gen.negative_inputs({"negative_prompt": "{in.Avoid}"}, list(texts)) == {"Avoid"}
+    assert gen.negative_inputs({"negative_prompt": "{in}"}, ["Avoid"]) == {"Avoid"}
+    assert gen.negative_inputs({}, list(texts)) == set()
+
+
+def _avoid_flow(avoiding: Any) -> Any:
+    Subjects, Avoids = _subjects("a fox"), _subjects("fog")
+
+    @workflow(outputs={"Image": File})
+    def flow() -> None:
+        s, a, g = Subjects(), Avoids(), avoiding()
+        connect(s.Out, g.Subject)
+        connect(a.Out, g.Avoid)
+        connect(g.Image, "Image")
+
+    return flow
+
+
+@pytest.mark.parametrize(
+    ("prompt", "negative", "said", "avoided"),
+    [
+        ("{in.Subject}", "{in.Avoid}", "a fox", "fog"),
+        ("watercolor", "no {in.Avoid}", "watercolor, a fox", "no fog"),
+        ("", "{in.Avoid}", "a fox", "fog"),
+        ("{in.Subject} in {in.Avoid}", "{in.Avoid}", "a fox in fog", "fog"),
+    ],
+)
+def test_a_negative_prompt_fed_by_an_input_reaches_the_model(
+    tmp_path: Path, prompt: str, negative: str, said: str, avoided: str
+) -> None:
+    out = _run(_avoid_flow(_avoiding(prompt, negative)), tmp_path, _project(tmp_path))
+    facts = _png_facts(out["Image"][0])
+    assert (facts["prompt"], facts["negativePrompt"]) == (said, avoided)
 
 
 # ── Seeds ───────────────────────────────────────────────────────────────
