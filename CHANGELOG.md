@@ -632,6 +632,38 @@ and Claude Code a turn as well.
   told to run `py_compile` on `kernel.cpp`. Each command is given as a shell
   line, quoted (a script given to `python -c` is one argument), in a fenced
   block, and the repair message asks to fix "the output".
+- The ports of a class are read in the order the class declares them, and
+  a port written over several lines no longer stops the import. wfpy took
+  the order from the text of the `Ports` class, each line split at its
+  first `=`. A port written as a formatter writes a long one, `Zed =
+  Port[str](` with `direction="in",` on the next line, made the decorator
+  raise `AttributeError: type object 'Ports' has no attribute 'direction'`,
+  and so did a port under an `if` that is not taken. A class whose source
+  could not be read (made by `exec` of text, or a script read from stdin)
+  had its ports in alphabetical order. That order is the order of the
+  arguments of an inferred `action` method, the prompt of a generation
+  agent with no template, the ports an agent is given, the inputs and
+  outputs of a class-based workflow, and the ports of `wfpy plan`. The
+  order is now the one the class's namespace keeps, with a source or
+  without. The source gives only the line of each port, from wfpy's own
+  parse of the class under a name whose warnings wfpy ignores, so that an
+  invalid escape in a `Ports` body is not warned of again at each import.
+  Some orders change for a class that imported before:
+  - A port assigned twice is where it was first assigned: `[Zed, Alpha,
+    Out]`, where it was `[Alpha, Zed, Out]`.
+  - Two statements on one line are both in their place: `[Zed, Alpha, Out,
+    Beta]`, where it was `[Zed, Out, Alpha, Beta]`.
+  - A port bound by `A, B =`, by `A = B =`, by an annotated assignment or
+    by `:=` is in its place, where it came after the others, in
+    alphabetical order: `[Zed, Alpha, Out]`, where it was
+    `[Zed, Out, Alpha]`.
+  - A port set on the class after its `class` statement is in the order it
+    was set: `[Zed, Alpha, Out, Yak, Bee]`, where it was
+    `[Zed, Alpha, Out, Bee, Yak]`.
+  - Before Python 3.13, the second of two classes of one name in a file has
+    its own order, where it had the order of the first, or failed.
+  The limits of the lines a port is given, and of what the sidecar draws,
+  are in the pull request.
 
 ### Documentation
 - A Codex session is opened in its own CLI with `codex resume <id>` (a
