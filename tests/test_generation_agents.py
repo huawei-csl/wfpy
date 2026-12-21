@@ -1688,6 +1688,172 @@ def test_a_context_budget_ignored_here_fails_a_conversing_agents_run(
         _run(flow, tmp_path, _project(tmp_path))
 
 
+# ── What the sidecar's feature says of `local`, held by runs ──────────
+
+_LOCAL = gen.agent_transports()["transports"]["local"]
+
+
+def _export_name(field: str) -> str:
+    from wfpy._agent_source import _export_name as name
+
+    return name(field)
+
+
+def test_the_fields_the_feature_says_ignored_or_forced_are_those_run_at_odd_values() -> None:
+    """`test_a_field_said_ignored_or_forced_is_not_read_by_a_run` runs each
+    of them: the feature names no other."""
+    run_at = {_export_name(key) for fields in _IGNORED_AT_ODD_VALUES.values() for key in fields}
+    assert run_at == {*_LOCAL["fields"]["ignored"], *_LOCAL["fields"]["forced"]}
+
+
+def _used_prompt(tmp_path: Path) -> None:
+    out = _run(_flow(_illustrator(prompt="{in.Subject}, ink")), tmp_path, _project(tmp_path))
+    assert _prompts(out) == ["a fox, ink"]
+
+
+def _used_use_prompt(tmp_path: Path) -> None:
+    out = _run(_flow(_illustrator(usePrompt=False)), tmp_path, _project(tmp_path))
+    assert _prompts(out) == ["a fox"]
+
+
+def _used_model(tmp_path: Path) -> None:
+    source = _project(tmp_path, '[models.other]\nengine = "fake"\n')
+    out = _run(_flow(_illustrator(model="other")), tmp_path, source)
+    assert _png_facts(out["Image"][0])["model"] == "other"
+
+
+def _used_timeout(tmp_path: Path) -> None:
+    source = _project(tmp_path, '[models.slow]\nengine = "fake"\nstep_ms = 100\n')
+    flow = _flow(_illustrator(model="slow", timeoutMs=300, options={"steps": 10_000}))
+    with pytest.raises(ModelHostTimeout, match="timeout_ms = 300"):
+        _run(flow, tmp_path, source)
+
+
+def _used_fireable(tmp_path: Path) -> None:
+    @agent(prompt="{in.Subject}, ink", transport="local", model="fake", fireableWithoutInput=1)
+    class Illustrate:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    @workflow(outputs={"Image": File})
+    def flow() -> None:
+        i = Illustrate()
+        connect(i.Image, "Image")
+
+    assert _prompts(_run(flow, tmp_path, _project(tmp_path))) == [", ink"]
+
+
+def _used_validators(tmp_path: Path) -> None:
+    validators = [
+        {"cmd": sys.executable, "args": ["-c", _REJECT_ALL, "{file}"], "max_repair_attempts": 1}
+    ]
+    out = _run(_flow(_illustrator(outputValidators=validators)), tmp_path, _project(tmp_path))
+    assert _png_facts(out["Image"][0])["attempt"] == 1
+
+
+def _used_transport(tmp_path: Path) -> None:
+    count = len(_STARTED)
+    out = _run(_flow(_illustrator()), tmp_path, _project(tmp_path))
+    assert len(_started_since(count)) == 1  # a model host made the image
+    assert _prompts(out) == ["a fox, watercolor"]
+
+
+def _used_options(tmp_path: Path) -> None:
+    out = _run(_flow(_illustrator(options={"steps": 3})), tmp_path, _project(tmp_path))
+    assert _png_facts(out["Image"][0])["steps"] == 3
+
+
+#: How a run acts on each field the feature says `local` uses.
+_USED: dict[str, Callable[[Path], None]] = {
+    "prompt": _used_prompt,
+    "usePrompt": _used_use_prompt,
+    "model": _used_model,
+    "timeoutMs": _used_timeout,
+    "fireableWithoutInput": _used_fireable,
+    "outputValidators": _used_validators,
+    "transport": _used_transport,
+    "options": _used_options,
+}
+
+
+@pytest.mark.parametrize("field", _LOCAL["fields"]["used"])
+def test_a_field_the_feature_says_used_is_acted_on_by_a_run(tmp_path: Path, field: str) -> None:
+    _USED[field](tmp_path)
+
+
+def test_the_prompt_is_as_the_feature_says() -> None:
+    """The runs are `test_with_no_template_the_prompt_is_the_text_inputs_in_port_order`
+    and `test_an_agent_with_no_input_and_no_template_is_refused_and_a_parameter_is_a_template`."""
+    assert _LOCAL["prompt"] == {
+        "template": True,
+        "withoutTemplate": "textInputs",
+        "refusedWithoutTemplate": "noTextInput",
+    }
+
+
+def _at_bound(tmp_path: Path, key: str, value: Any) -> dict[str, Any]:
+    """The facts of the file a run makes with option ``key`` at ``value``."""
+    said = _LOCAL["options"][key]
+    video = said["kinds"] == ["video"]
+    options = {key: value}
+    if said.get("needsRole"):
+        options["roles"] = {"Ref": said["needsRole"]}
+
+    ports: dict[str, Any] = {"Subject": Port[str](direction="in")}
+    if said.get("needsRole"):
+        ports["Ref"] = Port[File](direction="in", ext=".png")
+    ports["Image"] = Port[File](direction="out", ext=".gif" if video else ".png")
+    Bound = agent(prompt="{in.Subject}", transport="local", model="fake", options=options)(
+        type("Bound", (), {"Ports": type("Ports", (), ports)})
+    )
+    Subjects = _subjects("a fox")
+    reference = _image_file(tmp_path, "ref", "png")
+
+    @workflow(inputs={"Ref": File} if said.get("needsRole") else {}, outputs={"Image": File})
+    def flow() -> None:
+        s, b = Subjects(), Bound()
+        connect(s.Out, b.Subject)
+        if said.get("needsRole"):
+            connect("Ref", b.Ref)
+        connect(b.Image, "Image")
+
+    inputs = {"Ref": str(reference)} if said.get("needsRole") else None
+    out = run(
+        flow, inputs, out_dir=str(tmp_path / "out"), run_id="r", source_path=_project(tmp_path)
+    )
+    (made,) = out["Image"]
+    if video:
+        return {"frames": _gif_frames(made)}
+    return _png_facts(made)
+
+
+@pytest.mark.parametrize(
+    ("key", "bound"),
+    [
+        (key, bound)
+        for key, said in _LOCAL["options"].items()
+        for bound in ("min", "max")
+        if bound in said
+    ],
+)
+def test_an_option_at_a_bound_the_feature_says_is_taken_by_a_run(
+    tmp_path: Path, key: str, bound: str
+) -> None:
+    value = _LOCAL["options"][key][bound]
+    facts = _at_bound(tmp_path, key, value)
+    if key == "frames":
+        assert facts["frames"] == value
+    if key in ("steps", "seed"):
+        assert facts[key] == (value if key == "steps" else gen.firing_seed(0, "b", 0, 0, "Image"))
+
+
+def test_a_size_at_the_side_the_feature_says_is_made_by_a_run(tmp_path: Path) -> None:
+    side = _LOCAL["options"]["size"]["maxSide"]
+    facts = _at_bound(tmp_path, "size", f"{side}x8")
+    assert tuple(facts["size"]) == (side, 8)
+
+
 # ── An agent on an existing transport is made as before ─────────────────
 
 _EXISTING_TRANSPORTS = ("http", "acp", "opencode-cli", "claude-cli", "codex-cli", "mock")

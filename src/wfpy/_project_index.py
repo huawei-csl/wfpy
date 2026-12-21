@@ -666,8 +666,9 @@ def declared_ports(
     Each port is its attribute (``attr``, what ``connect(node.<attr>, ...)``
     writes), its ``name``, a ``direction`` of ``in`` or ``out`` (one the
     source leaves open is settled by name, as the runtime settles it), its
-    ``type`` as written, a ``role``, and the ``file`` and ``line`` it is
-    declared at. A control construct's say which one it is (``control``:
+    ``type`` as written, a ``role``, the ``file`` and ``line`` it is
+    declared at, and the ``ext`` it writes (``extText`` when written by a
+    name). A control construct's say which one it is (``control``:
     ``if`` or ``loop``) and no place: wfpy declares them.
 
     ``None`` when ``ref`` is not followed to a definition the project holds:
@@ -706,6 +707,16 @@ def declared_as(index: ProjectIndex, file: str | Path, ref: str) -> tuple[str, D
         for decorator in node.decorator_list:
             if _decorator_name(decorator) in TASK_DECORATORS:
                 return _decorator_name(decorator), bound
+            # `from wfpy import agent as ag`: `@ag` is wfpy's agent.
+            target = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if isinstance(target, ast.Name):
+                alias = index.binding(bound.file, target.id)
+                if (
+                    isinstance(alias, External)
+                    and alias.module == "wfpy"
+                    and alias.name in TASK_DECORATORS
+                ):
+                    return alias.name, bound
     if isinstance(node, ast.FunctionDef):
         workflow = factory_workflow(node) if called else node
         if workflow is not None and is_workflow_function(workflow):
@@ -839,11 +850,17 @@ def _class_ports(
     if block is None:
         return None
     text = index.text(definition.file) or ""
+    tree = index.tree(definition.file)
     ports = inherited
     for stmt in block.body:
         entry = _port_entry(text, definition.file, stmt)
         if entry is None:
             continue
+        from wfpy._agent_source import port_is_file
+
+        # Whether the decorator reads it as a File port, from its type; None
+        # when that type is not read without running the file.
+        entry["isFile"] = port_is_file(text, tree, stmt)
         # The class whose `Ports` writes it, which a subclass's node shares.
         entry["owner"] = node.name
         ports = [port for port in ports if port["attr"] != entry["attr"]]
@@ -871,6 +888,8 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
     name = target.id
     direction = "inout"
     unread = False
+    ext: str | None = None
+    ext_text: str | None = None
     if call is not None:
         first = call.args[0] if call.args else None
         if isinstance(first, ast.Constant) and isinstance(first.value, str):
@@ -880,18 +899,22 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
             if not isinstance(given, ast.Constant) or not isinstance(given.value, str):
                 # `direction=OUT`: stated, by a name this reading does not follow.
                 unread = unread or keyword.arg == "direction"
+                if keyword.arg == "ext":
+                    ext_text = _segment(text, given) or "..."
                 continue
             if keyword.arg == "name":
                 name = given.value
             elif keyword.arg == "direction":
                 direction = given.value
+            elif keyword.arg == "ext":
+                ext = given.value
     # `declared` is the direction as it is written (`inout` when it is not),
     # which the runtime's graph gives, and empty when it is written in a way
     # that is not read here; `direction` is the side it is drawn on.
     declared = "" if unread else direction
     if direction not in ("in", "out"):
         direction = "out" if name.lower() in _OUTPUT_PORT_NAMES else "in"
-    return {
+    entry: dict[str, object] = {
         "attr": target.id,
         "name": name,
         "direction": direction,
@@ -901,3 +924,11 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
         "file": str(file),
         "line": stmt.lineno,
     }
+    # The extension, which says what a generation agent makes
+    # (`_agent_source.output_kind`): as written, or the text of one written
+    # by a name (`ext=EXT`), which is not followed.
+    if ext is not None:
+        entry["ext"] = ext
+    if ext_text is not None:
+        entry["extText"] = ext_text
+    return entry

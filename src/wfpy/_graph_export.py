@@ -443,12 +443,66 @@ def _build_task_meta(
     return meta
 
 
+def _json_text(value: Any) -> str:
+    """``value`` as JSON text, which an editor parses: non-ASCII as itself.
+    A value JSON cannot carry (a float that is not finite), which the
+    decorator refuses in every option that holds a number, is written as
+    Python (`_source_text.python_literal`) rather than as a JSON it is not."""
+    import json
+
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        return _source_text.python_literal(value)
+
+
+def _generation_agent_meta(rec: Any) -> dict[str, Any] | None:
+    """What ``meta.agent`` says of a generation agent beside its prompt and
+    model (`_agent_source.static_agent_meta` says the same from the
+    source): its transport, the kind of what it makes, its options, the
+    limit in force and whether the decorator was given it (``timeoutFrom``,
+    which the decorator records), and which fields the source writes in a
+    way an edit would replace (``expressions``). Those are read from the
+    ``class`` statement the decorator was applied at (``meta.agent_site``),
+    and only under a decorator bound to wfpy's ``agent``: another one takes
+    what it likes and gives wfpy's what it likes. They are read from the
+    file as it is when the graph is exported: a file changed on disk after
+    its import gives the new text's (``{"model": "MODEL"}`` beside a class
+    in force with ``model="m2"``), as every reading of the source here does
+    (`_source_text.parsed`). None for an agent on another transport, whose
+    ``meta.agent`` is unchanged."""
+    from wfpy._agent_source import read_agent
+    from wfpy._generation_runtime import generation_transport, output_medium
+
+    spec = rec.meta.agent_spec
+    transport = generation_transport(spec.transport)
+    if transport is None:
+        return None
+    found: dict[str, Any] = {
+        "transport": transport,
+        "kind": output_medium(rec.meta.output_ports),
+        "options": spec.options,
+        "timeoutMs": spec.timeout_ms,
+    }
+    if getattr(rec.meta, "agent_timeout_from", None):
+        found["timeoutFrom"] = rec.meta.agent_timeout_from
+    site = getattr(rec.meta, "agent_site", None)
+    source = _source_text.class_at(site, rec.meta.cls.__name__) if site else None
+    reading = read_agent(*source) if source is not None else None
+    if reading is not None and reading.unread is None and reading.expressions:
+        found["expressions"] = dict(reading.expressions)
+    return found
+
+
 def _build_agent_meta(meta: dict[str, Any], rec: Any) -> None:
     """Build agent-specific meta fields and definition annotations."""
     meta["agent"] = {
         "prompt": rec.meta.agent_spec.prompt,
         "model": rec.meta.agent_spec.model,
     }
+    generation = _generation_agent_meta(rec)
+    if generation is not None:
+        meta["agent"].update(generation)
     agent_args: list[dict[str, Any]] = []
     if rec.meta.agent_spec.prompt:
         agent_args.append(
@@ -566,6 +620,12 @@ def _build_agent_meta(meta: dict[str, Any], rec: Any) -> None:
                 "value": _wf_string_literal(rec.meta.agent_spec.transport),
             }
         )
+    # A generation agent's options, as JSON: an editor shows and edits them as
+    # one JSON object, and `merge_definition_annotation_args` reads JSON back
+    # (`true`, `false` and `null` at any depth). Only a generation agent has
+    # them: the decorator refuses `options=` on any other transport.
+    if rec.meta.agent_spec.options is not None:
+        agent_args.append({"name": "options", "value": _json_text(rec.meta.agent_spec.options)})
     # The ACP agent and its session mode, when the decorator names them.
     if getattr(rec.meta.agent_spec, "connector", ""):
         agent_args.append(

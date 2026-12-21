@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
+import ast
+import copy
 import dataclasses
+import functools
 import hashlib
 import keyword
+import math
 import re
 import secrets
 import sys
 import tempfile
+import textwrap
 import warnings
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Iterable, Iterator, NoReturn, Sequence
+from typing import (
+    IO,
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    NoReturn,
+    Sequence,
+    TypeVar,
+    cast,
+)
 
 import libcst as cst
 import libcst.matchers as m
@@ -116,6 +132,215 @@ def _dict_entry(node: cst.Dict, key: str) -> cst.DictElement | None:
     return None
 
 
+_JSON_NAMES = {"true": "True", "false": "False", "null": "None"}
+
+
+def _json_names_to_python(value: cst.BaseExpression) -> cst.BaseExpression:
+    """*value* with ``true``, ``false`` and ``null`` written as Python
+    (``True``, ``False``, ``None``) wherever a JSON value can hold them: the
+    value itself, and at any depth the keys and values of a dict display and
+    the items of a list, tuple or set display. An editor writes the JSON
+    spelling (the export gives booleans as ``true``, and JSON-valued args
+    such as ``outputValidators`` as JSON), which Python does not read.
+
+    A name anywhere else (an argument of a call, an attribute, a subscript)
+    is the file's own and is left as written; so is every string, a key
+    included, whatever its spelling: ``maxRepairAttempts`` inside a value
+    stays camelCase, for only a keyword of the decorator has a snake_case
+    spelling (``_decorator_arg_key``)."""
+    if isinstance(value, cst.Name):
+        python = _JSON_NAMES.get(value.value)
+        return value.with_changes(value=python) if python is not None else value
+    if isinstance(value, cst.Dict):
+        return value.with_changes(
+            elements=[
+                element.with_changes(
+                    key=_json_names_to_python(element.key),
+                    value=_json_names_to_python(element.value),
+                )
+                if isinstance(element, cst.DictElement)
+                else element
+                for element in value.elements
+            ]
+        )
+    if isinstance(value, (cst.List, cst.Tuple, cst.Set)):
+        return value.with_changes(
+            elements=[
+                element.with_changes(value=_json_names_to_python(element.value))
+                if isinstance(element, cst.Element)
+                else element
+                for element in value.elements
+            ]
+        )
+    return value
+
+
+def _ast_parse(text: str, mode: str = "exec") -> Any:
+    """``ast.parse`` without the warnings Python gives as it reads a text
+    (an escape it does not know, ``"x\\d"``): the rewrite reads a file, it
+    does not run it, and the file's own warnings are its import's to give.
+    ``warnings.catch_warnings`` changes the process's filters while it
+    reads: it is not safe for two threads at once on a build with the GIL
+    (the sidecar handles one request at a time), and it resets the record
+    of the warnings already given, so that a warning of the ``default``
+    action is given once more after it. Silencing the parser another way
+    depends on how CPython calls the warnings module, which is not public."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(text, mode=mode)
+
+
+def _ast_of(
+    node: cst.BaseExpression, in_the_file: dict[str, str] | None = None
+) -> tuple[str, ast.expr]:
+    """The text of an expression and its `ast`, for the readings that take
+    one (`_agent_source`). An expression this Python does not read (a
+    syntax of a later Python, an integer of more digits than it converts)
+    is refused: libcst reads more than ``ast`` does. ``unreadable_value``
+    when the expression is the edit's; ``unreadable_file_value`` when it is
+    a value the file writes, which the edit is not the cause of:
+    *in_the_file* gives its ``entity``, ``argument`` and ``file``."""
+    text = cst.Module(body=[]).code_for_node(node).strip()
+    try:
+        return text, _ast_parse(text, mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # Python 3.10 raises ValueError for a NUL in the text.
+        pass
+    # A value over lines that libcst holds without its brackets.
+    try:
+        return f"({text})", _ast_parse(f"({text})", mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        shown = " ".join(text.split())
+        shown = shown[:60] + "..." if len(shown) > 60 else shown
+        python = f"this Python ({sys.version_info.major}.{sys.version_info.minor})"
+        why = f"{type(exc).__name__}: {exc}"
+        said = f"{shown} is not read by {python}: {why}"
+        if in_the_file is not None:
+            raise RewriteError(
+                message=(
+                    f"@agent on {in_the_file['entity']}: the file writes "
+                    f"{in_the_file['argument']} as {shown}, which {python} does not read "
+                    f"({why}); edit it in the file"
+                ),
+                diagnostic={
+                    "code": "unreadable_file_value",
+                    "argument": in_the_file["argument"],
+                    "file": in_the_file["file"],
+                },
+            ) from None
+        raise RewriteError(message=said, diagnostic={"code": "unreadable_value"}) from None
+
+
+def _options_from_edit(text: Any, entity: str, file_path: str) -> Any:
+    """The value an edit gives ``@agent``'s ``options``: JSON, which is what
+    the export gives (`_graph_export._json_text`) and an editor sends back,
+    or a Python literal of JSON values (``True``, single quotes). A number
+    JSON cannot carry (``NaN``, ``Infinity``, ``1e400``, which Python's json
+    reads as an infinity), and a value that is not a JSON value (a name, a
+    call, a tuple), are refused, naming the place in the value."""
+    import json
+
+    from wfpy._agent_source import NotJson, json_value
+
+    def refused(exc: NotJson) -> RewriteError:
+        return RewriteError(
+            message=f"@agent on {entity}: {exc}; options is a JSON object",
+            diagnostic={"code": "invalid_options", "argument": "options", "file": file_path},
+        )
+
+    class _Uncarried:
+        """A number JSON cannot carry, where the edit writes it."""
+
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    def place(item: Any, where: str) -> None:
+        # The first number JSON cannot carry, named by its place.
+        if isinstance(item, _Uncarried):
+            said = f"{where} is {item.name}, which JSON cannot carry"
+            raise refused(NotJson(said, uncarried=True))
+        if isinstance(item, dict):
+            for key, inner in item.items():
+                place(inner, f"{where}[{key!r}]")
+        if isinstance(item, list):
+            for index, inner in enumerate(item):
+                place(inner, f"{where}[{index}]")
+
+    source = str(text if text is not None else "").strip()
+    try:
+        value = json.loads(source, parse_constant=_Uncarried)
+    except ValueError:
+        expression = _json_names_to_python(
+            _parse_user_expression(source, f"the value of options on @agent {entity}")
+        )
+        try:
+            value = json_value(_ast_of(expression)[1], "options")
+        except NotJson as exc:
+            raise refused(exc) from None
+        return value
+
+    def finite(item: Any, where: str) -> None:
+        if isinstance(item, float) and not math.isfinite(item):
+            raise refused(NotJson(f"{where} is {item!r}, which JSON cannot carry", uncarried=True))
+        if isinstance(item, dict):
+            for key, inner in item.items():
+                finite(inner, f"{where}[{key!r}]")
+        if isinstance(item, list):
+            for index, inner in enumerate(item):
+                finite(inner, f"{where}[{index}]")
+
+    place(value, "options")
+    finite(value, "options")
+    return value
+
+
+def _same_json(a: Any, b: Any) -> bool:
+    """Whether two JSON values are the same: ``True`` is not ``1``, and a
+    string is not a number. ``7`` is ``7.0``: an editor written in
+    JavaScript reads both as one number and sends it back as ``7``, so the
+    file's ``7.0`` is kept, not rewritten (an option that takes a float
+    takes an integer too, `_generation_runtime.OPTIONS`)."""
+    numbers = (int, float)
+    if isinstance(a, numbers) and isinstance(b, numbers):
+        if isinstance(a, bool) or isinstance(b, bool):
+            return type(a) is type(b) and a == b
+        return bool(a == b)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
+    return bool(a == b)
+
+
+def _merged_dict_display(source: cst.Dict, old: dict[str, Any], new: dict[str, Any]) -> cst.Dict:
+    """The file's dict display *source* (whose value is *old*) made to hold
+    *new*, laid out as it is: an entry whose value did not change is left as
+    written, comments and all; a changed one takes its new value in its
+    place (a dict merged the same way); one *new* lacks goes, and one it
+    adds goes at the end."""
+    merged = source
+    for key in old:
+        if key not in new:
+            merged = _without_entry(merged, key)
+    given: list[cst.DictElement] = []
+    for key, value in new.items():
+        if key in old and _same_json(old[key], value):
+            continue
+        written: cst.BaseExpression = cst.parse_expression(python_literal(value))
+        entry = _dict_entry(source, key)
+        if (
+            entry is not None
+            and isinstance(entry.value, cst.Dict)
+            and isinstance(old.get(key), dict)
+            and isinstance(value, dict)
+        ):
+            written = _merged_dict_display(entry.value, old[key], value)
+        given.append(cst.DictElement(key=cst.parse_expression(python_literal(key)), value=written))
+    return _with_entries(merged, cst.Dict(elements=given)) if given else merged
+
+
 def _configured_mcp_servers(value: cst.BaseExpression) -> list[tuple[str, cst.Dict]] | None:
     """The servers a list of ``@agent``'s MCP servers configures, each with its
     name, as written; None when the file computes the list or an item of it
@@ -143,12 +368,60 @@ def _configured_mcp_servers(value: cst.BaseExpression) -> list[tuple[str, cst.Di
 
 def _without_entry(node: cst.Dict, key: str) -> cst.Dict:
     """The dict display *node* without its entry *key*; the comma before the
-    closing brace stays as it was."""
+    closing brace stays as it was. The comments of the entry go with it,
+    those of the others stay: the one on an entry's own line, and the lines
+    above the entry after it (which libcst holds after the comma of the
+    entry removed, or after the opening brace)."""
+
+    def first_line(whitespace: Any) -> Any:
+        if isinstance(whitespace, cst.ParenthesizedWhitespace):
+            return whitespace.first_line
+        return None
+
+    def with_first_line(whitespace: Any, line: Any) -> Any:
+        if line is None or not isinstance(whitespace, cst.ParenthesizedWhitespace):
+            return whitespace
+        return whitespace.with_changes(first_line=line)
+
     entries = list(node.elements)
-    kept = [e for e in entries
-            if not (isinstance(e, cst.DictElement) and _literal_text(e.key) == key)]
-    if kept and kept[-1] is not entries[-1]:
-        kept[-1] = kept[-1].with_changes(comma=entries[-1].comma)
+    if all(
+        isinstance(element, cst.DictElement) and _literal_text(element.key) == key
+        for element in entries
+    ):
+        # No entry is left, and every comment between the braces was one of
+        # an entry's: the lines above it, or the one on its line.
+        return node.with_changes(
+            elements=[], lbrace=cst.LeftCurlyBrace(), rbrace=cst.RightCurlyBrace()
+        )
+    kept: list[cst.BaseDictElement] = []
+    for element in entries:
+        if not (isinstance(element, cst.DictElement) and _literal_text(element.key) == key):
+            kept.append(element)
+            continue
+        removed = element.comma
+        if not kept:
+            # The lines above the next entry go after the opening brace,
+            # with the comment on the brace's own line.
+            if isinstance(removed, cst.Comma):
+                after = node.lbrace.whitespace_after
+                if isinstance(removed.whitespace_after, cst.ParenthesizedWhitespace):
+                    after = with_first_line(removed.whitespace_after, first_line(after))
+                node = node.with_changes(lbrace=node.lbrace.with_changes(whitespace_after=after))
+            continue
+        before = kept[-1].comma
+        own = first_line(before.whitespace_after) if isinstance(before, cst.Comma) else None
+        if element is not entries[-1] and isinstance(removed, cst.Comma):
+            between = with_first_line(removed.whitespace_after, own)
+            kept[-1] = kept[-1].with_changes(comma=removed.with_changes(whitespace_after=between))
+        else:
+            # The last entry: the one before is now last, and its comment
+            # goes where libcst holds the last one's, before the brace.
+            kept[-1] = kept[-1].with_changes(comma=removed)
+            node = node.with_changes(
+                rbrace=node.rbrace.with_changes(
+                    whitespace_before=with_first_line(node.rbrace.whitespace_before, own)
+                )
+            )
     return node.with_changes(elements=kept)
 
 
@@ -180,14 +453,56 @@ def _with_entries(source: cst.Dict, given: cst.Dict) -> cst.Dict:
             continue
         # The new last entry takes the old last's comma (a trailing one, and the
         # break before the brace); the old last, the comma between entries.
-        between: cst.Comma | cst.MaybeSentinel = cst.Comma(
-            whitespace_after=cst.SimpleWhitespace(" "))
-        if len(entries) > 1 and isinstance(entries[-2].comma, cst.Comma):
-            between = entries[-2].comma
+        # A comment stays where it is: the one on the old last's line with
+        # it (libcst holds it after its comma, or before the brace), and the
+        # lines above an entry are not copied above a new one.
         trailing = entries[-1].comma
+        between: cst.Comma = cst.Comma(whitespace_after=cst.SimpleWhitespace(" "))
+        if len(entries) > 1 and isinstance(entries[-2].comma, cst.Comma):
+            between = _bare_comma(entries[-2].comma)
+        elif isinstance(source.lbrace.whitespace_after, cst.ParenthesizedWhitespace):
+            between = cst.Comma(whitespace_after=_bare_break(source.lbrace.whitespace_after))
+        if isinstance(between.whitespace_after, cst.ParenthesizedWhitespace):
+            own_line: cst.TrailingWhitespace | None = None
+            if isinstance(trailing, cst.Comma) and isinstance(
+                trailing.whitespace_after, cst.ParenthesizedWhitespace
+            ):
+                own_line = trailing.whitespace_after.first_line
+                trailing = _bare_comma(trailing)
+            elif isinstance(source.rbrace.whitespace_before, cst.ParenthesizedWhitespace):
+                before = source.rbrace.whitespace_before
+                own_line = before.first_line
+                source = source.with_changes(
+                    rbrace=source.rbrace.with_changes(
+                        whitespace_before=before.with_changes(
+                            first_line=cst.TrailingWhitespace(newline=before.first_line.newline)
+                        )
+                    )
+                )
+            if own_line is not None:
+                between = between.with_changes(
+                    whitespace_after=between.whitespace_after.with_changes(first_line=own_line)
+                )
         entries[-1] = entries[-1].with_changes(comma=between)
         entries.append(entry.with_changes(comma=trailing))
     return source.with_changes(elements=entries)
+
+
+def _bare_break(after: cst.ParenthesizedWhitespace) -> cst.ParenthesizedWhitespace:
+    """A line break and the indent after it, without the comment on its
+    line or the lines below it."""
+    return after.with_changes(
+        first_line=cst.TrailingWhitespace(newline=after.first_line.newline), empty_lines=[]
+    )
+
+
+def _bare_comma(comma: cst.Comma) -> cst.Comma:
+    """*comma* with the break after it and no comment: neither the one on
+    its line nor the lines above the next entry."""
+    after = comma.whitespace_after
+    if not isinstance(after, cst.ParenthesizedWhitespace):
+        return comma
+    return comma.with_changes(whitespace_after=_bare_break(after))
 
 
 def _keep_configured_mcp_servers(
@@ -1041,6 +1356,64 @@ class _ReplaceNode(cst.CSTTransformer):
         return updated_node
 
 
+class _ReplaceNodes(cst.CSTTransformer):
+    """Puts each replacement where its node (that very node, by `id`) is,
+    in one pass: nodes of the module the transformer is run on."""
+
+    def __init__(self, replacements: dict[int, cst.CSTNode]) -> None:
+        super().__init__()
+        self._replacements = replacements
+        self.done = 0
+
+    def on_leave(self, original_node: cst.CSTNode, updated_node: cst.CSTNode) -> Any:
+        replacement = self._replacements.get(id(original_node))
+        if replacement is not None:
+            self.done += 1
+            return replacement
+        return updated_node
+
+
+def _string_leaves(node: cst.BaseExpression | None) -> list[cst.SimpleString]:
+    """The strings a string literal is written as: the one, or each of those
+    written side by side (``"a" "b"``). None of them for an f-string, a
+    name, a call: what it gives is not read here."""
+    if isinstance(node, cst.SimpleString):
+        return [node] if _string_value(node) is not None else []
+    if isinstance(node, cst.ConcatenatedString):
+        left, right = _string_leaves(node.left), _string_leaves(node.right)
+        return [*left, *right] if left and right else []
+    return []
+
+
+def _placeholders_renamed(
+    string: cst.SimpleString, kinds: tuple[str, ...], old: str, new: str
+) -> cst.SimpleString | None:
+    """`string` with each placeholder of a port `old` (``{in.old}`` for an
+    input, ``{out.old}`` for an output: `kinds`), as the runtime reads them
+    (`_step_external_runtime._PLACEHOLDER_RE`), naming `new`. None when it
+    names no such placeholder, or when its text does not write one as the
+    placeholder itself (an escape), which is left as it is."""
+    from wfpy._step_external_runtime import _PLACEHOLDER_RE
+
+    value = _string_value(string)
+    if value is None:
+        return None
+
+    def swapped(match: re.Match[str]) -> str:
+        if match.group(1) in kinds and match.group(2) == old:
+            return f"{{{match.group(1)}.{new}}}"
+        return match.group(0)
+
+    wanted = _PLACEHOLDER_RE.sub(swapped, value)
+    if wanted == value:
+        return None
+    raw = string.value
+    for kind in kinds:
+        raw = raw.replace(f"{{{kind}.{old}}}", f"{{{kind}.{new}}}")
+    renamed = string.with_changes(value=raw)
+    return renamed if _string_value(renamed) == wanted else None
+
+
 class _WorkflowBodyTransformer(cst.CSTTransformer):
     """A transformer run on one workflow def: it edits that def's own body
     and never a function or class defined inside it (a helper's locals are
@@ -1668,13 +2041,162 @@ def _reordered_dict(mapping: cst.Dict, names: list[str], entity: str) -> cst.Dic
     return mapping.with_changes(lbrace=lbrace, elements=reordered, rbrace=rbrace)
 
 
+def _statement_blocks(node: cst.CSTNode) -> Iterator[Sequence[cst.BaseStatement]]:
+    """The statements of each block of compound statement ``node``: its
+    body, an ``elif``'s, an ``else``'s, a handler's, a ``finally``'s, a
+    ``case``'s. A walk of these is a walk of a module's statements, which a
+    walk of every node of a large module is many times slower than."""
+    for child in node.children:
+        if isinstance(child, cst.IndentedBlock):
+            yield child.body
+        elif isinstance(child, _BLOCK_PARTS):
+            yield from _statement_blocks(child)
+
+
+def _class_statements(module: cst.Module) -> list[cst.ClassDef]:
+    """Every ``class`` statement of ``module``, at any depth, in the order
+    they are written (`_agent_source.class_statements` walks the same)."""
+    found: list[cst.ClassDef] = []
+
+    def walk(body: Sequence[cst.BaseStatement]) -> None:
+        for stmt in body:
+            if isinstance(stmt, cst.ClassDef):
+                found.append(stmt)
+            if isinstance(stmt, cst.BaseCompoundStatement):
+                for block in _statement_blocks(stmt):
+                    walk(block)
+
+    walk(module.body)
+    return found
+
+
+def _cst_mentions(node: cst.CSTNode) -> set[str]:
+    """The names an expression reads and the attributes it reads
+    (``mod.Gen``: ``mod`` and ``Gen``)."""
+    found: set[str] = set()
+
+    class _Mentions(cst.CSTVisitor):
+        def visit_Name(self, node: cst.Name) -> None:
+            found.add(node.value)
+
+    node.visit(_Mentions())
+    return found
+
+
+def _alias_bound_name(alias: cst.ImportAlias) -> str:
+    """The name an ``import`` binds for one of its names."""
+    if alias.asname is not None and isinstance(alias.asname.name, cst.Name):
+        return alias.asname.name.value
+    name: cst.BaseExpression = alias.name
+    while isinstance(name, cst.Attribute):
+        name = name.value
+    return name.value if isinstance(name, cst.Name) else ""
+
+
+#: The parts of a compound statement that hold a block of their own.
+_BLOCK_PARTS = (
+    cst.Else,
+    cst.ExceptHandler,
+    cst.ExceptStarHandler,
+    cst.Finally,
+    cst.If,
+    cst.MatchCase,
+)
+
+
+def _classes_by_name(tree: ast.Module) -> dict[str, list[ast.ClassDef]]:
+    """Every ``class`` statement of ``tree``, at any depth, by name, in the
+    order they are written."""
+    found: dict[str, list[ast.ClassDef]] = {}
+
+    def walk(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                found.setdefault(child.name, []).append(child)
+            walk(child)
+
+    walk(tree)
+    return found
+
+
+_Op = TypeVar("_Op", bound=Callable[..., Any])
+
+
+def _checked(op: _Op, arguments: bool) -> _Op:
+    @functools.wraps(op)
+    def checked(self: RewriteEngine, *args: Any, **kwargs: Any) -> Any:
+        if self._in_op:
+            return op(self, *args, **kwargs)
+        before, updated = self.module, self._updated
+        companions = {
+            path: (engine.module, engine._updated)
+            for path, engine in self.__dict__.get("_companions", {}).items()
+        }
+        self._in_op = True
+        try:
+            result = op(self, *args, **kwargs)
+            self._check_agent_edits(before, arguments=arguments)
+        except BaseException:
+            self.module, self._updated = before, updated
+            # The other files as they were; one the op opened is read again
+            # by the next op that needs it.
+            opened = self.__dict__.get("_companions", {})
+            for path in list(opened):
+                if path in companions:
+                    opened[path].module, opened[path]._updated = companions[path]
+                else:
+                    del opened[path]
+            raise
+        finally:
+            self._in_op = False
+        return result
+
+    setattr(checked, "_checks_agents", "arguments" if arguments else "class")
+    return cast(_Op, checked)
+
+
+def _checks_agent_arguments(op: _Op) -> _Op:
+    """An op of the engine that writes an ``@agent``'s arguments: the value
+    it is given is the user's own, and an edit that turns a class the
+    decorator took into one it refuses is refused with the decorator's
+    message (`RewriteEngine._check_agent_edits`). An op refused leaves the
+    engine, and the other files it was editing, as they were."""
+    return _checked(op, arguments=True)
+
+
+def _checks_agents(op: _Op) -> _Op:
+    """An op of the engine that edits a class in another way (its ports, its
+    parameters, its other decorators, a new class): it is never refused on
+    account of what the decorator says of the class, which may take a second
+    op to repair (a port deleted, then the template that names it); its
+    reply says what the decorator says (`RewriteEngine._check_agent_edits`).
+    An op that edits only a workflow's body, its signature or the imports is
+    not wrapped: it changes no class the decorator reads."""
+    return _checked(op, arguments=False)
+
+
 class RewriteEngine:
-    def __init__(self, file_path: str, module: cst.Module, source_text: str) -> None:
+    def __init__(
+        self,
+        file_path: str,
+        module: cst.Module,
+        source_text: str,
+        faults: tuple[SourceFault, ...] = (),
+    ) -> None:
         self.file_path = file_path
         self.module = module
         self.source_text = source_text
+        # The syntax faults of the file when *module* is drawn from a repaired
+        # text (`load_drawable_module`): what the repair cut is not read.
+        self.faults = faults
         self._updated = False
         self.revision = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+        # What an op says beside its edit, which the sidecar's reply carries
+        # (`diagnostic.warnings`): an @agent class it could not check, or
+        # one the decorator refuses as the edit leaves it.
+        self.warnings: list[dict[str, Any]] = []
+        # Inside an op: an op another op calls is checked with it, once.
+        self._in_op = False
 
     def save(self) -> None:
         """Write this file and every other the op edited, all or none.
@@ -1900,7 +2422,7 @@ class RewriteEngine:
                 nested_module, nested_source, faults = load_drawable_module(module_file)
             except cst.ParserSyntaxError as refused:
                 return unparsed_file_graph(module_file, workflow_type, refused=refused)
-            nested_engine = RewriteEngine(module_file, nested_module, nested_source)
+            nested_engine = RewriteEngine(module_file, nested_module, nested_source, faults)
             if workflow_type in visited:
                 return {
                     "workflow": workflow_type,
@@ -3659,6 +4181,95 @@ class RewriteEngine:
 
         return graph
 
+    def _names_the_workflow_binds(
+        self, fn: cst.FunctionDef, tree: ast.Module | None = None
+    ) -> set[str]:
+        """The names ``fn`` and the functions it is written in bind as they
+        run, which hide the module's: a class one of them defines, a name it
+        assigns or imports, its parameters. Read from ``tree``, the module's
+        text as the engine holds it parsed (the drawing's project index has
+        it), where it has these functions; else each is parsed from its text,
+        which resets the record of the warnings shown (`_ast_parse`)."""
+        from wfpy._agent_source import _bound_names
+
+        # Every def of the module by the names of the defs it is in, in the
+        # order written, read statement by statement (a walk of every node
+        # of a large module takes a large part of a drawing's time).
+        chains: list[list[cst.FunctionDef]] = []
+
+        def walk(body: Sequence[cst.BaseStatement], stack: list[cst.FunctionDef]) -> None:
+            for stmt in body:
+                inner = stack
+                if isinstance(stmt, cst.FunctionDef):
+                    inner = [*stack, stmt]
+                    chains.append(inner)
+                if isinstance(stmt, cst.BaseCompoundStatement):
+                    for block in _statement_blocks(stmt):
+                        walk(block, inner)
+
+        walk(self.module.body, [])
+        found = next((chain for chain in chains if chain[-1] is fn), [])
+        parsed_functions: list[ast.FunctionDef | ast.AsyncFunctionDef] | None = None
+        if tree is not None and found:
+            # The same functions in the tree: those of the same names, in
+            # the same place among those of these names.
+            names_of = tuple(f.name.value for f in found)
+            alike = [chain for chain in chains if tuple(f.name.value for f in chain) == names_of]
+            seen: list[list[ast.FunctionDef | ast.AsyncFunctionDef]] = []
+
+            def walk_tree(
+                body: Sequence[ast.stmt], stack: list[ast.FunctionDef | ast.AsyncFunctionDef]
+            ) -> None:
+                for stmt in body:
+                    inner = stack
+                    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        inner = [*stack, stmt]
+                        if tuple(f.name for f in inner) == names_of:
+                            seen.append(inner)
+                    for field in ("body", "orelse", "finalbody"):
+                        block = getattr(stmt, field, None)
+                        if isinstance(block, list):
+                            walk_tree([s for s in block if isinstance(s, ast.stmt)], inner)
+                    for handler in getattr(stmt, "handlers", None) or []:
+                        walk_tree(handler.body, inner)
+                    for case in getattr(stmt, "cases", None) or []:
+                        walk_tree(case.body, inner)
+
+            walk_tree(tree.body, [])
+            if len(seen) == len(alike):
+                parsed_functions = seen[next(i for i, chain in enumerate(alike) if chain is found)]
+        names: set[str] = set()
+        for function in parsed_functions or found or [fn]:
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                parsed: Any = function
+            else:
+                code = cst.Module(body=[]).code_for_node(function)
+                try:
+                    parsed = _ast_parse(textwrap.dedent(code)).body[0]
+                except (SyntaxError, ValueError, IndexError):
+                    continue
+            if not isinstance(parsed, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            arguments = parsed.args
+            for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
+                names.add(arg.arg)
+            for extra in (arguments.vararg, arguments.kwarg):
+                if extra is not None:
+                    names.add(extra.arg)
+            pending: list[ast.stmt] = list(parsed.body)
+            while pending:
+                stmt = pending.pop()
+                names.update(_bound_names(stmt))
+                if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for field in ("body", "orelse", "finalbody"):
+                    inner = getattr(stmt, field, None)
+                    if isinstance(inner, list):
+                        pending.extend(s for s in inner if isinstance(s, ast.stmt))
+                for handler in getattr(stmt, "handlers", None) or []:
+                    pending.extend(handler.body)
+        return names
+
     def _add_static_ports(
         self, fn: cst.FunctionDef, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
@@ -3688,6 +4299,7 @@ class RewriteEngine:
         `syntax_error`s at their places in it, and the nodes of a class a
         fault is in are flagged. No error is lost in a drawing that looks
         whole."""
+        from wfpy._agent_source import static_agent
         from wfpy._project_index import ProjectIndex, declared_as, declared_ports
 
         # One reading of the project for the module as it stands: a graph
@@ -3711,9 +4323,16 @@ class RewriteEngine:
             return {"id": port_id, "name": name, "direction": direction, "type": kind, "role": role}
 
         declared_by_ref: dict[str, list[dict[str, object]]] = {}
+        said_by_ref: dict[str, Any] = {}
         by_name: dict[str, dict[str, Any]] = {}
         controls: dict[str, int] = {}
         defined: dict[str, Any] = {}
+        # The tree of the text the engine holds, which the index was given
+        # (`use_text` above), repaired line for line where this Python does
+        # not parse it (a PEP 701 f-string before 3.12): the function is the
+        # one of its names and place, and its other lines are read.
+        held_tree = index.tree(Path(self.file_path).resolve())
+        the_workflows = self._names_the_workflow_binds(fn, held_tree)
         for node in nodes:
             name, ref = str(node.get("id", "")), str(node.get("ref", ""))
             if ref not in declared_by_ref:
@@ -3768,6 +4387,45 @@ class RewriteEngine:
                     noted = {}
                     node["metadata"] = noted
                 noted.setdefault("diagnostics", []).extend(notices)
+            if defined[ref] is not None and defined[ref][0] == "agent":
+                definition = defined[ref][1]
+                # This file is read from the text the engine holds, which is
+                # the repaired one when the file does not parse: its faults
+                # are the engine's, another file's the index's.
+                own = self.faults if str(Path(definition.file).resolve()) == here else ()
+                # A class the workflow function binds itself is the one its
+                # instance is made of, not the module's that the index reads.
+                head = ref.split("(")[0].split(".")[0].strip()
+                local = (
+                    f"{head} is bound inside the workflow function {fn.name.value}, "
+                    "where the instance is made of that class"
+                    if head in the_workflows
+                    else None
+                )
+                # One reading of a class for each of its nodes' references.
+                if ref not in said_by_ref:
+                    said_by_ref[ref] = static_agent(
+                        index, definition, declared_by_ref[ref], own, local
+                    )
+                said = copy.deepcopy(said_by_ref[ref])
+                if said is not None:
+                    # What the runtime's graph says in `meta.agent`
+                    # (`_graph_export._build_agent_meta`), from the source,
+                    # and the annotation an editor draws the agent's card
+                    # from, each argument as the runtime's would say it or
+                    # not at all (`_agent_source.static_annotation`; none for
+                    # a decorator said unread): without it an editor draws
+                    # an `@agent` of no arguments.
+                    noted = node.get("metadata")
+                    if not isinstance(noted, dict):
+                        noted = {}
+                        node["metadata"] = noted
+                    agent_meta, arguments = said
+                    noted["agent"] = agent_meta
+                    annotation: dict[str, Any] = {"name": "agent"}
+                    if arguments is not None:
+                        annotation["arguments"] = arguments
+                    noted["definitionAnnotations"] = [annotation]
             by_name.setdefault(name, node)
             known = declared_by_ref[ref]
             control = str(known[0].get("control", "")) if known else ""
@@ -3893,6 +4551,7 @@ class RewriteEngine:
         nodes[:0] = [boundary[node_id] for node_id in sorted(boundary)]
         return elsewhere
 
+    @_checks_agents
     def create_task_type(
         self,
         *,
@@ -4671,6 +5330,7 @@ class RewriteEngine:
             )
         self._replace_node(fn, updated)
 
+    @_checks_agent_arguments
     def update_definition_annotation(
         self,
         *,
@@ -4678,21 +5338,11 @@ class RewriteEngine:
         annotationName: str,
         annotationText: str,
     ) -> None:
-        def _normalize_python_literal_name(value: cst.BaseExpression) -> cst.BaseExpression:
-            if isinstance(value, cst.Name):
-                if value.value == "true":
-                    return cst.Name("True")
-                if value.value == "false":
-                    return cst.Name("False")
-                if value.value == "null":
-                    return cst.Name("None")
-            return value
-
         parsed_decorator = _parse_user_expression(str(annotationText).strip().lstrip('@'), f"the annotation @{annotationName}")
         if isinstance(parsed_decorator, cst.Call):
             normalized_args: list[cst.Arg] = []
             for arg in parsed_decorator.args:
-                normalized_args.append(arg.with_changes(value=_normalize_python_literal_name(arg.value)))
+                normalized_args.append(arg.with_changes(value=_json_names_to_python(arg.value)))
             parsed_decorator = parsed_decorator.with_changes(args=normalized_args)
 
         class _UpdateAnnot(cst.CSTTransformer):
@@ -4724,9 +5374,19 @@ class RewriteEngine:
         updated = self.module.visit(transformer)
         if not transformer.updated:
             raise RewriteError(message=f"Definition not found for annotation update: {entityType}")
+        wfpy_agent = (
+            _annotation_leaf(annotationName) == "agent"
+            and self._wfpy_decorator_keywords(parsed_decorator) is not None
+        )
+        if wfpy_agent:
+            # The class is checked as the decorator checks it after the op
+            # (`_checks_agent_arguments`); a number JSON cannot carry is
+            # refused here.
+            self._refuse_uncarried_options(updated, entityType)
         self._set_module(updated)
         self._ensure_wfpy_decorator_import(parsed_decorator)
 
+    @_checks_agent_arguments
     def merge_definition_annotation_args(
         self,
         *,
@@ -4770,27 +5430,20 @@ class RewriteEngine:
         that way; a comment stays with the arg it is written on or above.
         """
 
-        def _normalize_python_literal_name(value: cst.BaseExpression) -> cst.BaseExpression:
-            if isinstance(value, cst.Name):
-                if value.value == "true":
-                    return cst.Name("True")
-                if value.value == "false":
-                    return cst.Name("False")
-                if value.value == "null":
-                    return cst.Name("None")
-            return value
-
         # The decorator as the file writes it says whether it is wfpy's, and
         # so which names it takes. One that is not found is answered below.
         leaf = _annotation_leaf(annotationName)
         finder = _FindDecorator(entityType, leaf)
         self.module.visit(finder)
         taken = self._wfpy_decorator_keywords(finder.found.decorator) if finder.found is not None else None
+        # wfpy's own @agent, whose options and transport are checked here.
+        wfpy_agent = leaf == "agent" and taken is not None
         # A name given in a spelling the decorator does not take, to the one it takes.
         spelled: dict[str, str] = {}
 
         # Parse each update value as a CST expression
         parsed_updates: dict[str, cst.BaseExpression] = {}
+        options_value: Any = None
         for name, expr_str in argUpdates.items():
             if not str(name).isidentifier() or keyword.iskeyword(str(name)):
                 # `class=1` does not parse, whatever the decorator takes.
@@ -4812,8 +5465,13 @@ class RewriteEngine:
                         diagnostic={"code": "unknown_argument", "annotation": annotationName, "argument": str(name)},
                     )
                 spelled[str(name)] = other
-            parsed = _parse_user_expression(expr_str, f"the value of {name} on @{annotationName}")
-            parsed = _normalize_python_literal_name(parsed)
+            what = f"the value of {name} on @{annotationName}"
+            if wfpy_agent and _decorator_arg_key(annotationName, str(name)) == "options":
+                # JSON, read as JSON and written as Python (`_options_from_edit`).
+                options_value = _options_from_edit(expr_str, entityType, self.file_path)
+                parsed = cst.parse_expression(python_literal(options_value))
+            else:
+                parsed = _json_names_to_python(_parse_user_expression(expr_str, what))
             parsed_updates[name] = parsed
 
         # The same arg under any of its spellings: an update or removal names it once.
@@ -4831,6 +5489,12 @@ class RewriteEngine:
                 message=f"@{annotationName}: argRemovals is a list of argument names, not {argRemovals!r}"
             )
         removal_keys = {_decorator_arg_key(annotationName, k) for k in (argRemovals or [])} - set(updates_by_key)
+        if wfpy_agent and "options" in updates_by_key and finder.found is not None:
+            written_as, _value = updates_by_key["options"]
+            updates_by_key["options"] = (
+                written_as,
+                self._options_in_place(entityType, finder.found.decorator, options_value),
+            )
         if leaf == "agent" and "mcp_server_configs" in updates_by_key:
             # The export's mcpServerConfigs is a copy for display (env named, not
             # given): the servers are written in mcpServers, where the file's are kept.
@@ -4928,6 +5592,275 @@ class RewriteEngine:
             # As the file writes it: `@agent` needs the name bound, `@wfpy.agent` does not.
             self._ensure_wfpy_decorator_import(transformer.written)
 
+    def _options_in_place(
+        self, entity: str, decorator: cst.BaseExpression, value: Any
+    ) -> cst.BaseExpression:
+        """``@agent``'s ``options`` as an edit gives them (*value*), written
+        where the file has them. A dict display of JSON values is merged
+        (`_merged_dict_display`): what the edit did not change stays as
+        written, comments and all. Options the file computes (``OPTS``,
+        ``dict(...)``, ``{**BASE, ...}``, a value computed at import) are
+        refused, not overwritten with what they came to on this machine, and
+        so are new options beside a ``**`` spread, which may give them."""
+        from wfpy._agent_source import NotJson, json_value
+
+        written = python_literal(value)
+        call = decorator if isinstance(decorator, cst.Call) else None
+        args = list(call.args) if call is not None else []
+        existing: cst.Arg | None = None
+        for arg in args:
+            keyword_name = arg.keyword.value if arg.keyword is not None else None
+            if keyword_name is not None and _decorator_arg_key("agent", keyword_name) == "options":
+                existing = arg
+                break
+        diagnostic = {"code": "computed_options", "argument": "options", "file": self.file_path}
+        if existing is None:
+            spread = next((a for a in args if a.star), None)
+            if spread is not None:
+                shown = cst.Module(body=[]).code_for_node(spread.value)
+                raise RewriteError(
+                    message=(
+                        f"@agent on {entity}: the decorator takes {spread.star}{shown}, "
+                        "which may give options; edit them in the file"
+                    ),
+                    diagnostic=diagnostic,
+                )
+            return cst.parse_expression(written)
+        text, tree = _ast_of(
+            existing.value, {"entity": entity, "argument": "options", "file": self.file_path}
+        )
+        try:
+            old = json_value(tree, "options")
+        except NotJson as exc:
+            # The text as written when it is short (`OPTS`, `dict(steps=4)`);
+            # a display of many lines is named by the place in it instead.
+            said = (
+                f"the file writes options as {text}: {exc}"
+                if "\n" not in text and len(text) <= 80
+                else f"in the file, {exc}"
+            )
+            raise RewriteError(
+                message=f"@agent on {entity}: {said}; edit them in the file",
+                diagnostic=diagnostic,
+            ) from None
+        if isinstance(existing.value, cst.Dict) and isinstance(old, dict):
+            if isinstance(value, dict):
+                return _merged_dict_display(existing.value, old, value)
+        return cst.parse_expression(written)
+
+    def _refuse_uncarried_options(self, module: cst.Module, entity: str) -> None:
+        """A whole ``@agent`` given (*update_definition_annotation*) whose
+        options hold a number JSON cannot carry (``NaN``, ``1e400``) is
+        refused: the name ``NaN`` is no value of Python's, and an editor
+        that reads the options back as JSON cannot read the number."""
+        from wfpy._agent_source import read_decorator
+
+        finder = _FindDecorator(entity, "agent")
+        module.visit(finder)
+        if finder.found is None:
+            return
+        text, tree = _ast_of(finder.found.decorator)
+        why = read_decorator(text, tree).why.get("options")
+        if why is not None and why.uncarried:
+            raise RewriteError(
+                message=f"@agent on {entity}: {why}; options is a JSON object",
+                diagnostic={
+                    "code": "invalid_options",
+                    "argument": "options",
+                    "file": self.file_path,
+                },
+            )
+
+    def _check_agent_edits(self, before: cst.Module, arguments: bool) -> None:
+        """Check each wfpy ``@agent`` class an edit changed (*before* is the
+        file as the edit found it) as wfpy's decorator checks it when the
+        class is made (`_agent_source.check_agent_class`), whatever the edit
+        changed of it: a field, the options, a port, a parameter.
+        *arguments*: the op writes the decorator's arguments
+        (`_checks_agent_arguments`).
+
+        - The decorator refuses the class as the edit leaves it, and took it
+          before the edit: an op that writes the decorator's arguments is
+          refused with the decorator's own message (``invalid_agent``); the
+          value at fault is the one it was given. Another op is written, and
+          its reply says that the edit leaves a class the decorator refuses
+          (``agent_broken_by_edit``): a port deleted that the prompt names
+          is repaired by the next op.
+        - It refuses the class, and refused it before, or did not take it
+          as far as the check can say (a class the check did not read, one
+          with no ``@agent`` of wfpy's, a new one): the edit is written, and
+          the reply carries the decorator's message as a warning, in words
+          that say what the class was (``agent_refused``): an editor repairs
+          a class one field at a time.
+        - The source does not say what the decorator would be given (an
+          argument written as a name, a base it cannot make, a type that
+          is not read): the edit is written, with a warning that says why it is not
+          checked (``unchecked_agent``). The decorator decides when the file
+          is imported, as it did before any check. One field the check does
+          not read leaves the whole class unchecked: the check runs the
+          decorator, which takes every field at once.
+
+        A class is changed when its statement reads otherwise; comments and
+        layout are not a change. The definitions of one name are matched in
+        the order they are written, so each is checked against its own. A
+        class of the same file that derives from a changed one, at any
+        depth, by its name, a top-level alias of it or its `Ports`
+        (`_agent_source.related_names`), is checked with it: a port renamed
+        in a base breaks a subclass's decorator that names it. The check
+        makes such a class with its bases where they are classes of the file
+        it can make (`_agent_source._made_base`), says not checked one whose
+        base it cannot make, and says nothing more of one whose base the
+        decorator refuses: the import stops at the base, whose own verdict
+        says so. A subclass in another file is not seen.
+
+        The check reads the whole file twice and makes each changed class
+        with wfpy's decorator: an op takes a fifth to two fifths longer than
+        without it (a merge on a file of 300 ``@agent`` classes, 1.8 s
+        without, 2.2 s with it)."""
+        from wfpy._agent_source import check_agent_class, class_mentions, related_names
+
+        if before is self.module:
+            return
+        after_text = self.module.code
+        before_text = before.code
+        not_read: str | None = None
+        try:
+            before_tree: ast.Module | None = _ast_parse(before_text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+            before_tree = None
+            not_read = f"{type(exc).__name__}: {exc}"
+        try:
+            after_tree = _ast_parse(after_text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+            said = f"{type(exc).__name__}: {exc}"
+            if before_tree is not None:
+                # libcst writes what this Python does not read: a syntax of a
+                # later Python, an integer of more digits than it converts.
+                # Not the decorator's verdict: the file would not be read.
+                raise RewriteError(
+                    message=(
+                        f"the edit writes what this Python ({sys.version_info.major}."
+                        f"{sys.version_info.minor}) does not read: {said}"
+                    ),
+                    diagnostic={"code": "unreadable_edit", "file": self.file_path},
+                ) from None
+            self.warnings.append(
+                {
+                    "code": "unchecked_agent",
+                    "message": (
+                        "the @agent classes of the edited file are not checked: this Python does "
+                        f"not read it ({said})"
+                    ),
+                }
+            )
+            return
+        earlier = _classes_by_name(before_tree) if before_tree is not None else {}
+        later = _classes_by_name(after_tree)
+        changed = {
+            (name, position)
+            for name, nodes in later.items()
+            for position, node in enumerate(nodes)
+            if position >= len(earlier.get(name, []))
+            or ast.dump(earlier[name][position]) != ast.dump(node)
+        }
+        # A class whose statement reads the same is checked too when it may
+        # derive from a class the edit changed: by a base of its own, an
+        # alias of one (`Base = Gen`), or its `Ports` (`class Ports(Gen.Ports)`).
+        # What it inherits changed (a port renamed that its own decorator
+        # names). One the check cannot make is said not checked.
+        family = related_names(after_tree, {name for name, _position in changed} - {"Ports"})
+        changed |= {
+            (name, position)
+            for name, nodes in later.items()
+            for position, node in enumerate(nodes)
+            if name != "Ports" and class_mentions(node) & family
+        }
+        # In the order the classes are written, which an import meets them in.
+        in_order = sorted(
+            (
+                (node.lineno, node.col_offset, name, position, node)
+                for name, nodes in later.items()
+                for position, node in enumerate(nodes)
+            ),
+            key=lambda found: (found[0], found[1]),
+        )
+        for _line, _column, name, position, node in in_order:
+            previous_nodes = earlier.get(name, [])
+            previous = previous_nodes[position] if position < len(previous_nodes) else None
+            if (name, position) not in changed:
+                continue
+            verdict = check_agent_class(after_text, after_tree, node)
+            if verdict is None:
+                continue
+            if verdict.unchecked is not None:
+                if verdict.unmade:
+                    # A base the decorator refuses: the import stops
+                    # there, which that base's own verdict says.
+                    continue
+                self.warnings.append(
+                    {
+                        "code": "unchecked_agent",
+                        "entity": name,
+                        "message": (
+                            f"@agent on {verdict.unchecked}; the decorator checks the class "
+                            "when the file is imported"
+                        ),
+                    }
+                )
+                continue
+            if verdict.refusal is None:
+                continue
+            said = f"{verdict.exception}: {verdict.refusal}"
+            was = (
+                check_agent_class(before_text, before_tree, previous)
+                if previous is not None and before_tree is not None
+                else None
+            )
+            if was is not None and was.refusal is None and was.unchecked is None:
+                if arguments:
+                    raise RewriteError(
+                        message=verdict.refusal,
+                        diagnostic={
+                            "code": "invalid_agent",
+                            "entity": name,
+                            "exception": verdict.exception,
+                            "file": self.file_path,
+                        },
+                    )
+                self.warnings.append(
+                    {
+                        "code": "agent_broken_by_edit",
+                        "entity": name,
+                        "message": (
+                            f"the decorator took {name} before this edit and refuses it as "
+                            f"the edit leaves it: {said}"
+                        ),
+                    }
+                )
+                continue
+            if was is not None and was.refusal is not None:
+                words = f"the decorator refuses {name} as it was and as it is"
+            elif was is not None:
+                words = (
+                    f"the decorator refuses {name} as the edit leaves it; as it was, the check "
+                    f"did not read it (@agent on {was.unchecked})"
+                )
+            elif before_tree is None:
+                words = (
+                    f"the decorator refuses {name} as the edit leaves it; as it was, this "
+                    f"Python did not read the file ({not_read})"
+                )
+            elif previous is None:
+                words = f"the decorator refuses {name}, a class the edit writes"
+            else:
+                words = (
+                    f"the decorator refuses {name} as the edit leaves it; as it was, it had "
+                    "no @agent of wfpy's"
+                )
+            self.warnings.append(
+                {"code": "agent_refused", "entity": name, "message": f"{words}: {said}"}
+            )
+
     def _ensure_wfpy_decorator_import(self, decorator: cst.BaseExpression) -> None:
         """A decorator the edit wrote that is one of wfpy's (`@tool`,
         `@viewer`, ...) and that this file does not bind yet is imported from
@@ -4992,6 +5925,7 @@ class RewriteEngine:
             if parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
         )
 
+    @_checks_agents
     def remove_definition_annotation(
         self,
         *,
@@ -5054,6 +5988,7 @@ class RewriteEngine:
             raise RewriteError(message=f"invalid parameter name: {param.name.value}", diagnostic={"code": "invalid_parameter_name"})
         return param
 
+    @_checks_agents
     def update_definition_parameter(
         self,
         *,
@@ -5241,6 +6176,134 @@ class RewriteEngine:
                         targets = [t.target for t in small.targets] if isinstance(small, cst.Assign) else [small.target]
                         names.extend(t.value for t in targets if isinstance(t, cst.Name))
         return names
+
+    def _port_holders(
+        self, cls: cst.ClassDef, port: str
+    ) -> tuple[list[cst.ClassDef], list[cst.ClassDef]]:
+        """The classes of this file that have port `port` of class `cls` as
+        their own, which a rename or a deletion follows, and those that may
+        have it, whose strings naming the port refuse it: (followed,
+        unsure), each in the order they are written, as
+        `_agent_source.port_holders` reads them, by the method resolution
+        order the file shows (a top-level alias ``Base = Gen`` read as the
+        class). A subclass in another file is not seen. Where this Python
+        does not read the file, nothing is followed, and every class whose
+        bases name `cls` is unsure."""
+        from wfpy._agent_source import class_statements, port_holders
+
+        written = _class_statements(self.module)
+        try:
+            tree = _ast_parse(self.module.code)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            tree = None
+        read = [node for node, _scopes in class_statements(tree)] if tree is not None else []
+        # The same walk of the same text: the class statements in one order.
+        if (
+            tree is None
+            or len(read) != len(written)
+            or any(a.name != b.name.value for a, b in zip(read, written))
+        ):
+            named = [
+                other
+                for other in written
+                if other is not cls
+                and any(cls.name.value in _cst_mentions(base.value) for base in other.bases)
+            ]
+            return [], named
+        found = read[written.index(cls)]
+        followed, unsure = port_holders(tree, found, port)
+        return (
+            [written[read.index(node)] for node in followed],
+            [written[read.index(node)] for node in unsure],
+        )
+
+    def _ports_statements(self, cls: cst.ClassDef) -> list[tuple[cst.CSTNode, set[str], set[str]]]:
+        """Each statement of `cls`'s `class Ports`, in order, with the names it
+        binds and the names it reads as it runs (not an attribute's, not a
+        keyword's): a port's name binds it in the class body for the
+        statements below it (`Port = Port[str](...)`)."""
+        ports = self._ports_class(cls)
+        found: list[tuple[cst.CSTNode, set[str], set[str]]] = []
+        for line in ports.body.body if ports is not None else []:
+            bound: set[str] = set()
+            reads: set[str] = set()
+            parts: list[cst.CSTNode] = []
+            if isinstance(line, cst.SimpleStatementLine):
+                for small in line.body:
+                    if isinstance(small, cst.Assign):
+                        for target in small.targets:
+                            bound.update(_target_names(target.target))
+                        parts.append(small.value)
+                    elif isinstance(small, (cst.AnnAssign, cst.AugAssign)):
+                        bound.update(_target_names(small.target))
+                        parts.extend(
+                            part
+                            for part in (getattr(small, "annotation", None), small.value)
+                            if part is not None
+                        )
+                    elif isinstance(small, (cst.Import, cst.ImportFrom)) and not isinstance(
+                        small.names, cst.ImportStar
+                    ):
+                        bound |= {_alias_bound_name(alias) for alias in small.names}
+                    else:
+                        parts.append(small)
+            else:
+                if isinstance(line, (cst.FunctionDef, cst.ClassDef)):
+                    bound.add(line.name.value)
+                parts.append(line)
+            for part in parts:
+                reads |= _names_used(part)
+            found.append((line, bound, reads))
+        return found
+
+    def _refuse_port_shadowing(self, cls: cst.ClassDef, name: str, port: str) -> None:
+        """Refuse renaming port `port` of `cls` to `name` where a statement of
+        its `class Ports` below the port reads `name`: the name is the
+        port's there, not what the module binds (`File = Port[str](...)`
+        above `Port[File]`). A new port is appended last, below every
+        statement, and hides nothing."""
+        statements = self._ports_statements(cls)
+        at = next((i for i, (_s, bound, _r) in enumerate(statements) if port in bound), None)
+        below = statements[at + 1 :] if at is not None else []
+        reader = next((stmt for stmt, _b, reads in below if name in reads), None)
+        if reader is not None:
+            entity = cls.name.value
+            line = self._line_of(reader)
+            raise RewriteError(
+                message=(
+                    f"a port named '{name}' would hide the '{name}' that {entity}.Ports reads "
+                    f"below it{f' (line {line})' if line else ''}: choose another name"
+                ),
+                diagnostic={"code": "name_shadows", "name": name, "entityType": entity},
+            )
+
+    def _refuse_type_shadowed(
+        self, cls: cst.ClassDef, port_type: cst.BaseExpression, port: str | None = None
+    ) -> None:
+        """Refuse a port statement whose type reads a name a statement of
+        `cls`'s `class Ports` above it binds: at the place of port `port`,
+        or below the last statement for a new port. The name read there is
+        that port, not what the module binds (`X = Port[File]` below a port
+        named `File`)."""
+        statements = self._ports_statements(cls)
+        at = next(
+            (i for i, (_s, bound, _r) in enumerate(statements) if port in bound),
+            len(statements) if port is None else None,
+        )
+        if at is None:
+            return  # not a port of this body: the op says so itself
+        above: set[str] = set().union(*(bound for _s, bound, _r in statements[:at]))
+        read = _names_used(port_type) | ({"Port"} if port is None else set())
+        hidden = sorted(read & above)
+        if hidden:
+            entity = cls.name.value
+            raise RewriteError(
+                message=(
+                    f"the port would read the '{hidden[0]}' that {entity}.Ports binds above it, "
+                    f"not the module's '{hidden[0]}': rename that one first"
+                ),
+                diagnostic={"code": "name_shadows", "name": hidden[0], "entityType": entity},
+            )
 
     def _action_port_mentions(self, cls: cst.ClassDef, port: str) -> list[tuple[str, str, cst.CSTNode]]:
         """The `@action(consumes=..., produces=...)` of `cls` naming `port`:
@@ -5633,6 +6696,203 @@ class RewriteEngine:
         into: this file's, and those the IDE names (`usedIn`), each once."""
         return self._merged_uses(self._this_files_uses(entity), usedIn)
 
+    def _strings_of(
+        self, heirs: list[cst.ClassDef], unsure: list[cst.ClassDef], port: str
+    ) -> list[tuple[cst.ClassDef, cst.SimpleString]]:
+        """The strings `"port"` of the classes `heirs` and `unsure`, by
+        class, in the order the classes are written."""
+        order = _class_statements(self.module)
+        owners = sorted([*heirs, *unsure], key=order.index)
+        return [(owner, found) for owner in owners for found in _named_strings(owner, port)]
+
+    def _refuse_strings_naming(
+        self,
+        cls: cst.ClassDef,
+        strings: list[tuple[cst.ClassDef, cst.SimpleString]],
+        port: str,
+        followed: dict[int, cst.CSTNode],
+        doing: str,
+        fix: str,
+    ) -> None:
+        """Refuse while a string of `strings` that the edit does not follow
+        (`followed`) is the port's name, naming the class it is in and its
+        line."""
+        entity = cls.name.value
+        left = [(owner, found) for owner, found in strings if id(found) not in followed]
+        if not left:
+            return
+        owner, found = left[0]
+        line = self._line_of(found)
+        of = "" if owner is cls else f" of '{owner.name.value}'"
+        raise RewriteError(
+            message=(
+                f"port '{port}' of '{entity}' is named by a string{of}"
+                f"{f' at line {line}' if line else ''}, which this {doing} cannot follow: {fix}"
+            ),
+            diagnostic={
+                "code": "port_used_by_name",
+                "entityType": entity,
+                "port": port,
+                **({"class": owner.name.value} if owner is not cls else {}),
+                **({"line": line} if line is not None else {}),
+            },
+        )
+
+    def _refuse_name_taken_by_heirs(
+        self, cls: cst.ClassDef, heirs: list[cst.ClassDef], old: str, new: str
+    ) -> None:
+        """Refuse renaming port `old` of `cls` to `new` where a class that has
+        it as its own (`heirs`) has a port `new` of its own, or where the
+        ``@agent`` of one, or of `cls`, gives `new` a role: the rename would
+        give it two ports of a name, or two roles."""
+        entity = cls.name.value
+        for owner in (cls, *heirs):
+            name = owner.name.value
+            if owner is not cls and new in self._class_port_names(owner):
+                raise RewriteError(
+                    message=(
+                        f"'{name}' has a port '{new}' already, and has port '{old}' of "
+                        f"'{entity}' as its own"
+                    ),
+                    diagnostic={"code": "port_exists", "entityType": name, "port": new},
+                )
+            if self._generation_strings(owner, new)[0]:
+                raise RewriteError(
+                    message=f"the @agent of '{name}' gives '{new}' a role already",
+                    diagnostic={"code": "port_exists", "entityType": name, "port": new},
+                )
+
+    def _refuse_unsure_instances(
+        self, entity: str, unsure: list[cst.ClassDef], port: str, doing: str, fix: str
+    ) -> None:
+        """Refuse while a workflow of this file names port `port` on an
+        instance of a class that may have it as `entity`'s (`unsure`): it
+        is not followed, and may name a port that is gone."""
+        for other in unsure:
+            for use in self._this_files_uses(other.name.value):
+                connected, used = use.engine.instance_port_mentions(
+                    use.workflow, use.instances, port, ordinal=use.ordinal
+                )
+                names = [*connected, *(n for n, _ in used if n not in connected)]
+                if not names:
+                    continue
+                raise RewriteError(
+                    message=(
+                        f"port '{port}' of '{names[0]}' in workflow '{use.workflow}' may be port "
+                        f"'{port}' of '{entity}': '{names[0]}' is a '{other.name.value}', which "
+                        f"this {doing} cannot tell has it as its own; {fix}"
+                    ),
+                    diagnostic={
+                        "code": "port_used_by_name",
+                        "entityType": entity,
+                        "port": port,
+                        "workflow": use.workflow,
+                        "class": other.name.value,
+                        "instances": names,
+                    },
+                )
+
+    def _refuse_subclasses_elsewhere(
+        self, uses: list[_Use], entity: str, port: str, doing: str, fix: str
+    ) -> None:
+        """Refuse while a file the IDE names (one of `uses`' engines) has a
+        subclass of `entity` by the name it imports it as, whose strings
+        name the port: an edit does not follow a subclass in another file."""
+        seen: set[int] = set()
+        for use in uses:
+            engine = use.engine
+            if engine is self or id(engine) in seen:
+                continue
+            seen.add(id(engine))
+            found = engine._subclass_string_of_import(entity, port)
+            if found is None:
+                continue
+            sub, string = found
+            line = engine._line_of(string)
+            file = Path(engine.file_path).name
+            raise RewriteError(
+                message=(
+                    f"port '{port}' of '{entity}' is named by a string of '{sub}'"
+                    f"{f' at line {line}' if line else ''} of {file}, a subclass of "
+                    f"'{entity}' this {doing} does not follow: {fix}"
+                ),
+                diagnostic={
+                    "code": "port_used_by_name",
+                    "entityType": entity,
+                    "port": port,
+                    "class": sub,
+                    "file": engine.file_path,
+                    **({"line": line} if line is not None else {}),
+                },
+            )
+
+    def _subclass_string_of_import(
+        self, entity: str, port: str
+    ) -> tuple[str, cst.SimpleString] | None:
+        """In this file, which imports class `entity` from another: the first
+        string `"port"` of a class derived from it by the name it imports it
+        as (``from gen import Gen``: ``class Gen3(Gen)``; ``import gen``:
+        ``class Gen3(gen.Gen)``), at any depth of derivation in this file."""
+        names: set[str] = set()
+        for stmt in _block_statements(self.module.body):
+            if not isinstance(stmt, cst.SimpleStatementLine):
+                continue
+            for small in stmt.body:
+                if isinstance(small, cst.ImportFrom) and not isinstance(
+                    small.names, cst.ImportStar
+                ):
+                    names.update(
+                        _alias_bound_name(alias)
+                        for alias in small.names
+                        if isinstance(alias.name, cst.Name) and alias.name.value == entity
+                    )
+        classes = _class_statements(self.module)
+        derived: list[cst.ClassDef] = []
+        grew = True
+        while grew:
+            grew = False
+            for other in classes:
+                if other in derived:
+                    continue
+                read: set[str] = set()
+                attributes: set[str] = set()
+                for base in other.bases:
+                    read |= _names_used(base.value)
+                    if isinstance(base.value, cst.Attribute):
+                        attributes.add(base.value.attr.value)
+                if read & names or entity in attributes:
+                    derived.append(other)
+                    names.add(other.name.value)
+                    grew = True
+        for other in classes:
+            if other in derived:
+                for found in _named_strings(other, port):
+                    return other.name.value, found
+        return None
+
+    def _port_uses_with_heirs(
+        self, entity: str, heirs: list[cst.ClassDef], usedIn: Any
+    ) -> list[_Use]:
+        """`_all_port_uses` of class `entity`, with the instances this file's
+        workflows make of the classes that have the port as theirs (`heirs`):
+        the IDE names the uses of `entity` only."""
+        own = self._this_files_uses(entity)
+        for heir in heirs:
+            for use in self._this_files_uses(heir.name.value):
+                same = next(
+                    (
+                        u
+                        for u in own
+                        if u.workflow == use.workflow and u.ordinal == use.ordinal
+                    ),
+                    None,
+                )
+                if same is None:
+                    own.append(use)
+                else:
+                    same.instances.extend(n for n in use.instances if n not in same.instances)
+        return self._merged_uses(own, usedIn)
+
     def _workflow_port_uses(self, fn: cst.FunctionDef, usedIn: Any) -> list[_Use]:
         """Every workflow using workflow `fn`: this file's (`x = fn()`, or
         `x = factory(...)()` for the workflow a factory builds), and those
@@ -5704,6 +6964,7 @@ class RewriteEngine:
                 },
             )
 
+    @_checks_agents
     def create_entity_port(
         self,
         *,
@@ -5727,6 +6988,7 @@ class RewriteEngine:
                 message=f"'{entityType}' has a port '{portName}' already",
                 diagnostic={"code": "port_exists", "entityType": entityType, "port": portName},
             )
+        self._refuse_type_shadowed(cls, port_type)
         port_call = cst.Call(
             func=cst.Subscript(
                 value=cst.Name("Port"),
@@ -5757,6 +7019,7 @@ class RewriteEngine:
         if "Any" in portType:
             self._set_module(self._ensure_any_import(self.module))
 
+    @_checks_agents
     def delete_entity_port(
         self,
         *,
@@ -5766,27 +7029,54 @@ class RewriteEngine:
         usedIn: Any = None,
     ) -> None:
         """Delete port `portName` of class `entityType`: refused while an
-        action of the class reads or writes it, or a workflow of this file
-        or one the IDE names (`usedIn`) connects or otherwise names it."""
+        action of the class, or of a class of this file that has the port
+        as its own (`_port_holders`), reads or writes it, or a workflow of
+        this file or one the IDE names (`usedIn`) connects or otherwise
+        names it on an instance of one of them; and while a string or an
+        instance of a class that may have the port names it, or a string of
+        a subclass in a file the IDE names. Its entry in
+        ``options["roles"]`` of the ``@agent`` of each class that has it is
+        deleted with it, where the rewrite reads it (`_generation_strings`)."""
         cls = self._require_class(entityType)
         if portName not in self._class_port_names(cls):
             raise RewriteError(
                 message=f"'{entityType}' has no port '{portName}'",
                 diagnostic={"code": "port_not_found", "entityType": entityType, "port": portName},
             )
-        actions = self._action_port_mentions(cls, portName)
-        if actions:
-            action_name, keyword_name, key = actions[0]
-            line = self._line_of(key)
-            verb = "read" if keyword_name == "consumes" else "written"
-            raise RewriteError(
-                message=(
-                    f"port '{portName}' of '{entityType}' is {verb} by action '{action_name}'"
-                    f"{f' (line {line})' if line else ''}: take it out of the action first"
-                ),
-                diagnostic={"code": "port_in_use", "entityType": entityType, "portName": portName, "action": action_name},
-            )
-        self._refuse_port_in_use(self._all_port_uses(entityType, usedIn), portName, entityType=entityType)
+        heirs, unsure = self._port_holders(cls, portName)
+        # A string of a class that may have the port: it may be a role of
+        # the port, or a template, which a deletion would leave naming none.
+        self._refuse_strings_naming(
+            cls,
+            self._strings_of([], unsure, portName),
+            portName,
+            {},
+            "deletion",
+            "take it out there first",
+        )
+        for owner in (cls, *heirs):
+            actions = self._action_port_mentions(owner, portName)
+            if actions:
+                action_name, keyword_name, key = actions[0]
+                line = self._line_of(key)
+                verb = "read" if keyword_name == "consumes" else "written"
+                of = "" if owner is cls else f" (the port of {owner.name.value})"
+                raise RewriteError(
+                    message=(
+                        f"port '{portName}' of '{entityType}'{of} is {verb} "
+                        f"by action '{action_name}'"
+                        f"{f' (line {line})' if line else ''}: take it out of the action first"
+                    ),
+                    diagnostic={"code": "port_in_use", "entityType": entityType, "portName": portName, "action": action_name},
+                )
+        uses = self._port_uses_with_heirs(entityType, heirs, usedIn)
+        self._refuse_port_in_use(uses, portName, entityType=entityType)
+        self._refuse_unsure_instances(
+            entityType, unsure, portName, "deletion", "take it out there first"
+        )
+        self._refuse_subclasses_elsewhere(
+            uses, entityType, portName, "deletion", "take it out there first"
+        )
         ports_cls = self._ports_class(cls)
         assert ports_cls is not None
         kept: list[cst.BaseStatement] = []
@@ -5811,8 +7101,23 @@ class RewriteEngine:
         new_ports = ports_cls.with_changes(
             body=ports_cls.body.with_changes(body=kept or [cst.SimpleStatementLine([cst.Pass()])])
         )
-        self._replace_node(ports_cls, new_ports)
+        # Its role goes with it: a role names an image input, and one that
+        # names no port is refused by the decorator. A template that names
+        # the port is the user's text, and is left to them (the reply says
+        # what the decorator says of the class, `_check_agent_edits`).
+        replacements: dict[int, cst.CSTNode] = {id(ports_cls): new_ports}
+        for owner in (cls, *heirs):
+            replacements.update(self._roles_without(owner, portName))
+        edit = _ReplaceNodes(replacements)
+        updated = self.module.visit(edit)
+        if edit.done != len(replacements):
+            raise RewriteError(
+                message="internal: the edited definition is no longer in the module",
+                diagnostic={"file": self.file_path, "code": "internal_error"},
+            )
+        self._set_module(updated)
 
+    @_checks_agents
     def reorder_entity_ports(
         self,
         *,
@@ -6049,6 +7354,7 @@ class RewriteEngine:
         assert isinstance(updated, cst.FunctionDef)
         return updated
 
+    @_checks_agents
     def rename_port(
         self,
         *,
@@ -6063,10 +7369,21 @@ class RewriteEngine:
     ) -> None:
         """Rename port `portName` of class `entity` to `newValue`: its
         `class Ports` entry, the actions' `consumes` / `produces` keys and
-        the keys of the dicts they return, and every mention of it on an
-        instance in this file's workflows and in those the IDE names
-        (`usedIn`, in other files too). Refused, leaving every file as it
-        is, where a mention cannot be followed."""
+        the keys of the dicts they return, what the class's own ``@agent``
+        says of it where the rewrite reads it (`_generation_strings`: its
+        key in ``options["roles"]``, its placeholders ``{in.<port>}`` or
+        ``{out.<port>}`` in the templates), the same in the ``@agent`` of
+        each class of this file that has the port as its own
+        (`_port_holders`), and every mention of it on an instance of the
+        class or of such a subclass in this file's workflows, and on an
+        instance of the class in those the IDE names (`usedIn`, in other
+        files too). Refused, leaving every file as it is, where a mention
+        cannot be followed: a string of the class or of such a subclass that
+        is the port's name anywhere else, a string or an instance of a class
+        that may have the port, a string of a subclass of the class in a
+        file the IDE names; for a name such a subclass has as a port or as a
+        role (`port_exists`); and for a name the class's `Ports` reads below
+        the port (`name_shadows`)."""
         old = str(portName if portName is not None else port_name or "")
         new = str(newValue if newValue is not None else new_value or "").strip()
         direction = str(portDirection if portDirection is not None else port_direction or "")
@@ -6085,36 +7402,130 @@ class RewriteEngine:
                 message=f"'{entity}' has a port '{new}' already",
                 diagnostic={"code": "port_exists", "entityType": entity, "port": new},
             )
-        uses = self._all_port_uses(entity, usedIn)
+        self._refuse_port_shadowing(cls, new, old)
+        heirs, unsure = self._port_holders(cls, old)
+        self._refuse_name_taken_by_heirs(cls, heirs, old, new)
+        uses = self._port_uses_with_heirs(entity, heirs, usedIn)
         self._refuse_unfollowed_uses(uses, old, "rename", "rename it there", entityType=entity)
-        class_strings = self._class_string_mentions(cls, old)
-        if class_strings:
-            line = self._line_of(class_strings[0])
-            raise RewriteError(
-                message=(
-                    f"port '{old}' of '{entity}' is named by a string{f' at line {line}' if line else ''}, "
-                    "which this rename cannot follow: rename it there"
-                ),
-                diagnostic={
-                    "code": "port_used_by_name",
-                    "entityType": entity,
-                    "port": old,
-                    **({"line": line} if line is not None else {}),
-                },
-            )
+        self._refuse_unsure_instances(entity, unsure, old, "rename", "rename it there")
+        self._refuse_subclasses_elsewhere(uses, entity, old, "rename", "rename it there")
+        # What the class's @agent says of the port, and the @agent of each
+        # class of this file that has the port as its own (`_port_holders`),
+        # renamed with it: a role names an input; a placeholder names a port
+        # of its side.
+        probe = _PortBaseTransformer(cls, direction, old)
+        ports_class = self._ports_class(cls)
+        sides = {
+            probe._direction_of(small)
+            for line in (ports_class.body.body if ports_class is not None else [])
+            if isinstance(line, cst.SimpleStatementLine)
+            for small in line.body
+            if id(small) in probe._chosen
+        }
+        # A port of no stated side is read as either.
+        kinds = tuple(kind for kind in ("in", "out") if kind in sides or not sides <= {"in", "out"})
+        followed: dict[int, cst.CSTNode] = {}
+        for owner in (cls, *heirs):
+            roles, templates = self._generation_strings(owner, old)
+            if "in" in kinds:
+                for _roles, role in roles:
+                    key = role.key
+                    assert isinstance(key, cst.SimpleString)
+                    renamed_key = f"{key.prefix}{key.quote}{new}{key.quote}"
+                    followed[id(key)] = key.with_changes(value=renamed_key)
+            for string in templates:
+                renamed_string = _placeholders_renamed(string, kinds, old, new)
+                if renamed_string is not None:
+                    followed[id(string)] = renamed_string
+        # Any other string of the class, of a class that has the port as its
+        # own (an action's key there is not renamed), or of one that may
+        # have it, may name it.
+        self._refuse_strings_naming(
+            cls,
+            [
+                *((cls, found) for found in self._class_string_mentions(cls, old)),
+                *self._strings_of(heirs, unsure, old),
+            ],
+            old,
+            followed,
+            "rename",
+            "rename it there",
+        )
         # The declaration first, found by its name (`direction` only tells
         # two of the name apart): a use renamed without it would name a port
-        # the class no longer has.
-        transformer = _PortRenameTransformer(cls, direction, old, new)
+        # the class no longer has. The strings followed are renamed in the
+        # same pass.
+        transformer = _PortRenameTransformer(cls, direction, old, new, followed)
         renamed = self.module.visit(transformer)
         if not transformer.found:
             raise RewriteError(
                 message=f"port '{old}' of '{entity}' is not declared in its `class Ports`, so it cannot be renamed here",
                 diagnostic={"code": "port_not_found", "entityType": entity, "port": old},
             )
+        if transformer.replaced != len(followed):
+            raise RewriteError(
+                message="internal: a string the rename follows is no longer in the module",
+                diagnostic={"file": self.file_path, "code": "internal_error"},
+            )
         self._set_module(renamed)
         for use in uses:
             use.engine.instance_port_mentions(use.workflow, use.instances, old, new, ordinal=use.ordinal)
+
+    def _generation_strings(
+        self, cls: cst.ClassDef, port: str
+    ) -> tuple[list[tuple[cst.Dict, cst.DictElement]], list[cst.SimpleString]]:
+        """What class `cls`'s own ``@agent`` writes of its port `port`, when
+        the decorator is wfpy's as the file writes it and names a generation
+        transport by a string, the one decorator that reads them: the
+        entries of ``options["roles"]`` whose key is the string `port`, each
+        with the dict it is in, and the strings its templates are written as
+        (``prompt``, ``options["negative_prompt"]``). Read where they are
+        literals the rewrite reads; an f-string, a name, a call, options the
+        file computes are not, and a rename or a deletion does not follow
+        them."""
+        from wfpy._generation_runtime import generation_transport
+
+        call = next(
+            (
+                dec.decorator
+                for dec in cls.decorators
+                if _decorator_name(dec) == "agent"
+                and self._wfpy_decorator_keywords(dec.decorator) is not None
+            ),
+            None,
+        )
+        if not isinstance(call, cst.Call):
+            return [], []
+        given = {arg.keyword.value: arg.value for arg in call.args if arg.keyword is not None}
+        transport = _string_value(given.get("transport"))
+        if transport is None or generation_transport(transport) is None:
+            return [], []
+        roles: list[tuple[cst.Dict, cst.DictElement]] = []
+        templates = _string_leaves(given.get("prompt"))
+        options = given.get("options")
+        for entry in options.elements if isinstance(options, cst.Dict) else []:
+            if not isinstance(entry, cst.DictElement):
+                continue
+            key = _string_value(entry.key)
+            if key == "negative_prompt":
+                templates.extend(_string_leaves(entry.value))
+            elif key == "roles" and isinstance(entry.value, cst.Dict):
+                roles.extend(
+                    (entry.value, role)
+                    for role in entry.value.elements
+                    if isinstance(role, cst.DictElement) and _string_value(role.key) == port
+                )
+        return roles, templates
+
+    def _roles_without(self, cls: cst.ClassDef, port: str) -> dict[int, cst.CSTNode]:
+        """The dicts of ``options["roles"]`` of class `cls`'s own ``@agent``
+        (`_generation_strings`) without the entry of port `port`, laid out
+        and commented as they were (`_without_entry`), by the `id` of each
+        dict they replace."""
+        return {
+            id(roles): _without_entry(roles, port)
+            for roles, _entry in self._generation_strings(cls, port)[0]
+        }
 
     def _class_string_mentions(self, cls: cst.ClassDef, port: str) -> list[cst.SimpleString]:
         """Strings `"port"` of class `cls` a rename does not follow: every
@@ -6150,6 +7561,7 @@ class RewriteEngine:
                 stmt.visit(_Returns())
         return [string for string in _named_strings(cls, port) if id(string) not in followed]
 
+    @_checks_agents
     def update_port_type(
         self,
         *,
@@ -6172,6 +7584,9 @@ class RewriteEngine:
                 message=f"'{entity}' has no port '{name}'",
                 diagnostic={"code": "port_not_found", "entityType": entity, "port": name},
             )
+        self._refuse_type_shadowed(
+            cls, _parse_user_expression(value, f"the type of port '{name}'", subscript=True), name
+        )
         transformer = _PortTypeTransformer(cls, direction, name, value)
         updated = self.module.visit(transformer)
         if not transformer.found:
@@ -6437,9 +7852,27 @@ class _PortBaseTransformer(cst.CSTTransformer):
 
 
 class _PortRenameTransformer(_PortBaseTransformer):
-    def __init__(self, target: cst.ClassDef, direction: str, port_name: str, new_name: str) -> None:
+    def __init__(
+        self,
+        target: cst.ClassDef,
+        direction: str,
+        port_name: str,
+        new_name: str,
+        replacements: dict[int, cst.CSTNode] | None = None,
+    ) -> None:
         super().__init__(target, direction, port_name)
         self.new_name = new_name
+        # Strings of the class's @agent the rename follows, by the `id` of
+        # the string each replaces (`rename_port`).
+        self._replacements = replacements or {}
+        self.replaced = 0
+
+    def on_leave(self, original_node: cst.CSTNode, updated_node: cst.CSTNode) -> Any:
+        replacement = self._replacements.get(id(original_node))
+        if replacement is not None:
+            self.replaced += 1
+            return replacement
+        return super().on_leave(original_node, updated_node)
 
     def leave_Assign(self, original_node: cst.Assign, updated_node: cst.Assign) -> cst.Assign:
         if not self._matches_port_assign(original_node):

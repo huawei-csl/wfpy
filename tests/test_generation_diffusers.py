@@ -3328,6 +3328,50 @@ def test_video_on_the_diffusers_engine_comes_later(tmp_path: Path, stub_python: 
     assert "video on it comes in a later version" in str(err.value)
 
 
+_HEADS = {".png": b"\x89PNG", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff", ".webp": b"RIFF"}
+
+
+def test_each_kind_is_as_the_sidecar_s_feature_says_on_the_diffusers_engine(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A kind said ``available`` is made in each of its extensions (the
+    image is saved by the extension, as Pillow does); one said ``notBuilt``
+    is refused when the model is loaded, as its note says."""
+    kinds = gen.agent_transports()["transports"]["local"]["kinds"]
+    assert {kind: said["status"] for kind, said in kinds.items()} == {
+        "image": "available",
+        "video": "notBuilt",
+    }
+    assert "unsupported-pipeline" in kinds["video"]["note"]
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    for kind, said in kinds.items():
+        for ext in said["extensions"]:
+            made = agent(prompt="{in.Subject}", transport="local", model="m")(
+                type(
+                    "Make",
+                    (),
+                    {
+                        "Ports": type(
+                            "Ports",
+                            (),
+                            {
+                                "Subject": Port[str](direction="in"),
+                                "Image": Port[File](direction="out", ext=ext),
+                            },
+                        )
+                    },
+                )
+            )
+            out_dir = tmp_path / "runs" / ext.lstrip(".")
+            if said["status"] == "available":
+                out = run(_flow(made), out_dir=str(out_dir), run_id="r", source_path=source)
+                assert Path(out["Image"][0]).read_bytes().startswith(_HEADS[ext]), ext
+                continue
+            with pytest.raises(ModelHostError) as err:
+                run(_flow(made), out_dir=str(out_dir), run_id="r", source_path=source)
+            assert err.value.code == "unsupported-pipeline", ext
+
+
 def test_a_size_the_pipeline_cannot_make_is_bad_options_in_a_run(
     tmp_path: Path, stub_python: str
 ) -> None:
