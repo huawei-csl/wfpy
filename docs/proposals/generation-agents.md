@@ -2240,44 +2240,332 @@ The hosted services each need a dialect of their own, and none is in 1.5.0.
 ### The graph export and the rewrite engine
 
 - **`options`** is exported by `_graph_export._build_agent_meta` as one
-  argument, `options`, whose value is JSON, in the way `mcpServerConfigs` and
-  `outputValidators` are exported today.
-- **The rewrite engine writes it back** through
-  `merge_definition_annotation_args`, which checks argument names against the
-  decorator's signature (`_wfpy_decorator_keywords`).
-- **A defect in the round trip.** `_normalize_python_literal_name`
-  (`rewrite.py`) turns `true`, `false` and `null` into Python only at the top
-  level of a value. The export's own comment on `outputValidators` relies on
-  validator configs containing "no booleans/None". An `options` value with a
-  boolean or `null` inside it (`"extra": {"enable_safety_checker": false}`)
-  would therefore be written back as `false`, which Python does not read. The
-  fix is to normalize at any depth, with a round-trip test that has a boolean
-  and a `null` inside a nested dictionary.
-- **`transport`** is already exported when it is not `http`, and `timeoutMs`
-  always (`_build_agent_meta`, line 488). The value written is the one in
-  force.
-- **The static export** (`_static_plan.py`, from
-  `RewriteEngine.export_workflow_graph`) builds agent metas without an
-  `AgentSpec`. How it carries `options` will be checked when that pull request
-  is written. `tests/test_static_plan.py` holds the static export to the
-  runtime's on every example, so the new example is checked there.
+  argument, `options`, whose value is JSON (non-ASCII as itself), in the way
+  `mcpServerConfigs` and `outputValidators` are exported. Only a generation
+  agent has it: the decorator refuses `options=` on any other transport.
+- **`meta.agent`** of a generation agent gives, beside its prompt and model,
+  its `transport`, the `kind` of what it makes (`image` or `video`), its
+  `options`, the `timeoutMs` in force, and `timeoutFrom`: `decorator` when
+  the decorator gives the limit, `kind` when it is the kind's, as the
+  decorator records it when it makes the class. `expressions` gives the
+  text of each field the decorator writes as a name, a call or another
+  expression (`options=OPTS`, `model=MODEL`): the value is the runtime's,
+  and an edit of that field would replace what the file computes. It is
+  read from the source of the class the decorator was applied to (the
+  decorator records the line of its `class` statement: before Python 3.13
+  `inspect` finds the first class of a name in a file, not the one in
+  force), and only under a decorator bound to wfpy's `agent`. An agent on
+  another transport is exported as before.
+- **`transport`** is exported as an argument when it is not `http`, and
+  `timeoutMs` always (`_build_agent_meta`). The value written is the one
+  in force.
+- **The rewrite engine writes `options` back** through
+  `merge_definition_annotation_args`, which checks argument names against
+  the decorator's signature (`_wfpy_decorator_keywords`). The edit's value
+  is JSON, or a Python literal of JSON values, and is written as a Python
+  literal that the decorator reads back to the same value: an integer stays
+  an integer, a float a float, and a string keeps its quotes and its
+  non-ASCII characters. A number JSON cannot carry (`NaN`, `Infinity`,
+  `1e400`) and a value that is not JSON (a name, a call, a tuple) are
+  refused, naming the place in the value (`options['roles']['Ref']`).
+- **The file's layout is kept.** When the file writes the options as a dict
+  display of JSON values, the edit is merged into it entry by entry: an
+  entry the edit does not change is left as written, with its comments, a
+  changed one takes its new value in its place, a removed one goes with its
+  own comments, and a new one goes at the end. A number equal to the
+  file's (`7` for `7.0`, as an editor written in JavaScript sends it back)
+  is the file's.
+- **What the file computes is not overwritten.** Options written as a name,
+  a `dict(...)` call, a display with a `**` spread or a value computed at
+  import, and new options beside a `*` or `**` argument of the decorator,
+  which may give them, are refused with a message that says to edit them in
+  the file. Removing such options is allowed.
+- **An edit of an `@agent` class is checked** as the decorator checks it
+  when the class is made, whatever the edit changes of it: a field, the
+  options, a port, a parameter. `_agent_source.check_agent_class` makes a
+  class of what the source writes, without running the file, and applies
+  wfpy's own decorator to it, so that what is read (the prompt and
+  `use_prompt`, the transport, the ports and their types, the options) is
+  read by the decorator's own code. Each operation of the engine that can
+  change a class statement is checked so, and with the class each class of
+  the same file that derives from it by its name or by a top-level alias
+  of it (`class Gen2(Gen)`, `Base = Gen` and `class Gen2(Base)`, `class
+  Ports(Gen.Ports)`), made with its bases where they are classes of the
+  file the check can make; a class whose base is bound otherwise is said
+  not checked, and a subclass in another file is not seen. One that only edits a workflow's body, its
+  signature or the imports is not, since it changes no class statement; it
+  can still rebind a name a class reads, as on main: `createWorkflowType`
+  named `MODEL`, `agent`, `Port` or `File` writes a `def` of that name
+  above the class, and the file no longer imports, or the agent's model is
+  that function, without a word (`createNode` refuses such a name). The
+  rule is that the rewrite refuses only what it knows the decorator
+  refuses, never invents a refusal, and refuses only where the value at
+  fault is the one the edit gave:
+  - The two operations that write the decorator's arguments
+    (`mergeDefinitionAnnotationArgs`, `updateDefinitionAnnotation`,
+    `rewrite._checks_agent_arguments`) are refused with the decorator's own
+    message when the decorator took the class before and refuses it as
+    the edit leaves it (`invalid_agent`, with the exception's type). A
+    refused operation leaves the engine, and the other files it was
+    editing, as they were.
+  - Every other operation (`createEntityPort`, `deleteEntityPort`,
+    `renamePort`, `updatePortType`, `reorderEntityPorts`,
+    `updateDefinitionParameter`, `removeDefinitionAnnotation`,
+    `createTaskType`; `rewrite._checks_agents`) is never refused on account
+    of the check: a port deleted that the prompt names is repaired by the
+    next operation. It is written, and the reply carries the decorator's
+    message as a warning (`agent_broken_by_edit`). The guards those
+    operations had before (a port another file connects, a port a string of
+    the class names) are kept.
+  - The decorator refuses the class as the edit leaves it, and did not
+    take it before as far as the check can say: the edit is written, and
+    the reply carries the refusal as a warning (`agent_refused`), in words
+    that say what the class was: refused, not read by the check, in a file
+    this Python did not read, with no `@agent` of wfpy's, or new.
+  - The source does not say what the decorator would be given: an argument
+    written as a call or as a name the check does not follow, a base the
+    check cannot make (one with a method, one bound more than once or
+    below the class, one the file uses before the class), a decorator
+    applied before `@agent`, a method that may be an action, a class
+    inside a function, a port's type it does not read. The edit is
+    written, and the reply carries a warning that says why it is not
+    checked (`unchecked_agent`); the decorator decides when the file is
+    imported, as it did before the check. One argument not read leaves the
+    whole class unchecked, since the decorator takes them all at once:
+    `model=os.environ.get("M", "fake")` beside `options={"steps": 0}` is
+    written with `unchecked_agent`, and the import refuses it. A name is
+    followed only when it is bound once, at the top level, above the
+    class, to a literal that nothing changes (a string, a number, a tuple
+    of them), in a file that binds it by no other means (a `global`
+    statement, `globals()`, `setattr`, `exec`, a star import of another
+    module).
+  - A port's type is read as the decorator reads it, by the rest of the
+    engine's reading of a type (`types.resource_names`): `File`, a class
+    made from it, a name bound to it, `File(ext=".png")`, `Optional[File]`,
+    `File | None` and `"File"` are File ports.
+  - An edit that writes what this Python does not read is refused, by
+    every operation: a syntax of a later Python (a decorator with a PEP 701
+    f-string, edited on Python 3.11) or an integer of more digits than
+    `int()` converts (4,300 by default). The code is `unreadable_value`
+    when the edit's value is not read, `unreadable_edit` when the file as
+    the edit leaves it is not, and `unreadable_file_value` when a merge
+    into the options finds the file's own value one this Python does not
+    read.
+
+  The rule, by what the decorator does with the class before the edit and
+  after it:
+
+  | before \ after | taken | refused | not read by the check |
+  |---|---|---|---|
+  | taken | written | arguments: `invalid_agent`; other: `agent_broken_by_edit` | `unchecked_agent` |
+  | refused | written | `agent_refused` ("as it was and as it is") | `unchecked_agent` |
+  | not read by the check | written | `agent_refused` ("as it was, the check did not read it") | `unchecked_agent` |
+  | no `@agent` of wfpy's | written | `agent_refused` ("as it was, it had no @agent of wfpy's") | `unchecked_agent` |
+
+  A class the edit writes (`createTaskType`) is said refused "a class the
+  edit writes", and a file this Python did not read before the edit "as
+  it was, this Python did not read the file". `tests/test_agent_edit_check.py`
+  holds each cell for an operation that writes the arguments, and each of
+  the first three rows for another (`RULE`), and the two of their own.
+
+  `renamePort` follows a generation agent's own decorator (a wfpy `@agent`
+  whose transport is a literal of a generation transport): the key of
+  `options["roles"]` that names the port (an input), and the `{in.Name}`
+  or `{out.Name}` placeholders of `prompt` and of
+  `options["negative_prompt"]`, by the runtime's own pattern
+  (`_step_external_runtime._PLACEHOLDER_RE`), each where the file writes
+  it as a string literal (side by side literals included), in the same
+  operation, and the same in the decorator of each class of the same file
+  that has the port as its own, with the port on such a subclass's
+  instances in the file's workflows. A subclass has it as its own where
+  the method resolution order the file shows gives it the class's
+  `Ports`: its bases written by their names or by a top-level alias
+  (`Base = Gen`), the first that binds `Ports` being the class, or a
+  `class Ports(Gen.Ports)` that does not declare the port again. A
+  subclass whose `Ports` is another class's (a base before it in the
+  order, a `Ports` it declares or assigns from another class) is left
+  alone. One that may have the port by a reading the rewrite does not
+  make (a base the file does not define before the class, an alias under
+  a condition or bound twice, a base given by an attribute, a `Ports`
+  assigned, imported or under a condition, a class defined twice, a
+  subclass written in a function above its base or of a name the
+  function binds) is not followed, and the edit is refused where its strings or its instances in
+  the file's workflows name the port (`port_used_by_name`, naming the
+  class). A new name that such a subclass has as a port of its own, or
+  that a role of the class or of such a subclass has, is refused
+  (`port_exists`). A placeholder written with an escape (`\x7b`), an
+  f-string, a value given by a name, a role whose value is the port's
+  name, and any other string of the class or of such a subclass that
+  names the port are not followed: the string the rewrite cannot follow
+  keeps the refusal it had before (`port_used_by_name`), and the rest is
+  written with the decorator's warning. A conversing agent's prompt is not
+  followed: the runtime does not fill its placeholders. `deleteEntityPort`
+  drops the port's entry of `roles` with its comments, in the same
+  operation, in the class's decorator and in those subclasses'; a template
+  that names the port is left, with `agent_broken_by_edit`. A subclass in
+  another file is not followed: where the IDE names that file (`usedIn`),
+  a subclass there of the class, at any depth, by the name it imports it
+  as, whose strings name the port, refuses the edit; a file the IDE does not name is
+  not seen. A port is not renamed to a name that a statement of the
+  class's `Ports` below it reads (`Port`, `File`, a name an `ext=` is
+  given by), which would hide it from that statement; a port is not added,
+  nor its type changed, to a type that reads a name a port above it binds
+  (`Port[File]` below a port named `File`, whose type would be that port);
+  both are `name_shadows`. A name only the statements above a port read,
+  or only as an attribute's name (`EXT.lower()`), is written.
+
+  No operation writes a port's `ext=`. `createEntityPort` of type `File`
+  makes a port with no `ext`, which the decorator reads as a text input
+  (`updatePortType` replaces the subscript only, and `Port[File(ext=...)]`
+  does not give the port an extension): an image input is added as a
+  `File` port and then given a role, two operations. An image output
+  cannot be added from an editor at all. That predates this change; an
+  operation would need an optional `ext` argument that writes the
+  keyword.
+
+  The warnings are a list in the ok reply's `diagnostic.warnings`, each
+  with its `code`, the class (`entity`) and a `message`. Dialogram does not
+  show them in 1.5.0: its sidecar invoker keeps an ok reply's status.
+  `tests/test_agent_edit_check.py` holds the check to a
+  real import of the edited file, both ways, on a table of class forms and
+  edits: an edit refused gives the import's exception and message, word
+  for word, and an edit written without a warning imports.
+
+  What the check does not do. It reads the file twice and makes each
+  changed class: an operation takes a fifth to two fifths longer (a merge
+  on a file of 300 `@agent` classes, 1.8 s without the check, 2.2 s with
+  it). A drawing reads what it needs of a whole module once for each
+  parsed tree, so that its cost does not grow with the number of agent
+  nodes faster than main's: the export of a workflow with an instance of
+  each of 50 classes takes 0.78 s on main and 0.87 s here, and of each of
+  300 classes 16.1 s and 16.5 s. Its parse of the edited
+  file silences the parser's warnings by `warnings.catch_warnings`, which
+  is not safe for two threads at once on a build with the GIL (the sidecar
+  handles one request at a time) and resets the record of the warnings
+  already given, so a warning of the `default` action is given once more
+  after an edit. A drawing resets nothing: it reads the workflow from the
+  tree it already has.
+- **The round trip was broken, and is fixed here.** The rewrite turned
+  `true`, `false` and `null` into Python only at the top level of a value,
+  so a boolean or `null` inside a dict or a list (`mockOutputs`,
+  `lspServers`) was written as JSON, which Python does not read. It turns
+  them at any depth of a dict, list, tuple or set display. A name inside a
+  call, an attribute or a subscript is the file's own and is left as
+  written, and a key inside a value is never renamed (a camelCase key of an
+  LSP server's `initializationOptions` stays camelCase). The tests go from
+  the source to the export, to an edit in JSON, to the rewrite and back to
+  the export, equal at each step, with booleans and `null` nested.
+- **The static exports read the decorator without running it**
+  (`_agent_source.py`). The sidecar's static export
+  (`RewriteEngine.export_workflow_graph`) gives every agent node
+  `metadata.agent`, and the document of a file that does not import
+  (`_static_plan.py`) gives it as `meta.agent`. They give the runtime's keys
+  and values where the source writes a value that can be read, and a field
+  written as an expression only in `expressions`: they do not follow a
+  name to the value it holds. The kind is read from the output ports'
+  `ext=` and types; an `ext=` given by a name, or a type not read, leaves
+  the kind, and the default limit, unread, and `expressions` names it.
+  Only a decorator the file binds to wfpy's `agent` is read (`from wfpy
+  import agent as ag` and `import wfpy as w` included); and only a class
+  known to be the one a run has under its name: the last binding of the
+  name, at the top level and under no `if`, `try`, loop, `with` or
+  `match`, with no decorator but wfpy's and no `metaclass=`, in a file
+  that binds the name by no other means and uses it only to make
+  instances, as a base and in annotations. Any other gives only `unread`
+  with the reason, and so does a decorator that a syntax error cuts,
+  naming the line and the error. A value is withheld where it is not
+  known; a value said is the one a run has.
+- **The static documents give the `agent` annotation**, under
+  `definitionAnnotations`, each argument as the runtime's annotation says
+  it, or not at all (`_agent_source.static_annotation`). For a class the
+  check makes (every argument read, the class taken), it is the runtime's
+  own export (`_graph_export._build_agent_meta`) of the class wfpy's
+  decorator made of the stand-in, the arguments it derives included
+  (`lspServers` as the servers' names beside `lspServerConfigs`,
+  `usePrompt`, `timeoutMs`, a literal written `1_000` given as `1000`).
+  Otherwise it gives only the arguments the runtime copies from one
+  keyword (the prompt, `claudeAgent`, the skill, the model, the provider,
+  the endpoint, the truncation strategy, a transport other than `http`,
+  the options as JSON, the connector, the mode) where the source writes
+  them as a value, and none where a `**` spread may give them. An editor
+  that draws an agent's card from this annotation (Dialogram derives an
+  `agent` annotation with no argument when a node has none) draws it, for
+  a file that does not import, with what a run would say; for a decorator
+  said `unread`, the annotation has no argument. A file changed on disk
+  after it was imported gives the runtime's `expressions` from the new
+  text. An import of `agent` under `if TYPE_CHECKING:` is read as binding
+  the name, though a run does not execute it.
+  `tests/test_static_plan.py` holds `meta.agent` and the annotation to the
+  runtime's on every example, and `tests/test_agent_options_export.py`
+  holds the three documents on the forms the examples never use: options
+  and a model given by a name, a `dict(...)` call, a `**` spread in the
+  options or in the decorator, a value computed at import, camelCase
+  keywords beside snake_case ones, a transport and an `ext=` given by a
+  name, an agent class imported from another file, the agent in a nested
+  workflow, a `loop()` and an `if_()`, two agents sharing a model, and a
+  cut decorator.
 
 ### The IDE
 
 The IDE draws an agent's fields from the export. For a generation agent, most
-of them mean nothing (see The decorator). The requirement, stated here and not
-built in 1.5.0:
+of them mean nothing (see The decorator).
 
-- **The sidecar gains a feature, `agentTransports`**, in `sidecar.FEATURES`
-  (`sidecar.py`). It gives, per transport, the fields that are used, ignored
-  and refused, and the option schema: each key, its type, its transports and
-  its kind (image or video).
+- **The sidecar gives the feature `agentTransports`**, in `sidecar.FEATURES`
+  (`sidecar.py`, built by `_generation_runtime.agent_transports`). It is not
+  a flag: an IDE that reads flags as `features[name] === true` reads it as
+  no flag. Its content, versioned (`version`), is:
+  - `transports`, by canonical name: `generation` (whether it runs a
+    generation model) and `status` (`available` or `reserved`). A reserved
+    transport (`http-media`, until pull request 4) gives `refusal`, the
+    decorator's message, so that an editor does not offer what a run
+    refuses. `fields.refused` is, on every transport, what an editor must
+    not write: a conversing transport gives only that it refuses `options`.
+  - for `local`: `required` (`model`); `fields`, every field of an agent by
+    the name the export gives it, as `used`, `forced` (with its value),
+    `ignored` (a run does not act on it, whatever value the class takes;
+    a camelCase `contextBudget` or `lspMaxRepairAttempts` that is not an
+    integer is refused by the decorator's conversion, on every agent) or
+    `refused` (when given a value other than its default);
+    `defaultValues`, the spellings of a refused field's default that are
+    taken (`cliToolsMode`: `wfpy-none`, `none`, `disabled`, `off`, in any
+    case); `refusedValues`, the values of a used field that are refused
+    (an `lsp` validator); `prompt`, what the prompt is: a template of the
+    text inputs, and with no template the text inputs in the order of the
+    ports (`withoutTemplate`: `textInputs`), an agent with no template and
+    no text input being refused (`refusedWithoutTemplate`: `noTextInput`);
+    `kinds`, the extensions of each kind, the limit it has when
+    `timeoutMs` is not given, and its `status`: `available`, or
+    `notBuilt` when no engine of this version makes that kind from a model,
+    with a `note` that says what a run does (video, in 1.5.0 until pull
+    request 5: the class is taken, the fake engine writes a `.gif` of
+    placeholder frames, and the diffusers engine refuses it when it loads
+    the model), which an editor does not offer; and `options`, each key it
+    takes with its `type`, the `kinds` it is for, its bounds (`min`, `max`,
+    `maxSide`, `multipleOf`) and notes (`template`, `needsRole`, the
+    `roles` an image input can have and what each needs, the `values` a
+    string takes, which `sampler` gives as the names of wfpy's table, and
+    the `refusedKeys` of a table, which `extra` gives as the arguments of
+    the pipeline's call that the transport sets itself). A bound is what
+    the decorator takes: an engine may refuse a value within it that its
+    model or the machine cannot make, and the run says so.
+  - `aliases`: every name `transport=` takes, to its canonical name.
+
+  Whether a model's engine is installed is not in it: that is the host's to
+  say (`wfpy models list --check`), on the machine that runs it.
 - **The IDE draws the field set of the node's transport**, and the keys of
-  `options` as fields.
+  `options` as fields, from the feature.
 - **The IDE never writes back a refused field.**
 
-wfpy-ide and dialogram read the feature. Until they do, a generation agent is
-drawn as any agent, with `options` as one JSON field.
+Neither IDE reads the feature in 1.5.0. Until they do, a generation agent is
+drawn as any agent, with `options` as one argument whose text is JSON. An
+editor that rewrites that text keeps a float's spelling; one that parses it
+and sends `JSON.stringify` of the result sends `7` for `7.0`, which the
+merge keeps as the file wrote it. An integer of an option is exact in the
+text (a seed may be above 2**53, as `9007199254740993`): an editor that
+parses it as JavaScript does, into a double, sends back another number
+(`9007199254740992`), which the merge writes as given. An editor keeps an
+option it does not change as the text it was given, or reads integers as
+`BigInt`.
 
 ### The start line and the logs
 
@@ -2343,7 +2631,7 @@ CI unless the row says otherwise.
 | --- | --- | --- | --- |
 | 1 | The common surface and the local transport on the fake engine: `core.agent`'s checks, `options`, and the default of `timeout_ms`; `_generation_runtime.py` (the template, the seeds, the option schema, dispatch); `_model_host.py` (the protocol, the pool, the fake engine and its PNG and GIF); `_model_host_client.py` (start, requests, cancel, interrupt, host death, run counting, the bounds on every wait); reading `[hosts.*]` and `[models.*]`; the branches in `_step_agent`; the start line | refusals; template rules; seeds by instance path, fire count, attempt and port; two agents and one load; a cancel within one fake step; a killed host gives the firing's tokens back and the next run starts it again; validator retries with a new seed; journal replay starts no host; the last run's end ends the host; an interrupt cancels the run's generations and no other run's, in a control body too; a host being closed is not handed out; a PNG, JPEG and WebP through the staging reach the host by their own paths; a host whose wfpy is killed while a fork holds its stdin ends, also before it read its parent; every wait bounded; many runs leave no descriptor or thread | the diffusers engine |
 | 2 | The diffusers image engine (text to image, image to image, inpainting), with its dtype, offloads, VAE tiling, threads and memory budget; the download rule, a download in a process of the host's and its bound; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks; `tests/manual/check_real_model.py` | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; the engine's own logic against stub pipelines (`tests/model_host_stubs`: a small `diffusers`, `torch` and hub on the host's path, which the script's `--drift` holds to the real libraries); a Ctrl-C, a limit, a killed host and a killed wfpy during a download, and a plain run's Ctrl-C, whose host ends the download before it exits; a pipeline that raised released, and the memory given back; a refusal before the first step that keeps the model, and a generation whose model another's error released, loaded again; each model's memory figures; a reference's orientation, depth and the modes refused; a size that is not a multiple of the pipeline's factor, and a strength that leaves no step; a download its host stopped when the host died; which file may allow a download; what `list --check` says and its status; `test_dependency_docs.py` | the export |
-| 3 | The export and rewrite of `options`, rewrite's normalization at any depth, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the sidecar feature's content; `test_static_plan.py` | nothing |
+| 3 | The export and rewrite of `options`, rewrite's normalization at any depth, the check of every edit of an `@agent` class, the `agent` annotation of the static documents, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the three documents on the forms the examples never use, and the classes they say `unread`; each edit of a table of class forms against a real import of the edited file; the sidecar feature's content, each field and bound held by a run on the fake engine; `test_static_plan.py` | the `agentTransports` entry of `http-media`, and video's `status` |
 | 4 | `http-media` for images: the dialects, generations and edits, retries, fetching a URL, the usage | a loopback `http.server` stub per dialect; the retry and no-retry codes; the key withheld from another origin; a format mismatch. Needs `httpx`: runs in CI's `test-agent` job | video |
 | 5 | Local video: the video branch of the diffusers engine, MP4 and GIF writing, the `video` extra (the offloads and the VAE's tiling act from pull request 2); the size check's factor (`_size_factor`) read from a video pipeline, which names it `vae_scale_factor_spatial` and its processor `video_processor`, and whose transformer can give `patch_size` as a tuple (Wan's is (1, 2, 2)): read against diffusers 0.43.0, the factor that pull request 2 computes would come out 1 for Wan and 2 for HunyuanVideo (whose `patch_size` is the int 2), where both need 16 (the spatial factor of 8 times the spatial patch of 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
 | 6 (droppable) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
@@ -2397,6 +2685,8 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
 | A second Ctrl-C while an interrupted generation's outputs are removed can leave one of them on disk | removing the outputs with the interrupt held off |
 | A run left in a daemon thread at the interpreter's exit waits for its generation in flight to end | a public hook that runs before the interpreter joins the executors' threads |
 | A wfpy killed outright in the middle of a file's write can leave the part written | writing under another name and renaming, with the format given to the image library |
+| The static documents withhold what the source does not say without running the file: a value given by a name, a class defined under an `if` or in the workflow function, bound again, changed after it is made, or a decorator that is not wfpy's (`unread`); a class changed from another module is not seen | nothing: a document of a file that does not import cannot run it |
+| An edit of an `@agent` class is checked only where the source says what the decorator would be given: otherwise it is written with a warning, and the decorator decides at the import | reading more forms in `_agent_source.check_agent_class`, each held by a row of `tests/test_agent_edit_check.py` |
 
 ## What is still open
 

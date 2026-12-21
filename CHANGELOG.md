@@ -301,6 +301,94 @@ and Claude Code a turn as well.
     written (`guidance_rescale`, `clip_skip`). A name the call does not
     declare is refused with `bad-options` before any step; one wfpy sets
     itself, or a value that is not JSON, when the class is made.
+- Generation agents, the third part: what the graph exports say of a
+  generation agent, the rewrite of its `options`, and the sidecar's feature
+  `agentTransports`.
+  - The runtime's graph (`wfpy plan --format graph`) gives a generation
+    agent's `meta.agent` its `transport`, the `kind` of what it makes
+    (`image` or `video`), its `options`, the `timeoutMs` in force and
+    `timeoutFrom` (`decorator` or `kind`), and in `expressions` the text of
+    each field the file writes as a name, a call or another expression,
+    which an edit would replace, read from the class the decorator was
+    applied to. Its `definitionAnnotations` gain an `options` argument
+    whose value is JSON. An agent on another transport is exported as
+    before.
+  - The sidecar's static export (`exportWorkflowGraph`) gives every agent
+    node `metadata.agent`, read from the source without running it, and
+    the document of a file that does not import (`plan --best-effort`)
+    gives it as `meta.agent`: the runtime's keys and values where the
+    source writes a value that can be read, and a field written as an
+    expression only in `expressions`. Only a decorator bound to wfpy's
+    `agent` is read (`from wfpy import agent as ag` included), on a class
+    known to be the one a run has under its name; a decorator that is not
+    wfpy's, a class defined under an `if` or inside the workflow function,
+    bound again, or changed after it is made, and a decorator that a
+    syntax error cuts, give `unread` with the reason. Both give the `agent`
+    annotation, so that an editor draws an agent's card for a file that
+    does not import: each argument as the runtime's annotation says it, or
+    not at all. For a class the check makes it is the runtime's annotation
+    of it; otherwise it holds only the arguments copied from one keyword
+    (the prompt, the model, the transport and the options as JSON among
+    them).
+    `tests/test_static_plan.py` holds `meta.agent` and the annotation to
+    the runtime's on every example.
+  - The rewrite writes `options` as a Python literal that the decorator
+    reads back to the same value. An edit gives JSON, or a Python literal
+    of JSON values; a number JSON cannot carry (`NaN`, `Infinity`,
+    `1e400`) and a value that is not JSON are refused, naming the place in
+    the value. A dict display in the file is merged in place: an entry the
+    edit does not change is kept as written, with its comments, and a
+    number equal to the file's (`7` for `7.0`, as an editor written in
+    JavaScript sends it) is the file's. Options the file computes (a name,
+    a `dict(...)` call, a `**` spread, a value computed at import), and new
+    options beside a `**` spread in the decorator's call, are refused with
+    a message that says to edit them in the file. An integer is written
+    exactly, a seed above 2**53 included.
+  - Every edit of an `@agent` class (a field, the options, a port, a
+    parameter) is checked by applying wfpy's decorator to a class made of
+    what the source writes. An edit of the decorator's arguments is refused
+    with the decorator's own message when the decorator took the class
+    before and refuses it after. Any other edit (a port renamed, deleted,
+    added, reordered or retyped, a parameter, another decorator, a new
+    class) is written, and the reply says the decorator's message as a
+    warning, since the repair may be the next edit. A subclass in the same
+    file of a class the edit changed, by its name or a top-level alias of
+    it, is checked with it, made with its base. A
+    class it refused before as after is written, with the refusal as a
+    warning, and so is one whose source does not say what the decorator
+    would be given (a value given by a call, a base with a method, a port's
+    type that is not read), with a warning that says why it is not checked:
+    the decorator decides when the file is imported. An edit that writes
+    what the running Python does not read (a later Python's syntax, an
+    integer of more than 4,300 digits) is refused.
+  - A port renamed on a generation agent takes its `roles` key and the
+    `{in.Name}`/`{out.Name}` placeholders of the `prompt` and the
+    `negative_prompt` with it, where the file writes them as literals; a
+    port deleted takes its `roles` entry with it. Both do the same in the
+    decorator of a subclass in the same file that has the port as its own
+    by the method resolution order the file shows (`class Gen2(Gen)`,
+    `Base = Gen` and `class Gen2(Base)`, `class Ports(Gen.Ports)`), and
+    leave alone one whose `Ports` is another class's. A subclass that may
+    have the port by a reading the rewrite does not make (a base the file
+    does not define before the class, an alias under a condition, a
+    `Ports` assigned), or one in a file the IDE names, refuses the edit
+    where it names the port; a new name that a subclass has as a port is
+    refused. A port is not renamed to a name a port below it reads
+    (`Port`, `File`), nor added or retyped to a type that reads a port
+    above it (`Port[File]` below a port named `File`).
+  - The sidecar's feature `agentTransports` is not a flag. It gives, per
+    transport, whether it is a generation transport and whether it is
+    available or reserved (`http-media`, with the decorator's refusal);
+    for `local`, the field it requires (`model`), every field of an agent
+    as used, forced, ignored (a run does not act on it) or refused, the
+    spellings of a refused field's default that are taken, the values of a
+    field it takes that are refused, what the prompt is with a template and
+    without one, the extensions, the default limit and the status of each
+    kind (video is `notBuilt`: no engine of this version makes one from a
+    model), and the option schema (type, kinds, bounds, notes, the names
+    `sampler` takes and the arguments `extra` may not set); and every name
+    `transport=` takes. Whether a model's engine is installed is not in it:
+    that is the host's to say.
 
 ### Changed
 - A `File` input that is not text reaches an agent by its path, and is no
@@ -745,6 +833,17 @@ and Claude Code a turn as well.
     its own order, where it had the order of the first, or failed.
   The limits of the lines a port is given, and of what the sidecar draws,
   are in the pull request.
+- The rewrite turned `true`, `false` and `null` into Python only at the top
+  level of a value given to a decorator's keyword: a boolean or `null`
+  inside a dict or a list (`mockOutputs`, `lspServers`, `outputValidators`)
+  was written as JSON, which Python does not read. They are turned at any
+  depth, in the keys and values of a dict display and the items of a list,
+  tuple or set display. A name in a call, an attribute or a subscript is
+  the file's own and is left as written, and so is a camelCase key inside
+  a value.
+- A merge of an MCP server that the file configures copied the comment
+  above its last entry above each new entry, and moved the comment on the
+  last entry's line to the new last one. Each comment stays where it is.
 
 ### Documentation
 - A Codex session is opened in its own CLI with `codex resume <id>` (a

@@ -17,6 +17,7 @@ from typing import Any
 import libcst as cst
 
 from wfpy._drawable_source import mark_faults
+from wfpy._generation_runtime import agent_transports
 from wfpy._project_index import port_uses, type_parameters
 from wfpy._python_environment import python_environment
 from wfpy._source_bytes import SourceError, lenient_text, non_utf8_writes
@@ -172,7 +173,7 @@ SUPPORTED_OPS = sorted(
 # Declared feature flags (see contract v2). wfpy is the source-truth reference for edits and
 # owns control-flow ops. Stable graph ids + a checkConnection preflight are available; per
 # element source locations remain a follow-up.
-FEATURES = {
+FEATURES: dict[str, Any] = {
     "sourceTruthEdits": True,
     "stableIds": True,
     "sourceLocations": True,
@@ -200,6 +201,13 @@ FEATURES = {
     # `listTypeTemplates {kind}` lists the templates a class can be made from,
     # and createTaskType takes `template: <id>` (`wfpy.type_templates`).
     "typeTemplates": True,
+    # Not a flag: the transports an @agent takes and what each takes (its
+    # fields used, ignored and refused, a generation agent's options and
+    # kinds), so that an editor draws the form of the node's transport and
+    # never offers what the decorator refuses. A reader that only asks for
+    # flags (`features[name] === true`) reads it as no flag.
+    # `_generation_runtime.agent_transports` says what each part is.
+    "agentTransports": agent_transports(),
 }
 
 SIDECAR_CONTRACTS = {
@@ -425,7 +433,7 @@ def _unparsed_graph(
     workflow = args.get("workflow")
     try:
         module, source_text, faults = load_drawable_module(file_path)
-        graph = _export_graph(RewriteEngine(file_path, module, source_text), args)
+        graph = _export_graph(RewriteEngine(file_path, module, source_text, faults), args)
     except (cst.ParserSyntaxError, RewriteError, OSError):
         return unparsed_file_graph(
             file_path, str(workflow) if workflow else "", faults=faults, refused=exc
@@ -762,7 +770,16 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             file=file_path,
             revision=_normalize_revision(engine.revision),
             message="ok",
-            diagnostic={"warnings": export_warnings} if export_warnings else None,
+            # What the op says beside its edit: an @agent class it did not
+            # check, one the decorator refuses as the edit leaves it, which
+            # only an edit of the decorator's own arguments is refused for
+            # (`RewriteEngine._check_agent_edits`), and what the export of a
+            # created class says.
+            diagnostic=(
+                {"warnings": [*engine.warnings, *export_warnings]}
+                if engine.warnings or export_warnings
+                else None
+            ),
             changedFiles=changed,
         )
     except cst.ParserSyntaxError as exc:

@@ -812,6 +812,46 @@ def test_the_static_document_of_an_example_is_the_runtime_s(example: Path) -> No
                 assert drawn["meta"].get("referencedSource") == real["meta"].get(
                     "referencedSource"
                 ), drawn["id"]
+                _same_agent(drawn["meta"].get("agent"), real["meta"].get("agent"), drawn["id"])
+                _same_annotation(drawn["meta"], real["meta"], drawn["id"])
+
+
+def _same_agent(read: dict[str, Any] | None, real: dict[str, Any] | None, where: str) -> None:
+    """What the static document says of an agent (`meta.agent`) is the
+    runtime's, where the source writes it so that it can be read; what it
+    cannot read it names under `expressions` instead (`_agent_source`)."""
+    assert (read is None) is (real is None), where
+    if read is None or real is None:
+        return
+    unread = read.get("expressions", {})
+    for key, value in read.items():
+        if key != "expressions":
+            assert real[key] == value, (where, key)
+    for key in real:
+        if key != "expressions":
+            assert key in read or key in unread, (where, key)
+
+
+def _same_annotation(read: dict[str, Any], real: dict[str, Any], where: str) -> None:
+    """The ``agent`` annotation the static document gives an agent says
+    what the runtime's says, argument by argument, or leaves the argument
+    out (`_agent_source.static_annotation`): all of it for a class the check
+    makes (the runtime's export always gives ``usePrompt``), and otherwise
+    only the arguments copied from one keyword."""
+    from wfpy._agent_source import _COPIED
+
+    if read.get("agent") is None:
+        return
+    (annotation,) = read["definitionAnnotations"]
+    (at_run,) = [a for a in real["definitionAnnotations"] if a["name"] == "agent"]
+    said = {a["name"]: a["value"] for a in annotation.get("arguments", [])}
+    real_said = {a["name"]: a["value"] for a in at_run.get("arguments", [])}
+    if "usePrompt" in said:
+        assert annotation == at_run, where
+        return
+    assert set(said) <= set(_COPIED), where
+    for name, value in said.items():
+        assert real_said[name] == value, (where, name)
 
 
 _W = "from wfpy import workflow\n\n\n@workflow\ndef helper():\n    pass\n\n\n"

@@ -150,7 +150,9 @@ def class_decorators(cls: type) -> dict[str, dict[str, Any]] | None:
     return found
 
 
-def _class_decorators(cls: type) -> dict[str, dict[str, Any]] | None:
+def class_definition(cls: type) -> tuple[str, ast.ClassDef] | None:
+    """The text of ``cls``'s file and its ``class`` statement in it; None
+    when the source cannot be found or read."""
     try:
         file = inspect.getsourcefile(cls)
         line = inspect.getsourcelines(cls)[1]
@@ -173,6 +175,39 @@ def _class_decorators(cls: type) -> dict[str, dict[str, Any]] | None:
     )
     if node is None:
         return None
+    return text, node
+
+
+def class_at(site: tuple[str, int], name: str) -> tuple[str, ast.Module, ast.ClassDef] | None:
+    """The text and tree of the file ``site`` names, and the ``class name``
+    statement whose decorators and body hold the line ``site`` names: the
+    one a decorator was applied at (``core.agent`` records the place). None
+    when the file cannot be read, or no such statement holds the line."""
+    file, line = site
+    found = parsed(file)
+    if found is None:
+        return None
+    text, tree = found
+    holding = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        and node.name == name
+        and min([node.lineno, *(d.lineno for d in node.decorator_list)])
+        <= line
+        <= (node.end_lineno or node.lineno)
+    ]
+    if not holding:
+        return None
+    # A class of the name inside another holds the line too: the innermost.
+    return text, tree, max(holding, key=lambda node: node.lineno)
+
+
+def _class_decorators(cls: type) -> dict[str, dict[str, Any]] | None:
+    found = class_definition(cls)
+    if found is None:
+        return None
+    text, node = found
     decorators: dict[str, dict[str, Any]] = {}
     for decorator in node.decorator_list:
         call = decorator if isinstance(decorator, ast.Call) else None

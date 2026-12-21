@@ -156,12 +156,228 @@ _REFUSED_ON_LOCAL = ("provider", "endpoint")
 #: ``native`` says the model runs tools, and a value that is no mode would
 #: fail a conversing agent's run.
 _CLI_TOOLS_DEFAULT = ("wfpy-none", "none", "disabled", "off")
+#: An .mp4 file's frames are a multiple of this each way (the writer's
+#: macro block): a size that is not is refused rather than scaled up.
+_MP4_MULTIPLE = 16
+#: The fields a generation agent acts on, and those it ignores: each acts
+#: only through a history, a skill or an LSP, which a model has none of.
+#: With `_REFUSED`, ``cli_tools_mode`` (refused unless it is its default,
+#: `_CLI_TOOLS_DEFAULT`), `_REFUSED_ON_LOCAL` and ``stateful`` (forced to
+#: False) they are every field of ``AgentSpec``, which the sidecar tells an
+#: editor (`agent_transports`) and `tests/test_agent_transports_feature.py`
+#: holds to the decorator and to runs.
+_USED = (
+    "prompt",
+    "use_prompt",
+    "model",
+    "timeout_ms",
+    "fireable_without_input",
+    "output_validators",
+    "transport",
+    "options",
+)
+_IGNORED = (
+    "use_skill",
+    "use_skill_hooks",
+    "context_budget",
+    "truncation_strategy",
+    "lsp_language_id",
+    "lsp_severity_threshold",
+    "lsp_max_repair_attempts",
+)
+_FORCED = {"stateful": False}
 
 
 def generation_transport(transport: Any) -> str | None:
     """The generation transport ``transport`` names, or None for any other."""
     name = str(transport or "").strip().lower()
     return name if name in GENERATION_TRANSPORTS else None
+
+
+# ── What an editor is told ────────────────────────────────────────────────
+
+#: The version of `agent_transports`'s content: a change of its shape (not
+#: of its values) is a new version.
+AGENT_TRANSPORTS_VERSION = 1
+
+#: What each option is beside its type, range and kind: ``negative_prompt``
+#: is a template, as the prompt is; ``strength`` needs an image input with
+#: the role ``reference`` (`_check_inputs`, `_check_template`).
+_OPTION_NOTES: dict[str, dict[str, Any]] = {
+    "negative_prompt": {"template": True},
+    "strength": {"needsRole": "reference"},
+}
+#: The roles an image input can have in this version: ``control`` is a name
+#: only (it needs a ControlNet), and ``mask`` needs a ``reference``.
+_BUILT_ROLES = ("reference", "mask")
+
+
+def _export_name(field: str) -> str:
+    """The name the graph export gives a field of ``AgentSpec``, which is
+    the name an editor knows it by (``variant`` is ``reasoningEffort``)."""
+    from wfpy.core import _camel_name
+
+    return "reasoningEffort" if field == "variant" else _camel_name(field)
+
+
+def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
+    schema: dict[str, dict[str, Any]] = {}
+    for key, rule in OPTIONS.items():
+        if transport not in rule.transports:
+            continue
+        entry: dict[str, Any] = {"type": rule.kind, "kinds": list(rule.media)}
+        if rule.kind == "sampler":
+            # A name of wfpy's table: a string, one of the names it holds.
+            entry["type"] = "str"
+            entry["values"] = list(SAMPLERS)
+        if key == "extra" and transport == LOCAL_TRANSPORT:
+            # The arguments of the pipeline's call the transport sets itself,
+            # which the decorator refuses (`_check_extra`).
+            entry["refusedKeys"] = list(OWNED_ARGUMENTS)
+        if rule.low is not None:
+            entry["min"] = rule.low
+        if rule.high is not None:
+            entry["max"] = rule.high
+        if rule.kind == "size":
+            entry["maxSide"] = MAX_SIDE
+            entry["multipleOf"] = {".mp4": _MP4_MULTIPLE}
+        if rule.kind == "roles":
+            entry["roles"] = list(_BUILT_ROLES)
+            entry["needs"] = {"mask": "reference"}
+        entry.update(_OPTION_NOTES.get(key, {}))
+        schema[key] = entry
+    return schema
+
+
+#: What of each kind an engine of this version makes from a real model:
+#: ``available``, or ``notBuilt`` with what a run says. The decorator takes a
+#: class of either kind; the diffusers engine makes images, and refuses a
+#: video when it loads the model (`_model_host.DiffusersEngine.load`).
+_KIND_STATUS: dict[str, dict[str, str]] = {
+    "image": {"status": "available"},
+    "video": {
+        "status": "notBuilt",
+        "note": (
+            "the class is taken, and the fake engine writes a .gif of placeholder frames, but "
+            "no engine of this version makes a video from a model: the diffusers engine "
+            "refuses one when it loads the model (unsupported-pipeline)"
+        ),
+    },
+}
+
+
+def agent_transports() -> dict[str, Any]:
+    """The transports an ``@agent`` takes and what each takes, for an editor
+    to draw an agent's form without knowing wfpy's code: the sidecar's
+    feature ``agentTransports`` (`sidecar.FEATURES`).
+
+    - ``transports``: each transport by its canonical name. ``generation``
+      says whether it runs a generation model, whose form is the one below;
+      ``status`` is ``available`` or ``reserved``: a reserved transport is
+      refused by the decorator (``refusal`` is its message), so an editor
+      does not offer it. ``fields.refused`` is, on every transport, what an
+      editor must not write: a conversing transport says only that it
+      refuses ``options``, for its other fields are those an editor knows
+      today.
+    - for ``local``: ``required`` (``model``, without which the class is
+      refused); ``fields``, every field of the agent by the name the graph
+      export gives it, as ``used``, ``forced`` (to the value given: the
+      decorator sets it, whatever the file writes), ``ignored`` (a run does
+      not act on it, whatever value the class takes; a camelCase
+      ``contextBudget`` or ``lspMaxRepairAttempts`` that is not an integer
+      is refused by the decorator's conversion, on every agent) or
+      ``refused`` (refused when the class is made if given a value other
+      than its default); ``defaultValues``, the spellings of a refused
+      field's default that are taken, in any case (``cliToolsMode``
+      ``"none"`` is ``"wfpy-none"``); ``refusedValues``, the values of a used
+      field that are refused; ``prompt``: the prompt is a template of the
+      text inputs (``template``), and with no template (a prompt that is
+      empty or spaces, or ``usePrompt`` false) the prompt is the text inputs,
+      in the order of the ports, separated by commas (``withoutTemplate``:
+      ``textInputs``), which an agent with no text input does not have: it
+      is refused when the class is made (``refusedWithoutTemplate``:
+      ``noTextInput``); ``kinds``, what the output ports' extensions make
+      the agent (image or video), the limit each has when ``timeoutMs`` is
+      not given, and its ``status``: ``available``, or ``notBuilt`` when no
+      engine of this version makes that kind from a model (``note`` says
+      what a run does), which an editor does not offer; ``options``, each
+      key it takes with its ``type`` (``int``, ``number``, ``str``,
+      ``size`` as ``"WIDTHxHEIGHT"``, ``roles``, ``table``), the ``kinds``
+      it is for, and its bounds and notes: ``values``, the only strings a
+      ``str`` takes (``sampler``: the names of wfpy's table), and
+      ``refusedKeys``, the keys a ``table`` refuses (``extra``: the
+      arguments of the pipeline's call the transport sets itself). A bound is what the decorator
+      takes; an engine may refuse a value within it that its model or the
+      machine cannot make, and the run says so.
+    - ``aliases``: every name ``transport=`` takes, to its canonical name.
+
+    An option's integer is exact (a seed may be above 2**53): an editor
+    that reads JSON numbers as doubles, as JavaScript does, keeps such a
+    value as the text it was given, or writes another seed back.
+
+    Whether a model's engine is installed is not here: it is the host's to
+    say (``wfpy models list --check``), on the machine that runs it."""
+    from wfpy._agent_cli_runtime import TRANSPORT_ALIASES
+
+    transports: dict[str, dict[str, Any]] = {}
+    for name in dict.fromkeys(TRANSPORT_ALIASES.values()):
+        if name in GENERATION_TRANSPORTS:
+            continue
+        transports[name] = {
+            "generation": False,
+            "status": "available",
+            "fields": {"refused": ["options"]},
+        }
+    for name in GENERATION_TRANSPORTS:
+        where = f"transport={name!r}"
+        if name in _NOT_BUILT:
+            transports[name] = {
+                "generation": True,
+                "status": "reserved",
+                "refusal": str(not_built(where)),
+            }
+            continue
+        refused = (
+            list(_REFUSED)
+            + ["cli_tools_mode"]
+            + (list(_REFUSED_ON_LOCAL) if name == LOCAL_TRANSPORT else [])
+        )
+        transports[name] = {
+            "generation": True,
+            "status": "available",
+            "required": ["model"],
+            "fields": {
+                "used": [_export_name(f) for f in _USED],
+                "forced": {_export_name(f): v for f, v in _FORCED.items()},
+                "ignored": [_export_name(f) for f in _IGNORED],
+                "refused": [_export_name(f) for f in refused],
+            },
+            "defaultValues": {_export_name("cli_tools_mode"): list(_CLI_TOOLS_DEFAULT)},
+            "refusedValues": {_export_name("output_validators"): {"kind": ["lsp"]}},
+            "prompt": {
+                "template": True,
+                "withoutTemplate": "textInputs",
+                "refusedWithoutTemplate": "noTextInput",
+            },
+            "kinds": {
+                "image": {
+                    "extensions": list(IMAGE_EXTS),
+                    "timeoutMs": DEFAULT_TIMEOUT_MS["image"],
+                    **_KIND_STATUS["image"],
+                },
+                "video": {
+                    "extensions": list(VIDEO_EXTS),
+                    "timeoutMs": DEFAULT_TIMEOUT_MS["video"],
+                    **_KIND_STATUS["video"],
+                },
+            },
+            "options": _option_schema(name),
+        }
+    return {
+        "version": AGENT_TRANSPORTS_VERSION,
+        "transports": transports,
+        "aliases": dict(TRANSPORT_ALIASES),
+    }
 
 
 # ── The class ─────────────────────────────────────────────────────────────
@@ -263,7 +479,7 @@ def check_agent_class(
     assert transport is not None
     where = f"{class_name}: transport={transport!r}"
     if transport in _NOT_BUILT:
-        raise TypeError(f"{where} is reserved for a later version of wfpy and runs nothing yet")
+        raise not_built(where)
 
     refused = [
         f"{spelled.get(name, name)}=" for name in _REFUSED if _given(getattr(spec, name, None))
@@ -286,18 +502,35 @@ def check_agent_class(
 
     medium = output_medium(meta.output_ports)
     if medium is None:
-        exts = ", ".join(IMAGE_EXTS)
-        vexts = ", ".join(VIDEO_EXTS)
-        raise TypeError(
-            f"{where}: every output port must be a File port with an image extension "
-            f"({exts}), or every one a File port with a video extension ({vexts})"
-        )
+        raise no_medium(where)
 
     options = spec.options or {}
     _check_options(where, transport, medium, options, meta)
     _check_inputs(where, options, meta)
     _check_template(where, spec, options, meta)
     _check_a_prompt_is_given(where, spec, options, meta, spelled)
+
+
+def not_built(where: str) -> TypeError:
+    """The refusal of a transport that is reserved (`_NOT_BUILT`)."""
+    return TypeError(f"{where} is reserved for a later version of wfpy and runs nothing yet")
+
+
+def no_medium(where: str) -> TypeError:
+    """The refusal of a class whose outputs say no one kind."""
+    return TypeError(
+        f"{where}: every output port must be a File port with an image extension "
+        f"({', '.join(IMAGE_EXTS)}), or every one a File port with a video extension "
+        f"({', '.join(VIDEO_EXTS)})"
+    )
+
+
+def options_on_another_transport(class_name: str, transport: Any) -> TypeError:
+    """The refusal of ``options=`` on an agent that is no generation agent."""
+    return TypeError(
+        f"{class_name}: options= is for a generation agent "
+        f"(transport={GENERATION_TRANSPORTS[0]!r}); transport={transport!r} takes none"
+    )
 
 
 def _given(value: Any) -> bool:
@@ -330,9 +563,9 @@ def _check_options(where: str, transport: str, medium: str, options: Any, meta: 
     size = _parse_size(options["size"]) if "size" in options else None
     if size and any(_ext(pd) == ".mp4" for pd in meta.output_ports.values()):
         width, height = size
-        if width % 16 or height % 16:
+        if width % _MP4_MULTIPLE or height % _MP4_MULTIPLE:
             raise TypeError(
-                f"{where}: an .mp4 file's size must be a multiple of 16 each way, not "
+                f"{where}: an .mp4 file's size must be a multiple of {_MP4_MULTIPLE} each way, not "
                 f"{options['size']!r} "
                 "(the writer would scale it up)"
             )

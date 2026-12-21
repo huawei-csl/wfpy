@@ -1,0 +1,331 @@
+"""The sidecar's `agentTransports`: what an editor is told of each transport.
+
+The feature (`sidecar.FEATURES["agentTransports"]`, built by
+`_generation_runtime.agent_transports`) lets an editor draw an agent's form
+from the node's transport without knowing wfpy's code, and never offer what
+the decorator refuses. These tests hold every part of it to the decorator:
+a field said to be refused is refused when given, one said to be ignored is
+accepted, an option said to be taken is taken with a value of its type and
+range, and one the transport does not list is refused. What a run does with
+what the feature says (a field used, ignored or forced, an option at a
+bound, a kind available or not built) is held by runs, in
+`tests/test_generation_agents.py` (the fake engine) and
+`tests/test_generation_diffusers.py` (the diffusers engine on its
+stand-ins).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from wfpy import File, Port, agent
+from wfpy import _generation_runtime as gen
+from wfpy._agent_cli_runtime import TRANSPORT_ALIASES, _normalize_cli_tools_mode
+from wfpy.core import AgentSpec
+from wfpy.sidecar import FEATURES, _handle_request
+
+FEATURE = gen.agent_transports()
+LOCAL = FEATURE["transports"]["local"]
+
+
+def _class(
+    transport: str = "local",
+    ext: str = ".png",
+    images: tuple[str, ...] = (),
+    prompt: str = "{in.Subject}",
+    **kwargs: Any,
+) -> Any:
+    """An agent class with a text input, an image input for each of
+    `images`, and one output of extension `ext`."""
+    ports: dict[str, Any] = {"Subject": Port[str](direction="in")}
+    for name in images:
+        ports[name] = Port[File](direction="in", ext=".png")
+    ports["Image"] = Port[File](direction="out", ext=ext)
+    klass = type("Gen", (), {"Ports": type("Ports", (), ports)})
+    if transport in gen.GENERATION_TRANSPORTS:
+        kwargs.setdefault("model", "fake")
+    return agent(prompt=prompt, transport=transport, **kwargs)(klass)
+
+
+def _snake(name: str) -> str:
+    """A field of `AgentSpec` from the name the export gives it."""
+    if name == "reasoningEffort":
+        return "variant"
+    return "".join(f"_{c.lower()}" if c.isupper() else c for c in name)
+
+
+def test_the_sidecar_reports_the_feature_beside_its_flags() -> None:
+    assert FEATURES["agentTransports"] == FEATURE
+    assert json.loads(json.dumps(FEATURE)) == FEATURE
+    response = _handle_request({"op": "getCapabilities"})
+    assert response.diagnostic["features"]["agentTransports"] == FEATURE
+    # Every other feature is still a flag: a reader of flags reads this one as none.
+    assert all(
+        value is True or value is False
+        for key, value in FEATURES.items()
+        if key != "agentTransports"
+    )
+
+
+def test_every_transport_the_decorator_takes_is_listed_with_its_spellings() -> None:
+    assert FEATURE["aliases"] == TRANSPORT_ALIASES
+    assert set(FEATURE["transports"]) == set(TRANSPORT_ALIASES.values())
+    for name, said in FEATURE["transports"].items():
+        assert said["generation"] is (name in gen.GENERATION_TRANSPORTS), name
+
+
+@pytest.mark.parametrize(
+    "transport", [t for t, said in FEATURE["transports"].items() if not said["generation"]]
+)
+def test_a_conversing_transport_refuses_options(transport: str) -> None:
+    assert FEATURE["transports"][transport]["fields"] == {"refused": ["options"]}
+    with pytest.raises(TypeError, match="options= is for a generation agent"):
+        _class(transport=transport, options={"steps": 2})
+
+
+def test_a_reserved_transport_is_said_reserved_with_the_decorator_s_refusal() -> None:
+    reserved = [t for t, said in FEATURE["transports"].items() if said["status"] == "reserved"]
+    assert reserved == ["http-media"]
+    said = FEATURE["transports"]["http-media"]
+    assert set(said) == {"generation", "status", "refusal"}
+    with pytest.raises(TypeError) as err:
+        _class(transport="http-media")
+    assert str(err.value) == f"Gen: {said['refusal']}"
+
+
+def test_the_fields_of_local_are_every_field_of_an_agent_once() -> None:
+    fields = LOCAL["fields"]
+    named = [*fields["used"], *fields["forced"], *fields["ignored"], *fields["refused"]]
+    assert len(named) == len(set(named))
+    assert sorted(_snake(name) for name in named) == sorted(
+        f.name for f in dataclasses.fields(AgentSpec)
+    )
+    assert LOCAL["required"] == ["model"]
+    with pytest.raises(TypeError, match="needs model="):
+        _class(model="")
+
+
+# A value other than the default, for each field the decorator takes.
+_GIVEN: dict[str, Any] = {
+    "claudeAgent": "reviewer",
+    "useClaudeAgent": True,
+    "skill": "kernel",
+    "askUser": True,
+    "askPermissions": True,
+    "mcpServers": ["files"],
+    "mcpServerConfigs": [{"name": "files", "command": "x"}],
+    "lspServers": [{"command": "clangd"}],
+    "lspCommand": "clangd",
+    "lspArgs": ["--x"],
+    "lspExtraFlags": ["-O2"],
+    "connector": "opencode",
+    "mode": "build",
+    "reasoningEffort": "high",
+    "mockOutputs": {"Image": "x.png"},
+    "provider": "openai",
+    "endpoint": "http://localhost:1",
+    "useSkill": False,
+    "useSkillHooks": True,
+    "contextBudget": 10,
+    "truncationStrategy": "summarize",
+    "lspLanguageId": "python",
+    "lspSeverityThreshold": "warning",
+    "lspMaxRepairAttempts": 5,
+    "cliToolsMode": "native",
+}
+
+
+@pytest.mark.parametrize("field", LOCAL["fields"]["refused"])
+def test_a_field_said_refused_is_refused_when_given(field: str) -> None:
+    with pytest.raises(TypeError) as err:
+        _class(**{field: _GIVEN[field]})
+    assert f"{field}=" in str(err.value)
+
+
+@pytest.mark.parametrize("field", LOCAL["fields"]["ignored"])
+def test_a_field_said_ignored_is_accepted(field: str) -> None:
+    made = _class(**{field: _GIVEN[field]})
+    assert made._wfpy_meta.agent_spec.transport == "local"
+
+
+def test_a_forced_field_takes_its_value() -> None:
+    assert LOCAL["fields"]["forced"] == {"stateful": False}
+    assert _class(stateful=True)._wfpy_meta.agent_spec.stateful is False
+
+
+def test_a_refused_field_is_taken_at_the_spellings_of_its_default_only() -> None:
+    taken = LOCAL["defaultValues"]
+    assert set(taken) == {"cliToolsMode"}
+    # Every spelling a conversing run reads as its default is taken, in any
+    # case and with spaces around it; any other value is refused, those a
+    # conversing run reads as another mode and those it fails on alike.
+    for mode in ("wfpy-none", "none", "disabled", "off"):
+        assert mode in taken["cliToolsMode"]
+        for spelled in (mode, mode.upper(), f" {mode} "):
+            assert _normalize_cli_tools_mode(SimpleNamespace(cli_tools_mode=spelled)) != "native"
+            _class(cliToolsMode=spelled)
+    assert len(taken["cliToolsMode"]) == 4
+    for mode in ("native", "on", "enabled", "garbage", "wfpy_none"):
+        with pytest.raises(TypeError, match="cliToolsMode="):
+            _class(cliToolsMode=mode)
+    # None and "" are the default, unwritten.
+    _class(cliToolsMode=None)
+    _class(cliToolsMode="")
+
+
+def test_the_refused_values_of_a_field_it_takes_are_refused() -> None:
+    refused = LOCAL["refusedValues"]
+    assert refused == {"outputValidators": {"kind": ["lsp"]}}
+    with pytest.raises(TypeError, match="outputValidators of kind 'lsp'"):
+        _class(outputValidators=[{"cmd": "clangd", "kind": "lsp"}])
+    _class(outputValidators=[{"cmd": "true", "args": ["{file}"]}])
+
+
+@pytest.mark.parametrize("kind", ["image", "video"])
+def test_each_kind_has_its_extensions_and_its_limit(kind: str) -> None:
+    said = LOCAL["kinds"][kind]
+    for ext in said["extensions"]:
+        made = _class(ext=ext)
+        assert made._wfpy_meta.agent_spec.timeout_ms == said["timeoutMs"]
+    # Whether an engine of this version makes it: the runs that hold the
+    # status are in tests/test_generation_diffusers.py.
+    assert said["status"] in ("available", "notBuilt")
+    assert ("note" in said) is (said["status"] == "notBuilt")
+
+
+def test_the_prompt_is_said_as_the_decorator_takes_it() -> None:
+    assert LOCAL["prompt"] == {
+        "template": True,
+        "withoutTemplate": "textInputs",
+        "refusedWithoutTemplate": "noTextInput",
+    }
+    for blank in ({"prompt": ""}, {"prompt": "  "}, {"usePrompt": False}):
+        # A text input: taken, the prompt is its text.
+        _class(**{"prompt": "{in.Subject}", **blank})
+        # No text input: refused.
+        with pytest.raises(TypeError, match="the model would be given no prompt"):
+            agent(transport="local", model="fake", **{"prompt": "x", **blank})(
+                type(
+                    "Still",
+                    (),
+                    {
+                        "Ports": type(
+                            "Ports", (), {"Image": Port[File](direction="out", ext=".png")}
+                        )
+                    },
+                )
+            )
+
+
+def _valid(key: str, said: dict[str, Any]) -> Any:
+    """A value of the type and range the feature gives an option."""
+    if "values" in said:
+        return said["values"][0]
+    return {
+        "int": said.get("min", 1),
+        "number": said.get("max", said.get("min", 0.5)),
+        "str": "x",
+        "size": "64x64",
+        "roles": {"Ref": "reference"},
+        "table": {},
+    }[said["type"]]
+
+
+@pytest.mark.parametrize("key", list(LOCAL["options"]))
+def test_an_option_said_taken_is_taken_with_a_value_of_its_type(key: str) -> None:
+    said = LOCAL["options"][key]
+    # A sampler is a string an editor offers from `values`.
+    assert said["type"] == ("str" if key == "sampler" else gen.OPTIONS[key].kind)
+    ext = ".png" if "image" in said["kinds"] else ".gif"
+    images = ("Ref",) if said["type"] == "roles" or said.get("needsRole") else ()
+    options = {key: _valid(key, said)}
+    if said.get("needsRole"):
+        options["roles"] = {"Ref": said["needsRole"]}
+    made = _class(ext=ext, images=images, options=options)
+    assert made._wfpy_meta.agent_spec.options == options
+    if "min" in said:
+        below = said["min"] - 1 if said["type"] == "int" else said["min"] - 0.5
+        with pytest.raises(TypeError, match=f"option '{key}' must be at least"):
+            _class(ext=ext, images=images, options={**options, key: below})
+    if "max" in said:
+        with pytest.raises(TypeError, match=f"option '{key}' must be at most"):
+            _class(ext=ext, images=images, options={**options, key: said["max"] + 1})
+    elif said["type"] in ("int", "number"):
+        # No bound said is no bound: a large value is taken.
+        _class(ext=ext, images=images, options={**options, key: 10**6})
+
+
+def test_a_sampler_is_one_of_the_names_said() -> None:
+    """The names an editor offers are the names the decorator takes, and
+    no other name is taken."""
+    said = LOCAL["options"]["sampler"]
+    assert said["values"] == list(gen.SAMPLERS)
+    for name in said["values"]:
+        _class(options={"sampler": name})
+    for other in ("Euler", "dpm++", "", "karras"):
+        with pytest.raises(TypeError, match="option 'sampler' must be one of"):
+            _class(options={"sampler": other})
+
+
+def test_extra_on_local_refuses_the_keys_said() -> None:
+    """``extra`` on ``local`` is a table whose keys the transport sets
+    itself are refused, each by the decorator; another key is taken."""
+    said = LOCAL["options"]["extra"]
+    assert said["type"] == "table"
+    assert said["refusedKeys"] == list(gen.OWNED_ARGUMENTS)
+    for key in said["refusedKeys"]:
+        with pytest.raises(TypeError, match=f"options\\['extra'\\]\\['{key}'\\] is an argument"):
+            _class(options={"extra": {key: 1}})
+    _class(options={"extra": {"clip_skip": 2, "guidance_rescale": 0.7}})
+
+
+def test_an_option_for_video_only_is_said_so() -> None:
+    video_only = sorted(k for k, said in LOCAL["options"].items() if said["kinds"] == ["video"])
+    assert video_only == ["fps", "frames"]
+    with pytest.raises(TypeError, match="is for a video agent"):
+        _class(options={"frames": 8})
+
+
+@pytest.mark.parametrize("key", sorted(set(gen.OPTIONS) - set(LOCAL["options"])))
+def test_an_option_local_does_not_list_is_refused(key: str) -> None:
+    with pytest.raises(TypeError, match=f"no option '{key}'"):
+        _class(options={key: "x"})
+
+
+def test_a_size_is_bounded_and_an_mp4_s_a_multiple() -> None:
+    said = LOCAL["options"]["size"]
+    _class(options={"size": f"{said['maxSide']}x8"})
+    with pytest.raises(TypeError, match="at most"):
+        _class(options={"size": f"{said['maxSide'] + 1}x8"})
+    multiple = said["multipleOf"][".mp4"]
+    _class(ext=".mp4", options={"size": f"{multiple * 4}x{multiple * 2}"})
+    with pytest.raises(TypeError, match=f"multiple of {multiple}"):
+        _class(ext=".mp4", options={"size": f"{multiple * 4 + 1}x{multiple * 2}"})
+
+
+def test_the_roles_offered_are_those_a_run_takes() -> None:
+    said = LOCAL["options"]["roles"]
+    assert said["roles"] == ["reference", "mask"]
+    _class(images=("Ref",), options={"roles": {"Ref": "reference"}})
+    _class(images=("Ref", "Mask"), options={"roles": {"Ref": "reference", "Mask": "mask"}})
+    assert said["needs"] == {"mask": "reference"}
+    with pytest.raises(TypeError, match="'mask' needs one with 'reference'"):
+        _class(images=("Mask",), options={"roles": {"Mask": "mask"}})
+    for role in sorted(set(gen.ROLES) - set(said["roles"])):
+        with pytest.raises(TypeError, match=f"the role '{role}'"):
+            _class(images=("Ref", "Other"), options={"roles": {"Ref": "reference", "Other": role}})
+
+
+def test_strength_needs_a_reference_and_negative_prompt_is_a_template() -> None:
+    assert LOCAL["options"]["strength"]["needsRole"] == "reference"
+    with pytest.raises(TypeError, match="option 'strength'"):
+        _class(options={"strength": 0.5})
+    assert LOCAL["options"]["negative_prompt"]["template"] is True
+    _class(options={"negative_prompt": "not {in.Subject}"})
+    with pytest.raises(TypeError, match="negative_prompt"):
+        _class(options={"negative_prompt": "{out.Image}"})

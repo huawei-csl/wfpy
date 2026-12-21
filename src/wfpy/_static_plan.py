@@ -111,7 +111,7 @@ def static_graph_document(
     if workflow_name is None and tree is not None:
         workflow_name = _default_workflow(tree, index, file_path)
     try:
-        engine = RewriteEngine(file_path, module, source_text)
+        engine = RewriteEngine(file_path, module, source_text, faults)
         payload = engine.export_workflow_graph(workflow=workflow_name, include_nested=False)
     except RewriteError:
         return None
@@ -593,6 +593,16 @@ def _document(
         meta: dict[str, Any] = {"taskKind": runtime_kind}
         if runtime_kind in _KIND_FLAGS:
             meta[_KIND_FLAGS[runtime_kind]] = True
+        read = node.get("metadata")
+        if isinstance(read, dict) and isinstance(read.get("agent"), dict):
+            # An agent's prompt and model, and a generation agent's transport,
+            # kind, options and limit, as the runtime's `meta.agent` says them
+            # (`_agent_source.static_agent_meta`), and the `agent` annotation
+            # an editor draws the agent's card from, with what the runtime's
+            # would say of each argument (`_agent_source.static_annotation`).
+            meta["agent"] = read["agent"]
+            if isinstance(read.get("definitionAnnotations"), list):
+                meta["definitionAnnotations"] = read["definitionAnnotations"]
         place = _place(node.get("location"), file_path)
         if place:
             meta["source"] = place

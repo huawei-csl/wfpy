@@ -283,6 +283,12 @@ class TaskMeta:
     tool_spec: ToolSpec | None = None
     agent_spec: AgentSpec | None = None
     annotations: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # Agent-specific, recorded by `agent` as it makes the class: the file and
+    # line of the `class` statement it was applied at, and whether the limit
+    # was given (``decorator``) or is the kind's (``kind``). The graph export
+    # reads them (`_graph_export._generation_agent_meta`).
+    agent_site: tuple[str, int] | None = None
+    agent_timeout_from: str | None = None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1146,9 +1152,14 @@ def agent(
     """
 
     def decorator(klass: type) -> type:
+        # Where the `class` statement is: Python applies a decorator from the
+        # frame that runs the statement. `inspect` finds the first class of
+        # a name in a file before Python 3.13, not the one in force.
+        caller = _sys._getframe(1)
         klass = task(klass)
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         meta.kind = "agent"
+        meta.agent_site = (caller.f_code.co_filename, caller.f_lineno)
 
         # Parse configurations using extracted helpers
         from wfpy._agent_decorator import (
@@ -1235,16 +1246,17 @@ def agent(
             effective_variant = ""
 
         from wfpy._generation_runtime import (
-            GENERATION_TRANSPORTS,
             check_agent_class,
             default_timeout_ms,
             generation_transport,
+            options_on_another_transport,
         )
 
         # Given by neither spelling, the limit is the transport's: unchanged
         # for a conversing agent, longer for a model that makes a video.
         generation = generation_transport(transport)
         timeout = normalized["timeout_ms"]
+        meta.agent_timeout_from = "kind" if timeout is None else "decorator"
         if timeout is None:
             timeout = default_timeout_ms(transport, meta.output_ports)
 
@@ -1314,10 +1326,7 @@ def agent(
             }
             check_agent_class(klass.__name__, meta.agent_spec, meta, spellings)
         elif options is not None:
-            raise TypeError(
-                f"{klass.__name__}: options= is for a generation agent "
-                f"(transport={GENERATION_TRANSPORTS[0]!r}); transport={transport!r} takes none"
-            )
+            raise options_on_another_transport(klass.__name__, transport)
         return klass
 
     if cls is not None:

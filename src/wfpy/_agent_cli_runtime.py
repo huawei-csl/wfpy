@@ -20,32 +20,37 @@ from wfpy._generation_runtime import GENERATION_TRANSPORTS
 from wfpy._generation_runtime import start_summary as _generation_start_summary
 from wfpy.core import AgentSpec
 
+#: Every name ``transport=`` takes, to the transport it is: the canonical
+#: names, and the other spellings of each. The sidecar gives it to an editor
+#: (`_generation_runtime.agent_transports`).
+TRANSPORT_ALIASES: dict[str, str] = {
+    "http": "http",
+    "openai": "http",
+    "openai-http": "http",
+    "opencode": "opencode-acp",
+    "opencode-cli": "opencode-cli",
+    "opencode-acp": "opencode-acp",
+    # The ACP transport is generic: which agent it spawns is the connector
+    # (`wfpy connectors`); opencode-acp is its older name.
+    "acp": "opencode-acp",
+    "claude": "claude-cli",
+    "claude-code": "claude-cli",
+    "claude-cli": "claude-cli",
+    "codex": "codex-cli",
+    "codex-cli": "codex-cli",
+    # Offline: fires the actor and emits port-shaped values without a model.
+    "mock": "mock",
+    "offline": "mock",
+    # A generation model (image, video): `_generation_runtime`.
+    **{name: name for name in GENERATION_TRANSPORTS},
+}
+
 
 def _normalize_agent_transport(spec: AgentSpec) -> str:
     """Normalize and validate the agent transport selection."""
 
     raw = str(spec.transport or "http").strip().lower()
-    aliases = {
-        "http": "http",
-        "openai": "http",
-        "openai-http": "http",
-        "opencode": "opencode-acp",
-        "opencode-cli": "opencode-cli",
-        "opencode-acp": "opencode-acp",
-        # The ACP transport is generic: which agent it spawns is the connector
-        # (`wfpy connectors`); opencode-acp is its older name.
-        "acp": "opencode-acp",
-        "claude": "claude-cli",
-        "claude-code": "claude-cli",
-        "claude-cli": "claude-cli",
-        "codex": "codex-cli",
-        "codex-cli": "codex-cli",
-        # Offline: fires the actor and emits port-shaped values without a model.
-        "mock": "mock",
-        "offline": "mock",
-        # A generation model (image, video): `_generation_runtime`.
-        **{name: name for name in GENERATION_TRANSPORTS},
-    }
+    aliases = TRANSPORT_ALIASES
     normalized = aliases.get(raw)
     if normalized is None:
         raise ValueError(
