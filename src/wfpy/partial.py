@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from wfpy._static_plan import static_graph_document
+from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
 from wfpy.graph import WorkflowGraph
@@ -54,7 +55,7 @@ def build_partial_graph(
     errors: list[PartialError] = [top_error]
 
     try:
-        source = open(file_path, "r", encoding="utf-8").read()
+        source, _unreadable = lenient_text(file_path)
     except Exception as read_exc:  # pragma: no cover - I/O failure
         errors.append(PartialError(message=_format_exc(read_exc), file=file_path))
         graph = WorkflowGraph(name=workflow_name or "workflow")

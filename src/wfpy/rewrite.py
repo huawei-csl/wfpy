@@ -6,11 +6,12 @@ import dataclasses
 import hashlib
 import keyword
 import re
+import secrets
 import sys
 import tempfile
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, NoReturn, Sequence
+from typing import IO, TYPE_CHECKING, Any, Iterable, Iterator, NoReturn, Sequence
 
 import libcst as cst
 import libcst.matchers as m
@@ -22,6 +23,7 @@ from wfpy._drawable_source import (
     mark_faults,
     syntax_fault,
 )
+from wfpy._source_bytes import SourceError, SourceFile, lenient_text, read_source
 from wfpy._source_repair import SourceFault
 from wfpy._source_text import python_literal, writable_between
 from wfpy.types import ResourceNames, port_side_by_name, port_without_direction_notice, resource_names, type_text
@@ -965,8 +967,8 @@ def _external_module_source(module: str) -> Path | None:
 
 def _static_exports(source: Path) -> frozenset[str] | None:
     try:
-        tree = cst.parse_module(source.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, cst.ParserSyntaxError):
+        tree = cst.parse_module(_read_source(source).text)
+    except (OSError, UnreadableSource, cst.ParserSyntaxError):
         return None
     for stmt in _block_statements(tree.body):
         if isinstance(stmt, cst.SimpleStatementLine):
@@ -1179,9 +1181,8 @@ def _augment_graph_ids(nodes: list[dict[str, Any]], edges: list[dict[str, Any]])
 
 
 def _atomic_write_if_unchanged(file_path: str, *, expected_revision: str, text: str) -> None:
-    path = Path(file_path)
-    current_text = path.read_text(encoding="utf-8")
-    current_revision = _source_revision(current_text)
+    current = _read_source(file_path)
+    current_revision = _source_revision(current.text)
     if current_revision != expected_revision:
         raise RewriteError(
             message="source changed during rewrite",
@@ -1193,28 +1194,56 @@ def _atomic_write_if_unchanged(file_path: str, *, expected_revision: str, text: 
             },
         )
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as handle:
-        handle.write(text)
-        temp_name = handle.name
-    Path(temp_name).replace(path)
+    _put_in_place(file_path, _encoded(current, text))
 
 
-def _staged_copy(file_path: str, text: str) -> str:
-    """`text` written to a new file beside `file_path`, to be put in its place."""
+def _staged_copy(file_path: str, data: bytes, prefix: str = "tmp") -> str:
+    """`data` written to a new file beside `file_path`, its name begun by
+    `prefix`, to be put in its place, with the file's mode. Nothing is left
+    when it cannot be."""
     path = Path(file_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as handle:
-        handle.write(text)
+    # The `try` is open before the copy is made, and the name is returned
+    # from inside it: an interrupt in between removes the copy.
+    handle: IO[bytes] | None = None
     try:
-        Path(handle.name).chmod(path.stat().st_mode & 0o7777)  # keep the file's own mode
-    except OSError:
-        pass
-    return handle.name
+        handle = tempfile.NamedTemporaryFile(
+            "wb", prefix=prefix, dir=str(path.parent), delete=False
+        )
+        with handle:
+            handle.write(data)
+        try:
+            Path(handle.name).chmod(path.stat().st_mode & 0o7777)  # keep the file's own mode
+        except OSError:
+            pass  # left 0600, as on main
+        return handle.name
+    except BaseException:
+        if handle is not None:
+            try:
+                Path(handle.name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _put_in_place(file_path: str, data: bytes) -> None:
+    """`data` in place of `file_path` (`_staged_copy`, then a rename): the
+    file has its old bytes or the new ones, and no copy is left beside it."""
+    staged: str | None = None
+    try:
+        staged = _staged_copy(file_path, data)
+        Path(staged).replace(file_path)
+    except BaseException:
+        if staged is not None:
+            try:
+                Path(staged).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def load_module(file_path: str) -> tuple[cst.Module, str, str]:
-    raw_source = open(file_path, "r", encoding="utf-8").read()
+    raw_source = _read_source(file_path).text
     return parse_source(file_path, raw_source)
 
 
@@ -1226,8 +1255,14 @@ def load_drawable_module(file_path: str) -> tuple[cst.Module, str, tuple[SourceF
     for a file that parses. The copy is never written, so an op that edits the
     file goes on asking `load_module`, which refuses it. Raises the parser's
     error when the copy cannot be made.
+
+    A file Python cannot read (`_source_bytes.lenient_text`) is drawn from
+    its bytes read as UTF-8, and its first fault says why, at its line.
     """
-    raw_source = open(file_path, "r", encoding="utf-8").read()
+    raw_source, unreadable = lenient_text(file_path)
+    read: tuple[SourceFault, ...] = ()
+    if unreadable is not None:
+        read = (_unreadable_fault(unreadable, raw_source),)
     try:
         module, source_text, _revision = parse_source(file_path, raw_source)
     except cst.ParserSyntaxError:
@@ -1235,8 +1270,26 @@ def load_drawable_module(file_path: str) -> tuple[cst.Module, str, tuple[SourceF
         if drawable is None:
             raise
         module, source_text, _revision = parse_source(file_path, drawable.text)
-        return module, source_text, drawable.faults
-    return module, source_text, ()
+        return module, source_text, (*read, *drawable.faults)
+    return module, source_text, read
+
+
+def _unreadable_fault(error: SourceError, text: str) -> SourceFault:
+    """Why the file is drawn from its bytes read as UTF-8, as a fault at the
+    line the reason names (the coding line, the first byte that is not
+    valid), or the first."""
+    line = error.details.get("line")
+    number = line if isinstance(line, int) and line >= 1 else 1
+    lines = text.split("\n")
+    return SourceFault(
+        line=number,
+        column=None,
+        message=f"{error.message} It is drawn from its bytes read as UTF-8.",
+        first_line=number,
+        last_line=number,
+        source=lines[number - 1] if number <= len(lines) else "",
+        repair="decoded",
+    )
 
 
 def unparsed_file_graph(
@@ -1256,8 +1309,8 @@ def unparsed_file_graph(
         location: dict[str, Any] = {"file": file_path}
         message = "the file does not parse"
         try:
-            stopped = syntax_fault(open(file_path, "r", encoding="utf-8").read())
-        except (OSError, UnicodeDecodeError):
+            stopped = syntax_fault(lenient_text(file_path)[0])
+        except OSError:
             stopped = None
         if stopped is not None:
             location["line"] = stopped[0]
@@ -1426,6 +1479,30 @@ class RewriteError(RuntimeError):
 
     def __str__(self) -> str:
         return self.message
+
+
+class UnreadableSource(RewriteError):
+    """A file Python could not read (`_source_bytes.SourceError`)."""
+
+
+def _read_source(file_path: str | Path) -> SourceFile:
+    """The file as Python reads it (`_source_bytes`): every read of a
+    workflow's source that an edit or a drawing starts from."""
+    try:
+        return read_source(file_path)
+    except SourceError as exc:
+        diagnostic = {"code": exc.code, **exc.details}
+        raise UnreadableSource(message=exc.message, diagnostic=diagnostic) from None
+
+
+def _encoded(source: SourceFile, text: str) -> bytes:
+    """`text`, a new text of `source`, as the bytes to write: its encoding,
+    its byte order mark, its line ends (`SourceFile.encode`)."""
+    try:
+        return source.encode(text)
+    except SourceError as exc:
+        diagnostic = {"code": exc.code, **exc.details}
+        raise RewriteError(message=exc.message, diagnostic=diagnostic) from None
 
 
 @dataclasses.dataclass
@@ -1604,12 +1681,21 @@ class RewriteEngine:
 
         Each is checked unchanged on disk before any is written, and each
         is written to a file beside it first; only then are they put in
-        place. Should putting one in place fail, those already in place get
-        their old text back, and the refusal names any it could not restore
-        (`changedFiles`), for the host to undo."""
+        place. Should staging or putting one in place fail, or be
+        interrupted, the copies are removed (every file of this save's own
+        prefix, so a copy not yet recorded goes too) and those already in
+        place get their old bytes back; the refusal names any it could not
+        restore (`changedFiles`), for the host to undo, and an exception
+        that is not an `OSError` (an interrupt) goes on as it came. What is
+        left, as limits: files a second interrupt stops the restore of, an
+        engine whose revision an interrupt after the last rename leaves
+        stale (its next `save` refuses; a new op reads the files again),
+        and the copies of a process killed outright."""
         engines = ([self] if self._updated else []) + [e for e in self.changed_companions() if e is not self]
+        before: dict[str, SourceFile] = {}
         for engine in engines:
-            on_disk = _source_revision(Path(engine.file_path).read_text(encoding="utf-8"))
+            before[engine.file_path] = _read_source(engine.file_path)
+            on_disk = _source_revision(before[engine.file_path].text)
             if on_disk != engine.revision:
                 raise RewriteError(
                     message="source changed during rewrite",
@@ -1620,42 +1706,66 @@ class RewriteEngine:
                         "actualRevision": on_disk,
                     },
                 )
+        written = [(engine, engine.module.code) for engine in engines]
+        data = [_encoded(before[engine.file_path], text) for engine, text in written]
+        # Every copy of this save begins with its own prefix: the handler
+        # removes them by it, a copy made and not yet recorded too.
+        copies = f"tmp{secrets.token_hex(6)}-"
         staged: list[tuple[RewriteEngine, str, str]] = []
-        try:
-            for engine in engines:
-                text = engine.module.code
-                staged.append((engine, _staged_copy(engine.file_path, text), text))
-        except OSError as exc:
-            for _engine, temp, _text in staged:
-                Path(temp).unlink(missing_ok=True)
-            raise RewriteError(
-                message=f"the edit could not be written: {exc}",
-                diagnostic={"code": "write_failed", "file": self.file_path},
-            ) from None
         placed: list[RewriteEngine] = []
-        for position, (engine, temp, _text) in enumerate(staged):
-            try:
+        # The copy being put in place, from just before its rename until it
+        # is recorded in `placed`.
+        renaming: tuple[RewriteEngine, str] | None = None
+        try:
+            for (engine, text), new in zip(written, data):
+                staged.append((engine, _staged_copy(engine.file_path, new, copies), text))
+            for engine, temp, _text in staged:
+                renaming = (engine, temp)
                 Path(temp).replace(engine.file_path)
-            except OSError as exc:
-                for _later, later_temp, _later_text in staged[position:]:
-                    Path(later_temp).unlink(missing_ok=True)
-                unrestored = []
-                for done in placed:
+                placed.append(engine)
+                renaming = None
+        except BaseException as exc:
+            # One handler for an exception anywhere from the first copy to
+            # the last rename: nothing in it may end it before the restore.
+            if renaming is not None and renaming[0] not in placed and not isinstance(exc, OSError):
+                # Interrupted at the rename: put in place if its copy is
+                # gone. An OSError of the rename means it did not happen.
+                try:
+                    renamed = not Path(renaming[1]).exists()
+                except OSError:
+                    renamed = True  # cannot tell: the old bytes again harm nothing
+                if renamed:
+                    placed.append(renaming[0])
+            for folder in dict.fromkeys(Path(engine.file_path).parent for engine in engines):
+                try:
+                    leftovers = list(folder.glob(f"{copies}*"))
+                except OSError:
+                    leftovers = []
+                for leftover in leftovers:
                     try:
-                        Path(_staged_copy(done.file_path, done.source_text)).replace(done.file_path)
+                        leftover.unlink(missing_ok=True)
                     except OSError:
-                        unrestored.append(
-                            {"file": done.file_path, "revision": _source_revision(done.module.code)}
-                        )
+                        pass
+            unrestored = []
+            for done in placed:
+                try:
+                    _put_in_place(done.file_path, before[done.file_path].data)
+                except OSError:
+                    unrestored.append(
+                        {"file": done.file_path, "revision": _source_revision(done.module.code)}
+                    )
+            if not isinstance(exc, OSError):
+                raise
+            if renaming is None and not placed:
                 raise RewriteError(
-                    message=f"{Path(engine.file_path).name} could not be written: {exc}",
-                    diagnostic={
-                        "code": "write_failed",
-                        "file": engine.file_path,
-                        "changedFiles": unrestored,
-                    },
+                    message=f"the edit could not be written: {exc}",
+                    diagnostic={"code": "write_failed", "file": self.file_path},
                 ) from None
-            placed.append(engine)
+            failed = renaming[0].file_path if renaming is not None else self.file_path
+            raise RewriteError(
+                message=f"{Path(failed).name} could not be written: {exc}",
+                diagnostic={"code": "write_failed", "file": failed, "changedFiles": unrestored},
+            ) from None
         for engine, _temp, text in staged:
             engine.source_text = text
             engine.revision = _source_revision(text)
@@ -3986,7 +4096,7 @@ class RewriteEngine:
                 found = blank
             else:
                 found = find_template(kind, template, self.file_path)
-            cls, imports, _lines = parse_template(found.path.read_text(encoding="utf-8"), kind)
+            cls, imports, _lines = parse_template(_read_source(found.path).text, kind)
         except (TemplateError, OSError) as exc:
             if template is None:
                 return False

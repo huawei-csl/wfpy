@@ -23,6 +23,9 @@ import re
 import weakref
 from typing import Any
 
+from wfpy._source_bytes import SourceError
+from wfpy._source_bytes import source_text as read_source_text
+
 _PARSED: dict[str, tuple[tuple[int, int], str, ast.Module | None]] = {}
 
 
@@ -38,9 +41,8 @@ def parsed(file: str | None) -> tuple[str, ast.Module] | None:
     hit = _PARSED.get(file)
     if hit is None or hit[0] != key:
         try:
-            with open(file, encoding="utf-8") as handle:
-                text = handle.read()
-        except (OSError, UnicodeDecodeError):
+            text = read_source_text(file)
+        except (OSError, SourceError):
             return None
         try:
             tree: ast.Module | None = ast.parse(text)

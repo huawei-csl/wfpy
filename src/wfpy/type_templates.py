@@ -36,6 +36,9 @@ from typing import Any
 import libcst as cst
 from libcst.metadata import MetadataWrapper, PositionProvider
 
+from wfpy._source_bytes import SourceError
+from wfpy._source_bytes import source_text as read_source_text
+
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
 # The id of the template a kind is made from when none is named.
@@ -242,9 +245,9 @@ def read_template(path: Path, kind: str, folder: str) -> Template:
     """The template in `path`, with its `problem` when it breaks a rule."""
     template_id = path.stem
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_source_text(path)
         cls, imports, lines = parse_template(text, kind)
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, SourceError) as exc:
         return Template(template_id, kind, template_id, "", "", folder, path, problem=f"it cannot be read: {exc}")
     except TemplateError as exc:
         return Template(template_id, kind, template_id, "", "", folder, path, problem=str(exc))

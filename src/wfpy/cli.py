@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from wfpy._source_bytes import lenient_text
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
     format_dynamic_workflow_identity_error,
@@ -176,14 +177,26 @@ def _resolve_module_name_and_package(path: Path) -> tuple[str, str | None]:
     return f"{package_name}.{path.stem}", package_name
 
 
+class SourceNotImported(Exception):
+    """A workflow file Python's import refused, and wfpy's reading of
+    source (`_source_bytes`) could not read either: its coding line, its
+    byte order mark or its bytes. The message is Python's error."""
+
+
 def _load_module(filepath: str) -> Any:
-    """Dynamically load a Python module from a file path."""
+    """Dynamically load a Python module from a file path.
+
+    Whether the file imports is Python's to say: its source is read here
+    for the check of dynamic workflow names only, and a file wfpy's reading
+    of source cannot read is checked from its bytes read as UTF-8
+    (`_source_bytes.lenient_text`) and imported all the same. When Python
+    refuses it too, `SourceNotImported` carries Python's error."""
     path = Path(filepath).resolve()
     if not path.exists():
         print(f"Error: file not found: {filepath}", file=sys.stderr)
         sys.exit(1)
 
-    source_text = path.read_text(encoding="utf-8")
+    source_text, unreadable = lenient_text(path)
     issues = detect_dynamic_workflow_identity_issues(source_text)
     if issues:
         print(
@@ -218,7 +231,12 @@ def _load_module(filepath: str) -> Any:
     sys.modules[module_name] = module
     # Keep backwards compatibility with any internal references to the legacy alias.
     sys.modules["__wfpy_user_module__"] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except SyntaxError as exc:
+        if unreadable is None:
+            raise
+        raise SourceNotImported(f"cannot import {filepath}: {exc}") from exc
     return module
 
 
@@ -233,12 +251,15 @@ def _find_workflows(module: Any) -> dict[str, Any]:
 
 
 def _module_tree(module: Any) -> ast.Module | None:
-    """The module's file, parsed; None when its source cannot be read."""
+    """The module's file, parsed; None when its source cannot be read. Read
+    for the names it imports and its workflows' calls; a file wfpy's reading
+    of source cannot read, which Python imported, is read as UTF-8
+    (`_source_bytes.lenient_text`)."""
     path = getattr(module, "__file__", None)
     if not path:
         return None
     try:
-        return ast.parse(Path(path).read_text(encoding="utf-8"))
+        return ast.parse(lenient_text(path)[0])
     except (OSError, SyntaxError, ValueError):
         return None
 
@@ -352,7 +373,11 @@ def cmd_run(args: argparse.Namespace) -> None:
     """Execute the 'run' sub-command."""
     from wfpy.runner import run
 
-    module = _load_module(args.file)
+    try:
+        module = _load_module(args.file)
+    except SourceNotImported as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     workflows = _find_workflows(module)
 
     if not workflows:
@@ -756,6 +781,9 @@ def cmd_plan(args: argparse.Namespace) -> None:
             and getattr(args, "best_effort", False)
             and Path(args.file).is_file()
         ):
+            if isinstance(exc, SourceNotImported):
+                print(f"Error: {exc}", file=sys.stderr)
+                sys.exit(1)
             raise
         if args.workflow:
             # A name the file has nowhere is no workflow of it, importable or not.
@@ -835,7 +863,9 @@ def _find_workflow_factory(module: Any, file_path: str, workflow_name: str) -> A
     """The module-level function whose body defines ``@workflow workflow_name``.
 
     Found in the source rather than by calling anything: only a function that
-    visibly builds that workflow is a factory worth calling.
+    visibly builds that workflow is a factory worth calling. A file wfpy's
+    reading of source cannot read, which Python imported, is read as UTF-8
+    (`_source_bytes.lenient_text`).
     """
     import ast
     import inspect
@@ -846,7 +876,7 @@ def _find_workflow_factory(module: Any, file_path: str, workflow_name: str) -> A
             isinstance(target, ast.Attribute) and target.attr == "workflow"
         )
 
-    tree = ast.parse(Path(file_path).read_text(encoding="utf-8"))
+    tree = ast.parse(lenient_text(file_path)[0])
     for fn in tree.body:
         if not isinstance(fn, ast.FunctionDef):
             continue

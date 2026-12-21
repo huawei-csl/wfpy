@@ -27,6 +27,8 @@ import os
 from pathlib import Path
 from typing import Iterator
 
+from wfpy._source_bytes import SourceError
+from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault, repair_source
 from wfpy._source_text import signature_parameters
 from wfpy.types import resource_names, type_text
@@ -165,8 +167,8 @@ class ProjectIndex:
         path = path.resolve()
         if path not in self._texts:
             try:
-                self._texts[path] = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
+                self._texts[path] = read_source_text(path)
+            except (OSError, SourceError) as exc:
                 self._texts[path] = None
                 self.errors[path] = str(exc)
         return self._texts[path]

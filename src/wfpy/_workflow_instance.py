@@ -24,6 +24,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from wfpy._source_bytes import source_text as read_source_text
+
 RUN_RECORD = "run.wf-run.json"
 
 
@@ -273,7 +275,7 @@ def _declared_workflow_ports(source: Path, name: str) -> tuple[list[str], list[s
     import ast
 
     try:
-        tree = ast.parse(source.read_text(encoding="utf-8"))
+        tree = ast.parse(read_source_text(source))
     except (OSError, SyntaxError, ValueError):
         return None
     for node in tree.body:

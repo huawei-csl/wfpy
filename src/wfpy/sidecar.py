@@ -11,7 +11,6 @@ import dataclasses
 import hashlib
 import json
 import sys
-from pathlib import Path
 from collections.abc import Callable
 from typing import Any
 
@@ -20,12 +19,15 @@ import libcst as cst
 from wfpy._drawable_source import mark_faults
 from wfpy._project_index import port_uses, type_parameters
 from wfpy._python_environment import python_environment
+from wfpy._source_bytes import SourceError, lenient_text, non_utf8_writes
+from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault
 from wfpy._workflow_instance import discover_workflow_instances
 from wfpy.package_exports import apply_package_export, find_package_export
 from wfpy.rewrite import (
     RewriteEngine,
     RewriteError,
+    UnreadableSource,
     _atomic_write_if_unchanged,
     _source_revision,
     load_drawable_module,
@@ -178,6 +180,11 @@ FEATURES = {
     "controlFlow": True,
     "layout": False,
     "expectedRevision": True,
+    # A write that leaves bytes that are not UTF-8 in a file (a latin-1
+    # file, an edit putting a character in one) is refused unless the
+    # request says `nonUtf8Writes: true`: the caller reads and writes the
+    # file as bytes, not as UTF-8 text, and the write is safe for it.
+    "nonUtf8Writes": True,
     "partialGraph": True,
     # A rename or a delete of a class's port follows, or is refused by, the
     # workflows the IDE names as using the class (`usedIn`), in other files
@@ -217,11 +224,11 @@ def _capabilities_response() -> "SidecarResponse":
 
 
 def _current_revision(file_path: str) -> str:
-    """Best-effort content-hash of the on-disk source (for error envelopes)."""
+    """Best-effort content-hash of the on-disk source (for error envelopes):
+    of its text as Python reads it, or of its bytes read as UTF-8 when
+    Python cannot read it (`_source_bytes.lenient_text`)."""
     try:
-        return _normalize_revision(
-            hashlib.sha256(Path(file_path).read_text(encoding="utf-8").encode("utf-8")).hexdigest()
-        )
+        return _normalize_revision(_source_revision(lenient_text(file_path)[0]))
     except Exception:
         return ""
 
@@ -396,7 +403,7 @@ def _annotate_graph_diagnostics(
 
 
 def _unparsed_graph(
-    file_path: str, args: dict[str, Any], exc: cst.ParserSyntaxError
+    file_path: str, args: dict[str, Any], exc: cst.ParserSyntaxError | None
 ) -> dict[str, Any]:
     """The graph of a file that does not parse (partial-graph contract v2).
 
@@ -409,7 +416,10 @@ def _unparsed_graph(
 
     When no such copy can be made, or it has no workflow left to draw, the
     graph is empty and carries the errors, so the IDE shows an overlay and
-    not a bare `status: error`."""
+    not a bare `status: error`.
+
+    A file Python cannot read is drawn so too, from its bytes read as UTF-8,
+    with the reason at its line (`load_drawable_module`)."""
     faults: tuple[SourceFault, ...] = ()
     source_text = ""
     workflow = args.get("workflow")
@@ -465,12 +475,17 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
     )
 
 
-def _export_created_class(file_path: str, class_name: str) -> list[dict[str, str]] | None:
+def _export_created_class(
+    file_path: str, class_name: str, warnings: list[dict[str, str]] | None = None
+) -> list[dict[str, str]] | None:
     """Re-export a freshly created class from its package, if it has one.
 
     Returns what the host needs to snapshot for undo — `[{file, revision}]` —
     or None when there was nothing to do: no package beside the file, no class
-    name, or an `__init__.py` that already exports it.
+    name, or an `__init__.py` that already exports it. An `__init__.py`
+    that cannot be read or written (its encoding, the default refusal of
+    bytes that are not UTF-8, a write that fails) adds why to `warnings`,
+    which the reply carries as `diagnostic.warnings`.
 
     Deliberately forgiving. This runs AFTER the edit the caller asked for has
     been written, so a failure here must not turn a successful node creation
@@ -479,12 +494,12 @@ def _export_created_class(file_path: str, class_name: str) -> list[dict[str, str
     """
     if not class_name:
         return None
+    export = None
     try:
         export = find_package_export(file_path, class_name)
         if export is None:
             return None
-        with open(export.init_path, "r", encoding="utf-8") as handle:
-            before = handle.read()
+        before = read_source_text(export.init_path)
         after = apply_package_export(before, export)
         if after == before:
             return None
@@ -497,6 +512,20 @@ def _export_created_class(file_path: str, class_name: str) -> list[dict[str, str
             "file": export.init_path,
             "revision": _normalize_revision(_source_revision(after)),
         }]
+    except (SourceError, RewriteError, OSError) as exc:
+        if warnings is not None and export is not None:
+            if isinstance(exc, SourceError):
+                code = exc.code
+            elif isinstance(exc, RewriteError):
+                code = str((exc.diagnostic or {}).get("code"))
+            else:
+                code = "write_failed"
+            warnings.append({
+                "code": code,
+                "file": export.init_path,
+                "message": f"{class_name} was not exported from its package: {exc}",
+            })
+        return None
     except Exception:
         return None
 
@@ -608,6 +637,18 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
         module, source_text, revision = load_module(file_path)
         engine = RewriteEngine(file_path, module, source_text)
         args = payload.get("args", {}) or {}
+        # The caller reads and writes the file as bytes (FEATURES). Only a
+        # JSON true turns the refusal off: a string, a number or null is
+        # refused, so that no value turns it off, or keeps it, by mistake.
+        non_utf8 = args.pop("nonUtf8Writes", False)
+        if non_utf8 is not True and non_utf8 is not False:
+            return SidecarResponse(
+                status="error",
+                file=file_path,
+                revision=_normalize_revision(revision),
+                message=f"nonUtf8Writes takes true or false, not {json.dumps(non_utf8)}.",
+                diagnostic={"code": "invalid_non_utf8_writes", "field": "nonUtf8Writes"},
+            )
 
         if op == "updateNodeParameter":
             new_value = str(args.get("newValue", "")).strip()
@@ -700,8 +741,9 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
         update_exports = bool(args.pop("updatePackageExports", False))
         created_name = str(args.get("name") or "") if update_exports else ""
 
-        getattr(engine, method_name)(**args)
-        engine.save()
+        with non_utf8_writes(non_utf8):
+            getattr(engine, method_name)(**args)
+            engine.save()
 
         # The other files the op wrote (the connections of a renamed port in
         # the workflows that use its class), for the host's undo.
@@ -709,8 +751,10 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             {"file": other.file_path, "revision": _normalize_revision(other.revision)}
             for other in engine.changed_companions()
         ] or None
+        export_warnings: list[dict[str, str]] = []
         if update_exports:
-            exported = _export_created_class(file_path, created_name)
+            with non_utf8_writes(non_utf8):
+                exported = _export_created_class(file_path, created_name, export_warnings)
             if exported:
                 changed = [*(changed or []), *exported]
         return SidecarResponse(
@@ -718,6 +762,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             file=file_path,
             revision=_normalize_revision(engine.revision),
             message="ok",
+            diagnostic={"warnings": export_warnings} if export_warnings else None,
             changedFiles=changed,
         )
     except cst.ParserSyntaxError as exc:
@@ -744,6 +789,16 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             diagnostic={"code": "internal_error"},
         )
     except RewriteError as exc:
+        if op == "exportWorkflowGraph" and isinstance(exc, UnreadableSource):
+            # A file Python cannot read is drawn as one that does not parse.
+            graph = _unparsed_graph(file_path, payload.get("args", {}) or {}, None)
+            return SidecarResponse(
+                status="ok",
+                file=file_path,
+                revision=_current_revision(file_path),
+                message="ok",
+                diagnostic={"graph": graph},
+            )
         # Structured errors (contract v2): every error carries a machine `code`, and the
         # envelope reports the current on-disk revision so clients can detect drift.
         diag = dict(exc.diagnostic) if isinstance(exc.diagnostic, dict) else {}
