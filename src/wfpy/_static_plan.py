@@ -27,6 +27,8 @@ from typing import Any, cast
 from wfpy._drawable_source import drawable_source, fault_owner, owner_of
 from wfpy._graph_export import export_graph_json
 from wfpy._project_index import ProjectIndex, _decorator_name, declared_as, declared_ports
+from wfpy._source_bytes import SourceError
+from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault
 from wfpy.graph import ActorRecord, Connection, ControlPortInstance, WorkflowGraph
 
@@ -97,7 +99,7 @@ def static_graph_document(
 
     try:
         module, source_text, faults = load_drawable_module(file_path)
-    except (cst.ParserSyntaxError, OSError, UnicodeDecodeError):
+    except (cst.ParserSyntaxError, OSError):
         return None
     try:
         tree: ast.Module | None = ast.parse(source_text)
@@ -404,8 +406,8 @@ def may_hold_workflow(file_path: str, name: str) -> bool:
     class of that name anywhere in it, or the name bound at its top (an
     assignment, an import). True when the text cannot be read to tell."""
     try:
-        text = Path(file_path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        text = read_source_text(file_path)
+    except (OSError, SourceError):
         return True
     try:
         tree = ast.parse(text)

@@ -42,7 +42,7 @@ from typing import Literal
 
 __all__ = ["RepairedSource", "SourceFault", "repair_source"]
 
-Repair = Literal["masked", "stubbed", "reindented", "filled"]
+Repair = Literal["masked", "stubbed", "reindented", "filled", "decoded"]
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,9 @@ class SourceFault:
       the rest (`class Name:`, `def name(*_a, **_k):`, `@name`, `if True:`);
       the body under it is untouched;
     - ``"reindented"``: only leading whitespace changed;
-    - ``"filled"``: a header with nothing under it was given a `...` body.
+    - ``"filled"``: a header with nothing under it was given a `...` body;
+    - ``"decoded"``: nothing was replaced, but Python cannot read the file
+      and it is drawn from its bytes read as UTF-8 (``rewrite.load_drawable_module``).
 
     `first_line` is the line to look up the owner of (the task or workflow
     the fault is in): it holds the replacement, where `line` may be blank now.

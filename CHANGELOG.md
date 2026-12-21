@@ -476,6 +476,54 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- The sidecar reads a workflow file as Python reads it, and writes it back
+  as it was. It read and wrote every file as UTF-8 text with LF line ends,
+  so an edit damaged a file in another form: a file with a `# -*- coding:
+  latin-1 -*-` line was written in UTF-8 (its `café` read back as
+  `cafÃ©`), and one whose bytes are not UTF-8 was refused as an
+  `internal_error`; a file with CRLF line ends came back with LF; and a
+  file that starts with a UTF-8 byte order mark could not be edited at all
+  ("source changed during rewrite"). A file is now read by PEP 263 as the
+  compiler reads it (the byte order mark, else the coding line of its
+  first two lines, else UTF-8), and written back in its encoding, with its
+  byte order mark and its line ends: a line the edit keeps, or writes over
+  line for line, keeps its own end, and a line it adds takes the end most
+  of the file's lines have. An edit that brings a character the encoding
+  has no bytes for is refused (`unencodable_character`), and so is an edit
+  of a file whose bytes its codec does not give back alike
+  (`lossy_source_encoding`, as cp932 can); an edit of a file Python cannot
+  read is refused in one sentence (`undecodable_source`,
+  `unknown_source_encoding`). By default the sidecar also refuses a write
+  whose file, before or after, holds bytes that are not UTF-8
+  (`non_utf8_bytes`): an editor that reads the file back and writes it as
+  UTF-8 text, as the IDE's undo does, would replace them. A caller that
+  reads and writes files as bytes sends `nonUtf8Writes: true` in the op's
+  `args` (the sidecar's features say `nonUtf8Writes`); a value other than
+  `true` or `false` is refused (`invalid_non_utf8_writes`). A file with a
+  byte order mark, CRLF or CR line ends, or a coding line and bytes that
+  are all UTF-8, is edited without it. A refused edit writes nothing.
+  Every op that writes, and every file it writes (the workflows a renamed
+  port is followed into, a package's `__init__.py`, a class made from a
+  template), goes through the same reading and writing
+  (`wfpy._source_bytes`); a save that fails, or is interrupted (a
+  `KeyboardInterrupt`) between its first copy and its last rename, removes
+  its copies and puts back the files it had already written, and a
+  package's `__init__.py` keeps its mode; a second interrupt while it does
+  so, or a process killed outright, can still leave a copy beside a file
+  or some of the files written and others not. A package export that
+  cannot be written is said in the reply (`diagnostic.warnings`) where it
+  was left out without a word. The drawings read a file alike: the graph
+  export, the drawing of a file that does not parse, `wfpy plan --format
+  graph --best-effort` and the reading of the project's other files, so a
+  latin-1 file is drawn at its lines; a file Python cannot read is drawn
+  from its bytes read as UTF-8, with the reason once, at its line. `wfpy
+  run` and `wfpy plan` leave a file to Python's import, and load a latin-1
+  file where they raised `UnicodeDecodeError`; when the import refuses a
+  file the reading cannot read either, they end with Python's error on one
+  `Error:` line. The revision of a file is computed over its text, as
+  before: an ordinary file (UTF-8, LF, no byte order mark) is written,
+  drawn and answered byte for byte as before, and a CRLF file keeps the
+  revision it had.
 - An `acp` agent whose model gives no answer says which model it was and
   why. OpenCode 2.4 retries a model it cannot reach for about a minute, then
   fails the prompt (`ECONNREFUSED: Unable to connect`). The firing then fell
