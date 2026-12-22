@@ -1504,6 +1504,14 @@ def _with_context(exc: Exception, instance: str, model: str, host: str) -> Excep
 #: How often a download that goes on says how far it is, in the run's log;
 #: its events (``agent.generation.downloading``) come every second.
 PROGRESS_LINE_S = 10.0
+#: What a progress line's figure is: the bytes of the repository's files on
+#: disk (``_model_host._blob_bytes``). The hub's Xet downloader (``hf_xet``)
+#: holds a file in memory and writes it when it is whole, so the figure can
+#: stay near 0 for minutes and then jump; said once, on the first line.
+ON_DISK_NOTE = (
+    "the figures below are the bytes on disk, and the hub's downloader can hold a file "
+    "in memory until it is whole"
+)
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -1546,13 +1554,13 @@ class _DownloadLines:
             )
             print(
                 f"{self.prefix}: downloading {what} into the Hugging Face cache of host "
-                f"'{self.host}' ({event.get('cache')})"
+                f"'{self.host}' ({event.get('cache')}); {ON_DISK_NOTE}"
             )
         elif kind == "downloading" and time.monotonic() - self.last >= PROGRESS_LINE_S:
             self.last = time.monotonic()
             print(
                 f"{self.prefix}: downloading {named}: {_megabytes(event.get('bytes'))} "
-                f"so far, in {event.get('seconds')} s"
+                f"on disk so far, in {event.get('seconds')} s"
             )
         elif kind == "downloaded":
             print(
@@ -1728,11 +1736,11 @@ def pull_model(
             said.append(time.monotonic())
             say(
                 f"downloading {describe_model(table)} into the Hugging Face cache of host "
-                f"'{resolved.host.name}' ({event.get('cache')})"
+                f"'{resolved.host.name}' ({event.get('cache')}); {ON_DISK_NOTE}"
             )
         elif event.get("event") == "downloading" and time.monotonic() - said[-1] >= PROGRESS_LINE_S:
             said.append(time.monotonic())
-            say(f"  {_megabytes(event.get('bytes'))} so far, in {event.get('seconds')} s")
+            say(f"  {_megabytes(event.get('bytes'))} on disk so far, in {event.get('seconds')} s")
         elif event.get("event") == "downloaded":
             say(f"  {_megabytes(event.get('bytes'))} in {event.get('seconds')} s")
 
@@ -1807,11 +1815,11 @@ def pull_lora(
             said.append(time.monotonic())
             say(
                 f"downloading LoRA {describe_lora(table)} into the Hugging Face cache of host "
-                f"'{spec.name}' ({event.get('cache')})"
+                f"'{spec.name}' ({event.get('cache')}); {ON_DISK_NOTE}"
             )
         elif event.get("event") == "downloading" and time.monotonic() - said[-1] >= PROGRESS_LINE_S:
             said.append(time.monotonic())
-            say(f"  {_megabytes(event.get('bytes'))} so far, in {event.get('seconds')} s")
+            say(f"  {_megabytes(event.get('bytes'))} on disk so far, in {event.get('seconds')} s")
         elif event.get("event") == "downloaded":
             say(f"  {_megabytes(event.get('bytes'))} in {event.get('seconds')} s")
 

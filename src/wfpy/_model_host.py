@@ -1786,11 +1786,12 @@ def _blob_bytes(folder: str) -> int:
 
 def _partials(pid: int, cache: str) -> list[tuple[str, int, int]]:
     """The partial files (``*.incomplete``) that process ``pid`` has open in
-    the Hugging Face cache ``cache``, where ``/proc`` says: those of a
-    download in progress, each with the device and the inode of the file
-    the process holds. huggingface_hub 2.8 gives each a name of its own and
-    removes it if the download raises, but never takes one up again, so a
-    download that is killed must remove its own. A file outside the cache
+    the Hugging Face cache ``cache``, where ``/proc`` says, or on macOS
+    libproc (``_darwin_open_files``): those of a download in progress, each
+    with the device and the inode of the file the process holds.
+    huggingface_hub 2.8 gives each a name of its own and removes it if the
+    download raises, but never takes one up again, so a download that is
+    killed must remove its own. A file outside the cache
     is none of the download's (the process can hold open a link to any
     file), and ``_remove`` takes a path only while it names the file the
     process holds: in a sandbox with a mount namespace of its own, the path
@@ -1798,6 +1799,15 @@ def _partials(pid: int, cache: str) -> list[tuple[str, int, int]]:
     process is stopped."""
     found = []
     root = os.path.realpath(cache) if os.path.isabs(cache) else ""
+    if _DARWIN:
+        for _fd, target, device, inode in _darwin_open_files(pid) or []:
+            if not (target.endswith(".incomplete") and os.path.isabs(target) and root):
+                continue
+            real = os.path.realpath(target)
+            if real == root or os.path.commonpath([real, root]) != root:
+                continue
+            found.append((target, device, inode))
+        return found
     try:
         names = os.listdir(f"/proc/{pid}/fd")
     except OSError:
@@ -1830,6 +1840,162 @@ def _remove(partials: list[tuple[str, int, int]]) -> None:
                 os.unlink(path)
         except OSError:
             pass
+
+
+# ── macOS: a process's files and state, from libproc ─────────────────────
+#
+# macOS has no /proc. Its libproc (libproc.h, sys/proc_info.h of xnu) says
+# what another process of the same user has open and what state it is in.
+# The structures are read by their offsets, from the header's declarations
+# (the paragraph "On macOS" of docs/proposals/generation-agents.md names
+# the headers), and every path read is taken only while it names the device
+# and inode libproc gave with it.
+
+#: Whether this is macOS: a module's name for it, which a test sets to take
+#: these ways on Linux, on a libproc answered from /proc.
+_DARWIN = sys.platform == "darwin"
+#: proc_pidinfo's flavours, proc_pidfdinfo's, and a vnode's descriptor type.
+_PROC_PIDLISTFDS = 1
+_PROC_PIDTBSDINFO = 3
+_PROC_PIDFDVNODEPATHINFO = 2
+_PROX_FDTYPE_VNODE = 1
+#: struct proc_fdinfo: int32_t proc_fd, uint32_t proc_fdtype.
+_PROC_FDINFO = struct.Struct("=iI")
+#: struct proc_bsdinfo, 136 bytes: pbi_status (uint32_t) at 4.
+_PROC_BSDINFO_SIZE = 136
+_PBI_STATUS = struct.Struct("=I")
+_PBI_STATUS_AT = 4
+#: pbi_status: stopped, and dead and not reaped (sys/proc.h).
+_SSTOP = 4
+_SZOMB = 5
+#: struct vnode_fdinfowithpath, 1200 bytes: a proc_fileinfo of 24 bytes,
+#: then vinfo_stat's vst_dev (uint32_t) at 24 and vst_ino (uint64_t) at 32,
+#: then the path (MAXPATHLEN, 1024 bytes) at 176.
+_VNODE_FDINFOWITHPATH_SIZE = 1200
+_VST_DEV = struct.Struct("=I")
+_VST_DEV_AT = 24
+_VST_INO = struct.Struct("=Q")
+_VST_INO_AT = 32
+_VIP_PATH_AT = 176
+_MAXPATHLEN = 1024
+#: The most processes of a group, and descriptors of a process, read.
+_LIBPROC_MOST = 65536
+
+_LIBPROC: list[Any] = []
+
+
+def _libproc() -> Any:
+    """macOS's libproc, its three calls typed; None elsewhere, or where it
+    cannot be loaded."""
+    if _LIBPROC:
+        return _LIBPROC[0]
+    lib = None
+    if _DARWIN:
+        try:
+            import ctypes
+
+            try:
+                lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+            except OSError:
+                lib = ctypes.CDLL(None, use_errno=True)
+            c_int, c_void_p = ctypes.c_int, ctypes.c_void_p
+            lib.proc_pidinfo.argtypes = [c_int, c_int, ctypes.c_uint64, c_void_p, c_int]
+            lib.proc_pidinfo.restype = c_int
+            lib.proc_pidfdinfo.argtypes = [c_int, c_int, c_int, c_void_p, c_int]
+            lib.proc_pidfdinfo.restype = c_int
+            lib.proc_listpgrppids.argtypes = [c_int, c_void_p, c_int]
+            lib.proc_listpgrppids.restype = c_int
+        except (OSError, AttributeError):
+            lib = None
+    _LIBPROC.append(lib)
+    return lib
+
+
+def _signed_dev(value: int) -> int:
+    """A ``vst_dev`` (uint32_t) as ``os.stat`` gives a ``dev_t`` on macOS,
+    a signed 32-bit integer."""
+    return value - (1 << 32) if value >= (1 << 31) else value
+
+
+def _darwin_open_files(pid: int) -> list[tuple[int, str, int, int]] | None:
+    """The files process ``pid`` has open, as libproc says: each
+    descriptor's number, path, device and inode, for each that is a vnode
+    with a path. None where libproc cannot be read, or not for ``pid``."""
+    import ctypes
+
+    lib = _libproc()
+    if lib is None:
+        return None
+    need = lib.proc_pidinfo(pid, _PROC_PIDLISTFDS, 0, None, 0)
+    if need <= 0:
+        return None
+    size = min(need + 64 * _PROC_FDINFO.size, _LIBPROC_MOST * _PROC_FDINFO.size)
+    listed = ctypes.create_string_buffer(size)
+    got = lib.proc_pidinfo(pid, _PROC_PIDLISTFDS, 0, listed, size)
+    if got <= 0 or got > size:
+        # More than the buffer holds is an answer libproc never gives: none
+        # of it is read.
+        return None
+    found = []
+    info = ctypes.create_string_buffer(_VNODE_FDINFOWITHPATH_SIZE)
+    for at in range(0, got - got % _PROC_FDINFO.size, _PROC_FDINFO.size):
+        fd, kind = _PROC_FDINFO.unpack_from(listed.raw, at)
+        if kind != _PROX_FDTYPE_VNODE:
+            continue
+        ctypes.memset(info, 0, _VNODE_FDINFOWITHPATH_SIZE)
+        if (
+            lib.proc_pidfdinfo(pid, fd, _PROC_PIDFDVNODEPATHINFO, info, _VNODE_FDINFOWITHPATH_SIZE)
+            != _VNODE_FDINFOWITHPATH_SIZE
+        ):
+            continue
+        raw = info.raw
+        path = raw[_VIP_PATH_AT : _VIP_PATH_AT + _MAXPATHLEN].split(b"\0", 1)[0]
+        if not path:
+            continue
+        device = _signed_dev(_VST_DEV.unpack_from(raw, _VST_DEV_AT)[0])
+        inode = _VST_INO.unpack_from(raw, _VST_INO_AT)[0]
+        found.append((fd, os.fsdecode(path), device, inode))
+    return found
+
+
+def _darwin_bsdinfo(pid: int) -> bytes | None:
+    """Process ``pid``'s ``struct proc_bsdinfo``, a process dead and not
+    reaped too; None when it is gone."""
+    import ctypes
+
+    lib = _libproc()
+    if lib is None:
+        return None
+    info = ctypes.create_string_buffer(_PROC_BSDINFO_SIZE)
+    # xnu's proc_pidinfo (bsd/kern/proc_info.c) looks a zombie up only when the argument of
+    # PROC_PIDTBSDINFO is not 0 (findzomb, proc_find_zombref); with 0 it answers ESRCH for one.
+    if lib.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 1, info, _PROC_BSDINFO_SIZE) != _PROC_BSDINFO_SIZE:
+        return None
+    return info.raw
+
+
+def _darwin_state(pid: int) -> bytes:
+    """Process ``pid``'s state, as the letter ``/proc/<pid>/stat`` gives on
+    Linux: ``T`` stopped, ``Z`` dead and not reaped, ``R`` otherwise, and
+    empty when it is gone."""
+    raw = _darwin_bsdinfo(pid)
+    if raw is None:
+        return b""
+    status = _PBI_STATUS.unpack_from(raw, _PBI_STATUS_AT)[0]
+    return {_SSTOP: b"T", _SZOMB: b"Z"}.get(status, b"R")
+
+
+def _darwin_group_members(group: int) -> list[int]:
+    """The processes of process group ``group``, as libproc lists them."""
+    import ctypes
+
+    lib = _libproc()
+    if lib is None:
+        return []
+    size = _LIBPROC_MOST * ctypes.sizeof(ctypes.c_int)
+    pids = (ctypes.c_int * _LIBPROC_MOST)()
+    count = lib.proc_listpgrppids(group, pids, size)
+    return [pid for pid in pids[: max(0, min(count, _LIBPROC_MOST))] if pid > 0]
 
 
 def _folder_size(folder: str) -> tuple[int, int]:
@@ -2847,15 +3013,19 @@ def _stop_download(proc: subprocess.Popen[bytes], timeout: float, cache: str) ->
     # A download that has not asked to be continued by the host's end, which
     # it does before it opens a file, is killed without a stop: a host that
     # died in the stop would leave it stopped for good.
-    if stop is not None and _continued_at_the_hosts_end(proc.pid):
-        try:
-            os.kill(proc.pid, stop)
-        except OSError:
-            pass
-        else:
-            _wait_stopped(proc.pid, min(STOPPED_WAIT_S, max(0.0, timeout)))
-    _remove(_partials(proc.pid, cache))
-    proc.kill()
+    try:
+        if stop is not None and _continued_at_the_hosts_end(proc.pid):
+            try:
+                os.kill(proc.pid, stop)
+            except OSError:
+                pass
+            else:
+                _wait_stopped(proc.pid, min(STOPPED_WAIT_S, max(0.0, timeout)))
+        _remove(_partials(proc.pid, cache))
+    finally:
+        # Whatever the read raised, the download is killed: a stopped one
+        # left alive would hold its partial files and its memory.
+        proc.kill()
     try:
         proc.wait(timeout=max(0.1, timeout))
     except subprocess.TimeoutExpired:
@@ -2869,6 +3039,10 @@ def _wait_stopped(pid: int, timeout: float) -> None:
     SIGSTOP stops a process when it next leaves the kernel, not when
     ``kill`` returns, and a file it opens before then is one to remove."""
     deadline = time.monotonic() + timeout
+    while _DARWIN:
+        if _darwin_state(pid) in (b"", b"T", b"Z") or time.monotonic() >= deadline:
+            return
+        time.sleep(0.001)
     while True:
         try:
             with open(f"/proc/{pid}/stat", "rb") as stat:
@@ -2927,7 +3101,12 @@ DOWNLOAD_NAME = "wfpy-download"
 
 def _continued_at_the_hosts_end(pid: int) -> bool:
     """Whether download ``pid`` has asked to be continued by its host's end
-    (``_continued_by_the_hosts_end``): its name says so."""
+    (``_continued_by_the_hosts_end``): its name says so. On macOS, where no
+    process can ask that, every download is stopped before its files are
+    read: a host killed outright between its stop of a download and its
+    kill leaves the download stopped (a limit the proposal states)."""
+    if _DARWIN:
+        return _libproc() is not None
     try:
         with open(f"/proc/{pid}/comm", "rb") as comm:
             return comm.read().strip() == DOWNLOAD_NAME.encode()
