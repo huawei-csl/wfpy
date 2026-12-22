@@ -256,6 +256,11 @@ ACP invocation succeeded: end_turn (text length: 28, ...)   # {"outputs": {"Out"
 ACP invocation succeeded: end_turn (text length: 30, ...)   # {"outputs": {"Candidate": ""}}
 ```
 
+An agent on `transport="http"` says it: a reply with no text, or one cut at the token
+limit (a thinking model can spend every token of the limit on its reasoning), prints
+`[wfpy][agent] <instance> (<Class>) warning: ...` with the reason and whose limit it was,
+and the firing still gives what the reply gave.
+
 So **check reply lengths** before believing an agent step worked. Those lines are logged
 at INFO:
 

@@ -585,6 +585,10 @@ Prompt composition order:
 2. `prompt` (if `use_prompt=True`)
 3. wfpy runtime instruction (always appended by runtime)
 
+On `transport="http"` they go in one system message, the first of the
+request, joined by a blank line (Anthropic's request carries them as its
+`system` blocks): some chat templates take a system message nowhere else.
+
 Missing enabled skill files are runtime errors.
 
 A skill's hooks are named in its front matter (`hooks:` with `pre:` and

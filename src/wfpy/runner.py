@@ -238,9 +238,15 @@ _format_bytes = _run_finalization._format_bytes
 
 
 def _attach_agent_response_meta(
-    messages: list[ChatMessage], response_debug_meta: dict[str, Any]
+    messages: list[ChatMessage],
+    response_debug_meta: dict[str, Any],
+    actor: "RuntimeActor | None" = None,
 ) -> None:
-    """Attach non-content agent metadata to the last assistant message."""
+    """Attach non-content agent metadata to the last assistant message.
+
+    A ``replyEnd`` (a reply cut, stopped or with no text) is not put on the
+    message, which a later request is made of, but kept on *actor* beside
+    it (`RuntimeActor.reply_ends`), for the run's records."""
 
     if not messages or not response_debug_meta:
         return
@@ -262,6 +268,10 @@ def _attach_agent_response_meta(
         agent_session = response_debug_meta.get("agentSession")
         if isinstance(agent_session, dict) and agent_session.get("id"):
             message["agentSession"] = dict(agent_session)
+        reply_end = response_debug_meta.get("replyEnd")
+        if isinstance(reply_end, dict) and actor is not None:
+            # The firing's count as the journal and the run record give it.
+            actor.reply_ends.append((message, {**reply_end, "fireCount": actor.fire_count + 1}))
         return
 
 
@@ -465,6 +475,16 @@ class RuntimeActor:
         # Transport session IDs for CLI backends with persistent server-side
         # conversations (for example, opencode --session).
         self.agent_cli_session_ids: dict[str, str] = {}
+
+        # Each reply of a message of `chat_history` that was cut, stopped or
+        # had no text: the message itself, and what the run's records say
+        # of it (`replyEnd`, with the firing's count). Kept beside the
+        # history, not in it, since requests are made of the history; an
+        # entry goes when its message leaves the history.
+        self.reply_ends: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        # The kinds of warning a summary of `chat_history` has said in this
+        # run (a summary cut, one with no text): each is said once.
+        self.summary_warnings: set[str] = set()
 
         # How many times an agent may still fire with nothing on its inputs.
         self.agent_fire_budget: int | None = None
@@ -1987,13 +2007,37 @@ def _step_agent(
         if agent_spec.stateful:
             actor.agent_cli_session_ids["opencode"] = session_value
 
+    # The last call's reply, when it was cut, stopped or empty: said by the
+    # call's own line, and in an error the reply leads to.
+    last_reply_end: dict[str, Any] | None = None
+
     def _invoke_agent_with_timing(*args: Any, **kwargs: Any) -> tuple[str, list[ChatMessage], Exception | None, dict[str, Any]]:
+        nonlocal last_reply_end
         started = time.perf_counter()
         response_text_local, firing_messages_local, agent_error_local, debug_meta_local = _invoke_agent(
             *args, **kwargs
         )
         debug_meta_local["replyTimeMs"] = int((time.perf_counter() - started) * 1000)
+        last_reply_end = None
+        if agent_error_local is None:
+            last_reply_end = _invoke_runtime.reply_end_of_firing(
+                transport_mode, response_text_local, debug_meta_local
+            )
+            if last_reply_end is not None:
+                debug_meta_local["replyEnd"] = last_reply_end
+                hint = _invoke_runtime.reply_end_hint(last_reply_end, transport_mode)
+                print(
+                    f"[wfpy][agent] {actor.name} ({meta.name}) warning: "
+                    f"{_invoke_runtime.describe_reply_end(last_reply_end)}{hint}",
+                    flush=True,
+                )
         return response_text_local, firing_messages_local, agent_error_local, debug_meta_local
+
+    def _reply_end_note() -> str:
+        """What an error says of the reply that led to it, if anything."""
+        if last_reply_end is None:
+            return ""
+        return f" ({_invoke_runtime.describe_reply_end(last_reply_end)})"
 
     # ── Collect validators for ACP mode ──────────────────────────────────
     _lsp_configs = _get_effective_lsp_configs(agent_spec)
@@ -2033,7 +2077,7 @@ def _step_agent(
     _maybe_record_opencode_session_id(response_debug_meta)
     total_reply_time_ms += int(response_debug_meta.get("replyTimeMs", 0) or 0)
     response_debug_meta["replyTimeMs"] = total_reply_time_ms
-    _attach_agent_response_meta(firing_messages, response_debug_meta)
+    _attach_agent_response_meta(firing_messages, response_debug_meta, actor)
     if _agent_debug_enabled(plan.options):
         _write_agent_debug_artifact(
             debug_out_dir,
@@ -2119,7 +2163,8 @@ def _step_agent(
             if _repair_attempt < AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS:
                 repair_prompt = _build_agent_repair_prompt(response_text, meta.output_ports, exc)
                 print(
-                    f"[wfpy][agent] {actor.name} ({meta.name}) output parse failed, "
+                    f"[wfpy][agent] {actor.name} ({meta.name}) output parse failed"
+                    f"{_reply_end_note()}, "
                     f"re-prompting (attempt {_repair_attempt + 1}/{AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS})"
                 )
                 if _agent_debug_enabled(plan.options):
@@ -2154,7 +2199,7 @@ def _step_agent(
                 _maybe_record_opencode_session_id(repair_debug_meta)
                 total_reply_time_ms += int(repair_debug_meta.get("replyTimeMs", 0) or 0)
                 response_debug_meta["replyTimeMs"] = total_reply_time_ms
-                _attach_agent_response_meta(repair_msgs, repair_debug_meta)
+                _attach_agent_response_meta(repair_msgs, repair_debug_meta, actor)
                 if isinstance(repair_debug_meta, dict) and repair_debug_meta.get("thinking"):
                     response_debug_meta["thinking"] = repair_debug_meta.get("thinking")
                 # Merge repair usage into main usage summary
@@ -2199,6 +2244,10 @@ def _step_agent(
                     verbose=verbose,
                 )
     if parse_error is not None:
+        if last_reply_end is not None and parse_error.args and isinstance(parse_error.args[0], str):
+            # The same error, of the same type, saying that the reply was
+            # cut, stopped or empty.
+            parse_error.args = (f"{parse_error.args[0]}{_reply_end_note()}", *parse_error.args[1:])
         raise parse_error
 
     context_patch = _extract_agent_context_patch(response_text)
@@ -2270,7 +2319,7 @@ def _step_agent(
             _maybe_record_opencode_session_id(repair_debug_meta)
             total_reply_time_ms += int(repair_debug_meta.get("replyTimeMs", 0) or 0)
             response_debug_meta["replyTimeMs"] = total_reply_time_ms
-            _attach_agent_response_meta(repair_msgs, repair_debug_meta)
+            _attach_agent_response_meta(repair_msgs, repair_debug_meta, actor)
             if repair_error is not None:
                 raise repair_error
             firing_messages.extend(repair_msgs)
@@ -2349,9 +2398,10 @@ def _step_agent(
                 )
                 logger.warning(
                     "[wfpy][agent] %s: output validation exhausted after %d attempt(s), "
-                    "delivering best-effort output. Errors:\n%s",
+                    "delivering best-effort output%s. Errors:\n%s",
                     actor.name,
                     _val_attempt + 1,
+                    _reply_end_note(),
                     error_summary,
                 )
                 break
@@ -2410,8 +2460,9 @@ def _step_agent(
                     f"This is attempt {_val_attempt + 1} of {_max_val_attempts}."
                 )
                 print(
-                    f"[wfpy][agent] {actor.name} ({meta.name}) output validation failed (safety net), "
-                    f"sending fix message (attempt {_val_attempt + 1})"
+                    f"[wfpy][agent] {actor.name} ({meta.name}) output validation failed "
+                    f"(safety net){_reply_end_note()}, sending fix message "
+                    f"(attempt {_val_attempt + 1})"
                 )
                 if _agent_debug_enabled(plan.options):
                     _write_agent_debug_artifact(
@@ -2440,7 +2491,7 @@ def _step_agent(
                 _maybe_record_opencode_session_id(repair_debug_meta)
                 total_reply_time_ms += int(repair_debug_meta.get("replyTimeMs", 0) or 0)
                 response_debug_meta["replyTimeMs"] = total_reply_time_ms
-                _attach_agent_response_meta(repair_msgs, repair_debug_meta)
+                _attach_agent_response_meta(repair_msgs, repair_debug_meta, actor)
                 if repair_error is not None:
                     raise repair_error
                 firing_messages.extend(repair_msgs)
@@ -2484,8 +2535,8 @@ def _step_agent(
                     meta.output_ports,
                 )
                 print(
-                    f"[wfpy][agent] {actor.name} ({meta.name}) output validation failed, "
-                    f"re-prompting (attempt {_val_attempt + 1})"
+                    f"[wfpy][agent] {actor.name} ({meta.name}) output validation failed"
+                    f"{_reply_end_note()}, re-prompting (attempt {_val_attempt + 1})"
                 )
                 if _agent_debug_enabled(plan.options):
                     _write_agent_debug_artifact(
@@ -2516,7 +2567,7 @@ def _step_agent(
                 _maybe_record_opencode_session_id(repair_debug_meta)
                 total_reply_time_ms += int(repair_debug_meta.get("replyTimeMs", 0) or 0)
                 response_debug_meta["replyTimeMs"] = total_reply_time_ms
-                _attach_agent_response_meta(repair_msgs, repair_debug_meta)
+                _attach_agent_response_meta(repair_msgs, repair_debug_meta, actor)
                 if repair_error is not None:
                     raise repair_error
                 firing_messages.extend(repair_msgs)

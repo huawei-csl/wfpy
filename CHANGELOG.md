@@ -610,6 +610,47 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- An agent on `transport="http"` with an OpenAI-shaped provider (`openai`,
+  `openrouter`, `ollama`, or any other but `anthropic`) sends one system
+  message, first: the agent's prompt and the runtime instruction joined
+  by a blank line, as the CLI transports join them. It sent them as two
+  system messages, which a chat template that takes a system message only
+  at the start refuses: `mlx_lm.server` serving a Qwen3.5 model answered
+  every request with `404 {"error": "System message must be at the
+  beginning."}`. An agent whose prompt is empty sends the instruction
+  alone, where it sent an empty system message before it. A conversation's
+  history, a validator's retry and a tool round hold to the same; a
+  history restored with system messages of its own (wfpy never records
+  one) has the first of them first, with its keys and its parts, and the
+  text of each later one added to it, in order, a text equal to one
+  already there left out. The Anthropic request is unchanged.
+- A reply of an `http` agent that was cut at the token limit (`length`,
+  `max_tokens`), stopped by the provider (`content_filter`, `refusal`),
+  paused by Anthropic (`pause_turn`) or that has no text is said, in one
+  line naming the agent (`[wfpy][agent] w (Writer) warning: the reply was
+  cut at the token limit, its text only in its reasoning (finish reason
+  length, 4096 completion tokens); the limit is the server's (wfpy's
+  request sets none), and a model's thinking can use it all`), as
+  `replyEnd` in the firing's debug meta, as `replyEnds` beside the
+  agent's `chatHistory` in the run record, the checkpoint and the journal
+  (each with its firing's `fireCount` and the index of its `message` in
+  that `chatHistory`; the history's messages are as before, so a run of
+  an earlier wfpy that resumes them sends nothing new), and in the
+  message of an output parse failure or a validator's retry it leads to.
+  The line says whose limit it was where wfpy knows: its own `max_tokens`
+  of 4096 for Anthropic, the server's for the others, and the thinking
+  wfpy's request asks Ollama for (`"think": true`). It is a warning: the
+  firing gives what it gave before. A thinking model whose reasoning used
+  every token a server allows gave an empty output with exit 0 and no
+  word. A reply whose only content is a tool call goes to its tool round
+  as before and is not said to be empty. An ACP agent's stop reason
+  `max_tokens` or `refusal` is said the same way, and `max_turn_requests`
+  as its turn's limit on model requests; an ACP or CLI agent's reply with
+  no text is not (such an agent may write its outputs as files). A
+  summary of a chat history with no text is a failed summary (the history
+  is trimmed, as on any failure), and one cut at wfpy's limit of 1024
+  tokens for a summary is kept; each is said once in a run, in the same
+  line naming the agent.
 - The sidecar reads a workflow file as Python reads it, and writes it back
   as it was. It read and wrote every file as UTF-8 text with LF line ends,
   so an edit damaged a file in another form: a file with a `# -*- coding:
