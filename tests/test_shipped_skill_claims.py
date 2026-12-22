@@ -1545,6 +1545,66 @@ class TestAnAgentThatNamesNoConnector:
         assert self.answer(tmp_path / "out") == ["<unset>"]
 
 
+class TestAnHttpAgentSaysAnEmptyOrCutReply:
+    """A server that answers as a thinking model whose reasoning used every
+    token does: no text, the finish reason `length`."""
+
+    @staticmethod
+    def server(content: str, finish: str) -> Any:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802 - http.server's name
+                self.rfile.read(int(self.headers["Content-Length"]))
+                data = json.dumps({
+                    "choices": [{"message": {"role": "assistant", "content": content,
+                                             "reasoning_content": "Hmm."},
+                                 "finish_reason": finish}],
+                    "usage": {"completion_tokens": 4096},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    @pytest.mark.parametrize(("content", "finish"), [("", "length"), ("half a", "length"),
+                                                     ("", "stop")])
+    def test_the_firing_prints_a_warning_and_gives_what_it_gave(
+        self, tmp_path, monkeypatch, capsys, content, finish
+    ):
+        pytest.importorskip("httpx")
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-stand-in-not-a-key")
+        server = self.server(content, finish)
+        try:
+            @agent(prompt="Answer.", transport="http", provider="openai", model="m",
+                   endpoint=f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions",
+                   use_skill=False)
+            class Answer:
+                class Ports:
+                    In = Port[str](direction="in")
+                    Out = Port[str](direction="out")
+
+            assert items_through(Answer, tmp_path / "out", ["question"])["Out"] == [content]
+        finally:
+            server.shutdown()
+            server.server_close()
+        (line,) = [x for x in capsys.readouterr().out.splitlines() if "warning:" in x]
+        assert line.startswith("[wfpy][agent] ") and " (Answer) warning: the reply " in line
+        assert ("cut at the token limit" in line) is (finish == "length")
+        # Whose limit it was: the server's, as wfpy's request sets none.
+        assert ("the limit is the server's" in line) is (finish == "length")
+
+
 # ── wfpy-workflow-builder ──────────────────────────────────────────────────
 
 

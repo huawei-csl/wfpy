@@ -23,6 +23,7 @@ from wfpy._agent_io_runtime import (
     bound_chat_history,
     _build_agent_runtime_instruction,
     _read_agent_config,
+    keep_reply_ends,
     summarize_chat_history,
     trim_chat_history,
 )
@@ -32,6 +33,7 @@ from wfpy._agent_request_runtime import (
     _is_anthropic_model,
     _resolve_provider_model,
     _sanitize_prior_history_for_request,
+    _system_text,
 )
 from wfpy._agent_tools_runtime import (
     ASK_USER_TOOL_NAME,
@@ -51,6 +53,7 @@ from wfpy._agent_tools_runtime import (
     _resolve_api_key,
     _run_python_tool,
     _sanitize_tool_name,
+    _stream_finish_reason,
 )
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, invoke_generation
 from wfpy._mock_agent_runtime import MOCK_TRANSPORT, invoke_mock_agent
@@ -105,6 +108,166 @@ def _is_transient_agent_error(err: Exception) -> bool:
     if not message:
         return False
     return "returned empty response content" in message or "returned empty content" in message
+
+
+#: Why a reply ended, as a provider says it, when the reply was cut at the
+#: limit on its tokens: OpenAI's and Ollama's ``length``, Anthropic's and an
+#: ACP agent's ``max_tokens``.
+REPLY_CUT_REASONS = frozenset({"length", "max_tokens"})
+#: ... when the provider stopped it: OpenAI's ``content_filter``,
+#: Anthropic's and an ACP agent's ``refusal``.
+REPLY_STOPPED_REASONS = frozenset({"content_filter", "refusal"})
+#: ... when an ACP agent's turn reached its limit on model requests.
+REPLY_TURN_LIMIT_REASONS = frozenset({"max_turn_requests"})
+#: ... when Anthropic paused a long turn, to be continued by another request.
+REPLY_PAUSED_REASONS = frozenset({"pause_turn"})
+#: Every reason that is said, whatever the reply's text.
+REPLY_SAID_REASONS = (
+    REPLY_CUT_REASONS | REPLY_STOPPED_REASONS | REPLY_TURN_LIMIT_REASONS | REPLY_PAUSED_REASONS
+)
+
+
+def _finish_reason(provider: str, data: Any) -> str | None:
+    """Why a provider's reply ended: OpenAI's ``choices[0].finish_reason``,
+    Anthropic's ``stop_reason``, Ollama's ``done_reason``."""
+
+    if not isinstance(data, dict):
+        return None
+    reason: Any = None
+    if provider == "anthropic":
+        reason = data.get("stop_reason")
+    else:
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            reason = choices[0].get("finish_reason")
+        if reason is None:
+            reason = data.get("done_reason")
+    return reason if isinstance(reason, str) and reason else None
+
+
+def _completion_tokens(usage: Any) -> int | None:
+    """The tokens of one reply, as its usage gives them (OpenAI's
+    ``completion_tokens``, Anthropic's ``output_tokens``, Ollama's
+    ``eval_count``)."""
+
+    if not isinstance(usage, dict):
+        return None
+    for key in ("completion_tokens", "output_tokens", "eval_count"):
+        value = usage.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _reply_end(
+    reason: str | None,
+    content: str,
+    thinking: str = "",
+    completion_tokens: int | None = None,
+    sent: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """What the firing says of a reply that was cut at the token limit,
+    stopped by the provider, ended by an ACP agent's limit on requests,
+    paused by Anthropic, or has no text; None for any other. A warning
+    only: the firing gives what the reply gave, as before. *sent* is the
+    request's body: whether wfpy set the limit (``max_tokens``) or asked
+    for the model's thinking (Ollama's ``think``) is read from it."""
+
+    cut = reason in REPLY_CUT_REASONS
+    empty = not content.strip()
+    if reason not in REPLY_SAID_REASONS and not empty:
+        return None
+    end: dict[str, Any] = {"finishReason": reason, "cut": cut, "empty": empty}
+    if reason in REPLY_STOPPED_REASONS:
+        end["stopped"] = True
+    if reason in REPLY_TURN_LIMIT_REASONS:
+        end["turnLimit"] = True
+    if reason in REPLY_PAUSED_REASONS:
+        end["paused"] = True
+    if completion_tokens is not None:
+        end["completionTokens"] = completion_tokens
+    if empty and thinking.strip():
+        end["textOnlyInReasoning"] = True
+    if sent is not None:
+        max_tokens = sent.get("max_tokens")
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
+            end["maxTokensSent"] = max_tokens
+        if sent.get("think") is True:
+            end["thinkSent"] = True
+    return end
+
+
+def reply_end_of_firing(
+    transport: str, response_text: str, debug_meta: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The ``replyEnd`` of a call that ended without an error: the one the
+    HTTP transport read (a reply cut or stopped, or with no text); for an
+    ACP agent, a stop reason that says the reply was cut or stopped
+    (``acpStopReason``). An ACP or CLI agent's reply with no text is not
+    said: such an agent may write its outputs as files and say nothing.
+    None for the mock and generation transports, whose replies wfpy
+    makes."""
+
+    if transport == MOCK_TRANSPORT or transport in GENERATION_TRANSPORTS:
+        return None
+    end = debug_meta.get("replyEnd")
+    if isinstance(end, dict):
+        return end
+    reason = debug_meta.get("acpStopReason")
+    if reason not in REPLY_SAID_REASONS:
+        return None
+    return _reply_end(reason, response_text or "", str(debug_meta.get("thinking") or ""))
+
+
+def describe_reply_end(end: dict[str, Any]) -> str:
+    """``replyEnd`` in words, for the firing's line and for an error the
+    reply led to."""
+
+    reason = end.get("finishReason")
+    said = f"finish reason {reason}" if reason else "no finish reason given"
+    tokens = end.get("completionTokens")
+    if isinstance(tokens, int):
+        said += f", {tokens} completion tokens"
+    ended = True
+    if end.get("cut"):
+        text = "the reply was cut at the token limit"
+    elif end.get("stopped"):
+        text = "the reply was stopped by the provider"
+    elif end.get("turnLimit"):
+        text = "the agent's turn reached its limit on model requests"
+    elif end.get("paused"):
+        text = "the provider paused the turn, so the reply may be unfinished"
+    else:
+        text = "the reply has no text"
+        ended = False
+    if end.get("textOnlyInReasoning"):
+        text += ", its text only in its reasoning" if ended else ", only reasoning"
+    elif end.get("empty") and ended:
+        text += ", with no text"
+    return f"{text} ({said})"
+
+
+def reply_end_hint(end: dict[str, Any], transport: str) -> str:
+    """What may have set the limit a cut reply met, as far as wfpy knows:
+    its own ``max_tokens`` where its request sets one (Anthropic's), the
+    server's where it sets none, and the thinking wfpy's request asks for
+    where it asks (Ollama's ``think``). Empty for a reply not cut."""
+
+    if not end.get("cut"):
+        return ""
+    if transport != "http":
+        return "; the limit is the agent's own"
+    max_tokens = end.get("maxTokensSent")
+    if isinstance(max_tokens, int):
+        hint = f"; the limit is wfpy's own: its request sets max_tokens to {max_tokens}"
+    else:
+        hint = "; the limit is the server's (wfpy's request sets none)"
+    if end.get("thinkSent"):
+        return (
+            f"{hint}, and the model's thinking, which wfpy's request asks for "
+            '("think": true), can use it all'
+        )
+    return f"{hint}, and a model's thinking can use it all"
 
 
 def _run_ask_user_tool(call: AgentToolCall, options: dict[str, Any]) -> AgentToolResult:
@@ -453,9 +616,11 @@ def _invoke_agent(
                 {"role": "user", "content": payload_text},
             ]
         else:
+            # One system message, first (`_build_agent_request` holds a
+            # history's own to the same).
+            system_text = _system_text(effective_prompt, runtime_instruction)
             initial_messages = [
-                {"role": "system", "content": effective_prompt},
-                {"role": "system", "content": runtime_instruction},
+                *([{"role": "system", "content": system_text}] if system_text else []),
                 *effective_prior_history,
                 {"role": "user", "content": payload_text},
             ]
@@ -510,10 +675,18 @@ def _invoke_agent(
                     stream_resp.raise_for_status()
                     raw_text = stream_resp.text
                 content, _thinking = _accumulate_stream_response(provider, raw_text)
+                stream_end = _reply_end(
+                    _stream_finish_reason(provider, raw_text), content or "", _thinking, sent=body
+                )
                 if not content or not content.strip():
-                    raise RuntimeError("Agent returned empty content")
+                    # An error retried, as before; its message says why the
+                    # reply ended when the stream said.
+                    detail = f": {describe_reply_end(stream_end)}" if stream_end else ""
+                    raise RuntimeError(f"Agent returned empty content{detail}")
                 if _thinking.strip():
                     response_debug["thinking"] = _thinking
+                if stream_end is not None:
+                    response_debug["replyEnd"] = stream_end
                 firing_messages.append({"role": "assistant", "content": content})
                 return content, firing_messages, None, response_debug
             else:
@@ -811,6 +984,16 @@ def _invoke_agent(
                 if isinstance(thinking_text, str) and thinking_text.strip():
                     response_debug["thinking"] = thinking_text
 
+                end = _reply_end(
+                    _finish_reason(provider, data),
+                    content if isinstance(content, str) else "",
+                    thinking_text if isinstance(thinking_text, str) else "",
+                    _completion_tokens(data.get("usage")),
+                    sent=body,
+                )
+                if end is not None:
+                    response_debug["replyEnd"] = end
+
                 if not isinstance(content, str) or not content.strip():
                     try:
                         response_debug["emptyResponsePayloadPreview"] = json.dumps(
@@ -884,6 +1067,13 @@ def _record_agent_chat_history(
     """
 
     actor.chat_history.extend(firing_messages)
+    try:
+        _bound_agent_chat_history(actor, agent_spec, verbose=verbose)
+    finally:
+        keep_reply_ends(actor)
+
+
+def _bound_agent_chat_history(actor: RuntimeActor, agent_spec: AgentSpec, *, verbose: bool) -> None:
     if not agent_spec.stateful:
         bound_chat_history(actor.chat_history, agent_spec.context_budget)
         return
@@ -898,6 +1088,14 @@ def _record_agent_chat_history(
             or _PROVIDER_DEFAULTS.get(provider, _PROVIDER_DEFAULTS["openai"])["endpoint"]
         )
         api_key = cfg.get("token") or _resolve_api_key(provider)
+        said: set[str] = actor.summary_warnings
+
+        def warn(kind: str, text: str) -> None:
+            # Once for each kind, for each agent of a run.
+            if kind not in said:
+                said.add(kind)
+                print(f"[wfpy][agent] {actor.name} ({actor.meta.name}) warning: {text}", flush=True)
+
         summarize_chat_history(
             actor.chat_history,
             agent_spec.context_budget,
@@ -907,6 +1105,7 @@ def _record_agent_chat_history(
             api_key,
             timeout_ms=30_000,
             verbose=verbose,
+            warn=warn,
         )
         return
 

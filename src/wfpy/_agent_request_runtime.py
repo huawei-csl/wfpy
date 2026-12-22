@@ -38,6 +38,71 @@ def _is_anthropic_model(model: str) -> bool:
     return "anthropic/" in model_lower or "claude" in model_lower
 
 
+def _system_text(user_prompt: str, runtime_instruction: str) -> str:
+    """The text of a request's one system message: the agent's prompt, then
+    the runtime instruction, joined as the CLI transports join them. A part
+    with no text is left out, so an agent with no prompt sends the
+    instruction alone, with no blank lines before it."""
+
+    return "\n\n".join(part for part in (user_prompt, runtime_instruction) if part and part.strip())
+
+
+def _system_message_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block if isinstance(block, str) else str(block.get("text", ""))
+            for block in content
+            if isinstance(block, str)
+            or (isinstance(block, dict) and block.get("type", "text") == "text")
+        )
+    return "" if content is None else str(content)
+
+
+def _one_system_message_first(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """*messages* with at most one system message, and that one first.
+
+    Some chat templates refuse a system message anywhere but first (Qwen's:
+    "System message must be at the beginning."). A list that already holds
+    one system message, first, or none, is returned as it is. Otherwise the
+    first system message, with its keys and its parts, goes first, and the
+    text of each later one is added to it, in order, after a blank line (as
+    a text part where the first has parts); a later text equal to one
+    already there, or empty, is left out. Of a later system message only
+    its text is kept: its other parts and its other keys are not. wfpy
+    itself never puts a system message into a conversation's history, so
+    this reshapes only a history written by something else."""
+
+    systems = [
+        at
+        for at, message in enumerate(messages)
+        if isinstance(message, dict) and str(message.get("role", "")).strip().lower() == "system"
+    ]
+    if not systems or systems == [0]:
+        return messages
+    first = dict(messages[systems[0]])
+    first_text = _system_message_text(first)
+    seen = {first_text.strip()} if first_text.strip() else set()
+    added: list[str] = []
+    for at in systems[1:]:
+        text = _system_message_text(messages[at])
+        if not text.strip() or text.strip() in seen:
+            continue
+        seen.add(text.strip())
+        added.append(text)
+    content = first.get("content")
+    if isinstance(content, list):
+        first["content"] = [*content, *({"type": "text", "text": text} for text in added)]
+    elif added:
+        first["content"] = "\n\n".join([first_text, *added] if first_text.strip() else added)
+    rest = [message for at, message in enumerate(messages) if at not in set(systems)]
+    if not seen and not (isinstance(content, list) and content):
+        return rest
+    return [first, *rest]
+
+
 def _build_agent_request(
     provider: str,
     model: str,
@@ -97,12 +162,16 @@ def _build_agent_request(
 
     if prior_messages is not None:
         effective_messages = prior_messages
+        if provider != "anthropic":
+            effective_messages = _one_system_message_first(prior_messages)
     elif provider == "anthropic":
         effective_messages = [{"role": "user", "content": payload_text}]
     else:
+        # One system message, first: the prompt and the runtime instruction
+        # in one, as some chat templates accept no other.
+        system_text = _system_text(user_prompt, runtime_instruction)
         effective_messages = [
-            {"role": "system", "content": user_prompt},
-            {"role": "system", "content": runtime_instruction},
+            *([{"role": "system", "content": system_text}] if system_text else []),
             {"role": "user", "content": payload_text},
         ]
 

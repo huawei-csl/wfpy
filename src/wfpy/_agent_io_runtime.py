@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import shutil
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,48 @@ def trim_chat_history(history: list[ChatMessage], budget: int) -> list[ChatMessa
     while history and history[0].get("role") != "user":
         history.pop(0)
     return history
+
+
+def reply_ends_record(actor: Any) -> list[dict[str, Any]]:
+    """An agent's ``replyEnds`` as a record says them, beside its
+    ``chatHistory``: each the ``replyEnd`` of a reply, with ``fireCount``,
+    the firing it came in (as the journal counts it), and ``message``, the index of the reply's
+    message in the same record's ``chatHistory``. No request is made of it."""
+
+    at = {id(message): index for index, message in enumerate(actor.chat_history)}
+    return [
+        {**end, "message": at[id(message)]}
+        for message, end in getattr(actor, "reply_ends", [])
+        if id(message) in at
+    ]
+
+
+def restore_reply_ends(actor: Any, history: list[ChatMessage], entry: dict[str, Any]) -> None:
+    """Put back the ``replyEnds`` of *entry*, a record that `reply_ends_record`
+    wrote beside *history*, the decoded ``chatHistory`` of the same record,
+    each with its message; then keep those whose message *actor*'s history
+    still holds (`keep_reply_ends`)."""
+
+    restored: list[tuple[ChatMessage, dict[str, Any]]] = []
+    for item in entry.get("replyEnds") or []:
+        if not isinstance(item, dict):
+            continue
+        end = dict(item)
+        at = end.pop("message", None)
+        if isinstance(at, int) and not isinstance(at, bool) and 0 <= at < len(history):
+            restored.append((history[at], end))
+    actor.reply_ends = restored
+    keep_reply_ends(actor)
+
+
+def keep_reply_ends(actor: Any) -> None:
+    """Keep the reply ends whose message is still in the history: one goes
+    with its message, so they are bounded as the history is."""
+
+    ends = getattr(actor, "reply_ends", None)
+    if ends:
+        held = {id(message) for message in actor.chat_history}
+        actor.reply_ends = [(message, end) for message, end in ends if id(message) in held]
 
 
 def bound_chat_history(history: list[ChatMessage], budget: int) -> list[ChatMessage]:
@@ -77,12 +119,22 @@ def summarize_chat_history(
     api_key: str,
     timeout_ms: int = 30_000,
     verbose: bool = False,
+    warn: Callable[[str, str], None] | None = None,
 ) -> list[ChatMessage]:
     """Summarize older messages, keeping *budget* - 1 recent ones.
 
     Makes a real HTTP request to the configured model. Falls back to
     ``trim_chat_history`` on failure.  Mutates *history* in-place.
+    A summary cut at its limit, kept, and one with no text, which the trim
+    replaces, are said by ``warn(kind, text)`` (``"summary-cut"``,
+    ``"summary-empty"``); without it, by the ``wfpy`` logger.
     """
+
+    def said(kind: str, text: str) -> None:
+        if warn is not None:
+            warn(kind, text)
+        else:
+            logger.warning("[wfpy][agent] warning: %s", text)
 
     if len(history) <= budget:
         return history
@@ -135,8 +187,27 @@ def summarize_chat_history(
         data = resp.json()
         if provider == "anthropic":
             summary_text = data["content"][0]["text"]
+            reason = data.get("stop_reason")
         else:
             summary_text = data["choices"][0]["message"]["content"]
+            reason = data["choices"][0].get("finish_reason")
+        if not isinstance(summary_text, str) or not summary_text.strip():
+            # A summary with no text (a thinking model may spend its 1024
+            # tokens on reasoning) would replace the older messages with
+            # nothing: the sliding trim keeps the recent ones instead.
+            said(
+                "summary-empty",
+                "the summary of the chat history has no text (finish reason "
+                f"{reason}, wfpy's request sets max_tokens to 1024 for a summary); "
+                "the history is trimmed to its newest messages instead",
+            )
+            raise ValueError(f"the summary has no text (finish reason {reason})")
+        if reason in ("length", "max_tokens"):
+            said(
+                "summary-cut",
+                "the summary of the chat history was cut at wfpy's limit of 1024 "
+                f"tokens for a summary (finish reason {reason}); it is kept as it is",
+            )
 
         history.clear()
         history.append(
@@ -237,6 +308,7 @@ def restore_chat_histories(
         if isinstance(prior, list) and prior:
             actor.chat_history.extend(prior)
             trim_chat_history(actor.chat_history, meta.agent_spec.context_budget)
+            restore_reply_ends(actor, prior, entry)
             restored += 1
         prior_sessions = _sessions(entry)
         if prior_sessions:
