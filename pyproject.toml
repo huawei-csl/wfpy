@@ -40,8 +40,10 @@ Changelog = "https://github.com/huawei-csl/wfpy/releases"
 # MCP tool bridging (mcp), and the opencode-acp transport (agent-client-protocol,
 # imported as `acp` — required for transport="opencode-acp"). The SDK is held
 # below its next major release: 1.0 removed an API the transport called, and an
-# open-ended pin handed that to every fresh install.
-agent = ["httpx>=0.27", "mcp>=1.9", "agent-client-protocol>=1.0,<2"]
+# open-ended pin handed that to every fresh install. httpx is held below 1 for
+# the same reason: its 1.0 pre-releases remove the transport classes the
+# http-media client builds on (`httpx.SyncByteStream`, `httpx.BaseTransport`).
+agent = ["httpx>=0.27,<1", "mcp>=1.9", "agent-client-protocol>=1.0,<2"]
 # `local` is the diffusers engine of a model host on wfpy's own interpreter
 # (docs/proposals/generation-agents.md, Installing). PyTorch is not in it: its
 # build depends on the GPU, and comes from pytorch.org's index. The bounds are
@@ -87,8 +89,16 @@ warn_return_any = true
 # `acp` (agent-client-protocol) ships no stubs even when present. Without these,
 # `mypy src/wfpy` fails on a fresh clone for anyone who skipped the extra.
 [[tool.mypy.overrides]]
-module = ["acp", "acp.*", "httpx", "httpx.*", "mcp", "mcp.*"]
+module = ["acp", "acp.*", "httpcore", "httpcore.*", "httpx", "httpx.*", "mcp", "mcp.*"]
 ignore_missing_imports = true
+
+# The http-media transport's client subclasses httpx's and httpcore's
+# classes, which are Any where the agent extra is not installed (CI's
+# typecheck job): checked against httpx's types only where it is.
+[[tool.mypy.overrides]]
+module = "wfpy._http_media_client"
+disallow_subclassing_any = false
+warn_unused_ignores = false
 
 # The opencode-acp transport module predates the typing pass and is not
 # annotated. Exempted explicitly rather than left failing --strict; annotating

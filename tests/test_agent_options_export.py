@@ -954,8 +954,26 @@ def test_a_transport_the_options_do_not_fit_is_refused(tmp_path: Path) -> None:
         r"transport='http' takes none",
     ):
         _merge(path, "Illustrate", {"transport": '"http"'})
-    with pytest.raises(RewriteError, match="transport='http-media' is reserved"):
-        _merge(path, "Illustrate", {"transport": '"http-media"'})
+    # On http-media, a dialect named in the options refuses what its edits
+    # do not take, as the decorator does (`invalid_agent`).
+    with pytest.raises(RewriteError, match="option 'steps' is not taken by api='openai'"):
+        _merge(
+            path,
+            "Illustrate",
+            {"transport": '"http-media"', "options": '{"steps": 4, "api": "openai"}'},
+        )
+    with pytest.raises(RewriteError, match=r"edits have no such field \(its generations do\)"):
+        _merge(
+            path,
+            "Illustrate",
+            {"transport": '"http-media"', "options": '{"seed": 3, "api": "localai"}'},
+        )
+    code = _merge(
+        path,
+        "Illustrate",
+        {"transport": '"http-media"', "options": '{"seed": 3, "api": "vllm-omni"}'},
+    )
+    assert 'transport="http-media"' in code
     with pytest.raises(RewriteError, match="transport='http'"):
         _merge(path, "Illustrate", {}, ["transport"])
     # Without its options, the agent may change transport.
@@ -2285,3 +2303,42 @@ def test_each_node_of_one_class_has_its_own_agent_metadata(tmp_path: Path) -> No
         metas[0]["agent"]["options"]["steps"] = 9
         metas[0]["definitionAnnotations"][0]["arguments"].clear()
         assert metas[1] == other and metas[1]["agent"]["options"] == {"steps": 2}
+
+
+def test_an_http_media_agent_is_said_alike_by_the_three_documents(tmp_path: Path) -> None:
+    """``meta.agent`` of an ``http-media`` agent, with its provider and
+    endpoint as arguments of the annotation: the runtime's, the static
+    plan's and the sidecar's say it alike, and the runtime's annotation
+    gives what the file writes."""
+    gen_class = (
+        '@agent(prompt="{in.Subject}", transport="http-media", model="m1",\n'
+        '       endpoint="http://127.0.0.1:9/v1", provider="openai",\n'
+        '       options={"api": "vllm-omni", "steps": 4, "extra": {"user": "x"}})\n'
+        "class Gen:\n"
+        "    class Ports:\n"
+        '        Subject = Port[str](direction="in")\n'
+        '        Image = Port[File](direction="out", ext=".webp")\n'
+    )
+    runtime, static, sidecar = _three(tmp_path, "gen_http", _HEAD + gen_class + _FLOW)
+    assert runtime == {
+        "prompt": "{in.Subject}",
+        "model": "m1",
+        "transport": "http-media",
+        "kind": "image",
+        "options": {"api": "vllm-omni", "steps": 4, "extra": {"user": "x"}},
+        "timeoutMs": 600_000,
+        "timeoutFrom": "kind",
+    }
+    assert static == runtime
+    assert sidecar == runtime
+    path = tmp_path / "gen_http_doc.py"
+    path.write_text(_HEAD + gen_class + _FLOW, encoding="utf-8")
+    static_document = static_graph_document(str(path), "flow", RuntimeError("x"))
+    assert static_document is not None
+    try:
+        at_run = _annotations(_runtime(path, "flow"), "g")
+    finally:
+        sys.modules.pop(path.stem, None)
+    assert _annotations(static_document, "g") == at_run
+    by_name = {a["name"]: a["value"] for a in at_run["arguments"]}
+    assert by_name["endpoint"] == '"http://127.0.0.1:9/v1"' and by_name["provider"] == '"openai"'

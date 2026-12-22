@@ -31,6 +31,8 @@ from wfpy.sidecar import FEATURES, _handle_request
 
 FEATURE = gen.agent_transports()
 LOCAL = FEATURE["transports"]["local"]
+HTTP = FEATURE["transports"]["http-media"]
+GENERATION = list(gen.GENERATION_TRANSPORTS)
 
 
 def _class(
@@ -88,26 +90,44 @@ def test_a_conversing_transport_refuses_options(transport: str) -> None:
         _class(transport=transport, options={"steps": 2})
 
 
-def test_a_reserved_transport_is_said_reserved_with_the_decorator_s_refusal() -> None:
-    reserved = [t for t, said in FEATURE["transports"].items() if said["status"] == "reserved"]
-    assert reserved == ["http-media"]
-    said = FEATURE["transports"]["http-media"]
+def test_a_reserved_transport_is_said_reserved_with_the_decorator_s_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # None is reserved in this version: the rule, on a transport made so.
+    assert [t for t, said in FEATURE["transports"].items() if said["status"] == "reserved"] == []
+    monkeypatch.setattr(gen, "_NOT_BUILT", ("http-media",))
+    said = gen.agent_transports()["transports"]["http-media"]
+    assert said["status"] == "reserved"
     assert set(said) == {"generation", "status", "refusal"}
     with pytest.raises(TypeError) as err:
         _class(transport="http-media")
     assert str(err.value) == f"Gen: {said['refusal']}"
 
 
-def test_the_fields_of_local_are_every_field_of_an_agent_once() -> None:
-    fields = LOCAL["fields"]
+@pytest.mark.parametrize("transport", GENERATION)
+def test_the_fields_of_a_generation_transport_are_every_field_of_an_agent_once(
+    transport: str,
+) -> None:
+    said = FEATURE["transports"][transport]
+    fields = said["fields"]
     named = [*fields["used"], *fields["forced"], *fields["ignored"], *fields["refused"]]
     assert len(named) == len(set(named))
     assert sorted(_snake(name) for name in named) == sorted(
         f.name for f in dataclasses.fields(AgentSpec)
     )
-    assert LOCAL["required"] == ["model"]
+    assert said["required"] == ["model"]
     with pytest.raises(TypeError, match="needs model="):
-        _class(model="")
+        _class(transport=transport, model="")
+
+
+def test_provider_and_endpoint_are_used_on_http_media_and_refused_on_local() -> None:
+    assert {"provider", "endpoint"} <= set(HTTP["fields"]["used"])
+    assert {"provider", "endpoint"} <= set(LOCAL["fields"]["refused"])
+    made = _class(transport="http-media", provider="openai", endpoint="http://127.0.0.1:1/v1")
+    assert made._wfpy_meta.agent_spec.endpoint == "http://127.0.0.1:1/v1"
+    for bad in ("ftp://h/v1", "http://user:pw@h/v1", "http://h/v1?k=1", "nohost"):
+        with pytest.raises(TypeError, match="endpoint="):
+            _class(transport="http-media", endpoint=bad)
 
 
 # A value other than the default, for each field the decorator takes.
@@ -140,22 +160,39 @@ _GIVEN: dict[str, Any] = {
 }
 
 
-@pytest.mark.parametrize("field", LOCAL["fields"]["refused"])
-def test_a_field_said_refused_is_refused_when_given(field: str) -> None:
+_EACH_FIELD = [
+    (transport, kind, field)
+    for transport in GENERATION
+    for kind in ("refused", "ignored")
+    for field in FEATURE["transports"][transport]["fields"][kind]
+]
+
+
+@pytest.mark.parametrize(
+    ("transport", "field"), [(t, f) for t, kind, f in _EACH_FIELD if kind == "refused"]
+)
+def test_a_field_said_refused_is_refused_when_given(transport: str, field: str) -> None:
     with pytest.raises(TypeError) as err:
-        _class(**{field: _GIVEN[field]})
+        _class(transport=transport, **{field: _GIVEN[field]})
     assert f"{field}=" in str(err.value)
 
 
-@pytest.mark.parametrize("field", LOCAL["fields"]["ignored"])
-def test_a_field_said_ignored_is_accepted(field: str) -> None:
-    made = _class(**{field: _GIVEN[field]})
-    assert made._wfpy_meta.agent_spec.transport == "local"
+@pytest.mark.parametrize(
+    ("transport", "field"), [(t, f) for t, kind, f in _EACH_FIELD if kind == "ignored"]
+)
+def test_a_field_said_ignored_is_accepted(transport: str, field: str) -> None:
+    made = _class(transport=transport, **{field: _GIVEN[field]})
+    assert made._wfpy_meta.agent_spec.transport == transport
 
 
-def test_a_forced_field_takes_its_value() -> None:
-    assert LOCAL["fields"]["forced"] == {"stateful": False}
-    assert _class(stateful=True)._wfpy_meta.agent_spec.stateful is False
+@pytest.mark.parametrize("transport", GENERATION)
+def test_a_forced_field_takes_its_value(transport: str) -> None:
+    said = FEATURE["transports"][transport]
+    assert said["fields"]["forced"] == {"stateful": False}
+    assert _class(transport=transport, stateful=True)._wfpy_meta.agent_spec.stateful is False
+    # The rest of what is said of a field is one rule for both transports.
+    for key in ("defaultValues", "refusedValues", "prompt"):
+        assert said[key] == LOCAL[key]
 
 
 def test_a_refused_field_is_taken_at_the_spellings_of_its_default_only() -> None:
@@ -236,9 +273,13 @@ def _valid(key: str, said: dict[str, Any]) -> Any:
     }[said["type"]]
 
 
-@pytest.mark.parametrize("key", list(LOCAL["options"]))
-def test_an_option_said_taken_is_taken_with_a_value_of_its_type(key: str) -> None:
-    said = LOCAL["options"][key]
+@pytest.mark.parametrize(
+    ("transport", "key"),
+    [(t, key) for t in GENERATION for key in FEATURE["transports"][t]["options"]],
+)
+def test_an_option_said_taken_is_taken_with_a_value_of_its_type(transport: str, key: str) -> None:
+    said = FEATURE["transports"][transport]["options"][key]
+
     # A sampler is a string an editor offers from `values`, and loras a
     # table of names to numbers: types an editor knows.
     said_as = {"sampler": "str", "loras": "table"}
@@ -248,18 +289,23 @@ def test_an_option_said_taken_is_taken_with_a_value_of_its_type(key: str) -> Non
     options = {key: _valid(key, said)}
     if said.get("needsRole"):
         options["roles"] = {"Ref": said["needsRole"]}
-    made = _class(ext=ext, images=images, options=options)
+    made = _class(transport=transport, ext=ext, images=images, options=options)
     assert made._wfpy_meta.agent_spec.options == options
     if "min" in said:
         below = said["min"] - 1 if said["type"] == "int" else said["min"] - 0.5
         with pytest.raises(TypeError, match=f"option '{key}' must be at least"):
-            _class(ext=ext, images=images, options={**options, key: below})
+            _class(transport=transport, ext=ext, images=images, options={**options, key: below})
     if "max" in said:
         with pytest.raises(TypeError, match=f"option '{key}' must be at most"):
-            _class(ext=ext, images=images, options={**options, key: said["max"] + 1})
+            _class(
+                transport=transport,
+                ext=ext,
+                images=images,
+                options={**options, key: said["max"] + 1},
+            )
     elif said["type"] in ("int", "number"):
         # No bound said is no bound: a large value is taken.
-        _class(ext=ext, images=images, options={**options, key: 10**6})
+        _class(transport=transport, ext=ext, images=images, options={**options, key: 10**6})
 
 
 def test_a_sampler_is_one_of_the_names_said() -> None:
@@ -317,10 +363,19 @@ def test_an_option_for_video_only_is_said_so() -> None:
         _class(options={"frames": 8})
 
 
-@pytest.mark.parametrize("key", sorted(set(gen.OPTIONS) - set(LOCAL["options"])))
-def test_an_option_local_does_not_list_is_refused(key: str) -> None:
-    with pytest.raises(TypeError, match=f"no option '{key}'"):
-        _class(options={key: "x"})
+@pytest.mark.parametrize(
+    ("transport", "key"),
+    [
+        (t, key)
+        for t in GENERATION
+        for key in sorted(set(gen.OPTIONS) - set(FEATURE["transports"][t]["options"]))
+    ],
+)
+def test_an_option_a_transport_does_not_list_is_refused(transport: str, key: str) -> None:
+    # An option of the transport for a kind it does not make (frames on
+    # http-media) is refused for the kind.
+    with pytest.raises(TypeError, match=f"no option '{key}'|option '{key}' is for video"):
+        _class(transport=transport, options={key: 1})
 
 
 def test_a_size_is_bounded_and_an_mp4_s_a_multiple() -> None:
@@ -355,3 +410,89 @@ def test_strength_needs_a_reference_and_negative_prompt_is_a_template() -> None:
     _class(options={"negative_prompt": "not {in.Subject}"})
     with pytest.raises(TypeError, match="negative_prompt"):
         _class(options={"negative_prompt": "{out.Image}"})
+
+
+# ── http-media: what its dialects take ───────────────────────────────────
+
+
+def test_http_media_makes_images_only() -> None:
+    assert list(HTTP["kinds"]) == ["image"]
+    assert HTTP["kinds"]["image"] == LOCAL["kinds"]["image"]
+    for ext in gen.VIDEO_EXTS:
+        with pytest.raises(TypeError, match="makes images in this version"):
+            _class(transport="http-media", ext=ext)
+    assert all(said["kinds"] == ["image"] for said in HTTP["options"].values())
+
+
+def test_api_is_one_of_the_dialects_said() -> None:
+    from wfpy._http_media_runtime import DIALECTS
+
+    said = HTTP["options"]["api"]
+    assert said["values"] == list(DIALECTS) and said["default"] == "openai"
+    assert set(HTTP["dialects"]) == set(DIALECTS)
+    for name in said["values"]:
+        _class(transport="http-media", options={"api": name})
+    for other in ("OpenAI", "comfyui", "", "vllm"):
+        with pytest.raises(TypeError, match="option 'api' must be one of"):
+            _class(transport="http-media", options={"api": other})
+
+
+def test_extra_on_http_media_refuses_the_keys_said() -> None:
+    said = HTTP["options"]["extra"]
+    assert said["type"] == "table"
+    for key in said["refusedKeys"]:
+        with pytest.raises(TypeError, match=r"is a field the transport writes itself"):
+            _class(transport="http-media", options={"extra": {key: 1}})
+    _class(transport="http-media", options={"extra": {"user": "x", "response_format": "url"}})
+    with pytest.raises(TypeError, match="not a JSON value"):
+        _class(transport="http-media", options={"extra": {"x": float("nan")}})
+    # A dialect's own fields of an option, when the decorator names it.
+    for api, dialect in HTTP["dialects"].items():
+        for field in dialect["ownedFields"]:
+            with pytest.raises(TypeError, match=rf"the field api='{api}' gives options\["):
+                _class(transport="http-media", options={"api": api, "extra": {field: 1}})
+
+
+_DIALECT_VALUES = {
+    "size": "64x64",
+    "steps": 4,
+    "seed": 3,
+    "negative_prompt": "blur",
+    "guidance": 5.0,
+    "quality": "low",
+    "background": "opaque",
+    "moderation": "low",
+    "output_compression": 50,
+}
+
+
+@pytest.mark.parametrize("api", list(HTTP["dialects"]))
+@pytest.mark.parametrize("route", ["generations", "edits"])
+def test_a_dialect_named_refuses_what_its_route_does_not_take(api: str, route: str) -> None:
+    """Each option said not taken by a dialect's route is refused when the
+    decorator names the dialect; each other one is taken; a mask, and an
+    extension, as said."""
+    said = HTTP["dialects"][api][route]
+    images = ("Ref",) if route == "edits" else ()
+    for option, value in _DIALECT_VALUES.items():
+        options = {"api": api, option: value}
+        if option in said["notTaken"]:
+            with pytest.raises(TypeError, match=f"option '{option}' is not taken by api='{api}'"):
+                _class(transport="http-media", images=images, options=options)
+        else:
+            _class(transport="http-media", images=images, options=options)
+        # Without the dialect named, the class is taken: the firing checks.
+        _class(transport="http-media", images=images, options={option: value})
+    for ext in gen.IMAGE_EXTS:
+        if ext in said["extensions"]:
+            _class(transport="http-media", images=images, ext=ext, options={"api": api})
+        else:
+            with pytest.raises(TypeError, match=f"api='{api}' {route} make"):
+                _class(transport="http-media", images=images, ext=ext, options={"api": api})
+    if route == "edits":
+        masked = {"api": api, "roles": {"Ref": "reference", "Mask": "mask"}}
+        if said["mask"]:
+            _class(transport="http-media", images=("Ref", "Mask"), options=masked)
+        else:
+            with pytest.raises(TypeError, match="takes no mask"):
+                _class(transport="http-media", images=("Ref", "Mask"), options=masked)

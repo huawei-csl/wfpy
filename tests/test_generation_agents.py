@@ -346,13 +346,16 @@ def test_options_on_a_conversing_agent_are_refused() -> None:
                 Out = Port[str](direction="out")
 
 
-def test_http_media_is_reserved() -> None:
-    with pytest.raises(TypeError, match="reserved"):
+def test_http_media_is_made_without_its_server() -> None:
+    """A class on http-media is made, as one on local is, without its
+    server or httpx: both are the firing's (tests/test_http_media.py)."""
 
-        @agent(prompt="x", transport="http-media", model="openai/gpt-image")
-        class Remote:
-            class Ports:
-                Image = Port[File](direction="out", ext=".png")
+    @agent(prompt="x", transport="http-media", model="openai/gpt-image-2.6-flare")
+    class Remote:
+        class Ports:
+            Image = Port[File](direction="out", ext=".png")
+
+    assert Remote._wfpy_meta.agent_spec.transport == "http-media"
 
 
 def _two_images(**options: Any) -> Any:
@@ -4120,3 +4123,26 @@ def test_a_lora_table_is_read_key_by_key(tmp_path: Path) -> None:
     )
     assert style.download is True and style.token_env == "HF_TOKEN"
     assert style.source == "workspace"
+
+
+def test_an_http_media_firing_without_httpx_names_the_extra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The class is made and planned without httpx; its firing says which
+    extra to install, before any request (tests/test_http_media.py holds
+    the transport with it)."""
+    monkeypatch.setitem(sys.modules, "wfpy._http_media_client", None)
+    monkeypatch.delattr(wfpy, "_http_media_client", raising=False)
+    source = _project(tmp_path, '[models.m]\nengine = "http"\nendpoint = "http://127.0.0.1:9/v1"\n')
+
+    @agent(prompt="{in.Subject}, watercolor", transport="http-media", model="m")
+    class Remote:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    flow = _flow(Remote)
+    with pytest.raises(
+        RuntimeError, match=r"needs httpx, from wfpy's agent extra: pip install 'wfpy\[agent\]'"
+    ):
+        _run(flow, tmp_path, source)

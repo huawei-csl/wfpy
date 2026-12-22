@@ -634,10 +634,19 @@ def cmd_models(args: argparse.Namespace) -> None:
     print(f"{'model':<16} {'engine':<10} {'host':<10} {'download':<9} model / file")
     for row in tables["models"]:
         revision = f" at {str(row['revision'])[:7]}" if row["revision"] else ""
-        print(
-            f"{row['name']:<16} {row['engine']:<10} {row['host']:<10} "
-            f"{'yes' if row['download'] else 'no':<9} {row['model']}{revision}"
-        )
+        if row["engine"] == "http":
+            # A server's model: its endpoint and dialect, and the name of
+            # the variable of its key, never the key.
+            key = f", key from {row['apiKeyEnv']}" if row["apiKeyEnv"] else ""
+            print(
+                f"{row['name']:<16} {'http':<10} {'-':<10} {'-':<9} {row['model']} at "
+                f"{row['endpoint'] or '(the agent endpoint=)'} (api {row['api'] or 'openai'}{key})"
+            )
+        else:
+            print(
+                f"{row['name']:<16} {row['engine']:<10} {row['host']:<10} "
+                f"{'yes' if row['download'] else 'no':<9} {row['model']}{revision}"
+            )
         if "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
@@ -688,6 +697,12 @@ _CHECK_SAID = {
     "no-host": "not checked: its host cannot start",
     "no-engine": "not checked: its host cannot run the diffusers engine",
     "unchecked": "not checked",
+    # A server's model (engine = "http"), asked for its list of models.
+    "served": "served",
+    "not-served": "not in the server's list of models",
+    "unlisted": "the server answers, and gives no list of models",
+    "unreachable": "the server cannot be reached",
+    "no-key": "no key",
 }
 
 #: The states of a LoRA's folder or file (``_lora_on_disk``).
@@ -707,6 +722,11 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
 
     if row["engine"] == "fake":
         return said("ready", "the fake engine downloads nothing", True)
+    if row["engine"] == "http":
+        from wfpy._http_media_runtime import check_served
+
+        state, ready, reason = check_served(row["name"], workspace)
+        return {"state": state, "ready": ready, "cached": None, "reason": reason}
     folder = Path(str(row["model"]))
     if folder.is_absolute():
         if folder.is_dir():
