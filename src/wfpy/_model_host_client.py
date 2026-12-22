@@ -55,9 +55,10 @@ with their pipes.
 
 A model's download runs in a process of the host's group, and the Hugging
 Face hub never takes up a partial file (``*.incomplete``) that a killed
-download leaves. On Linux the group is therefore stopped first (SIGSTOP),
-the partial files its processes have open are read from ``/proc``, the group
-is killed, and those files are removed (``_end_group``), whichever way wfpy
+download leaves. On Linux and macOS the group is therefore stopped first
+(SIGSTOP), the partial files its processes have open are read from ``/proc``
+(on macOS from libproc, ``_model_host._darwin_open_files``), the group is
+killed, and those files are removed (``_end_group``), whichever way wfpy
 kills the host: a Ctrl-C while a download is being stopped, a host past
 ``cancel_grace_s`` or past the 10 s of a close, or one that died. A file is
 removed only if it is in a Hugging Face cache that the host named for a
@@ -65,6 +66,10 @@ download (its ``downloading`` event), and only if its path still names the
 file the process has open (the same device and inode): a process of the
 group can hold open any file, and in a sandbox with a mount namespace of its
 own, the path ``/proc`` gives can name another file in wfpy's.
+
+A host's exit is read with ``os.waitid(WEXITED | WNOHANG | WNOWAIT)``, and
+only an exit, a kill or a core dump counts as one (``_exit_status``): macOS
+answers that call for a stopped child too, with ``CLD_STOPPED``.
 """
 
 from __future__ import annotations
@@ -73,6 +78,7 @@ import _thread
 import atexit
 import collections
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -670,7 +676,7 @@ class ModelHost:
 
     def _status(self) -> int | None:
         """The host's exit status (a signal's is negative), without reaping
-        it; None while it runs."""
+        it; None while it runs, stopped included."""
         proc = self._proc
         if proc is None or proc.returncode is not None:
             return proc.returncode if proc is not None else None
@@ -683,11 +689,7 @@ class ModelHost:
             # Reaped meanwhile: Popen has its status, or says it was lost.
             with self._reap_lock:
                 return proc.poll()
-        if info is None:
-            return None
-        if info.si_code in (os.CLD_KILLED, os.CLD_DUMPED):
-            return -info.si_status
-        return info.si_status
+        return _exit_status(info)
 
     def _exited(self) -> bool:
         return self._status() is not None
@@ -1181,6 +1183,8 @@ GROUP_STOPPED_WAIT_S = 0.5
 GROUP_GONE_WAIT_S = 2.0
 #: Where Linux says which processes there are, and what each has open.
 _PROC = Path("/proc")
+#: Whether this is macOS, where libproc says it (``_model_host._libproc``).
+_DARWIN = sys.platform == "darwin"
 #: A file that the end of a host's group writes its steps to, when set: the
 #: way it was called, the processes it saw and their states, each file it
 #: read and whether it took it, each removal and its result.
@@ -1206,6 +1210,21 @@ def _callers(skip: int, depth: int) -> list[str]:
     return names
 
 
+def _exit_status(info: Any) -> int | None:
+    """The exit status ``os.waitid`` gives (a signal's negative), or None
+    for a child that has not ended. Only an exit, a kill and a core dump end
+    a child: macOS answers ``WEXITED`` with a stopped child too
+    (``CLD_STOPPED``, the stop's signal in ``si_status``), which is not an
+    end, nor is a continue or a trap."""
+    if info is None:
+        return None
+    if info.si_code in (os.CLD_KILLED, os.CLD_DUMPED):
+        return -int(info.si_status)
+    if info.si_code == os.CLD_EXITED:
+        return int(info.si_status)
+    return None
+
+
 def _kill(group: int) -> None:
     """SIGKILL to process group ``group`` and to its leader."""
     for send in (os.killpg, os.kill):
@@ -1219,27 +1238,27 @@ def _end_group(group: int, host: str, caches: Collection[str]) -> None:
     """Kill process group ``group``, a host's, and remove the partial files
     (``*.incomplete``) of the downloads in it. The Hugging Face hub gives each
     file in progress a partial file of its own and never takes one up again,
-    and a download killed with the group cannot remove its own: on Linux the
-    group is stopped first, so that no process of it opens a file between the
-    read and the kill, then its processes' open partial files are read from
-    ``/proc``, the group is killed, and the files are removed: those in one
-    of ``caches`` (the Hugging Face caches the host named for its
-    downloads) whose path names the file the process holds (``_open_partials``,
-    ``_unlink_partial``). The killed processes are waited for,
-    ``GROUP_GONE_WAIT_S`` at most. Elsewhere, and where ``/proc`` cannot be
-    read, the group is killed and nothing removed. Called only while the
+    and a download killed with the group cannot remove its own: on Linux and
+    macOS the group is stopped first, so that no process of it opens a file
+    between the read and the kill, then its processes' open partial files are
+    read from ``/proc`` (on macOS, from libproc), the group is killed, and
+    the files are removed: those in one of ``caches`` (the Hugging Face
+    caches the host named for its downloads) whose path names the file the
+    process holds (``_open_partials``, ``_unlink_partial``). The killed
+    processes are waited for, ``GROUP_GONE_WAIT_S`` at most. Elsewhere, and
+    where neither can be read, the group is killed and nothing removed. Called only while the
     host, the group's leader, is not reaped: its process id and its group's
     are no other's."""
     members: list[int] = []
     partials: list[tuple[str, int, int]] = []
     roots = _real_folders(caches)
     try:
-        if (_PROC / "self" / "fd").is_dir():
+        if _open_files_readable():
             try:
                 os.killpg(group, signal.SIGSTOP)
             except OSError as exc:
                 if _GROUP_END_TRACE:
-                    _trace(f"host {host}: group {group}: no stop ({exc})")
+                    _trace(f"host {host}: group {group}: {_no_stop(group, exc)}")
             else:
                 members = _group_members(group)
                 deadline = time.monotonic() + GROUP_STOPPED_WAIT_S
@@ -1254,7 +1273,9 @@ def _end_group(group: int, host: str, caches: Collection[str]) -> None:
         # Whatever came of the read: a group left stopped would hold its
         # files, and its host, for good.
         _kill(group)
-    for path, device, inode in partials:
+    # A file held on two descriptors, or by two processes, is read once for
+    # each: it is removed, and said, once.
+    for path, device, inode in dict.fromkeys(partials):
         result = _unlink_partial(path, device, inode)
         if _GROUP_END_TRACE:
             _trace(f"host {host}: group {group}: unlink {path}: {result}")
@@ -1272,8 +1293,37 @@ def _end_group(group: int, host: str, caches: Collection[str]) -> None:
         )
 
 
+def _no_stop(group: int, exc: OSError) -> str:
+    """The trace's words for a stop of group ``group`` that ``killpg``
+    refused with ``exc``. macOS refuses a signal (EPERM) to a group whose
+    every process is dead and not reaped, where Linux sends it: that is no
+    refusal, and is said as what it is. Any other error, or EPERM where a
+    member lives, is said as it came."""
+    if exc.errno == errno.EPERM:
+        states = [(pid, _state(pid)) for pid in _group_members(group)]
+        if all(state in (b"", b"Z", b"X") for _pid, state in states):
+            said = ", ".join(f"{pid} {state.decode() or 'gone'}" for pid, state in states)
+            return f"no stop: the group holds no live process ({said or 'no member listed'})"
+    return f"no stop ({exc})"
+
+
+def _open_files_readable() -> bool:
+    """Whether another process's open files can be read here: Linux's
+    ``/proc``, or macOS's libproc."""
+    if _DARWIN:
+        from wfpy import _model_host
+
+        return _model_host._libproc() is not None
+    return (_PROC / "self" / "fd").is_dir()
+
+
 def _group_members(group: int) -> list[int]:
-    """The processes of process group ``group``, as ``/proc`` lists them."""
+    """The processes of process group ``group``, as ``/proc`` lists them,
+    or on macOS libproc."""
+    if _DARWIN:
+        from wfpy import _model_host
+
+        return _model_host._darwin_group_members(group)
     found = []
     for entry in _PROC.iterdir():
         if not entry.name.isdigit():
@@ -1291,6 +1341,10 @@ def _group_members(group: int) -> list[int]:
 def _state(pid: int) -> bytes:
     """Process ``pid``'s state letter (``T`` stopped, ``Z`` dead and not
     reaped); empty when it is gone."""
+    if _DARWIN:
+        from wfpy import _model_host
+
+        return _model_host._darwin_state(pid)
     try:
         fields = (_PROC / str(pid) / "stat").read_bytes().rpartition(b")")[2].split()
     except OSError:
@@ -1330,6 +1384,8 @@ def _open_partials(pid: int, roots: list[str]) -> list[tuple[str, int, int]]:
     removal takes a path only while it names that file (``_unlink_partial``).
     ``/proc`` gives the path in the process's mount namespace, which in a
     sandbox can name another file in wfpy's."""
+    if _DARWIN:
+        return _darwin_open_partials(pid, roots)
     found = []
     fds = _PROC / str(pid) / "fd"
     try:
@@ -1357,6 +1413,30 @@ def _open_partials(pid: int, roots: list[str]) -> list[tuple[str, int, int]]:
                 found.append((target, held.st_dev, held.st_ino))
         if _GROUP_END_TRACE:
             _trace(f"process {pid}: fd {name} {target}: {why}")
+    return found
+
+
+def _darwin_open_partials(pid: int, roots: list[str]) -> list[tuple[str, int, int]]:
+    """``_open_partials`` on macOS: the files libproc says process ``pid``
+    has open, each with the device and inode libproc gives with its path."""
+    from wfpy import _model_host
+
+    files = _model_host._darwin_open_files(pid)
+    if files is None:
+        if _GROUP_END_TRACE:
+            _trace(f"process {pid}: no descriptors read (libproc)")
+        return []
+    found = []
+    for fd, target, device, inode in files:
+        if not (target.endswith(".incomplete") and os.path.isabs(target)):
+            continue
+        why = "taken"
+        if not _is_under(target, roots):
+            why = "outside the host's caches"
+        else:
+            found.append((target, device, inode))
+        if _GROUP_END_TRACE:
+            _trace(f"process {pid}: fd {fd} {target}: {why}")
     return found
 
 

@@ -864,7 +864,11 @@ that loads sends `loading` first, and a `pull` sends `checking`. A download,
 in a load or a pull, sends `downloading` when it starts (with the model, the
 revision and the cache, the only folder in which wfpy's end of the host's
 group removes partial files), then every second with `bytes` and `seconds` so far,
-and `downloaded` at its end. A `generate` sends events before its reply,
+and `downloaded` at its end. `bytes` is what the repository's files hold on
+disk: the hub's Xet downloader (`hf_xet` 1.8.2, measured with
+huggingface_hub 2.8.0) keeps a file in memory and writes it whole at its
+end, its partial file open at 0 bytes until then, so the figure stays low
+and then jumps. wfpy prints it as on disk, and its first line says why. A `generate` sends events before its reply,
 each with the request's `id`:
 
 - `waiting`, with `for` (`model` or `device`) and, for a model, `holder` (the
@@ -1058,8 +1062,11 @@ The group is signalled only while its leader, the host, is not reaped: a
 reaped pid can be another process's by then. wfpy waits for the host's exit
 without reaping it (`os.waitid` with `WNOWAIT`), signals the group, and then
 reaps the host, under one lock. Where `os.waitid` is missing (macOS before
-Python 3.13), the exit is seen by reaping it, and the helpers of a host that
-exited by itself are not killed.
+Python 3.13, as Python's documentation says; not probed on a Mac), the exit is seen by reaping it, and the helpers of a host that
+exited by itself are not killed. Only an exit, a kill or a core dump is read
+as the host's end (`_exit_status`): macOS's `os.waitid(WEXITED | WNOHANG |
+WNOWAIT)` reported a stopped host as `CLD_STOPPED` on the first Mac run
+(macOS 26.5.1), which wfpy read as exit status 17, macOS's SIGSTOP.
 
 On Windows, which wfpy does not test, the host gets a process group of its own
 (`CREATE_NEW_PROCESS_GROUP`) instead, a kill ends the host alone, and the
@@ -1424,8 +1431,8 @@ download fetches the rest. huggingface_hub 2.8 gives each temporary file a
 name of its own and never takes one up again, so a partial file left behind
 stays in the cache for good, up to the size of the file. The host removes
 those of a download it ends: it stops the download's process (`SIGSTOP`),
-waits until it is stopped, reads which files it has open (`/proc/<pid>/fd`,
-on Linux), removes them, and kills it. The files go before the kill, while
+waits until it is stopped, reads which files it has open (`/proc/<pid>/fd`
+on Linux, libproc on macOS), removes them, and kills it. The files go before the kill, while
 the download is stopped: a host killed between its kill of the download and
 the removal would take the paths with it, and a dead process has no files
 to read. A file is removed only if it is in the Hugging Face cache of the
@@ -1448,13 +1455,15 @@ asks first (`prctl(PR_SET_PDEATHSIG, SIGCONT)`) to be continued when the
 host's thread that started it ends, which is the host's end, since that
 thread waits for the download and ends it before it returns; it then names
 itself `wfpy-download`, and the host stops only a download of that name, so
-that none is stopped before it asked. wfpy kills a host with its process group, which holds the host's
+that none is stopped before it asked. macOS has no such call: there the
+host stops every download before it reads its files, and a host killed
+outright between that stop and its kill leaves the download stopped. wfpy kills a host with its process group, which holds the host's
 download: on a Ctrl-C while a download is being stopped, to a host that
 does not stop within `cancel_grace_s`, to one that does not exit within the
 10 s a close gives it, and to the group of a host that died, once it has
 read the host's last lines of stderr, which it waits for up to 2 s, or at
 once when the host died while wfpy closed it. A download killed so cannot
-remove its partial file. On Linux, wfpy does for the group what the host
+remove its partial file. On Linux and macOS, wfpy does for the group what the host
 does for its download: it stops the group (`SIGSTOP` to the group), waits
 until each of its processes is stopped (`GROUP_STOPPED_WAIT_S`, 0.5 s),
 reads which partial files they have open, kills the group, removes those
@@ -1471,12 +1480,38 @@ taken, each removal and its result. It reads the group only
 for a host it has sent a request that may download; the read costs tens of
 milliseconds. A wfpy killed outright kills nothing: its host reads the end
 of its stdin and ends its downloads. A partial file can still be left on a
-system without `/proc`, by a kill in the moment after the hub has written a
+system that is neither Linux nor macOS, or a macOS whose libproc cannot be
+loaded, by a kill in the moment after the hub has written a
 whole file and closed it, before it renames it, and by a download that a
 call blocked in the kernel for more than `STOPPED_WAIT_S` or
 `GROUP_STOPPED_WAIT_S` (0.5 s; a slow or network file system) keeps from
 stopping: its files are read when the wait ends, and a file it opens after
-that read is not removed. The size
+that read is not removed.
+
+**On macOS**, which has no `/proc`, the host and wfpy read the same facts
+from libproc (`/usr/lib/libproc.dylib`, through `ctypes`; the host file
+stays stdlib only), by the same rule: a file in a cache the host named, and
+only while its path names the device and inode libproc gave with it.
+
+| Linux | macOS | what holds |
+| --- | --- | --- |
+| `/proc/<pid>/fd`: a process's open files, each a path and, by `stat`, its device and inode | `proc_pidinfo(PROC_PIDLISTFDS)`, then `proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO)` for each vnode: its path, `vst_dev` and `vst_ino` | the same rule; a path whose device and inode are not those libproc gave is left alone, so a wrong reading of macOS removes nothing |
+| `/proc/<pid>/stat`: a process's state (stopped, dead) and group | `proc_pidinfo(PROC_PIDTBSDINFO)`: `pbi_status` (`SSTOP`, `SZOMB`); `proc_listpgrppids` for a group's members | the same waits for a stop and for the kill |
+| `/proc/<pid>/comm` and `prctl(PR_SET_PDEATHSIG, SIGCONT)`: a download asks to be continued at its host's end, and the host stops only one that asked | none | every download is stopped before its files are read; a host killed outright between that stop and its kill leaves the download stopped, its partial file open (and, with the Xet downloader, its memory held), unless wfpy ends the host's group |
+| `/proc/self/ns/pid`: the host watches wfpy's pid only in wfpy's pid namespace | no pid namespaces: both sides read none, and the host watches wfpy's pid | as on Linux without a sandbox |
+| `os.waitid(WEXITED \| WNOHANG \| WNOWAIT)` | the same on Python 3.13 and later, which also reports a stopped child (probed on the Mac with 3.13); missing before 3.13, as Python's documentation says (not probed on the Mac) | only an exit, a kill or a core dump ends a host; before 3.13 the exit is seen by reaping (the row of the table of limits) |
+
+A stop on macOS holds a process's threads when each next leaves the kernel,
+as on Linux: a thread blocked in an `open` completes it first, and a file it
+opens after the read is not removed (the limit of `STOPPED_WAIT_S` above).
+The facts assumed of macOS, each with where it was read (the headers and
+sources of xnu, `bsd/sys/proc_info.h`, `bsd/kern/proc_info.c`,
+`libsyscall/wrappers/libproc/libproc.c`, `bsd/sys/proc.h`), are checked on a
+Mac by the probes of the change that brought this, before anything is
+removed there; the offline tests answer the same calls from Linux's `/proc`
+with the structures the headers declare (`tests/macos_fakes`).
+
+The size
 a download reports counts a file that the hub has moved to its shared store
 (a link in the repository's `blobs`) as the file it links to.
 
@@ -2860,7 +2895,8 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
 | No eviction: a load that does not fit is refused | evicting the least recently used idle model, using the figures recorded for each model |
 | The memory budget is checked when a model loads: a generation is never refused for memory, and with `memory_mb`, the generation of a model being loaded is counted as the largest known, so its first, or one larger than its earlier ones, can take the host past its budget, which is said once the generation has run (`overBudget`, and a line of the run), and the host then gives PyTorch's cache back. The load's figures are PyTorch's allocated memory, a generation's its reserved memory (nvidia-smi shows the CUDA context on top, 400 to 612 MiB on the GV100, and, for the load's, the cache), approximate for a generation that overlaps another; without `memory_mb` the free memory is read after the generation's peak | the peak each model reached at each shape (size, count, options) kept by the host, and a refusal before a generation of a shape it has seen that would not fit; a figure of each model's generation kept from an earlier run or given in its table |
 | A generation whose model is released under it more than two times (each by another generation's error) fails | nothing: a model that fails each time is not worth a third load for one generation |
-| A partial file can be left by a download blocked in the kernel for more than `STOPPED_WAIT_S` (a slow or network file system), which opens a file after the host has read its files; and off Linux, by a host that dies between the stop of a download and its kill, which leaves the download stopped | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
+| A partial file can be left by a download blocked in the kernel for more than `STOPPED_WAIT_S` (a slow or network file system), which opens a file after the host has read its files; on macOS, by the window of the next row; and on a system that is neither Linux nor macOS, by every download killed, since no process's open files are read there | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
+| On macOS, a host killed outright between its stop of a download and its kill leaves the download stopped. The window is the host's wait for the stop to take hold and its read of the download's files: about 1 ms for a download that sleeps (median 1.08 ms, largest 1.41 ms over 40 stops, measured in review on the emulation of macOS on Linux), and up to `STOPPED_WAIT_S` (0.5 s) more for a download in the kernel, which a stop takes hold of only as it leaves the kernel: at the end of a file, the emulation measured 0.21 s and 0.50 s (whether macOS's stop waits so is not probed). It is reached only when something outside wfpy kills the host: alone, or after wfpy, since a host whose wfpy is gone ends its downloads (in the emulation, at the end of a file, a kill of wfpy and then of the host 0.1 s later left the download stopped 5 times of 5; the two kills back to back, 0 times of 5). wfpy's own kills end the host's whole group, and its end of the group stops, reads and removes as the host does, while wfpy lives. What is left: the stopped download and its memory (the Xet downloader holds the file in memory), until the user logs out, and its partial file only if the stop came while a file was still being written; at the end of a file, where the window is widest, the partial file has already been renamed whole (three reproductions in review held none); a later pull is not blocked, since the hub gives each download a partial file of its own | the download in a process group of its own inside the host's session, which the kernel sends SIGHUP and SIGCONT when the host, the session's leader, dies, so that it runs its watch and ends; not done here, since it changes which group wfpy ends when it ends a host |
 | Where the home folder is itself the checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and its `download = true` counts | nothing wfpy can see: such a project is trusted as the user |
 | A host is not shared across processes: a `wfpy run` child or a second terminal loads its own copy | a host reached over a socket, which is the wfpy 2.0 service direction |
 | No ControlNet, VAE swap, IP-Adapter or textual inversion; the `control` role is only a name | weight options in the key and in the options |
@@ -2884,9 +2920,9 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
 | No `.webm` | another imageio writer |
 | No cost in money | phase 1 of `observability.md`, with a price table someone keeps |
 | No moderation of local output | a validator |
-| MPS and CPU hosts are designed but not measured; no Apple machine was available | a run on one |
+| MPS and CPU hosts are designed but not measured here; macOS is in no CI job, and the process calls the host makes there (libproc, `os.waitid`) are checked by probes on one Mac (an M1 Max, macOS 26.5.1) | a CI job on macOS, and runs on other Macs |
 | Windows is not tested; the host is started in a process group of its own there, a kill ends the host alone, its pipes are read and written with no time limit, the watch of wfpy's own process does not run, and only the end of its stdin ends a host whose wfpy is gone | a CI job on Windows |
-| Where `os.waitid` is missing (macOS before Python 3.13), the helpers of a host that exited by itself are not killed | a pidfd or a kqueue watch of the host's exit |
+| Where `os.waitid` is missing (macOS before Python 3.13, as Python's documentation says; not probed on a Mac), the helpers of a host that exited by itself are not killed | a pidfd or a kqueue watch of the host's exit |
 | A wfpy whose pid another process took within a second is not seen gone by the host's second watch | a pidfd held by the host, where the platform has one |
 | A host in a pid namespace other than wfpy's (a sandbox with `--unshare-pid`) does not watch wfpy's pid: it ends with its parent or the end of its stdin, so a wfpy killed while a fork of it holds that stdin leaves the host running, unless the sandbox ends with wfpy (`bwrap --die-with-parent`) | wfpy's pid as the host's namespace sees it, which only the sandbox knows |
 | A second Ctrl-C while an interrupted generation's outputs are removed can leave one of them on disk | removing the outputs with the interrupt held off |
