@@ -180,6 +180,15 @@ DOWNLOAD_END_S = 3.0
 #: How long the host waits for a download it stopped (SIGSTOP) to be stopped,
 #: before it reads the files the download has open.
 STOPPED_WAIT_S = 0.5
+#: On macOS, the time between two reads of a stopped process's open files
+#: (``_settled_open_files``): its state says stopped before the threads that
+#: were off a CPU in the kernel have finished their system calls, and an
+#: ``open()`` among them gives the process a file after the first read. A
+#: thread that was preempted runs again within a scheduling quantum, 10 ms
+#: on macOS; the reads go on until two in a row agree, within the stop's
+#: own bound. A system call asleep longer than this (a slow disk) is not
+#: waited for.
+OPEN_FILES_SETTLE_S = 0.01
 _MIB = 1024 * 1024
 
 
@@ -1784,7 +1793,9 @@ def _blob_bytes(folder: str) -> int:
     return total
 
 
-def _partials(pid: int, cache: str) -> list[tuple[str, int, int]]:
+def _partials(
+    pid: int, cache: str, files: list[tuple[int, str, int, int]] | None = None
+) -> list[tuple[str, int, int]]:
     """The partial files (``*.incomplete``) that process ``pid`` has open in
     the Hugging Face cache ``cache``, where ``/proc`` says, or on macOS
     libproc (``_darwin_open_files``): those of a download in progress, each
@@ -1796,11 +1807,14 @@ def _partials(pid: int, cache: str) -> list[tuple[str, int, int]]:
     file), and ``_remove`` takes a path only while it names the file the
     process holds: in a sandbox with a mount namespace of its own, the path
     ``/proc`` gives can name another file in the host's. Read while the
-    process is stopped."""
+    process is stopped; on macOS from ``files`` when given (a settled read,
+    ``_settled_open_files``)."""
     found = []
     root = os.path.realpath(cache) if os.path.isabs(cache) else ""
     if _DARWIN:
-        for _fd, target, device, inode in _darwin_open_files(pid) or []:
+        if files is None:
+            files = _darwin_open_files(pid)
+        for _fd, target, device, inode in files or []:
             if not (target.endswith(".incomplete") and os.path.isabs(target) and root):
                 continue
             real = os.path.realpath(target)
@@ -1956,6 +1970,31 @@ def _darwin_open_files(pid: int) -> list[tuple[int, str, int, int]] | None:
         inode = _VST_INO.unpack_from(raw, _VST_INO_AT)[0]
         found.append((fd, os.fsdecode(path), device, inode))
     return found
+
+
+def _settled_open_files(pid: int, deadline: float) -> list[tuple[int, str, int, int]] | None:
+    """On macOS, the files a process that was sent SIGSTOP has open, read
+    until two reads ``OPEN_FILES_SETTLE_S`` apart agree, or ``deadline``:
+    every file of every read (a file seen once and gone since is in the
+    list; its removal checks that its path still names it). The state says
+    stopped as soon as the signal is sent, before every thread has left the
+    kernel (xnu's ``psignal_internal`` sets ``SSTOP``, then suspends the
+    task, waiting only for the threads on a CPU), so one read can miss a file
+    an ``open()`` in progress gives it. None where libproc cannot read it."""
+    files = _darwin_open_files(pid)
+    if files is None:
+        return None
+    seen = dict.fromkeys(files)
+    while time.monotonic() + OPEN_FILES_SETTLE_S <= deadline:
+        time.sleep(OPEN_FILES_SETTLE_S)
+        again = _darwin_open_files(pid)
+        if again is None:
+            break
+        seen.update(dict.fromkeys(again))
+        if again == files:
+            break
+        files = again
+    return list(seen)
 
 
 def _darwin_bsdinfo(pid: int) -> bytes | None:
@@ -3014,14 +3053,19 @@ def _stop_download(proc: subprocess.Popen[bytes], timeout: float, cache: str) ->
     # it does before it opens a file, is killed without a stop: a host that
     # died in the stop would leave it stopped for good.
     try:
+        files = None
         if stop is not None and _continued_at_the_hosts_end(proc.pid):
             try:
                 os.kill(proc.pid, stop)
             except OSError:
                 pass
             else:
-                _wait_stopped(proc.pid, min(STOPPED_WAIT_S, max(0.0, timeout)))
-        _remove(_partials(proc.pid, cache))
+                deadline = time.monotonic() + min(STOPPED_WAIT_S, max(0.0, timeout))
+                _wait_stopped(proc.pid, max(0.0, deadline - time.monotonic()))
+                if _DARWIN:
+                    # Stopped, by its state: read until its files settle.
+                    files = _settled_open_files(proc.pid, deadline)
+        _remove(_partials(proc.pid, cache, files))
     finally:
         # Whatever the read raised, the download is killed: a stopped one
         # left alive would hold its partial files and its memory.
@@ -3036,23 +3080,40 @@ def _stop_download(proc: subprocess.Popen[bytes], timeout: float, cache: str) ->
 
 def _wait_stopped(pid: int, timeout: float) -> None:
     """Wait until process ``pid`` is stopped or gone, ``timeout`` at most: a
-    SIGSTOP stops a process when it next leaves the kernel, not when
-    ``kill`` returns, and a file it opens before then is one to remove."""
+    SIGSTOP stops each thread of a process when it next leaves the kernel,
+    not when ``kill`` returns, and a file one opens before then is one to
+    remove. On Linux every thread is waited for (``_every_task_stopped``):
+    ``/proc/<pid>/stat`` is the first thread's state only, and a download
+    is many threads. On macOS the state says stopped before that, and the
+    files are read until they settle (``_settled_open_files``)."""
     deadline = time.monotonic() + timeout
     while _DARWIN:
         if _darwin_state(pid) in (b"", b"T", b"Z") or time.monotonic() >= deadline:
             return
         time.sleep(0.001)
-    while True:
+    while not _every_task_stopped(pid) and time.monotonic() < deadline:
+        time.sleep(0.001)
+
+
+def _every_task_stopped(pid: int) -> bool:
+    """On Linux, whether every thread (``/proc/<pid>/task``) of process
+    ``pid`` is stopped or dead, or the process is gone. The list is read
+    anew at each call, so a thread started meanwhile is counted, and a
+    thread that ended is not."""
+    try:
+        tasks = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return True
+    for task in tasks:
         try:
-            with open(f"/proc/{pid}/stat", "rb") as stat:
+            with open(f"/proc/{pid}/task/{task}/stat", "rb") as stat:
                 # The state follows the command's name, which is in brackets.
                 state = stat.read().rpartition(b")")[2].split()[0]
         except (OSError, IndexError):
-            return
-        if state in (b"T", b"t", b"Z", b"X") or time.monotonic() >= deadline:
-            return
-        time.sleep(0.001)
+            continue
+        if state not in (b"T", b"t", b"Z", b"X"):
+            return False
+    return True
 
 
 def _end_downloads() -> None:
