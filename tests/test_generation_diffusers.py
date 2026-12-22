@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import zlib
 from pathlib import Path
 from typing import Any, Iterator
@@ -88,10 +89,11 @@ def _no_host_interpreter_from_the_tester(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("WFPY_MODEL_PYTHON", raising=False)
 
 
-def _venv(folder: Path, stubs: bool) -> str:
+def _venv(folder: Path, stubs: bool, peft: bool = True) -> str:
     """A virtual environment of the interpreter that runs the tests, with
     no package; with ``stubs``, a ``.pth`` file puts the stand-ins on its
-    path (a host runs with ``-I``, which reads no PYTHONPATH)."""
+    path (a host runs with ``-I``, which reads no PYTHONPATH), peft's too
+    unless ``peft`` is false."""
     subprocess.run(
         [sys.executable, "-m", "venv", "--without-pip", str(folder)],
         check=True,
@@ -107,13 +109,19 @@ def _venv(folder: Path, stubs: bool) -> str:
             text=True,
             timeout=60,
         ).stdout.strip()
-        Path(site, "wfpy_model_host_stubs.pth").write_text(f"{STUBS}\n")
+        paths = [str(STUBS)] + ([str(STUBS / "_peft")] if peft else [])
+        Path(site, "wfpy_model_host_stubs.pth").write_text("".join(f"{p}\n" for p in paths))
     return str(python)
 
 
 @pytest.fixture(scope="module")
 def stub_python(tmp_path_factory: pytest.TempPathFactory) -> str:
     return _venv(tmp_path_factory.mktemp("stub-venv") / "venv", stubs=True)
+
+
+@pytest.fixture(scope="module")
+def no_peft_python(tmp_path_factory: pytest.TempPathFactory) -> str:
+    return _venv(tmp_path_factory.mktemp("no-peft-venv") / "venv", stubs=True, peft=False)
 
 
 @pytest.fixture(scope="module")
@@ -904,23 +912,43 @@ def test_the_models_own_scheduler_comes_back_after_a_cancel_and_a_refusal(
 def test_a_sampler_the_models_scheduler_does_not_take_is_refused_before_a_step(
     tmp_path: Path, stub_python: str
 ) -> None:
-    folder = _pipeline(tmp_path / "models" / "m")
+    # A model on LCM's scheduler, which lists no other.
+    folder = _pipeline(
+        tmp_path / "models" / "m", extra={"scheduler": ["diffusers", "LCMScheduler"]}
+    )
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_load(folder), timeout=60)
         refused = _generate(tmp_path, folder, 2)
-        refused["options"]["sampler"] = "lcm"
+        refused["options"]["sampler"] = "euler"
         with pytest.raises(ModelHostError) as err:
             host.request(refused, timeout=60)
         assert host.request(_load(folder), timeout=60)["loadMs"] == 0
         host.request(_generate(tmp_path, folder, 2), timeout=60)
     assert err.value.code == "bad-options"
     assert str(err.value) == (
-        "StableDiffusionXLPipeline runs EulerDiscreteScheduler, and sampler 'lcm' "
-        "(LCMScheduler) is not among the schedulers it can be replaced by; the samplers this "
-        "model takes are euler, euler-a, heun, dpm++-2m, dpm++-2m-karras, dpm++-2m-sde, "
-        "dpm++-2m-sde-karras, unipc, ddim"
+        "StableDiffusionXLPipeline runs LCMScheduler, and sampler 'euler' "
+        "(EulerDiscreteScheduler) is not among the schedulers it can be replaced by; the "
+        "samplers this model takes are lcm"
     )
     assert len(_events(tmp_path, "pipe.call")) == 1
+
+
+def test_lcm_is_taken_by_a_model_of_the_discrete_schedulers(
+    tmp_path: Path, stub_python: str
+) -> None:
+    # LCM's scheduler lists no other and none lists it; diffusers makes it
+    # from an SDXL scheduler for an LCM LoRA, and it gives Vega and SDXL a
+    # picture without one too (the real model is the judge: see the
+    # proposal).
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        request = _generate(tmp_path, folder, 2)
+        request["options"]["sampler"] = "lcm"
+        host.request(request, timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    names = [scheduler["_class_name"] for scheduler in _schedulers(tmp_path)]
+    assert names == ["LCMScheduler", "EulerDiscreteScheduler"]
 
 
 #: Sana's scheduler, as its folder configures it: diffusers' multistep
@@ -3672,3 +3700,765 @@ def test_the_hello_checks_the_host_settings(field: str, value: Any, said: str) -
             REGISTRY.host_for(spec)
     finally:
         REGISTRY.run_finished()
+
+
+# ── LoRAs ───────────────────────────────────────────────────────────────
+
+
+def _lora(
+    path: Path,
+    *,
+    layers: int = 16,
+    features: int = 640,
+    rank: int = 128,
+    prefix: str = "lora_unet_",
+    first: int = 0,
+) -> Path:
+    """A LoRA in kohya's form, as VegaRT is: for each layer a down and an up
+    matrix and an alpha, in float32. The stand-in reads its header: the keys
+    a UNet takes, and the down matrices' second side against the UNet's 640.
+    Its layers are the UNet's from ``first`` on; the UNet has 64."""
+    header: dict[str, Any] = {}
+    at = 0
+    for index in range(first, first + layers):
+        layer = f"{prefix}down_blocks_1_attentions_0_proj_{index}"
+        for key, shape in (
+            (f"{layer}.lora_down.weight", [rank, features]),
+            (f"{layer}.lora_up.weight", [features, rank]),
+            (f"{layer}.alpha", []),
+        ):
+            size = 4 * (shape[0] * shape[1] if shape else 1)
+            header[key] = {"dtype": "F32", "shape": shape, "data_offsets": [at, at + size]}
+            at += size
+    data = json.dumps(header).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(struct.pack("<Q", len(data)) + data + b"\0" * 64)
+    return path
+
+
+#: The memory of ``_lora``'s default on the device, in float16: 16 layers of
+#: two matrices of 128 by 640, and an alpha, at 2 bytes an element.
+LORA_MB = (16 * (2 * 128 * 640 + 1) * 2) // MIB
+
+
+def _lora_table(name: str, path: Path, extra: str = "") -> str:
+    return f"[loras.{name}]\nmodel = {json.dumps(str(path))}\n{extra}\n"
+
+
+def _loras(tmp_path: Path) -> list[dict[str, float]]:
+    """The adapters each call ran with, by their names in the model."""
+    return [call["loras"] for call in _events(tmp_path, "pipe.call")]
+
+
+def test_a_lora_is_loaded_once_and_on_only_for_the_calls_of_its_agent(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two agents on one model, one with a LoRA: one load of the model, one
+    of the adapter, which is on at its weight for the one agent's calls and
+    off for the other's, in the order they fire."""
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    source = _project(
+        tmp_path, stub_python, _folder_model(tmp_path) + _lora_table("style", lora.parent)
+    )
+    styled = _illustrator(options={"steps": 2, "loras": {"style": 0.75}})
+    plain = _illustrator(options={"steps": 2})
+    Subjects = _subjects("a lighthouse", "a harbour")
+
+    @workflow(outputs={"Image": File, "Other": File})
+    def flow() -> None:
+        s, i, j = Subjects(), styled(), plain()
+        connect(s.Out, i.Subject)
+        connect(s.Out, j.Subject)
+        connect(i.Image, "Image")
+        connect(j.Image, "Other")
+
+    out = _run(flow, tmp_path, source)
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+    (loaded,) = _events(tmp_path, "pipe.load_lora")
+    assert loaded["folder"] == str(lora.parent) and loaded["weight_name"] == lora.name
+    assert loaded["use_safetensors"] is True and loaded["local_files_only"] is True
+    adapter = loaded["adapter"]
+    assert adapter.startswith("wfpy_") and "." not in adapter
+    calls = _loras(tmp_path)
+    assert sorted(calls, key=len) == [{}, {}, {adapter: 0.75}, {adapter: 0.75}]
+    # Turned off after each call that ran with it.
+    kinds = [e["event"] for e in _log(tmp_path) if e["event"].startswith(("pipe.", "from_"))]
+    for at, kind in enumerate(kinds):
+        if kind == "pipe.call" and kinds[at - 1] == "pipe.enable_lora":
+            assert "pipe.disable_lora" in kinds[at + 1 :]
+    for path in out["Image"]:
+        facts = _png_text(path)
+        assert facts["loras"] == [{"name": "style", "model": str(lora.parent), "weight": 0.75}]
+    for path in out["Other"]:
+        assert "loras" not in _png_text(path)
+    printed = capsys.readouterr().out
+    assert printed.count("loaded LoRA style into m in") == 1
+    assert f"({LORA_MB:,} MB)" in printed
+
+
+def test_a_lora_loaded_through_one_form_serves_the_others(tmp_path: Path, stub_python: str) -> None:
+    """Image to image is made from the loaded pipeline (``from_pipe``), with
+    its UNet: an adapter loaded through text to image is in it, and is not
+    loaded again; a form's call without it runs without it."""
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    styled = _illustrator(options={"steps": 2, "loras": {"style": 1}})
+    restyled = _restyle({"strength": 0.5, "steps": 4, "loras": {"style": 0.5}})
+    plain = _restyle({"strength": 0.5, "steps": 4})
+
+    @workflow(inputs={"Reference": File}, outputs={"Image": File, "Other": File, "Third": File})
+    def flow() -> None:
+        s, i, r, p = _subjects("a lighthouse")(), styled(), restyled(), plain()
+        connect(s.Out, i.Subject)
+        connect("Reference", r.Reference)
+        connect("Reference", p.Reference)
+        connect(i.Image, "Image")
+        connect(r.Image, "Other")
+        connect(p.Image, "Third")
+
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path) + _lora_table("style", lora))
+    out = _run(flow, tmp_path, source, {"Reference": _picture(tmp_path, "street", 64, 64)})
+    (loaded,) = _events(tmp_path, "pipe.load_lora")
+    adapter = loaded["adapter"]
+    ran = {(c["pipeline"], tuple(c["loras"].items())) for c in _events(tmp_path, "pipe.call")}
+    assert ran == {
+        ("StableDiffusionXLPipeline", ((adapter, 1.0),)),
+        ("StableDiffusionXLImg2ImgPipeline", ((adapter, 0.5),)),
+        ("StableDiffusionXLImg2ImgPipeline", ()),
+    }
+    assert _png_text(out["Other"][0])["loras"][0]["weight"] == 0.5
+
+
+def _lora_request(
+    tmp_path: Path, folder: Path, lora: Path, steps: int = 2, **lora_fields: Any
+) -> dict[str, Any]:
+    request = _generate(tmp_path, folder, steps)
+    request["loras"] = [{"name": "style", "model": str(lora), "weight": 1.0, **lora_fields}]
+    return request
+
+
+@pytest.mark.parametrize("how", ["shapes", "keys"])
+def test_a_lora_of_another_model_is_refused_and_the_model_kept(
+    tmp_path: Path, stub_python: str, how: str
+) -> None:
+    """A LoRA whose matrices are of other sides fails inside the library's
+    load, which takes the adapter out again; one with no key of the model's
+    parts loads into nothing. Both are refused naming the LoRA and the
+    model, and the model generates without it, not loaded again."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(
+        tmp_path / "loras" / "other.safetensors",
+        **({"features": 320} if how == "shapes" else {"prefix": "lora_transformer_"}),
+    )
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert err.value.code == "lora-mismatch" and err.value.lora == "style"
+    message = str(err.value)
+    assert message.startswith(
+        f"LoRA 'style' ({lora}) does not fit model 'm' (StableDiffusionXLPipeline): "
+    )
+    if how == "shapes":
+        assert "diffusers refused it with RuntimeError: Error(s) in loading state_dict" in message
+    else:
+        assert (
+            "it (diffusers found no key of its UNet2DConditionModel or CLIPTextModel or "
+            "CLIPTextModelWithProjection), so it is a LoRA of another kind of model" in message
+        )
+    assert message.endswith("The model is kept, without the LoRA")
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+    assert _loras(tmp_path) == [{}]
+
+
+def test_a_cancel_or_a_refusal_with_a_lora_leaves_the_next_call_without_it(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_STEP_S=0.05) as host:
+        host.request(_load(folder), timeout=60)
+        rid = host.submit(_lora_request(tmp_path, folder, lora, 100_000))
+        assert host.wait_for_event("step", 2, timeout=60)
+        host.cancel(rid)
+        with pytest.raises(ModelHostError) as stopped:
+            host.wait(rid, 30)
+        host.forget(rid)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+        refused = _lora_request(tmp_path, folder, lora)
+        refused["options"].update(size="100x60")
+        with pytest.raises(ModelHostError) as bad:
+            host.request(refused, timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+        again = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+    assert stopped.value.code == "cancelled" and bad.value.code == "bad-options"
+    (loaded,) = _events(tmp_path, "pipe.load_lora")
+    adapter = loaded["adapter"]
+    assert _loras(tmp_path) == [{adapter: 1.0}, {}, {}, {adapter: 1.0}]
+    assert "adaptersLoaded" not in again and again["loras"] == [{"name": "style", "weight": 1.0}]
+
+
+def test_a_host_without_peft_says_so_only_for_a_lora(tmp_path: Path, no_peft_python: str) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, no_peft_python) as host:
+        host.request(_load(folder), timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert err.value.code == "engine-missing"
+    assert "diffusers loads a LoRA through peft, which is not installed" in str(err.value)
+    assert _events(tmp_path, "pipe.load_lora") == []
+
+
+def test_a_lora_counts_in_the_budget_and_goes_with_its_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=40)
+    big = _lora(tmp_path / "loras" / "big.safetensors", layers=200)
+    small = _lora(tmp_path / "loras" / "small.safetensors")
+    with _stub_host(tmp_path, stub_python, {"memory_mb": 100}, WFPY_STUB_WEIGHTS_MB=60) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, big), timeout=60)
+        reply = host.request(_lora_request(tmp_path, folder, small), timeout=60)
+    assert err.value.code == "no-memory"
+    assert "loading LoRA 'style' into 'm' needs about" in str(err.value)
+    assert str(err.value).endswith(
+        "Remove the LoRA from options['loras'], or give the host more memory."
+    )
+    assert reply["adaptersLoaded"] == [
+        {"name": "style", "loadMs": reply["adaptersLoaded"][0]["loadMs"], "weightsMb": LORA_MB}
+    ]
+
+
+def test_a_folder_of_several_loras_needs_its_weight_name(tmp_path: Path, stub_python: str) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    loras = tmp_path / "loras"
+    _lora(loras / "a.safetensors")
+    _lora(loras / "b.safetensors")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, loras), timeout=60)
+        host.request(_lora_request(tmp_path, folder, loras, weightName="b.safetensors"), timeout=60)
+    assert err.value.code == "bad-options"
+    assert "holds 2 .safetensors files at its top (a.safetensors, b.safetensors)" in str(err.value)
+    (loaded,) = _events(tmp_path, "pipe.load_lora")
+    assert loaded["weight_name"] == "b.safetensors"
+
+
+def _publish_lora(tmp_path: Path, repo: str) -> None:
+    """A LoRA on the stand-in hub, with a file the download leaves."""
+    root = tmp_path / "hub" / repo.replace("/", "--")
+    _lora(root / "files" / "pytorch_lora_weights.safetensors")
+    (root / "files" / "README.md").write_text("a LoRA\n")
+    (root / "files" / "extra" / "other.safetensors").parent.mkdir(parents=True)
+    _lora(root / "files" / "extra" / "other.safetensors")
+    (root / "commit").write_text(COMMIT)
+
+
+def test_a_lora_not_in_the_cache_is_not_downloaded_without_leave(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish_lora(tmp_path, "org/style")
+    source = _project(
+        tmp_path, stub_python, _folder_model(tmp_path) + '[loras.style]\nmodel = "org/style"\n'
+    )
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator(options={"loras": {"style": 1}})), tmp_path, source)
+    assert err.value.code == "not-cached" and err.value.lora == "style"
+    message = str(err.value)
+    assert "LoRA 'style' (org/style) is not in the Hugging Face cache of host 'default'" in message
+    assert "wfpy models pull --lora style" in message
+    assert "download = true in [loras.style] of" in message
+    assert _events(tmp_path, "download.files") == []
+    assert _events(tmp_path, "pipe.call") == []
+
+
+def test_a_lora_is_downloaded_with_leave_then_read_from_the_cache(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _publish_lora(tmp_path, "org/style")
+    source = _project(
+        tmp_path, stub_python, _folder_model(tmp_path) + '[loras.style]\nmodel = "org/style"\n'
+    )
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.write_text("[loras.style]\ndownload = true\n")
+    flow = _flow(_illustrator(options={"steps": 2, "loras": {"style": 1}}))
+    out = _run(flow, tmp_path, source)
+    (fetched,) = _events(tmp_path, "download.files")
+    # Its .safetensors files at the top only, and nothing of the folder below.
+    assert fetched == {
+        **fetched,
+        "model": "org/style",
+        "files": ["pytorch_lora_weights.safetensors"],
+    }
+    (snapshot,) = [e for e in _events(tmp_path, "hub.snapshot") if not e["local_files_only"]]
+    assert snapshot["token"] is False
+    (loaded,) = _events(tmp_path, "pipe.load_lora")
+    assert loaded["folder"] == str(_snapshot(tmp_path, "org/style"))
+    assert _png_text(out["Image"][0])["loras"] == [
+        {"name": "style", "model": "org/style", "weight": 1}
+    ]
+    printed = capsys.readouterr().out
+    assert (
+        "downloading LoRA style (org/style) into the Hugging Face cache of host 'default'"
+        in printed
+    )
+    # The next run, without leave, reads the cache and downloads nothing.
+    user.write_text("")
+    run(flow, out_dir=str(tmp_path / "second"), run_id="r2", source_path=source)
+    assert len(_events(tmp_path, "download.files")) == 1
+    assert len(_events(tmp_path, "pipe.call")) == 2
+
+
+def test_models_pull_fetches_a_lora_and_list_shows_it(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _publish_lora(tmp_path, "org/style")
+    weight = "pytorch_lora_weights.safetensors"
+    source = _project(
+        tmp_path,
+        stub_python,
+        _folder_model(tmp_path) + f'[loras.style]\nmodel = "org/style"\nweight_name = "{weight}"\n',
+    )
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--check") == 1
+    printed = capsys.readouterr().out
+    assert f"style            no        org/style, {weight}" in printed
+    assert _cli(monkeypatch, "models", "pull", "style") == 0
+    printed = capsys.readouterr().out
+    assert (
+        "downloading LoRA style (org/style) into the Hugging Face cache of host 'default'"
+        in printed
+    )
+    assert "style: pulled: 1 files" in printed
+    (fetched,) = _events(tmp_path, "download.files")
+    assert fetched["files"] == [weight]
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
+    listed = json.loads(capsys.readouterr().out)
+    (row,) = listed["loras"]
+    assert row == {**row, "name": "style", "model": "org/style", "weightName": weight}
+    assert row["ready"] is True and row["file"].endswith(".wfpy/connectors.toml")
+    # Pulled again: in the cache already.
+    assert _cli(monkeypatch, "models", "pull", "--lora", "style") == 0
+    assert "style: in the cache already" in capsys.readouterr().out
+    assert len(_events(tmp_path, "download.files")) == 1
+
+
+def test_a_lora_name_of_no_table_folder_or_hub_id_is_refused_at_the_firing(
+    tmp_path: Path, stub_python: str
+) -> None:
+    source = _project(
+        tmp_path, stub_python, _folder_model(tmp_path) + _lora_table("style", tmp_path)
+    )
+    with pytest.raises(ValueError) as err:
+        _run(_flow(_illustrator(options={"loras": {"stlye": 1}})), tmp_path, source)
+    message = str(err.value)
+    assert "options['loras'] names 'stlye', which is no [loras.*] table of the run's" in message
+    assert "(they declare style)" in message
+    assert _events(tmp_path, "pipe.call") == []
+
+
+def test_a_load_that_may_download_only_a_lora_marks_its_host(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The end of a host's group removes the partial files of its downloads
+    only for a host that was sent a request that may download: a load whose
+    model may not, and whose LoRA may, is one."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    allowed = {"name": "style", "model": str(lora), "download": True}
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder, loras=[{**allowed, "download": False}]), timeout=60)
+        before = host._may_download
+        host.request(_load(folder, loras=[allowed]), timeout=60)
+        after = host._may_download
+    assert (before, after) == (False, True)
+
+
+# ── A LoRA file named twice; a LoRA the model takes in part ──
+
+
+def test_one_lora_file_under_two_names_is_refused_before_any_load(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Two names of one call that are one file, by its path or by a link to
+    it, would be one adapter, which diffusers gives the last weight twice:
+    refused naming both names and the file, before any load or call."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    link = tmp_path / "elsewhere" / "linked.safetensors"
+    link.parent.mkdir()
+    link.symlink_to(lora)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        errors = []
+        for second in (lora, link):
+            request = _generate(tmp_path, folder, 2)
+            request["loras"] = [
+                {"name": "style", "model": str(lora), "weight": 1.0},
+                {"name": "again", "model": str(second), "weight": 0.0},
+            ]
+            with pytest.raises(ModelHostError) as err:
+                host.request(request, timeout=60)
+            errors.append(err.value)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    for error, second in zip(errors, (lora, link)):
+        assert error.code == "bad-options" and error.lora == "again"
+        message = str(error)
+        assert message.startswith(
+            f"options['loras'] names one LoRA file twice: 'style' ({lora}) and 'again' "
+            f"({second}) are both "
+        )
+        assert str(lora) in message and "name it once" in message
+    assert _events(tmp_path, "pipe.load_lora") == []
+    assert _loras(tmp_path) == [{}]
+
+
+def test_two_agents_naming_one_file_by_two_names_share_its_adapter(
+    tmp_path: Path, stub_python: str
+) -> None:
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    source = _project(
+        tmp_path,
+        stub_python,
+        _folder_model(tmp_path) + _lora_table("style", lora) + _lora_table("same", lora.parent),
+    )
+    one = _illustrator(options={"steps": 2, "loras": {"style": 1}})
+    two = _illustrator(options={"steps": 2, "loras": {"same": 0.5}})
+
+    @workflow(outputs={"Image": File, "Other": File})
+    def flow() -> None:
+        s, i, j = _subjects("a lighthouse")(), one(), two()
+        connect(s.Out, i.Subject)
+        connect(s.Out, j.Subject)
+        connect(i.Image, "Image")
+        connect(j.Image, "Other")
+
+    _run(flow, tmp_path, source)
+    (loaded,) = _events(tmp_path, "pipe.load_lora")
+    adapter = loaded["adapter"]
+    assert sorted(_loras(tmp_path), key=lambda ran: ran[adapter]) == [
+        {adapter: 0.5},
+        {adapter: 1.0},
+    ]
+
+
+def test_a_lora_the_model_takes_in_part_is_refused_and_taken_out(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A LoRA of another model of the family: diffusers loads the layers the
+    model has and only warns of the others. Refused with the counts, the
+    half-loaded adapter deleted, the model kept, and the next call plain; a
+    LoRA all of whose layers are in the model is taken."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    part = _lora(tmp_path / "loras" / "part" / "part.safetensors", first=56)
+    whole = _lora(tmp_path / "loras" / "whole" / "whole.safetensors", first=48)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, part), timeout=60)
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+        # Not recorded as loaded: named again, it is loaded again, and refused.
+        with pytest.raises(ModelHostError):
+            host.request(_lora_request(tmp_path, folder, part), timeout=60)
+        host.request(_lora_request(tmp_path, folder, whole), timeout=60)
+    assert err.value.code == "lora-mismatch" and err.value.lora == "style"
+    assert str(err.value) == (
+        f"LoRA 'style' ({part}) does not fit model 'm' (StableDiffusionXLPipeline) whole: 8 of "
+        "the 16 layers it has weights for are in the model, and diffusers found no place for "
+        "the weights of 8, so it would act in part; it is a LoRA of another model. The model "
+        "is kept, without the LoRA"
+    )
+    loads = _events(tmp_path, "pipe.load_lora")
+    assert [event["folder"] for event in loads] == [str(part.parent)] * 2 + [str(whole.parent)]
+    deleted = [event["names"] for event in _events(tmp_path, "pipe.delete_adapters")]
+    assert deleted == [[loads[0]["adapter"]], [loads[0]["adapter"]]]
+    assert _loras(tmp_path) == [{}, {loads[2]["adapter"]: 1.0}]
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def test_a_lora_none_of_whose_layers_is_in_the_model_says_so_without_the_list(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """peft refuses a file none of whose layers the model has, with every
+    layer's name in its message; the refusal counts them instead."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    other = _lora(tmp_path / "loras" / "other.safetensors", first=100)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, other), timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert err.value.code == "lora-mismatch"
+    assert str(err.value) == (
+        f"LoRA 'style' ({other}) does not fit model 'm' (StableDiffusionXLPipeline): none of "
+        "the 16 layers it has weights for is in the model (peft's NoMatchingPeftModuleError), "
+        "so it is a LoRA of another kind of model. The model is kept, without the LoRA"
+    )
+    assert _loras(tmp_path) == [{}]
+
+
+def test_a_shape_refusal_keeps_the_line_that_names_the_sizes(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "other.safetensors", features=320)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+    assert (
+        "diffusers refused it with RuntimeError: Error(s) in loading state_dict for "
+        "UNet2DConditionModel: size mismatch for lora_unet_down_blocks_1_attentions_0_proj_0"
+        ".lora_down.weight: copying a param with shape torch.Size([128, 320]) from checkpoint, "
+        "the shape in current model is torch.Size([128, 640]). The model is kept"
+    ) in str(err.value)
+
+
+def test_a_loras_first_load_is_its_own_time_and_said_before_the_picture(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The call's time leaves out the adapter's first load, which the reply
+    and the run say on their own, before the line of the picture."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_LORA_LOAD_S=1.5) as host:
+        host.request(_load(folder), timeout=60)
+        first = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        again = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+    (made,) = first["adaptersLoaded"]
+    assert made["loadMs"] >= 1500
+    assert first["inferenceMs"] < 1500 and again["inferenceMs"] < 1500
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path) + _lora_table("style", lora))
+    _run(_flow(_illustrator(options={"steps": 2, "loras": {"style": 1}})), tmp_path, source)
+    lines = [line for line in capsys.readouterr().out.splitlines() if "[wfpy][agent]" in line]
+    said = [at for at, line in enumerate(lines) if "loaded LoRA style into m in" in line]
+    made_at = [at for at, line in enumerate(lines) if " generated Image: " in line]
+    assert len(said) == 1 and made_at and said[0] < made_at[0]
+
+
+def test_a_loras_adapter_counts_in_its_models_weights(tmp_path: Path, stub_python: str) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, stub_python, {"memory_mb": 10_000}) as host:
+        host.request(_load(folder), timeout=60)
+        before = host.request(_generate(tmp_path, folder, 2), timeout=60)["peakMb"]
+        host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        after = host.request(_generate(tmp_path, folder, 2), timeout=60)["peakMb"]
+    assert after - before == LORA_MB
+
+
+def test_release_forgets_the_models_adapters() -> None:
+    """A released model's pipelines and adapters go together: an adapter
+    left recorded would be taken as loaded into the pipeline made again."""
+    engine = host_program.DiffusersEngine.__new__(host_program.DiffusersEngine)
+    engine._torch = None
+    model = types.SimpleNamespace(
+        pipelines={"text-to-image": object()}, adapters={"wfpy_x": {}}, device="cpu"
+    )
+    engine.release(model)
+    assert model.pipelines == {} and model.adapters == {}
+
+
+def test_lcm_is_refused_on_a_scheduler_that_does_not_list_eulers(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """lcm is taken where the model's scheduler lists Euler's (the discrete
+    diffusion models'); Playground's EDM scheduler lists none, and is not of
+    flow matching."""
+    folder = _pipeline(
+        tmp_path / "models" / "m", extra={"scheduler": ["diffusers", "EDMEulerScheduler"]}
+    )
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        request = _generate(tmp_path, folder, 2)
+        request["options"]["sampler"] = "lcm"
+        with pytest.raises(ModelHostError) as err:
+            host.request(request, timeout=60)
+    assert err.value.code == "bad-options"
+    assert str(err.value) == (
+        "StableDiffusionXLPipeline runs EDMEulerScheduler, and sampler 'lcm' (LCMScheduler) is "
+        "not among the schedulers it can be replaced by; the samplers this model takes are none"
+    )
+
+
+# ── A LoRA's download ended at any point; a refusal after a first load ──
+_REVIEW_STYLE = {
+    "name": "style",
+    "model": "org/style",
+    "revision": None,
+    "weightName": None,
+    "download": True,
+    "tokenEnv": None,
+}
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@pytest.mark.parametrize("how", ["cancel", "host-killed", "host-stopped-closed", "closed"])
+def test_a_lora_download_ended_leaves_no_partial_file(
+    tmp_path: Path, stub_python: str, how: str
+) -> None:
+    _publish_lora(tmp_path, "org/style")
+    folder = _pipeline(tmp_path / "models" / "m")
+    with _stub_host(tmp_path, stub_python, None, WFPY_STUB_DOWNLOAD_S=5) as host:
+        assert host.request(_load(folder), timeout=60)["loadMs"] > 0
+        rid = host.submit(_load(folder, loras=[_REVIEW_STYLE]))
+        assert host.wait_for_event("downloading", 1, timeout=60)
+        assert host.pid is not None
+        download = _children_within(host.pid, 30)
+        deadline = time.monotonic() + 30
+        while not _incomplete(tmp_path, "org/style") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert download and _incomplete(tmp_path, "org/style"), "the download never began"
+        if how == "cancel":
+            host.cancel(rid)
+            with pytest.raises(ModelHostError) as err:
+                host.wait(rid, 60)
+            assert err.value.code == "cancelled"
+            assert _gone_within(download, 15)
+            assert _incomplete(tmp_path, "org/style") == []
+            # The model stays loaded.
+            assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+        elif how == "host-killed":
+            os.kill(host.pid, signal.SIGKILL)
+            host.close()
+        elif how == "host-stopped-closed":
+            os.kill(host.pid, signal.SIGSTOP)
+            host.close(wait_s=0.2)
+        else:
+            host.close()
+    assert not any(_alive(pid) for pid in download), download
+    assert _incomplete(tmp_path, "org/style") == []
+
+
+def test_review_a_first_lora_loaded_then_a_second_refused_leaves_the_next_call_plain(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m")
+    good = _lora(tmp_path / "loras" / "good.safetensors")
+    bad = _lora(tmp_path / "loras" / "bad.safetensors", features=647)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        request = _generate(tmp_path, folder, 2)
+        request["loras"] = [
+            {"name": "good", "model": str(good), "weight": 1.0},
+            {"name": "bad", "model": str(bad), "weight": 1.0},
+        ]
+        with pytest.raises(ModelHostError) as err:
+            host.request(request, timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert err.value.code == "lora-mismatch"
+    assert _loras(tmp_path) == [{}]
+
+
+def test_models_list_check_says_where_a_lora_is_in_plain_words(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A hub id not in the cache is "not in the cache", without the hub's
+    words of an offline look; one whose cache holds another revision says
+    which; a folder or file read where it is is found or not, its file
+    chosen as a run chooses it."""
+    _publish_lora(tmp_path, "org/style")
+    one = _lora(tmp_path / "loras" / "one" / "one.safetensors")
+    two = tmp_path / "loras" / "two"
+    _lora(two / "a.safetensors")
+    _lora(two / "b.safetensors")
+    tables = (
+        _folder_model(tmp_path)
+        + '[loras.style]\nmodel = "org/style"\n'
+        + '[loras.old]\nmodel = "org/style"\nrevision = "'
+        + "0" * 40
+        + '"\n'
+        + _lora_table("one", one)
+        + _lora_table("folder", one.parent)
+        + _lora_table("two", two)
+        + _lora_table("gone", tmp_path / "loras" / "gone")
+    )
+    source = _project(tmp_path, stub_python, tables)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+    rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["loras"]}
+    assert (rows["style"]["state"], rows["style"]["reason"]) == ("not-cached", "")
+    assert _cli(monkeypatch, "models", "pull", "style") == 0
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "list", "--check") == 1
+    lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
+    said = {
+        lines[at - 1].split()[0]: line
+        for at, line in enumerate(lines)
+        if at and (line.startswith(("in the cache", "not in the cache", "found", "not found")))
+    }
+    assert said["style"] == "in the cache"
+    assert said["old"] == (
+        f"not in the cache: it holds revision {COMMIT[:7]} of org/style, not 0000000: name the "
+        "revision it holds in the LoRA's table, or pull this one"
+    )
+    unread = "its file is found, and read only by a run"
+    assert said["one"] == f"found: a .safetensors file; {unread}"
+    assert (
+        said["folder"]
+        == f"found: a folder holding one .safetensors file, one.safetensors; {unread}"
+    )
+    assert said["two"] == (
+        "found, and refused: the folder holds 2 .safetensors files at its top (a.safetensors, "
+        "b.safetensors): name the LoRA's with weight_name"
+    )
+    assert said["gone"] == "not found: no such folder or file on this machine"
+
+
+def test_an_offline_host_says_it_cannot_download_a_lora(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _publish_lora(tmp_path, "org/style")
+    source = _project(
+        tmp_path,
+        stub_python,
+        _folder_model(tmp_path) + '[loras.style]\nmodel = "org/style"\n',
+        HF_HUB_OFFLINE="1",
+    )
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "style") == 1
+    printed = capsys.readouterr()
+    assert (
+        "HF_HUB_OFFLINE=1 in the environment of host 'default' forbids the download of the LoRA "
+        "org/style: remove it from the host's environment, or copy the LoRA's folder of the "
+        "Hugging Face cache from a machine that has it"
+    ) in printed.out + printed.err
+    assert _events(tmp_path, "download.files") == []
+
+
+def test_a_partial_load_refused_beside_a_loaded_lora_leaves_it_off(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The stand-in's load turns its adapter on, as diffusers' does; once
+    the partial one is deleted, the adapter loaded before is turned off
+    again, and the next call is plain."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    style = _lora(tmp_path / "loras" / "style" / "style.safetensors")
+    part = _lora(tmp_path / "loras" / "part" / "part.safetensors", first=56)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        host.request(_lora_request(tmp_path, folder, style), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_lora_request(tmp_path, folder, part), timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert err.value.code == "lora-mismatch"
+    (adapter,) = {event["adapter"] for event in _events(tmp_path, "pipe.load_lora")} - {
+        _events(tmp_path, "pipe.load_lora")[1]["adapter"]
+    }
+    assert _loras(tmp_path) == [{adapter: 1.0}, {}]

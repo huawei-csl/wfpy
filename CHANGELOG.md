@@ -389,6 +389,52 @@ and Claude Code a turn as well.
     `sampler` takes and the arguments `extra` may not set); and every name
     `transport=` takes. Whether a model's engine is installed is not in it:
     that is the host's to say.
+- Generation agents, LoRA adapters: `options={"loras": {"<name>": <weight>}}`
+  on `local`, for an image.
+  - A name is a `[loras.<name>]` table of the connectors files (`model`, a
+    hub id or a folder; `revision`; `weight_name`, a `.safetensors` file of
+    it by a relative path; `download`; `token_env`), read as the
+    `[models.*]` tables are: `download = true` counts in the user's file
+    only, and only outside the project. Without a table, a folder or a
+    `.safetensors` file on the machine, or a hub id, as `model=` takes them;
+    any other name is refused at the firing, with the tables there are.
+    Each weight is a number from -4 to 4, checked when the class is made.
+  - The engine loads a LoRA into a loaded model once, at the first call that
+    names it, and keeps it: safetensors only, from the cache or the folder,
+    no code. A call turns its LoRAs on at their weights, under the model's
+    lock, and turns them off after it, also when it is cancelled, refused
+    or raises: two agents on one model never load it again and never see
+    each other's LoRAs, also across text to image and image to image, which
+    share the model's modules. A LoRA's memory counts in the host's budget
+    and goes with its model. A LoRA's file is downloaded with the
+    permission a model has (`--allow-model-download` included), at the
+    firing or by `wfpy models pull` (a
+    `[loras.*]` name, or `--lora`), into the cache of the host of the
+    model; `wfpy models list` shows the tables, and with `--check` whether
+    each file is there.
+  - A LoRA is used whole or not at all. One diffusers refuses (matrices of
+    other sides, or no layer of the model), loads into no part of the model
+    (a LoRA of another kind of model), or loads in part (a LoRA of another
+    model of the family, some of whose layers the model lacks) fails the
+    firing with the new code `lora-mismatch`, naming both, with the counts
+    of a partial load; what was loaded is taken out and the model is kept,
+    without it.
+  - One file under two names of one agent's `loras` is refused with
+    `bad-options` before any load: it would be one adapter, given the last
+    weight twice. Two agents that name one file share its adapter.
+  - A LoRA's first load is its own time, said on its own line before the
+    picture's, and left out of the call's time.
+  - A host without `peft` says so only to an agent that names a LoRA. The
+    `local` extra gains `peft>=0.22`.
+  - `lcm` is taken by a model whose scheduler is one of diffusers' discrete
+    schedulers (it lists `EulerDiscreteScheduler` as compatible), as an LCM
+    LoRA needs; it was refused there. A flow-matching model still takes no
+    sampler.
+  - A PNG's `parameters` give the LoRAs and their weights; the option
+    schema of `agentTransports` describes `loras` (a `table` whose `keys`
+    are LoRA names and whose `valueType` is a number with the weight's
+    bounds), and an edit with a bad `loras` is refused by the decorator's
+    check.
 
 ### Changed
 - A `File` input that is not text reaches an agent by its path, and is no

@@ -118,6 +118,9 @@ def _stub_modules() -> Iterator[tuple[str, Path]]:
         if path.name == "_wfpy_stub.py":
             continue
         parts = list(path.relative_to(STUBS).with_suffix("").parts)
+        if parts[0] == "_peft":
+            # peft's folder, which a test can leave off a host's path.
+            parts.pop(0)
         if parts[-1] == "__init__":
             parts.pop()
         yield ".".join(parts), path
@@ -261,6 +264,58 @@ def drift() -> int:
             "diffusers.schedulers.scheduling_dpmsolver_multistep",
         ),
         ("_compatibles = []", "diffusers.schedulers.scheduling_flow_match_euler_discrete"),
+        ("_compatibles = []", "diffusers.schedulers.scheduling_edm_euler"),
+        # A LoRA: the warning of a model part it has no key of (the engine's
+        # refusal of a LoRA that loads into nothing), the refusals of
+        # set_adapters and of a model without peft, and the adapter that
+        # peft takes out again when its load fails (the model kept).
+        (
+            "No LoRA keys associated to {model_class_name} found with the {prefix=}. ",
+            "diffusers.loaders.peft",
+        ),
+        ("not in the list of present adapters: {all_adapters}.", "diffusers.loaders.lora_base"),
+        (
+            'raise ValueError("PEFT backend is required for this method.")',
+            "diffusers.loaders.lora_base",
+        ),
+        ("module.delete_adapter(adapter_name)", "diffusers.loaders.peft"),
+        ("self.peft_config.pop(adapter_name)", "diffusers.loaders.peft"),
+        (
+            "Make sure all LoRA param names contain `'lora'` substring.",
+            "diffusers.loaders.lora_pipeline",
+        ),
+        # A LoRA of another model of the family: diffusers loads the layers
+        # the model has and warns of the others' keys, joined by ", ", which
+        # the engine counts; it counts the layers that took the adapter by
+        # peft's lora_A, in the parts the pipeline loads a LoRA into.
+        (
+            "Loading adapter weights from state_dict led to unexpected keys found in the model:",
+            "diffusers.utils.peft_utils",
+        ),
+        (
+            "Loading adapter weights from state_dict led to missing keys in the model:",
+            "diffusers.utils.peft_utils",
+        ),
+        ("f\" {', '.join(lora_unexpected_keys)}. \"", "diffusers.utils.peft_utils"),
+        ("self.lora_A = nn.ModuleDict({})", "peft.tuners.lora.layer"),
+        (
+            "not found in the base model. Please check the target modules and try again.",
+            "peft.utils.other",
+        ),
+        (
+            '_lora_loadable_modules = ["unet", "text_encoder", "text_encoder_2"]',
+            "diffusers.loaders.lora_pipeline",
+        ),
+        # The hub's look into its cache checks the listing's files that the
+        # patterns leave: the engine's look gives the download's patterns.
+        (
+            "allow_patterns=allow_patterns, ignore_patterns=ignore_patterns",
+            "huggingface_hub._snapshot_download",
+        ),
+        (
+            "class LocalEntryNotFoundError(FileNotFoundError, EntryNotFoundError):",
+            "huggingface_hub.errors",
+        ),
     ]
     for text, module_name in [*sources.items(), *copied]:
         checked += 1

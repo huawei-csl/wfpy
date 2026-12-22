@@ -145,11 +145,14 @@ def _pid_namespace() -> str | None:
 
 
 class ModelHostError(RuntimeError):
-    """A host answered a request with an error (``_model_host.ERROR_CODES``)."""
+    """A host answered a request with an error (``_model_host.ERROR_CODES``).
+    ``lora`` names the LoRA of ``options["loras"]`` an error is of (a LoRA
+    not in the cache, or one that does not fit the model), when it is."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, lora: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.lora = lora
 
 
 class ModelHostDied(RuntimeError):
@@ -835,8 +838,13 @@ class ModelHost:
         """Write request ``rid`` within ``timeout``, which ``limit`` names in
         the message of a host that does not read it."""
         line = json.dumps({**message, "id": rid}, default=str) + "\n"
-        if message.get("download"):
-            # Before the write: the host may start a download once it reads it.
+        loras = message.get("loras")
+        if message.get("download") or (
+            isinstance(loras, list)
+            and any(isinstance(x, dict) and x.get("download") for x in loras)
+        ):
+            # Before the write: the host may start a download once it reads it,
+            # of the model or of a LoRA.
             self._may_download = True
         with self._guard:
             pending = self._pending.get(rid)
@@ -895,8 +903,11 @@ class ModelHost:
         reply = pending.reply or {}
         if not reply.get("ok"):
             error = reply.get("error") or {}
+            lora = error.get("lora")
             raise ModelHostError(
-                str(error.get("code") or "failed"), str(error.get("message") or "")
+                str(error.get("code") or "failed"),
+                str(error.get("message") or ""),
+                lora=lora if isinstance(lora, str) else None,
             )
         return reply
 

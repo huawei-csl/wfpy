@@ -40,8 +40,9 @@ env), as in a run from the IDE, which names ``opencode`` by default
 (:func:`run_default`). With no such table, OpenCode runs as ``opencode acp``
 on the model of its own configuration.
 
-The same files hold the ``[hosts.<name>]`` and ``[models.<name>]`` tables of
-generation agents (:func:`load_hosts`, :func:`load_models`). A host's
+The same files hold the ``[hosts.<name>]``, ``[models.<name>]`` and
+``[loras.<name>]`` tables of generation agents (:func:`load_hosts`,
+:func:`load_models`, :func:`load_loras`). A host's
 ``python`` and ``env`` are trusted as a connector's ``command`` and ``env``
 are: a checked-out project's ``.wfpy/connectors.toml`` names an executable
 that wfpy runs, and overrides the user's tables key by key. So is a model's
@@ -51,6 +52,7 @@ endpoint of the hub, ``HF_ENDPOINT``) could send the token anywhere anyway,
 so it is trusted as the project's own code is. A model's ``download`` is the
 exception: it counts in the user's file only, and a workspace's file that
 gives it is refused, since it would be a project allowing itself a download.
+A LoRA's ``download`` and ``token_env`` are read by the same rule.
 """
 
 from __future__ import annotations
@@ -209,8 +211,8 @@ def _read(path: Path | None) -> dict[str, dict[str, Any]]:
 
 
 def _read_kind(path: Path | None, kind: str) -> dict[str, dict[str, Any]]:
-    """The ``[<kind>.<name>]`` tables of one file: ``connectors``, ``hosts``
-    or ``models``. The three kinds share the files and their precedence."""
+    """The ``[<kind>.<name>]`` tables of one file: ``connectors``, ``hosts``,
+    ``models`` or ``loras``. The kinds share the files and their precedence."""
     if path is None or not path.is_file():
         return {}
     with open(path, "rb") as fp:
@@ -329,6 +331,14 @@ _MODEL_KEYS: dict[str, Any] = {
     "download": bool,
     "token_env": str,
 }
+#: The keys of a ``[loras.*]`` table.
+_LORA_KEYS: dict[str, Any] = {
+    "model": str,
+    "revision": str,
+    "weight_name": str,
+    "download": bool,
+    "token_env": str,
+}
 #: The limits a message of a wait past one names, with the file that set it,
 #: and the memory settings a generation past one is said to have gone past.
 _LIMITS = ("load_timeout_s", "cancel_grace_s", "wait_timeout_s", "memory_mb", "headroom_mb")
@@ -392,6 +402,23 @@ class ModelTable:
     token_env: str | None = None      # the variable that holds a Hugging Face token
     # The fake engine's keys (``_FAKE_KEYS``), sorted, so the table hashes.
     settings: tuple[tuple[str, Any], ...] = ()
+    origin: str = dataclasses.field(default="", compare=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class LoraTable:
+    """A ``[loras.<name>]`` table: a LoRA adapter a generation agent's
+    ``options["loras"]`` names, loaded into the agent's model. Its file is
+    the one safetensors file ``weight_name`` names in the repository or
+    folder ``model``, or the only one at its top when it names none."""
+
+    name: str
+    source: str = "default"
+    model: str = ""                   # a hub id, a folder or a .safetensors file; empty: the name
+    revision: str | None = None
+    weight_name: str | None = None    # the safetensors file in the repository or folder
+    download: bool = False            # this machine lets a run download it (user's file only)
+    token_env: str | None = None
     origin: str = dataclasses.field(default="", compare=False)
 
 
@@ -585,36 +612,11 @@ def load_models(
                     f"{read.where(key)}: {key} is the diffusers engine's, and the fake engine "
                     "downloads nothing: remove it"
                 )
-        routes = (
-            f"Allow it on this machine with download = true in [models.{name}] of the user's "
-            f"connectors file, for one run with wfpy run --allow-model-download, or download "
-            f"the model first with wfpy models pull {name}"
-        )
-        if table.get("download") is True and files.get("download") != user_path:
-            raise ValueError(
-                f"{read.where('download')}: download = true is read from the user's connectors "
-                f"file only ({user_path}), since a project may not allow itself a download. "
-                + routes
-            )
-        if table.get("download") is True and user_in_project:
-            raise ValueError(
-                f"{read.where('download')}: the user's connectors file is inside the project "
-                f"at {project}, where a project's own file would allow it a download, and its "
-                f"download = true does not count. Keep the user's file outside every project "
-                f"(XDG_CONFIG_HOME names its folder; ~/.config is inside the project when the "
-                f"home folder is), allow the download for one run with wfpy run "
-                f"--allow-model-download, or download the model first with wfpy models pull "
-                f"{name}"
-            )
+        _check_download(read, user_path, project if user_in_project else None, "model")
         read.check({**_MODEL_KEYS, **(_FAKE_KEYS if engine == "fake" else {})})
         if "fail_at" in table:
             read.one_of("fail_at", "generate", _FAKE_FAILS_AT)
-        token_env = table.get("token_env")
-        if token_env is not None and not _VARIABLE.fullmatch(token_env):
-            raise ValueError(
-                f"{read.where('token_env')}: token_env names the environment variable that "
-                f"holds a Hugging Face token, not {token_env!r}"
-            )
+        token_env = _token_env(read)
         found[name] = ModelTable(
             name=name,
             source=source,
@@ -629,6 +631,87 @@ def load_models(
             download=bool(table.get("download", False)),
             token_env=token_env,
             settings=tuple(sorted((k, table[k]) for k in _FAKE_KEYS if k in table)),
+            origin=read.origin(),
+        )
+    return found
+
+
+def _check_download(read: _Table, user_path: Path, project: Path | None, what: str) -> None:
+    """Refuse ``download = true`` set by another file than the user's, or by
+    a user's file inside the project (``project``, None when it is not):
+    either would be a project allowing itself a download. ``what`` is
+    ``model`` or ``LoRA``, for the message."""
+    table, files, name = read.table, read.files, read.name
+    if table.get("download") is not True:
+        return
+    pull = f"wfpy models pull {'--lora ' if read.kind == 'loras' else ''}{name}"
+    if files.get("download") != user_path:
+        raise ValueError(
+            f"{read.where('download')}: download = true is read from the user's connectors "
+            f"file only ({user_path}), since a project may not allow itself a download. "
+            f"Allow it on this machine with download = true in [{read.kind}.{name}] of the "
+            f"user's connectors file, for one run with wfpy run --allow-model-download, or "
+            f"download the {what} first with {pull}"
+        )
+    if project is not None:
+        raise ValueError(
+            f"{read.where('download')}: the user's connectors file is inside the project "
+            f"at {project}, where a project's own file would allow it a download, and its "
+            f"download = true does not count. Keep the user's file outside every project "
+            f"(XDG_CONFIG_HOME names its folder; ~/.config is inside the project when the "
+            f"home folder is), allow the download for one run with wfpy run "
+            f"--allow-model-download, or download the {what} first with {pull}"
+        )
+
+
+def _token_env(read: _Table) -> str | None:
+    token_env = read.table.get("token_env")
+    if token_env is not None and not _VARIABLE.fullmatch(token_env):
+        raise ValueError(
+            f"{read.where('token_env')}: token_env names the environment variable that "
+            f"holds a Hugging Face token, not {token_env!r}"
+        )
+    return token_env
+
+
+def load_loras(
+    start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
+) -> dict[str, LoraTable]:
+    """Every ``[loras.*]`` table a run starting at ``start`` sees, read as
+    the ``[models.*]`` tables are: ``download`` from the user's file only,
+    and outside the project only (``load_models``). ``weight_name`` is a
+    ``.safetensors`` file of the repository or folder, by a path inside it:
+    wfpy reads no other kind of weights."""
+    found: dict[str, LoraTable] = {}
+    user_path = user if user is not None else user_file()
+    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    project = _project_of(ws_path)
+    user_in_project = project is not None and _path_is_within(user_path, project)
+    for name, (table, source, files) in _merged_tables("loras", start, user, workspace).items():
+        read = _Table("loras", name, table, files)
+        read.check(_LORA_KEYS)
+        _check_download(read, user_path, project if user_in_project else None, "LoRA")
+        weight_name = table.get("weight_name")
+        if weight_name is not None:
+            parts = Path(weight_name).parts
+            if (
+                not weight_name.endswith(".safetensors")
+                or Path(weight_name).is_absolute()
+                or ".." in parts
+            ):
+                raise ValueError(
+                    f"{read.where('weight_name')}: weight_name names a .safetensors file inside "
+                    f"the repository or folder, by a relative path, not {weight_name!r}: wfpy "
+                    "reads no other kind of weights"
+                )
+        found[name] = LoraTable(
+            name=name,
+            source=source,
+            model=table.get("model", ""),
+            revision=table.get("revision"),
+            weight_name=weight_name,
+            download=bool(table.get("download", False)),
+            token_env=_token_env(read),
             origin=read.origin(),
         )
     return found

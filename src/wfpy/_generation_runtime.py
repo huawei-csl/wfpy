@@ -28,8 +28,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from wfpy import connectors
     from wfpy._model_host_client import HostSpec
-    from wfpy.connectors import ModelTable
+    from wfpy.connectors import LoraTable, ModelTable
 
 #: The transports that run a generation model. ``http-media`` is reserved:
 #: the name is taken, and an agent that names it is refused until it is built.
@@ -77,7 +78,7 @@ SAMPLERS = (
 class OptionRule:
     """What one key of ``options=`` takes."""
 
-    kind: str  # int | number | str | size | roles | table | sampler
+    kind: str  # int | number | str | size | roles | table | sampler | loras
     transports: tuple[str, ...]
     media: tuple[str, ...] = _MEDIA
     low: float | None = None
@@ -98,6 +99,7 @@ OPTIONS: dict[str, OptionRule] = {
     "revision": OptionRule("str", _LOCAL),
     "variant": OptionRule("str", _LOCAL),
     "sampler": OptionRule("sampler", _LOCAL),
+    "loras": OptionRule("loras", _LOCAL, media=("image",)),
     "quality": OptionRule("str", _HTTP),
     "background": OptionRule("str", _HTTP),
     "moderation": OptionRule("str", _HTTP),
@@ -105,6 +107,14 @@ OPTIONS: dict[str, OptionRule] = {
     "api": OptionRule("str", _HTTP),
     "extra": OptionRule("table", _BOTH),
 }
+
+#: The weights ``options["loras"]`` takes, each end included: a LoRA's
+#: weight is about 1 (0.5 to 1.5 in the libraries' examples, a negative
+#: weight turns its effect round), and one past 4 is more likely a mistyped
+#: number (40 for 0.4) than meant.
+LORA_WEIGHTS = (-4.0, 4.0)
+#: A hub id as ``options["loras"]`` takes one without a table: ``org/name``.
+_HUB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 
 #: The arguments of a pipeline's call that the local transport sets itself,
 #: which ``options["extra"]`` may not set, each with what to use in its
@@ -230,6 +240,17 @@ def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
             # A name of wfpy's table: a string, one of the names it holds.
             entry["type"] = "str"
             entry["values"] = list(SAMPLERS)
+        if rule.kind == "loras":
+            # A table an editor knows, of LoRA names to weights: each name a
+            # [loras.*] table, a hub id or a folder or file, resolved at the
+            # firing; each value a number within the bounds said.
+            entry["type"] = "table"
+            entry["keys"] = "lora"
+            entry["valueType"] = {
+                "type": "number",
+                "min": LORA_WEIGHTS[0],
+                "max": LORA_WEIGHTS[1],
+            }
         if key == "extra" and transport == LOCAL_TRANSPORT:
             # The arguments of the pipeline's call the transport sets itself,
             # which the decorator refuses (`_check_extra`).
@@ -302,7 +323,11 @@ def agent_transports() -> dict[str, Any]:
       engine of this version makes that kind from a model (``note`` says
       what a run does), which an editor does not offer; ``options``, each
       key it takes with its ``type`` (``int``, ``number``, ``str``,
-      ``size`` as ``"WIDTHxHEIGHT"``, ``roles``, ``table``), the ``kinds``
+      ``size`` as ``"WIDTHxHEIGHT"``, ``roles``, ``table``; ``loras`` is a
+      ``table`` whose ``keys`` are ``lora`` names, each a ``[loras.*]``
+      table, a hub id or a folder, which the firing resolves, and whose
+      values are of its ``valueType``, a number within its ``min`` and
+      ``max``), the ``kinds``
       it is for, and its bounds and notes: ``values``, the only strings a
       ``str`` takes (``sampler``: the names of wfpy's table), and
       ``refusedKeys``, the keys a ``table`` refuses (``extra``: the
@@ -554,8 +579,10 @@ def _check_options(where: str, transport: str, medium: str, options: Any, meta: 
                 f"{where}: no option {key!r}; the options it takes are {', '.join(taken)}"
             )
         if medium not in rule.media:
+            made = "images" if medium == "image" else "videos"
             raise TypeError(
-                f"{where}: option {key!r} is for a video agent, and this one makes images"
+                f"{where}: option {key!r} is for {' or '.join(rule.media)} agents, and this one "
+                f"makes {made}"
             )
         _check_value(where, key, rule, value)
     if transport == LOCAL_TRANSPORT and "extra" in options:
@@ -602,10 +629,41 @@ def _check_value(where: str, key: str, rule: OptionRule, value: Any) -> None:
     elif rule.kind == "sampler":
         if value not in SAMPLERS:
             raise wrong(f"one of {', '.join(SAMPLERS)}")
+    elif rule.kind == "loras":
+        _check_loras(where, value)
+        return
     if rule.low is not None and value < rule.low:
         raise wrong(f"at least {rule.low:g}")
     if rule.high is not None and value > rule.high:
         raise wrong(f"at most {rule.high:g}")
+
+
+def _check_loras(where: str, loras: Any) -> None:
+    """``options["loras"]``: a dict of LoRA names to weights. A name is
+    resolved at the firing (``resolve_loras``), as ``model=`` is: here only
+    its shape and its weight are checked."""
+    low, high = LORA_WEIGHTS
+    if not isinstance(loras, dict):
+        raise TypeError(
+            f"{where}: option 'loras' must be a dict of LoRA names to weights, not {loras!r}"
+        )
+    for name, weight in loras.items():
+        said = f"options['loras'][{name!r}]"
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise TypeError(
+                f"{where}: {said} is not the name of a LoRA: a [loras.*] table, a hub id or a "
+                "folder, without spaces around it"
+            )
+        if (
+            isinstance(weight, bool)
+            or not isinstance(weight, (int, float))
+            or not math.isfinite(weight)
+            or not low <= weight <= high
+        ):
+            raise TypeError(
+                f"{where}: {said} must be a number from {low:g} to {high:g}, the LoRA's weight, "
+                f"not {weight!r}"
+            )
 
 
 def _check_extra(where: str, extra: dict[str, Any]) -> None:
@@ -951,7 +1009,6 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     """The model an agent names, and the host it runs on, from the
     ``[models.*]`` and ``[hosts.*]`` tables the run sees."""
     from wfpy import connectors
-    from wfpy._model_host_client import HostSpec, host_python, host_python_source
 
     source = options.get("source_path")
     name = str(spec.model or "").strip()
@@ -973,7 +1030,14 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
                 "declares"
             )
         host = connectors.HostTable(name="default")
-    spec_host = HostSpec(
+    return Resolved(model=table, host=_host_spec(host))
+
+
+def _host_spec(host: connectors.HostTable) -> HostSpec:
+    """The host a ``[hosts.*]`` table describes, as the client starts it."""
+    from wfpy._model_host_client import HostSpec, host_python, host_python_source
+
+    return HostSpec(
         name=host.name,
         python=host_python(host.python),
         device=host.device,
@@ -988,11 +1052,61 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
         python_source=host_python_source(host.python, host.python_where),
         limits_where=host.limits_where,
     )
-    return Resolved(model=table, host=spec_host)
 
 
 def _model_id(table: ModelTable) -> str:
     return table.model or table.name
+
+
+def resolve_loras(options: dict[str, Any], source: Any) -> list[tuple[LoraTable, float]]:
+    """The LoRAs of ``options["loras"]``, in the order written, each with its
+    weight. A name is a ``[loras.*]`` table of the run's connectors files;
+    without one, a folder or a ``.safetensors`` file on this machine, or a
+    hub id (``org/name``), as ``model=`` takes a model without a table, so
+    that a workflow can name a LoRA without a connectors file. Any other
+    name is refused: a table's name written wrong would otherwise be looked
+    for on the hub."""
+    from wfpy import connectors
+
+    given = options.get("loras") or {}
+    if not given:
+        return []
+    tables = connectors.load_loras(source)
+    found: list[tuple[LoraTable, float]] = []
+    for name, weight in given.items():
+        table = tables.get(name)
+        if table is None:
+            path = Path(name).expanduser()
+            if path.is_dir() or (path.is_file() and path.suffix == ".safetensors"):
+                table = connectors.LoraTable(name=name, model=str(path.resolve()))
+            elif path.exists():
+                raise ValueError(
+                    f"options['loras'] names the file {name}, which is not a .safetensors "
+                    "file: wfpy reads no other kind of weights"
+                )
+            elif _HUB_ID.fullmatch(name):
+                table = connectors.LoraTable(name=name, model=name)
+            else:
+                known = ", ".join(sorted(tables)) or "none"
+                raise ValueError(
+                    f"options['loras'] names {name!r}, which is no [loras.*] table of the "
+                    f"run's connectors files (they declare {known}), no folder or .safetensors "
+                    "file on this machine, and no hub id (org/name)"
+                )
+        found.append((table, float(weight)))
+    return found
+
+
+def _lora_id(table: LoraTable) -> str:
+    return table.model or table.name
+
+
+def describe_lora(table: LoraTable) -> str:
+    lora_id = _lora_id(table)
+    revision = f"@{table.revision[:7]}" if table.revision else ""
+    if lora_id == table.name and not revision:
+        return table.name
+    return f"{table.name} ({lora_id}{revision})"
 
 
 def describe_model(table: ModelTable) -> str:
@@ -1050,6 +1164,7 @@ def invoke_generation(
         table = resolved.model
         name = table.name
         host_name = resolved.host.name
+        loras = resolve_loras(options, plan_options.get("source_path"))
         medium = output_medium(output_ports) or "image"
         fire_count = int(plan_options.get("_wf_fire_count", 0) or 0)
         attempt = int(plan_options.get("_wf_attempt", 0) or 0)
@@ -1075,7 +1190,7 @@ def invoke_generation(
         revision = table.revision or options.get("revision")
         variant = table.variant or options.get("variant")
         # What the transport has used already, or the load: not the call's.
-        used = ("seed", "roles", "negative_prompt", "revision", "variant")
+        used = ("seed", "roles", "negative_prompt", "revision", "variant", "loras")
         call_options = {k: v for k, v in options.items() if k not in used}
         debug_meta.update(
             engine=table.engine,
@@ -1124,6 +1239,22 @@ def invoke_generation(
             "tokenEnv": table.token_env,
             "settings": dict(table.settings),
         }
+        if loras:
+            # The load makes sure each LoRA's file is in the host's cache, with
+            # the permission to download it that a model has; the generation
+            # loads it into the model, once, and runs with it at its weight.
+            allowed = bool(plan_options.get("allow_model_download"))
+            load["loras"] = [
+                {
+                    "name": lora.name,
+                    "model": _lora_id(lora),
+                    "revision": lora.revision,
+                    "weightName": lora.weight_name,
+                    "download": bool(lora.download or allowed),
+                    "tokenEnv": lora.token_env,
+                }
+                for lora, _ in loras
+            ]
         request = {
             "op": "generate",
             "key": key,
@@ -1135,6 +1266,17 @@ def invoke_generation(
             "outputs": outputs,
             "parameters": {"instance": instance, "fireCount": fire_count, "attempt": attempt},
         }
+        if loras:
+            request["loras"] = [
+                {
+                    "name": lora.name,
+                    "model": _lora_id(lora),
+                    "revision": lora.revision,
+                    "weightName": lora.weight_name,
+                    "weight": weight,
+                }
+                for lora, weight in loras
+            ]
         publish = plan_options.get("_wf_event_publish")
 
         def on_event(event: dict[str, Any]) -> None:
@@ -1152,7 +1294,9 @@ def invoke_generation(
                 publish({"type": f"agent.generation.{kind}", **fields})
 
         timeout_s = float(spec.timeout_ms) / 1000.0
-        said = _DownloadLines(f"[wfpy][agent] {instance}", table, host.spec.name)
+        said = _DownloadLines(
+            f"[wfpy][agent] {instance}", table, host.spec.name, {t.name: t for t, _ in loras}
+        )
 
         def on_load_event(event: dict[str, Any]) -> None:
             said.event(event)
@@ -1186,6 +1330,16 @@ def invoke_generation(
             on_released=on_released,
         )
         load_ms = int(loaded.get("loadMs") or 0)
+        # A LoRA loaded by this firing, before what the firing made: its load
+        # is its own time, not the call's.
+        adapters = list(reply.get("adaptersLoaded") or [])
+        for adapter in adapters:
+            ms = int(adapter.get("loadMs") or 0)
+            took = f"{ms} ms" if ms < 1000 else f"{ms / 1000:.1f} s"
+            print(
+                f"[wfpy][agent] {instance}: loaded LoRA {adapter.get('name')} into {name} in "
+                f"{took} ({int(adapter.get('weightsMb') or 0):,} MB)"
+            )
         written = {str(item["port"]): item for item in reply.get("outputs") or []}
         for port in output_ports:
             item = written.get(port) or {}
@@ -1207,6 +1361,12 @@ def invoke_generation(
                 debug_meta[field] = loaded[field]
         if "peakMb" in reply:
             debug_meta["peakMb"] = reply["peakMb"]
+        if adapters:
+            debug_meta["adaptersLoaded"] = adapters
+        if loras:
+            debug_meta["loras"] = reply.get("loras") or [
+                {"name": lora.name, "weight": weight} for lora, weight in loras
+            ]
         past = reply.get("overBudget")
         if isinstance(past, dict):
             print(f"[wfpy][agent] {instance}: {_over_budget(past, host.spec, name)}")
@@ -1223,7 +1383,11 @@ def invoke_generation(
             Path(output["path"]).unlink(missing_ok=True)
         if table is not None and getattr(exc, "code", None) == "not-cached":
             source = plan_options.get("source_path")
-            error = _not_cached(exc, instance, table, revision, host_name, source)
+            lora = getattr(exc, "lora", None)
+            if lora:
+                error = _lora_not_cached(exc, instance, str(lora), host_name, source)
+            else:
+                error = _not_cached(exc, instance, table, revision, host_name, source)
             return "", [], error, debug_meta
         return "", [], _with_context(exc, instance, name, host_name), debug_meta
     except BaseException:
@@ -1266,7 +1430,7 @@ def _with_context(exc: Exception, instance: str, model: str, host: str) -> Excep
 
     where = f"{instance}: model '{model}'" + (f" on host '{host}'" if host else "")
     if isinstance(exc, ModelHostError):
-        error: Exception = ModelHostError(exc.code, f"{where}: {exc}")
+        error: Exception = ModelHostError(exc.code, f"{where}: {exc}", lora=exc.lora)
     elif isinstance(exc, (ModelHostTimeout, ModelHostDied, ModelHostStartError)):
         error = type(exc)(f"{where}: {exc}")
     elif isinstance(exc, ModelHostInterrupted):
@@ -1294,31 +1458,47 @@ class _DownloadLines:
     naming the model and the host, one every ``PROGRESS_LINE_S`` while it
     goes on, and one at its end."""
 
-    def __init__(self, prefix: str, table: ModelTable, host: str) -> None:
+    def __init__(
+        self,
+        prefix: str,
+        table: ModelTable,
+        host: str,
+        loras: dict[str, LoraTable] | None = None,
+    ) -> None:
         self.prefix = prefix
         self.table = table
         self.host = host
-        self.began = False
+        self.loras = loras or {}
+        self.began: str | None = None
         self.last = 0.0
 
     def event(self, event: dict[str, Any]) -> None:
+        """A download's event: of the model, or of the LoRA its ``lora``
+        names, whose download comes after the model's."""
         kind = event.get("event")
-        if kind == "downloading" and not self.began:
-            self.began = True
+        lora = self.loras.get(str(event.get("lora"))) if event.get("lora") else None
+        named = lora.name if lora is not None else self.table.name
+        if kind == "downloading" and event.get("cache") is not None and self.began != named:
+            self.began = named
             self.last = time.monotonic()
+            what = (
+                f"LoRA {describe_lora(lora)}"
+                if lora is not None
+                else f"model {describe_model(self.table)}"
+            )
             print(
-                f"{self.prefix}: downloading model {describe_model(self.table)} into the Hugging "
-                f"Face cache of host '{self.host}' ({event.get('cache')})"
+                f"{self.prefix}: downloading {what} into the Hugging Face cache of host "
+                f"'{self.host}' ({event.get('cache')})"
             )
         elif kind == "downloading" and time.monotonic() - self.last >= PROGRESS_LINE_S:
             self.last = time.monotonic()
             print(
-                f"{self.prefix}: downloading {self.table.name}: {_megabytes(event.get('bytes'))} "
+                f"{self.prefix}: downloading {named}: {_megabytes(event.get('bytes'))} "
                 f"so far, in {event.get('seconds')} s"
             )
         elif kind == "downloaded":
             print(
-                f"{self.prefix}: downloaded {self.table.name}: {_megabytes(event.get('bytes'))} "
+                f"{self.prefix}: downloaded {named}: {_megabytes(event.get('bytes'))} "
                 f"in {event.get('seconds')} s"
             )
 
@@ -1413,6 +1593,31 @@ def _not_cached(
     return error
 
 
+def _lora_not_cached(exc: Exception, instance: str, name: str, host: str, source: Any) -> Exception:
+    """A LoRA this run may not download, with the three ways to allow it."""
+    from wfpy import connectors
+    from wfpy._model_host_client import ModelHostError
+
+    table = connectors.load_loras(source).get(name)
+    key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
+    on_host = "" if host == "default" else f" --host {host}"
+    workflow = _shown_path(str(source)) if source else "<workflow>.py"
+    allow = (
+        f"download = true in [loras.{key}] of {_home_path(connectors.user_file())}"
+        if table is not None
+        else f"a [loras.{key}] table with download = true in {_home_path(connectors.user_file())}"
+    )
+    message = (
+        f"{instance}: {exc}\n"
+        f"  Download it once:              wfpy models pull --lora {name}{on_host}\n"
+        f"  Or let this run download it:   wfpy run {workflow} --allow-model-download\n"
+        f"  Or allow it on this machine:   {allow}"
+    )
+    error = ModelHostError("not-cached", message, lora=name)
+    error.__cause__ = exc
+    return error
+
+
 def _pull_request(table: ModelTable, revision: str | None, download: bool) -> dict[str, Any]:
     return {
         "op": "pull",
@@ -1481,13 +1686,99 @@ def pull_model(
     return {**reply, "engine": table.engine, "host": resolved.host.name}
 
 
+def lora_host(workspace: str, host: str | None = None) -> connectors.HostTable:
+    """The host whose cache ``wfpy models pull --lora`` fills: ``host``, or
+    the one host the diffusers models of the ``[models.*]`` tables run on
+    (``default`` when they name none). A LoRA has no host of its own: it is
+    loaded into a model, on the model's host."""
+    from wfpy import connectors
+
+    hosts = connectors.load_hosts(workspace)
+    if host is None:
+        named = sorted(
+            {t.host for t in connectors.load_models(workspace).values() if t.engine != "fake"}
+        )
+        if len(named) > 1:
+            raise ValueError(
+                f"the [models.*] tables run on the hosts {', '.join(named)}: say into which "
+                "host's cache the LoRA goes with --host"
+            )
+        host = named[0] if named else "default"
+    table = hosts.get(host)
+    if table is None:
+        if host != "default":
+            raise ValueError(f"no [hosts.*] table declares host {host!r}")
+        table = connectors.HostTable(name="default")
+    return table
+
+
+def pull_lora(
+    name: str,
+    *,
+    workspace: str,
+    revision: str | None = None,
+    download: bool = True,
+    host: str | None = None,
+    say: Any = print,
+) -> dict[str, Any]:
+    """``wfpy models pull --lora``: the LoRA ``options["loras"]`` would name
+    by ``name``, put in the cache of its host (``lora_host``), or with
+    ``download`` false whether it is there. A folder or a file is not
+    pulled: it is loaded where it is."""
+    from wfpy._model_host_client import REGISTRY, Generations, pull
+
+    ((table, _),) = resolve_loras({"loras": {name: 1.0}}, workspace)
+    lora_id = _lora_id(table)
+    if Path(lora_id).is_absolute():
+        raise ValueError(
+            f"LoRA {name!r} is {lora_id}, which a run loads where it is: a folder or a file is "
+            "not pulled"
+        )
+    spec = _host_spec(lora_host(workspace, host))
+    said: list[float] = []
+
+    def on_event(event: dict[str, Any]) -> None:
+        if event.get("event") == "downloading" and not said:
+            said.append(time.monotonic())
+            say(
+                f"downloading LoRA {describe_lora(table)} into the Hugging Face cache of host "
+                f"'{spec.name}' ({event.get('cache')})"
+            )
+        elif event.get("event") == "downloading" and time.monotonic() - said[-1] >= PROGRESS_LINE_S:
+            said.append(time.monotonic())
+            say(f"  {_megabytes(event.get('bytes'))} so far, in {event.get('seconds')} s")
+        elif event.get("event") == "downloaded":
+            say(f"  {_megabytes(event.get('bytes'))} in {event.get('seconds')} s")
+
+    request = {
+        "op": "pull",
+        "engine": "diffusers",
+        "kind": "lora",
+        "name": table.name,
+        "model": lora_id,
+        "revision": revision or table.revision,
+        "weightName": table.weight_name,
+        "tokenEnv": table.token_env,
+        "download": download,
+    }
+    generations = Generations()
+    REGISTRY.run_started()
+    try:
+        started, _ = REGISTRY.host_for(spec, generations)
+        reply = pull(started, request, on_event=on_event, generations=generations)
+    finally:
+        REGISTRY.run_finished()
+    return {**reply, "engine": "diffusers", "host": spec.name}
+
+
 def model_tables(workspace: str) -> dict[str, Any]:
-    """The ``[models.*]`` and ``[hosts.*]`` tables a run from ``workspace``
-    sees, each with the file that set it (``wfpy models list``)."""
+    """The ``[models.*]``, ``[hosts.*]`` and ``[loras.*]`` tables a run from
+    ``workspace`` sees, each with the file that set it (``wfpy models list``)."""
     from wfpy import connectors
 
     models = connectors.load_models(workspace)
     hosts = connectors.load_hosts(workspace)
+    loras = connectors.load_loras(workspace)
     return {
         "models": [
             {
@@ -1512,5 +1803,16 @@ def model_tables(workspace: str) -> dict[str, Any]:
                 "file": h.origin,
             }
             for h in sorted(hosts.values(), key=lambda h: h.name)
+        ],
+        "loras": [
+            {
+                "name": t.name,
+                "model": _lora_id(t),
+                "revision": t.revision,
+                "weightName": t.weight_name,
+                "download": t.download,
+                "file": t.origin,
+            }
+            for t in sorted(loras.values(), key=lambda t: t.name)
         ],
     }
