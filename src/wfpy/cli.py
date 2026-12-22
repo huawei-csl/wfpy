@@ -18,11 +18,17 @@ import importlib
 import importlib.util
 import json
 import logging
+import os
+import shlex
+import signal
 import sys
+import time
+import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from wfpy._source_bytes import lenient_text
+from wfpy._stop_runtime import RunStopped, the_process_is_the_run
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
     format_dynamic_workflow_identity_error,
@@ -378,6 +384,8 @@ def cmd_run(args: argparse.Namespace) -> None:
     except SourceNotImported as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
+    except KeyboardInterrupt as exc:
+        _interrupted(args, exc, f"wfpy: interrupted while importing {args.file}; nothing ran")
     workflows = _find_workflows(module)
 
     if not workflows:
@@ -429,7 +437,129 @@ def cmd_run(args: argparse.Namespace) -> None:
         if candidate.is_file():
             agent_tool_registry = str(candidate)
 
-    outputs = run(
+    try:
+        # The process is this run: a stop at once ends what it started.
+        with the_process_is_the_run():
+            outputs = _run_from_cli(run, target, inputs, agent_tool_registry, args)
+    except RunStopped as exc:
+        if exc.finished and exc.outputs is not None:
+            _print_outputs(exc.outputs)
+        _interrupted(args, exc, _stopped_line(exc, args))
+    except KeyboardInterrupt as exc:
+        _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
+    _print_outputs(outputs)
+
+
+def _print_outputs(outputs: dict[str, Any]) -> None:
+    print("\n=== Workflow outputs ===")
+    for port_name, values in outputs.items():
+        if values is None:
+            print(f"  {port_name}: (no output)")
+        elif isinstance(values, list) and len(values) == 1:
+            print(f"  {port_name}: {values[0]}")
+        else:
+            print(f"  {port_name}: {values}")
+
+
+def _interrupted(args: argparse.Namespace, exc: BaseException, line: str) -> NoReturn:
+    """End `wfpy run` after a Ctrl-C as Python ends after an interrupt: by
+    SIGINT, so that a shell or a `make` that runs it stops too (a shell
+    goes on after a child that exited by itself, 130 or not). Its traceback
+    with --verbose, then one line.
+
+    After a first stop, through Python's own ending (the outputs flushed,
+    `atexit` run): the interrupt is raised again, out of `main()`, with no
+    traceback, and the interpreter ends by SIGINT once it has finalized.
+    A run stopped at once does not wait for its firings' threads: the
+    streams are flushed here and the signal sent at once. Where there is no
+    such ending (Windows), the exit status is 130."""
+    if getattr(args, "verbose", False):
+        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+    print(line, file=sys.stderr, flush=True)
+    if os.name == "posix" and isinstance(exc, RunStopped) and exc.at_once:
+        _end_by_sigint()
+    _end_as_python_does(again_at_once=True)
+
+
+def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
+    """End the command after a Ctrl-C, its line printed, as Python ends
+    after an interrupt: the interrupt raised again, out of `main()`, with no
+    traceback, so that the interpreter finalizes (the outputs flushed,
+    `atexit` run: a model host closed) and ends by SIGINT. With
+    `again_at_once` (`wfpy run`), another Ctrl-C while it finalizes ends it
+    at once; without (`wfpy models`), it interrupts the close of a host as
+    before, which `atexit` then closes again, killing it, so that a host
+    left stopped is not left behind. Where there is no such ending
+    (Windows), the exit status is 130."""
+    if os.name != "posix":  # pragma: no cover - Windows is not tested
+        sys.exit(130)
+    if again_at_once:
+        # Another Ctrl-C while the interpreter ends ends it at once, by the
+        # same signal, with no traceback of the exit's own code.
+        signal.signal(signal.SIGINT, _end_at_once)
+    hook = sys.excepthook
+
+    def _quiet(kind: type[BaseException], value: BaseException, tb: Any) -> None:
+        if not issubclass(kind, KeyboardInterrupt):
+            hook(kind, value, tb)
+
+    sys.excepthook = _quiet
+    raise KeyboardInterrupt from None
+
+
+def _end_by_sigint() -> NoReturn:
+    """End the process by SIGINT now: the streams flushed first, the
+    default action of the signal put back."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001 - a closed stream; the end goes on
+            pass
+    logging.shutdown()
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGINT)
+    # The signal ends the process as it arrives; should it not (blocked by
+    # a thread's mask), the status a shell would have shown.
+    time.sleep(1.0)
+    os._exit(130)
+
+
+def _end_at_once(signum: int, frame: object) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGINT)
+    time.sleep(1.0)
+    os._exit(130)
+
+
+def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
+    """The line of a run a Ctrl-C stopped: how to carry it on, a command a
+    shell runs as it is printed (its paths quoted, its workflow named)."""
+    run_dir = exc.run_dir
+    if exc.finished:
+        return f"wfpy: run {run_dir.name} had finished when it was interrupted: {run_dir}"
+    command = ["wfpy", "run", str(args.file)]
+    if getattr(args, "workflow", None):
+        command += ["--workflow", args.workflow]
+    command += ["--resume-from", str(run_dir)]
+    if exc.at_once and not (run_dir / "run.wf-checkpoint.json").is_file():
+        if exc.steps:
+            command += ["--at-step", str(exc.steps)]
+            return (
+                f"wfpy: run {run_dir.name} stopped at once, without a checkpoint; resume it "
+                f"at its last step: {shlex.join(command)}"
+            )
+        return f"wfpy: run {run_dir.name} stopped at once, without a checkpoint: {run_dir}"
+    return f"wfpy: run {run_dir.name} stopped; resume it: {shlex.join(command)}"
+
+
+def _run_from_cli(
+    run: Any,
+    target: Any,
+    inputs: dict[str, Any],
+    agent_tool_registry: str | None,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    outputs: dict[str, Any] = run(
         target,
         inputs=inputs or None,
         out_dir=args.out_dir,
@@ -481,16 +611,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         at_step=getattr(args, "at_step", None),
         allow_model_download=getattr(args, "allow_model_download", False),
     )
-
-    # Print outputs
-    print("\n=== Workflow outputs ===")
-    for port_name, values in outputs.items():
-        if values is None:
-            print(f"  {port_name}: (no output)")
-        elif isinstance(values, list) and len(values) == 1:
-            print(f"  {port_name}: {values[0]}")
-        else:
-            print(f"  {port_name}: {values}")
+    return outputs
 
 
 # What `wfpy skills` takes in place of a workflow file. These act on the skills
@@ -594,7 +715,7 @@ def cmd_models(args: argparse.Namespace) -> None:
                 "cache, and a later pull fetches the rest",
                 file=sys.stderr,
             )
-            sys.exit(130)
+            _end_as_python_does(again_at_once=False)
         except (ValueError, RuntimeError, TimeoutError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -622,7 +743,7 @@ def cmd_models(args: argparse.Namespace) -> None:
                 row.update(_lora_check(row, args.workspace))
         except KeyboardInterrupt:
             print("interrupted: the check was stopped", file=sys.stderr)
-            sys.exit(130)
+            _end_as_python_does(again_at_once=False)
     # With --check, a model or a LoRA that would not load fails the command.
     checked = tables["models"] + tables["loras"]
     status = 1 if args.check and not all(row["ready"] for row in checked) else 0

@@ -3184,6 +3184,14 @@ if with_other:
     while not other:
         time.sleep(0.05)
     result.update(other=other, other_in_flight=sent["other_in_flight"])
+if times == 2:
+    # A program's stop at once signals no process: the host is left to the
+    # registry's rule, which kills a host that ignores the cancel after the
+    # grace.
+    result["status_at_return"] = hosts[0]._proc.poll()
+    deadline = time.monotonic() + 30
+    while hosts[0]._proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
 result.update(hosts=len(hosts), status=hosts[0]._proc.poll())
 REGISTRY.run_finished()
 print(json.dumps(result))
@@ -3211,13 +3219,17 @@ def test_an_interrupt_in_a_generation_of_a_control_body_cancels_it(
     """Once: the generation is cancelled, its model let go, and another run
     keeps its host and its generation; one that ends anyway, in a decode a
     cancel does not stop, leaves no file. Twice: the second interrupt, in the
-    cancel's grace, kills the host at once."""
+    cancel's grace, ends the run at once; the host, which a program's run
+    signals no process of, is killed by the registry's own rule at the end
+    of the grace (3 s here)."""
     script = _script(tmp_path, _IN_A_BODY)
     slow, steps = _SLOW_MODEL[model]
     with_other = times == 1 and model == "steps"
+    grace = 3 if times == 2 else 30
     source = _project(
         tmp_path,
-        "[hosts.default]\nmax_concurrent = 2\nwait_timeout_s = 5\ncancel_grace_s = 30\n"
+        "[hosts.default]\nmax_concurrent = 2\nwait_timeout_s = 5\n"
+        f"cancel_grace_s = {grace}\n"
         f'[models.slow]\nengine = "fake"\n{slow}\n'
         '[models.quick]\nengine = "fake"\nstep_ms = 100\n',
     )
@@ -3238,8 +3250,10 @@ def test_an_interrupt_in_a_generation_of_a_control_body_cancels_it(
         timeout=120,
     )
     assert done.returncode == 0, done.stderr[-3000:]
-    result = json.loads(done.stdout.strip().splitlines()[-1])
-    # 10,000 steps would take 1,000 s, and the grace is 30 s.
+    # A firing the second interrupt left running can log its end after it.
+    result = json.loads([line for line in done.stdout.splitlines() if line.startswith("{")][-1])
+    # 10,000 steps would take 1,000 s, and the grace is 30 s; with two
+    # interrupts, the run returned before the grace ended (the host lived).
     assert result["interrupted"] and result["after_s"] < 10, result
     if times == 2:
         # Sent once the cancel was written: the second interrupt ended it.
@@ -3250,6 +3264,7 @@ def test_an_interrupt_in_a_generation_of_a_control_body_cancels_it(
     if times == 1:
         assert result["again"] == 1 and result["status"] is None, result
     else:
+        assert result["status_at_return"] is None, result
         assert result["status"] == -signal.SIGKILL, result
 
 

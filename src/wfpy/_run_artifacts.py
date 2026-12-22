@@ -246,6 +246,9 @@ class _ViewerOverlayWriter:
         self._active_map: dict[str, _ViewerOverlayActive] = {}
         self._last_active_key: str | None = None
         self._running = True
+        #: Set by cleanup(): a firing still running after a stop at once
+        #: writes the live file no more.
+        self._ended = False
 
     @property
     def active_entries(self) -> list[_ViewerOverlayActive]:
@@ -304,12 +307,14 @@ class _ViewerOverlayWriter:
             self._write(active=None, running=False)
 
     def cleanup(self) -> None:
-        """Delete the live overlay file."""
+        """Delete the live overlay file, and write it no more."""
 
-        try:
-            self._live_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        with self._lock:
+            self._ended = True
+            try:
+                self._live_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _write(
         self,
@@ -323,7 +328,7 @@ class _ViewerOverlayWriter:
             )
         else:
             key = "none"
-        if key == self._last_active_key and running == self._running:
+        if self._ended or (key == self._last_active_key and running == self._running):
             return
 
         self._last_active_key = key
@@ -417,10 +422,13 @@ class _AgentContextWriter:
         self._source_path = source_path
         self._live_path = live_path
         self._last_signature: str = ""
+        self._ended = False
 
     def write(self) -> None:
         """Write the overlay if anything changed since last write."""
 
+        if self._ended:
+            return
         sig = self._signature()
         if sig == self._last_signature:
             return
@@ -437,8 +445,9 @@ class _AgentContextWriter:
             pass
 
     def cleanup(self) -> None:
-        """Delete the live file."""
+        """Delete the live file, and write it no more."""
 
+        self._ended = True
         try:
             self._live_path.unlink(missing_ok=True)
         except OSError:
@@ -499,8 +508,11 @@ class _ContextLiveWriter:
         self._source_path = source_path
         self._live_path = live_path
         self._last_sig: str = ""
+        self._ended = False
 
     def write(self) -> None:
+        if self._ended:
+            return
         sig = f"{self._plan.context_version}:{len(self._plan.context_journal)}"
         if sig == self._last_sig:
             return
@@ -517,6 +529,7 @@ class _ContextLiveWriter:
             pass
 
     def cleanup(self) -> None:
+        self._ended = True
         try:
             self._live_path.unlink(missing_ok=True)
         except OSError:
