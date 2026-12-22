@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -44,6 +45,7 @@ import wfpy
 from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
+from wfpy import _model_host_client as _client_module
 from wfpy._model_host_client import (
     CLOSE_WAIT_S,
     REGISTRY,
@@ -57,8 +59,20 @@ from wfpy._model_host_client import (
 )
 
 STUBS = Path(__file__).resolve().parent / "model_host_stubs"
+#: macOS's libproc and waitid, answered on Linux (``macos_fakes``).
+MACOS_FAKES = Path(__file__).resolve().parent / "macos_fakes"
 MIB = 1024 * 1024
 _POSIX = os.name == "posix"
+_LINUX_PROC = Path("/proc/self/fd").is_dir()
+#: A test that reads another process's open files, as the end of a download
+#: does: Linux's /proc, or macOS's libproc.
+_READS_OPEN_FILES = pytest.mark.skipif(
+    not _client_module._open_files_readable(),
+    reason="reads another process's open files: Linux's /proc, or macOS's libproc",
+)
+#: The systems a test of the end of a download runs on: this one, and on
+#: Linux, macOS's ways on a libproc and a waitid answered from Linux.
+_SYSTEMS = pytest.mark.parametrize("on_system", ["native", "macos-on-linux"], indirect=True)
 
 pytestmark = pytest.mark.skipif(not _POSIX, reason="a virtual environment's bin/python")
 
@@ -117,6 +131,60 @@ def _venv(folder: Path, stubs: bool, peft: bool = True) -> str:
 @pytest.fixture(scope="module")
 def stub_python(tmp_path_factory: pytest.TempPathFactory) -> str:
     return _venv(tmp_path_factory.mktemp("stub-venv") / "venv", stubs=True)
+
+
+@pytest.fixture(scope="module")
+def macos_stub_python(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """``stub_python`` taking wfpy's macOS ways, a host's download process
+    too: a libproc and a waitid answered from Linux
+    (``macos_fakes/macos_on_linux.py``)."""
+    python = _venv(tmp_path_factory.mktemp("macos-stub-venv") / "venv", stubs=True)
+    site = subprocess.run(
+        [python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    ).stdout.strip()
+    Path(site, "zz_wfpy_macos_on_linux.pth").write_text(
+        f'{MACOS_FAKES}\nimport os; os.environ["WFPY_EMULATE_MACOS"] = "1"; import macos_on_linux\n'
+    )
+    return python
+
+
+@pytest.fixture
+def on_system(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """The test's ``system``: with ``macos-on-linux``, this process takes
+    the client's and the host's macOS ways, on a libproc answered from
+    /proc and a waitid that reports a stopped child as macOS does."""
+    system = str(getattr(request, "param", "native"))
+    if system == "macos-on-linux":
+        if not (_LINUX_PROC and sys.platform.startswith("linux")):
+            pytest.skip("macOS's ways are answered from Linux's /proc")
+        sys.path.insert(0, str(MACOS_FAKES))
+        try:
+            import libproc_on_linux
+            import macos_on_linux
+        finally:
+            sys.path.remove(str(MACOS_FAKES))
+        libproc_on_linux.on_this_python(
+            monkeypatch, host_program, _client_module, libproc_on_linux.LibprocOnLinux()
+        )
+        monkeypatch.setattr(os, "waitid", macos_on_linux.waitid_as_on_macos(os.waitid))
+    return system
+
+
+@pytest.fixture
+def host_python(on_system: str, request: pytest.FixtureRequest) -> str:
+    """The stand-ins' interpreter for the test's ``system``."""
+    if on_system == "macos-on-linux":
+        return str(request.getfixturevalue("macos_stub_python"))
+    return str(request.getfixturevalue("stub_python"))
+
+
+#: Where a run ends a download that its host does not see stop: on Linux the
+#: host's end continues it (``PR_SET_PDEATHSIG``); macOS has no such call.
+_NO_PDEATHSIG = "macOS has no PR_SET_PDEATHSIG: every download is stopped before its files are read"
 
 
 @pytest.fixture(scope="module")
@@ -2086,7 +2154,10 @@ def test_a_long_download_says_how_far_it_is(
     )
     _run(_flow(_illustrator("vega")), tmp_path, source)
     printed = capsys.readouterr().out
-    assert re.search(r"i: downloading vega: [\d,]+ MB so far, in [\d.]+ s", printed)
+    # The figure is what is on disk, and the first line says so: the hub's
+    # Xet downloader holds a file in memory until it is whole.
+    assert re.search(r"i: downloading vega: [\d,]+ MB on disk so far, in [\d.]+ s", printed)
+    assert f"; {gen.ON_DISK_NOTE}" in printed
     # The end counts each file once it is whole, a link to the cache's
     # shared store as the file it links to.
     end = re.search(r"i: downloaded vega: ([\d,]+) MB in [\d.]+ s", printed)
@@ -2100,7 +2171,17 @@ def test_a_long_download_says_how_far_it_is(
 
 
 def _children(pid: int) -> list[int]:
+    """The children of ``pid``: from /proc on Linux, from ``ps`` elsewhere."""
     found: list[int] = []
+    if not _LINUX_PROC:
+        listed = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=30
+        ).stdout
+        return [
+            int(child)
+            for child, parent in (line.split() for line in listed.splitlines() if line.strip())
+            if int(parent) == pid
+        ]
     for task_dir in Path(f"/proc/{pid}/task").glob("*"):
         try:
             found += [int(p) for p in (task_dir / "children").read_text().split()]
@@ -2122,6 +2203,11 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
+    if not _LINUX_PROC:
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=30
+        ).stdout.strip()
+        return bool(state) and not state.startswith("Z")
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
     except OSError:
@@ -2144,7 +2230,7 @@ def _incomplete(tmp_path: Path, model: str) -> list[str]:
     return sorted(p.name for p in (repo / "blobs").glob("*.incomplete"))
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
 def test_a_download_past_load_timeout_is_stopped_and_leaves_no_whole_model(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -2254,7 +2340,41 @@ def test_a_download_that_cannot_happen_says_why(
         assert part in str(err.value)
 
 
-_INTERRUPTED = """
+#: A process's children and whether it runs, in a script a test starts: from
+#: /proc on Linux, from ``ps`` elsewhere (macOS).
+_PROCESSES = """
+import subprocess as _subprocess
+from pathlib import Path as _Path
+
+
+def children_of(pid):
+    if not _Path("/proc/self/task").is_dir():
+        listed = _subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=30
+        ).stdout
+        pairs = [line.split() for line in listed.splitlines() if line.strip()]
+        return [int(child) for child, parent in pairs if int(parent) == pid]
+    found = []
+    for task in _Path(f"/proc/{pid}/task").glob("*"):
+        try:
+            found += [int(p) for p in (task / "children").read_text().split()]
+        except OSError:
+            pass
+    return found
+
+
+def exists(pid):
+    if _Path("/proc/self").is_dir():
+        return _Path(f"/proc/{pid}").exists()
+    state = _subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=30
+    ).stdout.strip()
+    return bool(state)
+"""
+
+_INTERRUPTED = (
+    _PROCESSES
+    + """
 import json, os, signal, sys, threading, time
 from pathlib import Path
 from wfpy import File, Port, agent, connect, run, workflow
@@ -2286,11 +2406,7 @@ def interrupt():
         time.sleep(0.01)
     # The start of the download, and a first report of how far it is.
     hosts[0].wait_for_event("downloading", 2, timeout=60)
-    sent["children"] = [
-        int(p)
-        for t in Path(f"/proc/{hosts[0].pid}/task").glob("*")
-        for p in (t / "children").read_text().split()
-    ]
+    sent["children"] = children_of(hosts[0].pid)
     sent["at"] = time.monotonic()
     os.kill(os.getpid(), signal.SIGINT)
 
@@ -2302,26 +2418,44 @@ try:
 except KeyboardInterrupt:
     result.update(interrupted=True, after_s=time.monotonic() - sent["at"])
 children = sent.get("children") or []
-result["gone_at_once"] = not any(Path(f"/proc/{c}").exists() for c in children)
+result["gone_at_once"] = not any(exists(c) for c in children)
 deadline = time.monotonic() + 10
-while time.monotonic() < deadline and any(Path(f"/proc/{c}").exists() for c in children):
+while time.monotonic() < deadline and any(exists(c) for c in children):
     time.sleep(0.05)
-gone = not any(Path(f"/proc/{c}").exists() for c in children)
+gone = not any(exists(c) for c in children)
 result.update(children=children, gone=gone, host=hosts[0].pid, status=hosts[0]._proc.poll())
 if kept:
     REGISTRY.run_finished()
 print(json.dumps(result))
 """
+)
 
 
-def _child_env(tmp_path: Path) -> dict[str, str]:
+def _child_env(tmp_path: Path, system: str = "native") -> dict[str, str]:
+    """A wfpy process's environment; with ``system`` ``macos-on-linux``, one
+    that takes wfpy's macOS ways (``_EMULATED``)."""
     src = str(Path(wfpy.__file__).resolve().parent.parent)
+    paths = [src, os.environ.get("PYTHONPATH", "")]
+    emulated = {}
+    if system == "macos-on-linux":
+        paths.insert(1, str(MACOS_FAKES))
+        emulated["WFPY_EMULATE_MACOS"] = "1"
     return {
         **os.environ,
-        "PYTHONPATH": os.pathsep.join([src, os.environ.get("PYTHONPATH", "")]),
+        "PYTHONPATH": os.pathsep.join(paths),
         "PYTHONUNBUFFERED": "1",
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        **emulated,
     }
+
+
+#: The first lines of a wfpy script a test runs: macOS's ways where its
+#: environment asks for them (``_child_env``), before wfpy is imported.
+_EMULATED = """
+import os, sys
+if os.environ.get("WFPY_EMULATE_MACOS") == "1":
+    import macos_on_linux
+"""
 
 
 def _no_whole_weights(tmp_path: Path, model: str) -> bool:
@@ -2332,8 +2466,10 @@ def _no_whole_weights(tmp_path: Path, model: str) -> bool:
 # a name of its own that ends in .incomplete, and renamed once whole.
 _CHURN = """
 import ctypes, os, sys
-# Named as a download process names itself first, which the host stops.
-ctypes.CDLL(None).prctl(15, b"wfpy-download", 0, 0, 0)
+# Named as a download process names itself first, which the host stops (on
+# Linux; on macOS the host stops every download).
+if sys.platform.startswith("linux"):
+    ctypes.CDLL(None).prctl(15, b"wfpy-download", 0, 0, 0)
 folder, n = sys.argv[1], 0
 while True:
     path = os.path.join(folder, f"{n}.incomplete")
@@ -2346,8 +2482,9 @@ while True:
 """
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
-def test_a_stopped_download_leaves_no_partial_file(tmp_path: Path) -> None:
+@_READS_OPEN_FILES
+@_SYSTEMS
+def test_a_stopped_download_leaves_no_partial_file(tmp_path: Path, on_system: str) -> None:
     """The host stops a download, waits until it is stopped, reads the files
     it has open and kills it: a file opened between the read and the kill
     would stay. A process that opens one every few microseconds opens one
@@ -2370,7 +2507,7 @@ def test_a_stopped_download_leaves_no_partial_file(tmp_path: Path) -> None:
         assert sorted(p.name for p in folder.glob("*.incomplete")) == [], attempt
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
 @pytest.mark.parametrize("kept", [True, False], ids=["host-kept", "plain-run"])
 def test_ctrl_c_during_a_runs_download_stops_it(
     tmp_path: Path, stub_python: str, kept: bool
@@ -2416,7 +2553,9 @@ def test_ctrl_c_during_a_runs_download_stops_it(
     assert _incomplete(tmp_path, "org/vega") == []
 
 
-_PULL = """
+_PULL = (
+    _EMULATED
+    + """
 import signal, sys
 from wfpy._model_host_client import ModelHost
 
@@ -2432,6 +2571,7 @@ sys.argv = ["wfpy", "models", "pull", "vega"]
 from wfpy.cli import main
 main()
 """
+)
 
 
 def _line(stream: Any, starts: str, seconds: float) -> str:
@@ -2448,10 +2588,11 @@ def _line(stream: Any, starts: str, seconds: float) -> str:
     raise AssertionError(f"no line starting {starts!r} within {seconds} s")
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
 @pytest.mark.parametrize("stopping", ["no", "past-load-timeout", "second-ctrl-c"])
 def test_ctrl_c_during_models_pull_stops_the_download(
-    tmp_path: Path, stub_python: str, stopping: str
+    tmp_path: Path, host_python: str, on_system: str, stopping: str
 ) -> None:
     """In the waiting thread's own wait. A Ctrl-C cancels the download. One
     while a download past load_timeout_s is being stopped (the host stopped,
@@ -2464,7 +2605,7 @@ def test_ctrl_c_during_models_pull_stops_the_download(
     limits = "cancel_grace_s = 60" + timeout
     source = _project(
         tmp_path,
-        stub_python,
+        host_python,
         '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
         host=limits,
         # 7 s a file: the group is stopped mid-file, its partial file open.
@@ -2482,7 +2623,7 @@ def test_ctrl_c_during_models_pull_stops_the_download(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=_child_env(tmp_path),
+        env=_child_env(tmp_path, on_system),
         start_new_session=True,
     )
     host_pid = None
@@ -2537,14 +2678,15 @@ def test_ctrl_c_during_models_pull_stops_the_download(
     assert _incomplete(tmp_path, "org/vega") == []
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
-def test_a_download_ends_with_its_host(tmp_path: Path, stub_python: str) -> None:
+@_READS_OPEN_FILES
+@_SYSTEMS
+def test_a_download_ends_with_its_host(tmp_path: Path, host_python: str, on_system: str) -> None:
     """A host killed outright runs nothing more: wfpy ends its process
     group, which holds its download process."""
     _publish(tmp_path, "org/vega")
     source = _project(
         tmp_path,
-        stub_python,
+        host_python,
         '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
         download=True,
         WFPY_STUB_DOWNLOAD_S=5,
@@ -2613,10 +2755,11 @@ def _churning(folder: Path) -> subprocess.Popen[bytes]:
     return proc
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
 @pytest.mark.parametrize("late", [False, True], ids=["at-once", "stop-lands-late"])
 def test_the_end_of_a_hosts_group_leaves_no_partial_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: bool, on_system: str
 ) -> None:
     """wfpy stops the group, waits until each process of it is stopped,
     reads their open files, kills the group, and removes them: a file
@@ -2681,11 +2824,12 @@ class _HostDied(BaseException):
     """The host's end, as the kill of its download returns."""
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
 @pytest.mark.parametrize("case", ["link", "outside", "renamed"])
 @pytest.mark.parametrize("by", ["wfpy", "host"])
 def test_only_a_partial_file_of_the_hosts_cache_is_removed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by: str, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by: str, case: str, on_system: str
 ) -> None:
     """A process of the host's group can hold open any file: a partial file
     is removed only if it is in the cache the host downloads into, and only
@@ -2768,9 +2912,10 @@ def test_only_a_partial_file_of_the_hosts_cache_is_removed(
         assert not partial.exists(), "the partial file of the cache was left"
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
 def test_the_end_of_a_group_writes_the_trace_that_wfpy_group_end_trace_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_system: str
 ) -> None:
     """``WFPY_GROUP_END_TRACE``, read as the client is imported, names a file
     that the end of a group writes its steps to: the processes and their
@@ -2820,9 +2965,10 @@ def test_the_end_of_a_group_writes_the_trace_that_wfpy_group_end_trace_names(
     assert not partial.exists() and outside.exists()
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
 def test_a_host_killed_as_it_kills_its_download_leaves_no_partial_file(
-    tmp_path: Path,
+    tmp_path: Path, on_system: str
 ) -> None:
     """A dead download has no descriptors to read, and a host killed once it
     has killed its download (a second Ctrl-C, a host past
@@ -2851,7 +2997,7 @@ def test_a_host_killed_as_it_kills_its_download_leaves_no_partial_file(
     assert not partial.exists()
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
 def test_a_host_that_was_asked_no_download_is_killed_without_a_stop(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2877,10 +3023,11 @@ def test_a_host_that_was_asked_no_download_is_killed_without_a_stop(
     assert ended and set(ended) == {host.pid}
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
 @pytest.mark.parametrize("how", ["past-a-close", "exited-while-closed"])
 def test_a_host_ended_by_wfpy_leaves_no_partial_file(
-    tmp_path: Path, stub_python: str, how: str
+    tmp_path: Path, host_python: str, on_system: str, how: str
 ) -> None:
     """The hub never takes up a partial file a killed download left, and the
     download cannot remove it when it is killed with its host's group: wfpy
@@ -2888,7 +3035,7 @@ def test_a_host_ended_by_wfpy_leaves_no_partial_file(
     them. Past the wait of a close (here a stopped host, which reads no
     end), and for a host that exited while it was closed, killed alone here,
     whose download wfpy kills before its own watch of the host looks."""
-    with _in_a_download(tmp_path, stub_python) as (host, _rid, download):
+    with _in_a_download(tmp_path, host_python) as (host, _rid, download):
         assert host.pid is not None
         if how == "past-a-close":
             os.kill(host.pid, signal.SIGSTOP)
@@ -2909,9 +3056,10 @@ time.sleep(120)
 """
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
 def test_the_end_of_a_group_waits_for_a_kill_that_lands_late(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_system: str
 ) -> None:
     """A SIGKILL ends a process when the kernel next runs it, which on a
     loaded machine can be after its group's leader, the host, has ended:
@@ -2953,7 +3101,7 @@ def test_the_end_of_a_group_waits_for_a_kill_that_lands_late(
     assert _gone_within([child], 10)
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
 def test_a_download_past_cancel_grace_s_leaves_no_partial_file(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -2970,7 +3118,10 @@ def test_a_download_past_cancel_grace_s_leaves_no_partial_file(
         _ended_with_its_host(tmp_path, host, download)
 
 
-_KILLED = """
+_KILLED = (
+    _EMULATED
+    + _PROCESSES
+    + """
 import json, os, sys, threading, time
 from pathlib import Path
 from wfpy import File, Port, agent, connect, run, workflow
@@ -2986,11 +3137,7 @@ def say_pids(host):
         deadline = time.monotonic() + 30
         children = []
         while not children and time.monotonic() < deadline:
-            children = [
-                int(p)
-                for t in Path(f"/proc/{host.pid}/task").glob("*")
-                for p in (t / "children").read_text().split()
-            ]
+            children = children_of(host.pid)
             time.sleep(0.01)
         print(json.dumps({"host": host.pid, "children": children}), flush=True)
     threading.Thread(target=go, daemon=True).start()
@@ -3009,11 +3156,13 @@ def flow():
 
 run(flow, out_dir=out_dir, run_id="r", source_path=source)
 """
+)
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
 def test_a_stop_that_lands_late_is_waited_for(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_system: str
 ) -> None:
     """A SIGSTOP stops a process when it next leaves the kernel, which on a
     loaded machine can be long after the signal: the files are read only
@@ -3055,7 +3204,8 @@ def test_a_stop_that_lands_late_is_waited_for(
     assert left == []
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@pytest.mark.skipif(sys.platform == "darwin", reason=_NO_PDEATHSIG)
 def test_a_download_that_has_not_asked_to_be_continued_is_killed_without_a_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3081,11 +3231,12 @@ def test_a_download_that_has_not_asked_to_be_continued_is_killed_without_a_stop(
     assert signal.SIGSTOP not in sent
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
 @pytest.mark.parametrize("reports", [1, 2], ids=["at-its-start", "once-it-runs"])
 @pytest.mark.parametrize("killed", ["wfpy", "wfpy-and-host", "while-it-stopped-the-download"])
 def test_a_download_ends_with_a_wfpy_killed_outright(
-    tmp_path: Path, stub_python: str, reports: int, killed: str
+    tmp_path: Path, host_python: str, on_system: str, reports: int, killed: str
 ) -> None:
     """No one is left to end the host's process group. Killed alone, wfpy
     leaves the host to end by itself, and the host ends its download first.
@@ -3095,11 +3246,17 @@ def test_a_download_ends_with_a_wfpy_killed_outright(
     the download process first looks; once it runs, its watch sees it go,
     and stderr has no reader left. Killed between its SIGSTOP of the
     download and its kill, the host leaves the download stopped, unable to
-    run its watch: the host's end continues it (PR_SET_PDEATHSIG)."""
+    run its watch: the host's end continues it (PR_SET_PDEATHSIG). macOS has
+    no such call, and leaves that download stopped: a limit the proposal
+    states."""
+    if killed == "while-it-stopped-the-download" and (
+        sys.platform == "darwin" or on_system == "macos-on-linux"
+    ):
+        pytest.skip(_NO_PDEATHSIG)
     _publish(tmp_path, "org/vega")
     source = _project(
         tmp_path,
-        stub_python,
+        host_python,
         '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
         download=True,
         WFPY_STUB_DOWNLOAD_S=5,
@@ -3111,7 +3268,7 @@ def test_a_download_ends_with_a_wfpy_killed_outright(
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
-        env=_child_env(tmp_path),
+        env=_child_env(tmp_path, on_system),
     )
     try:
         pids = json.loads(_line(proc.stdout, "{", 60))
@@ -3262,7 +3419,9 @@ def test_models_list_check_says_whether_each_model_would_load(
     assert "in the cache\n" in capsys.readouterr().out
 
 
-@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="Linux's /proc")
+@pytest.mark.skipif(
+    not (_LINUX_PROC or shutil.which("ps")), reason="finds a process's children: /proc or ps"
+)
 def test_ctrl_c_during_models_list_check_ends_quietly(tmp_path: Path, stub_python: str) -> None:
     """As a Ctrl-C during a pull: ended by SIGINT, a line, no traceback."""
     _publish(tmp_path, "org/vega")
@@ -4305,7 +4464,7 @@ _REVIEW_STYLE = {
 }
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@_READS_OPEN_FILES
 @pytest.mark.parametrize("how", ["cancel", "host-killed", "host-stopped-closed", "closed"])
 def test_a_lora_download_ended_leaves_no_partial_file(
     tmp_path: Path, stub_python: str, how: str

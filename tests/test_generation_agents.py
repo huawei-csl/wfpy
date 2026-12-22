@@ -2798,7 +2798,10 @@ def test_a_host_has_a_session_of_its_own() -> None:
         assert host.pid is not None and os.getsid(host.pid) == host.pid
 
 
-@pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="Linux's /proc")
+@pytest.mark.skipif(
+    not Path("/proc/self/environ").exists(),
+    reason="reads the host's environment from Linux's /proc/<pid>/environ",
+)
 def test_a_host_sends_no_hugging_face_token_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", raising=False)
     monkeypatch.delenv("HF_HUB_DISABLE_TELEMETRY", raising=False)
@@ -2928,7 +2931,9 @@ def _script(tmp_path: Path, body: str) -> Path:
     return path
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="Linux's /proc")
+@pytest.mark.skipif(
+    not Path("/proc/self/fd").is_dir(), reason="counts its descriptors in Linux's /proc/self/fd"
+)
 def test_many_runs_leave_no_descriptor_thread_or_host_behind(tmp_path: Path) -> None:
     script = _script(
         tmp_path,

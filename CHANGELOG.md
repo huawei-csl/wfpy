@@ -137,8 +137,11 @@ and Claude Code a turn as well.
     last attempt's. A host that dies fails the firing with its exit status
     and the end of its stderr (each line kept to its start and its end), the
     firing gives its tokens back, and the next firing starts a new host. A
-    reply too long to read (over 1 MiB, where the host writes lines of at
-    most 256 KiB) fails its request at once, naming the limit.
+    stopped host (SIGSTOP, a debugger) is not taken for dead, on macOS
+    too, whose `os.waitid` reports the stop: the firing waits for it
+    within its limit. A reply too long to read (over 1 MiB, where the host
+    writes lines of at most 256 KiB) fails its request at once, naming the
+    limit.
   - An interrupted run (Ctrl-C) cancels its generations at the end of a step
     before it waits for its firings, where it waited for the whole
     generation, and a generation in a `loop()` or `if_()` body, whose wait
@@ -186,7 +189,10 @@ and Claude Code a turn as well.
   - A download, `wfpy models pull` included, counts within the host's
     `load_timeout_s` (900 s by default). It runs in a process of the
     host's, which a cancel or a Ctrl-C kills; the files it completed stay,
-    and the next download fetches the rest. A Ctrl-C during a run's load
+    and the next download fetches the rest. Every 10 s it prints the
+    megabytes of the model on disk; the hub's Xet downloader can hold a
+    file in memory until the file is whole, so the figure can stay low and
+    then jump, and the first line says so. A Ctrl-C during a run's load
     stops the run at once: a download is cancelled, and a load from the
     cache, which the library cannot stop, ends in the host, which keeps the
     model for a later firing when another run keeps the host, and ends with
@@ -201,16 +207,24 @@ and Claude Code a turn as well.
     host's end continues it). When wfpy kills a host with its process group
     (a Ctrl-C while a download is being stopped, a host that does not stop
     within `cancel_grace_s`, one that does not exit within the 10 s a close
-    gives it, one that died), on Linux it stops the group first, reads the
-    partial files its processes hold open, kills it, removes them, and
-    waits up to 2 s for the killed processes to be gone. Only a file in a
-    Hugging Face cache that the host named for its download is removed,
-    and only while its path names the file the process holds: a link to a
-    user's file is never followed. One can still be
-    left on a system without `/proc`, when the download is killed in the
-    moment after the hub has finished a file and before it renames it, and
-    when a download blocked in the kernel for more than half a second (a
-    slow or network file system) opens a file after its files were read.
+    gives it, one that died), it stops the group first, reads the partial
+    files its processes hold open, kills it, removes them, and waits up to
+    2 s for the killed processes to be gone. The open files are read from
+    `/proc` on Linux and from libproc on macOS; elsewhere none is read, and
+    a download's partial file is left. Only a file in a Hugging Face cache
+    that the host named for its download is removed, and only while its
+    path names the file the process holds (the same device and inode): a
+    link to a user's file is never followed. One can still be left when the
+    download is killed in the moment after the hub has finished a file and
+    before it renames it, and when a download blocked in the kernel for
+    more than half a second (a slow or network file system) opens a file
+    after its files were read. On macOS, which has no call by which the
+    host's end could continue a download, a host killed outright between
+    its stop of a download and its kill (a window of about a millisecond,
+    up to half a second for a download in the kernel at the end of a file)
+    leaves that download stopped and its memory held (and its partial file
+    open, when the stop came while a file was still being written), unless
+    wfpy ends the host's group.
   - A token on the machine (`HF_TOKEN`, the hub's login file) is not sent:
     the host passes `token=False` unless the model's table names a variable
     in `token_env`, whose value is the token then.
