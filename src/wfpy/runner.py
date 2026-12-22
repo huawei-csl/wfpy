@@ -1702,6 +1702,9 @@ def _step_agent(
         trunc = " (truncated for payload)" if fi_meta.get("truncated") else ""
         if fi_meta.get("binary"):
             trunc = f" ({fi_meta['mediaType']}, binary: given by path, not read)"
+            if cli_transport == "http-media":
+                # The transport reads the file and sends it to the server.
+                trunc = f" ({fi_meta['mediaType']}, binary: read and sent to the server)"
         print(f"[wfpy][agent] {actor.name}.{port_name_fi}: {size_str}{trunc}")
 
     # Resolve prior history for stateful agents
@@ -2058,6 +2061,9 @@ def _step_agent(
             response_debug_meta.get("usage") if isinstance(response_debug_meta, dict) else None
         )
         _err_nr = _err_usage.get("num_requests", 0) if isinstance(_err_usage, dict) else 0
+        if not isinstance(_err_usage, dict) and isinstance(response_debug_meta, dict):
+            # A generation agent on an image server counts its own requests.
+            _err_nr = response_debug_meta.get("requests", 0)
         print(
             f"[wfpy][agent] {actor.name} FAILED on fire #{actor.fire_count} "
             f"after {_err_nr} API request(s): {agent_error}"

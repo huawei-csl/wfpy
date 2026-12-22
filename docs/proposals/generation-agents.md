@@ -412,20 +412,20 @@ The options are one dictionary, `options=`, checked when the class is made:
 | key | type | transports | meaning |
 | --- | --- | --- | --- |
 | `size` | `"WIDTHxHEIGHT"` | both | the size of the image or of the frames; the model's or the server's default if absent |
-| `seed` | int | both | the base seed (see Seeds); default 0 |
-| `steps` | int | both | denoising steps |
-| `guidance` | float | both | classifier-free guidance scale |
-| `negative_prompt` | str (template) | both | what the model should avoid |
+| `seed` | int | both | the base seed (see Seeds); default 0; on `http-media` the option is refused where the dialect sends no seed (OpenAI), whose firings still derive and record one |
+| `steps` | int | both | denoising steps; on `http-media`, where the dialect takes it (not OpenAI) |
+| `guidance` | float | both | classifier-free guidance scale; on `http-media`, where the dialect takes it |
+| `negative_prompt` | str (template) | both | what the model should avoid; on `http-media`, where the dialect takes it |
 | `roles` | `{port: role}` | both | what each image input is (see Inputs) |
-| `frames` | int | both, video | the number of frames |
-| `fps` | int | both, video | frames per second of the file written |
+| `frames` | int | `local`, video | the number of frames |
+| `fps` | int | `local`, video | frames per second of the file written |
 | `strength` | float, 0 to 1 | `local` | how far an image-to-image result goes from its reference |
 | `revision`, `variant` | str | `local` | the revision and the weight variant of a hub id named in `model=` |
 | `sampler` | str, a name of wfpy's table | `local` | the scheduler of one call (see Engines): `euler`, `euler-a`, `heun`, `dpm++-2m`, `dpm++-2m-karras`, `dpm++-2m-sde`, `dpm++-2m-sde-karras`, `unipc`, `ddim`, `lcm`; the model's own if absent |
 | `loras` | `{name: weight}`, each weight from -4 to 4 | `local`, image | the LoRA adapters of this agent's calls, each at its weight: a name is a `[loras.*]` table, a folder or `.safetensors` file, or a hub id (see LoRAs) |
-| `quality`, `background`, `moderation`, `output_compression` | str or int | `http-media` | the OpenAI fields of the same names |
-| `api` | str | `http-media` | the server's dialect (see The image request) |
-| `extra` | dict | both | on `http-media`, fields sent unchanged, at the top level of the request; on `local`, arguments given to the pipeline's call as written (see Engines) |
+| `quality`, `background`, `moderation`, `output_compression` | str or int | `http-media` | the OpenAI fields of the same names, sent where the dialect's route takes them |
+| `api` | str | `http-media` | the server's dialect: `openai` (the default), `localai`, `vllm-omni`, `sd-server`, `sglang` (see The image request) |
+| `extra` | dict | both | on `http-media`, fields sent unchanged, at the top level of the request, none of the fields the transport writes (`OWNED_FIELDS`) nor, when `api` is named, the dialect's field of an option; on `local`, arguments given to the pipeline's call as written (see Engines) |
 
 - **A key the transport does not take is refused**, with the list of keys it
   does take. A value of the wrong type is refused, and so is a number that is
@@ -497,8 +497,8 @@ range, transports and kind. The reasons for the choice:
 
 | role | local | http-media |
 | --- | --- | --- |
-| `reference` | image to image (`AutoPipelineForImage2Image.from_pipe` on the loaded pipeline); the first frame of an image-to-video model | the image of an edit request |
-| `mask` | inpainting (`AutoPipelineForInpainting.from_pipe`); needs a `reference` | the mask of an edit request, where the server takes one |
+| `reference` | image to image (`AutoPipelineForImage2Image.from_pipe` on the loaded pipeline); the first frame of an image-to-video model | the image of an edit request (`/images/edits`), in the field the dialect reads |
+| `mask` | inpainting (`AutoPipelineForInpainting.from_pipe`); needs a `reference` | the mask of an edit request, where the dialect's edits take one (OpenAI, LocalAI, sd-server); refused on the others |
 | `control` | a ControlNet's control image; needs a ControlNet in the options | refused |
 
 The `control` role is part of the surface so that its name is fixed now. Its
@@ -587,8 +587,10 @@ file recorded in the journal gives the same bytes again (see The journal, the
 checkpoint and replay).
 
 On `http-media`, a server that takes no seed (OpenAI's Images API) receives
-none. The seed is still derived and recorded, so the debug meta has the same
-shape on both transports.
+none, and `options["seed"]` is refused there. The seed is still derived and
+recorded, with `seedsSent: false`, so the debug meta has the same shape on
+both transports, and the finish line says "seed not sent (api='openai'
+takes none)".
 
 ### A failed validator
 
@@ -641,8 +643,11 @@ time compared with a generation.
   - the seed of each port, and the attempt;
   - the options in force;
   - the times: `loadMs`, `waitMs`, `inferenceMs`;
-  - for `http-media` only: the endpoint (without its key) and the server's
-    `usage`.
+  - for `http-media` only: the endpoint (without its key), the provider,
+    the table, the dialect, the key's variable (`keyFrom`, never the key),
+    the route, the requests and URL fetches of the firing (`requests`,
+    `fetches`), whether the seeds were sent (`seedsSent`), the server's
+    usage (`serverUsage`) and each `revised_prompt` (`revisedPrompts`).
 
   It is written under `agent-debug/` with `--agent-debug`, as for every agent.
 - **The file.** A PNG written by the local transport carries a `parameters`
@@ -1353,7 +1358,15 @@ host = "default"
 | `host` | `default` | the `[hosts.*]` table it runs on |
 | `download` | `false` | whether this machine allows a run to download it; read from the user's file only (see Downloads) |
 | `token_env` | none | the variable that holds a Hugging Face token, for a model that needs one |
-| `endpoint`, `api`, `api_key_env` | none, `openai`, none | for `engine = "http"` (see The HTTP media transport) |
+| `endpoint`, `api`, `api_key_env` | none, `openai`, none | for `engine = "http"`: the server's base URL, its dialect, and the variable that holds its key (see The HTTP media transport) |
+
+A table of `engine = "http"` takes `engine`, `model`, `endpoint`, `api` and
+`api_key_env` and no other key (`connectors._HTTP_MODEL_KEYS`): a key of a
+loaded model (`revision`, `host`, `download`) is refused, and so is an
+endpoint that is no base URL, a dialect wfpy does not know, and an
+`api_key_env` that is not a variable's name. A local agent that names such a
+table is refused at its firing, and so is an `http-media` agent that names a
+table of another engine.
 
 Every key of the two tables is acted on, and one that a table does not take
 is refused, so that a key written is never read and ignored. `threads` sets
@@ -2045,15 +2058,18 @@ an image or video server on this machine or on the network, or a hosted API.
 ### Its name, and the `http` transport beside it
 
 `http` stays the conversing transport (chat completions). `http-media` is a
-separate transport, not a mode of `http`. It shares how the provider, the
-endpoint and the key are resolved, and nothing else: not the request, the
-reply or the retries. It uses `httpx` from the `agent` extra, as `http` does
-(`_invoke_runtime._invoke_agent` imports it at the start of its HTTP path).
+separate transport, not a mode of `http`. It shares the provider's key
+variable (`_agent_tools_runtime._API_KEY_ENV`) and nothing else: not the
+request, the reply, the retries or the HTTP client. It uses `httpx` and
+`httpcore` from the `agent` extra. They are imported by the firing only
+(`_http_media_client.py`), so a class on this transport is made, planned,
+exported and checked without them; a firing without them fails with
+"transport='http-media' needs httpx, from wfpy's agent extra: pip install
+'wfpy[agent]'".
 
-**Built as `http-media`**, as recommended; the maintainer may still choose
-another before the release. The names live in one constant,
-`_generation_runtime.GENERATION_TRANSPORTS`. Pull request 1 reserves the name:
-an agent that names it is refused until pull request 4 builds it.
+**Built as `http-media`** in pull request 4, as recommended; the maintainer
+may still choose another before the release. The names live in one
+constant, `_generation_runtime.GENERATION_TRANSPORTS`.
 
 | name | for | against |
 | --- | --- | --- |
@@ -2061,71 +2077,196 @@ an agent that names it is refused until pull request 4 builds it.
 | `openai-images` | names the request shape | the same transport carries video, which OpenAI no longer serves (its Videos API was shut down on 2026-09-24, see Video) |
 | `http-images` | plain | wrong for video |
 
+The transport is two modules: `_http_media_runtime.py` (the dialects, the
+class checks, the request, the reply, the retries; no `httpx` at import) and
+`_http_media_client.py` (the HTTP client and its cancel). An `http-media`
+agent makes images only in 1.5.0: a video output port is refused when the
+class is made, and the transport's `kinds` in the sidecar's feature lists
+`image` alone.
+
 ### Endpoint, key and model
 
 - **`model=`** is resolved in this order:
-  1. a `[models.<name>]` table with `engine = "http"`;
-  2. `provider/model`, split as `_agent_request_runtime.
-     _resolve_provider_model` splits a chat model;
-  3. a bare model name, together with `endpoint=`.
+  1. a `[models.<name>]` table with `engine = "http"`, whose `model` is the
+     server's name of the model (the table's name if absent);
+  2. `provider/model`, split only when `provider` is one of
+     `_http_media_runtime.MEDIA_PROVIDER_DEFAULTS` (`openai` in 1.5.0), so
+     that a server's model named like a hub id (`segmind/Segmind-Vega`) is
+     sent whole;
+  3. the model's name as written, together with `endpoint=`.
 - **The endpoint** is a base URL ending before `/images`, for example
-  `http://127.0.0.1:8080/v1`. It is taken from, in order:
+  `http://127.0.0.1:8080/v1`, taken from, in order:
   1. `endpoint=` on the decorator;
   2. the table's `endpoint`;
-  3. the provider's default, from a new table `_MEDIA_PROVIDER_DEFAULTS`
-     beside `_PROVIDER_DEFAULTS` (`_agent_tools_runtime.py`). In 1.5.0 only
-     `openai` has a default: `https://api.openai.com/v1`, with `api =
-     "openai"`.
+  3. the provider's default (`MEDIA_PROVIDER_DEFAULTS`): `openai` gives
+     `https://api.openai.com/v1`, with `api = "openai"`.
 
-  `WF_AGENT_ENDPOINT` and the `endpoint` of `config.json`
-  (`_agent_io_runtime._read_agent_config`) are not read. They name a chat
-  endpoint, and a chat endpoint asked for an image answers 404.
-- **The key** is taken from the table's `api_key_env`, else from
-  `_resolve_api_key(provider)` for a known provider (`OPENAI_API_KEY` for
-  `openai`, `_API_KEY_ENV`), else none. A key is sent as
-  `Authorization: Bearer <key>`. If no key is configured, no header is sent.
-  The key is never written to the debug meta or the logs.
+  It is `http` or `https` with a host, and no user name, password, query or
+  fragment: anything else is refused when the class is made (on the
+  decorator) or when the connectors file is read (in a table).
+  `WF_AGENT_ENDPOINT` and the `endpoint` of `config.json` are not read: they
+  name a chat endpoint.
+- **The key.**
+  - A table's `api_key_env` names the variable that holds the key. If the
+    variable is not set, the firing fails before any request, naming it.
+  - Else the provider's variable (`OPENAI_API_KEY` for `openai`), **only when
+    the endpoint's origin is the provider's own**. An `endpoint=` elsewhere
+    with `openai/<model>` gets no key: the proposal gave it the provider's
+    key, which would have sent an OpenAI key to any server a decorator names.
+    The provider's own endpoint without its variable fails before any
+    request.
+  - Else no key and no header.
+
+  A key is sent as `Authorization: Bearer <key>`, which every one of the five
+  servers takes (sd-server also takes `X-Api-Key`). It is sent to the
+  endpoint's origin (scheme, host and port) only. It is never in the debug
+  meta, a log line, an error message (a server's error that quotes it is
+  shown with `[key]` in its place, the lines that say a request is sent
+  again included), the run record, the journal, the checkpoint, a file
+  written, or an exported graph; the debug meta gives the variable's name
+  (`keyFrom`). Every text leaves the transport's module through one object
+  of the firing (`_Said`), which replaces the key as written,
+  percent-encoded and JSON-escaped, and cuts a server's text only after
+  that, so that no part of a key is left at the cut. httpx logs each
+  request's URL whole at `INFO`, which every `wfpy run` sets, and httpcore
+  a reply's headers at `DEBUG` (`--verbose`): their records of a request of
+  this transport are dropped (`_http_media_client._QUIET`), and the
+  firing's own lines say what happened.
+- **Where a key goes.** The table's keys merge from the user's file and the
+  workspace's key by key, as every table's do, and the file that set
+  `endpoint` and the one that set `api_key_env` are kept. **A key that the
+  user's file names goes only to an endpoint that the user's file names**
+  (`_http_media_runtime.key_fault`):
+
+  | `api_key_env` set by | endpoint in force set by | the key |
+  | --- | --- | --- |
+  | the user's file | the user's file | sent |
+  | the user's file | the workspace's file | not sent |
+  | the user's file | the agent's `endpoint=` | not sent |
+  | the workspace's file | the workspace's file | sent |
+  | the workspace's file | the user's file | sent |
+  | the workspace's file | the agent's `endpoint=` | sent |
+  | either | the provider's default (`provider="openai"`, no endpoint set) | sent: the endpoint is wfpy's own |
+
+  Not sent means no request at all: the firing fails before any request,
+  with one sentence that names the two files (or the file and the workflow
+  run) and says what to write, and for an endpoint the workspace's file
+  sets `wfpy models list --check` says `no-key` with the same sentence.
+  `--check` reads the tables only: it cannot see an agent's `endpoint=`, so
+  for a table with no endpoint it says "not checked: the table names no
+  endpoint", and for a table with the user's endpoint it checks that one,
+  with the key; only the firing refuses `endpoint=`. This guards a user's table, with the user's key, silently pointed
+  at another server by a project that sets only its endpoint. It does not
+  guard against a project that names both: a workspace that wants a key at
+  its own endpoint names `api_key_env` itself, and a project is trusted as
+  its own code is, which can read the environment anyway, as for a table's
+  `token_env`. The agent's `endpoint=` counts as the project's, as the
+  workspace's file does, so the last row sends the key the project named. A
+  user's file inside the project is the project's to write, and the rule
+  guards nothing there.
+- **The start line** says where the request goes, the model, the dialect and
+  the key's variable: `endpoint=http://127.0.0.1:8080/v1 ([models.vega]),
+  model=segmind/Segmind-Vega, api=openai, key from WF_DEMO_MEDIA_KEY`.
 
 ### The image request
 
-The dialect of the server is `options["api"]`, or the table's `api`:
-`openai` (the default), `localai`, `vllm-omni`, `sd-server` or `sglang`. A
-dialect is a small table in `_http_media_runtime.py`. It holds:
+The dialect of the server is `options["api"]`, or the table's `api`, or the
+provider's: `openai` (the default), `localai`, `vllm-omni`, `sd-server` or
+`sglang`. A dialect is an entry of `_http_media_runtime.DIALECTS`, with a
+route for generations and one for edits. Each route holds the field the
+server uses for each option (or none), whether it is JSON or multipart, the
+formats it makes, whether it is told the format and asked for `b64_json`,
+whether it makes one image a request whatever `n` says, and the fields of
+the reference image and of the mask.
 
-- the field name the server uses for each common option, or "not taken";
-- how an edit is encoded;
-- which reply fields carry the image.
+The table below was read from each server's documentation and source on
+2026-12-22. It corrects the table of 2026-12-18 (corrections after it). None
+of the five was run: the tests use a loopback stand-in of each.
 
-The table below was read from each server's documentation on 2026-12-18:
-
-| | OpenAI Images | LocalAI 5.2.0 | vLLM-Omni 0.34.0 | sd-server (master-1257, 2026-12-17) | SGLang 1.0.0 |
+| | OpenAI Images | LocalAI 5.3.0 | vLLM-Omni 0.34.0 | sd-server (master 96eeca11) | SGLang 1.0.1 |
 | --- | --- | --- | --- | --- | --- |
-| route | `POST /v1/images/generations` | same | same | same | same |
-| `steps` | not taken | `step` (generations), `steps` (edits) | `num_inference_steps` | `sample_params.sample_steps`, inside `<sd_cpp_extra_args>{json}</sd_cpp_extra_args>` in the prompt | only fields the loaded model declares |
-| `seed` | not taken | `seed` (honoured per its source) | `seed` | `seed`, inside the prompt's extra arguments | only if the model declares it |
-| `negative_prompt` | not taken | `negative_prompt` | `negative_prompt` | inside the prompt's extra arguments | only if the model declares it |
-| `guidance` | not taken | not verified | `guidance_scale` | `guidance.txt_cfg`, inside the prompt's extra arguments | only if the model declares it |
-| format | `output_format` (png, webp, jpeg) | by the response | b64 only | `output_format` | b64, or `url` only with persistent storage (else 400) |
-| reply | `data[].b64_json`, always for GPT image models | `b64_json` or `url` (under `/generated-images`) | `data[].b64_json` | `data[].b64_json` | `data[].b64_json` |
-| edits | JSON: `images[]` of `{image_url}` (data URLs allowed, 1 to 16), `mask` `{image_url}` | multipart: `image`, `mask` | multipart | the same fields as generations | not verified |
-| auth | Bearer | `--api-keys`, Bearer | not verified | Bearer or `X-Api-Key` | Bearer |
+| routes | `POST {endpoint}/images/generations`, `/images/edits` | same; `/images/edits` from 5.3.0 on (5.0 to 5.2 have `/images/inpainting` only) | same | same | same |
+| generations | JSON | JSON | JSON | JSON | JSON |
+| edits | JSON: `images` of `{image_url}` (a data URL), `mask` `{image_url}` | multipart: `image`, `mask` | multipart: `image`; no mask field wfpy sends | multipart: `image[]`, `mask` | multipart: `image`; a mask is refused (400) |
+| `steps` | not taken | `step` (generations), `steps` (edits) | `num_inference_steps` | `sample_params.sample_steps`, inside `<sd_cpp_extra_args>{json}</sd_cpp_extra_args>` in the prompt | `num_inference_steps` |
+| `seed` | not taken | `seed` (generations only) | `seed` | `seed`, inside the prompt's extra arguments | `seed` |
+| `negative_prompt` | not taken | `negative_prompt` (generations only) | `negative_prompt` | inside the prompt's extra arguments | `negative_prompt` |
+| `guidance` | not taken | not taken (the model's YAML only) | `guidance_scale` | `sample_params.guidance.txt_cfg`, inside the prompt's extra arguments | `guidance_scale` |
+| `quality`, `background`, `moderation` | taken | not taken | not taken (`background` only picks a format when none is named, and wfpy names one) | not taken | not taken (`background` as vLLM-Omni's; its `quality` means another thing) |
+| `output_compression` | taken | not taken | taken | taken | taken |
+| formats | png, jpeg, webp, by `output_format` | PNG only | png, jpeg, webp, by `output_format` | png, jpeg, webp (edits: png, jpeg) | png, jpeg, webp, by `output_format` |
+| `response_format` | not sent (GPT image models always give base64) | `b64_json` sent (else a URL under `/generated-images`) | `b64_json` sent (`url` is refused) | not read | `b64_json` sent (generations give a relative URL by default) |
+| `n` | up to 10 | edits make one image whatever `n` says | taken (wfpy sends 1) | taken | clamped to 1 to 10 without a word (wfpy sends 1) |
+| errors | `{"error": {"message", "type", "code"}}` | `{"error": {"code": int, "message"}}` | `{"error": {...}}`, a validation error 400 | `{"error": "message"}` | FastAPI `{"detail": ...}` |
+| usage | token counts | zeros | none | none | counts |
+
+Corrections to the table of 2026-12-18:
+
+- OpenAI: `output_format` also names gif and svg for some models (wfpy asks
+  for png, jpeg or webp only); `user` is deprecated for `safety_identifier`;
+  edits also take multipart `image[]`; the current models are named
+  `gpt-image-2.6-flare` and `gpt-image-2.6-sunburst`.
+- LocalAI is at 5.3.0 (released 2026-12-18); guidance is not a request field
+  (the model's YAML sets it); edits read `steps` where generations read
+  `step`, and read no seed and no negative prompt.
+- vLLM-Omni refuses `response_format: "url"`; its mask field is `mask_image`
+  with a binding that could not be confirmed, so wfpy sends no mask; its
+  validation errors are 400, not the 422 its documentation names.
+- sd-server reads the extra arguments as nested JSON (`sample_params`), its
+  edits refuse webp, and it ignores `model` and `response_format`.
+- SGLang reads steps, seed, negative prompt and guidance as shared fields of
+  the request, not fields a model declares; `url` replies work with its
+  default `outputs/` folder; a mask is refused; its `quality` is an
+  optimisation tier, not OpenAI's.
+
+Corrections from the review of pull request 4, read the same day from the
+tagged sources:
+
+- LocalAI's `/v1/images/edits` is in `core/http/routes/openai.go` of 5.3.0
+  and not of 5.2.0, which routes `/v1/images/inpainting` instead. An edit
+  needs 5.3.0 or later; an older server's 404 is said with that version.
+  Its edits read no seed and no negative prompt, and make one image a
+  request: an edit of several output ports sends one request a port, and
+  the pictures differ only by the server's own randomness, never by a seed.
+- vLLM-Omni 0.34.0 (`images/helpers.py`, `_choose_output_format`) and SGLang
+  1.0.1 (`entrypoints/openai/utils.py`, `choose_output_image_ext`) read
+  `background` only to choose the format when the request names none (png
+  for `transparent`); wfpy always names png, jpeg or webp, so the option has
+  no effect there and is refused as not taken, where the table of the first
+  round sent it.
+- SGLang clamps `n` to 1 to 10 without a word (`image_api.py`). wfpy sends
+  1, one request a port, each with its seed.
 
 How the request is built:
 
 - **Every request** carries `model` and `prompt`. It carries `size` when the
   options set it, and `output_format` from the port's extension where the
-  dialect takes it.
-- **`response_format: "b64_json"`** is sent where the dialect takes it.
-  OpenAI calls the field legacy for its GPT image models, which always return
-  base64, so it is not sent there.
-- **A dialect that takes a seed gets one request per output port**, each with
-  that port's seed.
-- **A dialect that takes no seed (OpenAI) gets one request** with `n` equal to
-  the number of output ports.
-- **`options["extra"]`** is merged into the body last.
-- **A common option that the dialect does not take is refused.** This happens
-  when the class is made if the dialect is in the decorator, or at the first
-  firing if it comes from a table.
+  route is told the format. A route that makes one format (LocalAI) refuses
+  a port of another when the class is made, if the dialect is named there,
+  else at the firing.
+- **A route that takes a seed gets one request per output port**, each with
+  that port's seed. **A route that takes no seed (OpenAI) gets one request**
+  with `n` equal to the number of output ports, and its ports must then all
+  have one format.
+- **An edit** is a firing with an image input of the role `reference`, and a
+  `mask` where the route takes one. The images are read from their paths,
+  at most `MAX_IMAGE_BYTES` each, checked by their first bytes, and sent as
+  the route says: data URLs in JSON (OpenAI), or files of a multipart form
+  whose other fields are strings.
+- **sd-server's options** go in one line of JSON appended to the prompt
+  (`<sd_cpp_extra_args>...</sd_cpp_extra_args>`), as its server reads them.
+- **`options["extra"]`** is merged into the body last, at the top level. A
+  field the transport writes itself is refused when the class is made
+  (`_http_media_runtime.OWNED_FIELDS`: `model`, `prompt`, `n`,
+  `output_format`, `image`, `images`, `image[]`, `mask`, `mask_image`,
+  `stream`, `partial_images`), and so is a field of a dialect's own option
+  when the decorator names the dialect (`seed` in `extra` on `vllm-omni`:
+  use the option). `response_format` may be set there, to ask a server for
+  URL replies.
+- **A common option that the route does not take is refused**, never dropped:
+  when the class is made if `api` is in the decorator's options, else at the
+  firing, before any request. That includes `seed` on OpenAI; a seed derived
+  by wfpy and not sent is recorded as not sent (`seedsSent`).
 
 ### From the reply to a File token
 
@@ -2140,53 +2281,134 @@ How the request is built:
   | GIF | `GIF8` |
   | MP4 | `ftyp` at offset 4 |
 
-  A mismatch is an error that names both formats. wfpy does not convert the
-  file. The bytes are written to the path the step chose under `generated/`,
-  and the step copies them as for the local transport.
-- **`url`** is fetched with a GET, within the same timeout. A relative URL is
-  resolved against the endpoint. The key is sent only if the URL's origin
-  (scheme, host and port) is the endpoint's.
+  A mismatch is an error that names both formats, and a format wfpy does not
+  know is one too. wfpy does not convert the file. The bytes are written to
+  the path the step chose under `generated/`, and the step copies them as for
+  the local transport. A firing that fails removes the files it wrote.
+- **A reply has as many images as the request asked for**, or the firing
+  fails saying how many came.
+- **`url`** is taken in three forms:
+  - a `data:` URL in base64, decoded as `b64_json` is;
+  - a relative URL, resolved against the endpoint followed by `/` (SGLang's
+    `/v1/images/<id>/content`);
+  - an `http` or `https` URL. Any other scheme is refused.
+
+  It is fetched with one GET, within the deadline of the request that gave
+  it (`timeout_ms` from the request's start), not tried again, its first
+  bytes checked before the rest is written. The key is sent only if the
+  URL's origin is the endpoint's. **No redirect is followed**, on a POST or a
+  GET: a 3xx answer ends the firing with the address it names, without its
+  query, user name or password. **An endpoint whose every address is
+  public** does not get its URLs fetched from an address that is not,
+  checked at the connection, after the name is looked up, so a name that
+  changes its address between two lookups is caught. Public is global
+  unicast, from wfpy's own table (`_http_media_client._is_public`, the same
+  on every Python, where `ipaddress`'s `is_global` has changed between
+  releases and counts `::a00:1`, 10.0.0.1 in the IPv4-compatible form, as
+  global): not IANA's
+  special-purpose IPv4 networks (this network, private, shared, loopback,
+  link-local, `192.0.0.0/24`, documentation, benchmarking, the 6to4
+  relay), multicast, reserved and broadcast; IPv6 in `2000::/3` only, less
+  `2001::/23` (Teredo among it), `2001:db8::/32` and `3fff::/20`; and an
+  IPv6 form that holds an IPv4 address (mapped, compatible, translated,
+  NAT64's `64:ff9b::/96`, 6to4) only when that address is public. An
+  endpoint on this machine or a private network may give such URLs, as
+  LocalAI's `/generated-images` does. A reply URL's user name and password
+  are in no message and no record.
+- **The bounds.** `MAX_IMAGE_BYTES` is 128 MiB, for an image decoded or
+  fetched and for an image input sent: eight times a 4096 by 4096 PNG of
+  16 MB, past any image the five servers make (OpenAI's largest side is
+  3840). A reply body is read up to the base64 of that size for each image
+  asked for, plus 1 MiB, and no further: a reply past it ends the firing.
+  The body is held in memory whole before it is parsed: about 1.7 GiB for a
+  request of ten images at the bound.
 - **The server's bytes are never re-encoded.**
-- **The reply's `usage`** goes to the debug meta and to the finish line. This
-  is token counts for OpenAI: "usage" with input and output tokens, and no cost
-  field. A `revised_prompt` goes to the debug meta.
+- **The reply's `usage`** goes to the debug meta (`serverUsage`) and to a
+  line after the finish line, as the server gave it, and each
+  `revised_prompt` to the debug meta (`revisedPrompts`). The debug meta's
+  key is not `usage`, which the runner reads as a chat model's token counts.
 
 ### Timeouts, retries and cost
 
-- **Timeout.** `timeout_ms` is the `httpx` timeout of each request: 600 s by
-  default for an image. OpenAI's guide says "Complex prompts may take up to 2
-  minutes"
-  (https://developers.openai.com/api/docs/guides/image-generation, read
-  2026-12-18).
-- **Retried**, at most three attempts:
-  - a connect error;
-  - HTTP 429 with code `rate_limit_exceeded` or `slow_down`;
-  - HTTP 502, 503 and 504.
+- **Timeout.** `timeout_ms` bounds each request, from its connection to the
+  last byte of its reply (and of a URL it gives): 600 s by default for an
+  image. It bounds a request, not the firing: a request sent again takes at
+  most three times `timeout_ms` and two waits of at most 60 s each (3 times
+  600 s and 120 s, 32 minutes, at the defaults), and a dialect that takes a
+  seed sends one such request for each output port, one after the other. OpenAI's guide says "Complex prompts may take up to 2 minutes"
+  (https://developers.openai.com/api/docs/guides/image-generation).
+- **Retried**, three attempts at most, each said on a line ("trying again in
+  2 s (attempt 2 of 3)"):
+  - a connect error or a connect timeout: nothing reached the server;
+  - HTTP 429, unless its code is one of money or quota (`BILLING_CODES`:
+    `credit_balance_exhausted`, the spend-limit codes, `insufficient_quota`);
+  - HTTP 503, unless the server says `x-should-retry: false`.
 
-  The wait comes from `Retry-After` when the server gives it (capped at 60 s),
-  else 2, 4 and 8 s.
+  The wait comes from `Retry-After-Ms` or `Retry-After` (seconds or a date)
+  when the server gives one, capped at 60 s (`RETRY_AFTER_CAP_S`), else 2
+  then 4 s. A wait is woken by a Ctrl-C.
 - **Not retried:**
-  - **a read timeout,** because the server may have generated and billed the
-    image, so a retry could pay twice;
-  - **HTTP 500,** for the same reason;
-  - **429 `credit_balance_exhausted` and the spend-limit codes;**
-  - **400 `moderation_blocked`,** because the same prompt is refused again; the
-    message quotes `moderation_details`;
-  - **401, 403 and 404.**
+  - **a read timeout, a connection closed before the reply, HTTP 500, 502
+    and 504,** because the server, or the server behind a gateway, may have
+    generated and billed the image. The proposal retried 502 and 504; a
+    gateway that answers them may have passed the request on, so pull request
+    4 does not;
+  - **the billing and quota codes of 429;**
+  - **400 `moderation_blocked`,** because the same prompt is refused again;
+    the message quotes `moderation_details`;
+  - **401, 403, 404, any other 4xx, and a 3xx.** A 404 of LocalAI's edits
+    says that an edit needs LocalAI 5.3.0 or later;
+  - **a certificate that cannot be verified,** since a second handshake
+    meets the same certificate: nothing was sent, and the message says what
+    failed. The certificates trusted are certifi's bundle, or the file
+    `SSL_CERT_FILE` names (or the folder `SSL_CERT_DIR` names), which
+    `httpx.create_ssl_context` reads; no proxy variable is read.
 
   The codes are from https://developers.openai.com/api/docs/guides/rate-limits
-  and the image API reference, read 2026-12-18.
+  and https://developers.openai.com/api/docs/guides/error-codes, read
+  2026-12-22. A message quotes at most 400 characters of a server's error.
+- **Nothing is paid for twice without being asked.** A firing in the journal
+  is replayed from its file on `resume_from` and at a step, and sends
+  nothing; a failed firing is sent again by a resume, as for every agent. A
+  validator's attempt is a new paid image, with the next seed, and its
+  number is the debug meta's `attempt`; on a server that takes no seed it
+  differs only by the server's own randomness. **A firing that fails pays
+  for what it made before the failure and keeps none of it:** on a dialect
+  that sends one request a port, a failure at port k removes the images of
+  ports 1 to k-1, and a resume or a validator's next attempt asks for them
+  again.
+- **A cancel.** A Ctrl-C, or the end of the run, closes the connection at
+  once (`_http_media_client.Session.cancel` shuts the socket down from the
+  interrupting thread; closing an `httpx.Client` from another thread does
+  not wake a blocked read), on a worker thread and on the scheduler's thread
+  alike. **A server may still finish, and bill, a cancelled request**: the
+  error says so.
 - **Cost.**
   - wfpy computes no money. OpenAI returns token counts and no cost. Prices
     change: the first study's price table already names models that are now
     retired (DALL-E on 2026-05-12, `gpt-image-1` on 2026-10-23, `gpt-image-1-
     mini` and `gpt-image-1.5` on 2026-12-01, per
     https://developers.openai.com/api/docs/deprecations, read 2026-12-18).
-  - The finish line prints the usage as the server gave it. The run record
-    gains nothing in 1.5.0; phase 1 of `observability.md` would carry it.
-  - An attempt after a failed validator is another paid image. Its start line
-    says "attempt 2 of 3". On a server that takes no seed, the new attempt
-    differs only by the server's own randomness.
+  - The finish line counts the requests of the firing; the usage line prints
+    the usage as the server gave it. The run record gains nothing in 1.5.0;
+    phase 1 of `observability.md` would carry it.
+
+### `wfpy models list` and `pull` with a server's table
+
+- **`wfpy models list`** gives a table of `engine = "http"` as its model, its
+  endpoint, its dialect and its key's variable, never the key.
+- **`--check`** sends one `GET {endpoint}/models` with the table's key, with a
+  10 s timeout: a list of models costs nothing on the five servers and
+  generates nothing. It says `served` (the model is in the list),
+  `not-served` (the list lacks it), `unlisted` (the server has no list, or
+  answers it with 404, 405 or 501: ready, unknown), `unreachable` (a
+  certificate that cannot be verified included), `no-key` (the table's
+  variable is not set, the server refused the key, or the key is not sent
+  because the workspace's file set the endpoint of a key the user's file
+  names: then no request is made), or `unchecked` (no `httpx`). A check
+  that sent an image request to be sure would be a paid image.
+- **`pull`** of such a table is refused: "the server keeps its own model, and
+  there is nothing to pull".
 
 ### Job-style APIs
 
@@ -2432,6 +2654,12 @@ The hosted services each need a dialect of their own, and none is in 1.5.0.
   that failed gave its tokens back, so a resume fires it again. Its
   `fire_count` is restored, so it gets the same seed. Neither the host nor the
   model is in the checkpoint.
+- **On `http-media`** the same holds, and it is what keeps a picture from
+  being paid for twice: a replay at a step and a resume send no request for
+  a firing in the journal (`test_a_resume_and_a_replay_do_not_ask_again_for_what_the_journal_holds`
+  counts the stand-in's requests). The firing that failed is sent again by
+  the resume the user asked for, though its server may have made, and
+  billed, its image (see What 1.5.0 does not do). The key is in neither.
 - **A remote video job in progress** is in the checkpoint through `media_job`
   (see Remote video).
 
@@ -2714,9 +2942,9 @@ of them mean nothing (see The decorator).
   no flag. Its content, versioned (`version`), is:
   - `transports`, by canonical name: `generation` (whether it runs a
     generation model) and `status` (`available` or `reserved`). A reserved
-    transport (`http-media`, until pull request 4) gives `refusal`, the
-    decorator's message, so that an editor does not offer what a run
-    refuses. `fields.refused` is, on every transport, what an editor must
+    transport gives `refusal`, the decorator's message, so that an editor
+    does not offer what a run refuses; none is reserved since pull request
+    4 built `http-media`. `fields.refused` is, on every transport, what an editor must
     not write: a conversing transport gives only that it refuses `options`.
   - for `local`: `required` (`model`); `fields`, every field of an agent by
     the name the export gives it, as `used`, `forced` (with its value),
@@ -2748,6 +2976,18 @@ of them mean nothing (see The decorator).
     resolved at the firing, to numbers from -4 to 4). A bound is what
     the decorator takes: an engine may refuse a value within it that its
     model or the machine cannot make, and the run says so.
+  - for `http-media`, the same parts as `local`: `fields` gives
+    `provider` and `endpoint` as `used` (they are `refused` on `local`),
+    `kinds` gives `image` alone, and `options` the keys it takes, with
+    `api`'s `values` (the five dialects, `default` `openai`) and `extra`'s
+    `refusedKeys` (`OWNED_FIELDS`). It adds `dialects`: for each dialect,
+    `generations` and `edits`, each with `notTaken` (the options of the
+    schema its route refuses), `extensions` (the outputs it makes), `seed`
+    (whether it is sent), `oneRequestPerPort`, and for edits `mask`
+    (whether a mask is taken); and `ownedFields`, the fields of its own
+    options, which `extra` may not set when `api` names it. An editor greys
+    out the options a dialect's route does not take, as the decorator
+    refuses them.
   - `aliases`: every name `transport=` takes, to its canonical name.
 
   Whether a model's engine is installed is not in it: that is the host's to
@@ -2772,7 +3012,7 @@ option it does not change as the text it was given, or reads integers as
 | transport | start line |
 | --- | --- |
 | `local` | `transport=local, model=vega (segmind/Segmind-Vega@7714c43), engine=diffusers, host=default (cuda:1)`, the device as the host's table names it |
-| `http-media` | `endpoint=https://api.openai.com/v1 (openai), model=gpt-image-2.6-flare, api=openai` |
+| `http-media` | `endpoint=https://api.openai.com/v1 (openai), model=gpt-image-2.6-flare, api=openai, key from OPENAI_API_KEY`; a table's name in place of the provider (`([models.vega])`) |
 
 - **The start line** comes from `_agent_start_summary`; its content per
   transport is in the table above.
@@ -2782,7 +3022,10 @@ option it does not change as the text it was given, or reads integers as
   3.14.4, pid N)`, then `i: loaded vega in 4.2 s`.
 - **A run that downloads** says so before the download starts.
 - **The finish line** gives each port's size, frames and seed, and the times;
-  for `http-media` it also gives the usage.
+  for `http-media` it gives the requests of the firing (`2578 ms, 1
+  request(s)`) and, on a line after it, the usage as the server gave it.
+  A firing that fails says how many requests it sent (`FAILED on fire #1
+  after 3 API request(s)`); a request tried again says so before its wait.
 - **The host's stderr** goes to the logger `wfpy.model_host` at debug level,
   and its last 50 lines, each cut to its start and its end, go into the
   message of any error.
@@ -2833,7 +3076,7 @@ CI unless the row says otherwise.
 | 2 | The diffusers image engine (text to image, image to image, inpainting), with its dtype, offloads, VAE tiling, threads and memory budget; the download rule, a download in a process of the host's and its bound; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks; `tests/manual/check_real_model.py` | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; the engine's own logic against stub pipelines (`tests/model_host_stubs`: a small `diffusers`, `torch` and hub on the host's path, which the script's `--drift` holds to the real libraries); a Ctrl-C, a limit, a killed host and a killed wfpy during a download, and a plain run's Ctrl-C, whose host ends the download before it exits; a pipeline that raised released, and the memory given back; a refusal before the first step that keeps the model, and a generation whose model another's error released, loaded again; each model's memory figures; a reference's orientation, depth and the modes refused; a size that is not a multiple of the pipeline's factor, and a strength that leaves no step; a download its host stopped when the host died; which file may allow a download; what `list --check` says and its status; `test_dependency_docs.py` | the export |
 | 3 | The export and rewrite of `options`, rewrite's normalization at any depth, the check of every edit of an `@agent` class, the `agent` annotation of the static documents, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the three documents on the forms the examples never use, and the classes they say `unread`; each edit of a table of class forms against a real import of the edited file; the sidecar feature's content, each field and bound held by a run on the fake engine; `test_static_plan.py` | the `agentTransports` entry of `http-media`, and video's `status` |
 | 3b | LoRA adapters on a generation agent (see LoRAs): `options["loras"]`, the `[loras.*]` tables, the engine's load, set and turn-off, `lora-mismatch`, a LoRA's download and `wfpy models pull --lora`, `lcm` on a discrete scheduler, `peft` in the `local` extra | the stand-ins' LoRA loader (`diffusers.loaders`, held by the drift check), with a UNet that `from_pipe` shares: one load for two agents and for two forms; the adapters of each call; a cancel and a refusal leaving the next call without them; a LoRA of other sides (with the sizes), one of no key, one of no layer of the model, and one the model takes in part (refused with the counts, the adapter deleted, the next call plain); one file under two names refused, and shared by two agents; a first LoRA loaded and a second refused; the load's own time and the order of the lines; the adapter in the model's weights; a release forgetting the adapters; a host without `peft`; the budget; a folder of several files; the download refused and allowed, ended by a cancel, a killed host, a stopped host and a close, `pull` and `list --check`; the table's keys and the download rule; the option's schema and the decorator's refusals; an edit with a bad `loras`; `lcm` refused on a scheduler that lists no Euler | nothing |
-| 4 | `http-media` for images: the dialects, generations and edits, retries, fetching a URL, the usage | a loopback `http.server` stub per dialect; the retry and no-retry codes; the key withheld from another origin; a format mismatch. Needs `httpx`: runs in CI's `test-agent` job | video |
+| 4 | `http-media` for images: the five dialects, generations and edits, the `[models.*]` tables of `engine = "http"` and the provider's default, the key, `b64_json` and `url` replies with the format check, retries and the codes not retried, a cancel that closes the connection, the usage; its `agentTransports` entry and the merge's refusals; `wfpy models list --check` and `pull` of a server's table | `tests/test_http_media.py`: a loopback `http.server` stand-in per dialect, read as its server's documentation and source were, and every failure path counted by the requests the stand-in received (each code tried again and each not, a read timeout, a connect error, `Retry-After`, a wrong format, a URL on the same and on another origin, a redirect, a reply too large); the key in no file of a run and no line; a Ctrl-C on a worker and in a `loop()`; a resume and a replay that ask for no journalled picture. Needs `httpx`: skipped without it, runs in CI's `test-agent` job (3.10) | video |
 | 5 | Local video: the video branch of the diffusers engine, MP4 and GIF writing, the `video` extra (the offloads and the VAE's tiling act from pull request 2); the size check's factor (`_size_factor`) read from a video pipeline, which names it `vae_scale_factor_spatial` and its processor `video_processor`, and whose transformer can give `patch_size` as a tuple (Wan's is (1, 2, 2)): read against diffusers 0.43.0, the factor that pull request 2 computes would come out 1 for Wan and 2 for HunyuanVideo (whose `patch_size` is the int 2), where both need 16 (the spatial factor of 8 times the spatial patch of 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
 | 6 (droppable) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
 | 7 | The example, the skill section and its tests, the README section, the CHANGELOG, the version 1.5.0 | `test_examples.py` with the `png` mode; `test_shipped_skill_claims.py`; `test_version.py` | nothing |
@@ -2878,6 +3121,22 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
 | The same seed gives the same picture, not the same bytes, across runs | nothing in wfpy; the journal's file is the only copy of the bytes |
 | One model never spans several GPUs | `device = "balanced"` with diffusers' device map |
 | Hosted video APIs (fal, Replicate, Runway, the Gemini API, xAI), xAI's images and job-style image APIs are not supported | one dialect each |
+| `http-media` makes images only: no video, no LoRA, no sampler, and an option a dialect's route does not take is refused, not sent another way | video in pull request 6; a dialect's own fields through `extra` |
+| None of the five dialects was run against its server: each is read from the server's documentation and source of 2026-12-22, and held by a stand-in of what was read | a run against each server, and against OpenAI with a key |
+| `options["extra"]` is merged at the top level of the request: sd-server reads few top-level fields, and its other settings live in the prompt's extra arguments, which `extra` cannot reach | a dialect's own place for `extra` |
+| `httpx` reads no proxy variable here (`trust_env=False`): a machine that reaches a server through a proxy cannot use `http-media`. Its certificates are still read from `SSL_CERT_FILE` or `SSL_CERT_DIR` when set (`httpx.create_ssl_context`) | a `proxy` key in the table |
+| `httpx` is held below 1 (`httpx>=0.27,<1` in the `agent` extra): its 1.0 pre-releases remove `httpx.SyncByteStream` and the transport classes the client builds on, and their API is not final | a client written for httpx 1.0 when it is released |
+| CI's typecheck job installs no `agent` extra, so `_http_media_client.py` is not checked there against httpx's own types (they are `Any`) | a typecheck job with the extra |
+| On a dialect that sends one request a port, a failure at port k removes the images of ports 1 to k-1, already paid for, and a resume or a validator's next attempt asks for them again | the images of a failed firing kept for its next attempt |
+| A reply body is held in memory whole before it is parsed: up to about 1.7 GiB for ten output ports at `MAX_IMAGE_BYTES` | a streaming JSON reader that writes each image as it comes |
+| A name's lookup (`getaddrinfo`) cannot be cancelled: a Ctrl-C during a slow lookup waits for it | a resolver that can be cancelled |
+| A firing that failed is sent again by a resume, as for every agent, though its server may have made, and billed, its image | the reply of a failed firing kept, where the server gave one |
+| OpenAI makes at most 10 images a request: an agent with more output ports on `api = "openai"` is refused by the server | one request for each 10 ports |
+| An edit sends one reference image; OpenAI takes up to 16 | several image inputs of the role `reference` |
+| Some spellings of the key are not replaced in what a firing says: base64, a server's own truncation of it, HTML escaping, double percent-encoding, a change of case | each spelling a server is seen to use |
+| The key rule guards a project that changes only the endpoint, not a hostile project: a workspace that sets only `model` spends the user's key on a model of its choice at the user's endpoint; the project's code choosing `provider="openai"` sends the key the user's table names to OpenAI's own address; a workspace can name the variable of the key itself | a project's settings that the user approves |
+| A failed fetch of a reply's URL is not retried: a connection the server closed just as the GET reused it loses a picture that was paid for (seen in 1 run of 9 of one case) | a fetch sent again on a connection closed before any reply |
+| A cancelled request may still be finished, and billed, by its server | nothing on the client's side |
 | ComfyUI is not a transport | a ComfyUI dialect, whose routes carry "No compatibility guarantee across releases" |
 | No audio | `encode_video` with PyAV |
 | Pipelines that cannot be cancelled between steps are refused | cancelling by killing the host, said on the start line |
@@ -2930,17 +3189,20 @@ Read on 2026-12-18 unless marked otherwise.
   - https://developers.openai.com/api/docs/guides/rate-limits
   - https://developers.openai.com/api/docs/deprecations
   - https://developers.openai.com/api/docs/guides/video-generation (the shutdown of the Videos API)
-- LocalAI 5.2.0:
-  - https://localai.io/docs/models/capabilities/vision/image-generation/
-  - its `image.go` and `request.go` on GitHub
-- vLLM-Omni 0.34.0:
-  - https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/image_generation_api/
-  - `image_edit_api/`
-  - `videos_api/`
-- stable-diffusion.cpp server (master-1257-9496c7b):
-  - https://github.com/leejet/stable-diffusion.cpp/tree/master/examples/server
-  - its `api.md`
-- SGLang 1.0.0: https://docs.sglang.io/diffusion/api/openai_api.html
+  - https://developers.openai.com/api/docs/guides/error-codes (read 2026-12-22)
+- Read again on 2026-12-22 for pull request 4, with each server's source at
+  the commit named:
+  - LocalAI 5.3.0 (released 2026-12-18): https://localai.io/docs/models/capabilities/vision/image-generation/,
+    and its `image.go` and `request.go` on GitHub;
+  - vLLM-Omni 0.34.0 (main at 3b04793d):
+    https://docs.vllm.ai/projects/vllm-omni/en/latest/serving/image_generation_api/,
+    `image_edit_api/`, and its serving code;
+  - stable-diffusion.cpp server (master at 96eeca11):
+    https://github.com/leejet/stable-diffusion.cpp/tree/master/examples/server
+    and its `api.md`;
+  - SGLang 1.0.1 (main at 735c833f): https://docs.sglang.io/diffusion/api/openai_api.html
+    and its diffusion serving code;
+  - the OpenAI pages above.
 - xAI: https://docs.grok.com
 - Gemini API:
   - https://aistudio.google.com/docs/video

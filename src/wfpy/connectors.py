@@ -296,8 +296,9 @@ def describe_all(connectors: dict[str, Connector]) -> list[dict[str, Any]]:
 
 #: The engines a ``[models.*]`` table may name: ``fake`` writes files from the
 #: seed with the standard library (tests and examples), ``diffusers`` loads a
-#: Hugging Face pipeline.
-MODEL_ENGINES = ("diffusers", "fake")
+#: Hugging Face pipeline, and ``http`` is a server's model, which an agent on
+#: ``transport="http-media"`` asks for (``_http_media_runtime``).
+MODEL_ENGINES = ("diffusers", "fake", "http")
 _DTYPES = ("auto", "float16", "bfloat16", "float32")
 _OFFLOADS = ("none", "model", "sequential", "group")
 _FAKE_FAILS_AT = ("load", "generate")
@@ -330,6 +331,17 @@ _MODEL_KEYS: dict[str, Any] = {
     "host": str,
     "download": bool,
     "token_env": str,
+}
+#: The keys of a table with ``engine = "http"``: the server's model name, its
+#: base URL, its dialect and the variable that holds its key. A key of a
+#: loaded model (``revision``, ``dtype``, ``host``, ``download``...) means
+#: nothing to a server's model, and is refused there.
+_HTTP_MODEL_KEYS: dict[str, Any] = {
+    "engine": str,
+    "model": str,
+    "endpoint": str,
+    "api": str,
+    "api_key_env": str,
 }
 #: The keys of a ``[loras.*]`` table.
 _LORA_KEYS: dict[str, Any] = {
@@ -403,6 +415,17 @@ class ModelTable:
     # The fake engine's keys (``_FAKE_KEYS``), sorted, so the table hashes.
     settings: tuple[tuple[str, Any], ...] = ()
     origin: str = dataclasses.field(default="", compare=False)
+    # ``engine = "http"`` only: the server's base URL, its dialect (None:
+    # the agent's options["api"], else openai) and the variable of its key.
+    endpoint: str | None = None
+    api: str | None = None
+    api_key_env: str | None = None
+    # ``engine = "http"`` only: the file that set ``endpoint``, the one that
+    # set ``api_key_env``, and the user's file, for the rule on where a key
+    # goes (``_http_media_runtime.key_fault``).
+    endpoint_file: str | None = dataclasses.field(default=None, compare=False)
+    api_key_env_file: str | None = dataclasses.field(default=None, compare=False)
+    user_file: str | None = dataclasses.field(default=None, compare=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -606,6 +629,9 @@ def load_models(
     for name, (table, source, files) in _merged_tables("models", start, user, workspace).items():
         read = _Table("models", name, table, files)
         engine = read.one_of("engine", "diffusers", MODEL_ENGINES)
+        if engine == "http":
+            found[name] = _http_model(read, source, user_path)
+            continue
         for key in _NOT_FAKE_KEYS if engine == "fake" else ():
             if key in table:
                 raise ValueError(
@@ -634,6 +660,56 @@ def load_models(
             origin=read.origin(),
         )
     return found
+
+
+def _http_model(read: _Table, source: str, user_path: Path) -> ModelTable:
+    """A ``[models.<name>]`` table with ``engine = "http"``: a server's
+    model. A workspace's table may name the endpoint and the variable of the
+    key, as it names a host's interpreter: a project is trusted as its own
+    code is, which reads the environment anyway. The table's keys merge
+    from the two files key by key, as every table's do; where each of
+    ``endpoint`` and ``api_key_env`` was set is kept, since a key the user's
+    file names goes only to an endpoint the user's file names
+    (``_http_media_runtime.key_fault``)."""
+    from wfpy._http_media_runtime import DIALECTS, endpoint_fault, said_endpoint
+
+    read.check(_HTTP_MODEL_KEYS)
+    table = read.table
+    endpoint = table.get("endpoint")
+    if endpoint is not None:
+        fault = endpoint_fault(endpoint)
+        if fault:
+            raise ValueError(
+                f"{read.where('endpoint')}: endpoint {said_endpoint(endpoint)!r} {fault}"
+            )
+    api = table.get("api")
+    if api is not None:
+        read.one_of("api", "openai", tuple(DIALECTS))
+    key_env = table.get("api_key_env")
+    if key_env is not None and not _VARIABLE.fullmatch(key_env):
+        raise ValueError(
+            f"{read.where('api_key_env')}: api_key_env names the environment variable that "
+            f"holds the server's key, not {key_env!r}"
+        )
+    return ModelTable(
+        name=read.name,
+        source=source,
+        engine="http",
+        model=table.get("model", ""),
+        host="",
+        endpoint=endpoint.rstrip("/") if endpoint else None,
+        api=api,
+        api_key_env=key_env,
+        origin=read.origin(),
+        endpoint_file=_file_of(read, "endpoint"),
+        api_key_env_file=_file_of(read, "api_key_env"),
+        user_file=str(user_path),
+    )
+
+
+def _file_of(read: _Table, key: str) -> str | None:
+    path = read.files.get(key) if key in read.table else None
+    return str(path) if path is not None else None
 
 
 def _check_download(read: _Table, user_path: Path, project: Path | None, what: str) -> None:
