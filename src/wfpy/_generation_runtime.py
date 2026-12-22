@@ -32,11 +32,14 @@ if TYPE_CHECKING:
     from wfpy._model_host_client import HostSpec
     from wfpy.connectors import LoraTable, ModelTable
 
-#: The transports that run a generation model. ``http-media`` is reserved:
-#: the name is taken, and an agent that names it is refused until it is built.
+#: The transports that run a generation model: ``local``, on a model host of
+#: wfpy's, and ``http-media``, on a server's model (``_http_media_runtime``).
 GENERATION_TRANSPORTS = ("local", "http-media")
 LOCAL_TRANSPORT = "local"
-_NOT_BUILT = ("http-media",)
+HTTP_MEDIA_TRANSPORT = "http-media"
+#: Transports whose name is taken and which run nothing yet: an agent that
+#: names one is refused (none in this version).
+_NOT_BUILT: tuple[str, ...] = ()
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 VIDEO_EXTS = (".mp4", ".gif")
@@ -158,8 +161,10 @@ _REFUSED = (
     "variant",
     "mock_outputs",
 )
-#: A local model is loaded by wfpy: no provider, no endpoint.
+#: A local model is loaded by wfpy: no provider, no endpoint. On
+#: ``http-media`` the two say which server (`_HTTP_USED`).
 _REFUSED_ON_LOCAL = ("provider", "endpoint")
+_HTTP_USED = _REFUSED_ON_LOCAL
 #: The values of ``cli_tools_mode`` a generation agent takes: those
 #: ``_agent_cli_runtime._normalize_cli_tools_mode`` reads as the default,
 #: ``wfpy-none`` (nothing given is the default). Any other value is refused:
@@ -230,12 +235,19 @@ def _export_name(field: str) -> str:
     return "reasoningEffort" if field == "variant" else _camel_name(field)
 
 
+#: The kinds each transport makes: ``http-media`` makes images in this
+#: version (`_http_media_runtime.check_class` refuses a video agent).
+_TRANSPORT_KINDS = {LOCAL_TRANSPORT: _MEDIA, HTTP_MEDIA_TRANSPORT: ("image",)}
+
+
 def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
+    kinds = _TRANSPORT_KINDS[transport]
     schema: dict[str, dict[str, Any]] = {}
     for key, rule in OPTIONS.items():
-        if transport not in rule.transports:
+        media = [m for m in rule.media if m in kinds]
+        if transport not in rule.transports or not media:
             continue
-        entry: dict[str, Any] = {"type": rule.kind, "kinds": list(rule.media)}
+        entry: dict[str, Any] = {"type": rule.kind, "kinds": media}
         if rule.kind == "sampler":
             # A name of wfpy's table: a string, one of the names it holds.
             entry["type"] = "str"
@@ -255,13 +267,24 @@ def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
             # The arguments of the pipeline's call the transport sets itself,
             # which the decorator refuses (`_check_extra`).
             entry["refusedKeys"] = list(OWNED_ARGUMENTS)
+        if transport == HTTP_MEDIA_TRANSPORT:
+            from wfpy._http_media_runtime import DEFAULT_API, DIALECTS, OWNED_FIELDS
+
+            if key == "extra":
+                # The fields of a request the transport writes itself, on
+                # every dialect; a dialect's own are in `dialects`.
+                entry["refusedKeys"] = list(OWNED_FIELDS)
+            if key == "api":
+                entry["values"] = list(DIALECTS)
+                entry["default"] = DEFAULT_API
         if rule.low is not None:
             entry["min"] = rule.low
         if rule.high is not None:
             entry["max"] = rule.high
         if rule.kind == "size":
             entry["maxSide"] = MAX_SIDE
-            entry["multipleOf"] = {".mp4": _MP4_MULTIPLE}
+            if "video" in kinds:
+                entry["multipleOf"] = {".mp4": _MP4_MULTIPLE}
         if rule.kind == "roles":
             entry["roles"] = list(_BUILT_ROLES)
             entry["needs"] = {"mask": "reference"}
@@ -362,17 +385,15 @@ def agent_transports() -> dict[str, Any]:
                 "refusal": str(not_built(where)),
             }
             continue
-        refused = (
-            list(_REFUSED)
-            + ["cli_tools_mode"]
-            + (list(_REFUSED_ON_LOCAL) if name == LOCAL_TRANSPORT else [])
-        )
+        local = name == LOCAL_TRANSPORT
+        refused = list(_REFUSED) + ["cli_tools_mode"] + (list(_REFUSED_ON_LOCAL) if local else [])
+        used = list(_USED) + ([] if local else list(_HTTP_USED))
         transports[name] = {
             "generation": True,
             "status": "available",
             "required": ["model"],
             "fields": {
-                "used": [_export_name(f) for f in _USED],
+                "used": [_export_name(f) for f in used],
                 "forced": {_export_name(f): v for f, v in _FORCED.items()},
                 "ignored": [_export_name(f) for f in _IGNORED],
                 "refused": [_export_name(f) for f in refused],
@@ -385,19 +406,19 @@ def agent_transports() -> dict[str, Any]:
                 "refusedWithoutTemplate": "noTextInput",
             },
             "kinds": {
-                "image": {
-                    "extensions": list(IMAGE_EXTS),
-                    "timeoutMs": DEFAULT_TIMEOUT_MS["image"],
-                    **_KIND_STATUS["image"],
-                },
-                "video": {
-                    "extensions": list(VIDEO_EXTS),
-                    "timeoutMs": DEFAULT_TIMEOUT_MS["video"],
-                    **_KIND_STATUS["video"],
-                },
+                kind: {
+                    "extensions": list(IMAGE_EXTS if kind == "image" else VIDEO_EXTS),
+                    "timeoutMs": DEFAULT_TIMEOUT_MS[kind],
+                    **_KIND_STATUS[kind],
+                }
+                for kind in _TRANSPORT_KINDS[name]
             },
             "options": _option_schema(name),
         }
+        if not local:
+            from wfpy._http_media_runtime import dialects_said
+
+            transports[name]["dialects"] = dialects_said()
     return {
         "version": AGENT_TRANSPORTS_VERSION,
         "transports": transports,
@@ -513,7 +534,11 @@ def check_agent_class(
         refused.append(f"{spelled.get('cli_tools_mode', 'cli_tools_mode')}=")
     if any(getattr(v, "kind", "cmd") == "lsp" for v in spec.output_validators or []):
         refused.append(f"{spelled.get('output_validators', 'output_validators')} of kind 'lsp'")
-    on_local = [f"{name}=" for name in _REFUSED_ON_LOCAL if _given(getattr(spec, name, None))]
+    on_local = [
+        f"{name}="
+        for name in _REFUSED_ON_LOCAL
+        if transport == LOCAL_TRANSPORT and _given(getattr(spec, name, None))
+    ]
     if refused or on_local:
         reason = "a generation model, which takes no conversation and no tools"
         if on_local:
@@ -521,6 +546,11 @@ def check_agent_class(
         raise TypeError(f"{where} runs {reason}: remove {' and '.join(refused + on_local)}.")
 
     if not str(spec.model or "").strip():
+        if transport == HTTP_MEDIA_TRANSPORT:
+            raise TypeError(
+                f'{where} needs model=: a [models.<name>] table with engine = "http", '
+                "'openai/<model>', or the server's model name with endpoint="
+            )
         raise TypeError(
             f"{where} needs model=: a [models.<name>] table, 'fake', a Hugging Face id or a folder"
         )
@@ -528,10 +558,18 @@ def check_agent_class(
     medium = output_medium(meta.output_ports)
     if medium is None:
         raise no_medium(where)
+    if transport == HTTP_MEDIA_TRANSPORT and medium == "video":
+        raise TypeError(
+            f"{where} makes images in this version of wfpy: a video agent runs on transport='local'"
+        )
 
     options = spec.options or {}
     _check_options(where, transport, medium, options, meta)
     _check_inputs(where, options, meta)
+    if transport == HTTP_MEDIA_TRANSPORT:
+        from wfpy._http_media_runtime import check_class
+
+        check_class(where, spec, options, meta)
     _check_template(where, spec, options, meta)
     _check_a_prompt_is_given(where, spec, options, meta, spelled)
 
@@ -1014,6 +1052,12 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     name = str(spec.model or "").strip()
     tables = connectors.load_models(source)
     table = tables.get(name)
+    if table is not None and table.engine == "http":
+        raise ValueError(
+            f'model {name!r} is the [models.{name}] table of engine = "http" '
+            f"({table.origin or 'default'}), a server's model: an agent asks for it with "
+            "transport='http-media'"
+        )
     if table is None:
         if name == "fake" or name.startswith("fake:"):
             table = connectors.ModelTable(name=name, engine="fake", model=name)
@@ -1121,6 +1165,10 @@ def start_summary(spec: Any, options: dict[str, Any]) -> str:
     """The start line's account of a generation agent. One line of a log: it
     does not fail the firing; a table that cannot be read is reported by it."""
     transport = generation_transport(spec.transport) or str(spec.transport)
+    if transport == HTTP_MEDIA_TRANSPORT:
+        from wfpy._http_media_runtime import start_summary as http_summary
+
+        return http_summary(spec, options)
     try:
         resolved = resolve(spec, options)
     except Exception:
@@ -1148,6 +1196,16 @@ def invoke_generation(
 ) -> tuple[str, list[Any], Exception | None, dict[str, Any]]:
     """One generation, as ``_invoke_agent``'s 4-tuple."""
     transport = generation_transport(spec.transport) or ""
+    if transport == HTTP_MEDIA_TRANSPORT:
+        from wfpy._http_media_runtime import invoke
+
+        return invoke(
+            spec,
+            payload_text,
+            plan_options=plan_options,
+            output_ports=output_ports,
+            work_dir=work_dir,
+        )
     debug_meta: dict[str, Any] = {"transport": transport}
     instance = ""
     name = str(spec.model or "")
@@ -1644,8 +1702,15 @@ def pull_model(
     is loaded where it is."""
     import types
 
+    from wfpy import connectors
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
+    served = connectors.load_models(workspace).get(name)
+    if served is not None and served.engine == "http":
+        raise ValueError(
+            f"model {name!r} is served by {served.endpoint or 'the endpoint its agents name'} "
+            '(engine = "http"): the server keeps its own model, and there is nothing to pull'
+        )
     resolved = resolve(types.SimpleNamespace(model=name), {"source_path": workspace})
     table = resolved.model
     if table.engine == "fake":
@@ -1792,6 +1857,13 @@ def model_tables(workspace: str) -> dict[str, Any]:
                 "host": t.host,
                 "download": t.download,
                 "file": t.origin,
+                # A server's model (engine = "http"): where, in which
+                # dialect, and the variable of its key (never the key).
+                **(
+                    {"endpoint": t.endpoint, "api": t.api, "apiKeyEnv": t.api_key_env}
+                    if t.engine == "http"
+                    else {}
+                ),
             }
             for t in sorted(models.values(), key=lambda t: t.name)
         ],
