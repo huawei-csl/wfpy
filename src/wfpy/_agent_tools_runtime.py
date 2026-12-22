@@ -802,6 +802,41 @@ def _accumulate_stream_response(provider: str, raw_text: str) -> tuple[str, str]
     return content, thinking
 
 
+def _stream_finish_reason(provider: str, raw_text: str) -> str | None:
+    """Why a streamed reply ended, as its last chunk that says so gives it:
+    OpenAI's ``finish_reason``, Anthropic's ``stop_reason`` (in its
+    ``message_delta`` event), Ollama's ``done_reason``. None when no chunk
+    says."""
+
+    reason: str | None = None
+    for line in raw_text.split("\n"):
+        line = line.strip()
+        if line.startswith("data: "):
+            line = line[6:]
+        if not line.startswith("{"):
+            continue
+        try:
+            chunk = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        found: Any = None
+        if provider == "anthropic":
+            delta = chunk.get("delta")
+            if chunk.get("type") == "message_delta" and isinstance(delta, dict):
+                found = delta.get("stop_reason")
+        else:
+            choices = chunk.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                found = choices[0].get("finish_reason")
+            if found is None:
+                found = chunk.get("done_reason")
+        if isinstance(found, str) and found:
+            reason = found
+    return reason
+
+
 _PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "openai": {
         "endpoint": "https://api.openai.com/v1/chat/completions",

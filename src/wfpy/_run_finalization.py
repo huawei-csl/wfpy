@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wfpy._agent_io_runtime import reply_ends_record
 from wfpy._plan_outputs_runtime import _serialize_non_file_outputs, _serialize_value
 from wfpy._run_event_stream import RunEventStream
 from wfpy._run_artifacts import (
@@ -204,6 +205,9 @@ def _persist_run_record(
                     else {}
                 ),
                 **({"chatHistory": a.chat_history} if a.chat_history else {}),
+                # Each reply of the history cut, stopped or with no text,
+                # paired with its message by index; read by no request.
+                **({"replyEnds": ends} if (ends := reply_ends_record(a)) else {}),
                 **(
                     {"agentCliSessionIds": a.agent_cli_session_ids}
                     if a.agent_cli_session_ids

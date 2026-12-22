@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from wfpy._agent_io_runtime import reply_ends_record
 from wfpy.types import File, Resource
 
 
@@ -350,6 +351,9 @@ def _build_agent_context_entry(actor: Any) -> dict[str, Any]:
         "truncationStrategy": agent_spec.truncation_strategy,
         "chatHistory": list(actor.chat_history),
     }
+    reply_ends = reply_ends_record(actor)
+    if reply_ends:
+        entry["replyEnds"] = reply_ends
     session_ids = getattr(actor, "agent_cli_session_ids", None)
     if isinstance(session_ids, dict) and session_ids:
         entry["agentCliSessionIds"] = dict(session_ids)

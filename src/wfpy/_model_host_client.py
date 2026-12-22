@@ -1583,7 +1583,24 @@ class Generations:
     def __init__(self) -> None:
         self._guard = _Guard()
         self._requests: dict[tuple[int, int], tuple[ModelHost, int]] = {}
+        #: The requests of the run that are on no host (``http-media``'s),
+        #: each by a token of its own, with the call that cancels it.
+        self._cancels: dict[int, Callable[[], None]] = {}
         self.interrupted = False
+
+    def add_cancel(self, token: int, cancel: Callable[[], None]) -> None:
+        """Count a request on no host: ``cancel`` ends it, from any thread,
+        when the run is interrupted (at once if it is already)."""
+        with self._guard:
+            interrupted = self.interrupted
+            if not interrupted:
+                self._cancels[token] = cancel
+        if interrupted:
+            cancel()
+
+    def remove_cancel(self, token: int) -> None:
+        with self._guard:
+            self._cancels.pop(token, None)
 
     def add(self, host: ModelHost, rid: int) -> None:
         with self._guard:
@@ -1601,6 +1618,9 @@ class Generations:
         with self._guard:
             self.interrupted = True
             requests = list(self._requests.values())
+            cancels = list(self._cancels.values())
+        for cancel in cancels:
+            cancel()
         for host, rid in requests:
             host.interrupt(rid)
 

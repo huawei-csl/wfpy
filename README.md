@@ -48,7 +48,7 @@ extra:
 |---|---|---|---|
 | `wfpy` | `libcst` | `>=1.4` | the rewrite engine and the sidecar's source edits |
 | `wfpy` | `tomli` | `>=2.0`, on Python 3.10 only | reading `connectors.toml` (Python 3.11 has `tomllib`) |
-| `wfpy[agent]` | `httpx` | `>=0.27` | the HTTP API transport of an `@agent` |
+| `wfpy[agent]` | `httpx` | `>=0.27,<1` | the HTTP API transport of an `@agent`, and the `http-media` transport of a generation agent (an image server or a hosted image API) |
 | `wfpy[agent]` | `mcp` | `>=1.9` | MCP tools for an agent |
 | `wfpy[agent]` | `agent-client-protocol` | `>=1.0,<2` | the ACP transport (the package is imported as `acp`) |
 | `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the diffusers engine of a model host on wfpy's own interpreter |
@@ -61,8 +61,9 @@ extra:
 
 A workflow of tasks and tools needs the core only. The `agent` extra adds what
 an `@agent` needs for the HTTP API transport, for MCP tools and for the ACP
-transport. The `local` extra adds the diffusers engine of a generation agent on
-the `local` transport.
+transport, and what a generation agent needs on the `http-media` transport,
+which asks an image server or a hosted API for its pictures. The `local` extra
+adds the diffusers engine of a generation agent on the `local` transport.
 
 The `local` extra does not install PyTorch: install the build for your GPU from
 https://pytorch.org first; on a Volta or older NVIDIA GPU that is
@@ -584,6 +585,10 @@ Prompt composition order:
 1. `SKILL.md` body (if `use_skill=True`)
 2. `prompt` (if `use_prompt=True`)
 3. wfpy runtime instruction (always appended by runtime)
+
+On `transport="http"` they go in one system message, the first of the
+request, joined by a blank line (Anthropic's request carries them as its
+`system` blocks): some chat templates take a system message nowhere else.
 
 Missing enabled skill files are runtime errors.
 

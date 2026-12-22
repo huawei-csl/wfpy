@@ -449,6 +449,83 @@ and Claude Code a turn as well.
     are LoRA names and whose `valueType` is a number with the weight's
     bounds), and an edit with a bad `loras` is refused by the decorator's
     check.
+- Generation agents on an image server: `transport="http-media"` asks a
+  server that keeps its own model for an image (docs/proposals/
+  generation-agents.md, The HTTP media transport). It is a generation agent
+  as `local` is: the same template, seeds, output files, validator attempts,
+  journal, resume and replay; only where the image is made differs. Images
+  only in this part: a video output is refused when the class is made. It
+  needs `httpx` from the `agent` extra, imported by the firing only, so the
+  class is made, planned and exported without it; a firing without it names
+  the extra. The extra now holds `httpx` below 1 (`httpx>=0.27,<1`): the
+  1.0 pre-releases remove the transport classes the client builds on.
+  An image input's staging line says that the file is read and sent to the
+  server.
+  - The server is a `[models.<name>]` table with `engine = "http"`
+    (`model`, `endpoint`, `api`, `api_key_env`, and no other key), or
+    `model="openai/<model>"` on OpenAI's own endpoint, or the model's name
+    with `endpoint=`. Its dialect, `api`, is one of `openai` (the default),
+    `localai`, `vllm-omni`, `sd-server` and `sglang`, each read from its
+    server's documentation and source on 2026-12-22, none run against its
+    server. A text-only agent is a generations request, an agent with an
+    image input of the role `reference` an edit, with a `mask` where the
+    dialect takes one; a dialect that takes a seed gets one request per
+    output port, each with its seed, and OpenAI, which takes none, one
+    request with `n`. An option the dialect does not take (`steps` or `seed`
+    on OpenAI) is refused, when the class is made if `options["api"]` names
+    the dialect, else at the firing, before any request. New options:
+    `quality`, `background`, `moderation`, `output_compression`, `api`;
+    `extra` is sent at the top level of the request, without the fields the
+    transport writes.
+  - The key is read from the variable the table's `api_key_env` names, or
+    from `OPENAI_API_KEY` for OpenAI's own endpoint only, and sent as
+    `Authorization: Bearer` to the endpoint's origin only: never on a
+    redirect (none is followed), never to a URL of the reply on another
+    origin, and never written to a log line, an error, the debug meta, the
+    run's files or an exported graph, whatever a server echoes, the lines
+    that say a request is sent again included. A key that the user's
+    connectors file names goes only to an endpoint that the user's file
+    names: when the workspace's file, or the agent's `endpoint=`, sets the
+    endpoint of such a table, no key is sent and no request is made, and
+    the firing says so in a sentence that names both; `wfpy models list
+    --check` says it too for an endpoint the workspace's file sets
+    (`--check` reads the tables, not an agent's `endpoint=`). A workspace that wants a key at its own endpoint names
+    `api_key_env` itself. A reply URL's user name and password are left
+    out of every message and record, and httpx's and httpcore's own log
+    records of the transport's requests, which give a URL whole, are
+    dropped.
+  - A reply's image, `b64_json` or `url`, is checked by its first bytes
+    against the port's extension and written as the server gave it, never
+    converted. A URL is `http`, `https`, `data:` or relative to the
+    endpoint, fetched once within the request's `timeout_ms`, at most 128
+    MiB; a public endpoint's URL to an address that is not the
+    internet's global unicast (this machine, a private, shared, reserved or
+    documentation network, multicast, or an IPv6 form that holds such an
+    IPv4 address) is not fetched.
+  - A request is tried again only when it did not reach the server (a
+    connect error) or the server refused it before any work (429 that is no
+    billing or quota limit, 503), three attempts at most, after the
+    server's `Retry-After` (at most 60 s) or 2 and 4 s. A read timeout, a
+    broken connection, 500, 502 and 504 end the firing, since the server
+    may have made, and billed, the image; so do 400, 401, 403 and 404, and
+    a moderation refusal quotes its details. A certificate that cannot be
+    verified ends the firing at once, with what failed. `timeout_ms`
+    bounds each request and the fetch of its images, not the firing: each
+    request of a firing (one per output port where the dialect takes a
+    seed) takes at most three times `timeout_ms` and two waits of at most
+    60 s. A Ctrl-C closes the connection at once, on a worker thread and in
+    a `loop()` or `if_()` body; a server may still finish, and bill, a
+    cancelled request.
+  - The finish line counts the firing's requests and gives the server's
+    usage on a line of its own; the debug meta gives the endpoint, the
+    dialect, the key's variable, the requests, the usage (`serverUsage`)
+    and any revised prompt. `agentTransports` gives `http-media` as
+    available, with `provider` and `endpoint` used, `api`'s values, and
+    `dialects`, the options each dialect's routes do not take; the
+    sidecar's merge refuses what the decorator refuses. `wfpy models list`
+    shows a server's table with its endpoint and its key's variable;
+    `--check` asks the server's `/models` list, which costs nothing; `pull`
+    of such a table is refused.
 
 ### Changed
 - A `File` input that is not text reaches an agent by its path, and is no
@@ -624,6 +701,47 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- An agent on `transport="http"` with an OpenAI-shaped provider (`openai`,
+  `openrouter`, `ollama`, or any other but `anthropic`) sends one system
+  message, first: the agent's prompt and the runtime instruction joined
+  by a blank line, as the CLI transports join them. It sent them as two
+  system messages, which a chat template that takes a system message only
+  at the start refuses: `mlx_lm.server` serving a Qwen3.5 model answered
+  every request with `404 {"error": "System message must be at the
+  beginning."}`. An agent whose prompt is empty sends the instruction
+  alone, where it sent an empty system message before it. A conversation's
+  history, a validator's retry and a tool round hold to the same; a
+  history restored with system messages of its own (wfpy never records
+  one) has the first of them first, with its keys and its parts, and the
+  text of each later one added to it, in order, a text equal to one
+  already there left out. The Anthropic request is unchanged.
+- A reply of an `http` agent that was cut at the token limit (`length`,
+  `max_tokens`), stopped by the provider (`content_filter`, `refusal`),
+  paused by Anthropic (`pause_turn`) or that has no text is said, in one
+  line naming the agent (`[wfpy][agent] w (Writer) warning: the reply was
+  cut at the token limit, its text only in its reasoning (finish reason
+  length, 4096 completion tokens); the limit is the server's (wfpy's
+  request sets none), and a model's thinking can use it all`), as
+  `replyEnd` in the firing's debug meta, as `replyEnds` beside the
+  agent's `chatHistory` in the run record, the checkpoint and the journal
+  (each with its firing's `fireCount` and the index of its `message` in
+  that `chatHistory`; the history's messages are as before, so a run of
+  an earlier wfpy that resumes them sends nothing new), and in the
+  message of an output parse failure or a validator's retry it leads to.
+  The line says whose limit it was where wfpy knows: its own `max_tokens`
+  of 4096 for Anthropic, the server's for the others, and the thinking
+  wfpy's request asks Ollama for (`"think": true`). It is a warning: the
+  firing gives what it gave before. A thinking model whose reasoning used
+  every token a server allows gave an empty output with exit 0 and no
+  word. A reply whose only content is a tool call goes to its tool round
+  as before and is not said to be empty. An ACP agent's stop reason
+  `max_tokens` or `refusal` is said the same way, and `max_turn_requests`
+  as its turn's limit on model requests; an ACP or CLI agent's reply with
+  no text is not (such an agent may write its outputs as files). A
+  summary of a chat history with no text is a failed summary (the history
+  is trimmed, as on any failure), and one cut at wfpy's limit of 1024
+  tokens for a summary is kept; each is said once in a run, in the same
+  line naming the agent.
 - The sidecar reads a workflow file as Python reads it, and writes it back
   as it was. It read and wrote every file as UTF-8 text with LF line ends,
   so an edit damaged a file in another form: a file with a `# -*- coding:

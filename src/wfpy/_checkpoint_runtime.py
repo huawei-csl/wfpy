@@ -353,6 +353,13 @@ def actor_state(actor: Any, enc: Any, at: str) -> dict[str, Any]:
     entry.update(conversation_owner(actor))
     if actor.chat_history:
         entry["chatHistory"] = enc(actor.chat_history, f"{at}.chatHistory")
+        # Beside the history, not in its messages: a run of a wfpy that
+        # does not know the key resumes a history it would send otherwise.
+        from wfpy._agent_io_runtime import reply_ends_record
+
+        reply_ends = reply_ends_record(actor)
+        if reply_ends:
+            entry["replyEnds"] = reply_ends
     if actor.agent_cli_session_ids:
         entry["agentCliSessionIds"] = dict(actor.agent_cli_session_ids)
     return entry
@@ -380,9 +387,10 @@ def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
         return
     if "chatHistory" not in entry and "agentCliSessionIds" not in entry:
         return
-    from wfpy._agent_io_runtime import bound_chat_history, trim_chat_history
+    from wfpy._agent_io_runtime import bound_chat_history, restore_reply_ends, trim_chat_history
 
     history = decode(entry["chatHistory"]) if "chatHistory" in entry else []
+    recorded = list(history)
     sessions = dict(entry.get("agentCliSessionIds") or {})
     if not spec.stateful:
         from wfpy._generation_runtime import generation_transport
@@ -392,6 +400,7 @@ def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
         if generation_transport(spec.transport) is None:
             history = bound_chat_history(history, spec.context_budget)
         actor.chat_history = history
+        restore_reply_ends(actor, recorded, entry)
         actor.agent_cli_session_ids = {}
         return
     if not resumes_conversation(actor, entry):
@@ -408,6 +417,7 @@ def restore_actor_state(actor: Any, entry: dict[str, Any]) -> None:
             )
         history, sessions = [], {}
     actor.chat_history = trim_chat_history(history, spec.context_budget)
+    restore_reply_ends(actor, recorded, entry)
     actor.agent_cli_session_ids = sessions
 
 
