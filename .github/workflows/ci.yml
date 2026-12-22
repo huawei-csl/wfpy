@@ -52,6 +52,36 @@ jobs:
       - run: python -m pip install -e ".[dev,agent]"
       - run: python -m pytest tests/ -q --ignore tests/test_acp_simple.py
 
+  test-agent-newer:
+    name: test (agent extra, py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      # `test-agent` runs the whole suite with the extra on the oldest Python
+      # only. The files below hold the tests that skip without the extra
+      # (httpx, acp); they run here on the newer Pythons too. A test of
+      # `http-media` that traces opcodes failed from 3.12 on (`sys.settrace`
+      # changed there) and no job ran it. A new test file that needs the
+      # extra goes in this list.
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev,agent]"
+      - run: >-
+          python -m pytest
+          tests/test_http_media.py
+          tests/test_http_agent_reply.py
+          tests/test_elicitation.py
+          tests/test_agent_tool_policy.py
+          tests/test_agent_binary_file_inputs.py
+          -q
+
   typecheck:
     name: mypy (strict)
     runs-on: ubuntu-latest

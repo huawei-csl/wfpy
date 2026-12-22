@@ -8,7 +8,8 @@ run against the real server. Every test of a failure path counts the requests
 the stand-in received: nothing may send a paid request twice unasked.
 
 The transport needs ``httpx`` (wfpy's ``agent`` extra): the module is
-skipped without it, and runs in CI's ``test-agent`` job.
+skipped without it, and runs in CI's ``test-agent`` job (Python 3.10) and
+``test-agent-newer`` job (3.12 and 3.13).
 """
 
 from __future__ import annotations
@@ -1826,11 +1827,17 @@ def test_the_log_filter_lets_records_through_after_an_interrupt_at_any_opcode_of
     record = logging.LogRecord("httpx", logging.INFO, __file__, 1, "HTTP Request", None, None)
     targets = {client.Session.exchange.__code__, client.Session.close.__code__}
 
-    def interrupted_at(call: str, n: int) -> bool:
+    def interrupted_at(call: str, n: int) -> tuple[bool, int]:
+        """Whether the n-th opcode event of the span came (and was
+        interrupted), and how many came (n of 0: none interrupted)."""
         seen = [0]
         fired = [False]
 
         def local(frame: Any, event: str, arg: Any) -> Any:
+            # Set again on every event: from Python 3.12, set on the call
+            # alone (before the frame has its trace function), it gives no
+            # opcode event, and the test would interrupt nothing.
+            frame.f_trace_opcodes = True
             if event == "opcode":
                 seen[0] += 1
                 if seen[0] == n and not fired[0]:
@@ -1860,13 +1867,18 @@ def test_the_log_filter_lets_records_through_after_an_interrupt_at_any_opcode_of
         assert client._QUIET.filter(record), (call, n)
         with contextlib.suppress(BaseException):
             session.close()
-        return fired[0]
+        return fired[0], seen[0]
 
     for call in ("exchange", "close"):
+        # The span's opcodes, uninterrupted: the test interrupts at each.
+        # Python 3.12 traces a code object's opcodes from its second run.
+        interrupted_at(call, 0)
+        _, opcodes = interrupted_at(call, 0)
+        assert opcodes > 10, (call, opcodes)
         n = 1
-        while interrupted_at(call, n):
+        while interrupted_at(call, n)[0]:
             n += 1
-        assert n > 10, (call, n)
+        assert n - 1 >= opcodes, (call, n - 1, opcodes)
 
 
 _USERINFO = ("usrM5", "PWX7")

@@ -155,7 +155,9 @@ Public API is re-exported from `src/wfpy/__init__.py`.
   With the extra, it drives a real OpenCode agent (three tests, real model
   turns); pass `--ignore tests/test_acp_simple.py` to leave it out. CI runs the
   suite with `.[dev]` on every Python (the `agent` tests skip) and once with
-  `.[dev,agent]` without that file (`test-agent`).
+  `.[dev,agent]` without that file (`test-agent`, on 3.10). The test files
+  that need the extra run on 3.12 and 3.13 too (`test-agent-newer`, a list in
+  `ci.yml`): a new test file that needs httpx or acp goes in that list.
 - `tests/test_dependency_docs.py` holds the README's Dependencies table to the
   bounds in `pyproject.toml`: change a pin and the table in one commit.
 - `tests/test_version.py` holds the README's install lines and the CHANGELOG's
