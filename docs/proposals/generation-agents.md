@@ -1514,9 +1514,25 @@ only while its path names the device and inode libproc gave with it.
 | `/proc/self/ns/pid`: the host watches wfpy's pid only in wfpy's pid namespace | no pid namespaces: both sides read none, and the host watches wfpy's pid | as on Linux without a sandbox |
 | `os.waitid(WEXITED \| WNOHANG \| WNOWAIT)` | the same on Python 3.13 and later, which also reports a stopped child (probed on the Mac with 3.13); missing before 3.13, as Python's documentation says (not probed on the Mac) | only an exit, a kill or a core dump ends a host; before 3.13 the exit is seen by reaping (the row of the table of limits) |
 
-A stop on macOS holds a process's threads when each next leaves the kernel,
-as on Linux: a thread blocked in an `open` completes it first, and a file it
-opens after the read is not removed (the limit of `STOPPED_WAIT_S` above).
+A stop holds each thread of a process when it next leaves the kernel: a
+thread blocked in an `open` completes it first, and a file it opens after
+the read is not removed (the limit of `STOPPED_WAIT_S` above). On Linux,
+`/proc/<pid>/stat` gives the state of the process's first thread only, and
+a download is many threads (the hub's pool of eight): the host and wfpy
+wait until every thread of `/proc/<pid>/task` is stopped or dead, the list
+read anew each time (`_every_task_stopped`). Waiting for the first thread
+only, about one stop in ten of a process whose other threads open files
+missed a file. macOS says the process is stopped (`pbi_status == SSTOP`)
+from the moment of the signal: xnu's `psignal_internal` sets `SSTOP`, then
+suspends the task, which waits only for the threads on a CPU; a thread
+that was preempted in the kernel, or asleep in a system call, finishes it
+later and parks on its way back to user space. libproc says no more (a
+parked thread reads `WAITING`, as one asleep in a system call does). So on
+macOS the host and wfpy read a stopped process's files until two reads
+`OPEN_FILES_SETTLE_S` (10 ms, a scheduling quantum of macOS) apart agree,
+within the stop's bound, and take every file of every read
+(`_settled_open_files`, `_settled_files`): a Mac saw one read miss a file in
+2 of about 1,220 stops.
 The facts assumed of macOS, each with where it was read (the headers and
 sources of xnu, `bsd/sys/proc_info.h`, `bsd/kern/proc_info.c`,
 `libsyscall/wrappers/libproc/libproc.c`, `bsd/sys/proc.h`), are checked on a

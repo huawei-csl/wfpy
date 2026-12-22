@@ -765,6 +765,21 @@ and Claude Code a turn as well.
   body, at any of their instructions (in about one point in ten of the
   scheduler's, by a test that raises it at each). The main thread now only
   waits.
+- A partial file that a download opened as it was being stopped is
+  removed, on Linux and on macOS. The host's stop of a download and wfpy's
+  end of a host's group stop the process, wait until it is stopped, read
+  the files it holds open, kill it and remove them; a file it opened after
+  the read was left. On Linux the wait read `/proc/<pid>/stat`, which is
+  the state of the process's first thread only, while a download is many
+  threads (the hub downloads with a pool of eight): it now waits until
+  every thread (`/proc/<pid>/task`) is stopped. Of 300 stops of a process
+  whose four threads open files, about one in ten had a file the read
+  missed; none now.
+  macOS says a process is stopped from the moment it is sent SIGSTOP,
+  before a thread of it that was in the kernel has finished its system
+  call: there the files are now read every 10 ms until two reads agree
+  (a Mac saw a file missed in 2 of about 1,220 stops). Both within the
+  stop's own half second; the macOS part has not yet run on a Mac.
 - An agent on `transport="http"` with an OpenAI-shaped provider (`openai`,
   `openrouter`, `ollama`, or any other but `anthropic`) sends one system
   message, first: the agent's prompt and the runtime instruction joined
