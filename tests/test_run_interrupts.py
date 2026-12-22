@@ -1,0 +1,1847 @@
+"""A Ctrl-C during ``run()`` and ``wfpy run``: the scheduler off the main thread.
+
+``run()`` on the main thread builds the plan there and runs it on a thread
+of its own (``_stop_runtime``); the main thread waits, and a Ctrl-C there is
+a request: the first stops the run once its firings in flight have ended,
+the second stops it at once.
+
+The first test raises the interrupt at each point of the main thread's
+wait where CPython handles a signal, and a second one inside the handling
+of the first: one request each, the caller gets a ``KeyboardInterrupt``,
+no lock of the plan or of the process is left held, and the next ``run()``
+works. The storm sends real SIGINTs from another process
+(``tests/manual/storm_run_interrupts.py``, a short form here). The rest are
+the rows of the design, each in a child process sent a real SIGINT, by its
+pid or to its process group: an action on a worker, a firing in a loop
+body, the second Ctrl-C, ``run()`` as a library, the import, a ``local``
+generation on the fake engine, an ``http-media`` request at a stand-in;
+the files each leaves, and a resume that gives an uninterrupted run's
+outputs.
+"""
+
+from __future__ import annotations
+
+import _thread
+import concurrent.futures.thread as cft
+import contextvars
+import dis
+import gc
+import http.server
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import types
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+
+import wfpy
+from wfpy import Port, action, connect, guard, loop, runner, task, workflow
+from wfpy import _stop_runtime as stop_runtime
+
+BOUND_S = 10.0
+POSIX = os.name == "posix" and hasattr(os, "killpg")
+
+# ── The main thread's wait, interrupted at every point ──────────────────
+
+_STOPS: list[stop_runtime.StopRequest] = []
+_PLANS: list[Any] = []
+_RELEASE = threading.Event()
+
+
+class _Recorded(stop_runtime.StopRequest):
+    def __init__(self) -> None:
+        super().__init__()
+        _STOPS.append(self)
+
+
+@task
+class _One:
+    _sent: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._sent)
+    def go(self) -> int:
+        self._sent = True
+        return 1
+
+
+@task
+class _Held:
+    """Ends when the run is asked to stop, or when the test lets it go."""
+
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: int) -> int:
+        while not _RELEASE.is_set() and not (_STOPS and _STOPS[-1].level):
+            time.sleep(0.0005)
+        return In + 1
+
+
+@workflow(outputs={"Out": int})
+def _held() -> None:
+    one, held = _One(), _Held()
+    connect(one.Out, held.In)
+    connect(held.Out, "Out")
+
+
+class _Injected(KeyboardInterrupt):
+    """The interrupt raised at a point a signal is handled."""
+
+
+_CALLS = {n for n in dis.opname if n.startswith("CALL") and not n.startswith("CALL_INTRINSIC")}
+_BACKWARD = {
+    n
+    for n in dis.opname
+    if n in ("JUMP_BACKWARD", "JUMP_ABSOLUTE") or n.startswith("POP_JUMP_BACKWARD")
+}
+_HANDLERS: dict[types.CodeType, list[tuple[int, int, int]]] = {}
+
+
+def _handler(code: types.CodeType, offset: int) -> int | None:
+    if code not in _HANDLERS:
+        entries = getattr(dis.Bytecode(code), "exception_entries", [])
+        _HANDLERS[code] = [(e.start, e.end, e.target) for e in entries]
+    for start, end, target in _HANDLERS[code]:
+        if start <= offset < end:
+            return target
+    return None
+
+
+def _lines_of_the_wait() -> tuple[int, int, int]:
+    """The lines of ``run_off_the_main_thread`` from the read of the handler
+    it replaces (the window before the threads start) to its ``finally``:
+    the first line, the first inside the guarded loop, the ``finally``."""
+    source = Path(stop_runtime.__file__).read_text().splitlines()
+    first = stop_runtime.run_off_the_main_thread.__code__.co_firstlineno
+
+    def line(text: str, after: int) -> int:
+        return next(n for n in range(after, len(source)) if source[n - 1].strip() == text)
+
+    begin = line("previous = signal.getsignal(signal.SIGINT)", first)
+    guarded = line("if not control.launched:", begin)
+    return begin, guarded, line("finally:", guarded)
+
+
+_BEGIN, _GUARDED, _FINALLY = _lines_of_the_wait()
+_RUN_OFF = stop_runtime.run_off_the_main_thread.__code__
+_COUNTING = {
+    stop_runtime.waited.__code__,
+    stop_runtime._launch.__code__,
+    stop_runtime.StopRequest.request.__code__,
+    stop_runtime.StopRequest.level.fget.__code__,  # type: ignore[attr-defined]
+}
+
+
+def _line_at(code: types.CodeType, offset: int) -> int:
+    """The line of the instruction at ``offset``; for one of no line (the
+    cleanup of a handler), the line of the instruction before it."""
+    if code not in _LINES:
+        lines: dict[int, int] = {}
+        line = code.co_firstlineno
+        for start, number in dis.findlinestarts(code):
+            if number is not None:
+                lines[start] = number
+        table: list[tuple[int, int]] = []
+        for instruction in dis.get_instructions(code):
+            line = lines.get(instruction.offset, line)
+            table.append((instruction.offset, line))
+        _LINES[code] = table
+    found = _LINES[code][0][1]
+    for at, number in _LINES[code]:
+        if at > offset:
+            break
+        found = number
+    return found
+
+
+_LINES: dict[types.CodeType, list[tuple[int, int]]] = {}
+
+
+def _in_the_wait(frame: types.FrameType) -> bool:
+    """The main thread's code from the read of SIGINT's handler on: the
+    threads' start, the wait, the request, the outcome, and the rest of
+    ``run_off_the_main_thread``."""
+    code = frame.f_code
+    if code in _COUNTING or code is stop_runtime.outcome.__code__:
+        return True
+    return code is _RUN_OFF and _line_at(code, frame.f_lasti) >= _BEGIN
+
+
+_TRACED = {*_COUNTING, _RUN_OFF, stop_runtime.outcome.__code__}
+_HELPERS = {
+    stop_runtime.StopRequest.request.__code__,
+    stop_runtime.StopRequest.level.fget.__code__,  # type: ignore[attr-defined]
+}
+
+
+def _counted(where: tuple[types.CodeType, int]) -> bool:
+    """Whether an interrupt raised there is one the wait counts: inside the
+    guarded loop. One before it is the replaced handler's, before anything
+    was started."""
+    code, line = where
+    return code in _COUNTING or (code is _RUN_OFF and _GUARDED <= line < _FINALLY)
+
+
+def _interrupts_at(
+    at: tuple[int, ...], call: Callable[[], Any]
+) -> tuple[list[tuple[types.CodeType, int]], BaseException | None, Any, int]:
+    """Run ``call`` with a KeyboardInterrupt raised at each point of ``at``
+    (counted among the points of the main thread's wait only) where CPython
+    handles a pending signal: a frame's entry, the instruction after a call
+    or a backward jump, the return of a function of C (as
+    ``tests/test_model_host_client_interrupts.py`` counts them). The names
+    of the functions they were raised in, what ``call`` raised or returned,
+    and the count of points."""
+    points = 0
+    hit: list[tuple[types.CodeType, int]] = []
+    own = sys._getframe()
+
+    def fire(frame: types.FrameType) -> None:
+        nonlocal points
+        points += 1
+        if points in at:
+            # A request or a look at the level counts as where it was made.
+            place = frame.f_back if frame.f_code in _HELPERS and frame.f_back else frame
+            hit.append((place.f_code, _line_at(place.f_code, place.f_lasti)))
+            raise _Injected()
+
+    def profiler(frame: types.FrameType, event: str, arg: Any) -> None:
+        if event == "c_return" and frame is not own and _in_the_wait(frame):
+            fire(frame)
+
+    before: dict[int, tuple[str, int] | None] = {}
+
+    def tracer(frame: types.FrameType, event: str, arg: Any) -> Any:
+        if event == "call" and frame.f_code not in _TRACED:
+            # The plan's build and the rest of run(): not the wait, and
+            # traced instruction by instruction, slow.
+            return None
+        frame.f_trace_opcodes = True
+        if event == "call":
+            before[id(frame)] = None
+            return tracer
+        if event == "return":
+            before.pop(id(frame), None)
+            return tracer
+        if event != "opcode":
+            return tracer
+        last = before.get(id(frame))
+        code = frame.f_code
+        before[id(frame)] = (dis.opname[code.co_code[frame.f_lasti]], frame.f_lasti)
+        if not _in_the_wait(frame):
+            return tracer
+        after_call = last is not None and last[0] in _CALLS
+        if after_call and _handler(code, last[1]) != _handler(code, frame.f_lasti):  # type: ignore[index]
+            after_call = False
+        jumped_back = last is not None and last[0] in _BACKWARD and frame.f_lasti < last[1]
+        if last is None or after_call or jumped_back:
+            fire(frame)
+        return tracer
+
+    collecting = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    sys.setprofile(profiler)
+    sys.settrace(tracer)
+    result: Any = None
+    try:
+        result = call()
+        raised = None
+    except BaseException as exc:  # noqa: BLE001 - the result
+        raised = exc
+    finally:
+        sys.settrace(None)
+        sys.setprofile(None)
+        if collecting:
+            gc.enable()
+    return hit, raised, result, points
+
+
+def _free(lock: Any) -> bool:
+    got: list[bool] = []
+
+    def take() -> None:
+        ok = lock.acquire(timeout=BOUND_S)
+        if ok:
+            lock.release()
+        got.append(ok)
+
+    _thread.start_new_thread(take, ())
+    deadline = time.monotonic() + BOUND_S + 1
+    while not got and time.monotonic() < deadline:
+        time.sleep(0.001)
+    return bool(got and got[0])
+
+
+def _left_behind(plans: list[Any]) -> list[str]:
+    """A thread of the run still alive, a lock of a plan or of the process
+    held, SIGINT's handler not Python's own."""
+    wrong: list[str] = []
+    deadline = time.monotonic() + BOUND_S
+    while True:
+        alive = [
+            t.name
+            for t in threading.enumerate()
+            if t.name.startswith(("wfpy-run", "wfpy-stop", "ThreadPoolExecutor"))
+        ]
+        if not alive or time.monotonic() > deadline:
+            break
+        time.sleep(0.002)
+    if alive:
+        _RELEASE.set()
+        wrong.append(f"threads left: {alive}")
+    for plan in plans:
+        locks = [plan._scheduler_condition, plan._parallel_lock, plan._context_lock]
+        locks += [q._lock for q in plan.all_queues]
+        if not all(_free(lock) for lock in locks):
+            wrong.append("a lock of the plan held")
+    for module, name in (
+        (cft, "_global_shutdown_lock"),
+        (threading, "_active_limbo_lock"),
+        (threading, "_shutdown_locks_lock"),
+        (logging, "_lock"),
+    ):
+        lock = getattr(module, name, None)
+        if lock is not None and not _free(lock):
+            wrong.append(f"{module.__name__}.{name} held")
+    handler = signal.getsignal(signal.SIGINT)
+    if handler is not signal.default_int_handler:
+        # An interrupt in the `finally` that puts it back leaves the run's
+        # own, which acts as Python's once the wait is over.
+        if not getattr(handler, "_wfpy_over", lambda: False)():
+            wrong.append(f"SIGINT's handler is {handler!r}")
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    return wrong
+
+
+def _opcode_events_work() -> bool:
+    def probe() -> int:
+        return sum(abs(i) for i in range(3))
+
+    seen: list[str] = []
+
+    def tracer(frame: types.FrameType, event: str, arg: Any) -> Any:
+        frame.f_trace_opcodes = True
+        seen.append(event)
+        return tracer
+
+    for _ in range(2):
+        sys.settrace(tracer)
+        try:
+            probe()
+        finally:
+            sys.settrace(None)
+    return "opcode" in seen
+
+
+#: The longest one pass of the every-point test may take: past it the child
+#: prints every thread's stack and ends (`faulthandler`), so that a
+#: deadlock of the wait fails the test, and pytest goes on.
+PASS_BOUND_S = 20.0
+
+
+def _every_point(second: bool, out: Path, stacks: Path) -> dict[str, int]:
+    """The every-point check, in a child process of its own (the test below
+    starts it): each pass raises the interrupt at the next point of the main
+    thread's code from the read of SIGINT's handler on (with ``second``, and
+    another at each of the next points inside the handling of the first).
+    Inside the guarded loop: one request each, a ``KeyboardInterrupt`` to
+    the caller after the run has ended (or once a stop at once is done).
+    Before it: the handler's own interrupt, before anything was started,
+    the run's setup undone. Nothing left held either way, the next run as
+    ever. Each pass bounded by ``PASS_BOUND_S``."""
+    import faulthandler
+
+    stop_runtime.StopRequest = _Recorded  # type: ignore[misc]
+    stop_runtime.POLL_S = 0.002
+    build_plan = runner.build_plan
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        plan = build_plan(*args, **kwargs)
+        _PLANS.append(plan)
+        return plan
+
+    runner.build_plan = recorded  # type: ignore[assignment]
+    sys.stdout = open(os.devnull, "w")  # noqa: SIM115
+    sys.stderr = open(os.devnull, "w")  # noqa: SIM115
+    dump = stacks.open("w")
+    gc.collect()
+    gc.freeze()
+    passes = [0]
+    # What the process had before any run: the variable a run sets is put
+    # back to it (a suite can leave one set: this process inherits it).
+    out_dir_before = os.environ.get("WF_RUN_OUT_DIR")
+
+    def one(
+        at: tuple[int, ...],
+    ) -> tuple[list[tuple[types.CodeType, int]], BaseException | None, Any, int, list[str]]:
+        passes[0] += 1
+        _RELEASE.clear()
+        _STOPS.clear()
+        _PLANS.clear()
+        faulthandler.dump_traceback_later(PASS_BOUND_S, exit=True, file=dump)
+        # Uninterrupted, the run ends when the test lets it go.
+        timer = threading.Timer(0.01, _RELEASE.set)
+        timer.start()
+        try:
+            hit, raised, result, count = _interrupts_at(
+                at, lambda: runner.run(_held, out_dir=out, run_id=f"p{passes[0]}")
+            )
+            timer.cancel()
+            _RELEASE.set()
+            wrong = _left_behind(_PLANS)
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+        return hit, raised, result, count, wrong
+
+    # The count of points of an uninterrupted pass: the fewest of three, as
+    # a pass the machine slows down waits longer, around more of the loop.
+    counts = []
+    for _ in range(3):
+        hit, raised, result, count, wrong = one(())
+        assert not hit and raised is None and result == {"Out": [2]}, raised
+        assert wrong == [], wrong
+        counts.append(count)
+    points = min(counts)
+    assert points > 5
+
+    def check(at: tuple[int, ...]) -> tuple[bool, bool, Any]:
+        """One pass; whether its first interrupt was raised, whether it was
+        counted, and where it was raised."""
+        hit, raised, _, _, wrong = one(at)
+        where = f"interrupt(s) at {at} of about {points}, raised in " + ", ".join(
+            f"{code.co_name}:{line}" for code, line in hit
+        )
+        if not hit:
+            assert raised is None, (where, raised)
+            return False, False, None
+        assert isinstance(raised, KeyboardInterrupt), (where, raised)
+        assert wrong == [], (where, wrong)
+        stop = _STOPS[-1]
+        run_dir = out / f"p{passes[0]}"
+        code, line = hit[0]
+        if code is _RUN_OFF and line < _GUARDED:
+            # Before the guarded loop: nothing was started, and the setup of
+            # the run is undone (no live file, no record, the variable back).
+            assert not isinstance(raised, stop_runtime.RunStopped), (where, raised)
+            assert stop.level == 0, (where, stop.level)
+            assert os.environ.get("WF_RUN_OUT_DIR") == out_dir_before, where
+            assert not list(out.glob("*.live.json")), where
+            assert not list(run_dir.glob("*.live.json")), where
+            assert not (run_dir / "run.wf-run.json").exists(), where
+            return True, False, hit[0]
+        counted = sum(_counted(place) for place in hit)
+        # One request each, or one for two when the second came before the
+        # first was counted: never none, never more than were raised.
+        assert (counted == 0) == (stop.level == 0), (where, stop.level)
+        assert stop.level <= len(hit), (where, stop.level)
+        if isinstance(raised, stop_runtime.RunStopped) and not raised.at_once:
+            if not raised.finished:
+                assert (run_dir / "run.wf-checkpoint.json").is_file(), where
+        return True, True, hit[0]
+
+    n = 0
+    seconds = 0
+    swept: set[Any] = set()
+    while True:
+        n += 1
+        assert n <= 10 * points, f"still interrupted at point {n} of about {points}"
+        raised, counted, place = check((n,))
+        if not raised:
+            break
+        if second and counted and place not in swept:
+            # The second at each of the next points, inside the handling of
+            # the first and just after it: after the first point of each
+            # line, not after every point. What a second meets depends on
+            # the handler that caught the first, the same for every point
+            # of a line. (A sweep after every point took most of the
+            # file's time.)
+            swept.add(place)
+            for m in range(1, 6):
+                seconds += 1
+                if not check((n, n + m))[0]:
+                    break
+    assert n > points * 0.5, (n, points)
+    # The next run, uninterrupted, as ever.
+    _, raised, result, _, wrong = one(())
+    assert raised is None and result == {"Out": [2]} and wrong == []
+    return {"points": points, "first": n, "second": seconds, "passes": passes[0]}
+
+
+@pytest.mark.skipif(not _opcode_events_work(), reason="no opcode events from sys.settrace")
+@pytest.mark.parametrize("second", [False, True], ids=["once", "twice"])
+def test_an_interrupt_at_any_point_of_the_main_threads_wait(tmp_path: Path, second: bool) -> None:
+    """``_every_point`` in a child process: a pass that deadlocks ends the
+    child with every thread's stack, and the test fails with them."""
+    stacks = tmp_path / "stacks.txt"
+    tests = str(Path(__file__).resolve().parent)
+    env = _env(tmp_path)
+    env["PYTHONPATH"] = os.pathsep.join([env["PYTHONPATH"], tests])
+    code = (
+        _BOOT.replace("sys.argv = sys.argv[1:]; ", "")
+        + "import json, traceback; from pathlib import Path; import test_run_interrupts as t\n"
+        + "try:\n"
+        + f"    got = t._every_point({second}, Path(sys.argv[1]), Path(sys.argv[2]))\n"
+        + "except BaseException:\n"
+        + "    traceback.print_exc(file=sys.__stderr__)\n"
+        + "    raise SystemExit(3)\n"
+        + "print(json.dumps(got), file=sys.__stdout__)\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, str(tmp_path / "out"), str(stacks)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:  # pragma: no cover - a bound past the passes'
+        raise AssertionError(f"no end in 600 s\n{stacks.read_text()}") from exc
+    assert proc.returncode == 0, (proc.stderr[-4000:], stacks.read_text()[-6000:])
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["first"] > result["points"] * 0.5, result
+
+
+def test_a_run_off_the_main_thread_runs_on_its_callers_thread(tmp_path: Path) -> None:
+    """Off the main thread no Ctrl-C arrives: ``run()`` runs the plan on the
+    caller's thread, as it always has."""
+    seen: dict[str, Any] = {}
+
+    @task
+    class Where:
+        class Ports:
+            In = Port[int](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, In: int) -> int:
+            return In
+
+    @workflow(outputs={"Out": int})
+    def flow() -> None:
+        one, where = _One(), Where()
+        connect(one.Out, where.In)
+        connect(where.Out, "Out")
+
+    execute = runner.execute_plan
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        seen["thread"] = threading.current_thread()
+        return execute(*args, **kwargs)
+
+    def call() -> None:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(runner, "execute_plan", recorded)
+            seen["out"] = runner.run(flow, out_dir=tmp_path)
+        seen["caller"] = threading.current_thread()
+
+    caller = threading.Thread(target=call)
+    caller.start()
+    caller.join(BOUND_S)
+    assert seen["out"] == {"Out": [1]} and seen["thread"] is seen["caller"]
+
+
+_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("wfpy_test_var", default="unset")
+
+
+def test_a_failure_reaches_the_caller_as_the_same_object_with_the_callers_context(
+    tmp_path: Path,
+) -> None:
+    """On the main thread: an exception of the run is the very object the
+    action raised, its traceback through the action. A firing on the
+    scheduler's thread (a loop body's) sees the caller's context variables,
+    and what it sets there stays the run's."""
+    raised: list[BaseException] = []
+    seen: list[str] = []
+
+    @task
+    class Looks:
+        class Ports:
+            In = Port[int](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, In: int) -> int:
+            seen.append(_VAR.get())
+            _VAR.set("the run's")
+            return In
+
+    @task
+    class Fails:
+        class Ports:
+            In = Port[int](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, In: int) -> str:
+            error = ValueError("from the action")
+            raised.append(error)
+            raise error
+
+    @workflow(outputs={"Out": int})
+    def looks() -> None:
+        lp = loop([1])
+        with lp:
+            look = Looks()
+            connect(lp.item, look.In)
+            connect(look.Out, "Out")
+
+    @workflow(outputs={"Out": str})
+    def fails() -> None:
+        one, fail = _One(), Fails()
+        connect(one.Out, fail.In)
+        connect(fail.Out, "Out")
+
+    assert threading.current_thread() is threading.main_thread()
+    token = _VAR.set("the caller's")
+    try:
+        assert runner.run(looks, out_dir=tmp_path) == {"Out": [1]}
+        assert seen == ["the caller's"] and _VAR.get() == "the caller's"
+    finally:
+        _VAR.reset(token)
+    with pytest.raises(ValueError) as caught:
+        runner.run(fails, out_dir=tmp_path)
+    assert caught.value is raised[0]
+    names = [frame.name for frame in traceback.extract_tb(caught.value.__traceback__)]
+    assert "go" in names and "_execute" in names, names
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+# ── Real SIGINTs from another process ────────────────────────────────────
+
+
+def _env(tmp_path: Path) -> dict[str, str]:
+    """A child's environment: this wfpy, no connectors file of whoever runs
+    the tests, a stand-in's key."""
+    src = str(Path(wfpy.__file__).resolve().parent.parent)
+    return {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([src, os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "WFPY_TEST_MEDIA_KEY": "stand-in",
+        "MARKS": str(tmp_path / "marks"),
+        # Its lines as they are printed: the tests wait for some of them.
+        "PYTHONUNBUFFERED": "1",
+    }
+
+
+#: A child as a terminal starts it: SIGINT's handler Python's own (a job a
+#: script puts in the background ignores SIGINT, and its children too).
+_BOOT = (
+    "import signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler); "
+    "sys.argv = sys.argv[1:]; "
+)
+
+
+class _Child:
+    """A child process, its stdout and stderr in files (read while it runs)."""
+
+    def __init__(self, tmp_path: Path, argv: list[str], env: dict[str, str]) -> None:
+        _Child.count += 1
+        self.out = tmp_path / f"child-{_Child.count}.out"
+        self.err = tmp_path / f"child-{_Child.count}.err"
+        with self.out.open("w") as out, self.err.open("w") as err:
+            self.proc = subprocess.Popen(
+                argv, stdout=out, stderr=err, env=env, start_new_session=True
+            )
+        self.pid = self.proc.pid
+        _Child.started.append(self)
+
+    count = 0
+    #: Every child of this module's tests: one a failed test leaves running
+    #: is ended after it (`_end_children`).
+    started: list[_Child] = []
+
+    def poll(self) -> int | None:
+        return self.proc.poll()
+
+    def stderr(self) -> str:
+        return self.err.read_text(errors="replace")
+
+    def stdout(self) -> str:
+        return self.out.read_text(errors="replace")
+
+
+def _wfpy(tmp_path: Path, *args: str, env: dict[str, str] | None = None) -> _Child:
+    return _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + "from wfpy.cli import main; main()", "wfpy", *args],
+        env or _env(tmp_path),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _python_handles_sigint() -> Any:
+    """SIGINT's handler is Python's own for each test, and what was there
+    after it: a pytest that a script put in the background starts with
+    SIGINT ignored, which ``run()`` leaves as it is."""
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
+@pytest.fixture(autouse=True)
+def _end_children() -> Any:
+    """A child a test left running (a failed assertion before it ended) is
+    killed with its process group, and its descendants after it, by pid."""
+    yield
+    while _Child.started:
+        child = _Child.started.pop()
+        if child.proc.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            child.proc.wait(10)
+
+
+def _python(tmp_path: Path, script: Path, *args: str) -> _Child:
+    return _Child(
+        tmp_path,
+        [
+            sys.executable,
+            "-c",
+            _BOOT + "import runpy; runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(script),
+            *args,
+        ],
+        _env(tmp_path),
+    )
+
+
+def _until(ready: Callable[[], bool], child: _Child, what: str, bound: float = 60.0) -> None:
+    deadline = time.monotonic() + bound
+    while not ready():
+        if child.poll() is not None:
+            raise AssertionError(
+                f"ended before {what}: {child.poll()}\n{child.stdout()}\n{child.stderr()}"
+            )
+        assert time.monotonic() < deadline, f"no {what}: {child.stderr()}"
+        time.sleep(0.01)
+
+
+def _wait_for(path: Path, child: _Child, bound: float = 60.0) -> None:
+    _until(path.exists, child, path.name, bound)
+
+
+def _interrupt(child: _Child, how: str) -> None:
+    if how == "group":
+        os.killpg(child.pid, signal.SIGINT)
+    else:
+        os.kill(child.pid, signal.SIGINT)
+
+
+def _ended(child: _Child, bound: float) -> tuple[int, str, str, float]:
+    started = time.monotonic()
+    try:
+        code = child.proc.wait(timeout=bound)
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+        child.proc.wait()
+        raise AssertionError(
+            f"still running after {bound} s\n{child.stdout()}\n{child.stderr()}"
+        ) from None
+    return code, child.stdout(), child.stderr(), time.monotonic() - started
+
+
+def _outputs(stdout: str) -> str:
+    return stdout.split("=== Workflow outputs ===", 1)[1].strip() if "===" in stdout else ""
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return True
+    return state != "Z"
+
+
+_FLOW = '''
+import os, subprocess, sys, time
+from pathlib import Path
+from wfpy import File, Port, action, agent, connect, guard, loop, task, workflow
+
+MARKS = Path(os.environ["MARKS"])
+MARKS.mkdir(parents=True, exist_ok=True)
+if os.environ.get("IMPORT_SLEEP"):
+    (MARKS / "importing").touch()
+    time.sleep(60)
+
+
+@task
+class Src:
+    _n: int = 0
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._n < 2)
+    def emit(self) -> int:
+        self._n += 1
+        return self._n
+
+
+@task
+class Slow:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: int) -> str:
+        (MARKS / f"slow-{In}").touch()
+        time.sleep(float(os.environ.get("SLOW_S", "1")))
+        (MARKS / f"slow-{In}-ended").touch()
+        return f"{In} slept"
+
+
+@task
+class Spawn:
+    """A child process of its own, which it waits for."""
+
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: int) -> str:
+        child = subprocess.Popen(["sleep", os.environ.get("SPAWN_S", "60")])
+        (MARKS / f"child-{In}").write_text(str(child.pid))
+        child.wait()
+        return f"{In} waited"
+
+
+@agent(prompt="a harbour, {in.In}", transport="local", model="slow",
+       options={"steps": 100000}, timeout_ms=600_000)
+class Draw:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[File](direction="out", ext=".png")
+
+
+@agent(prompt="a harbour, {in.In}", transport="http-media", model="media", timeout_ms=600_000)
+class Media:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[File](direction="out", ext=".png")
+
+
+@task
+class Text:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: int) -> str:
+        return f"number {In}"
+
+
+@workflow(outputs={"Out": str})
+def worker():
+    s, w = Src(), Slow()
+    connect(s.Out, w.In)
+    connect(w.Out, "Out")
+
+
+@workflow(outputs={"Out": str})
+def body():
+    lp = loop([1, 2, 3])
+    with lp:
+        w = Slow()
+        connect(lp.item, w.In)
+        connect(w.Out, "Out")
+
+
+@workflow(outputs={"Out": str})
+def spawn():
+    s, p = Src(), Spawn()
+    connect(s.Out, p.In)
+    connect(p.Out, "Out")
+
+
+@workflow(outputs={"Out": File})
+def draw():
+    s, t, d = Src(), Text(), Draw()
+    connect(s.Out, t.In)
+    connect(t.Out, d.In)
+    connect(d.Out, "Out")
+
+
+@agent(prompt="a quay, {in.In}", transport="local", model="brief", options={"steps": 20})
+class Brief:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[File](direction="out", ext=".png")
+
+
+@task
+class Pair:
+    _sent: bool = False
+
+    class Ports:
+        A = Port[int](direction="out")
+        B = Port[int](direction="out")
+
+    @action(consumes={}, produces={"A": 1, "B": 1})
+    @guard(lambda self: not self._sent)
+    def go(self):
+        self._sent = True
+        return 1, 2
+
+
+@task
+class Bug:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: int) -> str:
+        (MARKS / "bug-started").touch()
+        while not (MARKS / "stopping").exists():
+            time.sleep(0.01)
+        raise ValueError("a real bug, not the Ctrl-C")
+
+
+@workflow(outputs={"Out": File})
+def brief():
+    s, t, d = Src(), Text(), Brief()
+    connect(s.Out, t.In)
+    connect(t.Out, d.In)
+    connect(d.Out, "Out")
+
+
+@workflow(outputs={"A": str, "B": str}, max_workers=2)
+def failing():
+    p, b, w = Pair(), Bug(), Slow()
+    connect(p.A, b.In)
+    connect(p.B, w.In)
+    connect(b.Out, "A")
+    connect(w.Out, "B")
+
+
+@workflow(outputs={"A": str, "B": File}, max_workers=2)
+def both():
+    p, c, t, d = Pair(), Spawn(), Text(), Draw()
+    connect(p.A, c.In)
+    connect(p.B, t.In)
+    connect(t.Out, d.In)
+    connect(c.Out, "A")
+    connect(d.Out, "B")
+
+
+@workflow(outputs={"Out": File})
+def media():
+    s, t, m = Src(), Text(), Media()
+    connect(s.Out, t.In)
+    connect(t.Out, m.In)
+    connect(m.Out, "Out")
+'''
+
+
+def _project(tmp_path: Path, endpoint: str = "http://127.0.0.1:9/v1") -> Path:
+    """The project of the rows, in a folder whose name has a space (the
+    resume line is a command a shell runs as printed)."""
+    root = tmp_path / "a project"
+    (root / ".wfpy").mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    (root / ".wfpy" / "connectors.toml").write_text(
+        '[models.slow]\nengine = "fake"\nstep_ms = 100\n'
+        '[models.brief]\nengine = "fake"\nstep_ms = 100\n'
+        f'[models.media]\nengine = "http"\nmodel = "x"\nendpoint = "{endpoint}"\n'
+        'api_key_env = "WFPY_TEST_MEDIA_KEY"\napi = "openai"\n'
+    )
+    source = root / "flow.py"
+    source.write_text(_FLOW)
+    return source
+
+
+def _last_json(stdout: str) -> Any:
+    """The last line a child printed as JSON (its log lines may follow)."""
+    return json.loads([line for line in stdout.splitlines() if line.startswith("{")][-1])
+
+
+def _lines(stderr: str) -> list[str]:
+    """What wfpy said on stderr, without its logging's lines."""
+    return [line for line in stderr.splitlines() if line.startswith("wfpy: ")]
+
+
+def _record(run_dir: Path) -> dict[str, Any]:
+    return json.loads((run_dir / "run.wf-run.json").read_text())
+
+
+pytestmark_posix = pytest.mark.skipif(not POSIX, reason="SIGINT to a process and its group")
+
+
+def _as_printed(tmp_path: Path, line: str, env: dict[str, str] | None = None) -> _Child:
+    """The command a ``wfpy: ...`` line ends with, run as a shell would run
+    it (its words split as a shell splits them), ``wfpy`` being this one."""
+    words = shlex.split(line.split(": ", 2)[-1])
+    assert words[:2] == ["wfpy", "run"], words
+    return _wfpy(tmp_path, *words[1:], env=env)
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("how", ["pid", "group"])
+def test_one_ctrl_c_waits_for_the_firing_on_a_worker_and_resumes(tmp_path: Path, how: str) -> None:
+    """The firing in flight ends and is kept, the next never begins; wfpy
+    ends by SIGINT with two lines, the second a command that resumes the
+    run when a shell runs it as printed: the run's folder and the file's
+    have a space in their names, and the file has several workflows."""
+    source = _project(tmp_path)
+    out = tmp_path / "out dir"
+    proc = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "worker", "--out-dir", str(out), "--run-id", "r"
+    )
+    _wait_for(tmp_path / "marks" / "slow-1", proc)
+    _interrupt(proc, how)
+    code, stdout, stderr, after = _ended(proc, 30)
+    assert code == -signal.SIGINT, stderr
+    assert "Traceback" not in stderr, stderr
+    said = _lines(stderr)
+    assert len(said) == 2, stderr
+    assert "waiting for w (an action)" in said[0] and "Ctrl-C again" in said[0], said
+    assert said[1].startswith("wfpy: run r stopped; resume it: wfpy run "), said
+    # The firing in flight ended and was kept; the next one never began.
+    assert "w finished" in stdout and not (tmp_path / "marks" / "slow-2").exists()
+    run_dir = out / "r"
+    assert (run_dir / "run.wf-checkpoint.json").is_file()
+    assert _record(run_dir)["error"]["message"] == "KeyboardInterrupt"
+    assert not list(out.glob("*.live.json")) and not list(run_dir.glob("*.live.json"))
+    if how == "group":
+        return
+
+    quick = {**_env(tmp_path), "SLOW_S": "0.05"}
+    resumed = _as_printed(tmp_path, said[1], env=quick)
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    whole = _wfpy(
+        tmp_path,
+        "run",
+        str(source),
+        "--workflow",
+        "worker",
+        "--out-dir",
+        str(out),
+        "--run-id",
+        "whole",
+        env=quick,
+    )
+    whole_code, whole_out, whole_err, _ = _ended(whole, 60)
+    assert whole_code == 0, whole_err
+    assert _outputs(stdout) == _outputs(whole_out) != ""
+
+
+@pytestmark_posix
+def test_one_ctrl_c_in_a_loop_body_stops_between_two_of_its_firings(tmp_path: Path) -> None:
+    """The body's firing runs on the scheduler's thread, and is not
+    interrupted: the run stops after it, before the next item."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    proc = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "body", "--out-dir", str(out), "--run-id", "r"
+    )
+    _wait_for(tmp_path / "marks" / "slow-1", proc)
+    _interrupt(proc, "pid")
+    code, stdout, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    said = _lines(stderr)
+    assert len(said) == 2 and "waiting for w (an action)" in said[0], said
+    assert "w finished" in stdout and not (tmp_path / "marks" / "slow-2").exists()
+    run_dir = out / "r"
+    assert (run_dir / "run.wf-checkpoint.json").is_file()
+    quick = {**_env(tmp_path), "SLOW_S": "0.05"}
+    resumed = _as_printed(tmp_path, said[1], env=quick)
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    whole = _wfpy(
+        tmp_path,
+        "run",
+        str(source),
+        "--workflow",
+        "body",
+        "--out-dir",
+        str(out),
+        "--run-id",
+        "whole",
+        env=quick,
+    )
+    _, whole_out, _, _ = _ended(whole, 60)
+    assert _outputs(stdout) == _outputs(whole_out) != ""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("how", ["pid", "group", "with-a-host"])
+def test_a_second_ctrl_c_ends_the_process_and_what_it_started(tmp_path: Path, how: str) -> None:
+    """A firing that waits for a process of its own: the first Ctrl-C waits
+    for it; the second ends wfpy by SIGINT, and the process with it. The
+    record and the trace are written, no checkpoint; the run resumes at its
+    last step, by the command the line prints. To the group, the first
+    Ctrl-C reaches the child too. With a model host beside the child, the
+    two are ended side by side."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    workflow = "both" if how == "with-a-host" else "spawn"
+    proc = _wfpy(
+        tmp_path, "run", str(source), "--workflow", workflow, "--out-dir", str(out), "--run-id", "r"
+    )
+    _wait_for(tmp_path / "marks" / "child-1", proc)
+    child = int((tmp_path / "marks" / "child-1").read_text())
+    if how == "with-a-host":
+        _until(lambda: "loaded slow" in proc.stdout() + proc.stderr(), proc, "the model loaded")
+        (host,) = _hosts_of(proc.pid)
+    _interrupt(proc, "group" if how == "group" else "pid")
+    if how == "group":
+        # The child had the SIGINT too, and ended: the run stops after it.
+        code, stdout, stderr, _ = _ended(proc, 30)
+        assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+        assert len(_lines(stderr)) <= 2 and "stopped; resume it" in _lines(stderr)[-1], stderr
+        assert not _alive(child)
+        return
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    _interrupt(proc, "pid")
+    # Within HARD_STOP_S of the second, by design; the bound here is wider.
+    code, stdout, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    said = _lines(stderr)
+    assert len(said) == 2 and "stopped at once, without a checkpoint" in said[1], stderr
+    deadline = time.monotonic() + 10
+    while _alive(child) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not _alive(child), "the firing's process outlived wfpy"
+    if how == "with-a-host":
+        while _alive(host) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _alive(host), "the model host outlived wfpy"
+        return
+    run_dir = out / "r"
+    assert not (run_dir / "run.wf-checkpoint.json").exists()
+    error = _record(run_dir)["error"]
+    assert error["message"] == "KeyboardInterrupt" and error["stoppedAtOnce"] is True
+    assert not list(out.glob("*.live.json")) and not list(run_dir.glob("*.live.json"))
+    assert re.search(r"--at-step (\d+)$", said[1]), said
+    env = {**_env(tmp_path), "SPAWN_S": "0.1"}
+    resumed = _as_printed(tmp_path, said[1], env=env)
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    whole = _wfpy(
+        tmp_path,
+        "run",
+        str(source),
+        "--workflow",
+        "spawn",
+        "--out-dir",
+        str(out),
+        "--run-id",
+        "whole",
+        env=env,
+    )
+    _, whole_out, _, _ = _ended(whole, 60)
+    assert _outputs(stdout) == _outputs(whole_out) != ""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("verbose", [False, True])
+def test_a_ctrl_c_during_the_import_is_one_line(tmp_path: Path, verbose: bool) -> None:
+    source = _project(tmp_path)
+    env = {**_env(tmp_path), "IMPORT_SLEEP": "1"}
+    proc = _wfpy(
+        tmp_path,
+        "run",
+        str(source),
+        "--out-dir",
+        str(tmp_path / "out"),
+        *(["--verbose"] if verbose else []),
+        env=env,
+    )
+    _wait_for(tmp_path / "marks" / "importing", proc)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT
+    assert _lines(stderr)[-1] == f"wfpy: interrupted while importing {source}; nothing ran"
+    assert ("Traceback" in stderr) is verbose, stderr
+    if not verbose:
+        assert stderr.strip().splitlines() == _lines(stderr), stderr
+
+
+_LIBRARY = """
+import json, sys, threading, time, os, signal
+from pathlib import Path
+import runpy
+flow = runpy.run_path(sys.argv[1])
+from wfpy import run
+from wfpy import RunStopped
+
+marks = Path(os.environ["MARKS"])
+times = int(sys.argv[3])
+
+def interrupt():
+    while not (marks / "slow-1").exists():
+        time.sleep(0.01)
+    for _ in range(times):
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.3)
+
+threading.Thread(target=interrupt, daemon=True).start()
+result = {}
+began = time.monotonic()
+try:
+    run(flow["worker"], out_dir=sys.argv[2], run_id="r")
+except RunStopped as exc:
+    result.update(raised="RunStopped", at_once=exc.at_once, run_dir=str(exc.run_dir),
+                  cause=type(exc.__cause__).__name__, left=exc.left_running,
+                  slow_ended=(marks / "slow-1-ended").exists())
+except BaseException as exc:
+    result.update(raised=repr(exc))
+result["handler"] = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+result["threads"] = sorted(t.name for t in threading.enumerate() if t.name.startswith("wfpy-"))
+os.environ["SLOW_S"] = "0.05"
+for p in marks.glob("slow-*"):
+    p.unlink()
+result["again"] = run(flow["worker"], out_dir=sys.argv[2], run_id="again")
+print(json.dumps(result))
+"""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("times", [1, 2])
+def test_run_as_a_library_raises_run_stopped(tmp_path: Path, times: int) -> None:
+    """Once: ``RunStopped`` once the firing in flight ended, chained to the
+    run's interrupt, the handler put back, and the next ``run()`` in the
+    process as ever. Twice: ``RunStopped`` at once, the firing left to its
+    thread, which ends on its own."""
+    source = _project(tmp_path)
+    script = tmp_path / "lib.py"
+    script.write_text(_LIBRARY)
+    proc = _python(tmp_path, script, str(source), str(tmp_path / "out"), str(times))
+    code, stdout, stderr, _ = _ended(proc, 60)
+    assert code == 0, stderr
+    result = json.loads(next(line for line in stdout.splitlines() if line.startswith("{")))
+    assert result["raised"] == "RunStopped" and result["handler"], result
+    assert result["again"] == {"Out": ["1 slept", "2 slept"]}, result
+    if times == 1:
+        assert not result["at_once"] and result["cause"] == "KeyboardInterrupt", result
+        assert result["threads"] == [], result
+        assert (tmp_path / "out" / "r" / "run.wf-checkpoint.json").is_file()
+    else:
+        # At once: before the firing in flight ended, which it names.
+        assert result["at_once"] and not result["slow_ended"], result
+        assert result["left"] == ["w (an action)"], result
+
+
+_OTHERS = """
+import json, os, signal, subprocess, sys, threading, time
+from pathlib import Path
+import runpy
+flow = runpy.run_path(sys.argv[1])
+from wfpy import RunStopped, run
+from wfpy import _model_host_client as hosts
+
+marks = Path(os.environ["MARKS"])
+out = sys.argv[2]
+mine = subprocess.Popen(["sleep", "60"])
+results = {}
+
+def other(name, wf):
+    try:
+        results[name] = ["ok", run(flow[wf], out_dir=out, run_id=name)]
+    except BaseException as exc:
+        results[name] = ["raised", f"{type(exc).__name__}: {exc}"]
+
+def until(ready, what):
+    deadline = time.monotonic() + 60
+    while not ready():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.01)
+
+draw = threading.Thread(target=other, args=("other-draw", "brief"))
+draw.start()
+until(lambda: hosts.REGISTRY.hosts(), "a host")
+spawn = threading.Thread(target=other, args=("other-spawn", "spawn"))
+spawn.start()
+until(lambda: (marks / "child-1").exists(), "the other run's child")
+child = int((marks / "child-1").read_text())
+
+def interrupt():
+    until(lambda: (marks / "slow-1").exists(), "the main run's firing")
+    os.kill(os.getpid(), signal.SIGINT)
+    until(lambda: (marks / "stopping").exists(), "the first stop")
+    os.kill(os.getpid(), signal.SIGINT)
+
+threading.Thread(target=interrupt, daemon=True).start()
+said = {}
+try:
+    run(flow["worker"], out_dir=out, run_id="main")
+except RunStopped as exc:
+    said.update(at_once=exc.at_once, left=exc.left_running)
+
+def alive(pid):
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+said["mine"] = mine.poll() is None
+said["their_child"] = alive(child)
+said["hosts"] = len(hosts.REGISTRY.hosts())
+draw.join(60)
+spawn.join(60)
+said["others"] = results
+mine.kill()
+mine.wait()
+print(json.dumps(said))
+"""
+
+
+@pytestmark_posix
+def test_a_stop_at_once_in_a_library_signals_no_process_of_the_program(tmp_path: Path) -> None:
+    """``run()`` as a library, in a program with a child of its own and two
+    other runs on threads (one with a tool's child, one with a generation
+    on a model host): two Ctrl-C's stop the run on the main thread at once,
+    and nothing else. The program's child lives, the other run's child and
+    the host live, and both other runs end as they would have."""
+    source = _project(tmp_path)
+    script = tmp_path / "others.py"
+    script.write_text(_OTHERS)
+    env = {**_env(tmp_path), "SLOW_S": "2", "SPAWN_S": "2"}
+    proc = _Child(
+        tmp_path,
+        [
+            sys.executable,
+            "-c",
+            _BOOT + "import runpy; runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(script),
+            str(source),
+            str(tmp_path / "out"),
+        ],
+        env,
+    )
+    # The first stop's line is the sign the second Ctrl-C may come.
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the first stop", 60)
+    (tmp_path / "marks" / "stopping").touch()
+    code, stdout, stderr, _ = _ended(proc, 90)
+    assert code == 0, stderr
+    said = _last_json(stdout)
+    assert said["at_once"] and said["left"] == ["w (an action)"], said
+    assert said["mine"] and said["their_child"] and said["hosts"] == 1, said
+    assert said["others"]["other-spawn"] == ["ok", {"Out": ["1 waited", "2 waited"]}], said
+    status, outputs = said["others"]["other-draw"]
+    assert status == "ok" and len(outputs["Out"]) == 2, said
+
+
+@pytestmark_posix
+def test_a_local_generation_is_cancelled_by_the_first_ctrl_c(tmp_path: Path) -> None:
+    """On the fake engine, 100,000 steps of 100 ms: the first Ctrl-C cancels
+    it at its step's end; the run stops with its checkpoint and resumes."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    proc = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "draw", "--out-dir", str(out), "--run-id", "r"
+    )
+    # The model loaded: its generation is sent, and runs.
+    _until(lambda: "loaded slow" in proc.stdout() + proc.stderr(), proc, "the model loaded")
+    _interrupt(proc, "pid")
+    # Uncancelled, the firing would take hours: the bound of the wait is the check.
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    said = _lines(stderr)
+    assert "(a generation, cancelled)" in said[0] and "stopped; resume it" in said[1], said
+    assert (out / "r" / "run.wf-checkpoint.json").is_file()
+    assert not list((out / "r").rglob("*.png"))
+
+
+def _hosts_of(pid: int) -> list[int]:
+    """The model hosts wfpy ``pid`` has running: its children whose command
+    line names ``_model_host.py``."""
+    try:
+        listing = subprocess.run(
+            # `-ww`: the command line whole, whatever COLUMNS says (pytest
+            # may set it, and `ps` cuts the last column to it).
+            ["ps", "-ww", "-A", "-o", "pid=", "-o", "ppid=", "-o", "args="],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    found = []
+    for line in listing.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[1] == str(pid) and "_model_host.py" in parts[2]:
+            found.append(int(parts[0]))
+    return found
+
+
+class _HeldImages(http.server.BaseHTTPRequestHandler):
+    """An images endpoint that answers nothing until the client goes."""
+
+    protocol_version = "HTTP/1.1"
+    seen: list[str] = []
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        _HeldImages.seen.append("request")
+        self.connection.settimeout(0.05)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                if self.connection.recv(1) == b"":
+                    _HeldImages.seen.append("client gone")
+                    return
+            except TimeoutError:
+                continue
+            except OSError:
+                _HeldImages.seen.append("client gone")
+                return
+
+
+@pytestmark_posix
+def test_an_http_media_request_is_cancelled_by_the_first_ctrl_c(tmp_path: Path) -> None:
+    pytest.importorskip("httpx", reason="http-media needs httpx, from the agent extra")
+    _HeldImages.seen = []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HeldImages)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        source = _project(tmp_path, f"http://127.0.0.1:{server.server_address[1]}/v1")
+        out = tmp_path / "out"
+        proc = _wfpy(
+            tmp_path,
+            "run",
+            str(source),
+            "--workflow",
+            "media",
+            "--out-dir",
+            str(out),
+            "--run-id",
+            "r",
+        )
+        _until(lambda: bool(_HeldImages.seen), proc, "the request")
+        _interrupt(proc, "pid")
+        # Uncancelled, the request would be held for a minute.
+        code, _, stderr, _ = _ended(proc, 30)
+        assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+        assert "(a generation, cancelled)" in _lines(stderr)[0], stderr
+        assert (out / "r" / "run.wf-checkpoint.json").is_file()
+        deadline = time.monotonic() + 5
+        while "client gone" not in _HeldImages.seen and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _HeldImages.seen == ["request", "client gone"], _HeldImages.seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytestmark_posix
+def test_end_descendants_ends_only_this_processs_descendants(tmp_path: Path) -> None:
+    """A child, its own child, and a process that is not a descendant: the
+    two first end (one that ignores SIGTERM by the SIGKILL), the third
+    lives. Run in a process of its own: in pytest's it would end every
+    child the suite has."""
+    script = tmp_path / "ender.py"
+    script.write_text(
+        "import json, signal, subprocess, sys, time\n"
+        "import wfpy._stop_runtime as stop_runtime\n"
+        "stubborn = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, subprocess, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        'c = subprocess.Popen(["sleep", "60"]); print(c.pid, flush=True); time.sleep(60)\'], '
+        "stdout=subprocess.PIPE, text=True)\n"
+        "grandchild = int(stubborn.stdout.readline())\n"
+        "signalled = stop_runtime.end_descendants(term_wait_s=0.3)\n"
+        "print(json.dumps({'stubborn': stubborn.pid, 'code': stubborn.wait(5), "
+        "'grandchild': grandchild, 'signalled': signalled}), flush=True)\n"
+    )
+    # Not a descendant of the ender: started by the test, before it.
+    outsider = subprocess.Popen(["sleep", "60"])
+    try:
+        child = _python(tmp_path, script)
+        code, stdout, stderr, _ = _ended(child, 30)
+        assert code == 0, stderr
+        seen = _last_json(stdout)
+        assert seen["code"] == -signal.SIGKILL
+        deadline = time.monotonic() + 2
+        while _alive(seen["grandchild"]) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _alive(seen["grandchild"])
+        assert outsider.poll() is None and outsider.pid not in seen["signalled"]
+        assert {seen["stubborn"], seen["grandchild"]} <= set(seen["signalled"])
+    finally:
+        outsider.kill()
+        outsider.wait()
+
+
+# ── How `wfpy run` ends, and a shell around it ──────────────────────────
+
+_PTY_DRIVER = """
+import json, os, pty, select, sys, time
+marks, command = sys.argv[1], sys.argv[2]
+pid, fd = pty.fork()
+if pid == 0:
+    # A terminal's shell: SIGINT's default action, whatever this driver was
+    # started with (a background job's ignores it, and so would bash).
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.execvp("bash", ["bash", "-c", command])
+seen = b""
+
+def pump(seconds):
+    global seen
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        ready, _, _ = select.select([fd], [], [], 0.05)
+        if ready:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                return False
+            if not data:
+                return False
+            seen += data
+    return True
+
+deadline = time.monotonic() + 60
+while not os.path.exists(os.path.join(marks, "slow-1")):
+    if time.monotonic() > deadline:
+        break
+    pump(0.05)
+os.write(fd, b"\\x03")  # the terminal's interrupt character: SIGINT to the foreground group
+status = None
+deadline = time.monotonic() + 60
+while status is None and time.monotonic() < deadline:
+    pump(0.1)
+    done, code = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = code
+if status is None:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+pump(0.2)
+text = seen.decode(errors="replace").replace("\\r", "")
+print(json.dumps({
+    "signalled": status is not None and os.WIFSIGNALED(status),
+    "signal": os.WTERMSIG(status) if status is not None and os.WIFSIGNALED(status) else None,
+    "lines": [
+        line for line in text.splitlines() if line.startswith(("start ", "after ", "loop-done"))
+    ],
+}))
+"""
+
+
+@pytestmark_posix
+@pytest.mark.skipif(shutil.which("bash") is None, reason="a bash loop")
+def test_a_ctrl_c_stops_a_bash_loop_of_wfpy_runs(tmp_path: Path) -> None:
+    """``for f in a b c; do wfpy run ...; done`` on a terminal: the Ctrl-C
+    stops the run, and the loop with it. bash goes on after a child that
+    exits by itself (130 or not) and stops after one killed by SIGINT: wfpy
+    ends by SIGINT once its lines are printed and its files written."""
+    source = _project(tmp_path)
+    env = _env(tmp_path)
+    wrapper = tmp_path / "wf.sh"
+    boot = _BOOT + "from wfpy.cli import main; main()"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(boot)} wfpy run "
+        f"{shlex.quote(str(source))} --workflow worker "
+        f'--out-dir {shlex.quote(str(tmp_path / "out"))} --run-id "$1" >/dev/null 2>&1\n'
+    )
+    wrapper.chmod(0o755)
+    loop = (
+        f"for f in a b c; do echo start $f; {shlex.quote(str(wrapper))} $f; "
+        'echo "after $f: $?"; done; echo loop-done'
+    )
+    driver = tmp_path / "pty_driver.py"
+    driver.write_text(_PTY_DRIVER)
+    proc = _Child(tmp_path, [sys.executable, str(driver), str(tmp_path / "marks"), loop], env)
+    code, stdout, stderr, _ = _ended(proc, 120)
+    assert code == 0, stderr
+    seen = _last_json(stdout)
+    assert seen["lines"] == ["start a"], seen
+    assert seen["signalled"] and seen["signal"] == signal.SIGINT, seen
+    # The run itself stopped as a first Ctrl-C stops it: its checkpoint.
+    assert (tmp_path / "out" / "a" / "run.wf-checkpoint.json").is_file()
+
+
+# ── A failure while the first stop waits ─────────────────────────────────
+
+
+@pytestmark_posix
+def test_a_firing_that_fails_while_the_stop_waits_is_kept_beside_it(tmp_path: Path) -> None:
+    """Two firings in flight at the first Ctrl-C, one of which then fails
+    on its own: the run is stopped (its checkpoint written), the failure's
+    own line is printed between the stop's two, and the record keeps the
+    failure as the stop's cause."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    proc = _wfpy(
+        tmp_path,
+        "run",
+        str(source),
+        "--workflow",
+        "failing",
+        "--out-dir",
+        str(out),
+        "--run-id",
+        "r",
+    )
+    _wait_for(tmp_path / "marks" / "bug-started", proc)
+    _wait_for(tmp_path / "marks" / "slow-2", proc)
+    _interrupt(proc, "pid")
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    (tmp_path / "marks" / "stopping").touch()
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    said = _lines(stderr)
+    assert len(said) == 3, said
+    assert "waiting for" in said[0] and "a real bug, not the Ctrl-C" in said[1], said
+    assert "stopped; resume it" in said[2], said
+    run_dir = out / "r"
+    assert (run_dir / "run.wf-checkpoint.json").is_file()
+    error = _record(run_dir)["error"]
+    assert error["message"] == "KeyboardInterrupt", error
+    assert error["cause"]["type"] == "ValueError", error
+    assert error["cause"]["message"] == "a real bug, not the Ctrl-C", error
+    assert error["cause"]["entityInstancePath"][-1] == "b", error
+
+
+# ── Another SIGINT handler: a program's own, asyncio's ──────────────────
+
+_UNDER_HANDLERS = """
+import asyncio, json, os, signal, sys, threading, time
+from pathlib import Path
+import runpy
+flow = runpy.run_path(sys.argv[1])
+from wfpy import RunStopped, run
+
+marks = Path(os.environ["MARKS"])
+out = sys.argv[2]
+seen = {}
+
+def named(handler):
+    return getattr(handler, "__qualname__", None) or repr(handler)
+
+def once_when_it_fires(name):
+    deadline = time.monotonic() + 60
+    while not (marks / "slow-1").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    seen[name + "-during"] = named(signal.getsignal(signal.SIGINT))
+    os.kill(os.getpid(), signal.SIGINT)
+
+def own(signum, frame):
+    raise KeyboardInterrupt("the program's own handler")
+
+def attempt(name):
+    for p in marks.glob("slow-*"):
+        p.unlink()
+    threading.Thread(target=once_when_it_fires, args=(name,), daemon=True).start()
+    try:
+        run(flow["worker"], out_dir=out, run_id=name)
+        return "returned"
+    except RunStopped as exc:
+        return "RunStopped at once" if exc.at_once else "RunStopped"
+    except BaseException as exc:
+        return repr(exc)
+
+signal.signal(signal.SIGINT, own)
+seen["own"] = attempt("own")
+seen["own-after"] = signal.getsignal(signal.SIGINT) is own
+
+async def main():
+    seen["asyncio"] = attempt("asyncio")
+    seen["asyncio-after"] = named(signal.getsignal(signal.SIGINT))
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+asyncio.run(main())
+seen["after-asyncio"] = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+seen["ignored"] = attempt("ignored")
+seen["ignored-after"] = signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+print(json.dumps(seen))
+"""
+
+
+@pytestmark_posix
+def test_run_replaces_any_python_handler_while_it_waits(tmp_path: Path) -> None:
+    """Under a program's own handler, and under ``asyncio.run`` (whose
+    handler only cancels the main task, which a blocking ``run()`` does not
+    give back to): one Ctrl-C stops the run as under Python's own, and the
+    handler that was there is put back. ``SIG_IGN`` is left as it is: the
+    Ctrl-C is ignored, as the program asked."""
+    source = _project(tmp_path)
+    script = tmp_path / "handlers.py"
+    script.write_text(_UNDER_HANDLERS)
+    env = {**_env(tmp_path), "SLOW_S": "0.5"}
+    proc = _Child(
+        tmp_path,
+        [
+            sys.executable,
+            "-c",
+            _BOOT + "import runpy; runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(script),
+            str(source),
+            str(tmp_path / "out"),
+        ],
+        env,
+    )
+    code, stdout, stderr, _ = _ended(proc, 60)
+    assert code == 0, stderr
+    seen = _last_json(stdout)
+    assert seen["own"] == "RunStopped" and seen["own-after"], seen
+    assert "run_off_the_main_thread" in seen["own-during"], seen
+    assert seen["asyncio"] == "RunStopped", seen
+    assert "run_off_the_main_thread" in seen["asyncio-during"], seen
+    assert seen["asyncio-after"] != seen["asyncio-during"] and seen["after-asyncio"], seen
+    assert seen["ignored"] == "returned" and seen["ignored-after"], seen
+
+
+# ── RunStopped ───────────────────────────────────────────────────────────
+
+
+def test_run_stopped_is_exported_and_carries_a_finished_runs_outputs(tmp_path: Path) -> None:
+    """``wfpy.RunStopped``; a run that had finished when the stop came
+    hands its outputs on it."""
+    assert wfpy.RunStopped is stop_runtime.RunStopped and "RunStopped" in wfpy.__all__
+    control = stop_runtime.RunControl(stop_runtime.StopRequest(), tmp_path / "r", None)
+
+    def body() -> dict[str, Any]:
+        control.stop.request()
+        return {"Out": [1]}
+
+    with pytest.raises(stop_runtime.RunStopped) as caught:
+        stop_runtime.run_off_the_main_thread(body, control)
+    assert caught.value.finished and caught.value.outputs == {"Out": [1]}
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+# ── A thread that cannot start ───────────────────────────────────────────
+
+
+@workflow(outputs={"Out": int})
+def _just_one() -> None:
+    one = _One()
+    connect(one.Out, "Out")
+
+
+@pytest.mark.parametrize("name", ["wfpy-stop", "wfpy-run"])
+def test_a_run_whose_thread_cannot_start_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """``Thread.start`` raising (a process out of threads): the error reaches
+    the caller as it was raised, and nothing of the run is left: SIGINT's
+    handler and ``WF_RUN_OUT_DIR`` as they were, no thread of the run, no
+    live file, no record. The next run runs."""
+    before = os.environ.get("WF_RUN_OUT_DIR")
+    real = threading.Thread.start
+    refused = RuntimeError("can't start new thread")
+
+    def start(self: threading.Thread) -> None:
+        if self.name == name:
+            raise refused
+        real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(RuntimeError) as caught:
+        runner.run(_just_one, out_dir=tmp_path, run_id="refused")
+    monkeypatch.setattr(threading.Thread, "start", real)
+    assert caught.value is refused
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    assert os.environ.get("WF_RUN_OUT_DIR") == before
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        alive = [t.name for t in threading.enumerate() if t.name.startswith("wfpy-")]
+        if not alive:
+            break
+        time.sleep(0.01)
+    assert alive == []
+    assert not list(tmp_path.rglob("*.live.json"))
+    assert not (tmp_path / "refused" / "run.wf-run.json").exists()
+    assert runner.run(_just_one, out_dir=tmp_path, run_id="next") == {"Out": [1]}
+    assert os.environ.get("WF_RUN_OUT_DIR") == before
+
+
+# ── A machine with no `ps` ───────────────────────────────────────────────
+
+
+@pytestmark_posix
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc")
+def test_the_process_table_is_read_from_proc_on_linux(tmp_path: Path) -> None:
+    """On Linux the table needs no ``ps``: a child and its parent as
+    ``/proc`` gives them."""
+    child = subprocess.Popen(["sleep", "30"], env={"PATH": os.environ.get("PATH", "")})
+    try:
+        table = stop_runtime._process_table()
+        assert table is not None and table[child.pid][0] == os.getpid()
+        assert stop_runtime._descendants(table, os.getpid()).count(child.pid) == 1
+        assert child.pid not in stop_runtime._descendants(table, os.getpid(), {child.pid})
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_with_no_table_a_stop_at_once_says_nothing_was_ended(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Neither ``/proc`` nor ``ps``: one line, and no process signalled."""
+    monkeypatch.setattr(stop_runtime, "_proc_table", lambda: None)
+    monkeypatch.setattr(stop_runtime, "_ps_table", lambda: None)
+    sent: list[int] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append(pid))
+    stop_runtime.end_the_processes()
+    assert sent == []
+    assert capsys.readouterr().err == (
+        "wfpy: the processes this run started could not be listed: none of them was ended\n"
+    )
+
+
+# ── The storm ────────────────────────────────────────────────────────────
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("shape", ["worker", "loop"])
+def test_a_storm_of_sigints_leaves_nothing_held(tmp_path: Path, shape: str) -> None:
+    """``tests/manual/storm_run_interrupts.py``, short: a SIGINT at a random
+    moment of each of sixty runs, a fifth of them two."""
+    script = Path(__file__).resolve().parent / "manual" / "storm_run_interrupts.py"
+    proc = _python(
+        tmp_path,
+        script,
+        str(tmp_path / "out"),
+        "--shape",
+        shape,
+        "--passes",
+        "60",
+        "--twice",
+        "0.2",
+    )
+    code, stdout, stderr, _ = _ended(proc, 300)
+    assert code == 0, (stdout, stderr[-3000:])
+    result = _last_json(stdout)
+    assert result["bad"] == {}, result
