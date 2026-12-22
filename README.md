@@ -56,6 +56,7 @@ extra:
 | `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
 | `wfpy[local]` | `safetensors` | `>=0.8`, on Python 3.11 and newer | reading the weights |
 | `wfpy[local]` | `Pillow` | `>=13.0`, on Python 3.11 and newer | reading reference images, writing the images |
+| `wfpy[local]` | `peft` | `>=0.22`, on Python 3.11 and newer | loading a LoRA (`options["loras"]`); a host without it says so only for an agent that names one |
 | `wfpy[dev]` | `pytest`, `pytest-asyncio`, `mypy`, `ruff` | | the tests, the type check, the lint |
 
 A workflow of tasks and tools needs the core only. The `agent` extra adds what

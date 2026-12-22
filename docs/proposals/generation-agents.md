@@ -422,6 +422,7 @@ The options are one dictionary, `options=`, checked when the class is made:
 | `strength` | float, 0 to 1 | `local` | how far an image-to-image result goes from its reference |
 | `revision`, `variant` | str | `local` | the revision and the weight variant of a hub id named in `model=` |
 | `sampler` | str, a name of wfpy's table | `local` | the scheduler of one call (see Engines): `euler`, `euler-a`, `heun`, `dpm++-2m`, `dpm++-2m-karras`, `dpm++-2m-sde`, `dpm++-2m-sde-karras`, `unipc`, `ddim`, `lcm`; the model's own if absent |
+| `loras` | `{name: weight}`, each weight from -4 to 4 | `local`, image | the LoRA adapters of this agent's calls, each at its weight: a name is a `[loras.*]` table, a folder or `.safetensors` file, or a hub id (see LoRAs) |
 | `quality`, `background`, `moderation`, `output_compression` | str or int | `http-media` | the OpenAI fields of the same names |
 | `api` | str | `http-media` | the server's dialect (see The image request) |
 | `extra` | dict | both | on `http-media`, fields sent unchanged, at the top level of the request; on `local`, arguments given to the pipeline's call as written (see Engines) |
@@ -851,11 +852,11 @@ it can read a `cancel` while a generation or a download runs.
 | request (wfpy to host) | what the host does | reply |
 | --- | --- | --- |
 | `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ..., "threads": ..., "memoryMb": ..., "headroomMb": ...}` | checks the protocol version and records the device, the number of slots, PyTorch's CPU threads and the memory budget (see The pool in the host) | `python`, `pid`, `protocol`, `executable` |
-| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` first, when it loads or waits for another request's load of the key; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys | `loadMs` (0 if it was already loaded), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes` |
-| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}}` | waits for the model's lock and a slot on the device; generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs`, `steps`; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `freeMb` for the headroom, `device`, `message`) |
+| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}, "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}]}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` first, when it loads or waits for another request's load of the key; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes` |
+| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}]}` | waits for the model's lock and a slot on the device; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `freeMb` for the headroom, `device`, `message`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
 | `{"op": "release", "key": ...}` | drops the model and empties the device's cache | `ok` |
-| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ...}` | says whether the model is in the cache, after a download when `download` is true (see Downloads); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`; `cache` |
+| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "kind": "lora", "weightName": ...}` | says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`; `cache` |
 
 The host answers every request at once, with its reply or with an event, so
 that wfpy can tell a host that works from one that does not answer. A `load`
@@ -881,23 +882,25 @@ something, it outlasts it many times over (a start of 20 s against one of under
 1 s), and a bound on wall time is an upper bound seconds wider than the time
 expected.
 
-An error is `{"id": ..., "ok": false, "error": {"code": ..., "message": ...}}`.
+An error is `{"id": ..., "ok": false, "error": {"code": ..., "message": ...}}`,
+and `lora` beside them names the LoRA an error is of, where it is one.
 Each code comes with a message written for the person who reads the run's log:
 
 | code | when |
 | --- | --- |
 | `bad-request` | a request the host cannot read (a fault of wfpy) |
-| `bad-options` | the pipeline refused the options before its first step (a size or frame count it does not take), and the pipeline's message is quoted; or the engine refused them before the call (a size that is not a multiple of the pipeline's factor, a `strength` that leaves no step). The model is kept |
+| `bad-options` | the pipeline refused the options before its first step (a size or frame count it does not take), and the pipeline's message is quoted; or the engine refused them before the call (a size that is not a multiple of the pipeline's factor, a `strength` that leaves no step, one LoRA file under two names of `loras`). The model is kept |
 | `engine-missing` | the engine's packages cannot be imported by the host's interpreter |
 | `device-unsupported` | the PyTorch build has no kernels for the device |
 | `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps, diffusers makes no pipeline of the form asked (text to image, image to image, inpainting), or the model is asked for video, which the engine makes from pull request 5 (see Video) |
-| `not-cached` | the model is not in the cache, and the request did not allow a download |
+| `not-cached` | the model, or a LoRA's file (`lora` names it), is not in the cache, and the request did not allow a download |
 | `download-failed` | the download was allowed and failed (the network error is quoted) |
 | `unsafe-model` | the model has no safetensors weights for each of its parts, asks for code of its own, or names a pipeline or a component class that diffusers and transformers do not define (see Safety) |
 | `no-memory` | a load that does not fit (see The pool in the host) |
 | `out-of-memory` | the device ran out of memory during a load or a generation; after a generation's, the model is released (see Engines) |
 | `bad-input` | a reference or a mask that cannot be read as an image, or whose white wfpy cannot know (32-bit integers beyond 0..65,535, floating point) |
 | `cancelled` | the request was cancelled |
+| `lora-mismatch` | a LoRA does not fit the model whole: diffusers refused its file while loading it (matrices of other sides, or none of its layers in the model), loaded it into no part of the model (no key of the model's parts), or loaded it in part (some of its layers in the model, the message gives the counts). What was put in is taken out; the model is kept, without the LoRA (see LoRAs) |
 | `blank-output` | a generation made an output of one colour, every pixel the same value: its numbers were likely not finite at the model's dtype, or a `sampler` or `extra` argument does not suit the model. Nothing is written, and the model is kept (see Engines) |
 | `released` | a generation's model was released while it waited for it (by the error of the generation before it), or between its load and its request: wfpy loads the model again and sends the generation again (see Engines) |
 | `failed` | any other exception: its type and message; the traceback goes to stderr. After a pipeline's, the model is released (see Engines) |
@@ -1619,8 +1622,16 @@ says that this variable forbids the download.
     the model's own is back after the call, also when it is cancelled or
     raises. A class the model's scheduler does not list among its
     `compatibles` is refused with `bad-options` before any step, with the
-    samplers of the table the model takes, and the model is kept: on Vega,
-    whose scheduler is `EulerDiscreteScheduler`, every name but `lcm`.
+    samplers of the table the model takes, and the model is kept. `lcm` is
+    the exception: `LCMScheduler` lists no other scheduler and none lists
+    it, and diffusers makes it from an SDXL scheduler for an LCM LoRA
+    (`LCMScheduler.from_config(pipe.scheduler.config)`), so it is taken by a
+    model whose scheduler lists `EulerDiscreteScheduler` (diffusers'
+    discrete schedulers, Vega's and SDXL's among them). On Vega and SDXL base
+    at 4 steps and guidance 0 it gives a blurred picture without such a LoRA
+    and a clean one with VegaRT (see LoRAs), where `euler` gives a grey mush;
+    LCM's scheduler refuses more steps than its `original_inference_steps`
+    (50) with a `ValueError` before the first step, which is `bad-options`.
     `compatibles` names classes only, and says nothing of whether an entry's
     values suit the model's configuration: Sana's scheduler is
     `DPMSolverMultistepScheduler` set for flow matching (`prediction_type =
@@ -1751,11 +1762,198 @@ says that this variable forbids the download.
     on a table of another engine. They are the machine's settings, like any
     table's, not options of the agent.
 
+  - It ignores `options["loras"]`: it has no weights to put an adapter into.
+    wfpy resolves the names before the request, so a name of no table, no
+    folder and no hub id fails a firing on it as on a real model.
+
 An engine is chosen by the model's table (`engine`), not by the agent. The same
 workflow can therefore run on the fake engine in CI and on diffusers on a GPU
 machine, through the workspace's file, as long as its output ports ask for
 `.png` or `.gif`: one that asks for `.jpg`, `.webp` or `.mp4` runs on diffusers
 only.
+
+### LoRAs
+
+A LoRA is a small set of weights that changes a model's output without a
+model of its own: a distilled one (VegaRT makes Vega give a picture in 4
+steps), a style, a subject. An agent names its LoRAs in its options, each
+with a weight:
+
+```toml
+# .wfpy/connectors.toml
+[loras.vegart]
+model = "segmind/Segmind-VegaRT"
+revision = "3162e917016cef536fa040ceeeeadd9e09d93e7a"
+weight_name = "pytorch_lora_weights.safetensors"
+```
+
+```python
+@agent(prompt="{in.Subject}, oil painting", transport="local", model="vega",
+       options={"loras": {"vegart": 1.0}, "sampler": "lcm", "steps": 4, "guidance": 0})
+class Sketch: ...
+```
+
+- **A name** is a `[loras.<name>]` table, read as the `[models.*]` tables
+  are, key by key from the user's file and the workspace's: `model` (a hub
+  id, or an absolute folder or `.safetensors` file), `revision`,
+  `weight_name` (a `.safetensors` file of the repository or folder, by a
+  relative path), `download` and `token_env`. `download = true` counts in
+  the user's file only, and only outside the project, by the code path of
+  the models (`connectors._check_download`). Without a table, a name is
+  taken as `model=` takes one: an existing folder or `.safetensors` file,
+  or a hub id (`org/name`). Any other name is refused at the firing, with
+  the tables there are, rather than looked for on the hub, where a table's
+  name written wrong would be a request for someone else's repository. A
+  relative folder or file is read against the working folder of the process
+  that runs the workflow (where `wfpy run` was started), not the workflow
+  file's folder, as `model=` reads a model's folder without a table.
+- **A weight** is a number from -4 to 4 (`LORA_WEIGHTS`), checked when the
+  class is made with the shape of the option (a dict of names without
+  spaces around them). Weights are about 1 in practice, and one past 4 is
+  more likely a mistyped number (40 for 0.4) than meant.
+- **One file, one adapter.** Two names in one agent's `loras` that are one
+  file (two tables, a table and its bare hub id, a link: the resolved path
+  decides) are refused with `bad-options` before any load, naming both names
+  and the file. They would be one adapter, and diffusers'
+  `set_adapters([a, a], [w1, w2])` keeps the last weight and applies it
+  twice: on Vega, `{"vegart": 0, "vegart2": 1}` gave the picture of weight
+  2, and `{"vegart": 1, "vegart2": 0}` the plain one. Two agents that name
+  one file by different names still share its one adapter, each at its own
+  weight.
+- **The file** is the one `weight_name` names, or else the only
+  `.safetensors` file at the top of the repository or folder; several are
+  refused with `bad-options`, naming them. Nothing else is read: no pickle
+  (`use_safetensors=True`), no code, from the cache or the folder only
+  (`local_files_only=True`). The load request carries the LoRAs, and the
+  host makes sure each file is there after the model's load: in the cache
+  of the host of the model, downloaded by the download process where the
+  table, the user's file or `--allow-model-download` allows it, as a model
+  is (see Downloads); otherwise `not-cached`, whose message names the LoRA
+  and the three ways to allow it. The download fetches `weight_name` alone,
+  or the `.safetensors` files at the top of the repository.
+  `wfpy models pull` pulls a LoRA by its `[loras.*]` name (with no
+  `[models.*]` table of that name) or with `--lora`, into the cache of the
+  host `--host` names, or else of the one host the `[models.*]` tables run
+  on; `wfpy models list` shows the tables, and with `--check` whether each
+  file is there: `in the cache` or `not in the cache` for a hub id (with
+  the revisions the cache holds when it holds another), and `found` or
+  `not found` for a folder or file read where it is, whose file is chosen
+  as a run chooses it but not read. Under `HF_HUB_OFFLINE` a pull of a
+  missing LoRA says it cannot download "the LoRA ...".
+- **In the host**, a LoRA is loaded into a loaded model once, at the first
+  call that names it, under the model's lock
+  (`load_lora_weights(folder, weight_name=..., adapter_name=...)`, the
+  adapter named from its file's resolved path, so that two tables of one
+  file share it), and kept. A call sets its LoRAs and their weights
+  (`set_adapters`, then `enable_lora`) just before the pipeline's call, and
+  the `finally` of the call turns every LoRA off (`disable_lora`), whether
+  the call ended, was cancelled, was refused by the pipeline or raised. So
+  between two calls every adapter of a model is loaded and off: a call that
+  names none runs as on the model alone. Image to image and inpainting are
+  made from the loaded pipeline with `from_pipe`, which shares its UNet: an
+  adapter loaded through one form is in the others, and is not loaded
+  again. Two agents on one model share its one load, and each runs with its
+  own LoRAs only. A LoRA is not in the model's key; its memory, its tensors
+  at the model's dtype (114 MB for VegaRT, 699 tensors of float32 in the
+  file), is checked against the budget before its load (`no-memory`, the
+  model kept), added to the model's figures, and released with the model.
+  A host without `peft` says so (`engine-missing`) only to an agent that
+  names a LoRA.
+- **A LoRA that does not fit the model whole** is refused with
+  `lora-mismatch`, naming the LoRA and the model, and the model is kept,
+  without it. diffusers raises when a LoRA's matrices are of other sides
+  than the model's layers (the message keeps PyTorch's line with the
+  sizes), and peft when none of its layers is in the model
+  (`NoMatchingPeftModuleError`, whose list of every layer the message
+  replaces by their count); either takes out what it had put in of the
+  adapter before it raises. diffusers loads a LoRA with no key of the
+  model's parts into nothing, with a warning for each part (`No LoRA keys
+  associated to ...`), which the engine reads to say which: VegaRT on Sana
+  says "no layer of the model takes a weight of it (diffusers found no key
+  of its SanaTransformer2DModel)". And diffusers loads a LoRA of another
+  model of the family into the layers whose names the model has, and only
+  warns of the rest (`Loading adapter weights from state_dict led to
+  unexpected keys found in the model: ...`). The engine counts the layers
+  the file has weights for (its down matrices), and the layers of the
+  pipeline's LoRA parts (`_lora_loadable_modules`) that took the adapter
+  (peft's `lora_A`), and reads that warning and the one of missing keys,
+  with diffusers' logger at its warnings for the load; a LoRA that does
+  not land whole is refused with the counts. What a part of the model took
+  is taken out by `delete_adapters`; a model whose clean-up fails is
+  released. The rule was checked on the real libraries first (diffusers
+  0.43, peft 0.22, on the CPU): a pairing made for the model lands whole
+  and gives no such warning, so the warning and the counts refuse only a
+  LoRA of another model.
+
+  | LoRA | model | layers in the file | layers that took it | diffusers says |
+  | --- | --- | --- | --- | --- |
+  | VegaRT | Vega | 233 | 233 | no part of it unexpected |
+  | VegaRT | SDXL base | 233 | 233 | no part of it unexpected |
+  | pixel-art-xl | SDXL base | 722 | 722 | no part of it unexpected |
+  | pixel-art-xl | Vega | 722 | 170 | unexpected keys of 552 layers |
+  | VegaRT, half its names changed | Vega | 233 | 117 | unexpected keys of 116 layers |
+  | VegaRT, every name changed | Vega | 233 | none | `NoMatchingPeftModuleError` |
+
+  (The text encoders' "No LoRA keys" warning is given for every LoRA that
+  has no text encoder weights, the right ones included.) VegaRT on SDXL
+  base is taken: Vega's layers are a subset of SDXL base's with the same
+  shapes, so all of VegaRT lands, and with `lcm` at 4 steps it gives a
+  clean picture. The rule cannot tell a LoRA made for SDXL base from one
+  made for Vega when every layer of it is in both.
+- **Recorded:** a PNG's `parameters` give `loras`, each LoRA's name, its
+  repository or folder, revision and file, and its weight; the reply says
+  the LoRAs of the call and each one it loaded (`adaptersLoaded`, its load
+  time and memory), and the run prints `loaded LoRA vegart into vega in 3.4
+  s (114 MB)` once per LoRA and model, before the line of the picture of the
+  firing that loaded it. A LoRA's first load is its own time, as a model's
+  load is: the call's `inferenceMs`, and the time the picture's line
+  prints, leave it out.
+- **An adapter that is off still costs.** peft's layers stay in the model
+  when its adapters are off, and every call goes through them: the plain
+  calls of another agent on Vega (512 by 512, 8 steps) took 5% longer with
+  one adapter loaded and off, and 13% longer with four (medians of 10
+  calls).
+
+Checked on the GV100 (Vega fp16, 1024 by 1024, seed 7, guidance 0, 4 steps;
+the detail figure is the mean magnitude of the luminance gradient, in levels
+per pixel):
+
+| picture | detail | what it shows |
+| --- | --- | --- |
+| Vega, `euler` | 1.86 | a grey mush |
+| Vega, `lcm` | 1.49 | a dark blur of a cliff |
+| Vega with VegaRT at 1, `lcm` | 4.25 | a lighthouse on a cliff, clean |
+| Vega with VegaRT at 0, `lcm` | 1.49 | the same bytes as Vega with `lcm` |
+| SDXL base, `lcm` | 1.81 | a blur |
+| SDXL base with VegaRT, `lcm` | 2.43 | a clean lighthouse in mist |
+
+The adapter's first load took 3.4 to 5.2 s. After a refusal of the options
+before the call, the pipeline's own refusal with the adapter on (`prompt_2`
+of a wrong type, and `lcm` at 300 steps), and a cancel at the fifth of 200
+steps with the adapter on, the plain call gave the bytes of the plain call
+before them, and the call with the adapter the bytes of its first. Two agents
+on Vega in one run, one with VegaRT and one without, each firing twice in
+turn: one load of the model, one of the adapter, and each agent's pictures
+the bytes of its run alone, but for a difference of the card between two
+processes (at most 4 levels, 0.048 of 255 on average), which two runs of the
+plain agent alone show as well.
+
+The review's two faults, checked again on the card (Vega fp16, 512 by 512,
+8 steps, seed 7, one host each). One VegaRT file under two names
+(`{"vegart": 0, "vegart2": 1}`, `{1, 0}`, `{0.5, 0.5}`) ran before, with the
+wrong weights, and is now `bad-options`. pixel-art-xl on Vega ran before with
+170 of its 722 layers; it is now refused with those counts, and VegaRT with
+half its names changed with 117 of 233. After those refusals, one of no
+layer of the model, one of other shapes and a duplicate, with VegaRT loaded
+and off and without it, every plain call gave the bytes of the plain call
+before them: the model is kept, since its pictures are unchanged. (The first
+call of a host process gave other bytes than the next ones in two of seven
+hosts, with no LoRA named yet in one of them, so a comparison is made
+against a plain call that is not a process's first.) pixel-art-xl on SDXL base (1024 by 1024, 25 steps) lands whole,
+moves the picture 33.6 levels on average from the plain one, gives the same
+bytes on its second call, and the plain call after it gives the bytes of
+the one before. VegaRT's first call took 1,103 ms, with its load of
+1,355 ms said apart; before, the call was said as 5,166 ms, the load in it.
 
 ### Installing
 
@@ -2545,7 +2743,9 @@ of them mean nothing (see The decorator).
     `roles` an image input can have and what each needs, the `values` a
     string takes, which `sampler` gives as the names of wfpy's table, and
     the `refusedKeys` of a table, which `extra` gives as the arguments of
-    the pipeline's call that the transport sets itself). A bound is what
+    the pipeline's call that the transport sets itself, and a table's
+    `keys` and `valueType`, which `loras` gives as `lora` names, each
+    resolved at the firing, to numbers from -4 to 4). A bound is what
     the decorator takes: an engine may refuse a value within it that its
     model or the machine cannot make, and the run says so.
   - `aliases`: every name `transport=` takes, to its canonical name.
@@ -2632,6 +2832,7 @@ CI unless the row says otherwise.
 | 1 | The common surface and the local transport on the fake engine: `core.agent`'s checks, `options`, and the default of `timeout_ms`; `_generation_runtime.py` (the template, the seeds, the option schema, dispatch); `_model_host.py` (the protocol, the pool, the fake engine and its PNG and GIF); `_model_host_client.py` (start, requests, cancel, interrupt, host death, run counting, the bounds on every wait); reading `[hosts.*]` and `[models.*]`; the branches in `_step_agent`; the start line | refusals; template rules; seeds by instance path, fire count, attempt and port; two agents and one load; a cancel within one fake step; a killed host gives the firing's tokens back and the next run starts it again; validator retries with a new seed; journal replay starts no host; the last run's end ends the host; an interrupt cancels the run's generations and no other run's, in a control body too; a host being closed is not handed out; a PNG, JPEG and WebP through the staging reach the host by their own paths; a host whose wfpy is killed while a fork holds its stdin ends, also before it read its parent; every wait bounded; many runs leave no descriptor or thread | the diffusers engine |
 | 2 | The diffusers image engine (text to image, image to image, inpainting), with its dtype, offloads, VAE tiling, threads and memory budget; the download rule, a download in a process of the host's and its bound; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks; `tests/manual/check_real_model.py` | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; the engine's own logic against stub pipelines (`tests/model_host_stubs`: a small `diffusers`, `torch` and hub on the host's path, which the script's `--drift` holds to the real libraries); a Ctrl-C, a limit, a killed host and a killed wfpy during a download, and a plain run's Ctrl-C, whose host ends the download before it exits; a pipeline that raised released, and the memory given back; a refusal before the first step that keeps the model, and a generation whose model another's error released, loaded again; each model's memory figures; a reference's orientation, depth and the modes refused; a size that is not a multiple of the pipeline's factor, and a strength that leaves no step; a download its host stopped when the host died; which file may allow a download; what `list --check` says and its status; `test_dependency_docs.py` | the export |
 | 3 | The export and rewrite of `options`, rewrite's normalization at any depth, the check of every edit of an `@agent` class, the `agent` annotation of the static documents, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the three documents on the forms the examples never use, and the classes they say `unread`; each edit of a table of class forms against a real import of the edited file; the sidecar feature's content, each field and bound held by a run on the fake engine; `test_static_plan.py` | the `agentTransports` entry of `http-media`, and video's `status` |
+| 3b | LoRA adapters on a generation agent (see LoRAs): `options["loras"]`, the `[loras.*]` tables, the engine's load, set and turn-off, `lora-mismatch`, a LoRA's download and `wfpy models pull --lora`, `lcm` on a discrete scheduler, `peft` in the `local` extra | the stand-ins' LoRA loader (`diffusers.loaders`, held by the drift check), with a UNet that `from_pipe` shares: one load for two agents and for two forms; the adapters of each call; a cancel and a refusal leaving the next call without them; a LoRA of other sides (with the sizes), one of no key, one of no layer of the model, and one the model takes in part (refused with the counts, the adapter deleted, the next call plain); one file under two names refused, and shared by two agents; a first LoRA loaded and a second refused; the load's own time and the order of the lines; the adapter in the model's weights; a release forgetting the adapters; a host without `peft`; the budget; a folder of several files; the download refused and allowed, ended by a cancel, a killed host, a stopped host and a close, `pull` and `list --check`; the table's keys and the download rule; the option's schema and the decorator's refusals; an edit with a bad `loras`; `lcm` refused on a scheduler that lists no Euler | nothing |
 | 4 | `http-media` for images: the dialects, generations and edits, retries, fetching a URL, the usage | a loopback `http.server` stub per dialect; the retry and no-retry codes; the key withheld from another origin; a format mismatch. Needs `httpx`: runs in CI's `test-agent` job | video |
 | 5 | Local video: the video branch of the diffusers engine, MP4 and GIF writing, the `video` extra (the offloads and the VAE's tiling act from pull request 2); the size check's factor (`_size_factor`) read from a video pipeline, which names it `vae_scale_factor_spatial` and its processor `video_processor`, and whose transformer can give `patch_size` as a tuple (Wan's is (1, 2, 2)): read against diffusers 0.43.0, the factor that pull request 2 computes would come out 1 for Wan and 2 for HunyuanVideo (whose `patch_size` is the int 2), where both need 16 (the spatial factor of 8 times the spatial patch of 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
 | 6 (droppable) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
@@ -2662,7 +2863,13 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
 | A partial file can be left by a download blocked in the kernel for more than `STOPPED_WAIT_S` (a slow or network file system), which opens a file after the host has read its files; and off Linux, by a host that dies between the stop of a download and its kill, which leaves the download stopped | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
 | Where the home folder is itself the checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and its `download = true` counts | nothing wfpy can see: such a project is trusted as the user |
 | A host is not shared across processes: a `wfpy run` child or a second terminal loads its own copy | a host reached over a socket, which is the wfpy 2.0 service direction |
-| No LoRA, ControlNet, VAE swap or IP-Adapter; the `control` role is only a name | weight options in the key and in the options |
+| No ControlNet, VAE swap, IP-Adapter or textual inversion; the `control` role is only a name | weight options in the key and in the options |
+| A LoRA is loaded into images only (no video LoRA), is not fused into the model (each call pays the adapter's cost), takes one weight for the whole model (no weight per block or per part), and is not taken by `http-media` | `fuse_lora` for an agent that runs alone on its model; a weight per part in `set_adapters`'s dict form |
+| A LoRA of another model whose every layer the model has is not refused: VegaRT lands whole in SDXL base (233 of 233 layers, no warning) and gives a picture; only a LoRA of other shapes, of no layer or key of the model, or landing in part is `lora-mismatch` | the base a LoRA's metadata names, where it names one (VegaRT's names none) |
+| A LoRA is used whole or not at all: one with layers the model lacks is refused, even where the layers that land would do something useful | a setting of the table that takes a LoRA in part, with the counts in the run's output |
+| An adapter stays in its model until the model is released (no adapter is evicted before its model): a run that names many LoRAs in turn holds them all, and an adapter that is off still slows the model's other calls (5% with one, 13% with four, on Vega) | releasing the adapters a model has not used for a while |
+| A name without a table that is an existing folder or file is read as one before it is taken as a hub id: a folder `org/name` under the working folder shadows the repository `org/name` | nothing: a table says which it is |
+| A workspace's `[loras.<name>]` can change `model` of a table whose `download = true` comes from the user's file, as for a model's table: the permission is the table's, not the repository's | a permission bound to the repository the user's file names |
 | Two firings on one model never share a batch | a batching window in the host |
 | A negative prompt the pipeline drops is said only by a pipeline that has `do_classifier_free_guidance` (SDXL's, Stable Diffusion's and Stable Diffusion 3's among them); FLUX, whose negative prompt works only with `true_cfg_scale` above 1 (`do_true_cfg`, a local of its call), is said nothing of | a rule for each such family, read from its pipeline |
 | The values of `options["extra"]` are passed as written: no placeholder is filled in them, so a second prompt (`prompt_2`) cannot take an input's text, and a tensor argument (`latents`, `prompt_embeds`) cannot be given | placeholders in `extra`, checked as the templates are |

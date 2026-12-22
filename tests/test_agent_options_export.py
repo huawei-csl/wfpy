@@ -724,6 +724,30 @@ def test_a_sampler_and_extra_round_trip_as_the_runtime_says_them(tmp_path: Path)
         assert _same(said, edited)
 
 
+def test_loras_round_trip_as_the_runtime_says_them(tmp_path: Path) -> None:
+    """``loras`` on ``local``: a table of names to weights, merged from JSON
+    and said alike by the annotation and the three documents."""
+    path = tmp_path / "gen_loras.py"
+    path.write_text(ROUND_TRIP, encoding="utf-8")
+    edited = dict(_said(path, "gen_loras_0")[1])
+    edited["loras"] = {"vegart": 1, "org/style-lora": -0.5, "/models/loras/detail": 0.25}
+    answer = _handle_request(
+        {
+            "file": str(path),
+            "op": "wfpy.mergeDefinitionAnnotationArgs",
+            "args": {
+                "entityType": "Illustrate",
+                "annotationName": "agent",
+                "argUpdates": {"options": json.dumps(edited)},
+            },
+        }
+    )
+    assert answer.status == "ok", answer.message
+    assert not (answer.diagnostic or {}).get("warnings")
+    for said in _said(path, "gen_loras_1"):
+        assert _same(said, edited)
+
+
 @pytest.mark.parametrize(
     ("argument", "edit", "read"),
     [
@@ -807,7 +831,7 @@ def _decorator_says(source: str) -> str:
     [
         ('{"steps": 2.5}', "option 'steps' must be an integer, not 2.5"),
         ('{"steps": 0}', "option 'steps' must be at least 1"),
-        ('{"frames": 8}', "option 'frames' is for a video agent"),
+        ('{"frames": 8}', "option 'frames' is for video agents, and this one makes images"),
         ('{"quality": "high"}', "no option 'quality'"),
         ('{"size": "64 by 64"}', "option 'size' must be 'WIDTHxHEIGHT'"),
         ('{"roles": {"Subject": "reference"}}', "names 'Subject', which is not a File input"),
@@ -821,6 +845,9 @@ def _decorator_says(source: str) -> str:
         ),
         ('{"extra": {"clip skip": 2}}', "options['extra']['clip skip'] is not the name"),
         ('{"extra": []}', "option 'extra' must be a dict"),
+        ('{"loras": {"vegart": 40}}', "options['loras']['vegart'] must be a number from -4 to 4"),
+        ('{"loras": ["vegart"]}', "option 'loras' must be a dict of LoRA names to weights"),
+        ('{"loras": {" vegart": 1}}', "options['loras'][' vegart'] is not the name of a LoRA"),
         ('["steps"]', "options= must be a dict, not list"),
     ],
 )

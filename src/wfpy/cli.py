@@ -571,11 +571,23 @@ def cmd_models(args: argparse.Namespace) -> None:
     """`wfpy models list|pull`: the generation models and their hosts."""
     import json as _json
 
-    from wfpy._generation_runtime import model_tables, pull_model
+    from wfpy._generation_runtime import model_tables, pull_lora, pull_model
 
     if args.models_command == "pull":
         try:
-            reply = pull_model(args.name, workspace=args.workspace, revision=args.revision)
+            if args.host and not args.lora and not _is_lora(args.name, args.workspace):
+                print(
+                    "Error: --host goes with a LoRA: a model is pulled into the cache of the "
+                    "host its [models.*] table names",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            if args.lora or _is_lora(args.name, args.workspace):
+                reply = pull_lora(
+                    args.name, workspace=args.workspace, revision=args.revision, host=args.host
+                )
+            else:
+                reply = pull_model(args.name, workspace=args.workspace, revision=args.revision)
         except KeyboardInterrupt:
             print(
                 "interrupted: the download was stopped. The files it completed stay in the "
@@ -606,11 +618,14 @@ def cmd_models(args: argparse.Namespace) -> None:
         try:
             for row in tables["models"]:
                 row.update(_model_check(row, args.workspace))
+            for row in tables["loras"]:
+                row.update(_lora_check(row, args.workspace))
         except KeyboardInterrupt:
             print("interrupted: the check was stopped", file=sys.stderr)
             sys.exit(130)
-    # With --check, a model that would not load fails the command.
-    status = 1 if args.check and not all(row["ready"] for row in tables["models"]) else 0
+    # With --check, a model or a LoRA that would not load fails the command.
+    checked = tables["models"] + tables["loras"]
+    status = 1 if args.check and not all(row["ready"] for row in checked) else 0
     if args.json:
         print(_json.dumps(tables, indent=1))
         if status:
@@ -633,8 +648,36 @@ def cmd_models(args: argparse.Namespace) -> None:
         print(f"{'':<27} {row['file']}")
     if not any(row["name"] == "default" for row in tables["hosts"]):
         print(f"{'default':<16} {'auto':<10} (no table: WFPY_MODEL_PYTHON, else wfpy's own)")
+    if tables["loras"]:
+        print(f"\n{'lora':<16} {'download':<9} model / file")
+    for row in tables["loras"]:
+        revision = f" at {str(row['revision'])[:7]}" if row["revision"] else ""
+        weight = f", {row['weightName']}" if row["weightName"] else ""
+        print(
+            f"{row['name']:<16} {'yes' if row['download'] else 'no':<9} "
+            f"{row['model']}{revision}{weight}"
+        )
+        if "state" in row:
+            # A LoRA read where it is is in no cache: it is found or not.
+            local = Path(str(row["model"])).is_absolute()
+            said = (_FOUND_SAID if local else _CHECK_SAID)[row["state"]]
+            print(f"{'':<26} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        print(f"{'':<26} {row['file']}")
     if status:
         sys.exit(status)
+
+
+def _is_lora(name: str, workspace: str) -> bool:
+    """Whether ``wfpy models pull NAME`` names a LoRA: a ``[loras.*]`` table
+    of that name, and no ``[models.*]`` one (``--lora`` says it of any)."""
+    from wfpy import connectors
+
+    try:
+        return name in connectors.load_loras(workspace) and (
+            name not in connectors.load_models(workspace)
+        )
+    except ValueError:
+        return False
 
 
 #: What `wfpy models list --check` says of a model, by its state.
@@ -646,6 +689,9 @@ _CHECK_SAID = {
     "no-engine": "not checked: its host cannot run the diffusers engine",
     "unchecked": "not checked",
 }
+
+#: The states of a LoRA's folder or file (``_lora_on_disk``).
+_FOUND_SAID = {"ready": "found", "not-cached": "not found", "refused": "found, and refused"}
 
 
 def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
@@ -668,6 +714,62 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
         return said("not-cached", "a folder that does not exist", False)
     try:
         reply = pull_model(row["name"], workspace=workspace, download=False)
+    except (ModelHostStartError, ModelHostDied) as exc:
+        return said("no-host", str(exc))
+    except ModelHostError as exc:
+        if exc.code == "unsafe-model":
+            return said("refused", str(exc), True)
+        if exc.code == "engine-missing":
+            return said("no-engine", str(exc))
+        return said("unchecked", str(exc))
+    except (ValueError, RuntimeError, TimeoutError) as exc:
+        return said("unchecked", str(exc))
+    if reply.get("cached"):
+        return said("ready", "", True)
+    return said("not-cached", str(reply.get("reason") or ""), False)
+
+
+def _lora_on_disk(path: Path, weight_name: Any) -> tuple[str, str]:
+    """The state of a LoRA read where it is, as a host would choose its
+    file (``_model_host._lora_in``): the file is found, not read."""
+    unread = "its file is found, and read only by a run"
+    if path.is_file():
+        if path.suffix != ".safetensors":
+            return "refused", "not a .safetensors file, and wfpy reads no other kind"
+        return "ready", f"a .safetensors file; {unread}"
+    if not path.is_dir():
+        return "not-cached", "no such folder or file on this machine"
+    if weight_name:
+        if (path / str(weight_name)).is_file():
+            return "ready", f"a folder holding {weight_name}; {unread}"
+        return "not-cached", f"the folder holds no file {weight_name}"
+    top = sorted(p.name for p in path.glob("*.safetensors") if p.is_file())
+    if len(top) == 1:
+        return "ready", f"a folder holding one .safetensors file, {top[0]}; {unread}"
+    if top:
+        return "refused", (
+            f"the folder holds {len(top)} .safetensors files at its top ({', '.join(top)}): "
+            "name the LoRA's with weight_name"
+        )
+    return "refused", "the folder holds no .safetensors file at its top"
+
+
+def _lora_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
+    """Whether a LoRA of `wfpy models list --check` is in the cache of the
+    host `wfpy models pull --lora` fills (``_generation_runtime.lora_host``):
+    the states of ``_model_check``."""
+    from wfpy._generation_runtime import pull_lora
+    from wfpy._model_host_client import ModelHostDied, ModelHostError, ModelHostStartError
+
+    def said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
+        return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
+
+    path = Path(str(row["model"]))
+    if path.is_absolute():
+        state, reason = _lora_on_disk(path, row.get("weightName"))
+        return said(state, reason, state != "not-cached")
+    try:
+        reply = pull_lora(row["name"], workspace=workspace, download=False)
     except (ModelHostStartError, ModelHostDied) as exc:
         return said("no-host", str(exc))
     except ModelHostError as exc:
@@ -1209,12 +1311,13 @@ def main() -> None:
     # ── models ──
     models_parser = subparsers.add_parser(
         "models",
-        help="List the generation models and their hosts, or download a model into its "
-        "host's cache",
+        help="List the generation models, their hosts and LoRAs, or download a model or a "
+        "LoRA into its host's cache",
     )
     models_sub = models_parser.add_subparsers(dest="models_command", required=True)
     models_list = models_sub.add_parser(
-        "list", help="The [models.*] and [hosts.*] tables a run sees, and the file of each"
+        "list",
+        help="The [models.*], [hosts.*] and [loras.*] tables a run sees, and the file of each",
     )
     models_list.add_argument(
         "--workspace", default=".", help="A path inside the workspace (default: .)"
@@ -1222,8 +1325,8 @@ def main() -> None:
     models_list.add_argument(
         "--check",
         action="store_true",
-        help="Also say whether each model would load: in its host's cache, and safe to load "
-        "(starts its host); the exit status is then 1 when one would not",
+        help="Also say whether each model and LoRA would load: in its host's cache, and safe "
+        "to load (starts its host); the exit status is then 1 when one would not",
     )
     models_list.add_argument(
         "--json", action="store_true", help="One JSON object instead of tables"
@@ -1231,13 +1334,25 @@ def main() -> None:
     models_list.set_defaults(func=cmd_models)
     models_pull = models_sub.add_parser(
         "pull",
-        help="Download a model into its host's Hugging Face cache, as a run would load it",
+        help="Download a model or a LoRA into its host's Hugging Face cache, as a run would "
+        "load it",
         description="Download a model, named as an agent's model= names it (a [models.*] "
         "table, or a hub id), into the Hugging Face cache of the host it runs on: "
         "safetensors only, for the table's variant, no token unless the table names "
-        "token_env. A folder is not pulled: a run loads it where it is.",
+        "token_env. A folder is not pulled: a run loads it where it is. A [loras.*] "
+        "table's name (with no [models.*] table of that name), or any name with --lora, "
+        "pulls a LoRA as options['loras'] names it: its safetensors file, into the cache of "
+        "the host --host names, or else of the one host the [models.*] tables run on.",
     )
-    models_pull.add_argument("name", help="A [models.*] table's name, or a hub id")
+    models_pull.add_argument(
+        "name", help="A [models.*] or [loras.*] table's name, or a hub id"
+    )
+    models_pull.add_argument(
+        "--lora", action="store_true", help="NAME is a LoRA (a [loras.*] table or a hub id)"
+    )
+    models_pull.add_argument(
+        "--host", default=None, help="The host whose cache a LoRA goes in (a LoRA only)"
+    )
     models_pull.add_argument("--revision", default=None, help="The revision (default: the table's)")
     models_pull.add_argument(
         "--workspace", default=".", help="A path inside the workspace (default: .)"

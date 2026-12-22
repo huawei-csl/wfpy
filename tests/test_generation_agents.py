@@ -4053,3 +4053,70 @@ print(hosts[0].pid, flush=True)
             os.kill(host_pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+# ── LoRAs on the fake engine, and the [loras.*] tables ──────────────────
+
+
+def test_the_fake_engine_ignores_loras_whose_names_wfpy_resolved(tmp_path: Path) -> None:
+    """The fake engine has no weights to put an adapter into: it ignores
+    ``loras``, after wfpy has resolved each name, so a name of nothing fails
+    a firing on it as on a real model."""
+    source = _project(tmp_path, '[loras.style]\nmodel = "org/style"\n')
+    out = _run(
+        _flow(_illustrator(options={"loras": {"style": 0.5, "org/other": 1}})), tmp_path, source
+    )
+    assert Path(out["Image"][0]).is_file()
+    with pytest.raises(ValueError, match=r"names 'stlye', which is no \[loras\.\*\] table"):
+        _run(_flow(_illustrator(options={"loras": {"stlye": 1}})), tmp_path, source, run_id="r2")
+
+
+@pytest.mark.parametrize(
+    ("user", "workspace", "says"),
+    [
+        ('[loras.s]\nmodle = "org/s"\n', "", "user.toml: [loras.s] has no key 'modle'"),
+        ("", "[loras.s]\nweight_name = 3\n", "ws.toml: [loras.s]: weight_name must"),
+        (
+            "",
+            '[loras.s]\nweight_name = "lora.bin"\n',
+            "weight_name names a .safetensors file inside the repository or folder",
+        ),
+        ("", '[loras.s]\nweight_name = "../s.safetensors"\n', "by a relative path"),
+        ("", '[loras.s]\nweight_name = "/s.safetensors"\n', "by a relative path"),
+        ("", '[loras.s]\ntoken_env = "not a name"\n', "token_env"),
+        (
+            "",
+            "[loras.s]\ndownload = true\n",
+            "download = true is read from the user's connectors file only",
+        ),
+    ],
+)
+def test_a_lora_table_written_wrong_names_its_file_and_key(
+    tmp_path: Path, user: str, workspace: str, says: str
+) -> None:
+    from wfpy import connectors
+
+    user_file, ws_file = _tables(tmp_path, user, workspace)
+    with pytest.raises(ValueError) as err:
+        connectors.load_loras(user=user_file, workspace=ws_file)
+    assert says in str(err.value)
+    if "download" in says:
+        assert "wfpy models pull --lora s" in str(err.value)
+
+
+def test_a_lora_table_is_read_key_by_key(tmp_path: Path) -> None:
+    from wfpy import connectors
+
+    user, ws = _tables(
+        tmp_path,
+        '[loras.style]\nmodel = "org/style"\ndownload = true\ntoken_env = "HF_TOKEN"\n',
+        '[loras.style]\nrevision = "abc"\nweight_name = "sub/style.safetensors"\n',
+    )
+    style = connectors.load_loras(user=user, workspace=ws)["style"]
+    assert (style.model, style.revision, style.weight_name) == (
+        "org/style",
+        "abc",
+        "sub/style.safetensors",
+    )
+    assert style.download is True and style.token_env == "HF_TOKEN"
+    assert style.source == "workspace"

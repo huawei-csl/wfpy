@@ -232,15 +232,17 @@ def _valid(key: str, said: dict[str, Any]) -> Any:
         "str": "x",
         "size": "64x64",
         "roles": {"Ref": "reference"},
-        "table": {},
+        "table": {"org/lora": said["valueType"]["max"]} if "valueType" in said else {},
     }[said["type"]]
 
 
 @pytest.mark.parametrize("key", list(LOCAL["options"]))
 def test_an_option_said_taken_is_taken_with_a_value_of_its_type(key: str) -> None:
     said = LOCAL["options"][key]
-    # A sampler is a string an editor offers from `values`.
-    assert said["type"] == ("str" if key == "sampler" else gen.OPTIONS[key].kind)
+    # A sampler is a string an editor offers from `values`, and loras a
+    # table of names to numbers: types an editor knows.
+    said_as = {"sampler": "str", "loras": "table"}
+    assert said["type"] == said_as.get(key, gen.OPTIONS[key].kind)
     ext = ".png" if "image" in said["kinds"] else ".gif"
     images = ("Ref",) if said["type"] == "roles" or said.get("needsRole") else ()
     options = {key: _valid(key, said)}
@@ -284,10 +286,34 @@ def test_extra_on_local_refuses_the_keys_said() -> None:
     _class(options={"extra": {"clip_skip": 2, "guidance_rescale": 0.7}})
 
 
+def test_loras_takes_names_with_weights_in_the_range_said() -> None:
+    """``loras`` on ``local`` is a table of names to weights, each weight
+    within the range the feature says, for an image; a name is resolved at
+    the firing, so the decorator takes any name without spaces round it."""
+    said = LOCAL["options"]["loras"]
+    assert said["type"] == "table" and said["keys"] == "lora" and said["kinds"] == ["image"]
+    assert said["valueType"]["type"] == "number"
+    low, high = said["valueType"]["min"], said["valueType"]["max"]
+    assert (low, high) == gen.LORA_WEIGHTS
+    _class(options={"loras": {"a": low, "org/b": high, "./c": 0, "d": 0.75}})
+    _class(options={"loras": {}})
+    for weight in (low - 0.01, high + 0.01, float("nan"), float("inf"), True, "1", None):
+        with pytest.raises(TypeError, match=r"options\['loras'\]\['a'\] must be a number from"):
+            _class(options={"loras": {"a": weight}})
+    for name in ("", " a", "a ", 3):
+        with pytest.raises(TypeError, match="is not the name of a LoRA"):
+            _class(options={"loras": {name: 1}})
+    for value in (["a"], "a", 1.0):
+        with pytest.raises(TypeError, match="option 'loras' must be a dict"):
+            _class(options={"loras": value})
+    with pytest.raises(TypeError, match="is for image agents, and this one makes videos"):
+        _class(ext=".gif", options={"loras": {"a": 1}})
+
+
 def test_an_option_for_video_only_is_said_so() -> None:
     video_only = sorted(k for k, said in LOCAL["options"].items() if said["kinds"] == ["video"])
     assert video_only == ["fps", "frames"]
-    with pytest.raises(TypeError, match="is for a video agent"):
+    with pytest.raises(TypeError, match="is for video agents, and this one makes images"):
         _class(options={"frames": 8})
 
 

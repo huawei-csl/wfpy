@@ -33,21 +33,28 @@ the numbers were not finite: Karras sigmas over flow sigmas, which a real
 multistep scheduler turns into numbers that are not finite, or a prompt
 that holds ``WFPY_STUB_NONFINITE``, which stands for a model overflowing in
 float16 on some inputs.
+
+SDXL's pipelines take a LoRA as the real ones do (``diffusers.loaders``): an
+adapter goes into the UNet, which ``from_pipe`` shares, and a call records
+the adapters it ran with, which move its picture's green by their weights.
+The hub's downloads and the fetch of a file are the stand-in of
+huggingface_hub's, which a download of a pipeline is built on here too.
 """
 
 from __future__ import annotations
 
 import builtins
-import hashlib
 import json
 import os
-import secrets
 import time
 from typing import Any
 
 import _wfpy_stub as stub
 import torch
+from huggingface_hub import _fetch, _read, _repo
 from PIL import Image
+
+from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
 
 __version__ = "0.43.0+stub"
 
@@ -57,24 +64,6 @@ _WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".msgpack")
 
 
 # ── The hub and its cache ────────────────────────────────────────────────
-
-
-def _cache() -> str:
-    from huggingface_hub import constants
-
-    return constants.HF_HUB_CACHE
-
-
-def _repo(model: str) -> str:
-    return os.path.join(_cache(), "models--" + model.replace("/", "--"))
-
-
-def _read(path: str) -> str | None:
-    try:
-        with builtins.open(path, encoding="utf-8") as fp:
-            return fp.read().strip()
-    except OSError:
-        return None
 
 
 def _variant(name: str) -> str | None:
@@ -173,34 +162,6 @@ def _download(
     return os.path.join(repo, "snapshots", commit)
 
 
-def _fetch(repo: str, data: bytes, target: str, seconds: float) -> None:
-    """One file, as huggingface_hub 2.8 fetches it: into a partial file of a
-    name of its own, removed if the download raises and left if its process
-    is killed; renamed to the repository's blob once whole; moved to the
-    cache's shared store, the blob made a link to it; and linked from the
-    snapshot."""
-    digest = hashlib.sha256(data).hexdigest()
-    blob = os.path.join(repo, "blobs", digest[:20])
-    partial = f"{blob}.{secrets.token_hex(4)}.incomplete"
-    try:
-        with builtins.open(partial, "wb") as out:
-            pieces = 10
-            for index in range(pieces):
-                out.write(data[index * len(data) // pieces : (index + 1) * len(data) // pieces])
-                out.flush()
-                time.sleep(seconds / pieces)
-        os.replace(partial, blob)
-    finally:
-        if os.path.exists(partial):
-            os.unlink(partial)
-    store = os.path.join(_cache(), "blobs", digest[:2], digest)
-    os.makedirs(os.path.dirname(store), exist_ok=True)
-    os.replace(blob, store)
-    os.symlink(os.path.relpath(store, os.path.dirname(blob)), blob)
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    os.symlink(os.path.relpath(blob, os.path.dirname(target)), target)
-
-
 def _cached(model: str, revision: str | None, variant: str | None) -> str:
     repo = _repo(model)
     commit = (
@@ -271,9 +232,27 @@ class _UNetConfig:
         self.time_cond_proj_dim = int(dim) if dim else None
 
 
+class _LoraLayer:
+    """A layer peft has made a LoRA layer of: ``lora_A`` holds a matrix for
+    each adapter whose file has weights for it."""
+
+    def __init__(self) -> None:
+        self.lora_A: dict[str, Any] = {}
+
+
 class UNet2DConditionModel:
     def __init__(self) -> None:
         self.config = _UNetConfig()
+        # Its layers a LoRA has weights for, by kohya's names: as many as
+        # WFPY_STUB_UNET_LAYERS says (64), the stand-in LoRAs' first ones.
+        count = int(stub.number("UNET_LAYERS", 64))
+        self.layers = {
+            f"down_blocks_1_attentions_0_proj_{index}": _LoraLayer() for index in range(count)
+        }
+
+    def named_modules(self) -> Any:
+        yield "", self
+        yield from self.layers.items()
 
 
 # ── Schedulers ───────────────────────────────────────────────────────────
@@ -408,6 +387,14 @@ class FlowMatchEulerDiscreteScheduler(SchedulerMixin, ConfigMixin):
 
     _compatibles: list[str] = []
     _defaults = {"num_train_timesteps": 1000, "shift": 1.0}
+
+
+class EDMEulerScheduler(SchedulerMixin, ConfigMixin):
+    """Playground v2.5's, an SDXL pipeline: it lists no other scheduler,
+    and is not of flow matching."""
+
+    _compatibles: list[str] = []
+    _defaults = {"sigma_data": 0.5, "num_train_timesteps": 1000, "prediction_type": "epsilon"}
 
 
 class LCMScheduler(SchedulerMixin, ConfigMixin):
@@ -550,6 +537,7 @@ class DiffusionPipeline:
             mask=[*mask.size, mask.mode] if mask is not None else None,
             output_type=call.get("output_type"),
             callback=call.get("callback_on_step_end") is not None,
+            loras=_lora_weights(self) if hasattr(self, "load_lora_weights") else {},
         )
         stub.noise("call")
         if len(generators) != count:
@@ -619,7 +607,11 @@ class DiffusionPipeline:
         overflow = stub.setting("NONFINITE")
         if broken or (overflow and overflow in str(self._prompt)):
             return Image.new("RGB", (width, height), (0, 0, 0))
-        image = Image.new("RGB", (width, height), ((generator.seed or 0) % 256, 128, 64))
+        # The adapters on move the green, by their weights: at a weight of 0
+        # a picture is the one without them.
+        moved = round(16 * sum(_lora_weights(self).values())) if hasattr(self, "unet") else 0
+        green = max(0, min(255, 128 + moved))
+        image = Image.new("RGB", (width, height), ((generator.seed or 0) % 256, green, 64))
         image.spread = 40
         return image
 
@@ -659,7 +651,7 @@ class DiffusionPipeline:
         stub.record("pipe.decoded", pipeline=type(self).__name__)
 
 
-class StableDiffusionXLPipeline(DiffusionPipeline):
+class StableDiffusionXLPipeline(StableDiffusionXLLoraLoaderMixin, DiffusionPipeline):
     @property
     def num_timesteps(self) -> int | None:
         return self._num_timesteps
@@ -692,7 +684,7 @@ class StableDiffusionXLPipeline(DiffusionPipeline):
         return self._run(locals())
 
 
-class StableDiffusionXLImg2ImgPipeline(DiffusionPipeline):
+class StableDiffusionXLImg2ImgPipeline(StableDiffusionXLLoraLoaderMixin, DiffusionPipeline):
     @property
     def num_timesteps(self) -> int | None:
         return self._num_timesteps
@@ -725,7 +717,7 @@ class StableDiffusionXLImg2ImgPipeline(DiffusionPipeline):
         return self._run(locals())
 
 
-class StableDiffusionXLInpaintPipeline(DiffusionPipeline):
+class StableDiffusionXLInpaintPipeline(StableDiffusionXLLoraLoaderMixin, DiffusionPipeline):
     @property
     def num_timesteps(self) -> int | None:
         return self._num_timesteps

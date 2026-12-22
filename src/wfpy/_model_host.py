@@ -100,6 +100,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -131,6 +132,7 @@ ERROR_CODES = (
     "cancelled",
     "released",
     "blank-output",
+    "lora-mismatch",
     "failed",
 )
 
@@ -184,13 +186,17 @@ _MIB = 1024 * 1024
 class HostError(Exception):
     """A failure with one of ``ERROR_CODES``, said to wfpy as it is. One that
     a model's pipeline raised is ``untrusted``: the host releases the model
-    before it answers (``Host._release_untrusted``)."""
+    before it answers (``Host._release_untrusted``). ``lora`` names the LoRA
+    an error is of, which the reply's error carries."""
 
-    def __init__(self, code: str, message: str, *, untrusted: bool = False) -> None:
+    def __init__(
+        self, code: str, message: str, *, untrusted: bool = False, lora: str | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.untrusted = untrusted
+        self.lora = lora
 
 
 class Cancelled(Exception):
@@ -270,6 +276,16 @@ class Engine:
         ``request["download"]``: ``cached``, ``path``, ``files``, ``bytes``."""
         raise NotImplementedError
 
+    def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
+        """Whether a LoRA of a load's ``loras`` is not where the generation
+        will read it: a load of a model that is loaded then fetches it."""
+        return False
+
+    def fetch_loras(self, request: dict[str, Any], job: Job) -> None:
+        """Make sure the file of each LoRA of a load's ``loras`` is there,
+        downloaded where the LoRA's ``download`` allows it."""
+        return None
+
     def generate(
         self,
         model: Any,
@@ -308,6 +324,11 @@ class FakeEngine(Engine):
     time after the last step, which a cancel does not end, as a pipeline's
     decode), ``release_ms``, ``fail`` with ``fail_at``, ``crash_at_step``,
     ``ignore_cancel``, ``stdout_noise``.
+
+    It ignores ``loras``, as it ignores ``sampler`` and ``guidance``: it has
+    no weights to put an adapter into, and wfpy has resolved the LoRAs'
+    names before the request (``_generation_runtime.resolve_loras``), so a
+    name of no table fails a firing on it as on a real model.
     """
 
     name = "fake"
@@ -683,6 +704,10 @@ class DiffusersModel:
         #: what was allocated before it (CUDA only); None before the first.
         self.call_mb: int | None = None
         self.notes = notes
+        #: The LoRAs loaded into it, by adapter name (``_adapter_name``): the
+        #: table's name, the file and its memory. They stay, turned off,
+        #: between the calls that run with them; they go with the model.
+        self.adapters: dict[str, dict[str, Any]] = {}
 
     def pipeline(self, diffusers: Any, form: str) -> Any:
         """The pipeline of ``form``, made from the loaded one at its first
@@ -879,14 +904,17 @@ class DiffusersEngine(Engine):
         point leaves whole files and pieces, never a file that reads as whole:
         the cache check (``_cached``) then finds the model incomplete."""
         host = job.host
-        label = _model_label(request)
+        lora = request.get("kind") == "lora"
+        label = _lora_label(request) if lora else _model_label(request)
         offline = os.environ.get("HF_HUB_OFFLINE", "")
         if offline.strip().lower() in ("1", "on", "yes", "true"):
+            what = "LoRA" if lora else "model"
             raise HostError(
                 "download-failed",
                 f"HF_HUB_OFFLINE={offline} in the environment of host '{host.name}' forbids the "
-                f"download of {label}: remove it from the host's environment, or copy the "
-                "model's folder of the Hugging Face cache from a machine that has it",
+                f"download of the {what} {label}: remove it from the host's environment, or "
+                f"copy the {what}'s folder of the Hugging Face cache from a machine that has it",
+                lora=_lora_name(request) if lora else None,
             )
         token_env = request.get("tokenEnv")
         if token_env and not os.environ.get(str(token_env)):
@@ -898,6 +926,8 @@ class DiffusersEngine(Engine):
         cache = _hub_cache()
         blobs = os.path.join(_repo_folder(cache, str(request.get("model"))), "blobs")
         before = _blob_bytes(blobs)
+        # A LoRA's events name it: the run says which download it is.
+        of = {"lora": _lora_name(request)} if request.get("kind") == "lora" else {}
         job.send(
             "downloading",
             model=request.get("model"),
@@ -905,6 +935,7 @@ class DiffusersEngine(Engine):
             cache=cache,
             bytes=0,
             seconds=0,
+            **of,
         )
         if job.cancel.cancelled.is_set():
             raise Cancelled()
@@ -922,7 +953,7 @@ class DiffusersEngine(Engine):
         out = b""
         try:
             assert proc.stdin is not None and proc.stdout is not None
-            fields = ("model", "revision", "variant", "tokenEnv")
+            fields = ("model", "revision", "variant", "tokenEnv", "kind", "weightName")
             try:
                 proc.stdin.write(json.dumps({k: request.get(k) for k in fields}).encode("utf-8"))
                 proc.stdin.close()
@@ -937,6 +968,7 @@ class DiffusersEngine(Engine):
                         "downloading",
                         bytes=max(0, _blob_bytes(blobs) - before),
                         seconds=round(time.monotonic() - started, 1),
+                        **of,
                     )
                     next_report += DOWNLOAD_REPORT_S
             out = proc.stdout.read()
@@ -954,16 +986,94 @@ class DiffusersEngine(Engine):
                     answer.get("message")
                     or f"the download process ended with status {proc.returncode} and no answer"
                 ),
+                lora=of.get("lora"),
             )
         job.send(
             "downloaded",
             bytes=max(0, _blob_bytes(blobs) - before),
             seconds=round(time.monotonic() - started, 1),
             path=answer.get("path"),
+            **of,
         )
+
+    # LoRAs: their files ----------------------------------------------------
+
+    def _lora_file(self, lora: dict[str, Any]) -> tuple[str | None, str]:
+        """The safetensors file of a LoRA, or None and why it is not there: a
+        file or a folder ``model`` names, or the file in the Hugging Face
+        cache, the one ``weightName`` names or else the only one at the
+        top of the repository. Nothing is downloaded (``local_files_only``)."""
+        model = str(lora.get("model") or "")
+        weight = lora.get("weightName") or None
+        label = _lora_label(lora)
+        if os.path.isabs(model):
+            if os.path.isfile(model):
+                if not model.endswith(".safetensors"):
+                    raise HostError(
+                        "unsafe-model",
+                        f"{label}: {model} is not a .safetensors file, and wfpy reads no other "
+                        "kind of weights",
+                        lora=_lora_name(lora),
+                    )
+                return model, ""
+            if not os.path.isdir(model):
+                raise HostError(
+                    "failed",
+                    f"{label}: the folder or file {model} does not exist on this host",
+                    lora=_lora_name(lora),
+                )
+            return _lora_in(model, weight, lora), ""
+        hub = importlib.import_module("huggingface_hub")
+        revision = lora.get("revision") or None
+        try:
+            if weight:
+                path = hub.hf_hub_download(
+                    model, str(weight), revision=revision, local_files_only=True, token=False
+                )
+                return str(path), ""
+            # The patterns of the download: the hub's look into its cache
+            # checks the files of the repository's listing they leave.
+            folder = hub.snapshot_download(
+                model, revision=revision, local_files_only=True, token=False, **_LORA_PATTERNS
+            )
+        except Exception as exc:  # noqa: BLE001 - not in the cache: said by the caller
+            return None, _not_cached_why(exc, model, revision)
+        if not _top_safetensors(str(folder)):
+            return None, "the copy in the cache holds no .safetensors file at its top"
+        return _lora_in(str(folder), None, lora), ""
+
+    def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
+        self._modules(host)
+        return any(self._lora_file(lora)[0] is None for lora in request.get("loras") or [])
+
+    def fetch_loras(self, request: dict[str, Any], job: Job) -> None:
+        self._modules(job.host)
+        for lora in request.get("loras") or []:
+            path, why = self._lora_file(lora)
+            if path is not None:
+                continue
+            name, label = _lora_name(lora), _lora_label(lora)
+            if not lora.get("download"):
+                raise HostError(
+                    "not-cached",
+                    f"LoRA '{name}' ({label}) is not in the Hugging Face cache of host "
+                    f"'{job.host.name}' ({_hub_cache()}){_because(why)}",
+                    lora=name,
+                )
+            self._download({**lora, "kind": "lora"}, job)
+            path, why = self._lora_file(lora)
+            if path is None:
+                raise HostError(
+                    "download-failed",
+                    f"LoRA '{name}' ({label}) was downloaded, and the cache of host "
+                    f"'{job.host.name}' still lacks it{_because(why)}",
+                    lora=name,
+                )
 
     def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
         self._modules(job.host)
+        if request.get("kind") == "lora":
+            return self._pull_lora(request, job)
         if os.path.isabs(str(request.get("model") or "")):
             raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
         label = _model_label(request)
@@ -988,6 +1098,33 @@ class DiffusersEngine(Engine):
             "path": folder,
             "files": files,
             "bytes": size,
+            "downloaded": downloaded,
+            "cache": _hub_cache(),
+        }
+
+    def _pull_lora(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
+        if os.path.isabs(str(request.get("model") or "")):
+            raise HostError("bad-request", "a LoRA's folder or file is read where it is")
+        path, why = self._lora_file(request)
+        downloaded = False
+        if path is None and request.get("download"):
+            self._download({**request, "kind": "lora"}, job)
+            path, why = self._lora_file(request)
+            if path is None:
+                raise HostError(
+                    "download-failed",
+                    f"LoRA {_lora_label(request)} was downloaded, and the cache of host "
+                    f"'{job.host.name}' still lacks it{_because(why)}",
+                    lora=_lora_name(request),
+                )
+            downloaded = True
+        if path is None:
+            return {"cached": False, "reason": why, "cache": _hub_cache()}
+        return {
+            "cached": True,
+            "path": path,
+            "files": 1,
+            "bytes": os.path.getsize(path),
             "downloaded": downloaded,
             "cache": _hub_cache(),
         }
@@ -1121,6 +1258,13 @@ class DiffusersEngine(Engine):
         _check_size(pipe, options)
         _check_strength(pipe, call, options)
         sampler = _sampler(self._diffusers, pipe, options)
+        # The LoRAs: each loaded into the model at its first call, kept,
+        # turned on for this call at its weight, and off again after it.
+        loras = list(request.get("loras") or [])
+        files = [self._lora_path(model, lora) for lora in loras]
+        _refuse_a_file_named_twice(loras, files)
+        attached = [self._attach(model, pipe, lora, path) for lora, path in zip(loras, files)]
+        made = [info for _, info in attached if info is not None]
         stepped = [False]
 
         def step_end(pipeline: Any, step: int, timestep: Any, tensors: dict[str, Any]) -> Any:
@@ -1143,6 +1287,10 @@ class DiffusersEngine(Engine):
         # The sampler is this call's: the model's own scheduler is back after
         # it, whether it ends, is cancelled or raises.
         own = pipe.scheduler if sampler is not None else None
+        if attached:
+            # On just before the call, whose finally turns them off; a
+            # failure to turn them on turns them off itself.
+            _turn_on(pipe, [adapter for adapter, _ in attached], loras)
         try:
             if sampler is not None:
                 pipe.scheduler = sampler
@@ -1176,6 +1324,10 @@ class DiffusersEngine(Engine):
         finally:
             if sampler is not None:
                 pipe.scheduler = own
+            if attached:
+                # Off again, whether the call ended, was cancelled or raised:
+                # the next call on the model, of any form, runs without them.
+                _turn_off(pipe)
         if failed is not None:
             # Raised once the handler has ended, so that the error, whose
             # traceback holds the call's frames and the tensors in them, is
@@ -1186,25 +1338,32 @@ class DiffusersEngine(Engine):
             added = max(0, int(torch.cuda.max_memory_allocated(model.device)) - before) // _MIB
             model.call_mb = max(model.call_mb or 0, added)
             past = _past_the_budget(model.host, torch, model.device)
-        made = list(getattr(result, "images", None) or [])
-        if len(made) != len(outputs):
+        pictures = list(getattr(result, "images", None) or [])
+        if len(pictures) != len(outputs):
             raise HostError(
                 "failed",
-                f"{type(pipe).__name__} made {len(made)} images for {len(outputs)} outputs",
+                f"{type(pipe).__name__} made {len(pictures)} images for {len(outputs)} outputs",
             )
-        for output, image in zip(outputs, made):
+        for output, image in zip(outputs, pictures):
             _check_not_blank(image, output, options, model, name)
         steps = getattr(pipe, "num_timesteps", None) or call.get("num_inference_steps")
         png = importlib.import_module("PIL.PngImagePlugin")
         written = [
             _save_image(png, image, output, request, options, model.label, form, steps)
-            for output, image in zip(outputs, made)
+            for output, image in zip(outputs, pictures)
         ]
         reply: dict[str, Any] = {
             "outputs": written,
             "steps": steps,
             "pipeline": name,
         }
+        if loras:
+            reply["loras"] = [
+                {"name": _lora_name(lora), "weight": float(lora.get("weight", 1.0))}
+                for lora in loras
+            ]
+        if made:
+            reply["adaptersLoaded"] = made
         if cuda:
             # This generation's: the model's weights on the device, and what
             # the generation added to them.
@@ -1217,7 +1376,7 @@ class DiffusersEngine(Engine):
             # later generation's peak would start from it: given back now,
             # with the outputs written, a later generation is said only if
             # its own peak goes past the budget.
-            del result, made
+            del result, pictures
             _free_memory(torch, model.device)
             after = int(torch.cuda.memory_reserved(model.device)) // _MIB
             past["heldAfterMb"] = after
@@ -1230,7 +1389,156 @@ class DiffusersEngine(Engine):
 
     def release(self, model: Any) -> None:
         model.pipelines.clear()
+        model.adapters.clear()
         _free_memory(self._torch, model.device)
+
+    def _lora_path(self, model: DiffusersModel, lora: dict[str, Any]) -> str:
+        """The file of a call's LoRA, checked before any is loaded."""
+        name, label = _lora_name(lora), _lora_label(lora)
+        weight = lora.get("weight", 1.0)
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise HostError("bad-request", f"LoRA '{name}': a weight is a number, not {weight!r}")
+        path, why = self._lora_file(lora)
+        if path is None:
+            # Fetched by the load, and gone since.
+            raise HostError(
+                "not-cached",
+                f"LoRA '{name}' ({label}) is not in the Hugging Face cache of host "
+                f"'{model.host.name}' ({_hub_cache()}){_because(why)}",
+                lora=name,
+            )
+        return path
+
+    def _attach(
+        self, model: DiffusersModel, pipe: Any, lora: dict[str, Any], path: str
+    ) -> tuple[str, dict[str, Any] | None]:
+        """The adapter name of a LoRA in ``model``, loaded first if it is not
+        (under the model's lock: the generation holds it), and what its load
+        took, or None when it was loaded already. The adapter goes into the
+        modules the model's pipelines share (``from_pipe``), so one load
+        serves every form. A LoRA that does not fit the model, whole, is
+        refused (``lora-mismatch``), the model kept without it."""
+        torch = self._torch
+        started = time.monotonic()
+        name, label = _lora_name(lora), _lora_label(lora)
+        adapter = _adapter_name(path)
+        if adapter in model.adapters:
+            return adapter, None
+        if not callable(getattr(pipe, "load_lora_weights", None)):
+            raise HostError(
+                "unsupported-pipeline",
+                f"{type(pipe).__name__} takes no LoRA: diffusers has no LoRA loader for it; "
+                "remove options['loras']",
+                lora=name,
+            )
+        if importlib.util.find_spec("peft") is None:
+            raise HostError(
+                "engine-missing",
+                f"host '{model.host.name}' ({sys.executable}): diffusers loads a LoRA through "
+                "peft, which is not installed for this interpreter: install peft (wfpy is "
+                "tested with peft 0.22) in it, or remove options['loras']",
+            )
+        mb = _tensor_bytes(path, _DTYPE_BYTES.get(model.dtype, 4)) // _MIB
+        cuda = model.device.startswith("cuda")
+        table = _name_of(model)
+        if model.offload == "none" and cuda:
+            _check_memory(
+                model.host,
+                torch,
+                model.device,
+                table,
+                mb,
+                what=f"loading LoRA '{name}' into '{table}'",
+                advice="Remove the LoRA from options['loras'], or give the host more memory.",
+            )
+        said = _LibraryWarnings()
+        failed: HostError | None = None
+        try:
+            with said:
+                pipe.load_lora_weights(
+                    os.path.dirname(path),
+                    weight_name=os.path.basename(path),
+                    adapter_name=adapter,
+                    use_safetensors=True,
+                    local_files_only=True,
+                )
+        except _oom_types(torch) as exc:
+            failed = HostError(
+                "out-of-memory",
+                _oom_message(model.host, model.device, "loading a LoRA into", table, exc, model),
+                untrusted=True,
+                lora=name,
+            )
+        except Exception as exc:  # noqa: BLE001 - the library's refusal of the file
+            traceback.print_exc()
+            if type(exc).__name__ == "NoMatchingPeftModuleError":
+                # Its message lists every layer of the file.
+                why = (
+                    f"none of the {_lora_layers(path) or 'named'} layers it has weights for is "
+                    "in the model (peft's NoMatchingPeftModuleError), so it is a LoRA of "
+                    "another kind of model"
+                )
+            else:
+                why = f"diffusers refused it with {type(exc).__name__}: {_refusal(exc)}"
+            failed = HostError(
+                "lora-mismatch",
+                f"LoRA '{name}' ({label}) does not fit model '{table}' "
+                f"({type(pipe).__name__}): {why}",
+                lora=name,
+            )
+        if failed is None and _holds(pipe, adapter):
+            # Every layer the file has weights for must have taken them:
+            # diffusers loads the layers whose names the model has, and only
+            # warns of the others (a LoRA of another model of the family).
+            layers = _lora_layers(path)
+            placed = _layers_holding(pipe, adapter)
+            if placed < layers or said.unplaced or said.unfilled:
+                failed = HostError(
+                    "lora-mismatch",
+                    f"LoRA '{name}' ({label}) does not fit model '{table}' "
+                    f"({type(pipe).__name__}) whole: {_placed(placed, layers, said)}, so it "
+                    "would act in part; it is a LoRA of another model",
+                    lora=name,
+                )
+        elif failed is None:
+            failed = HostError(
+                "lora-mismatch",
+                f"LoRA '{name}' ({label}) does not fit model '{table}' "
+                f"({type(pipe).__name__}): no layer of the model takes a weight of it"
+                + (
+                    f" (diffusers found no key of its {' or '.join(said.parts)})"
+                    if said.parts
+                    else ""
+                )
+                + ", so it is a LoRA of another kind of model",
+                lora=name,
+            )
+        if failed is not None:
+            # diffusers takes out what it put in of an adapter it could not
+            # load; what another of the model's parts took is taken out here.
+            # The model is kept, as it was, unless that fails too.
+            try:
+                if _holds(pipe, adapter):
+                    pipe.delete_adapters([adapter])
+                if model.adapters:
+                    # The ones loaded before stay off, whatever the load and
+                    # its undoing set.
+                    pipe.disable_lora()
+            except Exception:  # noqa: BLE001 - said by the error raised
+                traceback.print_exc()
+                failed.untrusted = True
+            if not failed.untrusted:
+                failed.message = (
+                    failed.message.rstrip(".") + ". The model is kept, without the LoRA"
+                )
+            raise failed
+        _turn_off(pipe)
+        model.adapters[adapter] = {"name": name, "path": path, "mb": mb}
+        model.weights_mb += mb
+        if model.offload == "none":
+            model.device_weights_mb += mb
+        load_ms = int((time.monotonic() - started) * 1000)
+        return adapter, {"name": name, "loadMs": max(1, load_ms), "weightsMb": mb}
 
     def memory_now(self, model: Any) -> str:
         torch = self._torch
@@ -1342,6 +1650,95 @@ def _download_failure(exc: BaseException) -> tuple[str, str]:
 def _model_label(request: dict[str, Any]) -> str:
     revision = str(request.get("revision") or "")
     return str(request.get("model") or "") + (f" at {revision[:7]}" if revision else "")
+
+
+#: The files of a LoRA's repository a download fetches when its table names
+#: no ``weight_name``: the .safetensors files at its top, which the engine
+#: chooses among (``_lora_in``).
+_LORA_PATTERNS: dict[str, Any] = {"allow_patterns": ["*.safetensors"], "ignore_patterns": ["*/*"]}
+
+
+def _lora_name(lora: dict[str, Any]) -> str:
+    return str(lora.get("name") or lora.get("model") or "")
+
+
+def _lora_label(lora: dict[str, Any]) -> str:
+    """A LoRA as a message names it: its repository or folder, its revision,
+    and its file when the table names one."""
+    label = _model_label(lora)
+    weight = lora.get("weightName")
+    return f"{label}, {weight}" if weight else label
+
+
+def _not_cached_why(exc: BaseException, model: str, revision: Any) -> str:
+    """What a message adds to "not in the cache" for a LoRA the hub's look
+    into its cache did not find: nothing when the cache has no copy of its
+    repository (the hub's own words say only that it looked offline), the
+    revisions the cache holds when it has another, and the hub's error
+    when the look failed for another reason (a name the hub refuses)."""
+    if not isinstance(exc, FileNotFoundError):
+        return f"{type(exc).__name__}: {_first_line(exc)}"
+    try:
+        snapshots = sorted(os.listdir(os.path.join(_repo_folder(_hub_cache(), model), "snapshots")))
+    except OSError:
+        return ""
+    if not snapshots:
+        return ""
+    held = ", ".join(name[:7] for name in snapshots)
+    wanted = str(revision)[:7] if revision else "main"
+    return (
+        f"it holds revision {held} of {model}, not {wanted}: name the revision it holds in "
+        "the LoRA's table, or pull this one"
+    )
+
+
+def _because(why: str) -> str:
+    return f": {why}" if why else ""
+
+
+def _top_safetensors(folder: str) -> list[str]:
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    return [
+        n for n in names if n.endswith(".safetensors") and os.path.isfile(os.path.join(folder, n))
+    ]
+
+
+def _lora_in(folder: str, weight: Any, lora: dict[str, Any]) -> str:
+    """The LoRA's file in ``folder``: ``weight``, or the only .safetensors
+    file at its top; refused when there is none or several to choose among."""
+    name, label = _lora_name(lora), _lora_label(lora)
+    if weight:
+        path = os.path.join(folder, str(weight))
+        if not os.path.isfile(path):
+            raise HostError("failed", f"{label}: {folder} has no file {weight}", lora=name)
+        return path
+    safe = _top_safetensors(folder)
+    if len(safe) == 1:
+        return os.path.join(folder, safe[0])
+    if safe:
+        raise HostError(
+            "bad-options",
+            f"{label}: {folder} holds {len(safe)} .safetensors files at its top "
+            f"({', '.join(safe)}): name the LoRA's with weight_name in its [loras.{name}] table",
+            lora=name,
+        )
+    others = [n for n in sorted(os.listdir(folder)) if n.endswith(_WEIGHT_EXTS)]
+    if others:
+        raise HostError(
+            "unsafe-model",
+            f"{label}: {folder} holds weights in {', '.join(others)} and no .safetensors file, "
+            "and wfpy reads no other kind",
+            lora=name,
+        )
+    raise HostError(
+        "failed",
+        f"{label}: {folder} holds no .safetensors file at its top: name the LoRA's file with "
+        f"weight_name in its [loras.{name}] table",
+        lora=name,
+    )
 
 
 def _name_of(model: DiffusersModel) -> str:
@@ -1594,20 +1991,43 @@ def _weights_mb(folder: str, components: list[str], variant: str | None, itemsiz
     return int(round(total / _MIB))
 
 
+def _safetensors_header(path: str) -> dict[str, Any]:
+    """A safetensors file's header, its ``__metadata__`` left out."""
+    with open(path, "rb") as fp:
+        (length,) = struct.unpack("<Q", fp.read(8))
+        if length > _HEADER_LIMIT:
+            raise ValueError(f"a header of {length} bytes")
+        header = json.loads(fp.read(length))
+    if not isinstance(header, dict):
+        raise ValueError("a header that is not a JSON object")
+    header.pop("__metadata__", None)
+    return header
+
+
+#: The ends of the key of a LoRA's down matrix, one for each layer it has
+#: weights for, in the forms diffusers reads: kohya's, diffusers' older one
+#: and peft's.
+_DOWN_KEYS = (".lora_down.weight", ".lora.down.weight", ".lora_A.weight")
+
+
+def _lora_layers(path: str) -> int:
+    """How many layers a LoRA file has weights for: its down matrices. 0
+    for a file of another form (LoKr, LoHa), which only diffusers' warnings
+    then speak for."""
+    try:
+        return sum(1 for key in _safetensors_header(path) if key.endswith(_DOWN_KEYS))
+    except (OSError, ValueError, struct.error):
+        return 0
+
+
 def _tensor_bytes(path: str, itemsize: int) -> int:
     """The bytes of a safetensors file's tensors at ``itemsize`` bytes an
     element for the floating ones; the file's size where its header cannot
     be read."""
     try:
-        with open(path, "rb") as fp:
-            (length,) = struct.unpack("<Q", fp.read(8))
-            if length > _HEADER_LIMIT:
-                raise ValueError(f"a header of {length} bytes")
-            header = json.loads(fp.read(length))
+        header = _safetensors_header(path)
         total = 0
-        for key, tensor in header.items():
-            if key == "__metadata__":
-                continue
+        for tensor in header.values():
             start, end = tensor["data_offsets"]
             stored = _FLOAT_BYTES.get(tensor["dtype"])
             total += (end - start) * itemsize // stored if stored else end - start
@@ -1619,7 +2039,16 @@ def _tensor_bytes(path: str, itemsize: int) -> int:
             return 0
 
 
-def _check_memory(host: Host, torch: Any, device: str, name: str, weights_mb: int) -> None:
+def _check_memory(
+    host: Host,
+    torch: Any,
+    device: str,
+    name: str,
+    weights_mb: int,
+    *,
+    what: str = "",
+    advice: str = "",
+) -> None:
     """Refuse a load whose weights do not fit (``no-memory``). With the
     host's ``memory_mb``: in what is left of it once the loaded models'
     weights are counted, and the largest generations of them, one for each
@@ -1658,9 +2087,13 @@ def _check_memory(host: Host, torch: Any, device: str, name: str, weights_mb: in
     if weights_mb > left:
         raise HostError(
             "no-memory",
-            f"host '{host.name}' ({device}): loading '{name}' needs about {weights_mb:,} MB of "
-            f"weights, and {have}. Loaded: {_loaded_listing(loaded)}. Name another host for "
-            f"'{name}' in [models.{name}] host =, or give the host more memory.",
+            f"host '{host.name}' ({device}): {what or f'loading {name!r}'} needs about "
+            f"{weights_mb:,} MB of weights, and {have}. Loaded: {_loaded_listing(loaded)}. "
+            + (
+                advice
+                or f"Name another host for '{name}' in [models.{name}] host =, or give the host "
+                "more memory."
+            ),
         )
 
 
@@ -1983,6 +2416,201 @@ def _call_arguments(
     return call
 
 
+#: diffusers' warning of a model part a LoRA has no key of
+#: (``diffusers.loaders.peft``), held to the library by the drift check.
+_NO_KEYS = re.compile(r"No LoRA keys associated to (\w+) found with the prefix=")
+
+
+def _adapter_name(path: str) -> str:
+    """The name a LoRA's adapter has in a model: of its file, resolved, so
+    that two tables that name one file share one adapter, and a name that
+    peft takes (no dot)."""
+    digest = hashlib.sha1(os.path.realpath(path).encode("utf-8")).hexdigest()
+    return f"wfpy_{digest[:16]}"
+
+
+def _holds(pipe: Any, adapter: str) -> bool:
+    """Whether a part of the pipeline holds the adapter."""
+    listed = pipe.get_list_adapters() or {}
+    return any(adapter in names for names in listed.values())
+
+
+def _layers_holding(pipe: Any, adapter: str) -> int:
+    """How many layers of the pipeline's parts took weights of the adapter:
+    peft's LoRA layers, whose ``lora_A`` holds a matrix for each adapter."""
+    parts = getattr(pipe, "_lora_loadable_modules", None) or ()
+    count = 0
+    for part in parts:
+        named = getattr(getattr(pipe, part, None), "named_modules", None)
+        if not callable(named):
+            continue
+        for _, module in named():
+            held = getattr(module, "lora_A", None)
+            if held is not None and adapter in held:
+                count += 1
+    return count
+
+
+def _placed(placed: int, layers: int, said: _LibraryWarnings) -> str:
+    """How much of a LoRA a model took, in words: its layers that found a
+    layer of the model, and what diffusers said of the others."""
+    if layers:
+        text = f"{placed} of the {layers} layers it has weights for are in the model"
+    else:
+        text = f"{placed} layers of the model took weights of it"
+    if said.unplaced:
+        text += f", and diffusers found no place for the weights of {said.unplaced}"
+    if said.unfilled:
+        text += f", and {said.unfilled} layers it made had no weights in the file"
+    return text
+
+
+def _refuse_a_file_named_twice(loras: list[dict[str, Any]], files: list[str]) -> None:
+    """Refuse (``bad-options``) a call that names one LoRA file twice: its
+    adapter is one, and diffusers would give it the last weight twice."""
+    seen: dict[str, int] = {}
+    for index, path in enumerate(files):
+        real = os.path.realpath(path)
+        if real in seen:
+            first = seen[real]
+            one, two = loras[first], loras[index]
+            same = path if files[first] == path else f"{files[first]} and {path}"
+            raise HostError(
+                "bad-options",
+                f"options['loras'] names one LoRA file twice: '{_lora_name(one)}' "
+                f"({_lora_label(one)}) and '{_lora_name(two)}' ({_lora_label(two)}) are both "
+                f"{same}, one adapter in the model; name it once, with the weight wanted",
+                lora=_lora_name(two),
+            )
+        seen[real] = index
+
+
+def _refusal(exc: BaseException) -> str:
+    """The library's refusal of a LoRA: its first line, and the first that
+    names the sizes of a layer that does not fit (PyTorch's load of a state
+    dict lists one line for each)."""
+    lines = [line.strip() for line in str(exc).strip().splitlines() if line.strip()]
+    if not lines:
+        return type(exc).__name__
+    sizes = [line for line in lines[1:] if line.startswith("size mismatch")]
+    head = lines[0] if len(lines[0]) <= _REFUSAL_CHARS else lines[0][:_REFUSAL_CHARS] + " ..."
+    if not sizes:
+        return head
+    more = f" (and {len(sizes) - 1} more)" if len(sizes) > 1 else ""
+    return f"{head} {sizes[0]}{more}"
+
+
+#: The most of a line of the library's refusal a message quotes.
+_REFUSAL_CHARS = 400
+
+
+def _turn_on(pipe: Any, adapters: list[str], loras: list[dict[str, Any]]) -> None:
+    """The call's LoRAs on, each at its weight, and no other: under the
+    model's lock, before the call."""
+    weights = [float(lora.get("weight", 1.0)) for lora in loras]
+    try:
+        pipe.set_adapters(adapters, weights)
+        pipe.enable_lora()
+    except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
+        traceback.print_exc()
+        _turn_off(pipe)
+        raise HostError(
+            "failed",
+            f"{type(pipe).__name__} could not turn its LoRAs on: {type(exc).__name__}: {exc}",
+            untrusted=True,
+        ) from None
+
+
+def _turn_off(pipe: Any) -> None:
+    """Every LoRA of the model off: the state between its calls, in which a
+    call without LoRAs runs as on a model that never had one."""
+    try:
+        pipe.disable_lora()
+    except Exception as exc:  # noqa: BLE001 - a pipeline left with a LoRA on is not trusted
+        traceback.print_exc()
+        raise HostError(
+            "failed",
+            f"{type(pipe).__name__} could not turn its LoRAs off: {type(exc).__name__}: {exc}",
+            untrusted=True,
+        ) from None
+
+
+#: diffusers' warning of the weights of a LoRA it found no layer for, and
+#: of the layers it made that the file had no weights for
+#: (``diffusers.utils.peft_utils``), held to the library by the drift check.
+_UNEXPECTED = "Loading adapter weights from state_dict led to unexpected keys found in the model:"
+_MISSING = "Loading adapter weights from state_dict led to missing keys in the model:"
+
+
+def _layers_named(text: str) -> int:
+    """The layers a list of peft's keys (``<layer>.lora_A.weight, ...``)
+    names."""
+    layers = set()
+    for key in text.split(","):
+        key = key.strip().rstrip(". ")
+        for mark in (".lora_", ".lokr_"):
+            if mark in key:
+                layers.add(key.split(mark, 1)[0])
+                break
+    return len(layers)
+
+
+class _LibraryWarnings(logging.Handler):
+    """What diffusers warns of while it loads a LoRA: the model parts it
+    found no key of (``No LoRA keys associated to <class> found ...``), for
+    the message of one it loads into nothing, and the layers of the file it
+    found no place for, or made and found no weights for, for one it would
+    load in part. diffusers' own level is lowered to its warnings for the
+    load (``DIFFUSERS_VERBOSITY=error`` would hide them), and put back."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.parts: list[str] = []
+        self.unplaced = 0
+        self.unfilled = 0
+        self._thread = threading.get_ident()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.thread != self._thread:
+            return  # another load, into another model
+        text = record.getMessage()
+        found = _NO_KEYS.match(text)
+        if found and found.group(1) not in self.parts:
+            self.parts.append(found.group(1))
+        if text.startswith(_UNEXPECTED):
+            unexpected, _, missing = text[len(_UNEXPECTED) :].partition(_MISSING)
+            self.unplaced += _layers_named(unexpected)
+            self.unfilled += _layers_named(missing)
+        elif text.startswith(_MISSING):
+            self.unfilled += _layers_named(text[len(_MISSING) :])
+
+    def __enter__(self) -> _LibraryWarnings:
+        logger = logging.getLogger("diffusers")
+        with _WARNINGS_LOCK:
+            if not _WARNINGS_HELD:
+                _WARNINGS_HELD.append(logger.level)
+                if logger.getEffectiveLevel() > logging.WARNING:
+                    logger.setLevel(logging.WARNING)
+            else:
+                _WARNINGS_HELD.append(_WARNINGS_HELD[0])
+        logger.addHandler(self)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        logger = logging.getLogger("diffusers")
+        logger.removeHandler(self)
+        with _WARNINGS_LOCK:
+            level = _WARNINGS_HELD.pop()
+            if not _WARNINGS_HELD:
+                logger.setLevel(level)
+
+
+#: The level diffusers' logger had before the first load of a LoRA that is
+#: still running, one entry a load: the last to end puts it back.
+_WARNINGS_LOCK = threading.Lock()
+_WARNINGS_HELD: list[int] = []
+
+
 def _check_not_blank(
     image: Any, output: dict[str, Any], options: dict[str, Any], model: Any, pipeline: str
 ) -> None:
@@ -2042,6 +2670,13 @@ def _sampler(diffusers: Any, pipe: Any, options: dict[str, Any]) -> Any:
             "runs with its own scheduler; remove options['sampler']",
         )
     listed = {getattr(cls, "__name__", "") for cls in compatibles}
+    if _LCM_FROM in listed:
+        # LCM's scheduler lists no other, and none lists it; diffusers makes
+        # it from a discrete-time diffusion model's scheduler for an LCM
+        # LoRA (LCMScheduler.from_config(pipe.scheduler.config)), and it
+        # gives Vega and SDXL base a picture, a poor one at 4 steps without
+        # such a LoRA.
+        listed.add("LCMScheduler")
     if entry[0] not in listed:
         taken = [key for key, (cls, _) in SAMPLERS.items() if cls in listed]
         raise HostError(
@@ -2053,6 +2688,10 @@ def _sampler(diffusers: Any, pipe: Any, options: dict[str, Any]) -> Any:
     return getattr(diffusers, entry[0]).from_config(own.config, **entry[1])
 
 
+#: A scheduler that lists this one as compatible is of the discrete-time
+#: diffusion models (diffusers' KarrasDiffusionSchedulers), which take
+#: ``lcm`` too.
+_LCM_FROM = "EulerDiscreteScheduler"
 #: The schedulers of diffusers 0.43 that are flow matching by their class:
 #: ``FlowMatchEulerDiscreteScheduler``, ``FlowMatchHeunDiscreteScheduler``,
 #: ``FlowMatchLCMScheduler``, ``FlowMapEulerDiscreteScheduler``.
@@ -2129,6 +2768,11 @@ def _save_image(
                 for key in ("size", "guidance", "strength", "sampler", "extra")
                 if key in options
             },
+            **(
+                {"loras": [_lora_fact(lora) for lora in request["loras"]]}
+                if request.get("loras")
+                else {}
+            ),
             **(request.get("parameters") or {}),
         }
         info = png.PngInfo()
@@ -2138,6 +2782,16 @@ def _save_image(
         image.save(path)
     width, height = image.size
     return {"port": output.get("port"), "path": path, "width": width, "height": height, "frames": 1}
+
+
+def _lora_fact(lora: dict[str, Any]) -> dict[str, Any]:
+    """A LoRA as a PNG's parameters say it: its name, where it is from, its
+    weight."""
+    fact = {"name": _lora_name(lora), "model": lora.get("model"), "weight": lora.get("weight")}
+    for key in ("revision", "weightName"):
+        if lora.get(key):
+            fact[key] = lora[key]
+    return fact
 
 
 class _Download:
@@ -2313,9 +2967,26 @@ def _download_main(host: int) -> None:
         token_env = request.get("tokenEnv")
         # No token unless the table names the variable that holds one.
         token = os.environ.get(str(token_env)) if token_env else False
-        path = diffusers.DiffusionPipeline.download(
-            str(request.get("model")), **_hub_kwargs(request, token=token)
-        )
+        if request.get("kind") == "lora":
+            # A LoRA: its one file, or the .safetensors files at the top of
+            # its repository, which the engine chooses among.
+            hub = importlib.import_module("huggingface_hub")
+            revision = request.get("revision") or None
+            if request.get("weightName"):
+                path = hub.hf_hub_download(
+                    str(request.get("model")),
+                    str(request["weightName"]),
+                    revision=revision,
+                    token=token,
+                )
+            else:
+                path = hub.snapshot_download(
+                    str(request.get("model")), revision=revision, token=token, **_LORA_PATTERNS
+                )
+        else:
+            path = diffusers.DiffusionPipeline.download(
+                str(request.get("model")), **_hub_kwargs(request, token=token)
+            )
         answer: dict[str, Any] = {"ok": True, "path": str(path)}
     except BaseException as exc:  # noqa: BLE001 - said to the host, whatever it is
         traceback.print_exc()
@@ -2389,11 +3060,14 @@ class Host:
     def reply(self, rid: Any, **fields: Any) -> None:
         self.send({"id": rid, "ok": True, **fields})
 
-    def fail(self, rid: Any, code: str, message: str) -> None:
+    def fail(self, rid: Any, code: str, message: str, lora: str | None = None) -> None:
         if len(message) > MAX_ERROR_CHARS:
             half = MAX_ERROR_CHARS // 2
             message = message[:half] + " [cut] " + message[-half:]
-        self.send({"id": rid, "ok": False, "error": {"code": code, "message": message}})
+        error: dict[str, Any] = {"code": code, "message": message}
+        if lora is not None:
+            error["lora"] = lora
+        self.send({"id": rid, "ok": False, "error": error})
 
     # Reading ------------------------------------------------------------
 
@@ -2459,7 +3133,7 @@ class Host:
                 result = self.release(message)
             self.reply(rid, **result)
         except HostError as exc:
-            self.fail(rid, exc.code, exc.message)
+            self.fail(rid, exc.code, exc.message, exc.lora)
         except Cancelled:
             self.fail(rid, "cancelled", "the request was cancelled")
         except Exception as exc:  # noqa: BLE001 - the host answers, it does not die
@@ -2544,10 +3218,14 @@ class Host:
         engine = ENGINES.get(str(message.get("engine") or ""))
         if engine is None:
             raise HostError("bad-request", f"no engine {message.get('engine')!r}")
+        # A load of a model that is loaded answers at once, unless one of its
+        # LoRAs is not where the generation will read it (it may download).
+        loras = bool(message.get("loras"))
         with self._guard:
             loaded = self._loaded.get(key)
-            if loaded is not None:
-                return {"loadMs": 0, "engine": engine.name}
+        if loaded is not None and not (loras and engine.loras_missing(message, self)):
+            return {"loadMs": 0, "engine": engine.name}
+        with self._guard:
             lock = self._load_locks.setdefault(key, threading.Lock())
         # A cancel stops the load before its download or in it, and not in
         # the library's load, which offers no point at which to stop.
@@ -2563,21 +3241,26 @@ class Host:
             try:
                 with self._guard:
                     loaded = self._loaded.get(key)
-                if loaded is not None:
-                    return {"loadMs": 0, "engine": engine.name}
-                if request.cancelled.is_set():
-                    raise Cancelled()
-                started = time.monotonic()
-                model = engine.load(message, Job(self, request))
-                load_ms = int((time.monotonic() - started) * 1000)
-                name = str(message.get("name") or message.get("model") or key)
-                with self._guard:
-                    self._loaded[key] = Loaded(key, engine, model, load_ms, name)
-                    self._released.pop(key, None)
+                if loaded is None:
+                    if request.cancelled.is_set():
+                        raise Cancelled()
+                    started = time.monotonic()
+                    model = engine.load(message, Job(self, request))
+                    load_ms = int((time.monotonic() - started) * 1000)
+                    name = str(message.get("name") or message.get("model") or key)
+                    with self._guard:
+                        self._loaded[key] = Loaded(key, engine, model, load_ms, name)
+                        self._released.pop(key, None)
+                if loras:
+                    # The LoRAs' files, after the model's: the model stays
+                    # loaded when one of them is not there.
+                    engine.fetch_loras(message, Job(self, request))
             finally:
                 lock.release()
         finally:
             self._end(rid)
+        if loaded is not None:
+            return {"loadMs": 0, "engine": engine.name}
         reply: dict[str, Any] = {"loadMs": max(1, load_ms), "engine": engine.name}
         describe = getattr(engine, "describe", None)
         if describe is not None:
@@ -2697,7 +3380,12 @@ class Host:
                     failed.message += self._release_untrusted(loaded)
                     raise failed
                 result["waitMs"] = wait_ms
-                result["inferenceMs"] = int((time.monotonic() - running) * 1000)
+                # A LoRA's first load is its own time (``adaptersLoaded``), as
+                # a model's load is the load's: not the call's.
+                loading = sum(
+                    int(made.get("loadMs") or 0) for made in result.get("adaptersLoaded") or []
+                )
+                result["inferenceMs"] = max(0, int((time.monotonic() - running) * 1000) - loading)
                 return result
             finally:
                 loaded.holder = ""
