@@ -39,6 +39,13 @@ For local development, clone and install editable: `pip install -e ".[dev]"`.
 wfpy run my_workflow.py          # run a workflow
 ```
 
+From Python, `wfpy.run(workflow, inputs=...)` runs one and returns its
+outputs. A Ctrl-C stops a run once its firings in flight have ended, with a
+checkpoint to resume it from; a second stops it at once. `run()` then raises
+`wfpy.RunStopped`, a `KeyboardInterrupt` that names the run's directory, and
+`wfpy run` prints the command that resumes the run and ends by SIGINT, as
+Python itself does after a Ctrl-C.
+
 ## Dependencies
 
 wfpy needs Python 3.10 or newer. What `pip` installs beside it depends on the

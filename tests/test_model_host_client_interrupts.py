@@ -1,8 +1,10 @@
 """A Ctrl-C in a wait of the model host client leaves nothing held.
 
-The main thread waits on a model host: a firing in a ``loop()`` or ``if_()``
-body runs on the scheduler's thread, ``wfpy models pull`` on the main thread,
-and a run's end closes its hosts there. A ``KeyboardInterrupt`` is raised
+The main thread waits on a model host: ``wfpy models pull`` and ``wfpy
+models list --check`` run there, the closing of the hosts at the process's
+exit, and a firing of ``execute_plan`` called on the main thread without
+``run()`` (``run()`` itself runs the plan on a thread of its own, and a
+firing of a ``loop()`` or ``if_()`` body with it). A ``KeyboardInterrupt`` is raised
 between any two instructions of that thread. Raised inside
 ``threading.Condition.wait`` after it has given its lock up, it made the
 ``with`` around the wait release a lock it did not hold: ``RuntimeError:

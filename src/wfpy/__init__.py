@@ -49,6 +49,7 @@ from wfpy.core import (
 from wfpy.graph import connect, if_, loop
 
 # Execution
+from wfpy._stop_runtime import RunStopped
 from wfpy.runner import run
 
 __all__ = [
@@ -84,6 +85,7 @@ __all__ = [
     "loop",
     # Execution
     "run",
+    "RunStopped",
 ]
 
 

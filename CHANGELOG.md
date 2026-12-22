@@ -528,6 +528,63 @@ and Claude Code a turn as well.
     of such a table is refused.
 
 ### Changed
+- `run()` called on the main thread runs the plan on a thread of its own
+  (`wfpy-run`) and waits for it: a Ctrl-C is a request to stop, never an
+  exception raised inside the run. The first stops the run once the
+  firings in flight have ended: it cancels the run's `local` and
+  `http-media` generations, submits nothing more, stops a `loop()` or
+  `if_()` body between two of its firings, and says in one line which
+  firings it waits for; the run then writes its record, its trace and its
+  checkpoint as before, and `--resume-from` carries it on. A firing that
+  fails meanwhile is kept in the record as the stop's cause
+  (`error.cause`). The second stops it at once: the run's generations are
+  cancelled, the record and the trace are written as they stand (no
+  checkpoint; `--at-step` resumes it), and `run()` raises `RunStopped`,
+  which names the firings it left running. `run()` keeps its signature and
+  its return, raises `RunStopped` (a `KeyboardInterrupt`, exported as
+  `wfpy.RunStopped`) for a run a Ctrl-C stopped, with the outputs of a run
+  that had finished when the stop came, and gives any other exception of
+  the run as the very object raised. Called off the main thread, `run()`
+  runs as before.
+  - For the time `run()` waits, its own SIGINT handler takes the place of
+    any Python handler (a program's own, asyncio's) and the one that was
+    there is put back after; `SIG_IGN` and `SIG_DFL` are left as they are.
+    A program's own handler that does not raise no longer keeps its run
+    going while `run()` waits: the Ctrl-C stops the run.
+  - A stop at once signals no process from a program that calls `run()`:
+    its own children, another run's processes and the model hosts are left
+    as they are (a host ends with the last run of the process, or at the
+    end of `cancel_grace_s` when its generation ignores the cancel). Under
+    `wfpy run`, where the process is the run, the model hosts are killed
+    and, side by side with them, every other process wfpy started that is
+    still its descendant gets a SIGTERM, then a SIGKILL (found by parent,
+    in `/proc` on Linux and by `ps` elsewhere; with neither, one line says
+    that nothing was ended).
+  - A firing of a control body runs on the run's thread, not the main
+    thread: plain Python in an action there is no longer interrupted by the
+    first Ctrl-C (the run names it and waits for it; the second ends the
+    process), and a `ContextVar` it sets stays the run's.
+  - `wfpy run` interrupted prints two lines (a third where a firing fails
+    while the first stop waits for it), the second a command that resumes
+    the run as a shell runs it (its paths quoted, its `--workflow` kept),
+    without a traceback (with `--verbose`, the traceback too); during the
+    import of the workflow file, one line. It then ends by SIGINT, as
+    Python does after a Ctrl-C, so that a shell loop or a `make` that runs
+    it stops too (a shell shows status 130); on Windows it exits with 130.
+    `wfpy models pull` and `wfpy models list --check` interrupted end the
+    same way, after their line, where they exited with 130.
+  - A SIGTERM to `wfpy run` does as before.
+  - What remains: a Ctrl-C before `run()` has put its handler in place is
+    the previous handler's, raised before anything ran; after a stop at
+    once in a program that calls `run()`, the run's thread and the firings
+    it left end later, on their own; a second Ctrl-C while a run that has
+    finished copies a large output leaves it without a record (`--at-step`
+    at its last step recovers it); a process an action started to outlive
+    the run is ended by the second Ctrl-C under `wfpy run`; a pid reused
+    between the listing and the signal is caught by its parent and its
+    start time, to the second off Linux; `wfpy.cli.main()` called inside
+    another program and interrupted leaves its `sys.excepthook` (and, for
+    `run`, its SIGINT handler) in place, since it ends the process.
 - A `File` input that is not text reaches an agent by its path, and is no
   longer read into its payload. An image, audio, video, an archive or a PDF
   was read as text with replacement characters, and its first 200,000
@@ -701,6 +758,13 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A Ctrl-C during `wfpy run` no longer leaves a run that never ends, a
+  `RuntimeError: cannot release un-acquired lock` in place of the
+  interrupt, or a lock of a queue or of the process held: it was raised
+  on the main thread, which ran the scheduler and every firing of a control
+  body, at any of their instructions (in about one point in ten of the
+  scheduler's, by a test that raises it at each). The main thread now only
+  waits.
 - A partial file that a download opened as it was being stopped is
   removed, on Linux and on macOS. The host's stop of a download and wfpy's
   end of a host's group stop the process, wait until it is stopped, read

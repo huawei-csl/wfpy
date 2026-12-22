@@ -2656,8 +2656,11 @@ def test_ctrl_c_during_models_pull_stops_the_download(
             proc.wait(timeout=30)
         if host_pid is not None and _alive(host_pid):
             os.kill(host_pid, signal.SIGKILL)
-    assert proc.returncode == 130, err[-3000:]
+    # Ended as Python ends after an interrupt, by SIGINT: a shell loop of
+    # pulls stops there (a shell shows 130).
+    assert proc.returncode == -signal.SIGINT, err[-3000:]
     assert "interrupted: the download was stopped" in err
+    assert "Traceback" not in err, err[-3000:]
     if stopping == "second-ctrl-c":
         # The first Ctrl-C cancelled the download without a wait, and the
         # pull's end closes the host, which a stopped host does not end: the
@@ -3535,7 +3538,7 @@ def test_models_list_check_says_whether_each_model_would_load(
     not (_LINUX_PROC or shutil.which("ps")), reason="finds a process's children: /proc or ps"
 )
 def test_ctrl_c_during_models_list_check_ends_quietly(tmp_path: Path, stub_python: str) -> None:
-    """As a Ctrl-C during a pull: exit status 130, a line, no traceback."""
+    """As a Ctrl-C during a pull: ended by SIGINT, a line, no traceback."""
     _publish(tmp_path, "org/vega")
     # A host that is slow to start: the Ctrl-C comes while wfpy waits for it.
     slow = tmp_path / "slow-python"
@@ -3566,7 +3569,7 @@ def test_ctrl_c_during_models_list_check_ends_quietly(tmp_path: Path, stub_pytho
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=30)
-    assert proc.returncode == 130, (out[-3000:], err[-3000:])
+    assert proc.returncode == -signal.SIGINT, (out[-3000:], err[-3000:])
     assert err.strip() == "interrupted: the check was stopped"
     assert _gone_within(host, 20)
 

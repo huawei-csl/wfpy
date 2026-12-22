@@ -1,0 +1,710 @@
+"""A run's stop on Ctrl-C: the scheduler runs off the main thread.
+
+``run()``, called on the main thread, builds the plan there and then runs it
+on a thread of its own (``wfpy-run``); the main thread only waits for that
+thread, and a Ctrl-C there is a request, never an exception inside the run.
+For the time ``run()`` blocks the main thread, SIGINT's handler is one that
+counts the request, put in place of whatever Python handler was there
+(Python's own, asyncio's, a program's) and put back after; ``SIG_IGN`` and
+``SIG_DFL`` are left as they are. A ``KeyboardInterrupt`` that reaches the
+wait all the same (raised by another handler) is counted the same way. The
+wait reads plain attributes and sleeps on a lock of its own: it takes no
+lock that another thread can hold, so an interrupt at any point of it leaves
+nothing held (``tests/test_run_interrupts.py``). An interrupt before the
+handler is in place leaves the run as if it had never begun: nothing ran,
+and its live files are gone.
+
+The first request stops the run: a watcher thread (``wfpy-stop``) cancels
+the run's generations (``Generations.interrupt``, the local ones and the
+``http-media`` requests), and the scheduler submits nothing more, fires no
+control node and checks the request between two firings of a ``loop()`` or
+``if_()`` body; it waits for the firings in flight, whose results are kept,
+and raises ``KeyboardInterrupt``, so that the run writes its record, its
+trace and its checkpoint as a run that failed does. Within a second the
+watcher says, in one line, which firings the run waits for.
+
+The second request stops it at once (``hard_stop``): the run's generations
+are cancelled, and the record and the trace are written as they stand (no
+checkpoint: the plan is not between two firings). Under ``wfpy run``, where
+the process is the run (``the_process_is_the_run``), the model hosts are
+killed through their own path (which removes a download's partial files)
+and, side by side with them, every other process wfpy started that is still
+its descendant gets a SIGTERM, then a SIGKILL; the command then ends by
+SIGINT. A library caller gets ``RunStopped`` at once, naming the firings
+left to their threads: no process is signalled, the hosts are left to the
+registry's rules (they end with the last run of the process), and another
+run of the process keeps its hosts and its generations.
+
+Nothing in this module may block the main thread on a lock another thread
+holds, nor signal a process that is not wfpy's descendant: processes are
+found by their parent (``/proc`` on Linux, ``ps`` elsewhere), and each is
+checked to be the same process before it is signalled (on Linux by a
+pidfd).
+"""
+
+from __future__ import annotations
+
+import contextvars
+import os
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+#: The longest the main thread sleeps between two looks at the run: the
+#: time a request takes to be seen when the signal woke another thread.
+POLL_S = 0.05
+#: How long the main thread gives a stop at once before it returns anyway.
+HARD_STOP_S = 1.8
+#: How long the processes wfpy started have between the SIGTERM and the
+#: SIGKILL of a stop at once.
+TERM_WAIT_S = 0.5
+#: How long a stop at once waits for a record the run's own thread is
+#: writing already.
+RECORD_WAIT_S = 0.8
+
+#: Set by ``wfpy run`` around its ``run()`` (``the_process_is_the_run``):
+#: the process is the run, and a stop at once may end what it started. A
+#: library caller never sets it.
+_PROCESS_IS_THE_RUN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "wfpy_process_is_the_run", default=False
+)
+
+
+class the_process_is_the_run:  # noqa: N801 - a context manager, read as a phrase
+    """``with the_process_is_the_run(): run(...)``: what ``wfpy run`` says of
+    its ``run()``. A stop at once then ends the model hosts and the
+    processes the process started; without it, none."""
+
+    def __enter__(self) -> None:
+        self._token = _PROCESS_IS_THE_RUN.set(True)
+
+    def __exit__(self, *exc: object) -> None:
+        _PROCESS_IS_THE_RUN.reset(self._token)
+
+
+class StopRequest:
+    """The Ctrl-C's a run has had. ``level`` is their count: one stops the
+    run when its firings in flight end, two stop it at once.
+
+    A request is an append to a list (one call into C, whole or not at all),
+    so that a handler run again inside itself, or an interrupt between two
+    instructions of the waiting thread, never loses one. Read without a lock
+    from every thread."""
+
+    def __init__(self) -> None:
+        self._requests: list[int] = []
+        #: The firings running now, by a token of each: what the first stop
+        #: waits for and names.
+        self.firings: dict[object, tuple[str, Any]] = {}
+
+    @property
+    def level(self) -> int:
+        return len(self._requests)
+
+    def request(self) -> None:
+        self._requests.append(1)
+
+    def firing_started(self, path: list[str], actor: Any) -> object:
+        token = object()
+        self.firings[token] = ("/".join(path), actor)
+        return token
+
+    def firing_ended(self, token: object) -> None:
+        self.firings.pop(token, None)
+
+
+class RunStopped(KeyboardInterrupt):
+    """A run stopped by Ctrl-C (a ``KeyboardInterrupt``).
+
+    ``run_dir`` is the run's directory; ``at_once`` says the second Ctrl-C
+    stopped it without waiting for its firings (no checkpoint: resume it at
+    a step of its trace, ``steps`` the last), and ``left_running`` names the
+    firings it left to their threads; ``finished`` says the run had ended,
+    outputs and record written, before the stop could take hold, and
+    ``outputs`` are its outputs then (``None`` otherwise)."""
+
+    def __init__(
+        self,
+        run_dir: Path,
+        *,
+        at_once: bool = False,
+        finished: bool = False,
+        steps: int = 0,
+        left_running: list[str] | None = None,
+        outputs: dict[str, Any] | None = None,
+    ) -> None:
+        left = list(left_running or [])
+        if at_once:
+            what = f"run {run_dir.name} stopped at once (no checkpoint written)"
+            if left:
+                what += "; left running: " + ", ".join(left)
+        elif finished:
+            what = f"run {run_dir.name} had finished when it was interrupted"
+        else:
+            what = f"run {run_dir.name} stopped; its checkpoint is in {run_dir}"
+        super().__init__(what)
+        self.run_dir = run_dir
+        self.at_once = at_once
+        self.finished = finished
+        self.steps = steps
+        self.left_running = left
+        self.outputs = outputs
+
+
+class RunControl:
+    """What the caller's thread, the run's thread and the watcher share: plain
+    attributes, each written by one side, and two locks used as wakers only
+    (each acquired by the thread it wakes, released by the other)."""
+
+    def __init__(self, stop: StopRequest, run_dir: Path, generations: Any) -> None:
+        self.stop = stop
+        self.run_dir = run_dir
+        self.generations = generations
+        self.done = False
+        self.result: Any = None
+        self.error: BaseException | None = None
+        self.watcher_done = False
+        self.hard_started = False
+        self.hard_done = False
+        self.hard_since: float | None = None
+        self.steps = 0
+        #: The firings a stop at once left running, by their paths.
+        self.left_running: list[str] = []
+        #: Whether the process is the run (``wfpy run``): read on the
+        #: caller's thread, where ``the_process_is_the_run`` was entered.
+        self.owns_process = _PROCESS_IS_THE_RUN.get()
+        #: Whether the run's body has begun; each of the two threads runs
+        #: once, whatever count of them is started (``_launch``).
+        self.began = False
+        self._run_once = threading.Lock()
+        self._watch_once = threading.Lock()
+        self.launched = False
+        #: Who writes the run's record: the run's thread, or a stop at once.
+        self._record = threading.Lock()
+        self.record_written = False
+        self.record_by_run = False
+        self._main_waker = threading.Lock()
+        self._watch_waker = threading.Lock()
+        #: Set by run(): writes the record and trace of a run stopped at once
+        #: (when given True: the run's thread has not taken them), ends its
+        #: live files, and returns the count of its trace's steps.
+        self.write_stopped: Callable[[bool], int] | None = None
+        #: Set by run(): removes the live files again at the end of a stop
+        #: at once (a firing still running may have been writing one).
+        self.clean_live: Callable[[], None] | None = None
+        #: Set by run(): undoes what the run's setup did (its live files,
+        #: ``WF_RUN_OUT_DIR``) when an interrupt came before it began.
+        self.not_started: Callable[[], None] | None = None
+
+    def claim_record(self, *, by_run: bool) -> bool:
+        """Whether the caller writes the run's record: one side only does."""
+        if not self._record.acquire(blocking=False):
+            return False
+        self.record_by_run = by_run
+        return True
+
+    def wake(self) -> None:
+        for waker in (self._main_waker, self._watch_waker):
+            try:
+                waker.release()
+            except RuntimeError:
+                pass  # not taken: its thread has not slept on it yet, or is awake
+
+
+def in_force(stop: StopRequest | None) -> bool:
+    """Whether a stop was asked for (the scheduler's look, between firings)."""
+    return stop is not None and stop.level > 0
+
+
+def run_off_the_main_thread(body: Callable[[], Any], control: RunControl) -> Any:
+    """``body()``, on a thread of its own when called on the main thread:
+    the result it returns, or the exception it raised (the same object), or
+    ``RunStopped`` when a Ctrl-C stopped it. Off the main thread, where no
+    Ctrl-C arrives, ``body()`` itself."""
+    if threading.current_thread() is not threading.main_thread():
+        control.began = True
+        return body()
+    stop = control.stop
+    waiting = sys._getframe()
+    previous: Any = None
+
+    def _in_the_run(frame: Any) -> bool:
+        while frame is not None:
+            if frame is waiting:
+                return True
+            frame = frame.f_back
+        return False
+
+    def _on_sigint(signum: int, frame: Any) -> None:
+        if _in_the_run(frame):
+            stop.request()
+            return
+        # Left in place after the run (an exception raised from outside into
+        # the `finally` below, before it put the previous one back): the
+        # previous one, from now on.
+        signal.signal(signal.SIGINT, previous)
+        if callable(previous):
+            previous(signum, frame)
+
+    _on_sigint._wfpy_over = lambda: not _in_the_run(sys._getframe())  # type: ignore[attr-defined]
+
+    # An interrupt before ours is in place is the previous handler's: it
+    # leaves this function before anything was started, and `run()` undoes
+    # its setup (`RunControl.not_started`). From the moment ours is in place
+    # a Ctrl-C is a request, the threads' start included (`_launch`).
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        if callable(previous):
+            try:
+                signal.signal(signal.SIGINT, _on_sigint)
+            except ValueError:  # pragma: no cover - not the main interpreter
+                pass
+        # The wait: each KeyboardInterrupt that reaches it is a request (with
+        # ours in place, none does unless another thread's code raises one).
+        # It is written here, not in a function of its own, whose entry
+        # would be a point outside the handlers; one that comes while a
+        # request is being counted is counted by the outer handler.
+        while True:
+            try:
+                try:
+                    if not control.launched:
+                        _launch(body, control)
+                    if waited(control):
+                        break
+                except KeyboardInterrupt:
+                    stop.request()
+            except KeyboardInterrupt:
+                stop.request()
+    finally:
+        if signal.getsignal(signal.SIGINT) is _on_sigint:
+            signal.signal(signal.SIGINT, previous)
+    return outcome(control)
+
+
+def _launch(body: Callable[[], Any], control: RunControl) -> None:
+    """Start the watcher and the run's thread. Called again when an
+    interrupt cut it short: each thread's work is claimed by the first of
+    its kind to begin, and another returns at once."""
+    control._main_waker.acquire(False)
+    control._watch_waker.acquire(False)
+    context = contextvars.copy_context()
+    try:
+        threading.Thread(target=_watch, args=(control,), name="wfpy-stop", daemon=True).start()
+        threading.Thread(
+            target=_run_body, args=(body, control, context), name="wfpy-run", daemon=True
+        ).start()
+    except Exception:
+        # A thread that cannot start ("can't start new thread"): the run's
+        # body never runs, and a watcher that did start ends at once. The
+        # error reaches the caller, and run() undoes its setup.
+        control.done = True
+        control.wake()
+        raise
+    control.launched = True
+
+
+def _run_body(body: Callable[[], Any], control: RunControl, context: contextvars.Context) -> None:
+    if not control._run_once.acquire(blocking=False):
+        return
+    control.began = True
+    try:
+        control.result = context.run(body)
+    except BaseException as exc:  # noqa: BLE001 - handed to the caller as it is
+        control.error = exc
+    finally:
+        control.done = True
+        control.wake()
+
+
+def waited(control: RunControl) -> bool:
+    """The main thread's wait, until the run's thread and the watcher have
+    ended, or a stop at once is done (or past ``HARD_STOP_S``): whether it
+    has. Reads plain attributes, sleeps on its own waker, takes no other
+    lock."""
+    while True:
+        if control.hard_started or control.stop.level >= 2:
+            # Bounded from the first look, whether or not the watcher has
+            # begun the stop yet.
+            if control.hard_since is None:
+                control.hard_since = time.monotonic()
+            if control.hard_started and control.hard_done:
+                return True
+            if time.monotonic() - control.hard_since > HARD_STOP_S:
+                return True
+            if not control.hard_started and control.done and control.watcher_done:
+                return True
+        elif control.done and control.watcher_done:
+            return True
+        control._main_waker.acquire(True, POLL_S)
+
+
+def outcome(control: RunControl) -> Any:
+    """What ``run()`` gives its caller once the wait has returned."""
+    stop = control.stop
+    if not control.done or control.hard_started:
+        raise RunStopped(
+            control.run_dir,
+            at_once=True,
+            steps=control.steps,
+            left_running=control.left_running,
+        )
+    error = control.error
+    control.error = None
+    try:
+        if isinstance(error, KeyboardInterrupt):
+            raise RunStopped(control.run_dir) from error
+        if error is not None:
+            raise error
+        if stop.level:
+            raise RunStopped(control.run_dir, finished=True, outputs=control.result)
+        return control.result
+    finally:
+        error = None
+
+
+# ── The watcher ──────────────────────────────────────────────────────────
+
+
+def _watch(control: RunControl) -> None:
+    """Act on the requests: the first cancels the run's generations and says
+    what the run waits for, the second stops it at once."""
+    if not control._watch_once.acquire(blocking=False):
+        return
+    said = False
+    try:
+        while True:
+            level = control.stop.level
+            if level >= 2 and not control.done:
+                control.hard_started = True
+                hard_stop(control)
+                control.hard_done = True
+                return
+            if level >= 1 and not said:
+                said = True
+                if control.generations is not None:
+                    try:
+                        control.generations.interrupt()
+                    except Exception:  # noqa: BLE001 - the stop goes on
+                        pass
+                if not control.done:
+                    _say_waiting(control)
+            if control.done:
+                return
+            control._watch_waker.acquire(True, POLL_S)
+    finally:
+        control.watcher_done = True
+        try:
+            control._main_waker.release()
+        except RuntimeError:
+            pass
+
+
+#: What each kind of firing is, for the line of the first stop.
+def describe(actor: Any) -> str:
+    kind = getattr(actor, "kind", "")
+    if kind == "external":
+        return "a tool"
+    if kind == "agent":
+        spec = getattr(getattr(actor, "meta", None), "agent_spec", None)
+        transport = str(getattr(spec, "transport", None) or "http").strip().lower()
+        if transport in ("local", "http-media"):
+            return "a generation, cancelled"
+        return f"an agent on {transport}"
+    if kind == "streamblocks":
+        return "a streamblocks run"
+    if kind == "viewer":
+        return "a viewer"
+    return "an action"
+
+
+def _say_waiting(control: RunControl) -> None:
+    firings = list(control.stop.firings.copy().values())
+    if not firings:
+        return
+    names = ", ".join(f"{path} ({describe(actor)})" for path, actor in firings[:6])
+    if len(firings) > 6:
+        names += f" and {len(firings) - 6} more"
+    print(
+        f"wfpy: stopping: waiting for {names} to end; press Ctrl-C again to stop at once",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+# ── A stop at once ───────────────────────────────────────────────────────
+
+
+def hard_stop(control: RunControl) -> None:
+    """The second Ctrl-C: cancel the run's generations, write the record and
+    the trace as they stand; under ``wfpy run`` (``control.owns_process``),
+    end the model hosts and wfpy's other descendants side by side. Every
+    step bounded; a step that fails does not stop the next."""
+    control.left_running = [
+        f"{path} ({describe(actor)})" for path, actor in control.stop.firings.copy().values()
+    ]
+    claimed = control.claim_record(by_run=False)
+    if not claimed:
+        # The run's thread is writing it: give it a moment.
+        deadline = time.monotonic() + RECORD_WAIT_S
+        while not control.record_written and time.monotonic() < deadline:
+            time.sleep(0.01)
+    if control.generations is not None:
+        try:
+            control.generations.interrupt()
+        except Exception:  # noqa: BLE001
+            pass
+    if control.write_stopped is not None:
+        try:
+            control.steps = control.write_stopped(claimed)
+        except Exception as exc:  # noqa: BLE001 - the processes still end
+            print(f"wfpy: the run's record was not written: {exc}", file=sys.stderr)
+    if control.owns_process:
+        end_the_processes()
+    if control.clean_live is not None:
+        try:
+            control.clean_live()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def end_the_processes() -> None:
+    """What ``wfpy run`` started, when the process is the run: each model
+    host killed through its own path, on a thread of its own (it removes
+    a download's partial files, and may wait for the host's end), and side
+    by side with them every other descendant of this process, the hosts'
+    own trees left to the hosts' path."""
+    hosts: list[Any] = []
+    try:
+        from wfpy import _model_host_client
+
+        hosts = _model_host_client.REGISTRY.hosts()
+    except Exception:  # noqa: BLE001 - the other processes still end
+        pass
+    pids = (getattr(getattr(host, "_proc", None), "pid", None) for host in hosts)
+    spared = {pid for pid in pids if pid}
+    killers = [
+        threading.Thread(target=_kill_host, args=(host,), name="wfpy-stop-host", daemon=True)
+        for host in hosts
+    ]
+    for killer in killers:
+        killer.start()
+    if end_descendants(spare=spared) is None:
+        print(
+            "wfpy: the processes this run started could not be listed: none of them was ended",
+            file=sys.stderr,
+            flush=True,
+        )
+    deadline = time.monotonic() + HARD_STOP_S
+    for killer in killers:
+        killer.join(max(0.0, deadline - time.monotonic()))
+
+
+def _kill_host(host: Any) -> None:
+    try:
+        host.kill()
+    except Exception:  # noqa: BLE001 - the other hosts still end
+        pass
+
+
+def end_descendants(
+    term_wait_s: float = TERM_WAIT_S, spare: set[int] | frozenset[int] = frozenset()
+) -> list[int] | None:
+    """SIGTERM, then SIGKILL after ``term_wait_s``, every process that is a
+    descendant of this one now, found by its parent, but those of ``spare``
+    and their descendants; each checked to be the same process before it is
+    signalled. The pids signalled; None when the processes could not be
+    listed (nothing signalled)."""
+    if os.name != "posix":  # pragma: no cover - Windows is not tested
+        return []
+    me = os.getpid()
+    table = _process_table()
+    if table is None:
+        return None
+    first = _Targets(table, _descendants(table, me, spare))
+    first.send(signal.SIGTERM)
+    deadline = time.monotonic() + term_wait_s
+    while time.monotonic() < deadline:
+        now = _process_table()
+        if now is None or not first.alive(now):
+            break
+        time.sleep(0.02)
+    now = _process_table()
+    if now is not None:
+        # Those still running, and any the first ones started meanwhile.
+        later = _Targets(now, [p for p in _descendants(now, me, spare) if p not in first.pids])
+        first.send(signal.SIGKILL, now)
+        later.send(signal.SIGKILL)
+        later.close()
+    first.close()
+    return sorted(first.pids)
+
+
+#: pid -> (parent pid, state, start time), as ``/proc`` or ``ps`` says them.
+_Table = dict[int, tuple[int, str, str]]
+
+
+def _process_table() -> _Table | None:
+    """Every process: on Linux from ``/proc`` (the start time in clock ticks
+    since boot), elsewhere by ``ps`` (to the second). None if neither can
+    be read: a container with no ``ps`` and no ``/proc``."""
+    if sys.platform.startswith("linux") and os.path.isdir("/proc/self"):
+        table = _proc_table()
+        if table is not None:
+            return table
+    return _ps_table()
+
+
+def _proc_table() -> _Table | None:
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    table: _Table = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue  # gone meanwhile
+        # The command, in parentheses, may hold anything: the fields are
+        # after its last closing one.
+        fields = raw[raw.rfind(b")") + 2 :].split()
+        try:
+            table[int(name)] = (int(fields[1]), fields[0].decode(), fields[19].decode())
+        except (IndexError, ValueError):
+            continue
+    return table
+
+
+def _ps_table() -> _Table | None:
+    try:
+        proc = subprocess.Popen(
+            # `-ww`: no line cut to a width (COLUMNS, a terminal's).
+            ["ps", "-ww", "-A", "-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o", "lstart="],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except OSError:
+        return None
+    try:
+        out, _ = proc.communicate(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return None
+    table: _Table = {}
+    for line in out.decode("utf-8", "replace").splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if pid == proc.pid:
+            continue
+        table[pid] = (ppid, parts[2], parts[3].strip())
+    return table
+
+
+def _descendants(
+    table: _Table, root: int, spare: set[int] | frozenset[int] = frozenset()
+) -> list[int]:
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _state, _start) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    found: list[int] = []
+    todo = [pid for pid in children.get(root, []) if pid not in spare]
+    while todo:
+        pid = todo.pop()
+        if pid in found or pid == root:
+            continue
+        found.append(pid)
+        todo.extend(child for child in children.get(pid, []) if child not in spare)
+    return found
+
+
+class _Targets:
+    """Processes to signal, each as the table saw it: its parent and its
+    start. On Linux, a pidfd of each, opened and then checked against the
+    table again: a signal sent through it reaches that process, or none."""
+
+    def __init__(self, table: _Table, pids: list[int]) -> None:
+        self.seen = {pid: table[pid] for pid in pids if not table[pid][1].startswith("Z")}
+        self.pids = set(self.seen)
+        self._fds: dict[int, int] = {}
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            for pid in list(self.seen):
+                try:
+                    self._fds[pid] = os.pidfd_open(pid)
+                except OSError:
+                    self.seen.pop(pid, None)
+            if self._fds:
+                again = _process_table()
+                for pid in list(self._fds):
+                    if again is None or not _same(again, pid, self.seen.get(pid)):
+                        os.close(self._fds.pop(pid))
+                        self.seen.pop(pid, None)
+
+    def send(self, sig: int, table: _Table | None = None) -> None:
+        """Signal each process: through its pidfd, or after checking that the
+        table (``table``, else a new one) shows the same process."""
+        check = None
+        if any(pid not in self._fds for pid in self.seen):
+            check = table if table is not None else _process_table()
+        for pid, seen in list(self.seen.items()):
+            fd = self._fds.get(pid)
+            try:
+                if fd is not None:
+                    if not _exited(fd):
+                        signal.pidfd_send_signal(fd, sig)
+                elif check is not None and _same(check, pid, seen):
+                    os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+    def alive(self, table: _Table) -> bool:
+        for pid, seen in self.seen.items():
+            fd = self._fds.get(pid)
+            if fd is not None:
+                if not _exited(fd) and not _zombie(table, pid, seen):
+                    return True
+            elif _same(table, pid, seen) and not _zombie(table, pid, seen):
+                return True
+        return False
+
+    def close(self) -> None:
+        for fd in self._fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._fds.clear()
+
+
+def _same(table: _Table, pid: int, seen: tuple[int, str, str] | None) -> bool:
+    now = table.get(pid)
+    return seen is not None and now is not None and (now[0], now[2]) == (seen[0], seen[2])
+
+
+def _zombie(table: _Table, pid: int, seen: tuple[int, str, str]) -> bool:
+    now = table.get(pid)
+    return now is None or now[1].startswith("Z") or (now[0], now[2]) != (seen[0], seen[2])
+
+
+def _exited(fd: int) -> bool:
+    """Whether the process of a pidfd has exited (its fd reads as ready)."""
+    try:
+        ready, _, _ = select.select([fd], [], [], 0)
+    except (OSError, ValueError):
+        return True
+    return bool(ready)
