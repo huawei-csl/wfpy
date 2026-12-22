@@ -48,8 +48,10 @@ from wfpy import _http_media_client as client  # noqa: E402
 from wfpy import _http_media_runtime as media  # noqa: E402
 from wfpy._model_host_client import Generations  # noqa: E402
 
-#: A key no file, line or message of a run may hold.
-KEY = "sk-wfpy-test-7f3a9c2e51b04d68-never-written"
+#: A key no file, line or message of a run may hold, nor six characters
+#: of it in a row (`_key_parts`): none of its parts is a word or a part of
+#: a path that a run writes.
+KEY = "sk-Q7f3a9c2e51b04d68ZtnvXwKe9"
 KEY_ENV = "WFPY_TEST_MEDIA_KEY"
 
 
@@ -638,13 +640,47 @@ def _run(flow: Any, tmp_path: Path, source: str, run_id: str = "r", **kwargs: An
     )
 
 
+def _spellings(key: str) -> dict[str, str]:
+    """``key`` in each form `media._Said` leaves out."""
+    quoted = urllib.parse.quote(key, safe="")
+    return {
+        "as written": key,
+        "percent-encoded": quoted,
+        "percent-encoded, lower-case hex": re.sub(
+            r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), quoted
+        ),
+        "quote_plus": urllib.parse.quote_plus(key),
+        "JSON": json.dumps(key)[1:-1],
+        "JSON, slash escaped": json.dumps(key)[1:-1].replace("/", "\\/"),
+        "JSON, every character escaped": "".join(f"\\u{ord(c):04x}" for c in key),
+        "JSON, every character escaped, upper-case hex": "".join(f"\\u{ord(c):04X}" for c in key),
+        "percent-encoded and JSON, mixed": "".join(
+            urllib.parse.quote(c, safe="") if i % 2 else json.dumps(c)[1:-1]
+            for i, c in enumerate(key)
+        ),
+    }
+
+
+def _key_parts(key: str) -> set[str]:
+    """Every six characters in a row of ``key`` and of each of its
+    spellings: a part of a key said is a key said."""
+    return {
+        spelling[i : i + 6]
+        for spelling in _spellings(key).values()
+        for i in range(len(spelling) - 5)
+    }
+
+
 def _no_key_in(folder: Path, *texts: str) -> None:
-    """The key in no file under ``folder`` and in none of ``texts``."""
+    """No part of the key (`_key_parts`) in a file under ``folder`` or in
+    one of ``texts``."""
+    parts = _key_parts(KEY)
     for path in folder.rglob("*"):
         if path.is_file():
-            assert KEY.encode() not in path.read_bytes(), path
+            data = path.read_bytes()
+            assert not [part for part in parts if part.encode() in data], path
     for text in texts:
-        assert KEY not in text
+        assert not [part for part in parts if part in text], text
 
 
 def _reference(tmp_path: Path, name: str = "ref.png", data: bytes | None = None) -> str:
@@ -1739,6 +1775,43 @@ def test_a_key_cut_by_the_end_of_the_window_read_is_not_said_in_part() -> None:
             assert shown == "", (spelling, into, shown)
     # Within the window, the key is replaced as before.
     assert said.quoted(" " * 1000 + KEY + " " + "z" * (4 << 20), 30) == "[key] " + "z" * 24
+
+
+#: A key with a character of each kind a spelling writes otherwise.
+_AWKWARD_KEY = 'sk-rv/ZZQ9 a+b="c"\\d~!:@&'
+
+
+@pytest.mark.parametrize("key", [KEY, _AWKWARD_KEY], ids=["plain key", "awkward key"])
+def test_a_key_across_the_cut_of_a_long_text_is_not_said_in_part(
+    key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text longer than the window ``quoted`` reads is cut at the
+    window less the widest spelling of a key: a key in any of its
+    spellings, starting 1 to its length characters before that cut, after
+    whitespace and with text after it, is found whole and said as
+    ``[key]``, and no six characters of it in a row. Every start, on a
+    window of 8 KiB (the rule does not depend on its size); three, on the
+    window of a run."""
+    parts = _key_parts(key)
+
+    def shown(spelling: str, before: int) -> str:
+        said = media._Said()
+        said.key(key)
+        cut = media._Said.WINDOW - said._longest
+        text = " " * (cut - before) + spelling + " end" + "z" * (2 * said._longest)
+        return said.quoted(text, 400)
+
+    for name, spelling in _spellings(key).items():
+        for before in (1, len(spelling) // 2, len(spelling)):
+            said = shown(spelling, before)
+            assert said == "[key]", (name, before, said)
+            assert not [part for part in parts if part in said], (name, before, said)
+    monkeypatch.setattr(media._Said, "WINDOW", 8 << 10)
+    for name, spelling in _spellings(key).items():
+        for before in range(1, len(spelling) + 1):
+            said = shown(spelling, before)
+            assert said == "[key]", (name, before, said)
+            assert not [part for part in parts if part in said], (name, before, said)
 
 
 def test_the_log_filter_lets_records_through_after_an_interrupt_at_any_opcode_of_a_span(

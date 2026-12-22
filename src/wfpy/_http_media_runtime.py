@@ -1204,12 +1204,34 @@ class _Said:
 
     def quoted(self, text: str, limit: int) -> str:
         """A server's text, on one line, at most ``limit`` characters: the
-        key replaced before the cut. Only the first ``WINDOW`` characters
-        are read, less the widest spelling of a secret at the window's end,
-        so that a secret the window cuts is not said in part."""
+        secrets replaced before any cut. Only the first ``WINDOW``
+        characters are read, and of them what comes before `_cut`."""
         if len(text) > self.WINDOW:
-            text = text[: max(0, self.WINDOW - self._longest)]
+            text = text[: self._cut(text)]
         return " ".join(self.text(text).split())[:limit]
+
+    def _cut(self, text: str) -> int:
+        """Where a text longer than ``WINDOW`` is cut: at ``WINDOW`` less
+        the widest spelling of a secret, moved forward to the end of each
+        secret that spans it, for as long as one does.
+
+        Before the cut every secret is whole, so the replacement takes it
+        all: one that starts before ``WINDOW - _longest`` ends within the
+        window, where it is found whole. What lies after the cut is never
+        said."""
+        cut = max(0, self.WINDOW - self._longest)
+        # A secret that spans the cut starts at most `_longest` before it.
+        # Each start up to the cut is tried once, the cut moving as it goes
+        # (a second secret that touches or overlaps the first counts too):
+        # all of them lie in the last `2 * _longest` characters of the window.
+        start = max(0, cut - self._longest)
+        while start < cut:
+            for pattern, _shown in self._hidden:
+                found = pattern.match(text, start, self.WINDOW)
+                if found:
+                    cut = max(cut, found.end())
+            start += 1
+        return cut
 
     def value(self, value: Any) -> Any:
         """A debug meta or a reply: its texts said, keys included."""
