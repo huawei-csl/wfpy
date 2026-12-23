@@ -51,7 +51,7 @@ import wfpy._checkpoint_runtime as _checkpoint_runtime
 import wfpy._journal_runtime as _journal_runtime
 import wfpy._model_host_client as _model_host_client
 import wfpy._stop_runtime as _stop_runtime
-from wfpy._generation_runtime import GENERATION_TRANSPORTS
+from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
 from wfpy._generation_runtime import prompt_template as generation_template
 import wfpy._step_external_runtime as _ext_runtime
@@ -1061,6 +1061,13 @@ def execute_plan(
     # The requests this run has on model hosts, which an interrupt cancels; a
     # nested workflow's plan has its parent's, in the options it copies.
     plan.options.setdefault("_wf_generations", _model_host_client.Generations())
+    # The models the run's local generation agents can ask for, by host, which
+    # a host is told before its first load (`_generation_runtime.LocalModels`);
+    # a nested workflow's plan has its parent's.
+    # The plan that made it says, at its end, what models loaded again cost.
+    local_models: LocalModels | None = None
+    if "_wf_local_models" not in plan.options:
+        local_models = plan.options["_wf_local_models"] = LocalModels.of_plan(plan)
     # A Ctrl-C's request (`run()` puts it in the options; a nested plan has
     # its parent's): once asked, nothing more is fired.
     stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
@@ -1233,6 +1240,10 @@ def execute_plan(
         if _stop_runtime.in_force(stop):
             raise KeyboardInterrupt from exc
         raise
+    finally:
+        if local_models is not None:
+            for line in local_models.reload_lines():
+                print(f"[wfpy][agent] {line}")
 
     if verbose:
         logger.info("Quiescence reached after %d total steps.", steps)

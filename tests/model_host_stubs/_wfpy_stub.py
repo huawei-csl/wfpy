@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from typing import Any
 
 _LOCK = threading.Lock()
@@ -45,3 +46,20 @@ def noise(where: str) -> None:
     if setting("NOISE"):
         print(f"stub {where}: a line printed to standard output", flush=True)
         os.write(1, f"stub {where}: a line written to descriptor 1\n".encode())
+
+
+def gate(point: str) -> None:
+    """Stop at ``point`` when ``WFPY_STUB_GATED`` names it: say so by the file
+    ``<WFPY_STUB_GATE>/<point>.reached`` and wait, ten minutes at most, for
+    ``<point>.open`` there, which the test writes once it has seen what it
+    waits for. Not a library's: a test's way to hold a call at a point."""
+    folder = setting("GATE")
+    if not folder or point not in setting("GATED").split(","):
+        return
+    with open(os.path.join(folder, f"{point}.reached"), "a", encoding="utf-8") as fp:
+        fp.write(f"{os.getpid()}\n")
+    deadline = time.monotonic() + 600
+    while not os.path.exists(os.path.join(folder, f"{point}.open")):
+        if time.monotonic() > deadline:
+            return
+        time.sleep(0.05)

@@ -51,7 +51,8 @@ def set_num_threads(count: int) -> None:
     stub.record("torch.set_num_threads", count=count)
 
 
-# As the real package: `torch.cuda` and `torch.backends` are there once
-# `torch` is. Last, since they import the names above.
+# As the real package: `torch.cuda`, `torch.mps` and `torch.backends` are
+# there once `torch` is. Last, since they import the names above.
 from torch import backends as backends  # noqa: E402
 from torch import cuda as cuda  # noqa: E402
+from torch import mps as mps  # noqa: E402

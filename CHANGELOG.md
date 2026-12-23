@@ -543,8 +543,67 @@ and Claude Code a turn as well.
   `.mp4`; without it the host says so before the first step. The `local`
   extra gains `sentencepiece` and `protobuf`, which CogVideoX's tokenizer
   needs; a host without them says so before the load.
+- Generation agents, more than one local model on a host
+  (docs/proposals/generation-agents.md, Residency).
+  - A run tells each model host the models it can ask for (its `local`
+    agents, in nested workflows and `loop()` and `if_()` bodies too) before
+    the host's first load, with a new request, `estimate`. The host answers
+    without loading anything: each model's weights as the load's check
+    estimates them, from its files, its largest generation and its load's
+    time once it has run, the room, and whether they fit together. The run
+    prints it in two lines, once per host; a host with one model of the run
+    is not asked, and nothing is said. A model not in the cache is said as
+    such, one with an offload as counting no weights on the device, and one
+    whose every generation ran beside other work on the device as having no
+    figure yet.
+  - `residency`, a key of a `[hosts.*]` table (the default for its models)
+    and of a `[models.*]` table (which wins): `auto` (the default) releases
+    idle models, the least recently used first, when a load does not fit,
+    and waits for a model in use, a load and a release under way (the
+    `waiting` event, `for` `room`, with `holders` saying what each holds,
+    under `wait_timeout_s`); `firing` releases a model once its generation ends
+    and no other waits for it; `run` keeps it until the run ends, and a load
+    that does not fit is refused, as before. A value other than these three
+    is refused, naming the file and the table.
+  - A model released for room keeps its figures: its next load makes room
+    for its largest generation, which refuses no load into a host where
+    nothing else takes room (beside a model whose weights are on the device
+    and that stays, it is counted; an offloaded model takes none), and
+    the run says that it was loaded again, why it had been released, and the
+    time. At the run's end, one line for each host a model was loaded again
+    on gives the number of loads again, their time, and what can be set
+    instead. A LoRA is loaded into it again at its next call that names it.
+  - A generation's figure is kept only when nothing else used the device
+    while it ran (a load, a release, another generation): the device's peak
+    is the process's. A model with an offload is not measured, and is never
+    released for room. On a Mac, a release gives PyTorch's MPS cache back
+    (`torch.mps.empty_cache`).
+  - An agent's `options["residency"]` is refused with a message that points
+    at the tables.
+  - Between a firing's load and its generation the model is kept for that
+    firing (`firing` in both requests, 30 s at most), and a load that waits
+    for room is served in turn: two models that do not fit together, fired
+    in parallel, take turns, and none waits for ever. A load that would fit
+    waits behind the first load that waits for room (first come, first
+    served). A load's `load_timeout_s` counts its own loading only: each of
+    its waits for room, one load can have two, is bounded by
+    `wait_timeout_s`.
 
 ### Changed
+- Two local models on CUDA whose weights fit together but not with the
+  largest generation of a loaded model now take turns, each released for
+  the other's load, where before both stayed loaded.
+- On the CPU and MPS, a host's `memory_mb` now checks each load by the
+  weights read from the model's files, where before it checked nothing
+  there.
+- Without `memory_mb`, `max_concurrent` above 1 now counts that many
+  largest generations of the loaded models in a load's check.
+- A LoRA's load inside a generation is checked with the generations of the
+  loaded models counted, and can release an idle model for its room.
+- A load that does not fit is no longer refused at once by default: see
+  `residency`. A load's `no-memory` message says which models were released
+  for it, which are kept for the run, and whether it would fit with every
+  other model released. One local model on a host is checked as before.
 - `run()` called on the main thread runs the plan on a thread of its own
   (`wfpy-run`) and waits for it: a Ctrl-C is a request to stop, never an
   exception raised inside the run. The first stops the run once the
