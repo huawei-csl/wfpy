@@ -566,8 +566,9 @@ and Claude Code a turn as well.
     that does not fit is refused, as before. A value other than these three
     is refused, naming the file and the table.
   - A model released for room keeps its figures: its next load makes room
-    for its largest generation, which refuses no load into a host that holds
-    nothing else (beside a model that stays it is counted), and
+    for its largest generation, which refuses no load into a host where
+    nothing else takes room (beside a model whose weights are on the device
+    and that stays, it is counted; an offloaded model takes none), and
     the run says that it was loaded again, why it had been released, and the
     time. At the run's end, one line for each host a model was loaded again
     on gives the number of loads again, their time, and what can be set

@@ -4510,6 +4510,14 @@ class Host:
         not among the largest counted frees nothing by its release."""
         return self._need([item for item in held if item[0] != key]) < self._need(held)
 
+    def _takes_room_beside(self, held: list[tuple[str, int, int]], key: str) -> bool:
+        """Whether a model of ``held`` other than ``key`` takes room on the
+        device: one whose release would lower what ``held`` needs (its
+        weights there, a release under way, or a generation among the
+        largest counted). An offloaded model, with no weights on the device
+        and no generation measured, takes none."""
+        return any(k != key and self._lowers(held, k) for k, _w, _c in held)
+
     def _need(self, held: list[tuple[str, int, int]]) -> int:
         """The memory a set of models takes together: their weights, and the
         largest generations of them, one for each generation
@@ -4608,15 +4616,18 @@ class Host:
                         )
                         # What would be left with every other model that may
                         # go gone. The model's own generation is left out
-                        # only where nothing else would be: beside a model
-                        # that stays, it is counted as any other.
+                        # only where nothing else takes room: beside a model
+                        # that stays and takes room, it is counted as any
+                        # other. A model that takes none (an offloaded one,
+                        # its weights off the device and its generation not
+                        # measured) leaves the model alone.
                         kept = [item for item in held if item[0] not in gone]
                         rest = self._need(
                             kept
-                            if any(k != key for k, _w, _c in kept)
-                            else [(k, w, 0) for k, w, _c in kept]
+                            if self._takes_room_beside(kept, key)
+                            else [(k, w, 0 if k == key else c) for k, w, c in kept]
                         )
-                        alone = all(k == key for k, _w, _c in held)
+                        alone = not self._takes_room_beside(held, key)
                         if need <= capacity or (alone and self._need(own) <= capacity):
                             if job is not None:
                                 self._start_loading(key, weights_mb, call, residency, name)
@@ -4629,10 +4640,12 @@ class Host:
                                     name,
                                     key,
                                     weights_mb,
-                                    need,
+                                    # Alone, the model's own generation was
+                                    # not what refused it: its weights were.
+                                    self._need(own) if alone else need,
                                     capacity,
                                     have,
-                                    held,
+                                    own if alone else held,
                                     rest,
                                     [h["name"] for h in busy],
                                     device,
@@ -4705,27 +4718,56 @@ class Host:
         """Under the guard: the message of a load the host cannot make room
         for: the figures, what was released for it and what was not."""
         others = [item for item in held if item[0] != key]
-        weights = sum(w for _k, w, _c in others)
+        # The weights of the models loaded or loading, and apart those of
+        # the models being released (``_held`` names them by their tag).
+        releasing = sum(w for k, w, _c in others if k in self._releasing)
+        weights = sum(w for _k, w, _c in others) - releasing
         calls = need - sum(w for _k, w, _c in held)
         loaded = list(self._loaded.values())
-        largest = (
-            "the largest generation of a loaded model"
-            if self.max_concurrent == 1
-            else f"the {self.max_concurrent} largest generations of loaded models "
-            f"(max_concurrent = {self.max_concurrent})"
+        mc = self.max_concurrent
+        counted = sorted(((c, k) for k, _w, c in held), reverse=True)[:mc]
+        if any(k == key and c > 0 for c, k in counted):
+            # The model's own generation, measured before: counted because
+            # another model that takes room stays beside it.
+            largest = (
+                f"the largest generation of {name!r} itself (measured before)"
+                if mc == 1
+                else f"the {mc} largest generations (max_concurrent = {mc}), "
+                f"{name!r}'s own among them (measured before)"
+            )
+        else:
+            largest = (
+                "the largest generation of a loaded model"
+                if mc == 1
+                else f"the {mc} largest generations of loaded models (max_concurrent = {mc})"
+            )
+        being = (
+            "a model" if sum(1 for k, _w, _c in others if k in self._releasing) == 1 else "models"
         )
-        spare = max(capacity - weights - calls, 0)
+        spare = max(capacity - weights - releasing - calls, 0)
         if self.memory_mb is not None:
+            parts = [f"the {weights:,} MB of weights loaded"] if weights or not releasing else []
+            if releasing:
+                parts.append(f"the {releasing:,} MB of weights of {being} being released")
+            if calls:
+                parts.append(f"the {calls:,} MB of {largest}")
+            listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
             figures = f"{spare:,} MB are left of {have}" + (
-                f" once the {weights:,} MB of weights loaded"
-                + (f" and the {calls:,} MB of {largest} are counted" if calls else " are counted")
-                if others or calls
+                f" once {listed} are counted"
+                if weights or releasing or calls
+                else ", with no weights of another model on the device"
+                if others
                 else ", with nothing loaded"
             )
         else:
             figures = (
                 f"{spare:,} MB are free after the headroom: {have}"
                 + (f", less the {weights:,} MB of weights loaded" if weights else "")
+                + (
+                    f", less the {releasing:,} MB of weights of {being} being released"
+                    if releasing
+                    else ""
+                )
                 + (f", and less the {calls:,} MB of {largest}" if calls else "")
             )
         text = (

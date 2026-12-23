@@ -1149,20 +1149,31 @@ check ran on CUDA only. A loaded model's generation is counted in both, since
 it needs that room again at its next firing. What a load that does not fit
 does depends on the residency of the models loaded (see Residency).
 
-**A model's own generation refuses no load into an empty host.** The
-largest generation the host has seen of the model asked for is counted when
-the host makes room for it: it releases idle models for that room, and waits
-for a model in use or a release under way. Where the host holds nothing
-else, it does not refuse the load by itself: a host that holds nothing else
-loads again any model it loaded before under the same budget, as it did the
-first time. Beside a model that stays (one kept for the run, or one that
-cannot be released for it), the model's own generation is counted as any
-other, and a load that does not fit with it is refused, with the figures:
-`100 MB are left of memory_mb = 1,000 once the 400 MB of weights loaded and
-the 500 MB of the largest generation of a loaded model are counted`. The
-first version of residency left it out whenever nothing could be moved, and
-so loaded a model beside one kept for the run where its generation did not
-fit.
+**A model's own generation refuses no load into a host where nothing else
+takes room.** The largest generation the host has seen of the model asked
+for is counted when the host makes room for it: it releases idle models for
+that room, and waits for a model in use or a release under way. Where
+nothing else on the host takes room, it does not refuse the load by itself:
+the host loads again any model it loaded before under the same budget, as it
+did the first time, and only the model's weights can refuse it. A model
+takes room when its release would lower what the host needs: its weights on
+the device, a release under way (the old instance of the same model's
+included), or a generation among the largest counted. An offloaded model,
+its weights off the device and its generation not measured, takes none,
+idle, in use or kept for the run: beside it a model loads as into an empty
+host. A model whose weights are on the device takes room whether its
+generation was measured or not. Beside a model that takes room and stays (one
+kept for the run, or one in use inside a LoRA's load, which waits for
+nothing), the model's own generation is counted as any other, and a load
+that does not fit with it is refused, the message naming that generation as
+the model's own: `100 MB are left of memory_mb = 1,000 once the 400 MB of
+weights loaded and the 500 MB of the largest generation of 'a' itself
+(measured before) are counted`. The weights of a model being released are
+said as such. The first version of residency left the own generation out
+whenever nothing could be moved, and so loaded a model beside one kept for
+the run where its generation did not fit; the second counted it beside any
+other model, and so refused, beside an idle offloaded model, a reload that
+wfpy before residency made.
 With one model on a CUDA host the check is the check before residency: its
 weights against the room. On the CPU and MPS a `memory_mb` now checks a
 load by the files' weights, where before it checked nothing there.
@@ -1373,7 +1384,7 @@ file, in seconds.
 largest generation, its load's time) outlive its release: the estimate gives
 them, `overBudget` is said with them, and its next load is checked with
 them, its largest generation counted to make room, and to refuse it only
-beside a model that stays (see The memory budget). A figure measured beside other work on the device is not
+beside a model that takes room and stays (see The memory budget). A figure measured beside other work on the device is not
 one of them. A LoRA is loaded into the model again at the
 next call that names it, and the image-to-image and inpainting forms are
 made again from the new pipeline (`from_pipe`), since a release drops them

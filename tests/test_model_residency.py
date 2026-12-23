@@ -1165,7 +1165,7 @@ def test_beside_a_model_kept_for_the_run_a_models_own_generation_is_counted(
         assert err.value.code == "no-memory"
         assert (
             "100 MB are left of memory_mb = 1,000 once the 400 MB of weights loaded and the "
-            "500 MB of the largest generation of a loaded model are counted"
+            "500 MB of the largest generation of 'a' itself (measured before) are counted"
         ) in str(err.value)
         assert 'Kept for the run (residency = "run", which no load releases): r.' in str(err.value)
         host.request({"op": "release", "key": "r"}, timeout=30)
@@ -1213,3 +1213,92 @@ def test_a_model_in_use_or_held_is_not_released_when_another_hold_lapses(
         assert loaded_too("d"), "released while another firing held it"
         reply = host.request(_generate(tmp_path, "d", "d1", firing="f2"), timeout=30)
     assert reply["outputs"]
+
+
+def _measured_past_the_room(host: ModelHost, tmp_path: Path) -> None:
+    """Model ``k``: 400 MB of weights and a generation of 700, measured
+    alone on the host and kept across its release: 1,100 in all, past a
+    budget of 1,000, which an empty host loads all the same."""
+    host.request(_load("k", weights_mb=400, call_mb=700), timeout=30)
+    host.request(_generate(tmp_path, "k", "k1"), timeout=30)
+    host.request({"op": "release", "key": "k"}, timeout=30)
+
+
+@pytest.mark.parametrize("beside", ["idle", "in-use", "kept-for-the-run"])
+def test_a_model_that_takes_no_room_leaves_a_reload_alone(tmp_path: Path, beside: str) -> None:
+    """A model with no weights on the device and no generation counted (an
+    offloaded one) takes no room: beside it, a model loads again as into
+    an empty host, its own generation left out, and nothing is released or
+    waited for. The first version refused it beside an idle such model,
+    which it could not release for room either, where wfpy before residency
+    loaded it."""
+    gate = _Gate(tmp_path)
+    with _host(f"no-room-{beside}", memory_mb=1000) as host:
+        _measured_past_the_room(host, tmp_path)
+        residency = "run" if beside == "kept-for-the-run" else "auto"
+        gated = gate.at("generate") if beside == "in-use" else {}
+        host.request(_load("o", residency, weights_mb=0, call_mb=0, **gated), timeout=30)
+        generating = host.submit(_generate(tmp_path, "o", "o1"))
+        if beside == "in-use":
+            assert gate.reached("generate")
+        else:
+            host.wait(generating, 30)
+        events: list[dict[str, Any]] = []
+        reply = host.wait(host.submit(_load("k", weights_mb=400, call_mb=700), events.append), 30)
+        if beside == "in-use":
+            gate.open("generate")
+            host.wait(generating, 30)
+        models = host.request({"op": "estimate", "models": [_load("k"), _load("o")]}, timeout=30)[
+            "models"
+        ]
+    assert "madeRoom" not in reply
+    assert [e.get("event") for e in events] == ["loading"]
+    assert [m["loaded"] for m in models] == [True, True]
+
+
+def test_beside_a_model_that_takes_room_and_stays_the_reload_counts_its_generation(
+    tmp_path: Path,
+) -> None:
+    """A model whose weights are on the device takes room, its generation
+    measured or not: kept for the run, it stays, and the reload of a model
+    whose own generation does not fit beside it is refused, the message
+    naming that generation as the model's own and the weights of a model
+    being released as such."""
+    gate = _Gate(tmp_path)
+    with _host("takes-room", memory_mb=1000) as host:
+        _measured_past_the_room(host, tmp_path)
+        host.request(_load("u", "run", weights_mb=200), timeout=30)
+        host.request(
+            _load("m", "firing", firing="f1", weights_mb=100, **gate.at("release")), timeout=30
+        )
+        releasing = host.submit(_generate(tmp_path, "m", "m1", firing="f1"))
+        assert gate.reached("release")
+        with pytest.raises(ModelHostError) as err:
+            host.request(_load("k", weights_mb=400, call_mb=700), timeout=30)
+        gate.open("release")
+        host.wait(releasing, 30)
+    assert err.value.code == "no-memory"
+    assert (
+        "host 'takes-room': loading 'k' needs about 400 MB of weights, and 0 MB are left of "
+        "memory_mb = 1,000 once the 200 MB of weights loaded, the 100 MB of weights of a model "
+        "being released and the 700 MB of the largest generation of 'k' itself (measured "
+        "before) are counted."
+    ) in str(err.value)
+    assert 'Kept for the run (residency = "run", which no load releases): u.' in str(err.value)
+
+
+def test_a_reload_alone_past_its_weights_is_refused_by_its_weights(tmp_path: Path) -> None:
+    """Alone on the host, a model is refused only by what its weights need,
+    and the message says so, with no generation of its own counted."""
+    with _host("by-weights", memory_mb=1000) as host:
+        host.request(_load("k", weights_mb=400, call_mb=700), timeout=30)
+        host.request(_generate(tmp_path, "k", "k1"), timeout=30)
+        host.request({"op": "release", "key": "k"}, timeout=30)
+        host.request(_load("o", weights_mb=0, call_mb=0), timeout=30)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_load("k", weights_mb=1200, call_mb=700), timeout=30)
+    assert (
+        "loading 'k' needs about 1,200 MB of weights, and 1,000 MB are left of memory_mb = "
+        "1,000, with no weights of another model on the device."
+    ) in str(err.value)
+    assert "largest generation" not in str(err.value)
