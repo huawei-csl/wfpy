@@ -25,6 +25,7 @@ import pytest
 
 from wfpy import File, Port, agent
 from wfpy import _generation_runtime as gen
+from wfpy import _model_host as host_program
 from wfpy._agent_cli_runtime import TRANSPORT_ALIASES, _normalize_cli_tools_mode
 from wfpy.core import AgentSpec
 from wfpy.sidecar import FEATURES, _handle_request
@@ -266,6 +267,7 @@ def _valid(key: str, said: dict[str, Any]) -> Any:
     return {
         "int": said.get("min", 1),
         "number": said.get("max", said.get("min", 0.5)),
+        "bool": not said.get("default", False),
         "str": "x",
         "size": "64x64",
         "roles": {"Ref": "reference"},
@@ -358,9 +360,73 @@ def test_loras_takes_names_with_weights_in_the_range_said() -> None:
 
 def test_an_option_for_video_only_is_said_so() -> None:
     video_only = sorted(k for k, said in LOCAL["options"].items() if said["kinds"] == ["video"])
-    assert video_only == ["fps", "frames"]
+    assert video_only == ["fps", "frames", "vae_tiling"]
     with pytest.raises(TypeError, match="is for video agents, and this one makes images"):
         _class(options={"frames": 8})
+    with pytest.raises(TypeError, match="is for video agents, and this one makes images"):
+        _class(options={"vae_tiling": False})
+
+
+def test_vae_tiling_is_a_bool_said_on_by_default() -> None:
+    """A video's decode runs out of a GPU of 32 GB untiled at CogVideoX-2b's
+    defaults: the schema says the default an agent that gives none has."""
+    said = LOCAL["options"]["vae_tiling"]
+    assert said == {"type": "bool", "kinds": ["video"], "default": True}
+    _class(ext=".mp4", options={"vae_tiling": False})
+    for value in (0, 1, "false", None):
+        with pytest.raises(TypeError, match=r"option 'vae_tiling' must be true or false"):
+            _class(ext=".mp4", options={"vae_tiling": value})
+
+
+def test_a_sampler_is_for_images_and_its_refusal_on_a_video_says_why() -> None:
+    assert LOCAL["options"]["sampler"]["kinds"] == ["image"]
+    with pytest.raises(TypeError) as err:
+        _class(ext=".mp4", options={"sampler": "euler"})
+    assert str(err.value).endswith(
+        "option 'sampler' is for image agents, and this one makes videos: a video model takes "
+        "no sampler of wfpy's table in this version: Wan's, LTX's and Sana's schedulers are of "
+        "flow matching, and CogVideoX's shifts its noise schedule (snr_shift_scale), which "
+        "every scheduler of the table drops"
+    )
+    # The host refuses one in the same words.
+    assert gen._ONE_KIND_WHY["sampler"] == host_program._NO_SAMPLER
+
+
+def test_loras_on_a_video_are_refused_with_the_reason() -> None:
+    with pytest.raises(TypeError) as err:
+        _class(ext=".mp4", options={"loras": {"style": 1.0}})
+    assert str(err.value).endswith(
+        "option 'loras' is for image agents, and this one makes videos: the engine loads LoRAs "
+        "into image models only in this version: its check that a LoRA is taken whole (the "
+        "layers its file has weights for, counted against the layers that took it) is held to "
+        "image pipelines, and to no video model's transformer"
+    )
+    assert gen._ONE_KIND_WHY["loras"] == host_program._NO_VIDEO_LORA
+
+
+@pytest.mark.parametrize(
+    ("ext", "key", "said"),
+    [
+        # An argument of one kind's call, on an agent of the other kind:
+        # not an option it would refuse.
+        (".png", "num_frames", "for video agents, and this one makes images"),
+        (".png", "frame_rate", "for video agents, and this one makes images"),
+        (".mp4", "num_images_per_prompt", "for image agents, and this one makes videos"),
+        # An argument of the agent's own kind: the option to use instead.
+        (".mp4", "num_frames", ": use options['frames']"),
+        (".png", "num_images_per_prompt", ": use one output port for each image"),
+    ],
+)
+def test_an_owned_argument_in_extra_is_said_for_the_agent_s_kind(
+    ext: str, key: str, said: str
+) -> None:
+    with pytest.raises(TypeError) as err:
+        _class(ext=ext, options={"extra": {key: 2}})
+    assert str(err.value).endswith(
+        f"options['extra']['{key}'] is an argument the transport sets itself{said}"
+        if said.startswith(":")
+        else f"options['extra']['{key}'] is an argument the transport sets itself {said}"
+    )
 
 
 @pytest.mark.parametrize(

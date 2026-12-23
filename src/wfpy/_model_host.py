@@ -623,6 +623,53 @@ _FROM_PIPE = {
 #: The options the engine maps onto an image pipeline's call (``extra``: its
 #: arguments as written), and the sampler.
 _IMAGE_OPTIONS = ("size", "steps", "guidance", "strength", "sampler", "extra")
+#: The options the engine maps onto a video pipeline's call, the frame rate
+#: of the file, and the VAE's tiling of the call (on unless the agent turns
+#: it off). A video model takes no sampler of wfpy's table (``_NO_SAMPLER``).
+_VIDEO_OPTIONS = ("size", "steps", "guidance", "frames", "fps", "strength", "vae_tiling", "extra")
+#: Why a video agent takes no ``sampler``: refused by the decorator as by the
+#: host, in these words.
+_NO_SAMPLER = (
+    "a video model takes no sampler of wfpy's table in this version: Wan's, LTX's and Sana's "
+    "schedulers are of flow matching, and CogVideoX's shifts its noise schedule "
+    "(snr_shift_scale), which every scheduler of the table drops"
+)
+#: Why a video agent takes no ``loras``: refused by the decorator as by the
+#: host, in these words.
+_NO_VIDEO_LORA = (
+    "the engine loads LoRAs into image models only in this version: its check that a LoRA is "
+    "taken whole (the layers its file has weights for, counted against the layers that took "
+    "it) is held to image pipelines, and to no video model's transformer"
+)
+#: The frame rate a family's video is made to be played at, where the
+#: agent gives no ``fps`` and the call takes no ``frame_rate``: the rate
+#: diffusers 0.43.0's own example of the pipeline writes its video at (the
+#: file and line of each, under ``src/diffusers/pipelines/``). A call that
+#: takes ``frame_rate`` (LTX) is given the file's rate, its own default 25
+#: when the agent gives none.
+FAMILY_FPS = {
+    "CogVideoXPipeline": 8,  # cogvideo/pipeline_cogvideox.py:63
+    "CogVideoXImageToVideoPipeline": 8,  # cogvideo/pipeline_cogvideox_image2video.py:62
+    "WanPipeline": 16,  # wan/pipeline_wan.py:73
+    "WanImageToVideoPipeline": 16,  # wan/pipeline_wan_i2v.py:91
+    "SanaVideoPipeline": 16,  # sana_video/pipeline_sana_video.py:121
+    "Kandinsky5T2VPipeline": 24,  # kandinsky5/pipeline_kandinsky.py:93
+    "MotifVideoPipeline": 24,  # motif_video/pipeline_motif_video.py:69
+}
+#: The frame rate of a video file of any other pipeline, when the agent
+#: gives no ``fps``: wfpy's own, said as such on the run's line.
+DEFAULT_FPS = 8
+#: A GIF holds each frame's time in hundredths of a second, which Pillow
+#: truncates (``int(duration / 10)``), and ``export_to_gif`` gives it
+#: ``1000 // fps`` ms: no rate above 100 can be held.
+GIF_MAX_FPS = 100
+#: What writing an .mp4 needs (``diffusers.utils.export_to_video``), as the
+#: modules and the distributions a message names.
+_MP4_NEEDS = (("imageio", "imageio"), ("imageio_ffmpeg", "imageio-ffmpeg"))
+#: What transformers needs to read a tokenizer that ships only a
+#: SentencePiece file (``spiece.model``, ``tokenizer.model``) and no
+#: ``tokenizer.json``: T5's, CogVideoX's.
+_SENTENCEPIECE_NEEDS = (("sentencepiece", "sentencepiece"), ("google.protobuf", "protobuf"))
 #: The arguments of a call the engine sets itself, or would, which
 #: ``options["extra"]`` may not give (``_generation_runtime.OWNED_ARGUMENTS``
 #: refuses them when the class is made).
@@ -644,7 +691,16 @@ _OWNED_ARGUMENTS = (
     "callback_on_step_end_tensor_inputs",
     "callback",
     "callback_steps",
+    "num_frames",
+    "frames",
+    "frame_rate",
+    "num_videos_per_prompt",
 )
+#: Arguments of a video call the engine sets itself and an image call may
+#: take: Sana Video's ``use_resolution_binning`` is false, so that the size
+#: made is the size asked (with it, the call makes the nearest size of its
+#: own table and resizes the frames back).
+_VIDEO_OWNED_ARGUMENTS = ("use_resolution_binning",)
 #: The samplers of ``options["sampler"]`` (``_generation_runtime.SAMPLERS``
 #: holds the same names): a scheduler class of diffusers, made for one call
 #: from the configuration of the pipeline's own scheduler with these values
@@ -686,7 +742,8 @@ _HEADER_LIMIT = 100 * _MIB
 
 class DiffusersModel:
     """A loaded pipeline, and those made from it with ``from_pipe``, which
-    share its weights and so its lock (``Loaded.call_lock``)."""
+    share its weights and so its lock (``Loaded.call_lock``). A video model
+    is one pipeline, the class its ``model_index.json`` names (``video``)."""
 
     def __init__(
         self,
@@ -698,13 +755,17 @@ class DiffusersModel:
         pipe: Any,
         weights_mb: int,
         notes: list[str],
+        kind: str = "image",
     ) -> None:
         self.host = host
         self.label = label
         self.device = device
         self.dtype = dtype
         self.offload = offload
-        self.pipelines: dict[str, Any] = {"text-to-image": pipe}
+        self.kind = kind
+        #: The form of the pipeline loaded: the others are made from it.
+        self.base = "video" if kind == "video" else "text-to-image"
+        self.pipelines: dict[str, Any] = {self.base: pipe}
         self.weights_mb = weights_mb
         #: The weights the model keeps on the device between its calls: none
         #: with an offload, which keeps them in the CPU's memory.
@@ -724,12 +785,12 @@ class DiffusersModel:
         if form not in self.pipelines:
             auto = getattr(diffusers, _FROM_PIPE[form])
             try:
-                made = auto.from_pipe(self.pipelines["text-to-image"])
+                made = auto.from_pipe(self.pipelines[self.base])
             except ValueError as exc:
                 raise HostError(
                     "unsupported-pipeline",
                     f"{self.label}: diffusers makes no {form} pipeline from "
-                    f"{type(self.pipelines['text-to-image']).__name__}: {exc}",
+                    f"{type(self.pipelines[self.base]).__name__}: {exc}",
                 ) from None
             _check_cancellable(made, self.label)
             made.set_progress_bar_config(disable=True)
@@ -738,7 +799,7 @@ class DiffusersModel:
 
     def describe(self, packages: dict[str, str]) -> dict[str, Any]:
         return {
-            "pipeline": type(self.pipelines["text-to-image"]).__name__,
+            "pipeline": type(self.pipelines[self.base]).__name__,
             "weightsMb": self.weights_mb,
             "device": self.device,
             "dtype": self.dtype,
@@ -1100,7 +1161,10 @@ class DiffusersEngine(Engine):
             downloaded = True
         if folder is None:
             return {"cached": False, "reason": why, "cache": _hub_cache()}
-        _check_folder(folder, _model_index(folder, label), label, self._diffusers)
+        index = _model_index(folder, label)
+        _check_folder(folder, index, label, self._diffusers)
+        # A tokenizer this host cannot read is said by the check too.
+        _check_tokenizers(job.host, folder, index, label)
         files, size = _folder_size(folder)
         return {
             "cached": True,
@@ -1145,12 +1209,9 @@ class DiffusersEngine(Engine):
         torch, diffusers = self._modules(host)
         label = _model_label(request)
         name = str(request.get("name") or request.get("model") or "")
-        if (request.get("kind") or "image") != "image":
-            raise HostError(
-                "unsupported-pipeline",
-                f"{label}: the diffusers engine of this version of wfpy makes images; video on "
-                "it comes in a later version",
-            )
+        kind = str(request.get("kind") or "image")
+        if kind not in ("image", "video"):
+            raise HostError("bad-request", f"kind {kind!r} is neither image nor video")
         device = self._device(host)
         offload = str(request.get("offload") or "none")
         if offload not in _OFFLOADS:
@@ -1166,6 +1227,19 @@ class DiffusersEngine(Engine):
         folder = self._folder(request, job)
         index = _model_index(folder, label)
         components = _check_folder(folder, index, label, diffusers)
+        # The class the model names: a video agent loads it, and an image
+        # agent is told when it names a video pipeline (no weight read yet).
+        named = getattr(diffusers, str(index.get("_class_name")))
+        if kind == "video":
+            _check_cancellable(named, label)
+            _check_video_pipeline(named, label)
+        elif _makes_frames(named):
+            raise HostError(
+                "unsupported-pipeline",
+                f"{label}: it is a video model ({named.__name__}), and the agent's output ports "
+                "are images: give the agent video output ports (.mp4, .gif)",
+            )
+        _check_tokenizers(host, folder, index, label)
         variant = str(request.get("variant") or "") or None
         weights_mb = _weights_mb(folder, components, variant, _DTYPE_BYTES[dtype_name])
         if offload == "none" and device.startswith("cuda"):
@@ -1186,7 +1260,10 @@ class DiffusersEngine(Engine):
         pipe: Any = None
         failed: HostError | None = None
         try:
-            pipe = diffusers.AutoPipelineForText2Image.from_pretrained(folder, **kwargs)
+            if kind == "video":
+                pipe = named.from_pretrained(folder, **kwargs)
+            else:
+                pipe = diffusers.AutoPipelineForText2Image.from_pretrained(folder, **kwargs)
             _check_cancellable(pipe, label)
             pipe.set_progress_bar_config(disable=True)
             if offload == "none":
@@ -1200,8 +1277,8 @@ class DiffusersEngine(Engine):
                     onload_device=torch.device(device), offload_type="leaf_level"
                 )
             if request.get("vaeTiling"):
-                vae = getattr(pipe, "vae", None)
-                if vae is not None and callable(getattr(vae, "enable_tiling", None)):
+                vae: Any = getattr(pipe, "vae", None)
+                if _tiles(vae):
                     vae.enable_tiling()
                 else:
                     notes.append(
@@ -1212,11 +1289,15 @@ class DiffusersEngine(Engine):
         except oom as exc:
             failed = HostError("out-of-memory", _oom_message(host, device, "loading", name, exc))
         except ValueError as exc:
-            # AutoPipelineForText2Image knows no text-to-image class for it.
-            failed = HostError(
-                "unsupported-pipeline",
-                f"{label}: diffusers has no text-to-image pipeline for it: {exc}",
-            )
+            if kind == "image":
+                # AutoPipelineForText2Image knows no text-to-image class for it.
+                failed = HostError(
+                    "unsupported-pipeline",
+                    f"{label}: diffusers has no text-to-image pipeline for it: {exc}",
+                )
+            else:
+                traceback.print_exc()
+                failed = HostError("failed", f"{label}: the load raised ValueError: {exc}")
         except Exception as exc:  # noqa: BLE001 - said, once the memory is given back
             traceback.print_exc()
             failed = HostError("failed", f"{label}: the load raised {type(exc).__name__}: {exc}")
@@ -1226,7 +1307,9 @@ class DiffusersEngine(Engine):
             pipe = None
             _free_memory(torch, device)
             raise failed
-        return DiffusersModel(host, label, device, dtype_name, offload, pipe, weights_mb, notes)
+        return DiffusersModel(
+            host, label, device, dtype_name, offload, pipe, weights_mb, notes, kind
+        )
 
     def describe(self, model: Any) -> dict[str, Any]:
         result: dict[str, Any] = model.describe(self.packages)
@@ -1241,6 +1324,8 @@ class DiffusersEngine(Engine):
         cancel: Request,
         on_step: Callable[[int, int], None],
     ) -> dict[str, Any]:
+        if model.kind == "video":
+            return self._generate_video(model, request, cancel, on_step)
         torch = self._torch
         inputs = {str(role): str(path) for role, path in (request.get("inputs") or {}).items()}
         form = _FORMS.get(frozenset(inputs))
@@ -1394,6 +1479,196 @@ class DiffusersEngine(Engine):
                 "of the device now"
             )
             reply["overBudget"] = past
+        return reply
+
+    def _generate_video(
+        self,
+        model: DiffusersModel,
+        request: dict[str, Any],
+        cancel: Request,
+        on_step: Callable[[int, int], None],
+    ) -> dict[str, Any]:
+        """A video for each output port, each a call of the pipeline the model
+        names, with the port's seed: text to video, or image to video from
+        the reference where the pipeline's call takes an image. A cancel ends
+        the generation at the end of a step, or between two ports."""
+        torch = self._torch
+        inputs = {str(role): str(path) for role, path in (request.get("inputs") or {}).items()}
+        pipe = model.pipelines[model.base]
+        name = type(pipe).__name__
+        params = _call_parameters(pipe)
+        if set(inputs) - {"reference"}:
+            raise HostError(
+                "bad-options",
+                "the diffusers engine takes one image input for a video, its reference (the first "
+                f"frame of an image-to-video model), not {', '.join(sorted(inputs))}",
+            )
+        image = params.get("image")
+        if image is not None and image.default is inspect.Parameter.empty and not inputs:
+            raise HostError(
+                "bad-options",
+                f"{name} makes a video from an image: give the agent an image input, the video's "
+                "first frame",
+            )
+        if request.get("loras"):
+            raise HostError(
+                "bad-options", f"{_NO_VIDEO_LORA}: remove options['loras'] from the video agent"
+            )
+        options = dict(request.get("options") or {})
+        if "sampler" in options:
+            raise HostError("bad-options", f"{_NO_SAMPLER}: remove options['sampler']")
+        unknown = sorted(set(options) - set(_VIDEO_OPTIONS))
+        if unknown:
+            raise HostError(
+                "bad-options",
+                f"the diffusers engine takes no option {', '.join(unknown)} for a video; it "
+                f"takes {', '.join(_VIDEO_OPTIONS)}",
+            )
+        outputs = list(request.get("outputs") or [])
+        if any(str(o.get("ext") or "").lower() == ".mp4" for o in outputs):
+            _check_mp4_writer(model.host)
+        utils = importlib.import_module("diffusers.utils")
+        pil = importlib.import_module("PIL.Image")
+        ops = importlib.import_module("PIL.ImageOps")
+        images = {role: _open_image(pil, ops, role, path) for role, path in inputs.items()}
+        # Every call is made, and so checked, before the first runs.
+        calls = [
+            _video_call(pipe, request, options, images, output, model.device, torch)
+            for output in outputs
+        ]
+        _check_size(pipe, options, "frames")
+        vae = getattr(pipe, "vae", None)
+        tiles = _tiles(vae)
+        wanted = bool(options.get("vae_tiling", True))
+        if wanted and not tiles and "vae_tiling" in options:
+            raise HostError(
+                "bad-options",
+                f"{name} has no VAE that tiles: remove options['vae_tiling']",
+            )
+        tiled = wanted and tiles
+        cuda = model.device.startswith("cuda")
+        before = 0
+        if cuda:
+            torch.cuda.reset_peak_memory_stats(model.device)
+            before = int(torch.cuda.memory_allocated(model.device))
+        oom = _oom_types(torch)
+        count = len(outputs)
+        written: list[dict[str, Any]] = []
+        steps: Any = None
+        # The VAE's tiling is this call's: the load's state is back after it.
+        held = bool(getattr(vae, "use_tiling", False)) if tiles else False
+        try:
+            _set_tiling(vae, tiles, tiled, name)
+            for index, (output, (call, fps, origin)) in enumerate(zip(outputs, calls)):
+                if cancel.cancelled.is_set():
+                    # Between two ports, as at the end of a step.
+                    raise Cancelled()
+                began = time.monotonic()
+                stepped = [False]
+
+                def step_end(
+                    pipeline: Any,
+                    step: int,
+                    timestep: Any,
+                    tensors: dict[str, Any],
+                    index: int = index,
+                    call: dict[str, Any] = call,
+                    stepped: list[bool] = stepped,
+                ) -> Any:
+                    stepped[0] = True
+                    total = int(
+                        getattr(pipeline, "num_timesteps", None)
+                        or call.get("num_inference_steps")
+                        or 0
+                    )
+                    on_step(index * total + int(step) + 1, total * count)
+                    return tensors
+
+                call["callback_on_step_end"] = step_end
+                failed: HostError | None = None
+                try:
+                    result = pipe(**call)
+                except (Cancelled, HostError):
+                    raise
+                except oom as exc:
+                    said = _oom_message(
+                        model.host,
+                        model.device,
+                        "generating with",
+                        _name_of(model),
+                        exc,
+                        model,
+                        video=True,
+                    )
+                    failed = HostError("out-of-memory", said, untrusted=True)
+                except ValueError as exc:
+                    if stepped[0]:
+                        failed = HostError(
+                            "failed", f"{name} raised ValueError: {exc}", untrusted=True
+                        )
+                    else:
+                        failed = HostError("bad-options", f"{name} refused the options: {exc}")
+                except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
+                    traceback.print_exc()
+                    said = f"{name} raised {type(exc).__name__}: {exc}"
+                    failed = HostError("failed", said, untrusted=True)
+                if failed is not None:
+                    # Raised once the handler has ended (the traceback holds
+                    # the call's frames and the tensors in them).
+                    raise failed
+                frames = list((getattr(result, "frames", None) or [[]])[0])
+                del result
+                if not frames:
+                    raise HostError("failed", f"{name} made no frame for output {output['port']!r}")
+                _check_not_blank_video(frames, output, model, name)
+                steps = getattr(pipe, "num_timesteps", None) or call.get("num_inference_steps")
+                item = _write_video(utils, pil, frames, output, fps)
+                item["fpsFrom"] = origin
+                item["ms"] = int((time.monotonic() - began) * 1000)
+                written.append(item)
+                del frames
+        except BaseException:
+            # A generation that ends without its every video delivers none:
+            # the files of the ports before are taken away.
+            for item in written:
+                try:
+                    os.remove(item["path"])
+                except OSError:
+                    pass
+            raise
+        finally:
+            _set_tiling(vae, tiles, held, name)
+        reply: dict[str, Any] = {
+            "outputs": written,
+            "steps": steps,
+            "pipeline": name,
+            "vaeTiling": tiled,
+        }
+        if not tiles and wanted:
+            reply["notes"] = [f"vae_tiling: {name} has no VAE that tiles; it was not tiled"]
+        asked = options.get("frames")
+        if asked is not None and any(item["framesMade"] != asked for item in written):
+            reply["framesAsked"] = int(asked)
+            rule = _frames_rule(pipe)
+            if rule:
+                reply["framesRule"] = rule
+        unused = _negative_prompt_unused(pipe, request, calls[0][0] if calls else None)
+        if unused is not None:
+            reply["negativePromptUnused"] = unused
+        if cuda:
+            added = max(0, int(torch.cuda.max_memory_allocated(model.device)) - before) // _MIB
+            model.call_mb = max(model.call_mb or 0, added)
+            reply["peakMb"] = model.device_weights_mb + added
+            past = _past_the_budget(model.host, torch, model.device)
+            if past is not None:
+                _free_memory(torch, model.device)
+                after = int(torch.cuda.memory_reserved(model.device)) // _MIB
+                past["heldAfterMb"] = after
+                past["message"] += (
+                    f"; it gave PyTorch's cache back after the generation, and holds {after:,} "
+                    "MB of the device now"
+                )
+                reply["overBudget"] = past
         return reply
 
     def release(self, model: Any) -> None:
@@ -2383,15 +2658,32 @@ def _oom_types(torch: Any) -> tuple[type[BaseException], ...]:
 
 
 def _oom_message(
-    host: Host, device: str, doing: str, name: str, exc: BaseException, model: Any = None
+    host: Host,
+    device: str,
+    doing: str,
+    name: str,
+    exc: BaseException,
+    model: Any = None,
+    *,
+    video: bool = False,
 ) -> str:
     """The message of an out-of-memory error; what is loaded besides
-    ``model``, which the host releases."""
+    ``model``, which the host releases. A video's names the two settings to
+    try: the VAE's tiling, which its decode needs on a GPU of 32 GB, and an
+    offload."""
     loaded = [entry for entry in host.loaded_entries() if entry.model is not model]
-    return (
+    head = (
         f"host '{host.name}' ({device}) ran out of memory {doing} '{name}': {_first_line(exc)}. "
-        f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. Give "
-        f"the host more memory, ask for a smaller size, or set an offload in [models.{name}]."
+        f"Loaded{' besides it' if model is not None else ''}: {_loaded_listing(loaded)}. "
+    )
+    if video:
+        return head + (
+            "Two settings make a video fit: the VAE's tiling (options['vae_tiling'], on unless "
+            f'the agent turns it off), and an offload in [models.{name}] (offload = "model", '
+            'then "sequential"); fewer frames or a smaller size fit too.'
+        )
+    return head + (
+        f"Give the host more memory, ask for a smaller size, or set an offload in [models.{name}]."
     )
 
 
@@ -2407,15 +2699,94 @@ def _free_memory(torch: Any, device: str) -> None:
 def _check_cancellable(pipe: Any, label: str) -> None:
     """Refuse a pipeline that cannot be cancelled between its steps: its
     call takes no ``callback_on_step_end``."""
-    try:
-        params = inspect.signature(pipe.__call__).parameters
-    except (TypeError, ValueError):
-        params = {}  # type: ignore[assignment]
-    if "callback_on_step_end" not in params:
+    if "callback_on_step_end" not in _call_parameters(pipe):
         raise HostError(
             "unsupported-pipeline",
-            f"{label}: {type(pipe).__name__} takes no callback_on_step_end, so a generation "
+            f"{label}: {_class_name(pipe)} takes no callback_on_step_end, so a generation "
             "could not be cancelled between its steps, and wfpy runs only pipelines that can be",
+        )
+
+
+def _call_parameters(pipe: Any) -> Any:
+    """The parameters of a pipeline's call, of a pipeline or of its class;
+    none where they cannot be read."""
+    try:
+        return inspect.signature(pipe.__call__).parameters
+    except (TypeError, ValueError):
+        return {}
+
+
+def _class_name(pipe: Any) -> str:
+    return pipe.__name__ if isinstance(pipe, type) else type(pipe).__name__
+
+
+#: The arguments of a video pipeline's call that take the frame count:
+#: ``frames`` is Sana Video's.
+_FRAME_ARGUMENTS = ("num_frames", "frames")
+
+
+def _makes_frames(pipe: Any) -> bool:
+    """Whether a pipeline (or its class) makes videos: its call takes a
+    frame count."""
+    params = _call_parameters(pipe)
+    return any(arg in params for arg in _FRAME_ARGUMENTS)
+
+
+def _check_video_pipeline(pipe: Any, label: str) -> None:
+    """Refuse (``unsupported-pipeline``) a video agent's model whose pipeline
+    makes images (its call takes no frame count), or takes no prompt."""
+    if not _makes_frames(pipe):
+        raise HostError(
+            "unsupported-pipeline",
+            f"{label}: {_class_name(pipe)} makes images, not videos (its call takes no "
+            "num_frames): give the agent image output ports, or name a video model",
+        )
+    if "prompt" not in _call_parameters(pipe):
+        # Stable Video Diffusion's: an image alone makes its video.
+        raise HostError(
+            "unsupported-pipeline",
+            f"{label}: {_class_name(pipe)} takes no prompt (its call makes a video of an image "
+            "alone), and a video agent of wfpy gives its pipeline a prompt in this version",
+        )
+
+
+def _found(module: str) -> bool:
+    """Whether ``module`` can be imported, a dotted name whose parent is
+    missing included."""
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _check_tokenizers(host: Host, folder: str, index: dict[str, Any], label: str) -> None:
+    """Refuse (``engine-missing``), before any weight is read, a model with a
+    tokenizer that ships only a SentencePiece file (``spiece.model`` and no
+    ``tokenizer.json``: T5's, as CogVideoX's) on an interpreter without the
+    packages transformers reads such a file through. transformers would say
+    that ``tiktoken`` is required, after a fallback it takes when it cannot
+    read the file, which names neither of them."""
+    for component, (_library, cls) in _components(index).items():
+        if "Tokenizer" not in str(cls):
+            continue
+        try:
+            names = os.listdir(os.path.join(folder, component))
+        except OSError:
+            continue
+        pieces = sorted(n for n in names if n.endswith(".model"))
+        if "tokenizer.json" in names or not pieces:
+            continue
+        missing = [dist for module, dist in _SENTENCEPIECE_NEEDS if not _found(module)]
+        if not missing:
+            continue
+        are = "is" if len(missing) == 1 else "are"
+        raise HostError(
+            "engine-missing",
+            f"{label}: its {component} is a SentencePiece file ({component}/{pieces[0]}) with no "
+            f"tokenizer.json, which transformers reads only through {' and '.join(missing)}; "
+            f"{'it' if len(missing) == 1 else 'they'} {are} not installed for the interpreter of "
+            f"host '{host.name}' ({sys.executable}): install wfpy[local] in it (or "
+            f"{' '.join(missing)}, where wfpy is not installed)",
         )
 
 
@@ -2473,18 +2844,28 @@ def _to_8_bits(image: Any, role: str, path: str) -> Any:
 
 
 def _size_factor(pipe: Any) -> int:
-    """The number a pipeline's sides are multiples of: its image processor's
-    scale factor (16 for FLUX, whose latents are packed two by two), and its
-    VAE's scale factor times its transformer's patch size where it has one
-    (16 for Stable Diffusion 3); 8 for SDXL, 1 for a pipeline that says
-    neither."""
+    """The number a pipeline's sides are multiples of: its image and video
+    processors' scale factors (16 for FLUX, whose latents are packed two by
+    two; 32 for LTX, which names its VAE's factor no other way), and its
+    VAE's scale factor (``vae_scale_factor``, a video pipeline's
+    ``vae_scale_factor_spatial``) times its transformer's spatial patch where
+    it has one: an int (2 for Stable Diffusion 3, CogVideoX and HunyuanVideo)
+    or a list of the time's and the two sides' (Wan's ``[1, 2, 2]``, a list
+    as its ``config.json`` gives it, or a tuple). 8 for SDXL, 16 for
+    CogVideoX and Wan, 1 for a pipeline that says none."""
     factors = [1]
-    processor = getattr(getattr(pipe, "image_processor", None), "config", None)
-    factors.append(getattr(processor, "vae_scale_factor", None) or 1)
-    vae = getattr(pipe, "vae_scale_factor", None) or 1
+    for name in ("image_processor", "video_processor"):
+        processor = getattr(getattr(pipe, name, None), "config", None)
+        factors.append(getattr(processor, "vae_scale_factor", None) or 1)
+    vae = getattr(pipe, "vae_scale_factor", None) or getattr(pipe, "vae_scale_factor_spatial", None)
     denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
     patch = getattr(getattr(denoiser, "config", None), "patch_size", None)
-    factors.append(vae * (patch if isinstance(patch, int) and patch > 0 else 1))
+    if isinstance(patch, (list, tuple)):
+        # The time's patch first, then the sides': the sides' alone count.
+        sides = [p for p in patch[-2:] if isinstance(p, int) and p > 0]
+        patch = math.lcm(*sides) if sides else None
+    if isinstance(vae, int) and vae > 0:
+        factors.append(vae * (patch if isinstance(patch, int) and patch > 0 else 1))
     factor = 1
     for value in factors:
         if isinstance(value, int) and value > 0:
@@ -2492,11 +2873,12 @@ def _size_factor(pipe: Any) -> int:
     return factor
 
 
-def _check_size(pipe: Any, options: dict[str, Any]) -> None:
+def _check_size(pipe: Any, options: dict[str, Any], made: str = "images") -> None:
     """Refuse (``bad-options``) a size whose sides are not multiples of the
     pipeline's factor, before the pipeline is called: text to image and
     inpainting refuse it in their check of the arguments, and image to image
-    makes an image smaller than the size asked for."""
+    makes an image smaller than the size asked for; a video pipeline would
+    refuse it, or crop its latents."""
     if not options.get("size"):
         return
     width, height = _size(options, (0, 0))
@@ -2512,7 +2894,7 @@ def _check_size(pipe: Any, options: dict[str, Any]) -> None:
 
     raise HostError(
         "bad-options",
-        f"{type(pipe).__name__} makes images whose sides are multiples of {factor}, and size = "
+        f"{type(pipe).__name__} makes {made} whose sides are multiples of {factor}, and size = "
         f"{width}x{height} is not: give {down(width)}x{down(height)} or {up(width)}x{up(height)}",
     )
 
@@ -2606,9 +2988,14 @@ def _call_arguments(
     ]
     put("generator", generators, "the seeds")
     put("output_type", "pil", "the files")
-    # options['extra']: arguments given as written, each one the call names
-    # (a call's **kwargs would take any name, and SDXL's drops those it does
-    # not know), and none the engine sets itself.
+    _put_extra(call, params, name, options)
+    return call
+
+
+def _put_extra(call: dict[str, Any], params: Any, name: str, options: dict[str, Any]) -> None:
+    """options['extra']: arguments given as written, each one the call names
+    (a call's **kwargs would take any name, and SDXL's drops those it does
+    not know), and none the engine sets itself."""
     named = {arg for arg, p in params.items() if p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)}
     for arg, value in dict(options.get("extra") or {}).items():
         if arg in call or arg in _OWNED_ARGUMENTS:
@@ -2618,7 +3005,164 @@ def _call_arguments(
         if arg not in named:
             raise HostError("bad-options", f"{name} takes no {arg}, which options['extra'] gives")
         call[arg] = value
-    return call
+
+
+def _video_call(
+    pipe: Any,
+    request: dict[str, Any],
+    options: dict[str, Any],
+    images: dict[str, Any],
+    output: dict[str, Any],
+    device: str,
+    torch: Any,
+) -> tuple[dict[str, Any], int, str]:
+    """The call of a video pipeline that makes one output, by the call's
+    signature, the frame rate of its file, and what gave that rate: the
+    agent's ``fps`` (``agent``), the call's own ``frame_rate`` (``call``),
+    the family's example (``family``, ``FAMILY_FPS``) or wfpy (``wfpy``,
+    ``DEFAULT_FPS``). One call makes one video: a
+    call's ``num_videos_per_prompt`` is 1 (CogVideoX's call sets it to 1
+    whatever it is given), and each output port is a call of its own, with
+    its own seed. An option the call does not take is refused."""
+    params = _call_parameters(pipe)
+    name = type(pipe).__name__
+    call: dict[str, Any] = {"prompt": str(request.get("prompt") or "")}
+
+    def put(arg: str, value: Any, given_by: str) -> None:
+        if arg not in params:
+            raise HostError("bad-options", f"{name} takes no {arg}, which {given_by} gives")
+        call[arg] = value
+
+    if request.get("negativePrompt") is not None:
+        put("negative_prompt", str(request["negativePrompt"]), "the negative prompt")
+    if options.get("size"):
+        call["width"], call["height"] = _size(options, (0, 0))
+    if "frames" in options:
+        arg = next(a for a in _FRAME_ARGUMENTS if a in params)
+        call[arg] = int(options["frames"])
+    rate = params.get("frame_rate")
+    if "fps" in options:
+        fps, origin = int(options["fps"]), "agent"
+        if rate is not None:
+            call["frame_rate"] = fps
+    elif rate is not None and isinstance(rate.default, int) and rate.default > 0:
+        fps, origin = rate.default, "call"
+    elif name in FAMILY_FPS:
+        fps, origin = FAMILY_FPS[name], "family"
+    else:
+        fps, origin = DEFAULT_FPS, "wfpy"
+    if str(output.get("ext") or "").lower() == ".gif" and fps > GIF_MAX_FPS:
+        raise HostError(
+            "bad-options",
+            f"a .gif holds a frame's time in hundredths of a second, so no rate above "
+            f"{GIF_MAX_FPS} fps, and options['fps'] is {fps}: give a lower fps, or the output "
+            "port the extension .mp4",
+        )
+    if "steps" in options:
+        put("num_inference_steps", int(options["steps"]), "options['steps']")
+    if "guidance" in options:
+        put("guidance_scale", float(options["guidance"]), "options['guidance']")
+    if "strength" in options:
+        put("strength", float(options["strength"]), "options['strength']")
+    if "reference" in images:
+        put("image", images["reference"], "a reference image")
+    if "num_videos_per_prompt" in params:
+        call["num_videos_per_prompt"] = 1
+    call["generator"] = torch.Generator(device=device).manual_seed(int(output["seed"]))
+    put("output_type", "pil", "the files")
+    for arg in _VIDEO_OWNED_ARGUMENTS:
+        if arg in dict(options.get("extra") or {}):
+            raise HostError(
+                "bad-options", f"options['extra'] gives {arg}, which the engine sets itself"
+            )
+    if "use_resolution_binning" in params:
+        # Sana Video's: false, so that the size made is the size asked, and
+        # the engine's own check of the size is the one that speaks.
+        call["use_resolution_binning"] = False
+    _put_extra(call, params, name, options)
+    return call, fps, origin
+
+
+def _frames_rule(pipe: Any) -> str | None:
+    """Which frame counts a video pipeline gives back as asked, in words a
+    user can plan with, where it holds for every count; None where wfpy
+    knows no such rule. CogVideoX's: its call makes ``(n - 1) // 4 + 1``
+    latent frames of ``n`` asked, and its VAE decodes them two at a time,
+    the first three together when their count is odd
+    (``AutoencoderKLCogVideoX._decode``, ``num_latent_frames_batch_size``):
+    1 latent frame gives 1 frame, and 2m give 8m and 2m + 1 give 8m + 1,
+    tiled or not (measured on the VAE of diffusers 0.43.0). So 1, 8, 9, 16,
+    17, ... come back as asked, and 5 gives 8, 10 gives 9, 13 gives 16."""
+    vae = getattr(pipe, "vae", None)
+    if (
+        type(vae).__name__ == "AutoencoderKLCogVideoX"
+        and getattr(vae, "num_latent_frames_batch_size", None) == 2
+        and getattr(pipe, "vae_scale_factor_temporal", None) == 4
+    ):
+        return (
+            f"{type(pipe).__name__} gives back as asked a count that is a multiple of 8 or one "
+            "more (1, 8, 9, 16, 17, ..., 48, 49), and changes any other"
+        )
+    return None
+
+
+def _check_mp4_writer(host: Host) -> None:
+    """Refuse (``engine-missing``), before any step, an .mp4 output on an
+    interpreter that cannot write one: ``export_to_video`` falls back to
+    OpenCV without imageio, and raises after the generation with imageio
+    but without imageio-ffmpeg (``AttributeError: Found an existing imageio
+    backend ...``)."""
+    missing = [dist for module, dist in _MP4_NEEDS if not _found(module)]
+    why = ""
+    if not missing:
+        try:
+            importlib.import_module("imageio_ffmpeg").get_ffmpeg_exe()
+            return
+        except Exception as exc:  # noqa: BLE001 - said as the reason
+            why = f"imageio-ffmpeg finds no ffmpeg: {type(exc).__name__}: {_first_line(exc)}"
+    else:
+        are = "is" if len(missing) == 1 else "are"
+        why = f"it needs {' and '.join(missing)}, which {are} not installed for this interpreter"
+    raise HostError(
+        "engine-missing",
+        f"host '{host.name}' ({sys.executable}): an .mp4 file is written through imageio's "
+        f"ffmpeg, and {why}: install wfpy[video] in it (or imageio imageio-ffmpeg, where wfpy "
+        "is not installed), or give the output port the extension .gif",
+    )
+
+
+def _write_video(
+    utils: Any, pil: Any, frames: list[Any], output: dict[str, Any], fps: int
+) -> dict[str, Any]:
+    """Write one video at the path the request gives, in the format of its
+    extension: an .mp4 through diffusers' ``export_to_video`` (imageio's
+    ffmpeg, libx264), a .gif through ``export_to_gif`` (Pillow). Its
+    figures are the file's: a GIF's frame count is read back (Pillow merges
+    a frame equal to the one before it, its time added to that one's), and
+    its rate is the one its frame time in hundredths of a second gives
+    (``export_to_gif`` writes ``1000 // fps`` ms, which Pillow truncates)."""
+    path = str(output["path"])
+    width, height = frames[0].size
+    item: dict[str, Any] = {
+        "port": output.get("port"),
+        "path": path,
+        "width": width,
+        "height": height,
+        "frames": len(frames),
+        "framesMade": len(frames),
+        "fps": fps,
+        "seed": int(output["seed"]),
+    }
+    if os.path.splitext(path)[1].lower() == ".mp4":
+        utils.export_to_video(frames, path, fps=fps)
+        return item
+    utils.export_to_gif(frames, path, fps=fps)
+    with pil.open(path) as held:
+        item["frames"] = int(getattr(held, "n_frames", 1))
+    centis = int((1000 // fps) / 10)
+    if centis * 10 * fps != 1000:
+        item["fileFps"] = round(100 / centis, 2)
+    return item
 
 
 #: diffusers' warning of a model part a LoRA has no key of
@@ -2841,6 +3385,67 @@ def _check_not_blank(
     )
 
 
+#: The pipelines that decide inside their call whether they run
+#: classifier-free guidance, by ``do_classifier_free_guidance = guidance_scale
+#: > 1.0``, and have no attribute that says it: CogVideoX's.
+_GUIDED_ABOVE_ONE = ("CogVideoX",)
+
+
+def _tiles(vae: Any) -> bool:
+    """Whether a VAE tiles: it holds ``use_tiling``. Every VAE of diffusers
+    has ``enable_tiling`` (``AutoencoderMixin``'s), which raises
+    ``NotImplementedError`` on one that does not."""
+    return (
+        vae is not None
+        and hasattr(vae, "use_tiling")
+        and callable(getattr(vae, "enable_tiling", None))
+        and callable(getattr(vae, "disable_tiling", None))
+    )
+
+
+def _set_tiling(vae: Any, tiles: bool, on: bool, name: str) -> None:
+    """Turn a VAE's tiling on or off, where it tiles; an error of it is said
+    as the VAE's, and the pipeline has not been called."""
+    if not tiles:
+        return
+    try:
+        if on:
+            vae.enable_tiling()
+        else:
+            vae.disable_tiling()
+    except Exception as exc:  # noqa: BLE001 - said, with its type
+        raise HostError(
+            "failed",
+            f"{name}'s VAE ({type(vae).__name__}) refused to turn its tiling "
+            f"{'on' if on else 'off'}: {type(exc).__name__}: {exc}",
+        ) from None
+
+
+def _check_not_blank_video(
+    frames: list[Any], output: dict[str, Any], model: Any, name: str
+) -> None:
+    """Refuse (``blank-output``) a video whose every frame is of one colour:
+    what a pipeline makes, without an error, of numbers that were not
+    finite. The pipeline did not raise, so the model is kept; nothing is
+    written."""
+    for frame in frames:
+        extrema = frame.getextrema()
+        bands = extrema if isinstance(extrema[0], tuple) else (extrema,)
+        if any(low != high for low, high in bands):
+            return
+    extrema = frames[0].getextrema()
+    bands = extrema if isinstance(extrema[0], tuple) else (extrema,)
+    value = ", ".join(str(low) for low, _ in bands)
+    table = _name_of(model)
+    raise HostError(
+        "blank-output",
+        f"{name} made a video whose {len(frames)} frames are each of one colour for output "
+        f"{output.get('port')!r} (the first every pixel {value}), and it was not delivered: the "
+        f'model\'s numbers were not finite at {model.dtype}; set dtype = "float32" (or '
+        f'"bfloat16", where the device runs it) in [models.{table}]. The model stays loaded',
+    )
+
+
 def _sampler(diffusers: Any, pipe: Any, options: dict[str, Any]) -> Any:
     """The scheduler of ``options["sampler"]`` for one call of ``pipe``, or
     None without the option: the entry's class of ``SAMPLERS``, made from
@@ -2924,13 +3529,18 @@ def _flow_matching(scheduler: Any) -> str:
     return ""
 
 
-def _negative_prompt_unused(pipe: Any, request: dict[str, Any]) -> dict[str, Any] | None:
+def _negative_prompt_unused(
+    pipe: Any, request: dict[str, Any], call: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     """What the reply says when a call was sent a negative prompt and ran
     without classifier-free guidance, which a diffusers pipeline needs to use
     it and turns off without a word (at a guidance of 1 or below, on SDXL).
     Read from the pipeline after its call (``do_classifier_free_guidance``,
-    which diffusers sets from the call's guidance and the model); a pipeline
-    without that attribute is not said to have dropped anything."""
+    which diffusers sets from the call's guidance and the model); for a
+    pipeline of ``_GUIDED_ABOVE_ONE``, which decides it inside its call
+    (``guidance_scale > 1.0``), from ``call``'s guidance or the call's
+    default. Another pipeline without that attribute is not said to have
+    dropped anything."""
     if not str(request.get("negativePrompt") or "").strip():
         return None
     try:
@@ -2938,6 +3548,14 @@ def _negative_prompt_unused(pipe: Any, request: dict[str, Any]) -> dict[str, Any
         guidance = getattr(pipe, "guidance_scale", None)
     except Exception:  # noqa: BLE001 - a property of the pipeline's own: nothing is said
         return None
+    if guided is None and call is not None and type(pipe).__name__.startswith(_GUIDED_ABOVE_ONE):
+        given = call.get("guidance_scale")
+        if given is None:
+            default = _call_parameters(pipe).get("guidance_scale")
+            given = getattr(default, "default", None)
+        if isinstance(given, (int, float)) and not isinstance(given, bool):
+            guidance = float(given)
+            guided = guidance > 1.0
     if guided is not False:
         return None
     unused: dict[str, Any] = {"pipeline": type(pipe).__name__}

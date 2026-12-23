@@ -219,9 +219,15 @@ class AutoencoderKL:
     def __init__(self, dtype: Any = None) -> None:
         self.dtype = dtype or torch.float32
         self.config = _VaeConfig()
+        self.use_tiling = False
 
     def enable_tiling(self) -> None:
         stub.record("vae.enable_tiling")
+        self.use_tiling = True
+
+    def disable_tiling(self) -> None:
+        stub.record("vae.disable_tiling")
+        self.use_tiling = False
 
 
 class _UNetConfig:
@@ -830,3 +836,645 @@ class AutoPipelineForInpainting:
     @classmethod
     def from_pipe(cls, pipeline: Any, **kwargs: Any) -> DiffusionPipeline:
         return _from_pipe(cls.__name__, pipeline)
+
+
+# ── Video ────────────────────────────────────────────────────────────────
+#
+# The video pipelines of diffusers 0.43 the engine loads by the class a
+# model's model_index.json names, with the arguments their calls take: a
+# frame count (``num_frames``, Sana Video's ``frames``), LTX's
+# ``frame_rate``, CogVideoX's image to video's required ``image``. As the
+# real ones, a call makes one video of PIL frames (``frames[0]``), whatever
+# ``num_videos_per_prompt`` says on CogVideoX; a count the VAE does not
+# make is changed without an error (CogVideoX floors the latent frames,
+# Wan rounds down with a warning); the sides are checked against the number each pipeline's check
+# of its inputs writes (8 for CogVideoX, whose true factor is 16; 16 for
+# Wan; 32 for LTX and Sana). The decode holds ``WFPY_STUB_DECODE_MB`` for
+# each 64 by 64 pixels of each latent frame, at most 16 such tiles at once
+# when the VAE tiles; ``WFPY_STUB_UNTILED_DECODE=oom`` fails a decode that
+# does not tile, as CogVideoX-2b's at its defaults on a GPU of 32 GB. A
+# VAE decodes ``latent`` frames into as many frames as the real one: CogVideoX's
+# two latent frames at a time (1 gives 1, 2m give 8m, 2m + 1 give 8m + 1),
+# the others ``(latent - 1) * temporal + 1``. ``WFPY_STUB_VIDEO_FAILS`` fails a
+# call of more than ``WFPY_STUB_VIDEO_FAILS_ABOVE`` frames: in its check, before
+# a step (``before``, a ValueError), after its first step (``step``, a
+# RuntimeError; ``step-value``, a ValueError) or in its decode (``decode``,
+# ``decode-value``). ``WFPY_STUB_DECODE_S`` is a decode's time. A frame's
+# colour moves with its index, as a picture that moves; with
+# ``WFPY_STUB_STILL_VIDEO`` every frame is the same.
+
+
+class _VideoVaeConfig:
+    force_upcast = False
+
+
+class _AutoencoderMixin:
+    """diffusers' ``AutoencoderMixin``: every VAE has ``enable_tiling``,
+    which raises on one that holds no ``use_tiling``."""
+
+    def enable_tiling(self) -> None:
+        if not hasattr(self, "use_tiling"):
+            raise NotImplementedError(
+                f"Tiling doesn't seem to be implemented for {self.__class__.__name__}."
+            )
+        stub.record("vae.enable_tiling", vae=type(self).__name__)
+        self.use_tiling = True
+
+    def disable_tiling(self) -> None:
+        stub.record("vae.disable_tiling", vae=type(self).__name__)
+        self.use_tiling = False
+
+    def _frames_of(self, latent: int, temporal: int) -> int:
+        """The frames its decode makes of ``latent`` latent frames."""
+        return (latent - 1) * temporal + 1
+
+
+class _VideoVae(_AutoencoderMixin):
+    """A video VAE: tiling on and off, as AutoencoderMixin's (``use_tiling``)."""
+
+    def __init__(self, dtype: Any = None) -> None:
+        self.dtype = dtype or torch.float32
+        self.config = _VideoVaeConfig()
+        self.use_tiling = False
+
+
+class AutoencoderKLCogVideoX(_VideoVae):
+    #: Its decode's latent frames at a time: 2, the first 3 together when
+    #: their count is odd (``_decode``).
+    num_latent_frames_batch_size = 2
+
+    def _frames_of(self, latent: int, temporal: int) -> int:
+        """Each pair of latent frames decodes to 8 frames, the first three
+        together to 9, one alone to 1 (measured on diffusers 0.43.0's VAE,
+        tiled and not)."""
+        if latent <= 1:
+            return 1
+        return 2 * temporal * (latent // 2) + latent % 2
+
+    def enable_tiling(
+        self,
+        tile_sample_min_height: int | None = None,
+        tile_sample_min_width: int | None = None,
+        tile_overlap_factor_height: float | None = None,
+        tile_overlap_factor_width: float | None = None,
+    ) -> None:
+        stub.record("vae.enable_tiling", vae=type(self).__name__)
+        self.use_tiling = True
+
+
+class AutoencoderKLWan(_VideoVae):
+    def enable_tiling(
+        self,
+        tile_sample_min_height: int | None = None,
+        tile_sample_min_width: int | None = None,
+        tile_sample_stride_height: float | None = None,
+        tile_sample_stride_width: float | None = None,
+    ) -> None:
+        stub.record("vae.enable_tiling", vae=type(self).__name__)
+        self.use_tiling = True
+
+
+class AutoencoderKLLTXVideo(_VideoVae):
+    def enable_tiling(
+        self,
+        tile_sample_min_height: int | None = None,
+        tile_sample_min_width: int | None = None,
+        tile_sample_min_num_frames: int | None = None,
+        tile_sample_stride_height: float | None = None,
+        tile_sample_stride_width: float | None = None,
+        tile_sample_stride_num_frames: int | None = None,
+    ) -> None:
+        stub.record("vae.enable_tiling", vae=type(self).__name__)
+        self.use_tiling = True
+
+
+class VideoProcessor(VaeImageProcessor):
+    """Its config's scale factor is the VAE's spatial one: a reference is
+    resized to the call's sides (``preprocess``)."""
+
+    @staticmethod
+    def classify_height_width_bin(height: int, width: int, ratios: dict) -> tuple[int, int]:
+        """The size of ``ratios`` whose aspect is nearest, as diffusers'."""
+        ar = float(height / width)
+        closest_ratio = min(ratios.keys(), key=lambda ratio: abs(float(ratio) - ar))
+        default_hw = ratios[closest_ratio]
+        return int(default_hw[0]), int(default_hw[1])
+
+
+class _TransformerConfig(_FrozenDict):
+    pass
+
+
+class _Transformer3D:
+    """A video transformer: its configuration read from the model's
+    ``transformer/config.json`` over the class's defaults."""
+
+    _defaults: dict[str, Any] = {}
+
+    def __init__(self, folder: str) -> None:
+        values = dict(self._defaults)
+        path = os.path.join(folder, "transformer", "config.json")
+        if os.path.exists(path):
+            with builtins.open(path, encoding="utf-8") as fp:
+                values.update(json.load(fp))
+        self.config = _TransformerConfig(values)
+
+
+class AutoencoderKLTemporalDecoder(_VideoVae):
+    pass
+
+
+class UNetSpatioTemporalConditionModel(_Transformer3D):
+    pass
+
+
+class CogVideoXTransformer3DModel(_Transformer3D):
+    _defaults = {
+        "patch_size": 2,
+        "patch_size_t": None,
+        "sample_frames": 49,
+        "sample_height": 60,
+        "sample_width": 90,
+    }
+
+
+class WanTransformer3DModel(_Transformer3D):
+    _defaults = {"patch_size": [1, 2, 2]}
+
+
+class LTXVideoTransformer3DModel(_Transformer3D):
+    _defaults = {"patch_size": 1, "patch_size_t": 1}
+
+
+class SanaVideoTransformer3DModel(_Transformer3D):
+    _defaults = {"patch_size": [1, 2, 2], "sample_size": 30}
+
+
+class HunyuanVideo15Transformer3DModel(_Transformer3D):
+    _defaults = {"patch_size": 1, "patch_size_t": 1}
+
+
+class CogVideoXDDIMScheduler(SchedulerMixin, ConfigMixin):
+    _compatibles = _KARRAS
+    _defaults = {**_COMMON, "snr_shift_scale": 3.0, "rescale_betas_zero_snr": True}
+
+
+class _VideoOutput:
+    def __init__(self, frames: list[list[Any]]) -> None:
+        self.frames = frames
+
+
+class _VideoPipeline(DiffusionPipeline):
+    """What the video stand-ins share. ``_vae`` and ``_transformer`` are the
+    classes of their components; ``_spatial`` and ``_temporal`` their VAE's
+    factors; ``_checked`` the number their check of the inputs writes."""
+
+    _vae: Any = AutoencoderKLCogVideoX
+    _transformer: Any = CogVideoXTransformer3DModel
+    _spatial = 8
+    _temporal = 4
+    _checked = 8
+
+    def __init__(self, path: str = "", dtype: Any = None) -> None:
+        super().__init__(path, dtype)
+        del self.unet, self.vae_scale_factor, self.image_processor
+        self.vae = self._vae(self.dtype)
+        self.transformer = self._transformer(path)
+        self.vae_scale_factor_spatial = self._spatial
+        self.vae_scale_factor_temporal = self._temporal
+        self.video_processor = VideoProcessor(vae_scale_factor=self._spatial)
+        self._guidance_scale = 1.0
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs: Any) -> Any:
+        return _load(cls, str(pretrained_model_name_or_path), kwargs)
+
+    @property
+    def num_timesteps(self) -> int | None:
+        return self._num_timesteps
+
+    @property
+    def guidance_scale(self) -> float:
+        return self._guidance_scale
+
+    def _frames_made(self, asked: int) -> int:
+        """The frames the pipeline makes of ``asked``: CogVideoX's
+        ``latent_frames = (num_frames - 1) // vae_scale_factor_temporal + 1``,
+        decoded by its VAE."""
+        latent = (asked - 1) // self._temporal + 1
+        return int(self.vae._frames_of(latent, self._temporal))
+
+    def _video(
+        self,
+        call: dict[str, Any],
+        frames: int,
+        width: int,
+        height: int,
+        resized: tuple[int, int] | None = None,
+    ) -> _VideoOutput:
+        """Run a video call: record it, check its sides, its steps (each
+        calling the callback), its decode, and the frames, of the seed's
+        colour moving with their index (black where the numbers were not
+        finite), resized to ``resized`` where the call binned its size."""
+        generator = call.get("generator")
+        image = call.get("image")
+        self._prompt = call.get("prompt")
+        stub.record(
+            "pipe.call",
+            pipeline=type(self).__name__,
+            prompt=call.get("prompt"),
+            negative_prompt=call.get("negative_prompt"),
+            height=height,
+            width=width,
+            frames_asked=call.get("num_frames", call.get("frames")),
+            frames=frames,
+            frame_rate=call.get("frame_rate"),
+            steps=call.get("num_inference_steps"),
+            guidance=call.get("guidance_scale"),
+            videos=call.get("num_videos_per_prompt"),
+            seeds=[generator.seed] if generator is not None else [],
+            image=[*image.size, image.mode] if image is not None else None,
+            output_type=call.get("output_type"),
+            callback=call.get("callback_on_step_end") is not None,
+            tiling=getattr(self.vae, "use_tiling", False),
+            binned=[width, height] if resized else None,
+        )
+        fails = stub.setting("VIDEO_FAILS")
+        if not (fails and frames > stub.number("VIDEO_FAILS_ABOVE", 0)):
+            fails = ""
+        if fails == "before":
+            raise ValueError("the stand-in's check refused the call")
+        if height % self._checked or width % self._checked:
+            raise ValueError(
+                f"`height` and `width` have to be divisible by {self._checked} but are {height} "
+                f"and {width}."
+            )
+        if "guidance_scale" in call:
+            self._guidance_scale = call["guidance_scale"]
+        latent = (frames - 1) // self._temporal + 1
+        tiles = width * height / (64 * 64)
+        working = self._held(stub.number("CALL_MB", 0) * tiles * latent / 8)
+        if stub.setting("OOM") == "generate":
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 20.00 MiB")
+        total = int(call.get("num_inference_steps") or 50)
+        self._num_timesteps = total
+        callback = call.get("callback_on_step_end")
+        for index in range(total):
+            time.sleep(stub.number("STEP_S", 0))
+            stub.record("pipe.step", step=index + 1)
+            if callback is not None:
+                callback(self, index, 1000 - index, {"latents": None})
+            if fails in ("step", "step-value"):
+                stub.record("pipe.failed", at="step", step=index + 1)
+                if fails == "step-value":
+                    raise ValueError("the stand-in's step refused its latents")
+                raise RuntimeError("the stand-in's step failed")
+        tiled = getattr(self.vae, "use_tiling", False)
+        decoding = self._held(stub.number("DECODE_MB", 0) * (min(tiles, 16) if tiled else tiles))
+        stub.record("pipe.decoding", pipeline=type(self).__name__)
+        time.sleep(stub.number("DECODE_S", 0))
+        if not tiled and stub.setting("UNTILED_DECODE") == "oom":
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 1.32 GiB")
+        if fails in ("decode", "decode-value"):
+            stub.record("pipe.failed", at="decode")
+            if fails == "decode-value":
+                raise ValueError("the stand-in's decode refused its latents")
+            raise RuntimeError("the stand-in's decode failed")
+        del decoding, working
+        stub.record("pipe.decoded", pipeline=type(self).__name__, tiled=tiled)
+        overflow = stub.setting("NONFINITE")
+        black = bool(overflow and overflow in str(self._prompt))
+        still = bool(stub.setting("STILL_VIDEO"))
+        red = (generator.seed or 0) % 256 if generator else 0
+        width, height = resized or (width, height)
+        made = []
+        for index in range(frames):
+            moved = 0 if still else index % 64
+            colour = (0, 0, 0) if black else (red, 128 + moved, 64)
+            frame = Image.new("RGB", (width, height), colour)
+            frame.spread = 0 if black else 40
+            made.append(frame)
+        return _VideoOutput([made])
+
+
+class CogVideoXPipeline(_VideoPipeline):
+    def __call__(
+        self,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int | None = None,
+        width: int | None = None,
+        num_frames: int | None = None,
+        num_inference_steps: int = 50,
+        timesteps: Any = None,
+        guidance_scale: float = 6,
+        use_dynamic_cfg: bool = False,
+        num_videos_per_prompt: int = 1,
+        eta: float = 0.0,
+        generator: Any = None,
+        latents: Any = None,
+        prompt_embeds: Any = None,
+        negative_prompt_embeds: Any = None,
+        output_type: str = "pil",
+        return_dict: bool = True,
+        attention_kwargs: Any = None,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        max_sequence_length: int = 226,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        config = self.transformer.config
+        height = height or config.sample_height * self.vae_scale_factor_spatial
+        width = width or config.sample_width * self.vae_scale_factor_spatial
+        num_frames = num_frames or config.sample_frames
+        call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
+        return self._video(call, self._frames_made(num_frames), width, height)
+
+
+class CogVideoXImageToVideoPipeline(_VideoPipeline):
+    def __call__(
+        self,
+        image: Any,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int | None = None,
+        width: int | None = None,
+        num_frames: int = 49,
+        num_inference_steps: int = 50,
+        timesteps: Any = None,
+        guidance_scale: float = 6,
+        use_dynamic_cfg: bool = False,
+        num_videos_per_prompt: int = 1,
+        eta: float = 0.0,
+        generator: Any = None,
+        latents: Any = None,
+        prompt_embeds: Any = None,
+        negative_prompt_embeds: Any = None,
+        output_type: str = "pil",
+        return_dict: bool = True,
+        attention_kwargs: Any = None,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        max_sequence_length: int = 226,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        config = self.transformer.config
+        height = height or config.sample_height * self.vae_scale_factor_spatial
+        width = width or config.sample_width * self.vae_scale_factor_spatial
+        call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
+        return self._video(call, self._frames_made(num_frames), width, height)
+
+
+class WanPipeline(_VideoPipeline):
+    _vae = AutoencoderKLWan
+    _transformer = WanTransformer3DModel
+    _checked = 16
+
+    @property
+    def do_classifier_free_guidance(self) -> bool:
+        return self._guidance_scale > 1.0
+
+    def __call__(
+        self,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int = 480,
+        width: int = 832,
+        num_frames: int = 81,
+        num_inference_steps: int = 50,
+        guidance_scale: float = 5.0,
+        guidance_scale_2: float | None = None,
+        num_videos_per_prompt: int = 1,
+        generator: Any = None,
+        latents: Any = None,
+        prompt_embeds: Any = None,
+        negative_prompt_embeds: Any = None,
+        output_type: str = "np",
+        return_dict: bool = True,
+        attention_kwargs: Any = None,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        max_sequence_length: int = 512,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
+        if num_frames % self.vae_scale_factor_temporal != 1:
+            stub.record("pipe.warning", text="`num_frames - 1` has to be divisible by 4")
+            num_frames = num_frames // self.vae_scale_factor_temporal * self._temporal + 1
+        return self._video(call, max(num_frames, 1), width, height)
+
+
+class LTXPipeline(_VideoPipeline):
+    """LTX's factors are its VAE's compression ratios: the pipeline has no
+    ``vae_scale_factor_spatial``, and its video processor holds the 32."""
+
+    _vae = AutoencoderKLLTXVideo
+    _transformer = LTXVideoTransformer3DModel
+    _spatial = 32
+    _temporal = 8
+    _checked = 32
+
+    def __init__(self, path: str = "", dtype: Any = None) -> None:
+        super().__init__(path, dtype)
+        del self.vae_scale_factor_spatial, self.vae_scale_factor_temporal
+        self.vae_spatial_compression_ratio = self._spatial
+        self.vae_temporal_compression_ratio = self._temporal
+
+    @property
+    def do_classifier_free_guidance(self) -> bool:
+        return self._guidance_scale > 1.0
+
+    def __call__(
+        self,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int = 512,
+        width: int = 704,
+        num_frames: int = 161,
+        frame_rate: int = 25,
+        num_inference_steps: int = 50,
+        timesteps: Any = None,
+        guidance_scale: float = 3,
+        guidance_rescale: float = 0.0,
+        num_videos_per_prompt: int | None = 1,
+        generator: Any = None,
+        latents: Any = None,
+        prompt_embeds: Any = None,
+        prompt_attention_mask: Any = None,
+        negative_prompt_embeds: Any = None,
+        negative_prompt_attention_mask: Any = None,
+        decode_timestep: Any = 0.0,
+        decode_noise_scale: Any = None,
+        output_type: str = "pil",
+        return_dict: bool = True,
+        attention_kwargs: Any = None,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        max_sequence_length: int = 128,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
+        return self._video(call, self._frames_made(num_frames), width, height)
+
+
+class SanaVideoPipeline(_VideoPipeline):
+    """Sana Video's call takes its frame count as ``frames``."""
+
+    _vae = AutoencoderKLWan
+    _transformer = SanaVideoTransformer3DModel
+    _checked = 32
+
+    @property
+    def do_classifier_free_guidance(self) -> bool:
+        return self._guidance_scale > 1.0
+
+    def __call__(
+        self,
+        prompt: Any = None,
+        negative_prompt: str = "",
+        num_inference_steps: int = 50,
+        timesteps: Any = None,
+        sigmas: Any = None,
+        guidance_scale: float = 6.0,
+        num_videos_per_prompt: int | None = 1,
+        height: int = 480,
+        width: int = 832,
+        frames: int = 81,
+        eta: float = 0.0,
+        generator: Any = None,
+        latents: Any = None,
+        prompt_embeds: Any = None,
+        prompt_attention_mask: Any = None,
+        negative_prompt_embeds: Any = None,
+        negative_prompt_attention_mask: Any = None,
+        output_type: str = "pil",
+        return_dict: bool = True,
+        clean_caption: bool = False,
+        use_resolution_binning: bool = True,
+        attention_kwargs: Any = None,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        max_sequence_length: int = 300,
+        complex_human_instruction: Any = None,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
+        resized = None
+        if use_resolution_binning:
+            # As the real call: the size of its table nearest in aspect is
+            # made and checked, and the frames resized back to the size asked.
+            if self.transformer.config.sample_size != 30:
+                raise ValueError("Invalid sample size")
+            resized = (width, height)
+            height, width = self.video_processor.classify_height_width_bin(
+                height, width, ratios=_ASPECT_RATIO_480_BIN
+            )
+        return self._video(call, self._frames_made(frames), width, height, resized)
+
+
+#: Sana Video's 480p table (``pipelines/sana_video/pipeline_sana_video.py``).
+_ASPECT_RATIO_480_BIN = {
+    "0.5": [448.0, 896.0],
+    "0.57": [480.0, 832.0],
+    "0.68": [528.0, 768.0],
+    "0.78": [560.0, 720.0],
+    "1.0": [624.0, 624.0],
+    "1.13": [672.0, 592.0],
+    "1.29": [720.0, 560.0],
+    "1.46": [768.0, 528.0],
+    "1.67": [816.0, 496.0],
+    "1.75": [832.0, 480.0],
+    "2.0": [896.0, 448.0],
+}
+
+
+class StableVideoDiffusionPipeline(_VideoPipeline):
+    """A video pipeline whose call takes no prompt: an image alone."""
+
+    _vae = AutoencoderKLTemporalDecoder
+    _transformer = UNetSpatioTemporalConditionModel
+
+    def __call__(
+        self,
+        image: Any,
+        height: int = 576,
+        width: int = 1024,
+        num_frames: int | None = None,
+        num_inference_steps: int = 25,
+        sigmas: Any = None,
+        min_guidance_scale: float = 1.0,
+        max_guidance_scale: float = 3.0,
+        fps: int = 7,
+        motion_bucket_id: int = 127,
+        noise_aug_strength: float = 0.02,
+        decode_chunk_size: int | None = None,
+        num_videos_per_prompt: int | None = 1,
+        generator: Any = None,
+        latents: Any = None,
+        output_type: str | None = "pil",
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        return_dict: bool = True,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        return self._video(call, self._frames_made(num_frames or 25), width, height)
+
+
+class HunyuanVideo15Pipeline(_VideoPipeline):
+    """A video pipeline whose call takes no ``callback_on_step_end``."""
+
+    _transformer = HunyuanVideo15Transformer3DModel
+
+    def __call__(
+        self,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int | None = None,
+        width: int | None = None,
+        num_frames: int = 121,
+        num_inference_steps: int = 50,
+        sigmas: Any = None,
+        num_videos_per_prompt: int | None = 1,
+        generator: Any = None,
+        latents: Any = None,
+        output_type: str = "np",
+        return_dict: bool = True,
+        attention_kwargs: Any = None,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        return self._video(call, self._frames_made(num_frames), width or 848, height or 480)
+
+
+class _NoTilingVae(_AutoencoderMixin):
+    """A VAE that cannot tile: it holds no ``use_tiling``, and its
+    ``enable_tiling`` (the mixin's) raises, as a real one's does."""
+
+    def __init__(self, dtype: Any = None) -> None:
+        self.dtype = dtype or torch.float32
+        self.config = _VideoVaeConfig()
+
+    def _frames_of(self, latent: int, temporal: int) -> int:
+        return AutoencoderKLCogVideoX._frames_of(self, latent, temporal)
+
+
+class StubVideoPipelineWithoutTiling(CogVideoXPipeline):
+    """A CogVideoX whose VAE cannot tile."""
+
+    _vae = _NoTilingVae
+
+
+def _load(cls: Any, path: str, kwargs: dict[str, Any]) -> Any:
+    """Make ``cls`` of the model at ``path``, its scheduler the one its folder
+    names, as diffusers' ``from_pretrained`` of a pipeline's class does."""
+    stub.record("from_pretrained", path=path, pipeline=cls.__name__, **kwargs)
+    stub.noise("from_pretrained")
+    time.sleep(stub.number("LOAD_S", 0))
+    with builtins.open(os.path.join(path, "model_index.json")) as fp:
+        index = json.load(fp)
+    made = cls(path, kwargs.get("torch_dtype"))
+    scheduler = index.get("scheduler") or [None, None]
+    if scheduler[1] in globals():
+        config = os.path.join(path, "scheduler", "scheduler_config.json")
+        with builtins.open(config, encoding="utf-8") as fp:
+            made.scheduler = globals()[scheduler[1]].from_config(json.load(fp))
+    return made

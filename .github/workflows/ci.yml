@@ -80,6 +80,7 @@ jobs:
           tests/test_elicitation.py
           tests/test_agent_tool_policy.py
           tests/test_agent_binary_file_inputs.py
+          tests/test_run_interrupts.py
           -q
 
   typecheck:

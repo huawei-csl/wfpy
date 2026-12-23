@@ -81,7 +81,7 @@ SAMPLERS = (
 class OptionRule:
     """What one key of ``options=`` takes."""
 
-    kind: str  # int | number | str | size | roles | table | sampler | loras
+    kind: str  # int | number | bool | str | size | roles | table | sampler | loras
     transports: tuple[str, ...]
     media: tuple[str, ...] = _MEDIA
     low: float | None = None
@@ -101,8 +101,9 @@ OPTIONS: dict[str, OptionRule] = {
     "strength": OptionRule("number", _LOCAL, low=0, high=1),
     "revision": OptionRule("str", _LOCAL),
     "variant": OptionRule("str", _LOCAL),
-    "sampler": OptionRule("sampler", _LOCAL),
+    "sampler": OptionRule("sampler", _LOCAL, media=("image",)),
     "loras": OptionRule("loras", _LOCAL, media=("image",)),
+    "vae_tiling": OptionRule("bool", _LOCAL, media=("video",)),
     "quality": OptionRule("str", _HTTP),
     "background": OptionRule("str", _HTTP),
     "moderation": OptionRule("str", _HTTP),
@@ -140,6 +141,39 @@ OWNED_ARGUMENTS = {
     "callback_on_step_end_tensor_inputs": "",
     "callback": "",
     "callback_steps": "",
+    "num_frames": "options['frames']",
+    "frames": "options['frames']",
+    "frame_rate": "options['fps']",
+    "num_videos_per_prompt": "one output port for each video",
+}
+
+#: Why an option is for one kind only, where the kind alone does not say it:
+#: the decorator's refusal adds it (`_check_options`), and the model host
+#: refuses a video's ``sampler`` and ``loras`` in the same words
+#: (``_model_host._NO_SAMPLER``, ``_model_host._NO_VIDEO_LORA``).
+_ONE_KIND_WHY = {
+    "sampler": (
+        "a video model takes no sampler of wfpy's table in this version: Wan's, LTX's and "
+        "Sana's schedulers are of flow matching, and CogVideoX's shifts its noise schedule "
+        "(snr_shift_scale), which every scheduler of the table drops"
+    ),
+    "loras": (
+        "the engine loads LoRAs into image models only in this version: its check that a LoRA "
+        "is taken whole (the layers its file has weights for, counted against the layers that "
+        "took it) is held to image pipelines, and to no video model's transformer"
+    ),
+}
+
+#: The arguments ``OWNED_ARGUMENTS`` names that only one kind's pipeline
+#: takes: an agent of the other kind is told the transport sets it for that
+#: kind, not to use an option it does not take.
+_OWNED_BY_KIND = {
+    "num_frames": "video",
+    "frames": "video",
+    "frame_rate": "video",
+    "num_videos_per_prompt": "video",
+    "num_images_per_prompt": "image",
+    "mask_image": "image",
 }
 
 #: Fields that say the agent converses or uses tools, which a model would not
@@ -221,6 +255,9 @@ AGENT_TRANSPORTS_VERSION = 1
 _OPTION_NOTES: dict[str, dict[str, Any]] = {
     "negative_prompt": {"template": True},
     "strength": {"needsRole": "reference"},
+    # A video's decode runs out of a GPU of 32 GB untiled at CogVideoX's
+    # defaults: on unless the agent turns it off (it is for video only).
+    "vae_tiling": {"default": True},
 }
 #: The roles an image input can have in this version: ``control`` is a name
 #: only (it needs a ControlNet), and ``mask`` needs a ``reference``.
@@ -294,19 +331,11 @@ def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
 
 
 #: What of each kind an engine of this version makes from a real model:
-#: ``available``, or ``notBuilt`` with what a run says. The decorator takes a
-#: class of either kind; the diffusers engine makes images, and refuses a
-#: video when it loads the model (`_model_host.DiffusersEngine.load`).
+#: ``available``, or ``notBuilt`` with what a run says (none in this
+#: version: the diffusers engine makes images and videos).
 _KIND_STATUS: dict[str, dict[str, str]] = {
     "image": {"status": "available"},
-    "video": {
-        "status": "notBuilt",
-        "note": (
-            "the class is taken, and the fake engine writes a .gif of placeholder frames, but "
-            "no engine of this version makes a video from a model: the diffusers engine "
-            "refuses one when it loads the model (unsupported-pipeline)"
-        ),
-    },
+    "video": {"status": "available"},
 }
 
 
@@ -345,13 +374,15 @@ def agent_transports() -> dict[str, Any]:
       not given, and its ``status``: ``available``, or ``notBuilt`` when no
       engine of this version makes that kind from a model (``note`` says
       what a run does), which an editor does not offer; ``options``, each
-      key it takes with its ``type`` (``int``, ``number``, ``str``,
+      key it takes with its ``type`` (``int``, ``number``, ``bool``, ``str``,
       ``size`` as ``"WIDTHxHEIGHT"``, ``roles``, ``table``; ``loras`` is a
       ``table`` whose ``keys`` are ``lora`` names, each a ``[loras.*]``
       table, a hub id or a folder, which the firing resolves, and whose
       values are of its ``valueType``, a number within its ``min`` and
       ``max``), the ``kinds``
-      it is for, and its bounds and notes: ``values``, the only strings a
+      it is for, and its bounds and notes: ``default``, the value in force
+      when the agent gives none (``vae_tiling``: true, for a video), ``values``,
+      the only strings a
       ``str`` takes (``sampler``: the names of wfpy's table), and
       ``refusedKeys``, the keys a ``table`` refuses (``extra``: the
       arguments of the pipeline's call the transport sets itself). A bound is what the decorator
@@ -618,13 +649,14 @@ def _check_options(where: str, transport: str, medium: str, options: Any, meta: 
             )
         if medium not in rule.media:
             made = "images" if medium == "image" else "videos"
+            why = f": {_ONE_KIND_WHY[key]}" if key in _ONE_KIND_WHY else ""
             raise TypeError(
                 f"{where}: option {key!r} is for {' or '.join(rule.media)} agents, and this one "
-                f"makes {made}"
+                f"makes {made}{why}"
             )
         _check_value(where, key, rule, value)
     if transport == LOCAL_TRANSPORT and "extra" in options:
-        _check_extra(where, options["extra"])
+        _check_extra(where, options["extra"], medium)
     size = _parse_size(options["size"]) if "size" in options else None
     if size and any(_ext(pd) == ".mp4" for pd in meta.output_ports.values()):
         width, height = size
@@ -643,6 +675,10 @@ def _check_value(where: str, key: str, rule: OptionRule, value: Any) -> None:
     if rule.kind == "int":
         if isinstance(value, bool) or not isinstance(value, int):
             raise wrong("an integer")
+    elif rule.kind == "bool":
+        if not isinstance(value, bool):
+            raise wrong("true or false")
+        return
     elif rule.kind == "number":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise wrong("a number")
@@ -704,7 +740,7 @@ def _check_loras(where: str, loras: Any) -> None:
             )
 
 
-def _check_extra(where: str, extra: dict[str, Any]) -> None:
+def _check_extra(where: str, extra: dict[str, Any], medium: str = "image") -> None:
     """``options["extra"]`` on the local transport: arguments of the
     pipeline's call, given as written. One the transport sets itself, and a
     value that cannot cross the host's protocol as JSON, are refused here;
@@ -714,6 +750,13 @@ def _check_extra(where: str, extra: dict[str, Any]) -> None:
         if not isinstance(key, str) or not key.isidentifier():
             raise TypeError(f"{where}: {said} is not the name of an argument")
         if key in OWNED_ARGUMENTS:
+            kind = _OWNED_BY_KIND.get(key, medium)
+            if kind != medium:
+                made = "images" if medium == "image" else "videos"
+                raise TypeError(
+                    f"{where}: {said} is an argument the transport sets itself for {kind} "
+                    f"agents, and this one makes {made}"
+                )
             instead = OWNED_ARGUMENTS[key]
             use = f": use {instead}" if instead else ""
             raise TypeError(f"{where}: {said} is an argument the transport sets itself{use}")
@@ -1399,13 +1442,18 @@ def invoke_generation(
                 f"{took} ({int(adapter.get('weightsMb') or 0):,} MB)"
             )
         written = {str(item["port"]): item for item in reply.get("outputs") or []}
+        asked = reply.get("framesAsked")
         for port in output_ports:
             item = written.get(port) or {}
-            frames = f", {item.get('frames')} frames" if medium == "video" else ""
+            frames = ""
+            if medium == "video":
+                frames = _video_figures(item, asked, reply.get("framesRule"))
+            # A video's each port is a call of its own, with its own time.
+            took = item.get("ms", reply.get("inferenceMs", 0))
             print(
                 f"[wfpy][agent] {instance} generated {port}: {item.get('width')}x"
                 f"{item.get('height')}{frames}, seed {seeds[port]}, "
-                f"{reply.get('inferenceMs', 0)} ms (waited {reply.get('waitMs', 0)} ms)"
+                f"{took} ms (waited {reply.get('waitMs', 0)} ms)"
             )
         debug_meta.update(
             loadMs=load_ms,
@@ -1419,6 +1467,11 @@ def invoke_generation(
                 debug_meta[field] = loaded[field]
         if "peakMb" in reply:
             debug_meta["peakMb"] = reply["peakMb"]
+        for field in ("vaeTiling", "framesAsked"):
+            if field in reply:
+                debug_meta[field] = reply[field]
+        for note in reply.get("notes") or []:
+            print(f"[wfpy][agent] {instance}: {note}")
         if adapters:
             debug_meta["adaptersLoaded"] = adapters
         if loras:
@@ -1567,6 +1620,35 @@ class _DownloadLines:
                 f"{self.prefix}: downloaded {named}: {_megabytes(event.get('bytes'))} "
                 f"in {event.get('seconds')} s"
             )
+
+
+def _video_figures(item: dict[str, Any], asked: Any, rule: Any) -> str:
+    """The figures of a video on its run line, as its file holds them: the
+    frames (a GIF's read back, which Pillow merges where two that follow are
+    equal), the rate (a GIF's from its frame time in hundredths of a second,
+    and wfpy's own default said as such), and a count asked that the
+    pipeline changed, with the rule where one holds for every count."""
+    said = f", {item.get('frames')} frames"
+    made = item.get("framesMade", item.get("frames"))
+    if made != item.get("frames"):
+        said += f" in the file ({made} made; a GIF merges a frame equal to the one before it)"
+    if item.get("fileFps"):
+        said += (
+            f" at {item['fileFps']} fps ({item.get('fps')} asked; a GIF holds a frame's time in "
+            "hundredths of a second)"
+        )
+    elif item.get("fps"):
+        said += f" at {item.get('fps')} fps"
+    if item.get("fpsFrom") == "wfpy":
+        said += (
+            " (wfpy's default rate: the model's card names the rate it was made for; set "
+            "options['fps'])"
+        )
+    if asked is not None and made != asked:
+        # A count the model does not make is changed by its pipeline: said,
+        # never silent.
+        said += f" (asked for {asked}{'; ' + rule if rule else ''})"
+    return said
 
 
 def _over_budget(past: dict[str, Any], spec: Any, model: str) -> str:

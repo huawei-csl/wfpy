@@ -1874,14 +1874,24 @@ def _generate_once(
             return host.result(rid)
         if pending.interrupted:
             ended = _stop(host, rid, spec.cancel_grace_s, grace, stop_until)
-            raise ModelHostInterrupted(
-                "the run was interrupted; the generation was "
-                + (
-                    "cancelled at the end of a step"
-                    if ended is not None
-                    else "stopped with its host"
+            if ended is None:
+                how = "stopped with its host"
+            elif ended.get("ok"):
+                # The cancel came after the last step, in the decode or the
+                # write, which a cancel does not stop: what it made is not
+                # delivered.
+                for output in request.get("outputs") or []:
+                    try:
+                        os.unlink(str(output["path"]))
+                    except (OSError, KeyError, TypeError):
+                        pass
+                how = (
+                    "cancelled after its last step, while what it made was decoded and "
+                    "written, and nothing of it was kept"
                 )
-            )
+            else:
+                how = "cancelled at the end of a step"
+            raise ModelHostInterrupted(f"the run was interrupted; the generation was {how}")
         ended = _stop(host, rid, clock.to_the_end(), both, stop_until)
         if ended is None:
             raise ModelHostTimeout(

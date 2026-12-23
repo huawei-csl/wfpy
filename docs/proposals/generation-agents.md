@@ -417,11 +417,12 @@ The options are one dictionary, `options=`, checked when the class is made:
 | `guidance` | float | both | classifier-free guidance scale; on `http-media`, where the dialect takes it |
 | `negative_prompt` | str (template) | both | what the model should avoid; on `http-media`, where the dialect takes it |
 | `roles` | `{port: role}` | both | what each image input is (see Inputs) |
-| `frames` | int | `local`, video | the number of frames |
-| `fps` | int | `local`, video | frames per second of the file written |
+| `frames` | int | `local`, video | the number of frames; a pipeline may make another count, and the run says the count written beside the count asked, with the rule where one holds for every count: CogVideoX gives back 1, 8, 9, 16, 17, ... (a multiple of 8, or one more) as asked, and changes any other (5 gives 8, 10 gives 9, 13 gives 16; see Video); the model's default if absent (49 for CogVideoX-2b) |
+| `fps` | int | `local`, video | frames per second of the file written, and the pipeline's `frame_rate` where its call takes one (LTX); without it, the call's `frame_rate` default (LTX's 25), else the rate diffusers' own example of the family writes (CogVideoX 8, Wan 16, Sana Video 16, Kandinsky 5 24, Motif 24; see Video), else 8, which the run line names as wfpy's default. A `.gif` holds a frame's time in hundredths of a second, truncated (`export_to_gif` writes `1000 // fps` ms): 8 fps is 12 hundredths, 8.33 in the file, 30 is 33.3, 60 is 100, and above 100 is refused; the run says the file's rate when it is not the one asked |
+| `vae_tiling` | bool, default true | `local`, video | whether the VAE decodes the frames in tiles; on unless the agent turns it off, since CogVideoX-2b's decode at its defaults does not fit a GPU of 32 GB untiled (see Video). For a video agent the model table's `vae_tiling = false` has no effect: the call's own default is on |
 | `strength` | float, 0 to 1 | `local` | how far an image-to-image result goes from its reference |
 | `revision`, `variant` | str | `local` | the revision and the weight variant of a hub id named in `model=` |
-| `sampler` | str, a name of wfpy's table | `local` | the scheduler of one call (see Engines): `euler`, `euler-a`, `heun`, `dpm++-2m`, `dpm++-2m-karras`, `dpm++-2m-sde`, `dpm++-2m-sde-karras`, `unipc`, `ddim`, `lcm`; the model's own if absent |
+| `sampler` | str, a name of wfpy's table | `local`, image | the scheduler of one call (see Engines): `euler`, `euler-a`, `heun`, `dpm++-2m`, `dpm++-2m-karras`, `dpm++-2m-sde`, `dpm++-2m-sde-karras`, `unipc`, `ddim`, `lcm`; the model's own if absent |
 | `loras` | `{name: weight}`, each weight from -4 to 4 | `local`, image | the LoRA adapters of this agent's calls, each at its weight: a name is a `[loras.*]` table, a folder or `.safetensors` file, or a hub id (see LoRAs) |
 | `quality`, `background`, `moderation`, `output_compression` | str or int | `http-media` | the OpenAI fields of the same names, sent where the dialect's route takes them |
 | `api` | str | `http-media` | the server's dialect: `openai` (the default), `localai`, `vllm-omni`, `sd-server`, `sglang` (see The image request) |
@@ -858,7 +859,7 @@ it can read a `cancel` while a generation or a download runs.
 | --- | --- | --- |
 | `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ..., "threads": ..., "memoryMb": ..., "headroomMb": ...}` | checks the protocol version and records the device, the number of slots, PyTorch's CPU threads and the memory budget (see The pool in the host) | `python`, `pid`, `protocol`, `executable` |
 | `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}, "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}]}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` first, when it loads or waits for another request's load of the key; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes` |
-| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}]}` | waits for the model's lock and a slot on the device; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames), `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `freeMb` for the headroom, `device`, `message`) |
+| `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}]}` | waits for the model's lock and a slot on the device; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can; a video with one call for each output, the step events counted across them, and a cancel taken at the end of a step or between two outputs); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames, and for a video `fps`, `seed`, `framesMade` (the frames the pipeline made; `frames` is the file's, a GIF's read back), `fileFps` (a GIF's rate when its frame time does not give `fps`), `fpsFrom` (`agent`, `call`, `family` or `wfpy`) and `ms` (the port's own call and write)), for a video `vaeTiling` (whether its VAE tiled), `framesAsked` when the frames made are not `options.frames`, and `framesRule` where a rule holds for every count, and `notes`, `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `freeMb` for the headroom, `device`, `message`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
 | `{"op": "release", "key": ...}` | drops the model and empties the device's cache | `ok` |
 | `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "kind": "lora", "weightName": ...}` | says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`; `cache` |
@@ -899,9 +900,9 @@ Each code comes with a message written for the person who reads the run's log:
 | --- | --- |
 | `bad-request` | a request the host cannot read (a fault of wfpy) |
 | `bad-options` | the pipeline refused the options before its first step (a size or frame count it does not take), and the pipeline's message is quoted; or the engine refused them before the call (a size that is not a multiple of the pipeline's factor, a `strength` that leaves no step, one LoRA file under two names of `loras`). The model is kept |
-| `engine-missing` | the engine's packages cannot be imported by the host's interpreter |
+| `engine-missing` | the engine's packages cannot be imported by the host's interpreter; or a package one model or one output needs is missing, said before the load or the first step: `sentencepiece` and `protobuf` for a tokenizer that is one SentencePiece file (the `local` extra), `imageio` and `imageio-ffmpeg`, or an ffmpeg they can find, for an `.mp4` (the `video` extra) (see Video) |
 | `device-unsupported` | the PyTorch build has no kernels for the device |
-| `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps, diffusers makes no pipeline of the form asked (text to image, image to image, inpainting), or the model is asked for video, which the engine makes from pull request 5 (see Video) |
+| `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps, diffusers makes no pipeline of the form asked (text to image, image to image, inpainting), a video agent names an image model, or an image agent a video model (see Video) |
 | `not-cached` | the model, or a LoRA's file (`lora` names it), is not in the cache, and the request did not allow a download |
 | `download-failed` | the download was allowed and failed (the network error is quoted) |
 | `unsafe-model` | the model has no safetensors weights for each of its parts, asks for code of its own, or names a pipeline or a component class that diffusers and transformers do not define (see Safety) |
@@ -910,7 +911,7 @@ Each code comes with a message written for the person who reads the run's log:
 | `bad-input` | a reference or a mask that cannot be read as an image, or whose white wfpy cannot know (32-bit integers beyond 0..65,535, floating point) |
 | `cancelled` | the request was cancelled |
 | `lora-mismatch` | a LoRA does not fit the model whole: diffusers refused its file while loading it (matrices of other sides, or none of its layers in the model), loaded it into no part of the model (no key of the model's parts), or loaded it in part (some of its layers in the model, the message gives the counts). What was put in is taken out; the model is kept, without the LoRA (see LoRAs) |
-| `blank-output` | a generation made an output of one colour, every pixel the same value: its numbers were likely not finite at the model's dtype, or a `sampler` or `extra` argument does not suit the model. Nothing is written, and the model is kept (see Engines) |
+| `blank-output` | a generation made an output of one colour, every pixel the same value (for a video, every frame of one colour): its numbers were likely not finite at the model's dtype, or a `sampler` or `extra` argument does not suit the model. Nothing is written, and the model is kept (see Engines) |
 | `released` | a generation's model was released while it waited for it (by the error of the generation before it), or between its load and its request: wfpy loads the model again and sends the generation again (see Engines) |
 | `failed` | any other exception: its type and message; the traceback goes to stderr. After a pipeline's, the model is released (see Engines) |
 
@@ -2030,9 +2031,11 @@ on the GPU:
 | `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
 | `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
 | `wfpy[local]` | `safetensors` | `>=0.8`, on Python 3.11 and newer | reading the weights |
-| `wfpy[local]` | `Pillow` | `>=13.0`, on Python 3.11 and newer | reading reference images, writing PNG |
-| `wfpy[video]` | `imageio` | `>=2.38`, on Python 3.11 and newer | writing MP4 (`diffusers.utils.export_to_video`) |
-| `wfpy[video]` | `imageio-ffmpeg` | `>=0.8`, on Python 3.11 and newer | the ffmpeg that `imageio` runs |
+| `wfpy[local]` | `Pillow` | `>=13.0`, on Python 3.11 and newer | reading reference images, writing PNG and GIF |
+| `wfpy[local]` | `sentencepiece` | `>=0.2.3`, on Python 3.11 and newer | reading a tokenizer that is one SentencePiece file with no `tokenizer.json` (CogVideoX's T5); added in pull request 5 |
+| `wfpy[local]` | `protobuf` | `>=7.37`, on Python 3.11 and newer | the same tokenizers, which transformers reads through it; added in pull request 5 |
+| `wfpy[video]` | `imageio` | `>=2.39`, on Python 3.11 and newer | writing MP4 (`diffusers.utils.export_to_video`) |
+| `wfpy[video]` | `imageio-ffmpeg` | `>=0.8.2`, on Python 3.11 and newer | the ffmpeg that `imageio` runs |
 
 - **The bounds are the versions the build is tested with.** A lower bound is
   lowered only after a test run at that version.
@@ -2051,8 +2054,8 @@ on the GPU:
   `[hosts.<name>] python`.
 
 A host on another interpreter does not need wfpy installed. Its environment
-needs PyTorch, then `diffusers transformers accelerate safetensors Pillow`
-(and `imageio imageio-ffmpeg` for MP4). The README lists these under the
+needs PyTorch, then `diffusers transformers accelerate safetensors Pillow
+sentencepiece protobuf` (and `imageio imageio-ffmpeg` for MP4). The README lists these under the
 transport.
 
 ### Safety
@@ -2475,57 +2478,172 @@ deferred images are not used; the synchronous routes of the same servers are.
 ### Local video, through the same host
 
 A video agent is a generation agent whose output ports have a video
-extension. The diffusers engine loads the pipeline class named in the model's
-`model_index.json`. That class must be one diffusers defines (see Safety).
-Text-to-video uses no image input. Image-to-video uses one, which is passed as
-the pipeline's `image`.
+extension (`.mp4`, `.gif`). Its options and its file are those of an image
+agent, with `frames`, `fps` and `vae_tiling` (see the options table). Written
+as a user writes it:
+
+```python
+@agent(
+    prompt="{in.Subject}, slow pan",
+    transport="local",
+    model="cogvideo",
+    options={"frames": 49, "fps": 8, "steps": 50, "seed": 7},
+)
+class Film:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Video = Port[File](direction="out", ext=".mp4")
+```
+
+with its table in `connectors.toml`:
+
+```toml
+[models.cogvideo]
+model = "zai-org/CogVideoX-2b"
+dtype = "float16"
+```
+
+`zai-org/CogVideoX-2b` is the repository once named `THUDM/CogVideoX-2b`; the
+hub still redirects the old name to it.
+
+The diffusers engine loads the pipeline class that the model's
+`model_index.json` names (`CogVideoXPipeline`), by
+`getattr(diffusers, <class>).from_pretrained(...)` with the image path's
+arguments (`use_safetensors=True`, `local_files_only=True`,
+`trust_remote_code=False`). That class must be one diffusers defines (see
+Safety), and its call must take a frame count (`num_frames`, or Sana Video's
+`frames`) and a prompt: a video agent on an image model, an image agent on a
+video model, or a video agent on a pipeline whose call takes no prompt (Stable
+Video Diffusion, which makes a video of an image alone) is refused with
+`unsupported-pipeline` before any weight is read. Text to
+video uses no image input. Image to video uses one, its `reference`, which is
+passed as the pipeline's `image`: a pipeline whose call requires an image
+(`CogVideoXImageToVideoPipeline`) refuses a request without one
+(`bad-options`), and one whose call takes none refuses a reference. A mask is
+refused on a video agent.
+
+**Image to video has not run on a real model.** It is built to the
+pipelines' signatures and tested on the stand-ins only: no permissively
+licensed image-to-video checkpoint that the project's GV100 can run was
+approved for the tests.
 
 Video pipelines in diffusers 0.43.0, from their `__call__` signatures
 (https://github.com/huggingface/diffusers/blob/v0.43.0/src/diffusers/pipelines/,
 read 2026-12-18):
 
-| pipeline | default size | default frames | steps, guidance | frame count argument | frame rate argument | step callback |
-| --- | --- | --- | --- | --- | --- | --- |
-| `WanPipeline`, `WanImageToVideoPipeline` | 832 by 480 | 81 | 50, 5.0 | `num_frames` | none | yes |
-| `CogVideoXPipeline`, `CogVideoXImageToVideoPipeline` | from the transformer's config (720 by 480 for 2b) | 49 | 50, 6 | `num_frames` | none | yes |
-| `LTXPipeline`, `LTXImageToVideoPipeline` | 704 by 512 | 161 | 50, 3 | `num_frames` | `frame_rate` (25) | yes |
-| `SanaVideoPipeline` | 832 by 480 | 81 | 50, 6.0 | `frames` | none | yes |
-| `Kandinsky5T2VPipeline` | 768 by 512 | 121 | 50, 5.0 | `num_frames` | none | yes |
-| `MotifVideoPipeline` | 1280 by 736 | 121 | 50, no `guidance_scale` | `num_frames` | none | yes |
-| `HunyuanVideo15Pipeline` | | 121 | 50, no `guidance_scale` | `num_frames` | none | **no** |
+| pipeline | default size | default frames | steps, guidance | frame count argument | frame rate argument | the file's rate without `fps` | step callback | run on a real model |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `WanPipeline`, `WanImageToVideoPipeline` | 832 by 480 | 81 | 50, 5.0 | `num_frames` | none | 16 (`wan/pipeline_wan.py:73`, `pipeline_wan_i2v.py:91`) | yes | no: stand-ins only |
+| `CogVideoXPipeline`, `CogVideoXImageToVideoPipeline` | from the transformer's config (720 by 480 for 2b) | 49 | 50, 6 | `num_frames` | none | 8 (`cogvideo/pipeline_cogvideox.py:63`, `pipeline_cogvideox_image2video.py:62`) | yes | `CogVideoXPipeline` (CogVideoX-2b); image to video: stand-ins only |
+| `LTXPipeline`, `LTXImageToVideoPipeline` | 704 by 512 | 161 | 50, 3 | `num_frames` | `frame_rate` (25) | 25, the call's `frame_rate` (its example writes 24, `ltx/pipeline_ltx.py:64`: wfpy keeps the file at the rate the model was given) | yes | no: stand-ins only |
+| `SanaVideoPipeline` | 832 by 480 | 81 | 50, 6.0 | `frames` | none | 16 (`sana_video/pipeline_sana_video.py:121`) | yes | no: stand-ins only |
+| `Kandinsky5T2VPipeline` | 768 by 512 | 121 | 50, 5.0 | `num_frames` | none | 24 (`kandinsky5/pipeline_kandinsky.py:93`) | yes | no, and no stand-in |
+| `MotifVideoPipeline` | 1280 by 736 | 121 | 50, no `guidance_scale` | `num_frames` | none | 24 (`motif_video/pipeline_motif_video.py:69`) | yes | no, and no stand-in |
+| `HunyuanVideo15Pipeline` | | 121 | 50, no `guidance_scale` | `num_frames` | none | refused | **no** | refused |
+
+The file and line of each rate are those of diffusers 0.43.0's
+`src/diffusers/pipelines/`, where each pipeline's own example writes its video
+(`export_to_video(..., fps=...)`); they are in `_model_host.FAMILY_FPS`, and
+the drift check holds each example's text.
 
 The engine maps the options onto a pipeline by reading its call's signature:
 
 - `size` becomes `height` and `width`;
 - `frames` becomes `num_frames` or `frames`, whichever the call takes;
-- `fps` becomes `frame_rate` where the call takes it, and is always the frame
-  rate of the file written;
-- `steps` becomes `num_inference_steps`;
-- `guidance` becomes `guidance_scale`, and is refused with `bad-options` where
-  the call has no such argument;
-- the seed becomes a `torch.Generator`.
+- `fps` becomes `frame_rate` where the call takes it (LTX), and is always the
+  frame rate of the file written; without `fps`, the file's rate is the call's
+  own `frame_rate` default where it has one, else the family's rate of the
+  table above, else 8, which the run line names as wfpy's default ("wfpy's
+  default rate: the model's card names the rate it was made for; set
+  options['fps']"): a video played at another rate than it was made for
+  plays too fast or too slow, and nothing else would say so;
+- `use_resolution_binning` is false where the call takes it (Sana Video's,
+  true by default): with it, the call makes the size of its own table nearest
+  in aspect, checks that size, and resizes the frames back, so that 512 by 512
+  would be refused naming 624 by 624, a size the agent never gave, and 1280 by
+  704 would be made at 832 by 480 and scaled up without a word; without it,
+  the size made is the size asked, and the engine's own check of the size is
+  the one that speaks. `extra` may not set it;
+- `steps` becomes `num_inference_steps`, and `guidance` becomes
+  `guidance_scale`, each refused with `bad-options` where the call has no such
+  argument;
+- `num_videos_per_prompt` is 1 where the call takes it, and the seed of the
+  port becomes a `torch.Generator`;
+- `extra` passes arguments the call names, and none the engine sets itself
+  (the frame count, the frame rate and the count of videos included).
 
-Two kinds of constraint are left to the pipeline:
+**One call for each output port.** CogVideoX's call sets
+`num_videos_per_prompt = 1` whatever it is given, so a call makes one video.
+The engine makes each output port's video with a call of its own and the
+port's own seed: an agent with an `.mp4` port and a `.gif` port runs the
+model twice, each time with all its steps, and each port's line on the run
+gives that port's own time. The step events count across the ports (two ports
+of 50 steps are steps 1 to 100 of 100), and a cancel ends the generation at the
+end of a step, or between two ports. A generation that ends before its last
+port leaves no file of the ports before it. The decode cannot be interrupted:
+a cancel that comes after the last step waits for the decode and the write
+(about 15 to 18 s for CogVideoX-2b at its defaults, tiled), and the run then
+says the generation "was cancelled after its last step, while what it made was
+decoded and written, and nothing of it was kept".
 
-- **Sizes.** Wan raises `ValueError` if the height or width is not divisible by
-  16, and LTX does the same for 32. The host turns these errors into
-  `bad-options`, quoting the pipeline.
-- **Frame counts.** Wan logs a warning and rounds a frame count that is not
-  4k+1. The reply records the frames written, and the finish line says so when
-  they differ from the options.
+**Sizes.** The engine refuses, before the first step, a size whose sides are
+not multiples of the pipeline's factor: the lcm of its video processor's
+`vae_scale_factor`, and its VAE's spatial factor (`vae_scale_factor_spatial`)
+times its transformer's spatial patch (an int, or the last two entries of
+Wan's `[1, 2, 2]`). That is 16 for CogVideoX and Wan, and 32 for LTX, whose
+factor is in its video processor alone. CogVideoX's own check asks only for
+multiples of 8, and a side that is a multiple of 8 and not of 16 is cut by its
+patching.
+
+**Frame counts are said, never silent.** A pipeline may make another count
+than the one asked, and the reply gives the frames written beside the count
+asked (`framesAsked`), with a rule (`framesRule`) only where wfpy knows one
+that holds for every count. CogVideoX's is such a rule. Its call makes
+`latent_frames = (num_frames - 1) // vae_scale_factor_temporal + 1` latent
+frames, and its VAE decodes them two at a time, the first three together when
+their count is odd (`AutoencoderKLCogVideoX._decode`,
+`num_latent_frames_batch_size = 2`): one latent frame gives 1 frame, 2m give
+8m, and 2m + 1 give 8m + 1, tiled or not (measured on the VAE of diffusers
+0.43.0 for 1 to 8 latent frames). So 1, 8, 9, 16, 17, ..., 48, 49 come back as
+asked, and any other count is changed, up or down: 5 asked gives 8, 10 gives 9,
+13 gives 16. The finish line says it: `generated Video: 720x480, 16 frames at
+8 fps (asked for 13; CogVideoXPipeline gives back as asked a count that is a
+multiple of 8 or one more (1, 8, 9, 16, 17, ..., 48, 49), and changes any
+other), seed ...`. Wan rounds a count with a warning of its own, and LTX's and
+Sana Video's VAEs were not measured: for them the run says the count asked and
+the count written, and no rule.
+
+**Guidance and the negative prompt.** CogVideoX decides its guidance inside
+its call (`do_classifier_free_guidance = guidance_scale > 1.0`, a local of the
+call) and has no attribute that says it. For CogVideoX the engine reads the
+call's guidance, or the call's default (6): at a guidance of 1 or below the
+negative prompt is unused, and the run says so as it does for an image.
+
+**The sampler and LoRAs are for images in 1.5.0.** A `sampler` on a video
+agent is refused when the class is made, and by the host, because no
+scheduler of the sampler table fits a video model: Wan's, LTX's and Sana's are
+of flow matching, and CogVideoX's `CogVideoXDDIMScheduler` shifts its noise
+schedule (`snr_shift_scale`, 3.0), which every scheduler of the table drops. A
+LoRA on a video agent is refused the same two ways, with its reason: the
+engine's check that a LoRA is taken whole (the layers its file has weights
+for, counted against the layers that took it) is held to image pipelines, and
+to no video model's transformer. An argument of one kind's call in `extra`
+(`num_frames` on an image agent, `num_images_per_prompt` on a video agent) is
+refused as one the transport sets for that kind, not with an option the agent
+does not take.
 
 A pipeline whose call does not take `callback_on_step_end` cannot be cancelled
 between steps (`HunyuanVideo15Pipeline`, and modular pipelines, which "don't
 carry the `callback_on_step_end` and `interrupt` mechanism" per
 https://huggingface.co/docs/diffusers/en/using-diffusers/callback, read
 2026-12-18). The host refuses such a pipeline with `unsupported-pipeline` in
-1.5.0. Otherwise a timeout of a minutes-long generation would have to kill the
-host.
+1.5.0, before its weights are read. Otherwise a timeout of a minutes-long
+generation would have to kill the host.
 
 **Small, ungated video models with permissive licences.** The figures in this
 table come from the model cards (https://huggingface.co/<id>) and the hub API
-(https://huggingface.co/api/models/<id>), read 2026-12-18. None of them was
-downloaded or run for this proposal.
+(https://huggingface.co/api/models/<id>), read 2026-12-18. Only
+`zai-org/CogVideoX-2b` was downloaded and run (pull request 5, below).
 
 | model | licence | download | memory (card) | time (card) | dtype the card asks for |
 | --- | --- | --- | --- | --- | --- |
@@ -2545,16 +2663,81 @@ Excluded:
 - **AnyFlow**, whose licence is non-commercial;
 - **HunyuanVideo 1.5**, which has a custom licence and 8.3B parameters.
 
-**The model to check 1.5.0 with is `CogVideoX-2b`.** Volta GPUs have no bf16
-tensor cores: the NVIDIA Ampere tuning guide lists 16-bit tensor core inputs
-as "Volta: FP16" and "Ampere: FP16 / BFloat16"
+**The model to check 1.5.0 with is `zai-org/CogVideoX-2b`.** Volta GPUs have
+no bf16 tensor cores: the NVIDIA Ampere tuning guide lists 16-bit tensor core
+inputs as "Volta: FP16" and "Ampere: FP16 / BFloat16"
 (https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html, read
 2026-12-18). Every other card in the table asks for bf16. CogVideoX-2b was
 trained in FP16, and its card recommends "the precision the model was trained
-with". It is also the smallest download. Its time on this project's GV100 is
-not known; the card's A100 figure is the nearest one. Wan 2.1 1.3B is the
-second check, on a GPU with bf16 (Ampere or newer). Neither model was
-downloaded: the brief for this proposal allowed one model, the image model.
+with". It is also the smallest download. Wan 2.1 1.3B is the second check, on
+a GPU with bf16 (Ampere or newer); it was not downloaded.
+
+**CogVideoX-2b on the project's GV100 (32 GB)**, revision `1137dac`,
+float16, diffusers 0.43.0, PyTorch 2.14.1 with CUDA 12.6, measured on
+2026-12-22 and 2026-12-23:
+
+| case | steps | frames | time a step | decode | whole call | peak allocated | peak reserved |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 9 frames, VAE untiled | 8 | 9 | 0.77 s | 2.3 s | | 26,318 MiB | 31,636 MiB |
+| defaults, VAE untiled | 50 | 49 | 8.8 s | out of memory | | 28,239 MiB | 31,784 MiB |
+| defaults, VAE tiled | 50 | 49 | 8.8 s | 16.0 s | 455 s | 18,872 MiB | 21,156 MiB |
+| defaults, VAE tiled, `offload = "model"` | 50 | 49 | 7.8 s | 18.3 s | 423 s | 11,054 MiB | 11,068 MiB |
+
+The rows above are diffusers called directly. Through wfpy's engine (part V of
+`tests/manual/check_real_model.py`, a `wfpy run` for each case, on 2026-12-23),
+with the GPU's memory as nvidia-smi gives it, sampled every 0.5 s (the CUDA
+context and PyTorch's cache included):
+
+| case | load | the call | GPU memory, at most |
+| --- | --- | --- | --- |
+| two ports (`.mp4`, `.gif`), 9 frames, 8 steps | 15.4 s | 18.0 s for both ports | 20,868 MiB |
+| 10 frames asked, 8 steps (9 written, and said) | 13.9 s | 9.5 s | 20,878 MiB |
+| defaults, tiled | 16.1 s | 403.8 s | 21,783 MiB |
+| defaults with 2 steps, `vae_tiling: false` | 14.0 s | out of memory at the decode | 32,379 MiB |
+| the same with the VAE tiled, the model loaded again | 14.3 s | 31.2 s | 21,924 MiB |
+| defaults, tiled, `offload = "model"` | 9.2 s | 429.5 s | 11,765 MiB |
+
+A cancel at the third step of a generation of 400 ended it 0.8 s later, left
+no file, and the next generation ran on the model it kept (a load of 0 ms).
+At 9 frames and 8 steps CogVideoX-2b makes a nearly flat pale frame (a
+deviation of under 1 of 255 in each channel), through wfpy as through
+diffusers called directly: too few steps for this model, and not a fault the
+engine sees (the frames are not of one colour). At its defaults the picture is
+the scene asked for.
+
+The download was 13,775,555,658 bytes in 16 files (210 s). The load takes 2
+to 3 s from disk and 6 s to the GPU, where the weights hold 14,965 MiB
+allocated (the engine's figure for the weights alone, from their safetensors
+headers, is 12,725 MB). At its
+defaults (49 frames of 720 by 480) the untiled decode ran out of memory after
+the 50 steps, asking for 1.32 GiB more. **For a video agent the VAE's tiling
+is therefore on** unless its options say `vae_tiling: false`; an image agent
+keeps the image path's default (untiled, unless the model's table says
+`vae_tiling = true`); for a video agent the table's `vae_tiling = false` has
+no effect, since the call's own default is on. The option is the call's: the
+engine turns the VAE's tiling on or off for the call and puts it back after
+it, so that the model's other agents find the VAE as it was loaded. A VAE
+tiles where it holds `use_tiling`: every VAE of diffusers has `enable_tiling`
+(`AutoencoderMixin`'s, which raises `NotImplementedError` on a VAE without
+`use_tiling`, `models/autoencoders/vae.py`), so the engine reads the
+attribute, not the method. A VAE that cannot tile runs untiled where the agent
+gave no `vae_tiling`, and the reply says so; a `true` the agent wrote is
+refused; an error of the VAE's own as its tiling is turned on or off is said
+as the VAE's (`failed`), and the pipeline is not called. An out-of-memory error of a video names the two
+settings to try: `vae_tiling`, and an offload in the model's table. The MP4 of
+the tiled run is 152 KB (h264, yuv420p, 720 by 480, 8 fps, 49 frames, 6.1 s),
+written in 0.85 s; its GIF is 6.9 MB, written in 5.4 s.
+
+**The tokenizer.** CogVideoX's T5 tokenizer is one SentencePiece file
+(`tokenizer/spiece.model`) and no `tokenizer.json`. transformers 5.27 reads
+such a file only through `sentencepiece` and `protobuf`, and without them
+logs "Could not extract SentencePiece model ... Falling back to TikToken
+extractor." and raises `ValueError: tiktoken is required to read a tiktoken
+file`, which names neither package. The two are in the `local` extra, and
+the engine refuses such a model on an interpreter without them, before any
+weight is read, with `engine-missing` naming the two packages and the `local`
+extra. `wfpy models list --check` says it too. Wan's and Sana Video's
+repositories ship a `tokenizer.json`.
 
 **Memory.** A video model is larger than Vega, and diffusers offers ways to
 trade time for memory (https://huggingface.co/docs/diffusers/en/optimization/memory,
@@ -2574,7 +2757,9 @@ not be combined with `.to(device)` ("Don't move the pipeline to CUDA before
 calling" it), so the engine does one or the other. The diffusers memory page
 says `AutoencoderKLWan` supports neither slicing nor tiling, but its v0.43.0
 source defines `enable_tiling()`. The engine calls `enable_tiling()` where the
-VAE defines it, and says that it is absent otherwise.
+VAE defines it, and says that it is absent otherwise. The table's
+`vae_tiling` sets the VAE as it is loaded; a video agent's own `vae_tiling`
+(on by default) decides each of its calls.
 
 **What writes the file.**
 
@@ -2582,23 +2767,30 @@ VAE defines it, and says that it is absent otherwise.
   (`export_utils.py`, diffusers 0.43.0). It writes through imageio's ffmpeg
   plugin with `libx264` and `yuv420p`, quality 5 of 10
   (https://imageio.readthedocs.io/en/stable/_autosummary/imageio.plugins.ffmpeg.html,
-  read 2026-12-18). It needs `imageio` and `imageio-ffmpeg`. The
-  `imageio-ffmpeg` wheel ships its own ffmpeg (68 MB for manylinux x86_64,
-  downloaded here).
+  read 2026-12-18). It needs `imageio` and `imageio-ffmpeg`, the `video`
+  extra. The `imageio-ffmpeg` wheel ships its own ffmpeg (68 MB for
+  manylinux x86_64).
 - **Without imageio,** diffusers falls back to OpenCV's `mp4v` writer
   (`_legacy_export_to_video`), which never calls `video_writer.release()`.
-  **With imageio but without imageio-ffmpeg,** it raises after the generation.
-  Both failures would come after minutes of GPU work. The host therefore
-  imports `imageio_ffmpeg` when it loads a video model for an `.mp4` port, and
-  fails with `engine-missing`, naming `wfpy[video]`, before any generation.
+  **With imageio but without imageio-ffmpeg,** it raises after the generation
+  ("Unable to find a compatible ffmpeg installation"). Both failures would
+  come after minutes of GPU work. The host therefore checks, before the first
+  step of a generation with an `.mp4` port, that both import and that
+  `imageio_ffmpeg.get_ffmpeg_exe()` finds an ffmpeg, and fails with
+  `engine-missing`, naming `wfpy[video]`, otherwise.
 - **imageio scales a frame up** to a multiple of 16 (`macro_block_size=16`).
   wfpy therefore refuses, when the class is made, a `size` for an `.mp4` port
   that is not a multiple of 16 in both directions.
-- **`.gif`** is written by `export_to_gif`, with Pillow and no extra.
+- **`.gif`** is written by `export_to_gif`, with Pillow and no extra, at
+  `1000 // fps` milliseconds a frame.
 - **`.webm`** is not in 1.5.0.
+- **A video whose every frame is of one colour** is not delivered
+  (`blank-output`), as an image of one colour is not.
 
 imageio 2.38.1 and later require Python 3.11 (https://pypi.org/pypi/imageio/json,
-read 2026-12-18). The `video` extra carries the same marker as `local`.
+read 2026-12-18). The `video` extra carries the same marker as `local`, with
+the versions tested as its lower bounds: `imageio>=2.39` and
+`imageio-ffmpeg>=0.8.2`.
 
 ### Remote video
 
@@ -2676,7 +2868,8 @@ The hosted services each need a dialect of their own, and none is in 1.5.0.
 - a local video model whose diffusers pipeline takes `callback_on_step_end`;
 - text to video, or image to video from one reference image;
 - MP4 output (with `wfpy[video]`) or GIF output;
-- running on the device of its host, cancelled between steps;
+- running on the device of its host, cancelled between steps and between
+  output ports;
 - and, if the last pull request lands, the `/v1/videos` dialect.
 
 1.5.0 does not promise:
@@ -2684,8 +2877,9 @@ The hosted services each need a dialect of their own, and none is in 1.5.0.
 - audio (LTX-2 writes it through PyAV, `encode_video`);
 - video to video, long multi-prompt video, frame interpolation or upscaling;
 - the hosted video services;
-- any figure for time or memory on a particular GPU: no video model was run
-  for this proposal.
+- any figure for time or memory on a particular GPU: the figures above are
+  CogVideoX-2b's on one GV100, measured once;
+- image to video on a real model, which was tested on stand-ins only.
 
 ## What the rest of the system sees
 
@@ -3013,12 +3207,14 @@ of them mean nothing (see The decorator).
     `kinds`, the extensions of each kind, the limit it has when
     `timeoutMs` is not given, and its `status`: `available`, or
     `notBuilt` when no engine of this version makes that kind from a model,
-    with a `note` that says what a run does (video, in 1.5.0 until pull
-    request 5: the class is taken, the fake engine writes a `.gif` of
-    placeholder frames, and the diffusers engine refuses it when it loads
-    the model), which an editor does not offer; and `options`, each key it
-    takes with its `type`, the `kinds` it is for, its bounds (`min`, `max`,
-    `maxSide`, `multipleOf`) and notes (`template`, `needsRole`, the
+    with a `note` that says what a run does (video was `notBuilt` until
+    pull request 5, and both kinds are `available` from it), which an
+    editor does not offer; and `options`, each key it takes with its
+    `type` (`bool` for `vae_tiling`), the `kinds` it is for, its bounds
+    (`min`, `max`, `maxSide`, `multipleOf`) and notes (`default`, the value
+    in force when the agent gives none, which `vae_tiling` gives as `true`;
+    an option for one kind says the default of that kind, so no default
+    depends on the kind; `template`, `needsRole`, the
     `roles` an image input can have and what each needs, the `values` a
     string takes, which `sampler` gives as the names of wfpy's table, and
     the `refusedKeys` of a table, which `extra` gives as the arguments of
@@ -3047,8 +3243,13 @@ of them mean nothing (see The decorator).
   `options` as fields, from the feature.
 - **The IDE never writes back a refused field.**
 
-Neither IDE reads the feature in 1.5.0. Until they do, a generation agent is
-drawn as any agent, with `options` as one argument whose text is JSON. An
+wfpy-ide reads the feature in 1.5.0: its agent card draws a generation
+agent's options as fields from it (steps, guidance, strength and seed with
+their bounds, the size, the negative prompt, the sampler, the roles, and
+`extra` as JSON), and keeps an option it does not describe. Its card does not
+yet draw a video agent's own fields (`frames`, `fps`, `vae_tiling`). Dialogram's
+generic editor does not read the feature: there a generation agent is drawn
+as any agent, with `options` as one argument whose text is JSON. An
 editor that rewrites that text keeps a float's spelling; one that parses it
 and sends `JSON.stringify` of the result sends `7` for `7.0`, which the
 merge keeps as the file wrote it. An integer of an option is exact in the
@@ -3128,7 +3329,7 @@ CI unless the row says otherwise.
 | 3 | The export and rewrite of `options`, rewrite's normalization at any depth, the check of every edit of an `@agent` class, the `agent` annotation of the static documents, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the three documents on the forms the examples never use, and the classes they say `unread`; each edit of a table of class forms against a real import of the edited file; the sidecar feature's content, each field and bound held by a run on the fake engine; `test_static_plan.py` | the `agentTransports` entry of `http-media`, and video's `status` |
 | 3b | LoRA adapters on a generation agent (see LoRAs): `options["loras"]`, the `[loras.*]` tables, the engine's load, set and turn-off, `lora-mismatch`, a LoRA's download and `wfpy models pull --lora`, `lcm` on a discrete scheduler, `peft` in the `local` extra | the stand-ins' LoRA loader (`diffusers.loaders`, held by the drift check), with a UNet that `from_pipe` shares: one load for two agents and for two forms; the adapters of each call; a cancel and a refusal leaving the next call without them; a LoRA of other sides (with the sizes), one of no key, one of no layer of the model, and one the model takes in part (refused with the counts, the adapter deleted, the next call plain); one file under two names refused, and shared by two agents; a first LoRA loaded and a second refused; the load's own time and the order of the lines; the adapter in the model's weights; a release forgetting the adapters; a host without `peft`; the budget; a folder of several files; the download refused and allowed, ended by a cancel, a killed host, a stopped host and a close, `pull` and `list --check`; the table's keys and the download rule; the option's schema and the decorator's refusals; an edit with a bad `loras`; `lcm` refused on a scheduler that lists no Euler | nothing |
 | 4 | `http-media` for images: the five dialects, generations and edits, the `[models.*]` tables of `engine = "http"` and the provider's default, the key, `b64_json` and `url` replies with the format check, retries and the codes not retried, a cancel that closes the connection, the usage; its `agentTransports` entry and the merge's refusals; `wfpy models list --check` and `pull` of a server's table | `tests/test_http_media.py`: a loopback `http.server` stand-in per dialect, read as its server's documentation and source were, and every failure path counted by the requests the stand-in received (each code tried again and each not, a read timeout, a connect error, `Retry-After`, a wrong format, a URL on the same and on another origin, a redirect, a reply too large); the key in no file of a run and no line; a Ctrl-C on a worker and in a `loop()`; a resume and a replay that ask for no journalled picture. Needs `httpx`: skipped without it, runs in CI's `test-agent` job (3.10) | video |
-| 5 | Local video: the video branch of the diffusers engine, MP4 and GIF writing, the `video` extra (the offloads and the VAE's tiling act from pull request 2); the size check's factor (`_size_factor`) read from a video pipeline, which names it `vae_scale_factor_spatial` and its processor `video_processor`, and whose transformer can give `patch_size` as a tuple (Wan's is (1, 2, 2)): read against diffusers 0.43.0, the factor that pull request 2 computes would come out 1 for Wan and 2 for HunyuanVideo (whose `patch_size` is the int 2), where both need 16 (the spatial factor of 8 times the spatial patch of 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
+| 5 | Local video: the video branch of the diffusers engine (the class `model_index.json` names, one call for each output port, the VAE tiled unless the agent's `vae_tiling` is false, the frame count said), MP4 and GIF writing, the `video` extra, `sentencepiece` and `protobuf` in the `local` extra with the check of a SentencePiece tokenizer before a load (the offloads and the VAE's tiling act from pull request 2); the size check's factor (`_size_factor`) read from a video pipeline, which names it `vae_scale_factor_spatial` and its processor `video_processor`, and whose transformer can give `patch_size` as a tuple (Wan's is (1, 2, 2)): read against diffusers 0.43.0, the factor that pull request 2 computes would come out 1 for Wan and 2 for HunyuanVideo (whose `patch_size` is the int 2), where both need 16 (the spatial factor of 8 times the spatial patch of 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
 | 6 (droppable) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
 | 7 | The example, the skill section and its tests, the README section, the CHANGELOG, the version 1.5.0 | `test_examples.py` with the `png` mode; `test_shipped_skill_claims.py`; `test_version.py` | nothing |
 
@@ -3145,7 +3346,10 @@ sharing one load, a run's download stopped by a Ctrl-C, `wfpy models list
 --check` and `pull`, and, behind an option, an out-of-memory error and the
 memory budget; the script is `tests/manual/check_real_model.py`, which also
 compares the stand-ins of the offline tests (`tests/model_host_stubs`) with
-the real libraries, and the library text they copy. For 5, that is CogVideoX-2b, if its download is allowed.
+the real libraries, and the library text they copy. For 5, that is
+CogVideoX-2b: text to video at a few frames and at its defaults, tiled and
+untiled, with `offload = "model"`, a frame count it changes, a cancel, and
+`wfpy models list --check` and `pull`, in the same script (`--video`).
 
 ## What 1.5.0 does not do
 
@@ -3159,7 +3363,7 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
 | Where the home folder is itself the checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and its `download = true` counts | nothing wfpy can see: such a project is trusted as the user |
 | A host is not shared across processes: a `wfpy run` child or a second terminal loads its own copy | a host reached over a socket, which is the wfpy 2.0 service direction |
 | No ControlNet, VAE swap, IP-Adapter or textual inversion; the `control` role is only a name | weight options in the key and in the options |
-| A LoRA is loaded into images only (no video LoRA), is not fused into the model (each call pays the adapter's cost), takes one weight for the whole model (no weight per block or per part), and is not taken by `http-media` | `fuse_lora` for an agent that runs alone on its model; a weight per part in `set_adapters`'s dict form |
+| A LoRA is loaded into images only (no video LoRA, refused on a video agent by the decorator and by the host), is not fused into the model (each call pays the adapter's cost), takes one weight for the whole model (no weight per block or per part), and is not taken by `http-media` | `fuse_lora` for an agent that runs alone on its model; a weight per part in `set_adapters`'s dict form |
 | A LoRA of another model whose every layer the model has is not refused: VegaRT lands whole in SDXL base (233 of 233 layers, no warning) and gives a picture; only a LoRA of other shapes, of no layer or key of the model, or landing in part is `lora-mismatch` | the base a LoRA's metadata names, where it names one (VegaRT's names none) |
 | A LoRA is used whole or not at all: one with layers the model lacks is refused, even where the layers that land would do something useful | a setting of the table that takes a LoRA in part, with the counts in the run's output |
 | An adapter stays in its model until the model is released (no adapter is evicted before its model): a run that names many LoRAs in turn holds them all, and an adapter that is off still slows the model's other calls (5% with one, 13% with four, on Vega) | releasing the adapters a model has not used for a while |
@@ -3168,7 +3372,15 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
 | Two firings on one model never share a batch | a batching window in the host |
 | A negative prompt the pipeline drops is said only by a pipeline that has `do_classifier_free_guidance` (SDXL's, Stable Diffusion's and Stable Diffusion 3's among them); FLUX, whose negative prompt works only with `true_cfg_scale` above 1 (`do_true_cfg`, a local of its call), is said nothing of | a rule for each such family, read from its pipeline |
 | The values of `options["extra"]` are passed as written: no placeholder is filled in them, so a second prompt (`prompt_2`) cannot take an input's text, and a tensor argument (`latents`, `prompt_embeds`) cannot be given | placeholders in `extra`, checked as the templates are |
-| A sampler is one of ten names of wfpy's table; a scheduler or a setting outside it cannot be chosen, and a flow-matching model (Sana, Stable Diffusion 3, FLUX) takes no sampler of the table | more entries in `SAMPLERS`, and entries for flow-matching schedulers |
+| A sampler is one of ten names of wfpy's table; a scheduler or a setting outside it cannot be chosen, and a flow-matching model (Sana, Stable Diffusion 3, FLUX) takes no sampler of the table; a video agent takes none (Wan's, LTX's and Sana's schedulers are of flow matching, and every scheduler of the table drops CogVideoX's `snr_shift_scale`) | more entries in `SAMPLERS`, and entries for flow-matching schedulers and for CogVideoX's |
+| A video agent makes one whole video for each output port: an `.mp4` port and a `.gif` port run the model twice | one call written to several files, where the ports ask for the same frames |
+| Image to video is built to the pipelines' signatures and tested on stand-ins only: it has not run on a real model, since no permissively licensed image-to-video checkpoint that the GV100 can run was approved | a run of `CogVideoXImageToVideoPipeline` (CogVideoX-5b-I2V, whose licence is CogVideoX's own) or of Wan 2.2 TI2V on a GPU that fits it |
+| A frame count the pipeline changes is said after the call, not checked when the class is made (the decorator does not know the model), and a rule is said only for CogVideoX, whose VAE was measured: Wan's, LTX's and Sana Video's runs say the count asked and the count written | a check of `frames` at the firing, before the call, from the loaded pipeline; the decode of each family's VAE measured as CogVideoX's was |
+| The decode cannot be interrupted: a cancel after the last step waits for it, about 15 to 18 s for CogVideoX-2b at its defaults (tiled), and a model or a size whose decode takes longer than `cancel_grace_s` (30 s by default) has its host killed on a timeout or a second Ctrl-C | a decode in parts the engine can stop between, where the VAE allows it |
+| Too few steps give a nearly blank video that the blank check does not catch: CogVideoX-2b at 9 frames and 8 steps made a nearly flat pale frame (a deviation under 1 of 255), through wfpy as through diffusers called directly | a finer check of a broken picture |
+| Sana Video catches an out-of-memory error in its decode, warns, and then raises `UnboundLocalError` (its `video` was never set): the run says that error, not the memory, and does not name `vae_tiling` and the offloads | nothing in wfpy: the library's |
+| Only CogVideoX-2b ran on a real model; Wan, LTX and Sana Video are held by stand-ins of their pipelines' source, and Kandinsky 5 and Motif by nothing but the engine's reading of their signatures | runs of each family on a GPU that fits it |
+| A GIF's frame count is read back from the file, which Pillow makes smaller when two frames that follow are equal (a still video is one frame); its rate is in whole hundredths of a second | an .mp4 where the frames and the rate must be exact |
 | An output of one colour is refused as a sign of numbers that were not finite, so a prompt that truly asks for one flat colour is refused too; a picture broken in another way (noise, stripes) is delivered | a check the user can turn off, and finer signs of a broken picture |
 | The same seed gives the same picture, not the same bytes, across runs | nothing in wfpy; the journal's file is the only copy of the bytes |
 | One model never spans several GPUs | `device = "balanced"` with diffusers' device map |
@@ -3213,8 +3425,9 @@ the real libraries, and the library text they copy. For 5, that is CogVideoX-2b,
    video last and droppable) or left to pull request 7 (the example's number).
    The maintainer may change any of them before the release; each lives in one
    place in the code.
-2. **The download of CogVideoX-2b (13.8 GB)** for the video check. The brief
-   for this proposal allowed one model.
+2. **The download of CogVideoX-2b (13.8 GB)** for the video check. Decided
+   for pull request 5: it was downloaded (`zai-org/CogVideoX-2b`, revision
+   `1137dac`) and run on the GV100; no other video model was.
 3. **Whether `wfpy models pull` should also accept a folder**, and copy it into
    the cache. Decided in pull request 2: it does not. A run loads a folder
    where it is, and a copy into the hub's cache would need a commit id that no

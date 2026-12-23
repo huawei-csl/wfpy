@@ -64,20 +64,46 @@ extra:
 | `wfpy[local]` | `safetensors` | `>=0.8`, on Python 3.11 and newer | reading the weights |
 | `wfpy[local]` | `Pillow` | `>=13.0`, on Python 3.11 and newer | reading reference images, writing the images |
 | `wfpy[local]` | `peft` | `>=0.22`, on Python 3.11 and newer | loading a LoRA (`options["loras"]`); a host without it says so only for an agent that names one |
+| `wfpy[local]` | `sentencepiece` | `>=0.2.3`, on Python 3.11 and newer | reading a tokenizer that is one SentencePiece file with no `tokenizer.json` (the T5 tokenizer of CogVideoX) |
+| `wfpy[local]` | `protobuf` | `>=7.37`, on Python 3.11 and newer | the same tokenizers, which transformers reads through it |
+| `wfpy[video]` | `imageio` | `>=2.39`, on Python 3.11 and newer | writing a video agent's `.mp4` files |
+| `wfpy[video]` | `imageio-ffmpeg` | `>=0.8.2`, on Python 3.11 and newer | the ffmpeg program those files are encoded with |
 | `wfpy[dev]` | `pytest`, `pytest-asyncio`, `mypy`, `ruff` | | the tests, the type check, the lint |
 
 A workflow of tasks and tools needs the core only. The `agent` extra adds what
 an `@agent` needs for the HTTP API transport, for MCP tools and for the ACP
 transport, and what a generation agent needs on the `http-media` transport,
 which asks an image server or a hosted API for its pictures. The `local` extra
-adds the diffusers engine of a generation agent on the `local` transport.
+adds the diffusers engine of a generation agent on the `local` transport. The
+`video` extra adds what that engine needs to write a video agent's `.mp4`
+files; a `.gif` needs the `local` extra alone. Install both for video:
+`pip install "wfpy[local,video]"`.
+
+A video agent on the `local` transport makes one whole video for each of its
+output ports: an agent with an `.mp4` port and a `.gif` port runs the model
+twice, each time with all its steps. On a GV100 of 32 GB,
+`zai-org/CogVideoX-2b` (the repository once named `THUDM/CogVideoX-2b`, a name
+that still redirects to it) made its default of 49 frames at 720x480 in 50
+steps in about seven minutes. Image to video (a reference image as
+the first frame) is built for pipelines that take one, and tested only on
+stand-ins: it has not run on a real model, because no permissively licensed
+checkpoint that this GPU can run was approved for the tests.
+
+A video agent's VAE decodes in tiles unless its options say `vae_tiling:
+false`; the model table's `vae_tiling = false` has no effect on it. The decode
+cannot be interrupted: a cancel after the last step waits for it (about 15 to
+18 s for CogVideoX-2b at its defaults), and a decode longer than the host's
+`cancel_grace_s` ends with the host killed. Too few steps give a nearly blank
+video that wfpy does not catch: CogVideoX-2b made a nearly flat pale frame at
+8 steps.
 
 The `local` extra does not install PyTorch: install the build for your GPU from
 https://pytorch.org first; on a Volta or older NVIDIA GPU that is
 `torch==2.14.1` from the CUDA 12.6 index. Its packages need Python 3.11 or
 newer, so on Python 3.10 `pip install "wfpy[local]"` installs nothing more.
 There, make an environment of Python 3.11 or newer with PyTorch and
-`diffusers transformers accelerate safetensors Pillow` (wfpy need not be
+`diffusers transformers accelerate safetensors Pillow sentencepiece protobuf`, and
+`imageio imageio-ffmpeg` for video (wfpy need not be
 installed in it), and name its interpreter in `[hosts.<name>] python` of
 `connectors.toml`: the model host runs on that interpreter, and wfpy on 3.10.
 
