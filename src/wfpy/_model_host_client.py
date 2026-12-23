@@ -89,6 +89,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import IO, Any, Callable, Collection, Iterator
 
@@ -381,6 +382,9 @@ class _Pending:
         self.lock = _Guard()
         self.wakers = _Wakers()
         self.events: set[str] = set()
+        #: The last event: a load that waits for room says ``waiting``, and
+        #: ``loading`` again once it has the room.
+        self.last = ""
         self.done = False
         self.interrupted = False
         #: Its line is written, or being written: the host has it, or will
@@ -395,6 +399,7 @@ class _Pending:
         with self.lock:
             if event:
                 self.events.add(event)
+                self.last = event
             if done:
                 self.done = True
             if interrupted:
@@ -1736,8 +1741,11 @@ def generate(
     The host answers each request at once: a load with its reply, or with a
     ``loading`` event; a generation with ``started``, or with ``waiting``.
     A load from its ``loading`` event is bounded by ``load_timeout_s``, a
-    download it makes included. The library's load offers no point at which
-    to stop it, so a load past its limit kills the host; a download is
+    download it makes included, and the time it waits for room (from a
+    ``waiting`` event to the next ``loading``, while a model that must be
+    released for it is in use) by ``wait_timeout_s`` instead. The library's
+    load offers no point at which to stop it, so a load past its limit kills
+    the host; a download is
     cancelled, and a host that does not end it within the grace is killed. An
     interrupt cancels the load: a download ends at once, and a load in the
     library ends on the host, where the next firing finds the model loaded;
@@ -1764,6 +1772,12 @@ def generate(
     grace = spec.limit("cancel_grace_s")
     both = f"{limit} and {grace}"
     released = 0
+    # One firing's load and generation: the host keeps the model the load
+    # answered for until this generation comes (``RESERVED_S``), so that no
+    # other firing's load releases it for room in between.
+    firing = uuid.uuid4().hex
+    load = {**load, "firing": firing}
+    request = {**request, "firing": firing}
     while True:
         loaded = _load_once(host, load, clock, generations, both, on_load_event)
         if on_loaded is not None:
@@ -1802,13 +1816,12 @@ def _load_once(
     try:
         _send(host, rid, load, clock, generations, both)
         pending = host.wait_until(rid, lambda p: p.answered() or p.interrupted, clock.remaining())
-        if "loading" in pending.events and not pending.done:
+        if pending.events and not pending.done:
             clock.pause()
-            pending = host.wait_until(rid, lambda p: p.done or p.interrupted, spec.load_timeout_s)
-            clock.resume()
-            if not pending.done and not pending.interrupted:
-                stopping.append(True)
-                _past_load_timeout(host, rid)
+            try:
+                pending = _wait_loaded(host, rid, pending, stopping)
+            finally:
+                clock.resume()
         if not pending.answered() and not pending.interrupted:
             pending = host.wait_until(
                 rid, lambda p: p.answered() or p.interrupted, clock.to_the_end()
@@ -1866,7 +1879,8 @@ def _generate_once(
                 ended = _stop(host, rid, spec.cancel_grace_s, grace, stop_until)
                 raise ModelHostTimeout(
                     f"waited longer than {spec.limit('wait_timeout_s')}, for the model and the "
-                    "device" + ("" if ended is not None else "; the host was stopped")
+                    "device, or for the turn of a load that waits for room on the host"
+                    + ("" if ended is not None else "; the host was stopped")
                 )
         if not pending.done and not pending.interrupted:
             pending = host.wait_until(rid, lambda p: p.done or p.interrupted, clock.remaining())
@@ -1914,6 +1928,77 @@ def _generate_once(
                 generations.interrupt()
             _stop_interrupted(host, rid, spec.cancel_grace_s, grace, stop_until)
         raise
+    finally:
+        _drop(host, rid, generations)
+
+
+def _wait_loaded(host: ModelHost, rid: int, pending: _Pending, stopping: list[bool]) -> _Pending:
+    """The load ``rid`` from its first event to its end: ``load_timeout_s``
+    of loading in all, and each wait for room (from ``waiting`` to the next
+    ``loading``) ``wait_timeout_s``. Past either the load is stopped."""
+    spec = host.spec
+    left = spec.load_timeout_s
+    while not pending.done and not pending.interrupted:
+        if pending.last == "waiting":
+            pending = host.wait_until(
+                rid,
+                lambda p: p.done or p.interrupted or p.last != "waiting",
+                spec.wait_timeout_s,
+            )
+            if not (pending.done or pending.interrupted or pending.last != "waiting"):
+                stopping.append(True)
+                ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+                raise ModelHostTimeout(
+                    f"waited longer than {spec.limit('wait_timeout_s')}, for room on the host "
+                    "for the load, which a model in use held"
+                    + ("" if ended is not None else "; the host was stopped")
+                )
+            continue
+        began = time.monotonic()
+        pending = host.wait_until(
+            rid, lambda p: p.done or p.interrupted or p.last == "waiting", max(0.0, left)
+        )
+        left -= time.monotonic() - began
+        if not (pending.done or pending.interrupted or pending.last == "waiting"):
+            stopping.append(True)
+            _past_load_timeout(host, rid)
+    return pending
+
+
+def estimate(
+    host: ModelHost,
+    models: list[dict[str, Any]],
+    *,
+    timeout_s: float,
+    generations: Generations | None = None,
+) -> dict[str, Any]:
+    """What the run's models of ``host`` (load requests) would take of it,
+    and whether they fit together: the host's reply to ``estimate``, which
+    loads and downloads nothing. Bounded as a generation's every wait but
+    the load's and the turn's: the firing's ``timeout_s`` and the host's
+    grace. A host that does not answer in time is left as it is: the load
+    after it has its own bound, and stops it."""
+    spec = host.spec
+    bound = timeout_s + spec.cancel_grace_s
+    limit = f"timeout_ms = {int(timeout_s * 1000)} and {spec.limit('cancel_grace_s')}"
+    rid = host.register()
+    try:
+        if generations is not None:
+            generations.add(host, rid)
+            if host.interrupted(rid):
+                raise ModelHostInterrupted("the run was interrupted before the estimate was sent")
+        host.send(
+            rid,
+            {"op": "estimate", "models": models},
+            timeout=min(CANCEL_WRITE_S, bound),
+            limit=limit,
+        )
+        pending = host.wait_until(rid, lambda p: p.done or p.interrupted, bound)
+        if pending.interrupted and not pending.done:
+            raise ModelHostInterrupted("the run was interrupted during the host's estimate")
+        if not pending.done:
+            raise ModelHostTimeout(f"model host '{spec.name}' gave no estimate within {limit}")
+        return host.result(rid)
     finally:
         _drop(host, rid, generations)
 

@@ -124,6 +124,15 @@ testpaths = ["tests"]
 filterwarnings = [
     "ignore:.*a port declared without direction:FutureWarning",
 ]
+# A run of tests/test_generation_diffusers.py leaves about 130,000 small
+# files in its tmp_path folders (a stop or a download test makes tens of
+# thousands a case), and pytest's default keeps the last three runs. The
+# system's temporary folder is shared by every session on the machine, and
+# on a tmpfs with a fixed number of files a full one stops them all: a
+# passed test's folder goes when the test ends, a failed one's is kept for
+# one session.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1
 
 [tool.ruff]
 target-version = "py310"

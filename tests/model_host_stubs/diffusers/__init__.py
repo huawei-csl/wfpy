@@ -483,6 +483,9 @@ class DiffusionPipeline:
         if self._device.startswith("cuda"):
             self._weights = torch.cuda._Memory(stub.number("WEIGHTS_MB", 0))
             self._weights.owner = self
+        elif self._device == "mps":
+            self._weights = torch.mps._Memory(stub.number("WEIGHTS_MB", 0))
+            self._weights.owner = self
         if stub.setting("OOM") == "load":
             # Part of the weights moved, as a real load out of memory leaves them.
             raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB")
@@ -592,6 +595,7 @@ class DiffusionPipeline:
             )
         self._num_timesteps = total
         callback = call.get("callback_on_step_end")
+        stub.gate("step")
         for index in range(total):
             time.sleep(stub.number("STEP_S", 0))
             stub.record("pipe.step", step=index + 1)
@@ -1119,6 +1123,7 @@ class _VideoPipeline(DiffusionPipeline):
         total = int(call.get("num_inference_steps") or 50)
         self._num_timesteps = total
         callback = call.get("callback_on_step_end")
+        stub.gate("step")
         for index in range(total):
             time.sleep(stub.number("STEP_S", 0))
             stub.record("pipe.step", step=index + 1)

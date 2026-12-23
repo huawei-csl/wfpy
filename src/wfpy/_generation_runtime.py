@@ -643,6 +643,13 @@ def _check_options(where: str, transport: str, medium: str, options: Any, meta: 
     taken = [key for key, rule in OPTIONS.items() if transport in rule.transports]
     for key, value in options.items():
         rule = OPTIONS.get(key)
+        if rule is None and key == "residency" and transport == LOCAL_TRANSPORT:
+            raise TypeError(
+                f"{where}: residency is not an option of the agent: it is set in the model's "
+                "table ([models.<name>] residency = ...) or the host's ([hosts.<name>]) of "
+                "connectors.toml, since it is a choice of the host's memory, which every agent "
+                "on the host shares"
+            )
         if rule is None or transport not in rule.transports:
             raise TypeError(
                 f"{where}: no option {key!r}; the options it takes are {', '.join(taken)}"
@@ -1080,10 +1087,19 @@ def _no_file(value: Any) -> str:
 
 @dataclasses.dataclass(frozen=True)
 class Resolved:
-    """What a firing runs on: the model's table and its host."""
+    """What a firing runs on: the model's table and its host, and what the
+    host does with the model between firings (``residency``: the model
+    table's, else its host table's) with the file and table that set it."""
 
     model: ModelTable
     host: HostSpec
+    residency: str = "auto"
+    residency_where: str = ""
+
+    def residency_said(self) -> str:
+        """``residency = "auto"`` and where it was set, for a line."""
+        where = f", set in {self.residency_where}" if self.residency_where else ", wfpy's default"
+        return f'residency = "{self.residency}"{where}'
 
 
 def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
@@ -1117,7 +1133,11 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
                 "declares"
             )
         host = connectors.HostTable(name="default")
-    return Resolved(model=table, host=_host_spec(host))
+    if table.residency is not None:
+        residency, where = table.residency, table.residency_where
+    else:
+        residency, where = host.residency, host.residency_where
+    return Resolved(model=table, host=_host_spec(host), residency=residency, residency_where=where)
 
 
 def _host_spec(host: connectors.HostTable) -> HostSpec:
@@ -1229,6 +1249,284 @@ def _model_key(table: ModelTable, medium: str, revision: Any, variant: Any) -> s
     return json.dumps([*fields, table.offload, table.vae_tiling, list(table.settings)], default=str)
 
 
+def load_request(
+    resolved: Resolved, medium: str, revision: Any, variant: Any, download: bool
+) -> dict[str, Any]:
+    """The ``load`` request of a model: what a firing sends, and what the
+    run's estimate sends of each model it can ask for."""
+    table = resolved.model
+    return {
+        "op": "load",
+        "key": _model_key(table, medium, revision, variant),
+        "engine": table.engine,
+        "name": table.name,
+        "model": _model_id(table),
+        "revision": revision,
+        "variant": variant,
+        "dtype": table.dtype,
+        "kind": medium,
+        "offload": table.offload,
+        "vaeTiling": table.vae_tiling,
+        "download": download,
+        "tokenEnv": table.token_env,
+        "settings": dict(table.settings),
+        "residency": resolved.residency,
+    }
+
+
+class LocalModels:
+    """The models a run's ``local`` generation agents can ask for, by host:
+    those of every workflow the run holds, nested ones and the bodies of
+    ``if_`` and ``loop`` included, whether or not a firing reaches them.
+    Before a host's first load in the run, the host is asked what they take
+    and whether they fit together (``estimate``), and the run says it once:
+    nothing is loaded by that, and a model of a branch not taken is never
+    loaded. A host with one model of the run is not asked: nothing is
+    released for room there, and nothing is said. The firings of the run
+    that reach a host while its estimate is asked wait for it, as long as
+    it may take: their loads come after it. One for the run, shared by its
+    nested workflows, which also counts the models loaded again."""
+
+    def __init__(self) -> None:
+        from wfpy._model_host_client import _Guard
+
+        # Taken inside a firing, which runs on the main thread when
+        # `execute_plan` is called there without `run()`: the client's rule
+        # for a lock a Ctrl-C can land in.
+        self._guard = _Guard()
+        self.by_host: dict[Any, dict[str, tuple[dict[str, Any], Resolved]]] = {}
+        #: Each host's estimate once it is asked for: set when it is said.
+        self._said: dict[Any, Any] = {}
+        #: An agent left out of the estimates, with the reason, said once.
+        self.unread: list[str] = []
+        #: The models loaded again in the run, by host's name: how many, and
+        #: their loads' time in milliseconds.
+        self.reloads: dict[str, list[int]] = {}
+
+    @classmethod
+    def of_plan(cls, plan: Any) -> LocalModels:
+        found = cls()
+        # A nested workflow's agents read the options of the run's plan
+        # (``runner._nested_options`` copies them as it fires): the models
+        # are resolved with those, not with the sub-plan's own, which are
+        # set only when it runs.
+        found._walk(plan, set(), dict(getattr(plan, "options", {}) or {}))
+        return found
+
+    def _walk(self, plan: Any, seen: set[int], options: dict[str, Any]) -> None:
+        if id(plan) in seen:
+            return
+        seen.add(id(plan))
+        for actor in getattr(plan, "actors", []):
+            sub = getattr(actor, "sub_plan", None)
+            if sub is not None:
+                self._walk(sub, seen, options)
+            spec = getattr(actor.meta, "agent_spec", None)
+            if actor.kind != "agent" or spec is None:
+                continue
+            if generation_transport(spec.transport) != LOCAL_TRANSPORT:
+                continue
+            try:
+                agent_options = dict(spec.options or {})
+                resolved = resolve(spec, options)
+                medium = output_medium(actor.meta.output_ports) or "image"
+                revision = resolved.model.revision or agent_options.get("revision")
+                variant = resolved.model.variant or agent_options.get("variant")
+                load = load_request(resolved, medium, revision, variant, False)
+            except Exception as exc:  # noqa: BLE001 - said once; its firing fails with it
+                self.unread.append(f"agent '{actor.name}' ({spec.model}): {exc}")
+                continue
+            self.by_host.setdefault(resolved.host, {})[load["key"]] = (load, resolved)
+
+    def say_once(self, host: Any, generations: Any, prefix: str, timeout_s: float) -> None:
+        """Ask ``host`` what the run's models of it take, and print it, the
+        first time a firing of the run reaches the host; a firing that comes
+        while it is asked waits for it, within the estimate's own bound."""
+        from wfpy._model_host_client import ModelHostInterrupted, _Latch, estimate
+
+        with self._guard:
+            unread, self.unread = self.unread, []
+            models = self.by_host.get(host.spec) or {}
+            latch = self._said.get(host.spec)
+            first = latch is None and len(models) > 1
+            if first:
+                latch = self._said[host.spec] = _Latch()
+        for line in unread:
+            print(f"{prefix} not in the estimate of the run's local models: {line}")
+        if latch is None:
+            return
+        if not first:
+            # Its load comes after the estimate, as the run says it does.
+            latch.wait(timeout_s + host.spec.cancel_grace_s)
+            return
+        try:
+            loads = [load for load, _ in models.values()]
+            try:
+                reply = estimate(host, loads, timeout_s=timeout_s, generations=generations)
+            except ModelHostInterrupted:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one line of a log: the load says the rest
+                print(f"{prefix} no estimate of the run's local models: {exc}")
+                return
+            for line in estimate_lines(reply, host.spec, {k: r for k, (_l, r) in models.items()}):
+                print(f"{prefix} {line}")
+        finally:
+            latch.set()
+
+    def note_reload(self, host: str, load_ms: int) -> None:
+        """A model of the run was loaded again on ``host``, in ``load_ms``."""
+        with self._guard:
+            counted = self.reloads.setdefault(host, [0, 0])
+            counted[0] += 1
+            counted[1] += int(load_ms)
+
+    def reload_lines(self) -> list[str]:
+        """At the run's end, a line for each host a model was loaded again
+        on: what alternating cost, and what a person can set instead."""
+        lines = []
+        for host, (count, ms) in sorted(self.reloads.items()):
+            times = (
+                "a model was loaded again once"
+                if count == 1
+                else (f"models were loaded again {count} times")
+            )
+            lines.append(
+                f"model host '{host}': {times} in this run, {_seconds(ms)} of loading in all; "
+                f"to keep them loaded, give the host more room (memory_mb in [hosts.{host}]), "
+                'set residency = "run" in a model\'s table, or order the firings so that each '
+                "model's come together"
+            )
+        return lines
+
+
+def _seconds(ms: Any) -> str:
+    value = int(ms or 0)
+    return f"{value} ms" if value < 1000 else f"{value / 1000:.1f} s"
+
+
+def estimate_lines(reply: dict[str, Any], spec: Any, resolved: dict[str, Resolved]) -> list[str]:
+    """The two lines a run prints of a host's estimate: the models with
+    their figures and the room, then the verdict and what it costs."""
+    items = list(reply.get("models") or [])
+    figures = []
+    for item in items:
+        name = str(item.get("name"))
+        if item.get("weightsMb") is None:
+            figures.append(f"{name} ({item.get('why') or 'its weights are not known'})")
+            continue
+        parts = []
+        if item.get("offload") not in (None, "none"):
+            parts.append(
+                f'offload = "{item["offload"]}": its weights stay in the CPU\'s memory, not counted'
+            )
+        else:
+            parts.append(f"{int(item['weightsMb']):,} MB of weights")
+        if item.get("callMb") is not None:
+            parts.append(f"{int(item['callMb']):,} MB more at its largest generation")
+        elif item.get("offload") not in (None, "none"):
+            parts.append("its generation not measured")
+        elif item.get("overlapped"):
+            parts.append(
+                "no figure of its generation yet: each ran beside a load or another generation"
+            )
+        else:
+            parts.append("no generation seen yet")
+        if item.get("loadMs"):
+            parts.append(f"loaded in {_seconds(item['loadMs'])}")
+        figures.append(f"{name} ({', '.join(parts)})")
+    device = reply.get("device")
+    capacity = reply.get("capacityMb")
+    if capacity is None:
+        room = (
+            f"the device{f' ({device})' if device else ''} gives no memory figures, and "
+            "memory_mb is not set: nothing is checked before a load"
+        )
+    elif spec.memory_mb is not None:
+        room = f"room {int(capacity):,} MB (memory_mb{spec.source('memory_mb')})"
+    else:
+        room = f"room {int(capacity):,} MB ({reply.get('capacity')})"
+    on = f" ({device})" if device else ""
+    head = f"model host '{spec.name}'{on}, the run's local models: {'; '.join(figures)}; {room}"
+    kinds = sorted({r.residency for r in resolved.values()})
+    said = sorted({r.residency_said() for r in resolved.values()})
+    residency = (
+        said[0]
+        if len(said) == 1
+        else "; ".join(f"{r.model.name}: {r.residency_said()}" for r in resolved.values())
+    )
+    need = int(reply.get("needMb") or 0)
+    fits = reply.get("fits")
+    loads = [
+        f"{item['name']}'s load took {_seconds(item['loadMs'])}"
+        for item in items
+        if item.get("loadMs")
+    ]
+    cost = "; ".join(loads) if loads else "the time of a load is known once the model has loaded"
+    room = f"{need:,} MB in {int(capacity or 0):,}"
+    if kinds == ["firing"]:
+        verdict = (
+            "each model is released once its firing ends, so they need not fit together, and "
+            f"each firing loads its model ({cost})"
+        )
+    elif fits is None:
+        unknown = [str(item["name"]) for item in items if item.get("weightsMb") is None]
+        verdict = "whether they fit together is not known: " + (
+            f"the weights of {', '.join(unknown)} are not known"
+            if unknown
+            else "the device gives no figures, and memory_mb is not set"
+        )
+    elif fits and any(
+        item.get("callMb") is None and item.get("offload") in (None, "none") for item in items
+    ):
+        # The room of a generation is known once one has run: the weights
+        # fit, and what the generations take is not counted yet.
+        then = (
+            "a load that does not fit is refused"
+            if kinds == ["run"]
+            else "an idle model is released when another needs its room"
+        )
+        verdict = (
+            f"their weights fit together ({room}), but a generation not seen yet is not "
+            f"counted: if the generations do not fit beside them, {then}"
+        )
+    elif fits:
+        verdict = f"they fit together ({room}), and stay loaded together"
+    elif kinds == ["run"]:
+        verdict = (
+            f"they do not fit together ({room}), and a load that does not fit is refused, "
+            'since no model is released before the run ends; residency = "auto" releases '
+            "an idle model for it"
+        )
+    else:
+        verdict = (
+            f"they do not fit together ({room}): an idle model is released when another needs "
+            f"its room, and loaded again at its next firing ({cost})"
+        )
+    verdict += f"; {residency}"
+    return [head, f"model host '{spec.name}': {verdict}"]
+
+
+def _room_line(event: dict[str, Any], host: str) -> str:
+    """A ``waiting`` event of the host's room, as the run says it. Its
+    ``holders`` are the models the wait is for, each with what it does
+    (``_model_host.HOLDS``)."""
+    said = {
+        "in-use": "{} in use, to be released once idle",
+        "loading": "{} being loaded",
+        "releasing": "{} being released",
+        "turn": "the load of '{}' first",
+        "same-model-load": "the load of '{}' (the same model), which waits for room",
+    }
+    parts: list[str] = []
+    for holder in event.get("holders") or []:
+        name = str(holder.get("name") or "a model")
+        how = said.get(str(holder.get("holds") or ""), "{} in use")
+        parts.append(how.format(name if how.startswith("the load") else f"'{name}'"))
+    if not parts:
+        parts = ["a model in use"]
+    return f"waiting for room on host '{host}': {'; '.join(parts)}"
+
+
 def invoke_generation(
     spec: Any,
     payload_text: str,
@@ -1320,26 +1618,15 @@ def invoke_generation(
                 f"[wfpy][agent] model host '{host.spec.name}' started "
                 f"(python {host.python_version}, pid {host.pid})"
             )
-        key = _model_key(table, medium, revision, variant)
         # A download needs one of three permissions: the table's, this run's,
         # or a `wfpy models pull` before the run (which leaves nothing to do).
         download = bool(table.download or plan_options.get("allow_model_download"))
-        load = {
-            "op": "load",
-            "key": key,
-            "engine": table.engine,
-            "name": table.name,
-            "model": _model_id(table),
-            "revision": revision,
-            "variant": variant,
-            "dtype": table.dtype,
-            "kind": medium,
-            "offload": table.offload,
-            "vaeTiling": table.vae_tiling,
-            "download": download,
-            "tokenEnv": table.token_env,
-            "settings": dict(table.settings),
-        }
+        load = load_request(resolved, medium, revision, variant, download)
+        key = str(load["key"])
+        local = plan_options.get("_wf_local_models")
+        if isinstance(local, LocalModels):
+            # Once per host in the run, before its first load.
+            local.say_once(host, generations, "[wfpy][agent]", float(spec.timeout_ms) / 1000.0)
         if loras:
             # The load makes sure each LoRA's file is in the host's cache, with
             # the permission to download it that a model has; the generation
@@ -1382,7 +1669,9 @@ def invoke_generation(
 
         def on_event(event: dict[str, Any]) -> None:
             kind = event.get("event")
-            if kind == "waiting":
+            if kind == "waiting" and event.get("for") == "room":
+                print(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
+            elif kind == "waiting":
                 holder = event.get("holder")
                 held = f"{holder} is generating" if holder else "another generation holds it"
                 if event.get("for") == "model":
@@ -1401,16 +1690,29 @@ def invoke_generation(
 
         def on_load_event(event: dict[str, Any]) -> None:
             said.event(event)
+            if event.get("event") == "waiting" and event.get("for") == "room":
+                print(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
             if callable(publish) and event.get("event") in ("downloading", "downloaded"):
                 fields = {k: v for k, v in event.items() if k not in ("id", "event")}
                 publish({"type": f"agent.generation.{event['event']}", **fields})
 
         def on_loaded(loaded: dict[str, Any]) -> None:
+            for made in loaded.get("madeRoom") or []:
+                print(f"[wfpy][agent] {instance}: {_made_room(made, name)}")
             load_ms = int(loaded.get("loadMs") or 0)
             if load_ms:
                 took = f"{load_ms} ms" if load_ms < 1000 else f"{load_ms / 1000:.1f} s"
                 details = _load_details(loaded)
-                print(f"[wfpy][agent] {instance}: loaded {name} in {took}{details}")
+                again = loaded.get("reload")
+                if isinstance(again, dict):
+                    if isinstance(local, LocalModels):
+                        local.note_reload(host.spec.name, load_ms)
+                    print(
+                        f"[wfpy][agent] {instance}: loaded {name} again in {took}{details}; "
+                        f"it had been released {again.get('why')}, {again.get('agoS')} s before"
+                    )
+                else:
+                    print(f"[wfpy][agent] {instance}: loaded {name} in {took}{details}")
                 for note in loaded.get("notes") or []:
                     print(f"[wfpy][agent] {instance}: {note}")
 
@@ -1481,6 +1783,14 @@ def invoke_generation(
         past = reply.get("overBudget")
         if isinstance(past, dict):
             print(f"[wfpy][agent] {instance}: {_over_budget(past, host.spec, name)}")
+        after = reply.get("releasedAfter")
+        if isinstance(after, dict):
+            now = f"; {after['memoryNow']}" if after.get("memoryNow") else ""
+            print(
+                f"[wfpy][agent] {instance}: released {name} after its firing "
+                f"({resolved.residency_said()}){now}"
+            )
+            debug_meta["releasedAfter"] = after
         unused = reply.get("negativePromptUnused")
         if isinstance(unused, dict):
             print(f"[wfpy][agent] {instance}: {_negative_unused(unused)}")
@@ -1675,6 +1985,18 @@ def _negative_unused(unused: dict[str, Any]) -> str:
     if isinstance(guidance, (int, float)) and guidance > 1:
         return f"{said}; it does not run it for this model: remove options['negative_prompt']"
     return f"{said}: raise options['guidance'] above 1, or remove options['negative_prompt']"
+
+
+def _made_room(made: dict[str, Any], name: str) -> str:
+    """A model a load released to make room, as the run says it."""
+    figures = f"{int(made.get('weightsMb') or 0):,} MB of weights"
+    if made.get("callMb") is not None:
+        figures += f", {int(made['callMb']):,} MB more at its largest generation"
+    now = f"; {made['memoryNow']}" if made.get("memoryNow") else ""
+    return (
+        f"released {made.get('name')} to make room for {name} ({figures}; idle "
+        f"{made.get('idleS')} s){now}"
+    )
 
 
 def _load_details(loaded: dict[str, Any]) -> str:

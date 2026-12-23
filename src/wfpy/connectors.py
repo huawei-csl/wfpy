@@ -301,6 +301,14 @@ def describe_all(connectors: dict[str, Connector]) -> list[dict[str, Any]]:
 MODEL_ENGINES = ("diffusers", "fake", "http")
 _DTYPES = ("auto", "float16", "bfloat16", "float32")
 _OFFLOADS = ("none", "model", "sequential", "group")
+#: What a model host does with a loaded model between firings
+#: (``residency``): ``auto`` keeps the models that fit together and releases
+#: an idle one, the least recently used first, when a load needs its room;
+#: ``firing`` releases a model once its generation ends and no other of it is
+#: in flight or waiting; ``run`` keeps it until the run ends, and a load that
+#: does not fit is refused. A host table's is the default of its models, and
+#: a model table's wins over it.
+RESIDENCIES = ("auto", "firing", "run")
 _FAKE_FAILS_AT = ("load", "generate")
 
 _NUMBER = (int, float)
@@ -317,6 +325,7 @@ _HOST_KEYS: dict[str, Any] = {
     "threads": int,
     "memory_mb": _NUMBER,
     "headroom_mb": _NUMBER,
+    "residency": str,
 }
 #: ``dtype``, ``offload`` and ``vae_tiling`` are part of a loaded model's key,
 #: and on the fake engine that is all they do.
@@ -331,6 +340,7 @@ _MODEL_KEYS: dict[str, Any] = {
     "host": str,
     "download": bool,
     "token_env": str,
+    "residency": str,
 }
 #: The keys of a table with ``engine = "http"``: the server's model name, its
 #: base URL, its dialect and the variable that holds its key. A key of a
@@ -361,6 +371,10 @@ _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: generations do, so that a test can make a host slow, fail or die on cue.
 _FAKE_KEYS: dict[str, Any] = {
     "load_ms": int,
+    # What the fake model takes of a host's memory: its weights, and what a
+    # generation adds to them, as the diffusers engine measures them on CUDA.
+    "weights_mb": int,
+    "call_mb": int,
     "step_ms": int,
     "decode_ms": int,
     "release_ms": int,
@@ -369,6 +383,9 @@ _FAKE_KEYS: dict[str, Any] = {
     "crash_at_step": int,
     "ignore_cancel": bool,
     "stdout_noise": bool,
+    # Points a test stops a fake model at until it opens them (``_gate``).
+    "gate": str,
+    "gated": str,
 }
 
 
@@ -389,6 +406,9 @@ class HostTable:
     threads: int | None = None        # None: PyTorch's default
     memory_mb: float | None = None    # None: the device's free memory less the headroom
     headroom_mb: float = 2048.0
+    residency: str = "auto"           # the default of its models (RESIDENCIES)
+    #: The file and table that set ``residency``, empty at wfpy's default.
+    residency_where: str = dataclasses.field(default="", compare=False)
     #: The files that set the table, for ``wfpy models list``.
     origin: str = dataclasses.field(default="", compare=False)
     #: The file that set each limit and memory setting (``_LIMITS``), for the
@@ -412,6 +432,9 @@ class ModelTable:
     host: str = "default"
     download: bool = False            # this machine lets a run download it (user's file only)
     token_env: str | None = None      # the variable that holds a Hugging Face token
+    residency: str | None = None      # None: its host's (RESIDENCIES)
+    #: The file and table that set ``residency``.
+    residency_where: str = dataclasses.field(default="", compare=False)
     # The fake engine's keys (``_FAKE_KEYS``), sorted, so the table hashes.
     settings: tuple[tuple[str, Any], ...] = ()
     origin: str = dataclasses.field(default="", compare=False)
@@ -555,6 +578,8 @@ def load_hosts(
             threads=read.positive("threads"),
             memory_mb=read.positive("memory_mb"),
             headroom_mb=float(read.not_negative("headroom_mb", 2048.0)),
+            residency=read.one_of("residency", "auto", RESIDENCIES),
+            residency_where=read.where("residency") if "residency" in table else "",
             origin=read.origin(),
             limits_where=tuple(
                 (key, str(files[key])) for key in _LIMITS if files.get(key)
@@ -656,6 +681,10 @@ def load_models(
             host=table.get("host", "default"),
             download=bool(table.get("download", False)),
             token_env=token_env,
+            residency=(
+                read.one_of("residency", "auto", RESIDENCIES) if "residency" in table else None
+            ),
+            residency_where=read.where("residency") if "residency" in table else "",
             settings=tuple(sorted((k, table[k]) for k in _FAKE_KEYS if k in table)),
             origin=read.origin(),
         )

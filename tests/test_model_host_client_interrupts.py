@@ -38,6 +38,7 @@ from typing import Any, Callable
 
 import pytest
 
+from wfpy import _generation_runtime as gen
 from wfpy import _model_host_client as client
 
 #: The longest a check may take: each is microseconds when nothing is held,
@@ -430,6 +431,128 @@ class _Close(_Case):
                 os.close(self.proc.read_fd)
 
 
+class _Phased(client._Pending):
+    """A load's request as the host's events move it: it waits for room
+    (``waiting``), has it (``loading``), and ends, one step a few looks."""
+
+    def __init__(self) -> None:
+        self.looks = 0
+        self._done = False
+        super().__init__(None)
+        self.events = {"loading", "waiting"}
+        self.reply = {"ok": True}
+
+    @property  # type: ignore[override]
+    def last(self) -> str:
+        self.looks += 1
+        return "waiting" if self.looks <= 2 else "loading"
+
+    @last.setter
+    def last(self, value: str) -> None:
+        pass
+
+    @property  # type: ignore[override]
+    def done(self) -> bool:
+        return self._done or self.looks > 5
+
+    @done.setter
+    def done(self, value: bool) -> None:
+        self._done = value
+
+
+class _WaitLoaded(_Case):
+    """``_wait_loaded``: a load from its first event to its reply, through a
+    wait for room."""
+
+    def setup(self) -> None:
+        self.host = client.ModelHost(client.HostSpec(name="waits", python=sys.executable))
+        self.rid = self.host.register()
+        self.pending = _Phased()
+        self.host._pending[self.rid] = self.pending
+
+    def run(self) -> None:
+        client._wait_loaded(self.host, self.rid, self.pending, [])
+
+    def check(self) -> str:
+        if not _in_thread(lambda: self.pending.mark(done=True)):
+            return "the reader's mark is blocked: a lock was left held"
+        if not self.host.wait_until(self.rid, lambda p: p.done, BOUND_S).done:
+            return "the next wait does not see the mark"
+        return ""
+
+
+class _Estimate(_Write):
+    """``estimate``: the run's question to a host before its first load, its
+    line written and its reply waited for."""
+
+    def setup(self) -> None:
+        super().setup()
+        register = self.host.register
+
+        def answered(on_event: Any = None) -> int:
+            rid = register(on_event)
+            pending = self.host._pending[rid]
+            pending.reply = {"ok": True, "models": []}
+            pending.done = True
+            return rid
+
+        self.host.register = answered  # type: ignore[method-assign]
+
+        # What a run gives it: the run's requests, which an interrupt cancels.
+        self.generations = client.Generations()
+
+    def run(self) -> None:
+        client.estimate(self.host, [], timeout_s=BOUND_S, generations=self.generations)
+
+    def check(self) -> str:
+        try:
+            # As for a load: an interrupt between the request's register and
+            # its try leaves it listed until the host ends, and holds nothing.
+            if self.host._write_lock.locked():
+                return "the write lock was left held"
+            if not _in_thread(lambda: self.generations.remove(self.host, 0)):
+                return "the run's requests' lock was left held"
+            return ""
+        finally:
+            self.proc.drain()
+            self.proc.free()
+
+
+class _LookedAt(client._Latch):
+    """An estimate another firing asks for, said on the third look."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.looks = 0
+
+    def is_set(self) -> bool:
+        self.looks += 1
+        return self.looks > 2
+
+
+class _LocalModels(_Case):
+    """``LocalModels.say_once`` of a firing that reaches a host while another
+    firing asks it for the estimate: the run's guard of what it has said,
+    and the wait for that estimate. A firing runs on the main thread when
+    ``execute_plan`` is called there without ``run()``."""
+
+    def setup(self) -> None:
+        self.local = gen.LocalModels()
+        spec = client.HostSpec(name="estimated", python=sys.executable, cancel_grace_s=1.0)
+        self.local.by_host[spec] = {"a": ({}, None), "b": ({}, None)}  # type: ignore[dict-item]
+        self.latch = _LookedAt()
+        self.local._said[spec] = self.latch
+        self.host = types.SimpleNamespace(spec=spec)
+
+    def run(self) -> None:
+        self.local.say_once(self.host, None, "[test]", BOUND_S)
+
+    def check(self) -> str:
+        if not _in_thread(lambda: self.local.note_reload("estimated", 1)):
+            return "the guard of the run's local models was left held"
+        return ""
+
+
 CASES: dict[str, Callable[[], _Case]] = {
     "wait_until": _WaitUntil,
     "wait_ended": _WaitEnded,
@@ -437,6 +560,9 @@ CASES: dict[str, Callable[[], _Case]] = {
     "write": _Write,
     "write behind another": _WriteBehind,
     "close": _Close,
+    "load waiting for room": _WaitLoaded,
+    "estimate": _Estimate,
+    "local models": _LocalModels,
 }
 
 
@@ -447,7 +573,7 @@ def test_an_interrupt_at_any_point_of_a_wait_leaves_nothing_held(
 ) -> None:
     """Each pass raises the interrupt at the next point, until a pass ends
     with no interrupt: every point of the wait, once."""
-    if name in ("write", "write behind another", "close") and os.name != "posix":
+    if name in ("write", "write behind another", "close", "estimate") and os.name != "posix":
         pytest.skip("a pipe and poll")
     # Short sleeps: each wait goes round its loop, and sleeps, in a pass.
     monkeypatch.setattr(client, "_INTERRUPT_POLL_S", 1e-6)

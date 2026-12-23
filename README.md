@@ -97,6 +97,42 @@ cannot be interrupted: a cancel after the last step waits for it (about 15 to
 video that wfpy does not catch: CogVideoX-2b made a nearly flat pale frame at
 8 steps.
 
+A workflow that uses more than one local model on one host says, before the
+host's first load, what its models take and whether they fit together: one
+line with each model's weights (read from its files, nothing loaded), its
+largest generation once one has run, and the room (`memory_mb`, or the
+device's free memory less `headroom_mb`), and one line with the verdict. What
+the host then does with a model between firings is its `residency`, a key of
+the host's table (the default for its models) or of a model's table (which
+wins):
+
+- `residency = "auto"`, the default, keeps the models that fit together.
+  When a load does not fit, the host releases idle models, the least recently
+  used first, and loads the new one; a model that is generating, or that a
+  firing has loaded and not yet used, is never released, and a load that
+  needs its room waits for it (under `wait_timeout_s`). A released model is
+  loaded again at its next firing, and the run says so, with why it had been
+  released and the time the load took. A load that would not fit with every
+  other model released is refused with `no-memory`.
+- `residency = "firing"` releases a model once its generation ends and no
+  other generation of it waits. Each firing pays a load. It is for a device
+  that something the host cannot see shares: a local LLM server on the same
+  GPU, or a Mac's memory, which the CPU and the GPU share.
+- `residency = "run"` keeps a model loaded until the run ends; a load that
+  does not fit is refused.
+
+A model loaded again costs its load each time: at the run's end, one line
+per host says how many loads again there were and their time, and what to
+set instead (more room, `residency = "run"` for a model, or firings ordered
+so that each model's come together). With one local model on a host none of
+this is said, and its load is checked as before. The same seed after a
+reload gives the same picture to the eye, not always the same bytes.
+
+On a device that gives no memory figures (the CPU, Apple's MPS), nothing is
+checked before a load unless the host's table sets `memory_mb`: the host then
+counts the models' weights, read from their files, against it, but no
+generation's size, which only CUDA measures.
+
 The `local` extra does not install PyTorch: install the build for your GPU from
 https://pytorch.org first; on a Volta or older NVIDIA GPU that is
 `torch==2.14.1` from the CUDA 12.6 index. Its packages need Python 3.11 or

@@ -1363,7 +1363,9 @@ def test_the_budget_counts_each_models_weights_and_the_largest_generation(
     """A model takes its weights for good, and while it generates what its
     largest generation added, measured over what was allocated before it,
     not the process's peak; generations on one host do not all run at once,
-    so the budget counts the largest one for each that can."""
+    so the budget counts the largest one for each that can. The models are
+    kept for the run (``residency = "run"``): a load that does not fit is
+    refused, and no idle model released for it."""
     folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "abc"}
     with _stub_host(
         tmp_path,
@@ -1372,7 +1374,7 @@ def test_the_budget_counts_each_models_weights_and_the_largest_generation(
         WFPY_STUB_WEIGHTS_MB=502,
         WFPY_STUB_CALL_MB=100,
     ) as host:
-        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        host.request(_load(folders["a"], key="a", name="a", residency="run"), timeout=60)
         peaks = []
         for side in (64, 128, 64):
             request = _sized(tmp_path, folders["a"], side)
@@ -1381,7 +1383,7 @@ def test_the_budget_counts_each_models_weights_and_the_largest_generation(
         # Each generation's own: the weights and what it added, 100 MB for
         # each 64 by 64 pixels; the model keeps its largest, not its first.
         assert peaks == [602, 902, 602]
-        host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        host.request(_load(folders["b"], key="b", name="b", residency="run"), timeout=60)
         request = _sized(tmp_path, folders["b"], 64)
         request["key"] = "b"
         host.request(request, timeout=60)
@@ -1404,8 +1406,11 @@ def test_the_free_memory_counts_what_the_host_holds_unused(
 ) -> None:
     """Without memory_mb, a load is checked against the device's free memory,
     and the memory the host's PyTorch holds and does not use, which the
-    device counts as used, is free to the host."""
-    folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "abc"}
+    device counts as used, is free to the host; the largest generation of a
+    loaded model is counted as with memory_mb, since it needs that room again
+    at its next firing. The model is kept for the run, so the load is refused
+    rather than made room for."""
+    folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "ab"}
     with _stub_host(
         tmp_path,
         stub_python,
@@ -1413,20 +1418,21 @@ def test_the_free_memory_counts_what_the_host_holds_unused(
         WFPY_STUB_WEIGHTS_MB=502,
         WFPY_STUB_CALL_MB=100,
     ) as host:
-        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        host.request(_load(folders["a"], key="a", name="a", residency="run"), timeout=60)
         request = _sized(tmp_path, folders["a"], 128)
         request["key"] = "a"
         host.request(request, timeout=60)
-        # The device has 3,100 - 902 MB free, the headroom 2,048: 150 MB, and
-        # the 400 MB the generation left in PyTorch's cache.
-        host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        # The device has 3,100 - 502 - 400 MB free, the 400 MB the generation
+        # left in PyTorch's cache are the host's, the headroom 2,048: 550 MB,
+        # less the 400 MB a's next generation takes.
         with pytest.raises(ModelHostError) as err:
-            host.request(_load(folders["c"], key="c", name="c"), timeout=60)
+            host.request(_load(folders["b"], key="b", name="b"), timeout=60)
     assert err.value.code == "no-memory"
     assert (
-        "loading 'c' needs about 502 MB of weights, and 48 MB are free after the headroom: "
-        "2,096 MB free on the device, and 0 MB the host's PyTorch holds unused, less "
-        "headroom_mb = 2,048."
+        "loading 'b' needs about 502 MB of weights, and 150 MB are free after the headroom: "
+        "2,198 MB free on the device, and 902 MB PyTorch in the host holds (its models' "
+        "included), less headroom_mb = 2,048, less the 502 MB of weights loaded, and less the "
+        "400 MB of the largest generation of a loaded model."
     ) in str(err.value)
 
 
@@ -2037,7 +2043,8 @@ def test_every_look_and_download_asks_for_safetensors_and_no_code(
     # In the host and in its download process.
     assert len({entry["pid"] for entry in asked}) == 2
     assert all(e["disabled"] == {"implicit_token": "1", "telemetry": "1"} for e in asked)
-    # A look into the cache, the download, and the look after it.
+    # The run's estimate looks into the cache (it downloads nothing), then
+    # the load: a look into the cache, the download, and the look after it.
     assert [entry["local_files_only"] for entry in asked if "local_files_only" in entry] == [
         True,
         True,
@@ -5548,3 +5555,188 @@ def test_a_cancel_in_the_decode_is_said_as_such(tmp_path: Path, stub_python: str
         "it made was decoded and written, and nothing of it was kept"
     )
     assert _events(tmp_path, "pipe.decoded") and not (tmp_path / "v0.mp4").exists()
+
+
+# ── Residency: a model released for room, and the run's estimate ────────
+
+
+def test_a_model_released_for_room_gives_its_memory_back_and_its_lora_comes_back(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A load that needs an idle model's room releases it, and the device
+    gets its memory back; the model's next firing loads it again, and its
+    LoRA with it, which a model released keeps nothing of."""
+    folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "ab"}
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(
+        tmp_path, stub_python, {"memory_mb": 1000}, WFPY_STUB_WEIGHTS_MB=502, WFPY_STUB_CALL_MB=100
+    ) as host:
+        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        first = _lora_request(tmp_path, folders["a"], lora)
+        first["key"] = "a"
+        host.request(first, timeout=60)
+        made = host.request(_load(folders["b"], key="b", name="b"), timeout=60)["madeRoom"]
+        assert [m["name"] for m in made] == ["a"]
+        # a's weights and its LoRA's are given back to the device: what the
+        # host holds now is b's, and nothing of a's.
+        assert made[0]["memoryNow"] == "PyTorch in the host holds 0 MB of cuda:0 now"
+        assert made[0]["weightsMb"] == 502 + LORA_MB
+        reloaded = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        again = _lora_request(tmp_path, folders["a"], lora)
+        again["key"] = "a"
+        reply = host.request(again, timeout=60)
+    assert [m["name"] for m in reloaded["madeRoom"]] == ["b"]
+    assert reloaded["reload"]["why"] == "to make room for 'b'"
+    assert reply["adaptersLoaded"][0]["name"] == "style"
+    assert len(_events(tmp_path, "pipe.load_lora")) == 2
+    # The second call ran with the LoRA on, as the first did.
+    assert _loras(tmp_path)[-1] == _loras(tmp_path)[0] != {}
+
+
+def test_the_estimate_reads_the_weights_from_the_files_and_the_room_from_the_device(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Without memory_mb, on CUDA: the room is the device's free memory and
+    what the host's PyTorch holds unused, less the headroom; a model's
+    weights are read from its files at the dtype it would load at, and one
+    not in the cache is said as such, not guessed. Nothing is loaded."""
+    folder = _pipeline(tmp_path / "models" / "a", unet_mb=1500)
+    missing = {**_load(folder, key="hub", name="hub"), "model": "org/not-here"}
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_FREE_MB=3000) as host:
+        reply = host.request(
+            {"op": "estimate", "models": [_load(folder, key="a", name="a"), missing]}, timeout=60
+        )
+    assert _events(tmp_path, "from_pretrained") == []
+    a, hub = reply["models"]
+    assert a["weightsMb"] == 1502 and a["callMb"] is None
+    assert hub["weightsMb"] is None
+    assert hub["why"].startswith("not in the host's Hugging Face cache")
+    assert reply["capacityMb"] == 3000 - 2048
+    assert reply["fits"] is None and reply["device"] == "cuda:0"
+    assert reply["capacity"] == (
+        "3,000 MB free on the device, and 0 MB the host's PyTorch holds unused, less "
+        "headroom_mb = 2,048"
+    )
+
+
+def _until(ready: Any, seconds: float = 30.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while not ready() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return bool(ready())
+
+
+def _keyed(tmp_path: Path, folder: Path, key: str) -> dict[str, Any]:
+    request = _generate(tmp_path, folder, 2)
+    request["key"] = key
+    request["outputs"][0]["path"] = str(tmp_path / f"{key}-{time.monotonic_ns()}.png")
+    return request
+
+
+def test_a_generation_beside_a_load_is_not_the_models_figure(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The device's peak during a generation holds what a load beside it put
+    on the device (PyTorch's allocator counts the process, not the call):
+    the host keeps no figure from such a generation, and the estimate says
+    the model has none yet. A generation alone on the device gives one."""
+    folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "ab"}
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        WFPY_STUB_FREE_MB=30000,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=100,
+        WFPY_STUB_GATE=gate,
+        WFPY_STUB_GATED="step",
+    ) as host:
+        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        generating = host.submit(_keyed(tmp_path, folders["a"], "a"))
+        assert _until(lambda: (gate / "step.reached").exists())
+        host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        (gate / "step.open").touch()
+        beside = host.wait(generating, 60)
+        host.forget(generating)
+        assert beside["overlapped"] is True and "peakMb" not in beside
+        estimate = {"op": "estimate", "models": [_load(folders["a"], key="a", name="a")]}
+        [a] = host.request(estimate, timeout=60)["models"]
+        assert (a["callMb"], a["overlapped"]) == (None, True)
+        alone = host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)
+        [a] = host.request(estimate, timeout=60)["models"]
+    assert "overlapped" not in alone and alone["peakMb"] == 602
+    assert a["callMb"] == 100
+
+
+def test_two_models_that_fit_stay_loaded_together_on_cuda_without_memory_mb(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The room is the device's free memory and all that PyTorch in the host
+    holds, less the headroom: 3,300 - 2,048 = 1,252 MB, in which a and b
+    (502 MB each) and a's generation (100 MB) fit."""
+    folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "ab"}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        WFPY_STUB_FREE_MB=3300,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=100,
+    ) as host:
+        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)
+        reply = host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        host.request(_keyed(tmp_path, folders["b"], "b"), timeout=60)
+        kept = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+    assert "madeRoom" not in reply and kept["loadMs"] == 0
+
+
+def test_an_offloaded_model_is_not_measured_nor_released_for_room(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A model with an offload keeps its weights off the device between
+    calls, and its generation moves them on and off: its release frees
+    nothing on the device, so a load that needs room releases another
+    model, and its generation gives no figure."""
+    folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "oab"}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 1100},
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=100,
+    ) as host:
+        host.request(_load(folders["o"], key="o", name="o", offload="model"), timeout=60)
+        offloaded = host.request(_keyed(tmp_path, folders["o"], "o"), timeout=60)
+        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)
+        # o is the least recently used, and a's release is the one that
+        # makes room: 1,004 MB of weights and a's 100 MB pass 1,100.
+        reply = host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        estimate = {"op": "estimate", "models": [_load(folders["o"], key="o", name="o")]}
+        [o] = host.request(estimate, timeout=60)["models"]
+    assert "peakMb" not in offloaded
+    assert [made["name"] for made in reply["madeRoom"]] == ["a"]
+    assert (o["loaded"], o["weightsMb"], o["callMb"]) == (True, 0, None)
+
+
+def test_a_release_on_mps_gives_pytorchs_cache_back(tmp_path: Path, stub_python: str) -> None:
+    """On a Mac, PyTorch's MPS allocator keeps a released model's memory in
+    its cache, which no other application can use, until it is emptied: a
+    release empties it, and the run says what PyTorch holds after it."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"device": "mps"},
+        WFPY_STUB_CUDA=0,
+        WFPY_STUB_MPS=1,
+        WFPY_STUB_WEIGHTS_MB=502,
+    ) as host:
+        host.request(_load(folder, residency="firing"), timeout=60)
+        reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert reply["releasedAfter"]["memoryNow"] == (
+        "PyTorch in the host holds 0 MB of the Mac's memory (mps) now"
+    )
+    [emptied] = _events(tmp_path, "torch.mps.empty_cache")
+    assert (emptied["allocated_mb"], emptied["driver_mb"]) == (0, 0)
