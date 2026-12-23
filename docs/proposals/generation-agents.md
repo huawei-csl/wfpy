@@ -3596,6 +3596,9 @@ option it does not change as the text it was given, or reads integers as
   request(s)`) and, on a line after it, the usage as the server gave it.
   A firing that fails says how many requests it sent (`FAILED on fire #1
   after 3 API request(s)`); a request tried again says so before its wait.
+  A generation the run's stop cancelled (the first Ctrl-C) is not a
+  failure, and says so: `p stopped on fire #1 by the run's stop (Ctrl-C):`
+  and how it ended.
 - **The host's stderr** goes to the logger `wfpy.model_host` at debug level,
   and its last 50 lines, each cut to its start and its end, go into the
   message of any error.

@@ -767,14 +767,26 @@ def _outputs(stdout: str) -> str:
 
 
 def _alive(pid: int) -> bool:
+    """Whether process ``pid`` lives and is not a zombie: its state from
+    ``/proc`` where there is one, from ``ps`` elsewhere (macOS)."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    try:
-        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except OSError:
-        return True
+    except PermissionError:
+        pass
+    if Path("/proc/self/stat").exists():
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            return False
+    else:
+        listed = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        if not listed:
+            return False
+        state = listed[0]
     return state != "Z"
 
 
@@ -1300,10 +1312,19 @@ except RunStopped as exc:
     said.update(at_once=exc.at_once, left=exc.left_running)
 
 def alive(pid):
-    try:
-        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except OSError:
-        return False
+    # Living and not a zombie: /proc where there is one, ps elsewhere (macOS).
+    if Path("/proc/self/stat").exists():
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            return False
+    else:
+        listed = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        if not listed:
+            return False
+        state = listed[0]
     return state != "Z"
 
 said["mine"] = mine.poll() is None
@@ -1367,10 +1388,14 @@ def test_a_local_generation_is_cancelled_by_the_first_ctrl_c(tmp_path: Path) -> 
     _until(lambda: "loaded slow" in proc.stdout() + proc.stderr(), proc, "the model loaded")
     _interrupt(proc, "pid")
     # Uncancelled, the firing would take hours: the bound of the wait is the check.
-    code, _, stderr, _ = _ended(proc, 30)
+    code, stdout, stderr, _ = _ended(proc, 30)
     assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
     said = _lines(stderr)
     assert "(a generation, cancelled)" in said[0] and "stopped; resume it" in said[1], said
+    # The firing the stop cancelled is said stopped, as asked; it did not fail.
+    firing = [line for line in stdout.splitlines() if " on fire #0" in line]
+    assert len(firing) == 1 and "FAILED" not in firing[0] and "request" not in firing[0], firing
+    assert firing[0].startswith("[wfpy][agent] d stopped on fire #0 by the run's stop (Ctrl-C): ")
     assert (out / "r" / "run.wf-checkpoint.json").is_file()
     assert not list((out / "r").rglob("*.png"))
 
@@ -1447,9 +1472,15 @@ def test_an_http_media_request_is_cancelled_by_the_first_ctrl_c(tmp_path: Path) 
         _until(lambda: bool(_HeldImages.seen), proc, "the request")
         _interrupt(proc, "pid")
         # Uncancelled, the request would be held for a minute.
-        code, _, stderr, _ = _ended(proc, 30)
+        code, stdout, stderr, _ = _ended(proc, 30)
         assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
         assert "(a generation, cancelled)" in _lines(stderr)[0], stderr
+        firing = [line for line in stdout.splitlines() if " on fire #0" in line]
+        assert len(firing) == 1 and "FAILED" not in firing[0], firing
+        assert firing[0].startswith(
+            "[wfpy][agent] m stopped on fire #0 by the run's stop (Ctrl-C): "
+        )
+        assert "the request was cancelled (a server may still finish, and bill, it)" in firing[0]
         assert (out / "r" / "run.wf-checkpoint.json").is_file()
         deadline = time.monotonic() + 5
         while "client gone" not in _HeldImages.seen and time.monotonic() < deadline:

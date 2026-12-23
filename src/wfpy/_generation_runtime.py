@@ -1839,6 +1839,22 @@ def parse_reply(response_text: str, output_ports: dict[str, Any]) -> dict[str, s
     return files
 
 
+def cancelled_by_an_interrupt(error: BaseException) -> bool:
+    """Whether a generation agent's firing ended because its run's interrupt
+    cancelled it: a local generation's ``ModelHostInterrupted``, or an
+    ``http-media`` request's ``Interrupted`` kept as the error's cause."""
+    from wfpy._model_host_client import ModelHostInterrupted
+
+    if isinstance(error, ModelHostInterrupted):
+        return True
+    cause = error.__cause__
+    return (
+        cause is not None
+        and type(cause).__module__ == "wfpy._http_media_client"
+        and type(cause).__name__ == "Interrupted"
+    )
+
+
 def _with_context(exc: Exception, instance: str, model: str, host: str) -> Exception:
     """The same error, saying which agent, model and host it is of."""
     from wfpy._model_host_client import (

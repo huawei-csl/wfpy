@@ -54,6 +54,7 @@ import wfpy._stop_runtime as _stop_runtime
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
 from wfpy._generation_runtime import prompt_template as generation_template
+from wfpy._generation_runtime import cancelled_by_an_interrupt as generation_cancelled
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
@@ -2151,10 +2152,21 @@ def _step_agent(
         if not isinstance(_err_usage, dict) and isinstance(response_debug_meta, dict):
             # A generation agent on an image server counts its own requests.
             _err_nr = response_debug_meta.get("requests", 0)
-        print(
-            f"[wfpy][agent] {actor.name} FAILED on fire #{actor.fire_count} "
-            f"after {_err_nr} API request(s): {agent_error}"
-        )
+        if (
+            is_generation
+            and _stop_runtime.in_force(plan.options.get("_wf_stop"))
+            and generation_cancelled(agent_error)
+        ):
+            # The person asked for the stop: the firing it cancelled did not fail.
+            print(
+                f"[wfpy][agent] {actor.name} stopped on fire #{actor.fire_count} "
+                f"by the run's stop (Ctrl-C): {agent_error}"
+            )
+        else:
+            print(
+                f"[wfpy][agent] {actor.name} FAILED on fire #{actor.fire_count} "
+                f"after {_err_nr} API request(s): {agent_error}"
+            )
         raise agent_error
 
     print(

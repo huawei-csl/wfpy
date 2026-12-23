@@ -649,6 +649,14 @@ and Claude Code a turn as well.
     it stops too (a shell shows status 130); on Windows it exits with 130.
     `wfpy models pull` and `wfpy models list --check` interrupted end the
     same way, after their line, where they exited with 130.
+  - A generation the first Ctrl-C cancels is said stopped, not failed:
+    `[wfpy][agent] p stopped on fire #0 by the run's stop (Ctrl-C): ...`,
+    with how it ended and no count of API requests, where it printed
+    `FAILED on fire #0 after N API request(s)`. A firing that fails for
+    another reason while the stop waits still says `FAILED` with its
+    reason; a conversing agent's request is not cancelled by the first
+    stop and ends as it would have. The run's error and its record are as
+    before.
   - A SIGTERM to `wfpy run` does as before.
   - What remains: a Ctrl-C before `run()` has put its handler in place is
     the previous handler's, raised before anything ran; after a stop at
