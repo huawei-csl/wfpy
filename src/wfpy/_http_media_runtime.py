@@ -1246,7 +1246,14 @@ class _Said:
     def error(self, error: Exception | None) -> Exception | None:
         if error is None:
             return None
-        return type(error)(self.text(str(error)))
+        said = type(error)(self.text(str(error)))
+        if type(error.__cause__).__name__ == "Interrupted":
+            from wfpy import _http_media_client as client
+
+            if isinstance(error.__cause__, client.Interrupted):
+                # A request the run's interrupt cancelled: the runner says it stopped.
+                said.__cause__ = client.Interrupted(self.text(str(error.__cause__)))
+        return said
 
     def line(self, text: str) -> None:
         """A line of the run's output."""
@@ -1447,7 +1454,11 @@ def _fire(
         where = f"{instance}: model {str(spec.model)!r} on transport='http-media'"
         error_type: type[Exception] = ValueError if isinstance(exc, ValueError) else RuntimeError
         debug_meta.update(requests=counts["requests"], fetches=counts["fetches"])
-        return "", [], error_type(f"{where}: {message}"), debug_meta
+        error = error_type(f"{where}: {message}")
+        if from_client and type(exc).__name__ == "Interrupted":
+            # What tells the run's line a cancel by its stop from a failure.
+            error.__cause__ = exc
+        return "", [], error, debug_meta
     except BaseException:
         # An interrupt raised in this thread (a firing of a control body
         # runs on the scheduler's): the sockets are shut below, the outputs

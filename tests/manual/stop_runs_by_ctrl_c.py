@@ -27,9 +27,16 @@ for a run a Ctrl-C stopped; a shell shows it as 130), seconds from the last
 SIGINT to the end, the lines wfpy printed (``wfpy: ...``), whether a
 traceback was printed, the firings in the journal, the processes left (a
 model host, or anything whose command names the project), live files left,
-checkpoint; for a resume, whether its outputs are the reference's (pictures
-hashed with the run's own name taken out). Ends with a summary. Every wait
-is bounded. Exit 0 always: read the output.
+checkpoint; for a resume, whether its outputs are the reference's, file by
+file by content (a PNG, known by its signature, by its chunks with the
+run's own folder taken out of their text; any other file by its bytes; a
+run with no outputs is never the same). Ends with a summary. Every wait is
+bounded. Exit 0 always: read the output.
+
+    python tests/manual/stop_runs_by_ctrl_c.py --work <that folder> --compare <run id> <run id>
+
+compares the outputs of two runs already there, the same way, and does
+nothing else.
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -56,13 +64,67 @@ ap.add_argument(
 )
 ap.add_argument("--real", default=None, help="a model table of the user's connectors file")
 ap.add_argument("--real-steps", type=int, default=12, help="the real model's steps a picture")
+ap.add_argument(
+    "--compare",
+    nargs=2,
+    metavar="RUN_ID",
+    default=None,
+    help="compare the outputs of two runs already in --work, and nothing else",
+)
 args = ap.parse_args()
 
 WORK = Path(args.work).expanduser().resolve()
 ROOT = WORK / "project"
 OUT = ROOT / "wf-out"
-if ROOT.exists():
+if ROOT.exists() and not args.compare:
     sys.exit(f"{ROOT} exists: give an empty --work folder")
+
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+RUN_FOLDER = re.compile(rb"/wf-out/[^/\"\\]+/")
+
+
+def digest(path: Path) -> str:
+    """A file's content, hashed: a PNG (by its signature, whatever its name)
+    by its chunks with the run's own folder taken out of their text; any
+    other file by its bytes."""
+    raw = path.read_bytes()
+    if raw.startswith(PNG_SIGNATURE):
+        at, parts = len(PNG_SIGNATURE), []
+        while at + 8 <= len(raw):
+            n = int.from_bytes(raw[at : at + 4], "big")
+            parts.append(raw[at + 4 : at + 8 + n])
+            at += 12 + n
+        raw = RUN_FOLDER.sub(b"/wf-out/<run>/", b"".join(parts))
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def outputs(rid: str) -> dict[str, list[str]]:
+    """Each output of run ``rid``: a file by its content (``digest``), a
+    value by its text, a path that names no file as ``missing``."""
+    path = OUT / rid / "run.wf-run.json"
+    if not path.is_file():
+        return {}
+    shown: dict[str, list[str]] = {}
+    for k, v in (json.loads(path.read_text()).get("outputs") or {}).items():
+        shown[k] = []
+        for x in v if isinstance(v, list) else [v]:
+            p = x.get("path") if isinstance(x, dict) else x
+            if isinstance(p, str) and Path(p).is_file():
+                shown[k].append(f"{Path(p).name} {digest(Path(p))}")
+            elif isinstance(p, str) and Path(p).is_absolute():
+                shown[k].append(f"{Path(p).name} missing")
+            else:
+                shown[k].append(json.dumps(x, sort_keys=True))
+    return shown
+
+
+if args.compare:
+    first, second = (outputs(rid) for rid in args.compare)
+    same = bool(first) and first == second
+    print(json.dumps({"runs": args.compare, "same": same, "outputs": [first, second]}, indent=1))
+    sys.exit(0)
+
 
 FLOW = """
 import os
@@ -185,29 +247,6 @@ def firings(rid: str) -> list[str]:
     return [json.loads(line).get("actor", "?") for line in journal.read_text().splitlines()[1:]]
 
 
-def outputs(rid: str) -> dict[str, list[str]]:
-    path = OUT / rid / "run.wf-run.json"
-    if not path.is_file():
-        return {}
-    shown: dict[str, list[str]] = {}
-    for k, v in (json.loads(path.read_text()).get("outputs") or {}).items():
-        shown[k] = []
-        for x in v if isinstance(v, list) else [v]:
-            p = x.get("path") if isinstance(x, dict) else x
-            if isinstance(p, str) and p.endswith(".png") and Path(p).is_file():
-                # The picture's chunks, the run's own name taken out of its text.
-                raw, at, parts = Path(p).read_bytes(), 8, []
-                while at < len(raw):
-                    n = int.from_bytes(raw[at : at + 4], "big")
-                    parts.append(raw[at + 4 : at + 8 + n])
-                    at += 12 + n
-                data = b"".join(parts).replace(f"/wf-out/{rid}/".encode(), b"/wf-out/<run>/")
-                shown[k].append(hashlib.sha256(data).hexdigest()[:12])
-            else:
-                shown[k].append(str(x)[:60])
-    return shown
-
-
 def report(
     case: str,
     proc: subprocess.Popen[bytes],
@@ -240,7 +279,7 @@ def report(
     }
     if reference is not None:
         mine = outputs(rid)
-        r["outputs_as_the_whole_run"] = mine == reference
+        r["outputs_as_the_whole_run"] = bool(mine) and mine == reference
         r["outputs"] = mine
     if r["traceback"] or code not in (0, -signal.SIGINT):
         r["stderr_tail"] = text.splitlines()[-25:]

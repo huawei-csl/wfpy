@@ -929,6 +929,127 @@ def test_a_host_that_does_not_stop_is_killed_after_the_grace(tmp_path: Path) -> 
     assert f"cancel_grace_s = 0.5 s of host 'default', set in {connectors}" in str(err.value)
 
 
+# ── The line of a firing the run's stop cancelled ───────────────────────
+
+
+def _media_agent() -> Any:
+    @agent(prompt="{in.Subject}", transport="http-media", model="media")
+    class Media:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    return Media
+
+
+def _talker() -> Any:
+    @agent(prompt="say {in.Subject}")
+    class Talk:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[str](direction="out")
+
+    return Talk
+
+
+def _interrupted_request() -> Exception:
+    """The error ``http-media`` returns for a request its run's stop
+    cancelled: its client's ``Interrupted`` kept as the cause."""
+    from wfpy import _http_media_client
+
+    error = RuntimeError(
+        "i: model 'media' on transport='http-media': interrupted: the request was "
+        "cancelled (a server may still finish, and bill, it)"
+    )
+    error.__cause__ = _http_media_client.Interrupted("interrupted")
+    return error
+
+
+_STOP_LINES = {
+    # case: (the agent, the firing's error, whether a Ctrl-C was asked, said)
+    "local-cancelled-by-the-stop": (
+        _illustrator,
+        lambda: client.ModelHostInterrupted(
+            "i: model 'fake:test': the run was interrupted; the generation was "
+            "cancelled at the end of a step"
+        ),
+        True,
+        "stopped",
+    ),
+    "local-failing-while-the-stop-waits": (
+        _illustrator,
+        lambda: client.ModelHostError("out-of-memory", "i: model 'fake:test': out of memory"),
+        True,
+        "FAILED",
+    ),
+    "local-interrupted-with-no-stop-asked": (
+        _illustrator,
+        lambda: client.ModelHostInterrupted("i: model 'fake:test': the run was interrupted"),
+        False,
+        "FAILED",
+    ),
+    "http-media-cancelled-by-the-stop": (_media_agent, _interrupted_request, True, "stopped"),
+    "http-media-failing-while-the-stop-waits": (
+        _media_agent,
+        lambda: RuntimeError("i: model 'media' on transport='http-media': HTTP 500"),
+        True,
+        "FAILED",
+    ),
+    "conversing-agent-while-the-stop-waits": (
+        _talker,
+        lambda: client.ModelHostInterrupted("the run was interrupted"),
+        True,
+        "FAILED",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_STOP_LINES))
+def test_a_firing_the_runs_stop_cancelled_is_said_stopped_not_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    """At the first Ctrl-C, the line of a generation the stop cancelled says
+    it was stopped by the run's stop, and nothing of API requests; a firing
+    that fails otherwise, or an interrupt with no stop asked, or a
+    conversing agent's error, still says FAILED with its reason. The error
+    the run ends with is the firing's, as before."""
+    from wfpy import _stop_runtime
+
+    make, error_of, ask, said = _STOP_LINES[case]
+    made: list[Any] = []
+    first_init = _stop_runtime.StopRequest.__init__
+
+    def recorded(self: Any) -> None:
+        first_init(self)
+        made.append(self)
+
+    monkeypatch.setattr(_stop_runtime.StopRequest, "__init__", recorded)
+    error = error_of()
+
+    def invoke(*args: Any, **kwargs: Any) -> Any:
+        if ask:
+            made[-1].request()  # what the Ctrl-C's handler does
+        return "", [], error, {}
+
+    monkeypatch.setattr("wfpy.runner._invoke_agent", invoke)
+    with pytest.raises(BaseException) as ended:
+        _run(_flow(make()), tmp_path, _project(tmp_path))
+    if ask:
+        assert isinstance(ended.value, wfpy.RunStopped), repr(ended.value)
+    else:
+        assert ended.value is error
+    line = [x for x in capsys.readouterr().out.splitlines() if " on fire #0" in x]
+    assert len(line) == 1, line
+    if said == "stopped":
+        assert line[0] == f"[wfpy][agent] i stopped on fire #0 by the run's stop (Ctrl-C): {error}"
+    else:
+        assert line[0] == f"[wfpy][agent] i FAILED on fire #0 after 0 API request(s): {error}"
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    if ask:
+        assert record["error"]["cause"]["message"] == str(error), record["error"]
+        assert record["error"]["cause"]["type"] == type(error).__name__
+
+
 # ── A host that dies ────────────────────────────────────────────────────
 
 
