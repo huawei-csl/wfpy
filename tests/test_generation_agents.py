@@ -954,7 +954,10 @@ def _talker() -> Any:
 
 def _interrupted_request() -> Exception:
     """The error ``http-media`` returns for a request its run's stop
-    cancelled: its client's ``Interrupted`` kept as the cause."""
+    cancelled: its client's ``Interrupted`` kept as the cause. The client
+    imports httpx, which only the ``agent`` extra installs: without it the
+    row is skipped, as ``tests/test_http_media.py`` is."""
+    pytest.importorskip("httpx")
     from wfpy import _http_media_client
 
     error = RuntimeError(
