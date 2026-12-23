@@ -50,6 +50,7 @@ import wfpy._agent_staging_runtime as _staging_runtime
 import wfpy._checkpoint_runtime as _checkpoint_runtime
 import wfpy._journal_runtime as _journal_runtime
 import wfpy._model_host_client as _model_host_client
+import wfpy._stop_runtime as _stop_runtime
 from wfpy._generation_runtime import GENERATION_TRANSPORTS
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
 from wfpy._generation_runtime import prompt_template as generation_template
@@ -1060,6 +1061,9 @@ def execute_plan(
     # The requests this run has on model hosts, which an interrupt cancels; a
     # nested workflow's plan has its parent's, in the options it copies.
     plan.options.setdefault("_wf_generations", _model_host_client.Generations())
+    # A Ctrl-C's request (`run()` puts it in the options; a nested plan has
+    # its parent's): once asked, nothing more is fired.
+    stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
 
     try:
         with executor_ctx as executor, _cancel_generations_on_interrupt(plan):
@@ -1089,6 +1093,8 @@ def execute_plan(
 
             def _run_control_phase() -> bool:
                 control_fired = False
+                if _stop_runtime.in_force(stop):
+                    return False
                 for actor in plan.actors:
                     if not actor.kind.startswith("control-"):
                         continue
@@ -1148,6 +1154,8 @@ def execute_plan(
 
             def _submit_ready_actors() -> bool:
                 submitted = False
+                if _stop_runtime.in_force(stop):
+                    return False
                 for actor in _collect_ready_actors(plan, active_scopes):
                     if len(in_flight) >= worker_limit:
                         break
@@ -1190,6 +1198,10 @@ def execute_plan(
                 submitted = _submit_ready_actors()
 
                 if not in_flight:
+                    if _stop_runtime.in_force(stop):
+                        # Every firing in flight has ended: the plan is
+                        # between two firings, and the run stops here.
+                        raise KeyboardInterrupt
                     if not control_fired and not submitted and not streamed:
                         # Firings still waiting to be replayed can never come
                         # due now: the run has gone another way. Carry on live.
@@ -1214,7 +1226,12 @@ def execute_plan(
                             or any(future.done() for future in in_flight),
                             timeout=0.1,
                         )
-    except BaseException:
+    except Exception as exc:
+        # Once a stop is asked, a firing that failed (a tool the Ctrl-C
+        # ended, a generation it cancelled) gave its tokens back, and the
+        # executor has waited for the others: the run is stopped, not failed.
+        if _stop_runtime.in_force(stop):
+            raise KeyboardInterrupt from exc
         raise
 
     if verbose:
@@ -1321,12 +1338,22 @@ def _step_actor(
             return replayed
 
     context_version = plan.context_version
+    # What a Ctrl-C waits for, and names: the firings running now.
+    stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
+    running = (
+        stop.firing_started([*plan.overlay_path_prefix, actor.name], actor)
+        if stop is not None
+        else None
+    )
     try:
         with _atomic_firing() as firing:
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
     except BaseException as exc:
         _note_failed_firing(exc, plan, actor)
         raise
+    finally:
+        if stop is not None:
+            stop.firing_ended(running)
     if fired and journal is not None:
         journal.record(plan, actor, firing.taken, firing.put, context_version)
     return fired
@@ -1450,9 +1477,14 @@ def _execute_scope_until_quiescence(
 ) -> bool:
     """Run a restricted scheduler loop over active_scopes once to quiescence."""
     fired_any = False
+    stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
     while True:
         fired_this_round = False
         for actor in plan.actors:
+            # A body runs on the scheduler's thread: a Ctrl-C stops it
+            # between two of its firings.
+            if _stop_runtime.in_force(stop):
+                raise KeyboardInterrupt
             fired = _step_actor(actor, plan, out_dir, verbose, active_scopes)
             if fired:
                 fired_this_round = True
@@ -3333,6 +3365,10 @@ def run(
     # The requests this run has on model hosts: one for the run, which its
     # nested workflows share, and which only an interrupt of this run cancels.
     plan.options["_wf_generations"] = _model_host_client.Generations()
+    # The Ctrl-C's this run has had (`_stop_runtime`): one for the run, which
+    # its nested workflows share.
+    stop = _stop_runtime.StopRequest()
+    plan.options["_wf_stop"] = stop
 
     # Load validator registry
     plan.validator_registry = load_validator_registry(
@@ -3461,27 +3497,15 @@ def run(
     if _effective_max_workers is None and wf_def is not None:
         _effective_max_workers = wf_def.max_workers
 
-    # Execute
-    error_info: dict[str, Any] | None = None
-    # A model host lives while a run in this process does: the last run to
-    # finish ends them (`_model_host_client`).
-    _model_host_client.REGISTRY.run_started()
-    try:
-        outputs = execute_plan(
-            plan,
-            inputs=inputs,
-            max_workers=_effective_max_workers,
-            out_dir=run_out_dir,
-            work_dir=wdir,
-            verbose=verbose,
-        )
-    except BaseException as exc:
+    def _record_failure(exc: BaseException, *, checkpoint: bool) -> None:
+        """The overlay, the trace and the record of a run that failed or was
+        stopped; and, when the plan is between two firings, its checkpoint."""
         # ── Error overlay ─────────────────────────────────────────────
         finished_at_err = datetime.now(timezone.utc)
         last_active_entries = overlay_writer.active_entries
         overlay_writer.mark_stopped()
         error_message = str(exc).strip() or type(exc).__name__
-        error_info = {
+        error_info: dict[str, Any] = {
             "message": error_message,
         }
         # Where it failed: the failing firing's own instance path, under every
@@ -3493,11 +3517,27 @@ def run(
             error_info["entityInstancePath"] = failed_path
         elif last_active_entries:
             error_info["entityInstanceName"] = last_active_entries[-1].entity_instance_name
+        cause = exc.__cause__ if isinstance(exc, KeyboardInterrupt) else None
+        if isinstance(cause, Exception):
+            # A firing that failed while the stop waited for it: the run is
+            # stopped, and the failure kept beside the stop.
+            error_info["cause"] = {
+                "type": type(cause).__name__,
+                "message": str(cause).strip() or type(cause).__name__,
+            }
+            cause_path = failed_instance_path(cause)
+            if cause_path:
+                error_info["cause"]["entityInstancePath"] = cause_path
+        if not checkpoint:
+            # Stopped at once: the firings in flight were not waited for.
+            error_info["stoppedAtOnce"] = True
         _run_finalization._write_error_overlay(
             plan, writers.overlay_base, overlay_writer, run_out_dir, error_info, finished_at_err,
         )
         _run_finalization._write_queue_trace(plan, run_out_dir, finished_at_err)
         _persist_run_record(finished_at_err, {}, error=error_info)
+        if not checkpoint:
+            return
         # Every firing still in flight has finished (the executor waited for
         # them), and the one that failed gave its tokens back: the plan is a
         # state between two firings, and a resume starts from it.
@@ -3512,46 +3552,132 @@ def run(
             )
         except Exception:
             logger.warning("Could not write the run's checkpoint", exc_info=True)
-        raise
-    finally:
-        _model_host_client.REGISTRY.run_finished()
-        if plan.journal is not None:
-            plan.journal.close()
-        if run_out_token is None:
-            os.environ.pop("WF_RUN_OUT_DIR", None)
-        else:
-            os.environ["WF_RUN_OUT_DIR"] = run_out_token
-        # The live files go after the run's record is in run-log.jsonl, never
-        # before: a reader that finds them gone looks for the record, and in
-        # between it found the previous run. A run that failed has its record
-        # by now (written above); one that succeeded gets it below, and its
-        # live files go after it there.
-        if sys.exc_info()[0] is not None:
-            _cleanup_live_files()
-        if event_stream is not None:
+
+    stream_ended = threading.Lock()
+
+    def _end_event_stream() -> None:
+        if event_stream is None:
+            return
+        # Ended once, by the run's thread or by a stop at once; its live file
+        # removed by both, since a stop at once ends the process meanwhile.
+        if stream_ended.acquire(blocking=False):
             try:
                 event_stream.publish({"type": "run.finished"})
                 event_stream.stop()
             except Exception:
                 pass
-            try:
-                (base_out_dir / "run.wf-stream.live.json").unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            (base_out_dir / "run.wf-stream.live.json").unlink(missing_ok=True)
+        except OSError:
+            pass
 
-    # Finalize run: write overlays, queue trace, agent/context artifacts
+    control = _stop_runtime.RunControl(stop, run_out_dir, plan.options.get("_wf_generations"))
+
+    def _write_stopped_at_once(record: bool) -> int:
+        """A stop at once (`_stop_runtime.hard_stop`), on the watcher's
+        thread: the record and the trace as they stand, unless the run's
+        thread has written its own; the live files gone. The count of the
+        trace's steps (the last a resume can start at)."""
+        try:
+            if record:
+                _record_failure(KeyboardInterrupt(), checkpoint=False)
+        finally:
+            control.record_written = True
+            _end_event_stream()
+            _cleanup_live_files()
+        return len(plan.queue_trace.steps) if plan.queue_trace else 0
+
+    def _restore_run_out_dir() -> None:
+        # Only while it still names this run: the thread of a run stopped at
+        # once ends later, maybe under the next run of the process.
+        if os.environ.get("WF_RUN_OUT_DIR") == str(run_out_dir):
+            if run_out_token is None:
+                os.environ.pop("WF_RUN_OUT_DIR", None)
+            else:
+                os.environ["WF_RUN_OUT_DIR"] = run_out_token
+
+    def _not_started() -> None:
+        """An interrupt, or a thread that could not start, before the run
+        began (`_stop_runtime`): its setup undone, nothing ran."""
+        try:
+            if plan.journal is not None:
+                plan.journal.close()
+            _restore_run_out_dir()
+            _end_event_stream()
+        finally:
+            _cleanup_live_files()
+
+    control.write_stopped = _write_stopped_at_once
+    control.clean_live = _cleanup_live_files
+    control.not_started = _not_started
+
+    def _execute() -> dict[str, Any]:
+        """Execute the plan and finalize the run: on a thread of its own when
+        `run()` is called on the main thread (`_stop_runtime`)."""
+        # A model host lives while a run in this process does: the last run
+        # to finish ends them (`_model_host_client`).
+        _model_host_client.REGISTRY.run_started()
+        try:
+            outputs = execute_plan(
+                plan,
+                inputs=inputs,
+                max_workers=_effective_max_workers,
+                out_dir=run_out_dir,
+                work_dir=wdir,
+                verbose=verbose,
+            )
+        except BaseException as exc:
+            # A stop at once wrote the record already, and the plan is not
+            # between two firings: nothing more is written.
+            if control.claim_record(by_run=True):
+                try:
+                    _record_failure(exc, checkpoint=True)
+                finally:
+                    control.record_written = True
+            raise
+        finally:
+            _model_host_client.REGISTRY.run_finished()
+            if plan.journal is not None:
+                plan.journal.close()
+            _restore_run_out_dir()
+            # The live files go after the run's record is in run-log.jsonl,
+            # never before: a reader that finds them gone looks for the
+            # record, and in between it found the previous run. A run that
+            # failed has its record by now (written above); one that
+            # succeeded gets it below, and its live files go after it there.
+            # A stop at once removed them itself.
+            if control.record_by_run or not control.hard_started:
+                if sys.exc_info()[0] is not None:
+                    _cleanup_live_files()
+                _end_event_stream()
+
+        # Finalize run: write overlays, queue trace, agent/context artifacts
+        if not control.claim_record(by_run=True):
+            # A stop at once took the record as the run ended.
+            return outputs
+        try:
+            _run_finalization._finalize_run(
+                plan, rid, wf_def, run_out_dir, writers, outputs,
+                wdir=wdir, verbose=verbose,
+            )
+
+            finished_at = datetime.now(timezone.utc)
+            _persist_run_record(finished_at, outputs)
+        finally:
+            control.record_written = True
+            _cleanup_live_files()
+
+        return outputs
+
     try:
-        _run_finalization._finalize_run(
-            plan, rid, wf_def, run_out_dir, writers, outputs,
-            wdir=wdir, verbose=verbose,
-        )
-
-        finished_at = datetime.now(timezone.utc)
-        _persist_run_record(finished_at, outputs)
-    finally:
-        _cleanup_live_files()
-
-    return outputs
+        result: dict[str, Any] = _stop_runtime.run_off_the_main_thread(_execute, control)
+    except BaseException:
+        # Before the run's body began (an interrupt, or a thread that could
+        # not start): its setup undone.
+        if not control.launched and not control.began:
+            _not_started()
+        raise
+    return result
 
 
 # ═══════════════════════════════════════════════════════════════════════════

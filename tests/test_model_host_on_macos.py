@@ -373,6 +373,42 @@ def test_the_rule_holds_on_macos(tmp_path: Path, libproc: fake.LibprocOnLinux, b
     assert outside.read_text() == "a user's file"
 
 
+@pytest.mark.parametrize("by", ["host", "wfpy"])
+def test_a_file_whose_open_ends_after_macos_says_stopped_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, libproc: fake.LibprocOnLinux, by: str
+) -> None:
+    """macOS says a process is stopped (``SSTOP``) as soon as it is sent
+    SIGSTOP, while a thread of it that was in the kernel still finishes its
+    system call: an ``open()`` then gives it a descriptor after a read that
+    took the state at its word, and the file stays once the process is
+    killed (a Mac saw it in 2 of about 1,220 stops). Here the first list of
+    the process's descriptors after the stop leaves out its newest; the
+    files are read until two reads agree, and both go."""
+    cache, partial = _cache(tmp_path)
+    newest = partial.with_name("e5f6.a7b8.incomplete")
+    newest.write_bytes(b"part")
+    real_kill, real_killpg = os.kill, os.killpg
+
+    def stopping(signal_it: Any) -> Any:
+        def send(pid: int, sig: int) -> None:
+            if sig == signal.SIGSTOP:
+                libproc.unlisted[pid] = 1
+            signal_it(pid, sig)
+
+        return send
+
+    monkeypatch.setattr(os, "kill", stopping(real_kill))
+    monkeypatch.setattr(os, "killpg", stopping(real_killpg))
+    with _holding(partial, newest) as proc:
+        if by == "host":
+            host_program._stop_download(proc, 5.0, str(cache))
+        else:
+            client._end_group(proc.pid, "vega", [str(cache)])
+        assert proc.wait(timeout=30) == -signal.SIGKILL
+    assert libproc.unlisted == {proc.pid: 0}, "the stop was not sent through os.kill or killpg"
+    assert not partial.exists() and not newest.exists()
+
+
 class _Overlong(fake.LibprocOnLinux):
     """A libproc that answers ``answered(n)`` where it wrote ``n`` bytes:
     of the list of descriptors (``proc_pidinfo``) or of a descriptor's
@@ -427,7 +463,7 @@ def test_a_download_is_killed_whatever_the_read_of_its_files_raises(
 ) -> None:
     """Any exception between the stop and the kill: the kill comes first."""
 
-    def broken(pid: int, cache: str) -> list[tuple[str, int, int]]:
+    def broken(pid: int, cache: str, files: Any = None) -> list[tuple[str, int, int]]:
         raise RuntimeError("a read that failed")
 
     monkeypatch.setattr(host_program, "_partials", broken)

@@ -1267,8 +1267,9 @@ def _end_group(group: int, host: str, caches: Collection[str]) -> None:
                 if _GROUP_END_TRACE:
                     states = ", ".join(f"{pid} {_state(pid).decode() or 'gone'}" for pid in members)
                     _trace(f"host {host}: group {group}: members {states}; caches {roots}")
+                settled = _settled_files(members, deadline, host, group)
                 for pid in members:
-                    partials += _open_partials(pid, roots)
+                    partials += _open_partials(pid, roots, settled.get(pid))
     finally:
         # Whatever came of the read: a group left stopped would hold its
         # files, and its host, for good.
@@ -1354,10 +1355,58 @@ def _state(pid: int) -> bytes:
 
 def _wait_stopped(pid: int, deadline: float) -> None:
     """Wait until process ``pid`` is stopped or gone, ``deadline`` at most: a
-    SIGSTOP stops a process when it next leaves the kernel, not when
-    ``killpg`` returns, and a file it opens before then is one to remove."""
-    while _state(pid) not in (b"", b"T", b"t", b"Z", b"X") and time.monotonic() < deadline:
+    SIGSTOP stops each thread of a process when it next leaves the kernel,
+    not when ``killpg`` returns, and a file one opens before then is one to
+    remove. On Linux every thread is waited for (the host's
+    ``_every_task_stopped``: ``/proc/<pid>/stat`` is the first thread's
+    state only, and a download is many threads). On macOS the state says
+    stopped before that, and the files are read until they settle
+    (``_settled_files``)."""
+    if _DARWIN:
+        while _state(pid) not in (b"", b"T", b"t", b"Z", b"X") and time.monotonic() < deadline:
+            time.sleep(0.001)
+        return
+    from wfpy import _model_host
+
+    while not _model_host._every_task_stopped(pid) and time.monotonic() < deadline:
         time.sleep(0.001)
+
+
+def _settled_files(
+    members: list[int], deadline: float, host: str, group: int
+) -> dict[int, list[tuple[int, str, int, int]] | None]:
+    """On macOS, the open files of each process of a stopped group, read
+    until two reads of the whole group ``OPEN_FILES_SETTLE_S`` apart agree,
+    or ``deadline``: every file of every read, by process (as the host's
+    ``_settled_open_files``, which says why). Elsewhere, nothing: ``/proc``
+    is read once, its ``T`` the process stopped."""
+    if not _DARWIN:
+        return {}
+    from wfpy import _model_host
+
+    def read() -> dict[int, list[tuple[int, str, int, int]] | None]:
+        return {pid: _model_host._darwin_open_files(pid) for pid in members}
+
+    files = read()
+    seen = {pid: dict.fromkeys(files[pid] or []) for pid in members}
+    reads, settled = 1, False
+    settle = _model_host.OPEN_FILES_SETTLE_S
+    while not settled and time.monotonic() + settle <= deadline:
+        time.sleep(settle)
+        again = read()
+        reads += 1
+        for pid in members:
+            seen[pid].update(dict.fromkeys(again[pid] or []))
+        settled = again == files
+        files = again
+    if _GROUP_END_TRACE:
+        how = "settled" if settled else "not settled by the deadline"
+        _trace(f"host {host}: group {group}: files read {reads} times, {how}")
+    # A process none of whose reads libproc answered is read again by the
+    # caller, which says so in the trace.
+    return {
+        pid: list(seen[pid]) if seen[pid] or files[pid] is not None else None for pid in members
+    }
 
 
 def _real_folders(folders: Collection[str]) -> list[str]:
@@ -1377,15 +1426,18 @@ def _is_under(path: str, roots: list[str]) -> bool:
     return False
 
 
-def _open_partials(pid: int, roots: list[str]) -> list[tuple[str, int, int]]:
+def _open_partials(
+    pid: int, roots: list[str], files: list[tuple[int, str, int, int]] | None = None
+) -> list[tuple[str, int, int]]:
     """The partial files of the Hugging Face hub (``*.incomplete``) that
     process ``pid`` has open in one of ``roots``, each with the device and
     the inode of the file the process holds, read while it is stopped: the
     removal takes a path only while it names that file (``_unlink_partial``).
     ``/proc`` gives the path in the process's mount namespace, which in a
-    sandbox can name another file in wfpy's."""
+    sandbox can name another file in wfpy's. On macOS ``files`` are the
+    process's files when read already (``_settled_files``)."""
     if _DARWIN:
-        return _darwin_open_partials(pid, roots)
+        return _darwin_open_partials(pid, roots, files)
     found = []
     fds = _PROC / str(pid) / "fd"
     try:
@@ -1416,12 +1468,16 @@ def _open_partials(pid: int, roots: list[str]) -> list[tuple[str, int, int]]:
     return found
 
 
-def _darwin_open_partials(pid: int, roots: list[str]) -> list[tuple[str, int, int]]:
+def _darwin_open_partials(
+    pid: int, roots: list[str], files: list[tuple[int, str, int, int]] | None = None
+) -> list[tuple[str, int, int]]:
     """``_open_partials`` on macOS: the files libproc says process ``pid``
-    has open, each with the device and inode libproc gives with its path."""
+    has open (``files`` when read already), each with the device and inode
+    libproc gives with its path."""
     from wfpy import _model_host
 
-    files = _model_host._darwin_open_files(pid)
+    if files is None:
+        files = _model_host._darwin_open_files(pid)
     if files is None:
         if _GROUP_END_TRACE:
             _trace(f"process {pid}: no descriptors read (libproc)")

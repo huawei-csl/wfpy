@@ -164,13 +164,20 @@ class _Call:
 
 class LibprocOnLinux:
     """libproc's calls, answered from Linux's ``/proc``. ``as_dev`` turns a
-        Linux device number into the 32 bits ``vst_dev`` holds (a test can give
-        one past 2**31, as macOS's can be). ``calls`` records each call, and a
-    file that ``WFPY_FAKE_LIBPROC_LOG`` names each call of every process."""
+    Linux device number into the 32 bits ``vst_dev`` holds (a test can give
+    one past 2**31, as macOS's can be). ``calls`` records each call, and a
+    file that ``WFPY_FAKE_LIBPROC_LOG`` names each call of every process.
+
+    ``unlisted[pid] = n``: the next ``n`` lists of process ``pid``'s
+    descriptors leave out its newest (the highest), as macOS lists a process
+    it already says is stopped while a thread of it still finishes an
+    ``open()`` (xnu's ``psignal_internal`` sets ``SSTOP``, then suspends the
+    task, which waits only for the threads on a CPU)."""
 
     def __init__(self, as_dev: Any = None) -> None:
         self.as_dev = as_dev or (lambda dev: dev & 0xFFFFFFFF)
         self.calls: list[tuple[str, int]] = []
+        self.unlisted: dict[int, int] = {}
         self.proc_pidinfo = _Call(self._pidinfo)
         self.proc_pidfdinfo = _Call(self._pidfdinfo)
         self.proc_listpgrppids = _Call(self._listpgrppids)
@@ -195,6 +202,10 @@ class LibprocOnLinux:
                 return 0
             if buffer is None:
                 return (len(fds) + 20) * ctypes.sizeof(proc_fdinfo)
+            if self.unlisted.get(pid, 0) > 0 and fds:
+                self.unlisted[pid] -= 1
+                newest = max(fd for fd, _kind in fds)
+                fds = [(fd, kind) for fd, kind in fds if fd != newest]
             items = (proc_fdinfo * len(fds))(*fds)
             return _write(buffer, bytes(items), size)
         if flavor == PROC_PIDTBSDINFO:

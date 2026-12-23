@@ -32,6 +32,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -2678,8 +2679,11 @@ def test_ctrl_c_during_models_pull_stops_the_download(
             proc.wait(timeout=30)
         if host_pid is not None and _alive(host_pid):
             os.kill(host_pid, signal.SIGKILL)
-    assert proc.returncode == 130, err[-3000:]
+    # Ended as Python ends after an interrupt, by SIGINT: a shell loop of
+    # pulls stops there (a shell shows 130).
+    assert proc.returncode == -signal.SIGINT, err[-3000:]
     assert "interrupted: the download was stopped" in err
+    assert "Traceback" not in err, err[-3000:]
     if stopping == "second-ctrl-c":
         # The first Ctrl-C cancelled the download without a wait, and the
         # pull's end closes the host, which a stopped host does not end: the
@@ -2831,6 +2835,116 @@ def test_the_end_of_a_hosts_group_leaves_no_partial_file(
     assert left == []
 
 
+#: A download of eight threads (a hub's ``snapshot_download`` has a pool
+#: of eight), each writing files as fast as it can, while its first thread
+#: sleeps: Linux's ``/proc/<pid>/stat`` says that first thread's state, which
+#: is stopped while the others still run.
+_CHURN_THREADS = """
+import ctypes, os, sys, threading, time
+if sys.platform.startswith("linux"):
+    ctypes.CDLL(None).prctl(15, b"wfpy-download", 0, 0, 0)
+folder = sys.argv[1]
+
+def churn(k):
+    n = 0
+    while True:
+        path = os.path.join(folder, f"{k}-{n}.incomplete")
+        with open(path, "wb") as part:
+            part.write(b"x")
+            os.rename(path, path[: -len(".incomplete")])
+        n = (n + 1) % 250
+
+for k in range(8):
+    threading.Thread(target=churn, args=(k,), daemon=True).start()
+while True:
+    time.sleep(1)
+"""
+
+#: The stops of the test below. On the code that waited for the first
+#: thread only (Python 3.13, a folder on ext4), 92 of 200 stops by the host
+#: left a file, and 183 of 200 by wfpy: thirty stops all pass there less
+#: than once in 10**8 runs. On tmpfs an open() is over in microseconds,
+#: and the same code left no file in 200.
+_THREADED_STOPS = 30
+
+
+def _file_system(path: Path) -> str:
+    """The type of the file system that holds ``path``, as Linux's
+    ``/proc/self/mountinfo`` says."""
+    real = os.path.realpath(path)
+    best, kind = "", ""
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        left, _, right = line.partition(" - ")
+        mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), left.split()[4])
+        inside = real == mount or real.startswith(mount.rstrip("/") + "/")
+        if inside and len(mount) >= len(best):
+            best, kind = mount, right.split()[0]
+    return kind
+
+
+@contextlib.contextmanager
+def _on_a_disk(tmp_path: Path) -> Iterator[Path]:
+    """A folder on a file system that keeps its files on a disk: the test's
+    own, or one in the checkout's ``.tmp`` when that is in memory (tmpfs,
+    as ``/tmp`` is on many machines), removed after."""
+    if _file_system(tmp_path) not in ("tmpfs", "ramfs"):
+        yield tmp_path
+        return
+    scratch = Path(__file__).resolve().parents[1] / ".tmp"
+    scratch.mkdir(exist_ok=True)
+    if _file_system(scratch) in ("tmpfs", "ramfs"):
+        pytest.skip("no folder on a disk: an open() in memory is too quick to race")
+    folder = Path(tempfile.mkdtemp(prefix="threaded-stops-", dir=scratch))
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@_READS_OPEN_FILES
+@pytest.mark.skipif(not _LINUX_PROC, reason="Linux's threads, as /proc gives them")
+@pytest.mark.parametrize("by", ["wfpy", "host"])
+def test_a_download_of_many_threads_is_stopped_whole_before_its_files_are_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by: str
+) -> None:
+    """Every thread of a download is stopped before its files are read: one
+    still in an ``open()`` when the first thread says stopped gets its file
+    after the read, which the kill then leaves. By wfpy's end of the host's
+    group and by the host's stop of its download. Linux only: on macOS a
+    stop is the process's (``test_model_host_on_macos.py``). wfpy's look for
+    the group's members reads all of ``/proc``, some 40 ms in which the
+    threads stop anyway: here the group is the download alone, said at
+    once, as on a machine of few processes."""
+    from wfpy import _model_host_client as client
+
+    if by == "wfpy":
+        monkeypatch.setattr(client, "_group_members", lambda group: [group])
+    left: list[str] = []
+    with _on_a_disk(tmp_path) as root:
+        for attempt in range(_THREADED_STOPS):
+            folder = root / str(attempt)
+            folder.mkdir()
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", _CHURN_THREADS, str(folder)], start_new_session=True
+            )
+            try:
+                deadline = time.monotonic() + 30
+                while len(os.listdir(folder)) < 400 and time.monotonic() < deadline:
+                    time.sleep(0.002)
+                assert len(os.listdir(folder)) >= 400
+                if by == "wfpy":
+                    client._end_group(proc.pid, "churn", [str(root)])
+                else:
+                    host_program._stop_download(proc, 5.0, str(root))
+                assert proc.wait(timeout=30) == -signal.SIGKILL
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=30)
+            left += [f"{attempt}/{p.name}" for p in folder.glob("*.incomplete")]
+    assert left == []
+
+
 #: A process that holds open the files it is given, and says so.
 _HOLDER = """
 import sys, time
@@ -2899,8 +3013,10 @@ def test_only_a_partial_file_of_the_hosts_cache_is_removed(
             if case == "renamed":
                 read = client._open_partials
 
-                def read_then_swap(pid: int, roots: list[str]) -> list[tuple[str, int, int]]:
-                    found = read(pid, roots)
+                def read_then_swap(
+                    pid: int, roots: list[str], files: Any = None
+                ) -> list[tuple[str, int, int]]:
+                    found = read(pid, roots, files)
                     swap()
                     return found
 
@@ -2910,8 +3026,10 @@ def test_only_a_partial_file_of_the_hosts_cache_is_removed(
             if case == "renamed":
                 read_host = host_program._partials
 
-                def host_read_then_swap(pid: int, root: str) -> list[tuple[str, int, int]]:
-                    found = read_host(pid, root)
+                def host_read_then_swap(
+                    pid: int, root: str, files: Any = None
+                ) -> list[tuple[str, int, int]]:
+                    found = read_host(pid, root, files)
                     swap()
                     return found
 
@@ -3443,7 +3561,7 @@ def test_models_list_check_says_whether_each_model_would_load(
     not (_LINUX_PROC or shutil.which("ps")), reason="finds a process's children: /proc or ps"
 )
 def test_ctrl_c_during_models_list_check_ends_quietly(tmp_path: Path, stub_python: str) -> None:
-    """As a Ctrl-C during a pull: exit status 130, a line, no traceback."""
+    """As a Ctrl-C during a pull: ended by SIGINT, a line, no traceback."""
     _publish(tmp_path, "org/vega")
     # A host that is slow to start: the Ctrl-C comes while wfpy waits for it.
     slow = tmp_path / "slow-python"
@@ -3474,7 +3592,7 @@ def test_ctrl_c_during_models_list_check_ends_quietly(tmp_path: Path, stub_pytho
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=30)
-    assert proc.returncode == 130, (out[-3000:], err[-3000:])
+    assert proc.returncode == -signal.SIGINT, (out[-3000:], err[-3000:])
     assert err.strip() == "interrupted: the check was stopped"
     assert _gone_within(host, 20)
 
