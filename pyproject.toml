@@ -58,6 +58,14 @@ local = [
     "safetensors>=0.8; python_version >= '3.11'",
     "Pillow>=13.0; python_version >= '3.11'",
     "peft>=0.22; python_version >= '3.11'",
+    "sentencepiece>=0.2.3; python_version >= '3.11'",
+    "protobuf>=7.37; python_version >= '3.11'",
+]
+# `video` writes a video agent's .mp4 files: imageio and the ffmpeg binary
+# imageio-ffmpeg ships. A .gif needs only the `local` extra's Pillow.
+video = [
+    "imageio>=2.39; python_version >= '3.11'",
+    "imageio-ffmpeg>=0.8.2; python_version >= '3.11'",
 ]
 dev = [
     "pytest>=8.0",

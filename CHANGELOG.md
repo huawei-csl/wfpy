@@ -526,6 +526,23 @@ and Claude Code a turn as well.
     shows a server's table with its endpoint and its key's variable;
     `--check` asks the server's `/models` list, which costs nothing; `pull`
     of such a table is refused.
+- Generation agents, local video: an agent whose output ports are `.mp4` or
+  `.gif` makes a video on `transport="local"`, through the pipeline class
+  its model's `model_index.json` names (checked on `zai-org/CogVideoX-2b`).
+  Text to video, and image to video from a `reference` input where the
+  pipeline takes an image (tested on stand-ins only). `frames` and `fps` go
+  to the arguments the pipeline's call takes; a frame count the model does
+  not make is said beside the count written. Without `fps`, a video plays
+  at the rate its family's diffusers example uses, or at 8, which the run
+  says is wfpy's default. Each output port is a call of its own, with its
+  own seed. The VAE tiles a video's frames unless
+  `options={"vae_tiling": False}`; the model table's `vae_tiling = false`
+  has no effect on a video agent. An out-of-memory error names
+  `vae_tiling` and the offloads. A `sampler` or a LoRA on a video agent is
+  refused. A new extra, `wfpy[video]` (`imageio`, `imageio-ffmpeg`), writes
+  `.mp4`; without it the host says so before the first step. The `local`
+  extra gains `sentencepiece` and `protobuf`, which CogVideoX's tokenizer
+  needs; a host without them says so before the load.
 
 ### Changed
 - A `File` input that is not text reaches an agent by its path, and is no

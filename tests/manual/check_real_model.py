@@ -37,15 +37,26 @@ What it does, and prints, with every local path replaced by a name:
    line for the generation past the budget, and none for the two after it,
    since the host gave PyTorch's cache back; nvidia-smi after each.
 
-``--only download`` or ``--only over-budget`` runs that part alone (after
-the drift check of 1).
+11. with ``--video``, ``zai-org/CogVideoX-2b`` at revision 1137dac (part V):
+   ``wfpy models list --check``, a run of two ports (``.mp4``, ``.gif``) of 9
+   frames, runs of 5, 10 and 13 frames asked (8, 9 and 16 written, and said),
+   the defaults tiled, the defaults untiled (out of memory at the decode on a
+   GPU of 32 GB) and a run after it, the defaults with ``offload = "model"``,
+   a cancel at a step followed by a generation on the model it kept, and a
+   cancel in the decode; ``--video-small`` leaves out the two runs of the
+   whole defaults. The model must be in
+   the Hugging Face cache, and the host's interpreter needs ``wfpy[video]``'s
+   packages and ``sentencepiece`` and ``protobuf``.
+
+``--only download``, ``--only over-budget`` or ``--only video`` runs that
+part alone (after the drift check of 1).
 
 Run it::
 
     python tests/manual/check_real_model.py --python <interpreter of the host> \\
         --device cuda --gpu-index <the GPU as nvidia-smi numbers it> \\
         --work <an empty folder> [--pull-cache <a folder>] [--memory-cases] \\
-        [--over-budget] [--only download|over-budget]
+        [--over-budget] [--video] [--only download|over-budget|video]
 
 The host's interpreter needs PyTorch and ``diffusers transformers accelerate
 safetensors Pillow``; this one needs wfpy. ``segmind/Segmind-Vega`` at
@@ -105,11 +116,23 @@ ENGINE_ARGUMENTS = (
     "callback_on_step_end",
     # Given through options['extra'] in the tests: an argument SDXL's call has.
     "guidance_rescale",
+    # A video pipeline's: its frame count (Sana Video's ``frames``), LTX's
+    # frame rate, and the count of videos the engine sets to 1.
+    "num_frames",
+    "frames",
+    "frame_rate",
+    "num_videos_per_prompt",
+    # Sana Video's binning of its size, which the engine turns off.
+    "use_resolution_binning",
 )
-#: Names of the stand-ins with no real counterpart: a pipeline that cannot
-#: be cancelled, which no diffusers pipeline of 0.43 is, and one that says
-#: no factor of its sides.
-STUB_ONLY = {"diffusers.StubPipelineWithoutCallback", "diffusers.StubPipelineWithoutFactor"}
+#: Names of the stand-ins with no real counterpart: an image pipeline that
+#: cannot be cancelled (HunyuanVideo15Pipeline is the video one), one that
+#: says no factor of its sides, and a video pipeline whose VAE cannot tile.
+STUB_ONLY = {
+    "diffusers.StubPipelineWithoutCallback",
+    "diffusers.StubPipelineWithoutFactor",
+    "diffusers.StubVideoPipelineWithoutTiling",
+}
 SKIPPED_METHODS = {"__init__", "__repr__", "__str__", "__enter__", "__exit__"}
 
 
@@ -118,8 +141,10 @@ def _stub_modules() -> Iterator[tuple[str, Path]]:
         if path.name == "_wfpy_stub.py":
             continue
         parts = list(path.relative_to(STUBS).with_suffix("").parts)
-        if parts[0] == "_peft":
-            # peft's folder, which a test can leave off a host's path.
+        if parts[0] in ("_peft", "_video", "_sentencepiece"):
+            # Folders of packages a test can leave off a host's path: peft,
+            # the video extra's imageio and imageio-ffmpeg, sentencepiece
+            # and protobuf.
             parts.pop(0)
         if parts[-1] == "__init__":
             parts.pop()
@@ -316,6 +341,126 @@ def drift() -> int:
             "class LocalEntryNotFoundError(FileNotFoundError, EntryNotFoundError):",
             "huggingface_hub.errors",
         ),
+        # Video: CogVideoX's one video a call, its frame count floored to a
+        # multiple of 4 plus one, its guidance decided inside the call, the
+        # 8 its check of the sides writes (its factor is 16), the 49 frames
+        # of its default; Wan's rounding with a warning and its check of 16;
+        # LTX's and Sana Video's 32, LTX's factor in its video processor
+        # alone, and the frame rate it takes.
+        *(
+            (text, f"diffusers.pipelines.cogvideo.pipeline_cogvideox{suffix}")
+            for suffix in ("", "_image2video")
+            for text in (
+                "num_videos_per_prompt = 1",
+                "latent_frames = (num_frames - 1) // self.vae_scale_factor_temporal + 1",
+                "do_classifier_free_guidance = guidance_scale > 1.0",
+                "`height` and `width` have to be divisible by 8 but are {height} and {width}.",
+                "self.video_processor = "
+                "VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)",
+            )
+        ),
+        (
+            "num_frames = num_frames or self.transformer.config.sample_frames",
+            "diffusers.pipelines.cogvideo.pipeline_cogvideox",
+        ),
+        (
+            "num_frames = num_frames // self.vae_scale_factor_temporal * "
+            "self.vae_scale_factor_temporal + 1",
+            "diffusers.pipelines.wan.pipeline_wan",
+        ),
+        (
+            "`height` and `width` have to be divisible by 16 but are {height} and {width}.",
+            "diffusers.pipelines.wan.pipeline_wan",
+        ),
+        (
+            "`height` and `width` have to be divisible by 32 but are {height} and {width}.",
+            "diffusers.pipelines.ltx.pipeline_ltx",
+        ),
+        (
+            "self.video_processor = "
+            "VideoProcessor(vae_scale_factor=self.vae_spatial_compression_ratio)",
+            "diffusers.pipelines.ltx.pipeline_ltx",
+        ),
+        (
+            "`height` and `width` have to be divisible by 32 but are {height} and {width}.",
+            "diffusers.pipelines.sana_video.pipeline_sana_video",
+        ),
+        # A video VAE's tiling, on and off (AutoencoderMixin's use_tiling),
+        # and the mixin's refusal of a VAE that holds none.
+        ("self.use_tiling = False", "diffusers.models.autoencoders.vae"),
+        ("self.use_tiling = True", "diffusers.models.autoencoders.autoencoder_kl_cogvideox"),
+        ('if not hasattr(self, "use_tiling"):', "diffusers.models.autoencoders.vae"),
+        (
+            "Tiling doesn't seem to be implemented for {self.__class__.__name__}.",
+            "diffusers.models.autoencoders.vae",
+        ),
+        # CogVideoX's VAE decodes its latent frames two at a time, the first
+        # three together when their count is odd (the stand-in's frame count).
+        (
+            "self.num_latent_frames_batch_size = 2",
+            "diffusers.models.autoencoders.autoencoder_kl_cogvideox",
+        ),
+        (
+            "start_frame = frame_batch_size * i + (0 if i == 0 else remaining_frames)",
+            "diffusers.models.autoencoders.autoencoder_kl_cogvideox",
+        ),
+        # Sana Video bins its size by default and resizes the frames back;
+        # its 480p table, which the stand-in copies.
+        *(
+            (text, "diffusers.pipelines.sana_video.pipeline_sana_video")
+            for text in (
+                "use_resolution_binning: bool = True,",
+                "height, width = self.video_processor.classify_height_width_bin(height, width, "
+                "ratios=aspect_ratio_bin)",
+                "video = self.video_processor.resize_and_crop_tensor(video, orig_width, "
+                "orig_height)",
+                '"1.0": [624.0, 624.0],',
+                '"1.75": [832.0, 480.0],',
+            )
+        ),
+        # The frame rate each family's own example writes its video at
+        # (_model_host.FAMILY_FPS).
+        (
+            'export_to_video(video, "output.mp4", fps=8)',
+            "diffusers.pipelines.cogvideo.pipeline_cogvideox",
+        ),
+        ('export_to_video(output, "output.mp4", fps=16)', "diffusers.pipelines.wan.pipeline_wan"),
+        (
+            'export_to_video(output, "sana-video-output.mp4", fps=16)',
+            "diffusers.pipelines.sana_video.pipeline_sana_video",
+        ),
+        (
+            'export_to_video(output, "output.mp4", fps=24, quality=9)',
+            "diffusers.pipelines.kandinsky5.pipeline_kandinsky",
+        ),
+        (
+            'export_to_video(video, "output.mp4", fps=24)',
+            "diffusers.pipelines.motif_video.pipeline_motif_video",
+        ),
+        # Pillow keeps a GIF frame's time in hundredths of a second, and
+        # merges a frame equal to the one before it.
+        ('duration = int(im.encoderinfo["duration"] / 10)', "PIL.GifImagePlugin"),
+        ("delta, bbox = _getbbox(previous_im, im_frame)", "PIL.GifImagePlugin"),
+        # The writers: a GIF through Pillow at 1000 // fps, an MP4 through
+        # imageio's ffmpeg, the error without imageio-ffmpeg and the legacy
+        # path without imageio, and imageio-ffmpeg's error without an ffmpeg.
+        ("duration=1000 // fps,", "diffusers.utils.export_utils"),
+        ("imageio.plugins.ffmpeg.get_exe()", "diffusers.utils.export_utils"),
+        (
+            "Unable to find a compatible ffmpeg installation in your environment to use "
+            "with imageio.",
+            "diffusers.utils.export_utils",
+        ),
+        (
+            "return _legacy_export_to_video(video_frames, output_video_path, fps)",
+            "diffusers.utils.export_utils",
+        ),
+        ("No ffmpeg exe could be found. Install ffmpeg on your system, ", "imageio_ffmpeg._utils"),
+        # transformers reads a tokenizer of one SentencePiece file through
+        # sentencepiece and protobuf, and falls back to tiktoken without them.
+        ('requires_backends(self, "sentencepiece")', "transformers.convert_slow_tokenizer"),
+        ('requires_backends(self, "protobuf")', "transformers.convert_slow_tokenizer"),
+        ("Falling back to TikToken extractor.", "transformers.tokenization_utils_tokenizers"),
     ]
     for text, module_name in [*sources.items(), *copied]:
         checked += 1
@@ -323,7 +468,15 @@ def drift() -> int:
             differences.append(f"{module_name} no longer says {text!r}")
     versions = ", ".join(
         f"{name} {importlib.import_module(name).__version__}"
-        for name in ("diffusers", "torch", "PIL", "huggingface_hub", "transformers")
+        for name in (
+            "diffusers",
+            "torch",
+            "PIL",
+            "huggingface_hub",
+            "transformers",
+            "imageio",
+            "imageio_ffmpeg",
+        )
     )
     print(f"stand-ins: {checked} names and messages checked against {versions}")
     for difference in differences:
@@ -1271,6 +1424,233 @@ def check_over_budget(work: Path, python: str, device: str, gpu: GpuMemory) -> N
         say(done.stderr[-3000:])
 
 
+VIDEO_MODEL = "zai-org/CogVideoX-2b"
+VIDEO_REVISION = "1137dacfc2c9c012bed6a0793f4ecf2ca8e7ba01"
+VIDEO_PROMPT = "a small wooden boat drifting on a misty lake at dawn, slow camera pan"
+
+
+def video_project(root: Path, python: str, device: str) -> Path:
+    """A workspace of two tables of CogVideoX-2b: as it is, and with model
+    offload (another key: another load)."""
+    (root / ".wfpy").mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text("[project]\nname = 'check-video'\n")
+    table = f'model = "{VIDEO_MODEL}"\nrevision = "{VIDEO_REVISION}"\ndtype = "float16"\n'
+    (root / ".wfpy" / "connectors.toml").write_text(
+        f"[hosts.gpu]\npython = {json.dumps(python)}\ndevice = {json.dumps(device)}\n\n"
+        f'[models.cogvideo]\n{table}host = "gpu"\n\n'
+        f'[models.cogvideo-offload]\n{table}host = "gpu"\noffload = "model"\n'
+    )
+    source = root / "check_video.py"
+    source.write_text("# the runs' source: its workspace holds the tables\n")
+    return source
+
+
+def _video_run(source: Path, out_dir: Path, gpu: GpuMemory, title: str, **agent_kw: Any) -> Any:
+    """One run of a video agent of ``agent_kw`` (its ``exts`` the output
+    ports' extensions); its lines, time, the GPU's peak and the files."""
+    from wfpy import File, Port, agent, connect, run, workflow
+
+    exts = agent_kw.pop("exts", (".mp4",))
+    ports: dict[str, Any] = {
+        f"Video{n or ''}": Port[File](direction="out", ext=ext) for n, ext in enumerate(exts)
+    }
+    made = type("Film", (), {"Ports": type("Ports", (), ports)})
+    Film = agent(prompt=VIDEO_PROMPT, transport="local", **agent_kw)(made)
+    names = list(ports)
+    # The boundary's own ext names the copy a run hands back.
+    boundary = {name: File(ext=ext) for name, ext in zip(names, exts)}
+
+    @workflow(outputs=boundary)
+    def film() -> None:
+        f = Film()
+        for name in names:
+            connect(getattr(f, name), name)
+
+    say(f"\n### {title}")
+    started = time.monotonic()
+    error: Exception | None = None
+    out: dict[str, Any] = {}
+    with gpu.sampled(), captured() as log:
+        try:
+            out = run(
+                film,
+                out_dir=str(out_dir),
+                run_id=re.sub(r"\W+", "-", title)[:40],
+                source_path=str(source),
+            )
+        except Exception as exc:  # noqa: BLE001 - said
+            error = exc
+    took = time.monotonic() - started
+    text = log.getvalue()
+    for line in lines(text, "loaded cogvideo", "generated", "negative prompt", "vae_tiling"):
+        say(line)
+    if error is not None:
+        say(f"the run failed: {type(error).__name__}: {error}")
+    say(f"run: {took:.1f} s; GPU memory used, sampled every 0.5 s: at most {gpu.peak:,} MiB")
+    for port, paths in out.items():
+        path = Path(paths[0])
+        kept = out_dir.parent / f"{re.sub(r'[^a-z0-9]+', '-', title.lower())[:40]}-{port}"
+        kept = kept.with_suffix(path.suffix)
+        shutil.copyfile(path, kept)
+        say(f"{port}: {path.suffix} of {path.stat().st_size:,} bytes, kept as {kept}")
+    return out
+
+
+def _video_load(key: str, **fields: Any) -> dict[str, Any]:
+    return _load_request(
+        key,
+        model=VIDEO_MODEL,
+        revision=VIDEO_REVISION,
+        variant=None,
+        kind="video",
+        **fields,
+    )
+
+
+def check_video(work: Path, python: str, device: str, gpu: GpuMemory, small: bool = False) -> None:
+    """CogVideoX-2b through the engine: ``wfpy models list --check``, two
+    ports of a few frames (each with its own time; the GIF's rate as its
+    file holds it), frame counts the model changes (5, 10 and 13 asked), the
+    defaults tiled, the defaults untiled (out of memory, then the model
+    loaded again), the defaults with ``offload = "model"``, a cancel at a
+    step followed by a generation on the model it kept, and a cancel in the
+    decode. ``small`` leaves out the two runs of the whole defaults (about 7
+    minutes each on a GV100)."""
+    from wfpy._model_host_client import Generations, ModelHostError, generate
+
+    say(f"\n## V. Local video: {VIDEO_MODEL} at {VIDEO_REVISION[:7]}")
+    source = video_project(work / "video-project", python, device)
+    listed = wfpy_cli(["models", "list", "--check"], source.parent, dict(os.environ))
+    for line in listed.stdout.splitlines():
+        say(line)
+    say(f"exit status {listed.returncode}")
+    out_dir = work / "video" / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    few = {"steps": 8, "frames": 9, "fps": 8, "seed": 3}
+    _video_run(
+        source,
+        out_dir,
+        gpu,
+        "two ports, 9 frames, 8 steps",
+        model="cogvideo",
+        exts=(".mp4", ".gif"),
+        options=few,
+    )
+    for frames in (5, 10, 13):
+        _video_run(
+            source,
+            out_dir,
+            gpu,
+            f"{frames} frames asked",
+            model="cogvideo",
+            options={**few, "frames": frames},
+        )
+    if not small:
+        _video_run(source, out_dir, gpu, "defaults, tiled", model="cogvideo", options={"seed": 3})
+    _video_run(
+        source,
+        out_dir,
+        gpu,
+        "defaults with 2 steps, untiled",
+        model="cogvideo",
+        options={"seed": 3, "steps": 2, "vae_tiling": False},
+    )
+    _video_run(
+        source,
+        out_dir,
+        gpu,
+        "defaults with 2 steps, tiled, after the error",
+        model="cogvideo",
+        options={"seed": 3, "steps": 2},
+    )
+    if not small:
+        _video_run(
+            source,
+            out_dir,
+            gpu,
+            "defaults, tiled, offload model",
+            model="cogvideo-offload",
+            options={"seed": 3},
+        )
+
+    say("\n### a cancel at a step, then a generation on the model it kept")
+    folder = work / "video" / "cancel"
+    folder.mkdir(parents=True, exist_ok=True)
+    host = _host(python, device)
+
+    def request(name: str, steps: int) -> dict[str, Any]:
+        path = folder / f"{name}.mp4"
+        path.unlink(missing_ok=True)
+        return {
+            "op": "generate",
+            "key": "cogvideo",
+            "label": name,
+            "prompt": VIDEO_PROMPT,
+            "negativePrompt": None,
+            "options": {"steps": steps, "frames": 9},
+            "inputs": {},
+            "outputs": [{"port": "Video", "ext": ".mp4", "seed": 1, "path": str(path)}],
+            "parameters": {},
+        }
+
+    try:
+        loaded, _ = generate(host, _video_load("cogvideo"), request("before", 4), timeout_s=900)
+        say(f"before: loaded in {loaded.get('loadMs')} ms")
+        rid = host.submit(request("cancelled", 400))
+        host.wait_for_event("step", host.event_counts["step"] + 3, timeout=600)
+        cancelled_at = time.monotonic()
+        host.cancel(rid)
+        try:
+            host.wait(rid, 120)
+            say("the cancelled generation: NOT cancelled")
+        except ModelHostError as exc:
+            took = time.monotonic() - cancelled_at
+            say(f"the cancelled generation: {exc.code} {took:.1f} s after the cancel")
+        host.forget(rid)
+        again, reply = generate(host, _video_load("cogvideo"), request("after", 4), timeout_s=900)
+        say(f"after: load {again.get('loadMs')} ms, frames {reply['outputs'][0]['frames']}")
+
+        say("\n### a cancel in the decode (49 frames, 4 steps, tiled)")
+        generations = Generations()
+        decoding: list[float] = []
+        caught: list[BaseException] = []
+
+        def on_event(event: dict[str, Any]) -> None:
+            if event.get("event") == "step" and event.get("step") == event.get("steps"):
+                # The last step has ended: the decode is under way.
+                decoding.append(time.monotonic())
+                generations.interrupt()
+
+        long = request("decoding", 4)
+        long["options"] = {"steps": 4}
+
+        def go() -> None:
+            try:
+                generate(
+                    host,
+                    _video_load("cogvideo"),
+                    long,
+                    timeout_s=900,
+                    on_event=on_event,
+                    generations=generations,
+                )
+            except BaseException as exc:  # noqa: BLE001 - said
+                caught.append(exc)
+
+        thread = threading.Thread(target=go)
+        thread.start()
+        thread.join(900)
+        ended = time.monotonic()
+        for exc in caught:
+            say(f"the run's error: {type(exc).__name__}: {exc}")
+        if decoding:
+            say(f"it ended {ended - decoding[0]:.1f} s after the cancel at the last step")
+        say(f"the cancelled one left a file: {(folder / 'decoding.mp4').exists()}")
+    finally:
+        host.close()
+    say(f"the one cancelled at a step left a file: {(folder / 'cancelled.mp4').exists()}")
+
+
 def main() -> int:
     if sys.argv[1:] == ["--drift"]:
         return 1 if drift() else 0
@@ -1288,7 +1668,15 @@ def main() -> int:
     parser.add_argument(
         "--over-budget", action="store_true", help="a generation past memory_mb = 20000"
     )
-    parser.add_argument("--only", choices=["download", "over-budget"], default=None)
+    parser.add_argument(
+        "--video", action="store_true", help=f"{VIDEO_MODEL} through the engine (part V)"
+    )
+    parser.add_argument(
+        "--video-small",
+        action="store_true",
+        help="part V without its two runs of the whole defaults (about 7 minutes each)",
+    )
+    parser.add_argument("--only", choices=["download", "over-budget", "video"], default=None)
     parser.add_argument("--steps", type=int, default=25)
     parser.add_argument("--size", default="1024x1024")
     args = parser.parse_args()
@@ -1324,6 +1712,8 @@ def main() -> int:
         check_download(args.python, args.device, work, args.pull_cache.resolve())
     if args.only == "over-budget" or (args.only is None and args.over_budget):
         check_over_budget(work, args.python, args.device, gpu)
+    if args.only == "video" or (args.only is None and args.video):
+        check_video(work, args.python, args.device, gpu, small=args.video_small)
     if args.only is not None:
         time.sleep(1)
         say(f"\nGPU memory used after: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")

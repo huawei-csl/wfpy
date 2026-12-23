@@ -103,11 +103,19 @@ def _no_host_interpreter_from_the_tester(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("WFPY_MODEL_PYTHON", raising=False)
 
 
-def _venv(folder: Path, stubs: bool, peft: bool = True) -> str:
+def _venv(
+    folder: Path,
+    stubs: bool,
+    peft: bool = True,
+    video: bool = True,
+    sentencepiece: bool = True,
+) -> str:
     """A virtual environment of the interpreter that runs the tests, with
     no package; with ``stubs``, a ``.pth`` file puts the stand-ins on its
     path (a host runs with ``-I``, which reads no PYTHONPATH), peft's too
-    unless ``peft`` is false."""
+    unless ``peft`` is false, imageio's and imageio-ffmpeg's (the ``video``
+    extra) unless ``video`` is, sentencepiece's and protobuf's unless
+    ``sentencepiece`` is."""
     subprocess.run(
         [sys.executable, "-m", "venv", "--without-pip", str(folder)],
         check=True,
@@ -124,6 +132,8 @@ def _venv(folder: Path, stubs: bool, peft: bool = True) -> str:
             timeout=60,
         ).stdout.strip()
         paths = [str(STUBS)] + ([str(STUBS / "_peft")] if peft else [])
+        paths += [str(STUBS / "_video")] if video else []
+        paths += [str(STUBS / "_sentencepiece")] if sentencepiece else []
         Path(site, "wfpy_model_host_stubs.pth").write_text("".join(f"{p}\n" for p in paths))
     return str(python)
 
@@ -190,6 +200,19 @@ _NO_PDEATHSIG = "macOS has no PR_SET_PDEATHSIG: every download is stopped before
 @pytest.fixture(scope="module")
 def no_peft_python(tmp_path_factory: pytest.TempPathFactory) -> str:
     return _venv(tmp_path_factory.mktemp("no-peft-venv") / "venv", stubs=True, peft=False)
+
+
+@pytest.fixture(scope="module")
+def no_video_python(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """The stand-ins without imageio and imageio-ffmpeg (no ``video`` extra)."""
+    return _venv(tmp_path_factory.mktemp("no-video-venv") / "venv", stubs=True, video=False)
+
+
+@pytest.fixture(scope="module")
+def no_sentencepiece_python(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """The stand-ins without sentencepiece and protobuf."""
+    folder = tmp_path_factory.mktemp("no-sentencepiece-venv") / "venv"
+    return _venv(folder, stubs=True, sentencepiece=False)
 
 
 @pytest.fixture(scope="module")
@@ -3497,7 +3520,7 @@ def test_models_pull_of_a_folder_is_refused(
 # ── Video, options, inputs ──────────────────────────────────────────────
 
 
-def test_video_on_the_diffusers_engine_comes_later(tmp_path: Path, stub_python: str) -> None:
+def test_a_video_agent_on_an_image_model_is_told_so(tmp_path: Path, stub_python: str) -> None:
     @agent(prompt="waves", transport="local", model="m")
     class Clip:
         class Ports:
@@ -3512,28 +3535,42 @@ def test_video_on_the_diffusers_engine_comes_later(tmp_path: Path, stub_python: 
     with pytest.raises(ModelHostError) as err:
         _run(flow, tmp_path, source)
     assert err.value.code == "unsupported-pipeline"
-    assert "video on it comes in a later version" in str(err.value)
+    assert "StableDiffusionXLPipeline makes images, not videos (its call takes no num_frames)" in (
+        str(err.value)
+    )
+    # Refused before any weight is read.
+    assert _events(tmp_path, "from_pretrained") == []
 
 
-_HEADS = {".png": b"\x89PNG", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff", ".webp": b"RIFF"}
+_HEADS = {
+    ".png": b"\x89PNG",
+    ".jpg": b"\xff\xd8\xff",
+    ".jpeg": b"\xff\xd8\xff",
+    ".webp": b"RIFF",
+    ".mp4": b"\x00\x00\x00\x18ftypisom",
+    ".gif": b"GIF89a",
+}
 
 
 def test_each_kind_is_as_the_sidecar_s_feature_says_on_the_diffusers_engine(
     tmp_path: Path, stub_python: str
 ) -> None:
     """A kind said ``available`` is made in each of its extensions (the
-    image is saved by the extension, as Pillow does); one said ``notBuilt``
-    is refused when the model is loaded, as its note says."""
+    image is saved by the extension, as Pillow does, a video by diffusers'
+    writers); one said ``notBuilt`` would be refused when the model is
+    loaded, as its note says. Both are available in this version."""
     kinds = gen.agent_transports()["transports"]["local"]["kinds"]
     assert {kind: said["status"] for kind, said in kinds.items()} == {
         "image": "available",
-        "video": "notBuilt",
+        "video": "available",
     }
-    assert "unsupported-pipeline" in kinds["video"]["note"]
-    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    models = _folder_model(tmp_path) + _video_model(tmp_path, "v")
+    source = _project(tmp_path, stub_python, models)
     for kind, said in kinds.items():
         for ext in said["extensions"]:
-            made = agent(prompt="{in.Subject}", transport="local", model="m")(
+            model = "m" if kind == "image" else "v"
+            options = {} if kind == "image" else {"steps": 2, "frames": 5, "size": "64x48"}
+            made = agent(prompt="{in.Subject}", transport="local", model=model, options=options)(
                 type(
                     "Make",
                     (),
@@ -4621,3 +4658,775 @@ def test_a_partial_load_refused_beside_a_loaded_lora_leaves_it_off(
         _events(tmp_path, "pipe.load_lora")[1]["adapter"]
     }
     assert _loras(tmp_path) == [{adapter: 1.0}, {}]
+
+
+# ── Video: the pipeline the model names, one call per port ──────────────
+
+
+def _video_pipeline(
+    root: Path,
+    *,
+    cls: str = "CogVideoXPipeline",
+    tokenizer: str = "spiece",
+    transformer: dict[str, Any] | None = None,
+) -> Path:
+    """A video pipeline's folder as diffusers saves CogVideoX-2b's: a T5
+    tokenizer of one SentencePiece file (``spiece``) and no tokenizer.json,
+    or one with it (``json``); the components of the class ``cls``."""
+    family = {
+        "CogVideoXPipeline": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
+        "CogVideoXImageToVideoPipeline": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
+        "StubVideoPipelineWithoutTiling": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
+        "WanPipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
+        "LTXPipeline": ("AutoencoderKLLTXVideo", "LTXVideoTransformer3DModel"),
+        "SanaVideoPipeline": ("AutoencoderKLWan", "SanaVideoTransformer3DModel"),
+        "HunyuanVideo15Pipeline": ("AutoencoderKLCogVideoX", "HunyuanVideo15Transformer3DModel"),
+        "StableVideoDiffusionPipeline": (
+            "AutoencoderKLTemporalDecoder",
+            "UNetSpatioTemporalConditionModel",
+        ),
+    }
+    vae, model = family[cls]
+    index = {
+        "_class_name": cls,
+        "_diffusers_version": "0.43.0",
+        "transformer": ["diffusers", model],
+        "vae": ["diffusers", vae],
+        "text_encoder": ["transformers", "T5EncoderModel"],
+        "tokenizer": ["transformers", "T5Tokenizer"],
+        "scheduler": ["diffusers", "CogVideoXDDIMScheduler"],
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "model_index.json").write_text(json.dumps(index))
+    for component in ("transformer", "vae", "text_encoder"):
+        (root / component).mkdir(exist_ok=True)
+        (root / component / "config.json").write_text("{}")
+    (root / "transformer" / "config.json").write_text(json.dumps(transformer or {}))
+    _safetensors(root / "transformer" / "diffusion_pytorch_model.safetensors", 4)
+    _safetensors(root / "vae" / "diffusion_pytorch_model.safetensors", 1)
+    _safetensors(root / "text_encoder" / "model.safetensors", 1)
+    (root / "tokenizer").mkdir(exist_ok=True)
+    (root / "tokenizer" / "spiece.model").write_bytes(b"\x0a\x0bsentencepiece")
+    if tokenizer == "json":
+        (root / "tokenizer" / "tokenizer.json").write_text("{}")
+    (root / "scheduler").mkdir(exist_ok=True)
+    (root / "scheduler" / "scheduler_config.json").write_text("{}")
+    return root
+
+
+def _video_model(tmp_path: Path, name: str = "v", table: str = "", **layout: Any) -> str:
+    folder = _video_pipeline(tmp_path / "models" / name, **layout)
+    return f"[models.{name}]\nmodel = {json.dumps(str(folder))}\n{table}\n"
+
+
+def _video_load(folder: Path, **fields: Any) -> dict[str, Any]:
+    return _load(folder, kind="video", variant=None, **fields)
+
+
+def _video_generate(
+    tmp_path: Path, folder: Path, options: dict[str, Any], exts: tuple[str, ...] = (".mp4",)
+) -> dict[str, Any]:
+    return {
+        "op": "generate",
+        "key": str(folder),
+        "label": "a",
+        "prompt": "waves on a shore",
+        "options": options,
+        "outputs": [
+            {"port": f"V{n}", "ext": ext, "seed": 7 + n, "path": str(tmp_path / f"v{n}{ext}")}
+            for n, ext in enumerate(exts)
+        ],
+    }
+
+
+def _director(model: str = "v", exts: tuple[str, ...] = (".mp4",), **kwargs: Any) -> Any:
+    ports = {f"Video{n or ''}": Port[File](direction="out", ext=ext) for n, ext in enumerate(exts)}
+    ports["Subject"] = Port[str](direction="in")
+    made = type("Film", (), {"Ports": type("Ports", (), ports)})
+    return agent(prompt="{in.Subject}, slow pan", transport="local", model=model, **kwargs)(made)
+
+
+def _video_flow(maker: Any, exts: tuple[str, ...] = (".mp4",)) -> Any:
+    Subjects = _subjects("waves on a shore")
+    names = [f"Video{n or ''}" for n in range(len(exts))]
+
+    @workflow(outputs={name: File for name in names})
+    def film() -> None:
+        s, f = Subjects(), maker()
+        connect(s.Out, f.Subject)
+        for name in names:
+            connect(getattr(f, name), name)
+
+    return film
+
+
+def test_a_video_agent_makes_one_video_per_port_each_with_its_seed(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Text to video through the class the model names: one call for each
+    output port, each with its own seed, a video each (CogVideoX's call
+    makes one whatever it is asked), its frame count, the VAE tiled; an
+    .mp4 through imageio's ffmpeg, a .gif through Pillow, at the fps."""
+    source = _project(tmp_path, stub_python, _video_model(tmp_path))
+    exts = (".mp4", ".gif")
+    options = {"steps": 2, "frames": 9, "fps": 8, "size": "64x48", "seed": 40}
+    out = _run(_video_flow(_director(exts=exts, options=options), exts), tmp_path, source)
+    assert Path(out["Video"][0]).read_bytes().startswith(_HEADS[".mp4"])
+    assert Path(out["Video1"][0]).read_bytes().startswith(_HEADS[".gif"])
+    (loaded,) = _events(tmp_path, "from_pretrained")
+    assert loaded["pipeline"] == "CogVideoXPipeline"
+    calls = _events(tmp_path, "pipe.call")
+    seeds = [gen.firing_seed(40, "f", 0, 0, port) for port in ("Video", "Video1")]
+    assert [c["seeds"] for c in calls] == [[seeds[0]], [seeds[1]]] and seeds[0] != seeds[1]
+    assert {(c["frames_asked"], c["frames"], c["videos"], c["tiling"]) for c in calls} == {
+        (9, 9, 1, True)
+    }
+    assert {(c["width"], c["height"], c["steps"], c["output_type"]) for c in calls} == {
+        (64, 48, 2, "pil")
+    }
+    (mp4,) = _events(tmp_path, "video.write")
+    assert (mp4["frames"], mp4["fps"], mp4["sizes"]) == (9, 8, [[64, 48]])
+    (gif,) = _events(tmp_path, "gif.save")
+    assert (gif["frames"], gif["written"], gif["duration"], gif["loop"]) == (9, 9, 125, 0)
+    printed = capsys.readouterr().out
+    assert f"generated Video: 64x48, 9 frames at 8 fps, seed {seeds[0]}" in printed
+    # A GIF holds 125 ms as 12 hundredths of a second: 8.33 frames a second.
+    assert (
+        f"generated Video1: 64x48, 9 frames at 8.33 fps (8 asked; a GIF holds a frame's time in "
+        f"hundredths of a second), seed {seeds[1]}"
+    ) in printed
+
+
+@pytest.mark.parametrize(("asked", "made"), [(5, 8), (10, 9), (13, 16)])
+def test_a_frame_count_the_model_does_not_make_is_said(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str], asked: int, made: int
+) -> None:
+    """CogVideoX makes ``(n - 1) // 4 + 1`` latent frames of ``n`` asked,
+    and its VAE decodes them two at a time, the first three together when
+    their count is odd: 5 asked gives 8, 10 gives 9, 13 gives 16, as on the
+    real model. The run says the count written, the count asked, and which
+    counts come back as asked."""
+    source = _project(tmp_path, stub_python, _video_model(tmp_path))
+    options = {"steps": 1, "frames": asked, "size": "64x48"}
+    _run(_video_flow(_director(options=options)), tmp_path, source)
+    (call,) = _events(tmp_path, "pipe.call")
+    assert (call["frames_asked"], call["frames"]) == (asked, made)
+    assert (
+        f"generated Video: 64x48, {made} frames at 8 fps (asked for {asked}; CogVideoXPipeline "
+        "gives back as asked a count that is a multiple of 8 or one more (1, 8, 9, 16, 17, ..., "
+        "48, 49), and changes any other)"
+    ) in capsys.readouterr().out
+
+
+def test_a_frame_count_rule_is_said_only_where_it_holds(tmp_path: Path, stub_python: str) -> None:
+    """Wan rounds a count with a warning of its own, and wfpy holds no rule
+    of its VAE: the count asked and the count written, and no rule."""
+    folder = _video_pipeline(tmp_path / "models" / "w", cls="WanPipeline")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder), timeout=60)
+        options = {"steps": 1, "frames": 10, "size": "64x64"}
+        reply = host.request(_video_generate(tmp_path, folder, options), timeout=60)
+    assert reply["framesAsked"] == 10 and reply["outputs"][0]["frames"] == 9
+    assert "framesRule" not in reply
+
+
+@pytest.mark.parametrize(
+    ("cls", "argument", "frames", "made", "rate"),
+    [
+        # Wan rounds a count down to 4k+1, with a warning of its own.
+        ("WanPipeline", "num_frames", 10, 9, None),
+        # LTX takes the frame rate, and makes 8k+1 frames.
+        ("LTXPipeline", "num_frames", 9, 9, 12),
+        # Sana Video's call names the count ``frames``.
+        ("SanaVideoPipeline", "frames", 5, 5, None),
+    ],
+)
+def test_each_video_pipeline_is_given_its_own_arguments(
+    tmp_path: Path,
+    stub_python: str,
+    cls: str,
+    argument: str,
+    frames: int,
+    made: int,
+    rate: int | None,
+) -> None:
+    folder = _video_pipeline(tmp_path / "models" / cls, cls=cls)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder), timeout=60)
+        options = {"steps": 1, "frames": frames, "fps": 12, "size": "64x64"}
+        reply = host.request(_video_generate(tmp_path, folder, options), timeout=60)
+    (call,) = _events(tmp_path, "pipe.call")
+    assert (call["frames_asked"], call["frames"], call["frame_rate"]) == (frames, made, rate)
+    assert reply["outputs"][0]["frames"] == made and reply["outputs"][0]["fps"] == 12
+    assert reply.get("framesAsked") == (frames if made != frames else None)
+    assert reply["pipeline"] == cls and argument
+    # Sana Video's call bins its size by default, and would make 624 by 624
+    # of 64 by 64 (refused by its own check): the engine turns it off.
+    assert call["binned"] is None
+    assert (reply["outputs"][0]["width"], reply["outputs"][0]["height"]) == (64, 64)
+
+
+@pytest.mark.parametrize(
+    ("cls", "size", "factor", "said"),
+    [
+        # CogVideoX's check says 8; its patch makes it 16.
+        ("CogVideoXPipeline", "72x48", 16, "64x48 or 80x48"),
+        # Wan's patch is a list ([1, 2, 2]) as its config.json gives it.
+        ("WanPipeline", "72x48", 16, "64x48 or 80x48"),
+        # LTX names its VAE's factor only in its video processor.
+        ("LTXPipeline", "80x48", 32, "64x32 or 96x64"),
+    ],
+)
+def test_a_video_size_the_pipeline_cannot_make_is_refused_before_a_step(
+    tmp_path: Path, stub_python: str, cls: str, size: str, factor: int, said: str
+) -> None:
+    folder = _video_pipeline(tmp_path / "models" / cls, cls=cls)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_video_generate(tmp_path, folder, {"size": size}), timeout=60)
+    assert err.value.code == "bad-options"
+    assert (
+        f"{cls} makes frames whose sides are multiples of {factor}, and size = {size} is not: "
+        f"give {said}"
+    ) in str(err.value)
+    assert _events(tmp_path, "pipe.call") == []
+
+
+def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Tiling is the call's: on by default (an untiled decode of
+    CogVideoX-2b's defaults runs out of a GPU of 32 GB), off when the agent
+    says ``vae_tiling: false``, and the VAE as the load left it after each.
+    An out-of-memory error of a video names the two settings to try."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_UNTILED_DECODE="oom") as host:
+        host.request(_video_load(folder), timeout=60)
+        tiled = host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            off = {"steps": 1, "vae_tiling": False}
+            host.request(_video_generate(tmp_path, folder, off), timeout=60)
+    assert tiled["vaeTiling"] is True
+    assert [c["tiling"] for c in _events(tmp_path, "pipe.call")] == [True, False]
+    # Each call's tiling is undone after it: the load left the VAE untiled.
+    assert [e["event"] for e in _log(tmp_path) if e["event"].startswith("vae.")] == [
+        "vae.enable_tiling",
+        "vae.disable_tiling",
+        "vae.disable_tiling",
+        "vae.disable_tiling",
+    ]
+    assert err.value.code == "out-of-memory"
+    assert "options['vae_tiling'], on unless the agent turns it off" in str(err.value)
+    assert 'an offload in [models.m] (offload = "model", then "sequential")' in str(err.value)
+
+
+def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) -> None:
+    """A VAE tiles where it holds ``use_tiling``: every VAE of diffusers has
+    ``enable_tiling`` (the mixin's), which raises on one that does not. The
+    default on such a VAE runs untiled, and says so; a ``true`` the agent
+    wrote is refused; the table's ``vae_tiling`` loads it, and says so."""
+    folder = _video_pipeline(tmp_path / "models" / "v", cls="StubVideoPipelineWithoutTiling")
+    with _stub_host(tmp_path, stub_python) as host:
+        loaded = host.request(_video_load(folder, vaeTiling=True), timeout=60)
+        reply = host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            on = {"steps": 1, "vae_tiling": True}
+            host.request(_video_generate(tmp_path, folder, on), timeout=60)
+    assert loaded["notes"] == [
+        "vae_tiling: StubVideoPipelineWithoutTiling has no VAE that tiles; it is not tiled"
+    ]
+    assert reply["vaeTiling"] is False and reply["outputs"]
+    assert reply["notes"] == [
+        "vae_tiling: StubVideoPipelineWithoutTiling has no VAE that tiles; it was not tiled"
+    ]
+    assert err.value.code == "bad-options"
+    assert "has no VAE that tiles: remove options['vae_tiling']" in str(err.value)
+
+
+def test_a_cancel_ends_a_video_at_a_step_and_between_two_ports(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The steps are said across the ports (two ports of 3 steps: 1 to 6 of
+    6); a cancel ends the generation at the end of a step, or after one
+    port's video is written and before the next port's call; a generation
+    that ends without its every video leaves none of them."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    steps: list[tuple[int, int]] = []
+
+    def on_event(event: dict[str, Any]) -> None:
+        if event.get("event") == "step":
+            steps.append((event["step"], event["steps"]))
+
+    with _stub_host(tmp_path, stub_python) as host:
+        request = _video_generate(tmp_path, folder, {"steps": 3}, (".mp4", ".gif"))
+        generate(host, _video_load(folder), request, timeout_s=60, on_event=on_event)
+    assert steps == [(1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)]
+    first = len(_events(tmp_path, "pipe.call"))
+    writes = len(_events(tmp_path, "video.writing"))
+    for made in (tmp_path / "v0.mp4", tmp_path / "v1.gif"):
+        made.unlink()
+
+    # Between two ports: the first port's write is slow, and the cancel
+    # comes during it.
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_WRITE_S=2) as host:
+        host.request(_video_load(folder), timeout=60)
+        request = _video_generate(tmp_path, folder, {"steps": 1}, (".mp4", ".gif"))
+        rid = host.submit(request)
+        deadline = time.monotonic() + 60
+        while len(_events(tmp_path, "video.writing")) == writes and time.monotonic() < deadline:
+            time.sleep(0.02)
+        host.cancel(rid)
+        with pytest.raises(ModelHostError) as err:
+            host.wait(rid, 30)
+        host.forget(rid)
+    assert err.value.code == "cancelled"
+    assert len(_events(tmp_path, "pipe.call")) == first + 1
+    assert not (tmp_path / "v0.mp4").exists() and not (tmp_path / "v1.gif").exists()
+
+
+def test_image_to_video_takes_the_reference_as_its_first_frame(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A pipeline whose call takes an image is given the reference; one
+    that requires it refuses a request without it, and a text-to-video
+    pipeline refuses a reference."""
+    i2v = _video_pipeline(tmp_path / "models" / "i2v", cls="CogVideoXImageToVideoPipeline")
+    t2v = _video_pipeline(tmp_path / "models" / "t2v")
+    picture = _picture(tmp_path, "first", 96, 64)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(i2v), timeout=60)
+        request = _video_generate(tmp_path, i2v, {"steps": 1, "size": "64x48"})
+        host.request({**request, "inputs": {"reference": picture}}, timeout=60)
+        with pytest.raises(ModelHostError) as needs:
+            host.request(request, timeout=60)
+        host.request(_video_load(t2v), timeout=60)
+        plain = _video_generate(tmp_path, t2v, {"steps": 1})
+        with pytest.raises(ModelHostError) as takes_none:
+            host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
+        with pytest.raises(ModelHostError) as mask:
+            host.request({**plain, "inputs": {"reference": picture, "mask": picture}}, timeout=60)
+    (call,) = _events(tmp_path, "pipe.call")
+    assert call["pipeline"] == "CogVideoXImageToVideoPipeline"
+    assert call["image"] == [96, 64, "RGB"]
+    assert needs.value.code == "bad-options"
+    assert "CogVideoXImageToVideoPipeline makes a video from an image" in str(needs.value)
+    assert takes_none.value.code == "bad-options"
+    assert "CogVideoXPipeline takes no image, which a reference image gives" in str(
+        takes_none.value
+    )
+    assert mask.value.code == "bad-options" and "not mask, reference" in str(mask.value)
+
+
+def test_an_mp4_needs_the_video_extra_and_is_refused_before_a_step(
+    tmp_path: Path, stub_python: str, no_video_python: str
+) -> None:
+    """Without imageio diffusers would fall back to OpenCV, and without an
+    ffmpeg it raises after the steps: the engine says what to install before
+    the first step. A .gif needs Pillow alone."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, no_video_python) as host:
+        host.request(_video_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as missing:
+            host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
+        gif = host.request(_video_generate(tmp_path, folder, {"steps": 1}, (".gif",)), timeout=60)
+    assert missing.value.code == "engine-missing"
+    assert "it needs imageio and imageio-ffmpeg, which are not installed" in str(missing.value)
+    assert "install wfpy[video] in it" in str(missing.value)
+    assert gif["outputs"][0]["frames"] == 49
+    assert len(_events(tmp_path, "pipe.call")) == 1
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_NO_FFMPEG=1) as host:
+        host.request(_video_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as no_exe:
+            host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
+    assert no_exe.value.code == "engine-missing"
+    assert "imageio-ffmpeg finds no ffmpeg: RuntimeError: No ffmpeg exe could be found" in str(
+        no_exe.value
+    )
+    assert len(_events(tmp_path, "pipe.call")) == 1
+
+
+def test_a_sentencepiece_tokenizer_without_its_packages_is_engine_missing(
+    tmp_path: Path,
+    stub_python: str,
+    no_sentencepiece_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """transformers reads a tokenizer of one SentencePiece file through
+    sentencepiece and protobuf, and without them says ``tiktoken`` is
+    required: the engine names the two packages and the extra before any
+    weight is read, and ``wfpy models list --check`` says it too. A model
+    with a tokenizer.json, or a host with the packages, loads."""
+    spiece = _video_pipeline(tmp_path / "models" / "v")
+    fast = _video_pipeline(tmp_path / "models" / "fast", tokenizer="json")
+    with _stub_host(tmp_path, no_sentencepiece_python) as host:
+        with pytest.raises(ModelHostError) as err:
+            host.request(_video_load(spiece), timeout=60)
+        host.request(_video_load(fast), timeout=60)
+    assert err.value.code == "engine-missing"
+    said = str(err.value)
+    assert "its tokenizer is a SentencePiece file (tokenizer/spiece.model) with no" in said
+    assert "tokenizer.json, which transformers reads only through sentencepiece and" in said
+    assert "protobuf; they are not installed for the interpreter of host" in said
+    assert "install wfpy[local] in it (or sentencepiece protobuf" in said
+    assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [str(fast)]
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(spiece), timeout=60)
+    # The check of a model in the cache, pulled by a host with the packages.
+    repo = tmp_path / "hub" / "zai-org--CogVideoX-2b"
+    _video_pipeline(repo / "files")
+    (repo / "commit").write_text(COMMIT)
+    table = '[models.cog]\nmodel = "zai-org/CogVideoX-2b"\n'
+    source = _project(tmp_path, stub_python, table, download=True)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "cog") == 0
+    _project(tmp_path, no_sentencepiece_python, table)
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "list", "--check") == 1
+    assert "which transformers reads only through sentencepiece and protobuf" in (
+        capsys.readouterr().out
+    )
+
+
+def test_a_video_pipeline_that_cannot_be_cancelled_is_refused(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _video_pipeline(tmp_path / "models" / "h", cls="HunyuanVideo15Pipeline")
+    with _stub_host(tmp_path, stub_python) as host:
+        with pytest.raises(ModelHostError) as err:
+            host.request(_video_load(folder), timeout=60)
+    assert err.value.code == "unsupported-pipeline"
+    assert "HunyuanVideo15Pipeline takes no callback_on_step_end" in str(err.value)
+    assert _events(tmp_path, "from_pretrained") == []
+
+
+def test_an_image_agent_on_a_video_model_is_told_so(tmp_path: Path, stub_python: str) -> None:
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, stub_python) as host:
+        with pytest.raises(ModelHostError) as err:
+            host.request(_load(folder, variant=None), timeout=60)
+    assert err.value.code == "unsupported-pipeline"
+    assert "it is a video model (CogVideoXPipeline), and the agent's output ports are images" in (
+        str(err.value)
+    )
+
+
+def test_a_video_refuses_a_sampler_a_lora_and_the_engine_s_own_arguments(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Refused by the host as by the decorator: a sampler (no scheduler of
+    wfpy's table fits a video model's), a LoRA (loaded into image models
+    only in this version), and in ``extra`` an argument the engine sets."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    errors = {}
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder), timeout=60)
+        for name, change in {
+            "sampler": {"options": {"sampler": "euler"}},
+            "lora": {"loras": [{"name": "style", "path": "/x.safetensors", "weight": 1.0}]},
+            "num_frames": {"options": {"extra": {"num_frames": 9}}},
+            "videos": {"options": {"extra": {"num_videos_per_prompt": 2}}},
+        }.items():
+            with pytest.raises(ModelHostError) as err:
+                host.request({**_video_generate(tmp_path, folder, {}), **change}, timeout=60)
+            errors[name] = err.value
+    assert {e.code for e in errors.values()} == {"bad-options"}
+    assert "a video model takes no sampler of wfpy's table in this version" in str(
+        errors["sampler"]
+    )
+    assert str(errors["lora"]).startswith(
+        "the engine loads LoRAs into image models only in this version: its check that a LoRA "
+        "is taken whole (the layers its file has weights for, counted against the layers that "
+        "took it) is held to image pipelines, and to no video model's transformer: remove "
+        "options['loras'] from the video agent"
+    )
+    assert "options['extra'] gives num_frames, which the engine sets itself" in str(
+        errors["num_frames"]
+    )
+    assert "gives num_videos_per_prompt, which the engine sets itself" in str(errors["videos"])
+    assert _events(tmp_path, "pipe.call") == []
+
+
+def test_a_negative_prompt_cogvideox_drops_is_said(tmp_path: Path, stub_python: str) -> None:
+    """CogVideoX decides its guidance inside its call (``guidance_scale >
+    1.0``) and has no attribute that says it: the engine reads the call's."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder), timeout=60)
+        request = {**_video_generate(tmp_path, folder, {"steps": 1}), "negativePrompt": "blur"}
+        default = host.request(request, timeout=60)
+        unguided = {**request, "options": {"steps": 1, "guidance": 1.0}}
+        dropped = host.request(unguided, timeout=60)
+    assert "negativePromptUnused" not in default
+    assert dropped["negativePromptUnused"] == {"pipeline": "CogVideoXPipeline", "guidance": 1.0}
+    assert [c["negative_prompt"] for c in _events(tmp_path, "pipe.call")] == ["blur", "blur"]
+
+
+def test_a_video_of_one_colour_is_not_delivered(tmp_path: Path, stub_python: str) -> None:
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_NONFINITE="overflow") as host:
+        host.request(_video_load(folder), timeout=60)
+        request = {**_video_generate(tmp_path, folder, {"steps": 1}), "prompt": "overflow"}
+        with pytest.raises(ModelHostError) as err:
+            host.request(request, timeout=60)
+        # The pipeline did not raise: the model is kept.
+        assert host.request(_video_load(folder), timeout=60)["loadMs"] == 0
+    assert err.value.code == "blank-output"
+    assert "made a video whose 49 frames are each of one colour" in str(err.value)
+    assert not (tmp_path / "v0.mp4").exists()
+
+
+def test_models_pull_and_list_take_a_video_model(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "hub" / "zai-org--CogVideoX-2b"
+    _video_pipeline(repo / "files")
+    (repo / "commit").write_text(COMMIT)
+    source = _project(tmp_path, stub_python, '[models.cog]\nmodel = "zai-org/CogVideoX-2b"\n')
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "cog") == 0
+    assert re.search(r"cog: pulled: \d+ files, [\d,]+ MB, in ", capsys.readouterr().out)
+    assert _cli(monkeypatch, "models", "list", "--check") == 0
+    assert "in the cache" in capsys.readouterr().out
+    folder = _snapshot(tmp_path, "zai-org/CogVideoX-2b")
+    assert (folder / "tokenizer" / "spiece.model").exists()
+    assert (folder / "transformer" / "diffusion_pytorch_model.safetensors").exists()
+
+
+@pytest.mark.parametrize("fails", ["step", "step-value", "decode", "decode-value"])
+def test_a_video_pipeline_that_raised_is_released_and_loaded_again(
+    tmp_path: Path, stub_python: str, fails: str
+) -> None:
+    """A video pipeline that raised once a step has run, in its steps or in
+    its decode, is not called again: the model is released, and the next
+    generation loads it again and generates. A ValueError then is such an
+    error too."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(
+        tmp_path, stub_python, WFPY_STUB_VIDEO_FAILS=fails, WFPY_STUB_VIDEO_FAILS_ABOVE=9
+    ) as host:
+        host.request(_video_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_video_generate(tmp_path, folder, {"steps": 3}), timeout=60)
+        (failed,) = _events(tmp_path, "pipe.failed")
+        assert host.request(_video_load(folder), timeout=60)["loadMs"] >= 1
+        request = _video_generate(tmp_path, folder, {"steps": 1, "frames": 9})
+        reply = host.request(request, timeout=60)
+    assert failed["at"] == fails.split("-")[0]
+    assert err.value.code == "failed"
+    kind = "ValueError" if fails.endswith("value") else "RuntimeError"
+    assert str(err.value).startswith(f"CogVideoXPipeline raised {kind}: the stand-in's ")
+    assert str(err.value).endswith(
+        "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
+        "next firing loads it again; PyTorch in the host holds 0 MB of cuda:0 now"
+    )
+    assert len(_events(tmp_path, "from_pretrained")) == 2
+    assert reply["outputs"][0]["frames"] == 9
+
+
+def test_a_video_pipeline_s_refusal_before_a_step_keeps_the_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A ValueError before the first step is the pipeline's check of the
+    options: said as such, and the model kept."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(
+        tmp_path, stub_python, WFPY_STUB_VIDEO_FAILS="before", WFPY_STUB_VIDEO_FAILS_ABOVE=9
+    ) as host:
+        host.request(_video_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_video_generate(tmp_path, folder, {"steps": 3}), timeout=60)
+        assert host.request(_video_load(folder), timeout=60)["loadMs"] == 0
+    assert err.value.code == "bad-options"
+    assert "CogVideoXPipeline refused the options: the stand-in's check refused the call" in str(
+        err.value
+    )
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+@pytest.mark.parametrize(
+    ("cls", "fps", "origin"),
+    [
+        # Each family's rate is the one diffusers' own example writes.
+        ("CogVideoXPipeline", 8, "family"),
+        ("CogVideoXImageToVideoPipeline", 8, "family"),
+        ("WanPipeline", 16, "family"),
+        ("SanaVideoPipeline", 16, "family"),
+        # LTX's call takes its frame rate, 25 by default: the file's.
+        ("LTXPipeline", 25, "call"),
+        # Any other pipeline: wfpy's own 8, said as such.
+        ("StubVideoPipelineWithoutTiling", 8, "wfpy"),
+    ],
+)
+def test_a_video_without_fps_plays_at_its_family_s_rate(
+    tmp_path: Path, stub_python: str, cls: str, fps: int, origin: str
+) -> None:
+    folder = _video_pipeline(tmp_path / "models" / cls, cls=cls)
+    picture = _picture(tmp_path, "first", 64, 64)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder), timeout=60)
+        request = _video_generate(tmp_path, folder, {"steps": 1, "frames": 9, "size": "64x64"})
+        if "ImageToVideo" in cls:
+            request["inputs"] = {"reference": picture}
+        reply = host.request(request, timeout=60)
+    (item,) = reply["outputs"]
+    (written,) = _events(tmp_path, "video.write")
+    assert item["fps"] == written["fps"] == fps
+    assert item["fpsFrom"] == origin
+
+
+def test_the_run_says_a_rate_that_is_wfpys_own(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = _project(
+        tmp_path, stub_python, _video_model(tmp_path, cls="StubVideoPipelineWithoutTiling")
+    )
+    options = {"steps": 1, "frames": 9, "size": "64x48"}
+    _run(_video_flow(_director(options=options)), tmp_path, source)
+    assert (
+        "generated Video: 64x48, 9 frames at 8 fps (wfpy's default rate: the model's card names "
+        "the rate it was made for; set options['fps'])"
+    ) in capsys.readouterr().out
+
+
+def test_a_video_pipeline_that_takes_no_prompt_is_refused_at_load(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Stable Video Diffusion makes a video of an image alone: its call takes
+    no prompt, which a video agent gives. Refused before any weight is read,
+    not as a failure inside the call after a whole load."""
+    folder = _video_pipeline(tmp_path / "models" / "svd", cls="StableVideoDiffusionPipeline")
+    with _stub_host(tmp_path, stub_python) as host:
+        with pytest.raises(ModelHostError) as err:
+            host.request(_video_load(folder), timeout=60)
+    assert err.value.code == "unsupported-pipeline"
+    assert (
+        "StableVideoDiffusionPipeline takes no prompt (its call makes a video of an image alone), "
+        "and a video agent of wfpy gives its pipeline a prompt in this version"
+    ) in str(err.value)
+    assert _events(tmp_path, "from_pretrained") == []
+
+
+def test_sana_video_makes_the_size_asked(tmp_path: Path, stub_python: str) -> None:
+    """Sana Video's call bins a size to its own table and resizes the frames
+    back: 512 by 512 would be made at 624 by 624, which its own check refuses,
+    and 1280 by 704 at 832 by 480 and scaled up. The engine turns the binning
+    off, and refuses it in ``extra``."""
+    folder = _video_pipeline(tmp_path / "models" / "s", cls="SanaVideoPipeline")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(folder), timeout=60)
+        made = {}
+        for size in ("512x512", "1280x704"):
+            options = {"steps": 1, "frames": 5, "size": size}
+            made[size] = host.request(_video_generate(tmp_path, folder, options), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            options = {"steps": 1, "extra": {"use_resolution_binning": True}}
+            host.request(_video_generate(tmp_path, folder, options), timeout=60)
+    calls = _events(tmp_path, "pipe.call")
+    assert [(c["width"], c["height"], c["binned"]) for c in calls] == [
+        (512, 512, None),
+        (1280, 704, None),
+    ]
+    assert [(r["outputs"][0]["width"], r["outputs"][0]["height"]) for r in made.values()] == [
+        (512, 512),
+        (1280, 704),
+    ]
+    assert err.value.code == "bad-options"
+    assert "options['extra'] gives use_resolution_binning, which the engine sets itself" in str(
+        err.value
+    )
+
+
+def test_each_port_s_line_gives_its_own_time(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each output port is a call of its own: its time is that call's and
+    its write's, not the whole generation's, in the reply as on its line."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_STEP_S=0.2) as host:
+        host.request(_video_load(folder), timeout=60)
+        options = {"steps": 2, "frames": 9, "size": "64x48"}
+        request = _video_generate(tmp_path, folder, options, (".mp4", ".gif"))
+        reply = host.request(request, timeout=60)
+    mine = [item["ms"] for item in reply["outputs"]]
+    assert all(ms >= 400 for ms in mine) and sum(mine) <= reply["inferenceMs"], reply
+    # On the run's line: two ports of one step of 1.5 s, each said at its
+    # own time, the whole generation's being at least 3 s.
+    source = _project(tmp_path, stub_python, _video_model(tmp_path), WFPY_STUB_STEP_S=1.5)
+    exts = (".mp4", ".mp4")
+    options = {"steps": 1, "frames": 9, "fps": 8, "size": "64x48"}
+    _run(_video_flow(_director(exts=exts, options=options), exts), tmp_path, source)
+    said = r"generated Video1?: 64x48, 9 frames at 8 fps, seed \d+, (\d+) ms"
+    times = [int(ms) for ms in re.findall(said, capsys.readouterr().out)]
+    assert len(times) == 2 and all(1500 <= ms < 3000 for ms in times), times
+
+
+def test_a_gif_says_the_rate_and_the_frames_its_file_holds(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A GIF holds a frame's time in hundredths of a second: 8 fps is 12
+    hundredths, 8.33 frames a second; 10 fps is held as asked. Pillow writes
+    a frame equal to the one before it as one frame: a still video is one
+    frame in the file. A rate above 100 cannot be held, and is refused."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    replies = {}
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_STILL_VIDEO=1) as host:
+        host.request(_video_load(folder), timeout=60)
+        for fps in (8, 10):
+            options = {"steps": 1, "frames": 9, "fps": fps, "size": "64x48"}
+            request = _video_generate(tmp_path, folder, options, (".gif",))
+            replies[fps] = host.request(request, timeout=60)["outputs"][0]
+        with pytest.raises(ModelHostError) as err:
+            options = {"steps": 1, "frames": 9, "fps": 120, "size": "64x48"}
+            host.request(_video_generate(tmp_path, folder, options, (".gif",)), timeout=60)
+    assert (replies[8]["fps"], replies[8]["fileFps"]) == (8, 8.33)
+    assert replies[10]["fps"] == 10 and "fileFps" not in replies[10]
+    assert (replies[8]["frames"], replies[8]["framesMade"]) == (1, 9)
+    # Nine frames of 125 ms merged: 1125 ms, held as 112 hundredths.
+    assert [g["centiseconds"] for g in _events(tmp_path, "gif.save")] == [[112], [90]]
+    assert err.value.code == "bad-options"
+    assert "a .gif holds a frame's time in hundredths of a second, so no rate above 100" in str(
+        err.value
+    )
+    figures = gen._video_figures(replies[8], None, None)
+    assert figures == (
+        ", 1 frames in the file (9 made; a GIF merges a frame equal to the one before it) at "
+        "8.33 fps (8 asked; a GIF holds a frame's time in hundredths of a second)"
+    )
+
+
+def test_a_cancel_in_the_decode_is_said_as_such(tmp_path: Path, stub_python: str) -> None:
+    """The decode cannot be interrupted: a cancel that lands in it ends the
+    generation once the video is decoded and written. The run says the
+    generation was cancelled after its last step, and keeps nothing."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    generations = _client_module.Generations()
+    caught: list[BaseException] = []
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_DECODE_S=2) as host:
+        request = _video_generate(tmp_path, folder, {"steps": 1, "frames": 9, "size": "64x48"})
+
+        def go() -> None:
+            try:
+                generate(host, _video_load(folder), request, timeout_s=60, generations=generations)
+            except BaseException as exc:  # noqa: BLE001 - the test reads it
+                caught.append(exc)
+
+        thread = threading.Thread(target=go, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 60
+        while not _events(tmp_path, "pipe.decoding") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        generations.interrupt()
+        thread.join(60)
+        assert not thread.is_alive()
+    (error,) = caught
+    assert isinstance(error, _client_module.ModelHostInterrupted)
+    assert str(error) == (
+        "the run was interrupted; the generation was cancelled after its last step, while what "
+        "it made was decoded and written, and nothing of it was kept"
+    )
+    assert _events(tmp_path, "pipe.decoded") and not (tmp_path / "v0.mp4").exists()

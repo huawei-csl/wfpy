@@ -1,6 +1,9 @@
 """A stand-in for ``PIL.Image``: it reads the head of a PNG, JPEG, WebP or
 uncompressed little-endian TIFF file, and writes a PNG of one colour (with
-its text chunks) or a fixed small JPEG or WebP, by the extension of the path.
+its text chunks), a fixed small JPEG or WebP, or the head of an animated GIF
+(``save_all``, its frames recorded, and merged where two that follow are
+equal, as Pillow's are), by the extension of the path. A GIF it wrote opens
+with its count of frames (``n_frames``).
 
 An image is of one colour, the first pixel's where the stand-in reads it;
 one a pipeline made has values that spread around it (``spread``), which
@@ -55,6 +58,8 @@ class Image:
         #: How far the values of an image a pipeline made spread from its
         #: colour (``getextrema``): 0 for an image of one colour.
         self.spread = 0
+        #: The frames of a file read back (an animated GIF's).
+        self.n_frames = 1
 
     def __enter__(self) -> Image:
         return self
@@ -111,6 +116,41 @@ class Image:
             data = _JPEG
         elif ext == ".webp":
             data = _WEBP
+        elif ext == ".gif":
+            # An animated GIF of the frames (``save_all``): its header and
+            # logical screen, the count of its frames, then the trailer. As
+            # Pillow's writer, a frame equal to the one before it is not
+            # written, its time added to that one's; each frame's time is
+            # held in hundredths of a second, truncated.
+            others = list(params.get("append_images") or []) if params.get("save_all") else []
+            duration = params.get("duration")
+            kept: list[list[Any]] = []
+            for im in [self, *others]:
+                same = kept and (
+                    (kept[-1][0].colour, kept[-1][0].spread, kept[-1][0].size)
+                    == (im.colour, im.spread, im.size)
+                )
+                if same and duration:
+                    kept[-1][1] += duration
+                elif not same:
+                    kept.append([im, duration or 0])
+            stub.record(
+                "gif.save",
+                path=path,
+                frames=1 + len(others),
+                written=len(kept),
+                sizes=sorted({tuple(im.size) for im in [self, *others]}),
+                duration=duration,
+                centiseconds=[int(ms / 10) for _, ms in kept],
+                loop=params.get("loop"),
+            )
+            data = (
+                b"GIF89a"
+                + struct.pack("<HH", *self.size)
+                + b"\x00\x00\x00"
+                + struct.pack("<H", len(kept))
+                + b";"
+            )
         else:
             raise ValueError(f"unknown file extension: {ext}")
         with builtins.open(path, "wb") as out:
@@ -139,6 +179,11 @@ def open(fp: Any, mode: str = "r") -> Image:
         return Image("RGB", (64, 64), (0, 0, 0))
     if head[:4] == b"II*\x00":
         return _tiff(data)
+    if head.startswith(b"GIF89a"):
+        width, height = struct.unpack("<HH", head[6:10])
+        image = Image("P", (width, height), (0, 0, 0))
+        (image.n_frames,) = struct.unpack("<H", head[13:15])
+        return image
     raise UnidentifiedImageError(f"cannot identify image file {path!r}")
 
 
