@@ -1325,7 +1325,7 @@ def _fire(
         template = gen.prompt_template(spec)
         prompt = gen.render(template, texts, params, append=True, leave_out=avoided)
         empty = gen.empty_prompt_line(instance, template, prompt, names, avoided)
-        if empty:
+        if empty and attempt == 0:  # the same prompt at each attempt: said once
             said.line(empty)
         negative = options.get("negative_prompt")
         negative_text = gen.render(str(negative), texts, params, append=False) if negative else None

@@ -1798,6 +1798,13 @@ class TestAModelThatDrawsIsAnAgent:
         assert picture["prompt"] == ""
         (line,) = [x for x in capsys.readouterr().out.splitlines() if "warning:" in x]
         assert line.startswith("[wfpy][agent] node warning: the prompt is empty: ")
+        # Once for the firing, however many times a validator has it generate.
+        reject = [{"cmd": sys.executable, "args": ["-c", "import sys; sys.exit(1)", "{file}"],
+                   "max_repair_attempts": 2}]
+        (picture,) = _drawn(_painter("{in.Subject}", output_validators=reject),
+                            tmp_path / "again", ["  "])
+        assert picture["attempt"] == 2
+        assert capsys.readouterr().out.count("warning: the prompt is empty") == 1
 
     def test_an_image_input_is_given_by_its_path_and_a_single_one_is_the_reference(
         self, tmp_path

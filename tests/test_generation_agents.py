@@ -1357,6 +1357,23 @@ def test_a_failed_validator_generates_again_with_a_new_seed(
     assert "generating again with a new seed" in capfd.readouterr().out
 
 
+def test_an_empty_prompt_is_said_once_a_firing_whatever_its_attempts(
+    tmp_path: Path, capfd: Any
+) -> None:
+    """A validator that rejects every picture: three generations for one
+    firing (``max_repair_attempts: 2``), the same empty prompt at each, and
+    one warning."""
+    source = _project(tmp_path)
+    validators = [
+        {"cmd": sys.executable, "args": ["-c", _REJECT_ALL, "{file}"], "max_repair_attempts": 2}
+    ]
+    flow = _flow(_illustrator(prompt="{in.Subject}", output_validators=validators), ("  ",))
+    out = _run(flow, tmp_path, source)
+    assert _png_facts(out["Image"][0])["attempt"] == 2  # three generations
+    printed = capfd.readouterr().out
+    assert printed.count("warning: the prompt is empty") == 1, printed
+
+
 def test_an_exhausted_validator_delivers_the_last_file(tmp_path: Path, caplog: Any) -> None:
     source = _project(tmp_path)
     validators = [

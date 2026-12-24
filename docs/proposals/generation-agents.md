@@ -406,7 +406,9 @@ These rules are checked when the class is made:
   model is given the empty prompt, and the firing prints one line,
   `[wfpy][agent] <instance> warning: the prompt is empty: ...`, that says
   what made it empty (`_generation_runtime.empty_prompt_line`, printed by
-  both transports, through `_Said` on `http-media`). A negative prompt does
+  both transports, through `_Said` on `http-media`). It is printed at the
+  firing's first attempt only: a validator's attempts after it send the
+  same prompt. A negative prompt does
   not count, and a video agent's prompt is checked as an image agent's.
 
 An agent fireable without input (`fireable_without_input`) can fire with no
@@ -2234,8 +2236,9 @@ class Sketch: ...
   or the `.safetensors` files at the top of the repository.
   `wfpy models pull` pulls a LoRA by its `[loras.*]` name (with no
   `[models.*]` table of that name) or with `--lora`, into the cache of the
-  host `--host` names, or else of the one host the `[models.*]` tables run
-  on; `wfpy models list` shows the tables, and with `--check` whether each
+  host `--host` names, or else of the one host the diffusers models of the
+  `[models.*]` tables run on (a server's model, `engine = "http"`, runs on
+  none); `wfpy models list` shows the tables, and with `--check` whether each
   file is there: `in the cache` or `not in the cache` for a hub id (with
   the revisions the cache holds when it holds another), and `found` or
   `not found` for a folder or file read where it is, whose file is chosen
@@ -3632,7 +3635,8 @@ option it does not change as the text it was given, or reads integers as
   record count a node's firings once done, so the same firing is
   `fireCount` 1 there.
 - **A prompt that came out empty** adds `i warning: the prompt is empty:`
-  and what made it empty, before the generation, which goes on.
+  and what made it empty, before the firing's first generation, which goes
+  on.
 - **The host's stderr** goes to the logger `wfpy.model_host` at debug level,
   and its last 50 lines, each cut to its start and its end, go into the
   message of any error.

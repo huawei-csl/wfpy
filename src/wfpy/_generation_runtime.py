@@ -1612,7 +1612,7 @@ def invoke_generation(
         template = prompt_template(spec)
         prompt = render(template, texts, params, append=True, leave_out=avoided)
         empty = empty_prompt_line(instance, template, prompt, names, avoided)
-        if empty:
+        if empty and attempt == 0:  # the same prompt at each attempt: said once
             say(empty, flush=True)
         negative = options.get("negative_prompt")
         negative_text = render(str(negative), texts, params, append=False) if negative else None
@@ -2114,6 +2114,15 @@ def _not_cached(
         f"{_home_path(connectors.user_file())}\n"
         f"The host looked: {exc}"
     )
+    if not table.origin and "/" not in table.name:
+        # No table of that name, and no hub id (owner/name): the hub has
+        # nothing to give, and the advice above asks it for the bare name.
+        message += (
+            f"\n'{table.name}' is the name of no [models.*] table the run sees, and is not a "
+            f"hub id (owner/name): write a [models.{table_name}] table whose model names one, "
+            f"in .wfpy/connectors.toml or {_home_path(connectors.user_file())}, or give the "
+            "agent's model= a hub id as owner/name"
+        )
     error = ModelHostError("not-cached", message)
     error.__cause__ = exc
     return error
@@ -2228,8 +2237,14 @@ def lora_host(workspace: str, host: str | None = None) -> connectors.HostTable:
 
     hosts = connectors.load_hosts(workspace)
     if host is None:
+        # A fake model's host is no cache, and a server's model (engine
+        # "http", host "") runs on no host.
         named = sorted(
-            {t.host for t in connectors.load_models(workspace).values() if t.engine != "fake"}
+            {
+                t.host
+                for t in connectors.load_models(workspace).values()
+                if t.engine not in ("fake", "http")
+            }
         )
         if len(named) > 1:
             raise ValueError(

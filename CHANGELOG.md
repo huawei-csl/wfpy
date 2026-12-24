@@ -64,9 +64,13 @@ binary file input change what existing workflows send.
   `transport="local"`). Each names a model a person replaces
   (`image-model`, `image-server`, `video-model`): the name of a
   `[models.*]` table to write. Making, planning or exporting the class
-  loads, downloads and sends nothing, and a first firing without the table
-  fails before any download or request, and says what is missing. The
-  IDE's wizard offers them as it offers the others.
+  loads, downloads and sends nothing. A first firing without the table
+  fails before any download or request. On `local` the run says the model
+  is not in the Hugging Face cache, with the three ways to allow a
+  download, and then that the name is no `[models.*]` table and no hub id
+  (`owner/name`), and what to write. On `http-media` it says the name
+  names no server, and gives the three ways to name one. The IDE's wizard
+  offers them as it offers the others.
 - A workflow instance's run is looked for in the other checkouts of the
   file's repository, and under the roots `WFPY_RUN_ROOTS` names, when it is
   not where its relative path puts it. A file merged from one git worktree
@@ -120,8 +124,9 @@ binary file input change what existing workflows send.
     template that fills to nothing, or text inputs that are all empty or
     blank) is not refused: the model is given the empty prompt, and the run
     prints `[wfpy][agent] <instance> warning: the prompt is empty: ...` with
-    what made it empty, on both transports. `options=` holds the size, the steps, the base seed and the
-    like, in one dictionary checked when the class is made (a number is
+    what made it empty, on both transports, once a firing (a validator that
+    has the firing generate again does not print it again). `options=`
+    holds the size, the steps, the base seed and the like, in one dictionary checked when the class is made (a number is
     finite, a size at most 8192 a side); each output port is a `File` port
     with an image or a video extension, which gets one file per firing. A
     field that would have the model converse or use tools (`skill=`,
@@ -635,14 +640,13 @@ binary file input change what existing workflows send.
     with every other model released.
 
 ### Changed
-- wfpy needs Python 3.11 or newer; 1.4.1 ran on 3.10. The packages of the
-  `local` and `video` extras (diffusers, transformers, accelerate, Pillow,
-  peft, imageio) need 3.11, so on 3.10 the `local` extra installed nothing,
-  and a generation agent on a local model could not run on wfpy's own
-  interpreter. On Python 3.10, stay on wfpy 1.4.1 (`pip install
-  "wfpy<1.5"`), or move to an interpreter of 3.11 or newer. The `tomli`
-  dependency, installed on 3.10 only, is gone, and so are the markers of
-  the Python version on the two extras. CI runs 3.11, 3.12 and 3.13.
+- wfpy 1.5.0 needs Python 3.11 or newer; 1.4.1 ran on 3.10. The
+  libraries of the new `local` and `video` extras (diffusers,
+  transformers, accelerate, Pillow, peft, imageio) need 3.11, and the
+  extras install on wfpy's own interpreter. On Python 3.10, stay on wfpy
+  1.4.1 (`pip install "wfpy<1.5"`), or move to an interpreter of 3.11 or
+  newer. The `tomli` dependency, which
+  wfpy installed on 3.10 only, is gone. CI runs 3.11, 3.12 and 3.13.
 - `run()` called on the main thread runs the plan on a thread of its own
   (`wfpy-run`) and waits for it: a Ctrl-C is a request to stop, never an
   exception raised inside the run. The first stops the run once the

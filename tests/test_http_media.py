@@ -1382,6 +1382,27 @@ def test_an_empty_prompt_is_said_through_the_firing_s_said_and_sent(
     _no_key_in(tmp_path / "out", printed.out, printed.err)
 
 
+def test_an_empty_prompt_is_said_once_a_firing_whatever_its_attempts(
+    tmp_path: Path, stand_ins: Callable[..., StandIn], capfd: Any
+) -> None:
+    """A validator that rejects every picture: three requests for one
+    firing, the same empty prompt in each, and one warning."""
+    stand_in = stand_ins("vllm-omni")
+    source = _project(tmp_path, stand_in)
+    validators = [
+        {
+            "cmd": sys.executable,
+            "args": ["-c", "import sys; sys.exit('rejected')", "{file}"],
+            "max_repair_attempts": 2,
+        }
+    ]
+    drawer = _agent(prompt="{in.Subject}", output_validators=validators)
+    _run(_flow(drawer), tmp_path, source, inputs={"Subject": " "})
+    assert [post["read"]["prompt"] for post in stand_in.posts()] == ["", "", ""]
+    printed = capfd.readouterr().out
+    assert printed.count("warning: the prompt is empty") == 1, printed
+
+
 def _subjects(*values: str) -> Any:
     @task
     class Subjects:

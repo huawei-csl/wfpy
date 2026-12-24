@@ -298,7 +298,8 @@ class Painter:
   separated; with no prompt at all, the text inputs are the prompt.
 - **An empty prompt is not refused.** A template that fills to nothing, or text inputs
   that are all blank, give the model the empty prompt, and the run prints
-  `[wfpy][agent] <instance> warning: the prompt is empty: ...` for that firing.
+  `[wfpy][agent] <instance> warning: the prompt is empty: ...` once for that firing,
+  however many times a validator has it generate again.
 - **Inputs.** A `File` input with an image extension (`.png`, `.jpg`, `.jpeg`, `.webp`)
   is given to the model by its path. A single one is the `reference`, for image to image
   (`strength` on `local`); two or more need a role each in `options["roles"]`

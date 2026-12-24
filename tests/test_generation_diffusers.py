@@ -2317,6 +2317,36 @@ def test_a_download_past_load_timeout_is_stopped_and_leaves_no_whole_model(
     assert Path(out["Image"][0]).is_file()
 
 
+@pytest.mark.parametrize("named", ["a-table", "a-hub-id", "a-bare-name"])
+def test_a_model_not_in_the_cache_that_no_table_names_is_said_so(
+    tmp_path: Path, stub_python: str, named: str
+) -> None:
+    """A name with no ``[models.*]`` table and no owner part is no hub id:
+    the message says so after its usual words, which stay as they are (the
+    IDE reads the model's name out of its first sentence)."""
+    table = '[models.vega]\nmodel = "org/vega"\n' if named == "a-table" else ""
+    model = {"a-table": "vega", "a-hub-id": "org/vega", "a-bare-name": "image-model"}[named]
+    source = _project(tmp_path, stub_python, table)
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator(model)), tmp_path, source)
+    message = str(err.value)
+    assert err.value.code == "not-cached"
+    shown = {"a-table": "vega' (org/vega)", "a-hub-id": "org/vega' (org/vega)"}.get(
+        named, "image-model' (image-model)"
+    )
+    assert message.startswith(
+        f"i: model '{shown} is not in the Hugging Face cache of host 'default', "
+        "and this run may not download it.\n  Download it once:"
+    )
+    said = "is the name of no [models.*] table the run sees, and is not a hub id (owner/name)"
+    if named != "a-bare-name":
+        assert said not in message
+        return
+    last = message.splitlines()[-1]
+    assert last.startswith(f"'image-model' {said}: write a [models.image-model] table")
+    assert last.endswith("or give the agent's model= a hub id as owner/name")
+
+
 def test_a_cache_without_a_file_listing_is_checked_by_its_weights(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -4367,6 +4397,34 @@ def test_models_pull_fetches_a_lora_and_list_shows_it(
     # Pulled again: in the cache already.
     assert _cli(monkeypatch, "models", "pull", "--lora", "style") == 0
     assert "style: in the cache already" in capsys.readouterr().out
+    assert len(_events(tmp_path, "download.files")) == 1
+
+
+def test_a_server_s_model_is_no_host_of_a_lora(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A server's model (engine "http") runs on no host: beside one diffusers
+    model it does not make a LoRA's host a choice, for `models list --check`
+    and for `models pull --lora` alike. Its key's variable is not set, and
+    nothing is sent to it."""
+    _publish_lora(tmp_path, "org/style")
+    monkeypatch.delenv("WFPY_TEST_UNSET_KEY", raising=False)
+    server = (
+        '[models.server]\nengine = "http"\nmodel = "served"\n'
+        'endpoint = "http://127.0.0.1:9/v1"\napi_key_env = "WFPY_TEST_UNSET_KEY"\n'
+    )
+    tables = _folder_model(tmp_path) + server + '[loras.style]\nmodel = "org/style"\n'
+    source = _project(tmp_path, stub_python, tables)
+    monkeypatch.chdir(Path(source).parent)
+    assert gen.lora_host(".").name == "default"
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+    (row,) = json.loads(capsys.readouterr().out)["loras"]
+    assert (row["state"], row["reason"]) == ("not-cached", ""), row
+    assert _cli(monkeypatch, "models", "pull", "--lora", "style") == 0
+    assert "into the Hugging Face cache of host 'default'" in capsys.readouterr().out
     assert len(_events(tmp_path, "download.files")) == 1
 
 
