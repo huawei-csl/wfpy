@@ -58,6 +58,16 @@ SETTINGS: dict[str, dict[str, Any]] = {
     "plotter": {"stateful": False, "tools": "native", "ask_user": False, "validators": 1},
 }
 
+# The generation agents among them: a model that draws, not a conversation.
+# Each names a model a person replaces, one that names no table of the run
+# and nothing on disk or on the hub, so that nothing is loaded, downloaded
+# or sent when the class is made, planned or exported.
+GENERATION: dict[str, dict[str, Any]] = {
+    "image_generator": {"transport": "local", "model": "image-model", "ext": ".png"},
+    "image_editor": {"transport": "http-media", "model": "image-server", "ext": ".png"},
+    "video_generator": {"transport": "local", "model": "video-model", "ext": ".mp4"},
+}
+
 
 @pytest.fixture(autouse=True)
 def _no_user_templates(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -79,7 +89,88 @@ def _load(stem: str) -> type:
 
 
 def test_wfpy_ships_the_set() -> None:
-    assert SHIPPED == sorted(SETTINGS)
+    assert SHIPPED == sorted({**SETTINGS, **GENERATION})
+
+
+@pytest.mark.parametrize("stem", sorted(GENERATION))
+def test_each_generation_template_is_taken_as_written_and_starts_nothing(
+    stem: str, tmp_path: Path
+) -> None:
+    from wfpy._generation_runtime import output_medium
+    from wfpy._model_host_client import REGISTRY
+    from wfpy.graph import export_graph_json
+    from wfpy.runner import _build_workflow_graph, build_plan
+
+    started: list[Any] = []
+    REGISTRY.on_start.append(started.append)
+    try:
+        cls = _load(stem)  # the decorator takes the class as the file writes it
+        meta = cls._wfpy_meta  # type: ignore[attr-defined]
+        spec, expected = meta.agent_spec, GENERATION[stem]
+        assert (spec.transport, spec.model) == (expected["transport"], expected["model"])
+        assert spec.stateful is False and spec.mock_outputs is None
+        (out,) = meta.output_ports.values()
+        assert out.port_type is wfpy.File and out.ext == expected["ext"]
+        medium = "video" if stem.startswith("video") else "image"
+        assert output_medium(meta.output_ports) == medium
+        assert "{in." in spec.prompt
+
+        @workflow(outputs={"Y": wfpy.File})
+        def one_node() -> None:
+            node = cls()
+            for port in meta.input_ports:
+                connect(port.lower(), getattr(node, port))
+            connect(getattr(node, next(iter(meta.output_ports))), "Y")
+
+        wf = one_node._wfpy_workflow
+        graph = _build_workflow_graph(wf)
+        assert export_graph_json(graph) and build_plan(graph, wf)
+    finally:
+        REGISTRY.on_start.remove(started.append)
+    assert started == []  # no model host for a class made, planned or exported
+
+
+@pytest.mark.parametrize("stem", ["image_generator", "image_editor"])
+def test_an_image_template_draws_on_the_fake_engine(stem: str, tmp_path: Path) -> None:
+    """The template's own class, its model the fake engine's and on the
+    local transport: the prompt it fills and the picture it gives. (The
+    video template's .mp4 is not one the fake engine writes.)"""
+    text = (TEMPLATES_DIR / "agent" / f"{stem}.py").read_text(encoding="utf-8")
+    text = text.replace('transport="http-media"', 'transport="local"')
+    text = text.replace(f'model="{GENERATION[stem]["model"]}"', 'model="fake"')
+    text = text.replace('"size": "1024x1024"', '"size": "64x64"')
+    path = tmp_path / f"{stem}.py"
+    path.write_text(text, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(f"fake_{stem}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    (cls,) = [v for v in vars(module).values() if isinstance(v, type) and hasattr(v, "_wfpy_meta")]
+    inputs = list(cls._wfpy_meta.input_ports)
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(_png())
+
+    @workflow(inputs={name: (wfpy.File if name == "Photo" else str) for name in inputs},
+              outputs={"Y": wfpy.File})
+    def one_node() -> None:
+        node = cls()
+        for name in inputs:
+            connect(name, getattr(node, name))
+        connect(node.Image, "Y")
+
+    values = {name: (str(photo) if name == "Photo" else "a lighthouse") for name in inputs}
+    (picture,) = run(one_node, values, out_dir=tmp_path / "out", run_id=stem)["Y"]
+    assert Path(picture).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    data, at, facts = Path(picture).read_bytes(), 8, {}
+    while at < len(data):  # the fake engine's request, in its text chunk
+        (size,) = struct.unpack(">I", data[at : at + 4])
+        body = data[at + 8 : at + 8 + size]
+        if data[at + 4 : at + 8] == b"tEXt" and body.startswith(b"parameters\x00"):
+            facts = json.loads(body[len(b"parameters\x00") :].decode("latin-1"))
+        at += 12 + size
+    prompt = facts["prompt"]
+    assert prompt == ("a lighthouse, soft light, fine detail" if stem == "image_generator"
+                      else "a lighthouse")
 
 
 @pytest.mark.parametrize("stem", sorted(SETTINGS))
@@ -458,6 +549,13 @@ def test_the_sidecar_offers_the_templates_as_choices(tmp_path: Path) -> None:
     }
     plot = next(c for c in choices if c["label"] == "Plotter")
     assert plot["args"] == {"template": "plotter"} and plot["typeName"] == "Plotter"
+    # The generation agents are offered as the conversing ones are.
+    offered = {c["args"].get("template"): c["typeName"] for c in choices}
+    assert {stem: offered.get(stem) for stem in GENERATION} == {
+        "image_generator": "ImageGenerator",
+        "image_editor": "ImageEditor",
+        "video_generator": "VideoGenerator",
+    }
     # A template with a problem is listed, and not offered.
     assert any(t["id"] == "odd" and t["problem"] for t in answer.diagnostic["templates"])
     assert all(c["label"] != "odd" for c in choices)

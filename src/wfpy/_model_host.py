@@ -6,9 +6,11 @@ not imported by wfpy and imports nothing of wfpy: the interpreter that runs it
 is usually another environment, one with the PyTorch build for the machine's
 GPU, in which wfpy is not installed. Running the file of the wfpy that starts
 it keeps both ends of the protocol at one version. It holds itself to the
-standard library and to the syntax of Python 3.10, wfpy's oldest: the fake
-engine runs on wfpy's own interpreter. An engine imports what it needs (torch,
-diffusers) when it is first used.
+standard library and to the syntax of Python 3.10. wfpy itself needs 3.11,
+and the fake engine runs on wfpy's own interpreter, but a table can name an
+older interpreter for a host, which is then told what is missing
+(`_missing_message`) instead of failing to parse this file. An engine imports
+what it needs (torch, diffusers) when it is first used.
 
 The protocol is one JSON object per line: requests on stdin, replies and
 events on stdout. Every request has an ``id`` (an integer or a string) and
@@ -2023,9 +2025,9 @@ def _missing_message(host: Host, missing: list[str]) -> str:
     where = f"[hosts.{host.name}] python ="
     if sys.version_info < (3, 11):
         return (
-            f"{head} diffusers needs Python 3.11 or newer, so wfpy[local] installs nothing on "
-            f"{version}: name an interpreter of Python 3.11 or newer with diffusers and the "
-            f"PyTorch build for this GPU in {where}"
+            f"{head} diffusers, and wfpy with its local extra, need Python 3.11 or newer: name "
+            f"an interpreter of Python 3.11 or newer with diffusers and the PyTorch build for "
+            f"this GPU in {where}"
         )
     return (
         f"{head} Name an interpreter with diffusers and the PyTorch build for this GPU in "

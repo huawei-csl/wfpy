@@ -1950,10 +1950,7 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
         "Pillow, which are not installed for this interpreter"
     ) in message
     assert "[hosts.default] python =" in message
-    if sys.version_info < (3, 11):
-        assert "wfpy[local] installs nothing on 3.10" in message
-    else:
-        assert "then wfpy[local]" in message
+    assert "then wfpy[local]" in message
 
 
 @pytest.mark.parametrize(

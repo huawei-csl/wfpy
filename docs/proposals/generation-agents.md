@@ -1,9 +1,13 @@
 # Proposal: generation models as agents
 
-**Status:** accepted. Pull request 1 (the common surface and the local
-transport on the fake engine) is built; the others are not. A prototype of the
-local transport ran inside the wfpy process and was measured on 2026-12-18.
-Its findings are quoted where they decide something.
+**Status:** built, in wfpy 1.5.0 (2026-12-24): the common surface, the local
+transport with its fake and diffusers engines for images and video, LoRAs,
+the model host's residency, and `http-media` for images. Remote video jobs
+(pull request 6, the `/v1/videos` dialect) are not in 1.5.0: `http-media`
+makes images only. The sections below were written as the plan and kept as
+the description of what was built. A prototype of the local transport ran
+inside the wfpy process and was measured on 2026-12-18. Its findings are
+quoted where they decide something.
 **Affects:** wfpy (the `@agent` decorator, the agent step, two new transports,
 a model host program, `connectors.toml`, a `wfpy models` command, the graph
 export, the rewrite engine, the sidecar, two extras); dialogram and wfpy-ide (a
@@ -397,6 +401,13 @@ These rules are checked when the class is made:
   agent with no template and no text input outside the negative prompt
   would give the model no prompt at any firing, and is refused; a negative
   prompt is not a prompt.
+- A prompt that comes out empty at a firing (a template that fills to
+  nothing, or text inputs that are all empty or blank) is not refused: the
+  model is given the empty prompt, and the firing prints one line,
+  `[wfpy][agent] <instance> warning: the prompt is empty: ...`, that says
+  what made it empty (`_generation_runtime.empty_prompt_line`, printed by
+  both transports, through `_Said` on `http-media`). A negative prompt does
+  not count, and a video agent's prompt is checked as an image agent's.
 
 An agent fireable without input (`fireable_without_input`) can fire with no
 token on a text input. Each placeholder of that input is then the empty
@@ -752,7 +763,8 @@ read, put the model in a host rather than in the wfpy process:
    - diffusers 0.43.0, transformers 5.27.1 and torch 2.16.0 each require
      Python 3.11 or newer (https://pypi.org/pypi/diffusers/json and the
      others, read 2026-12-18). diffusers 0.41.0 was the last release to accept
-     Python 3.10. wfpy supports 3.10.
+     Python 3.10. wfpy supported 3.10 until 1.5.0, which needs 3.11 for
+     this reason.
    - The PyTorch build depends on the GPU. "PyTorch 2.14 is the last release
      with a prebuilt wheel" for Maxwell, Pascal and Volta GPUs
      (https://dev-discuss.pytorch.org/t/notice-cuda-12-6-wheels-will-no-longer-be-published-from-pytorch-2-15-drops-maxwell-pascal-volta/3432,
@@ -782,7 +794,8 @@ and not as `python -m wfpy.model_host`, for two reasons:
 
 `-I` keeps the working directory, the user's site directory and the `PYTHON*`
 variables out of the host's imports. The file is limited to Python 3.10
-syntax, since the `fake` engine runs on wfpy's own interpreter.
+syntax: wfpy needs 3.11 from 1.5.0, but a table can name an older
+interpreter for a host, which must parse the file to say what it lacks.
 
 **Which interpreter runs a host** is chosen in this order:
 
@@ -797,10 +810,9 @@ with the interpreter's path:
 ```
 host 'default' (/usr/bin/python3.10, Python 3.10): the diffusers engine needs
 torch, diffusers, transformers, accelerate, safetensors, Pillow, which are not
-installed for this interpreter. diffusers needs Python 3.11 or newer, so
-wfpy[local] installs nothing on 3.10: name an interpreter of Python 3.11 or
-newer with diffusers and the PyTorch build for this GPU in [hosts.default]
-python =
+installed for this interpreter. diffusers, and wfpy with its local extra,
+need Python 3.11 or newer: name an interpreter of Python 3.11 or newer with
+diffusers and the PyTorch build for this GPU in [hosts.default] python =
 ```
 
 On Python 3.11 and newer, the message ends instead with the two ways out:
@@ -922,6 +934,12 @@ Each code comes with a message written for the person who reads the run's log:
 | `blank-output` | a generation made an output of one colour, every pixel the same value (for a video, every frame of one colour): its numbers were likely not finite at the model's dtype, or a `sampler` or `extra` argument does not suit the model. Nothing is written, and the model is kept (see Engines) |
 | `released` | a generation's model was released while it waited for it (by the error of the generation before it), or between its load and its request (by the error, or for another model's room once the 30 s it was kept for the firing had passed): wfpy loads the model again and sends the generation again (see Engines) |
 | `failed` | any other exception: its type and message; the traceback goes to stderr. After a pipeline's, the model is released (see Engines) |
+
+A run that ends with such an error keeps its code in the run record:
+`run.wf-run.json`'s `error` has `code` beside `message` (`"code":
+"not-cached"`), and `error.cause` has it where a stop waited for the firing
+that failed. An error that is not the host's (a host that died, a timeout,
+a fault of an `http-media` server) has no `code`.
 
 A message the host cannot read gets `bad-request`, and the host goes on: one
 that is not JSON or not an object, an `id` or a cancel's `target` that is
@@ -2340,36 +2358,44 @@ the one before. VegaRT's first call took 1,103 ms, with its load of
 
 ### Installing
 
-**There are two extras.** Neither pins PyTorch, because the right build depends
-on the GPU:
+**There are two extras.** Neither names PyTorch, because the right build
+depends on the GPU. Two packages of `local` require it all the same:
+accelerate 1.16 `torch>=2.6.0` and peft 0.22 `torch>=1.13.0` (read from their
+metadata at wfpy's lower bounds; a later release may ask for more). So pip
+installs PyPI's build where no PyTorch 2.6 or newer is installed (on Linux
+x86-64 a CUDA build of several GB), and replaces an older one, a build from
+pytorch.org included: a person who wants another build installs it before
+the extra.
 
 | Install | Package | Version | Used for |
 | --- | --- | --- | --- |
-| `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the diffusers engine of a host on wfpy's own interpreter |
-| `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
-| `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
-| `wfpy[local]` | `safetensors` | `>=0.8`, on Python 3.11 and newer | reading the weights |
-| `wfpy[local]` | `Pillow` | `>=13.0`, on Python 3.11 and newer | reading reference images, writing PNG and GIF |
-| `wfpy[local]` | `sentencepiece` | `>=0.2.3`, on Python 3.11 and newer | reading a tokenizer that is one SentencePiece file with no `tokenizer.json` (CogVideoX's T5); added in pull request 5 |
-| `wfpy[local]` | `protobuf` | `>=7.37`, on Python 3.11 and newer | the same tokenizers, which transformers reads through it; added in pull request 5 |
-| `wfpy[video]` | `imageio` | `>=2.39`, on Python 3.11 and newer | writing MP4 (`diffusers.utils.export_to_video`) |
-| `wfpy[video]` | `imageio-ffmpeg` | `>=0.8.2`, on Python 3.11 and newer | the ffmpeg that `imageio` runs |
+| `wfpy[local]` | `diffusers` | `>=0.43` | the diffusers engine of a host on wfpy's own interpreter |
+| `wfpy[local]` | `transformers` | `>=5.27` | the models' text encoders |
+| `wfpy[local]` | `accelerate` | `>=1.16` | loading the weights |
+| `wfpy[local]` | `safetensors` | `>=0.8` | reading the weights |
+| `wfpy[local]` | `Pillow` | `>=13.0` | reading reference images, writing PNG and GIF |
+| `wfpy[local]` | `sentencepiece` | `>=0.2.3` | reading a tokenizer that is one SentencePiece file with no `tokenizer.json` (CogVideoX's T5); added in pull request 5 |
+| `wfpy[local]` | `protobuf` | `>=7.37` | the same tokenizers, which transformers reads through it; added in pull request 5 |
+| `wfpy[video]` | `imageio` | `>=2.39` | writing MP4 (`diffusers.utils.export_to_video`) |
+| `wfpy[video]` | `imageio-ffmpeg` | `>=0.8.2` | the ffmpeg that `imageio` runs |
 
 - **The bounds are the versions the build is tested with.** A lower bound is
   lowered only after a test run at that version.
-- **Each requirement carries the marker `python_version >= '3.11'`.** This
-  means `pip install "wfpy[local]"` succeeds on Python 3.10 and installs
-  nothing more; the host then says what is missing (above).
+- **No requirement carries a marker of the Python version.** Until the
+  release, each carried `python_version >= '3.11'`, so that
+  `pip install "wfpy[local]"` succeeded on Python 3.10 and installed nothing
+  more. wfpy 1.5.0 needs Python 3.11, as the extra's packages do, and the
+  markers went with 3.10.
 - **The README's Dependencies table gains the rows above** (those of `local`
   in pull request 2, those of `video` in pull request 5).
-  `tests/test_dependency_docs.py` reads the bound before the marker, so the
-  rows match `pyproject.toml`. The table is followed by: "The `local` extra
-  does not install PyTorch: install the build for your GPU from
-  https://pytorch.org first; on a Volta or older NVIDIA GPU that is
-  `torch==2.14.1` from the CUDA 12.6 index." It also says what a user on
-  Python 3.10 does: make an environment of Python 3.11 or newer with PyTorch
-  and the five packages, without wfpy, and name its interpreter in
-  `[hosts.<name>] python`.
+  `tests/test_dependency_docs.py` reads the bound of each requirement, so
+  the rows match `pyproject.toml`. The table is followed by: "Install the PyTorch
+  build for your GPU from https://pytorch.org first; on a Volta or older
+  NVIDIA GPU that is `torch==2.14.1` from the CUDA 12.6 index", and why
+  first: the extra's accelerate and peft require PyTorch, so pip brings
+  PyPI's build when none that will do is installed. It also says that a host can
+  run on an environment of its own, of Python 3.11 or newer, with PyTorch
+  and the packages, without wfpy, named in `[hosts.<name>] python`.
 
 A host on another interpreter does not need wfpy installed. Its environment
 needs PyTorch, then `diffusers transformers accelerate safetensors Pillow
@@ -3594,18 +3620,26 @@ option it does not change as the text it was given, or reads integers as
 - **The finish line** gives each port's size, frames and seed, and the times;
   for `http-media` it gives the requests of the firing (`2578 ms, 1
   request(s)`) and, on a line after it, the usage as the server gave it.
-  A firing that fails says how many requests it sent (`FAILED on fire #1
-  after 3 API request(s)`); a request tried again says so before its wait.
-  A generation the run's stop cancelled (the first Ctrl-C) is not a
-  failure, and says so: `p stopped on fire #1 by the run's stop (Ctrl-C):`
-  and how it ended.
+  A firing that fails says how many requests reached the server (`FAILED
+  on fire #0 after 3 API request(s)`; one that could not connect is not
+  counted); a request tried again says so before its wait. On `local` it
+  sends no request, and says only `FAILED on fire #0:` and the error. A
+  generation the run's stop cancelled (the first Ctrl-C) is not a
+  failure, and says so: `p stopped on fire #0 by the run's stop (Ctrl-C):`
+  and how it ended. The number is the firing's own, the one in its files'
+  names (`p__Image__0__a0.png`) and in a conversing agent's line: the
+  firings of the node before it, counted from 0. The journal and the run
+  record count a node's firings once done, so the same firing is
+  `fireCount` 1 there.
+- **A prompt that came out empty** adds `i warning: the prompt is empty:`
+  and what made it empty, before the generation, which goes on.
 - **The host's stderr** goes to the logger `wfpy.model_host` at debug level,
   and its last 50 lines, each cut to its start and its end, go into the
   message of any error.
 
 ### Shipped skills
 
-`wfpy-agent-nodes` (`src/wfpy/skills/wfpy-agent-nodes/SKILL.md`) gains a
+`wfpy-agent-nodes` (`src/wfpy/skills/wfpy-agent-nodes/SKILL.md`) has a
 section on generation agents. Each sentence in it is held by a small workflow
 in `tests/test_shipped_skill_claims.py`, on the fake engine:
 
@@ -3619,17 +3653,18 @@ in `tests/test_shipped_skill_claims.py`, on the fake engine:
 
 ### Examples
 
-The new tutorial example uses the fake engine (`model="fake:watercolor"`), so
-it stays offline, with no credentials and no extra, as `tests/test_examples.py`
-requires. Its docstring's `Run it::` block names the real model to use on a
-machine with a GPU, after `wfpy models pull`.
+The tutorial example, `examples/18_generation_agents.py`, uses the fake
+engine (`model="fake"`), so it stays offline, with no credentials and no
+extra, as `tests/test_examples.py` requires. Its docstring says how to run
+the same agents on a local model, after `wfpy models pull`, and on a hosted
+API.
 
 The fake engine writes the same bytes for the same request, so the
 `EXPECTATIONS` table could compare a hash of the file. A new compare mode,
 `png`, instead checks the signature, the width and the height. That mode does
 not break if the fake engine's chunk changes.
 
-**The example's number is settled in pull request 7.** Main has examples 01 to
+**The example is number 18, as recommended here.** Main has examples 01 to
 17. The 2.0 branch (timed tokens) adds 18 to 21.
 
 - **We recommend 18 on main.** The 2.0 branch then renumbers its four examples
@@ -3649,9 +3684,9 @@ CI unless the row says otherwise.
 | 2 | The diffusers image engine (text to image, image to image, inpainting), with its dtype, offloads, VAE tiling, threads and memory budget; the download rule, a download in a process of the host's and its bound; `wfpy models list|pull`; `--allow-model-download`; the `local` extra and its README rows; the safety checks; `tests/manual/check_real_model.py` | every error message, through the fake engine's `fail` key; `engine-missing` from a host on an interpreter without diffusers; the download permission passed through each of its three routes; the engine's own logic against stub pipelines (`tests/model_host_stubs`: a small `diffusers`, `torch` and hub on the host's path, which the script's `--drift` holds to the real libraries); a Ctrl-C, a limit, a killed host and a killed wfpy during a download, and a plain run's Ctrl-C, whose host ends the download before it exits; a pipeline that raised released, and the memory given back; a refusal before the first step that keeps the model, and a generation whose model another's error released, loaded again; each model's memory figures; a reference's orientation, depth and the modes refused; a size that is not a multiple of the pipeline's factor, and a strength that leaves no step; a download its host stopped when the host died; which file may allow a download; what `list --check` says and its status; `test_dependency_docs.py` | the export |
 | 3 | The export and rewrite of `options`, rewrite's normalization at any depth, the check of every edit of an `@agent` class, the `agent` annotation of the static documents, and the sidecar's `agentTransports` | the round trip with nested booleans and `null`; the three documents on the forms the examples never use, and the classes they say `unread`; each edit of a table of class forms against a real import of the edited file; the sidecar feature's content, each field and bound held by a run on the fake engine; `test_static_plan.py` | the `agentTransports` entry of `http-media`, and video's `status` |
 | 3b | LoRA adapters on a generation agent (see LoRAs): `options["loras"]`, the `[loras.*]` tables, the engine's load, set and turn-off, `lora-mismatch`, a LoRA's download and `wfpy models pull --lora`, `lcm` on a discrete scheduler, `peft` in the `local` extra | the stand-ins' LoRA loader (`diffusers.loaders`, held by the drift check), with a UNet that `from_pipe` shares: one load for two agents and for two forms; the adapters of each call; a cancel and a refusal leaving the next call without them; a LoRA of other sides (with the sizes), one of no key, one of no layer of the model, and one the model takes in part (refused with the counts, the adapter deleted, the next call plain); one file under two names refused, and shared by two agents; a first LoRA loaded and a second refused; the load's own time and the order of the lines; the adapter in the model's weights; a release forgetting the adapters; a host without `peft`; the budget; a folder of several files; the download refused and allowed, ended by a cancel, a killed host, a stopped host and a close, `pull` and `list --check`; the table's keys and the download rule; the option's schema and the decorator's refusals; an edit with a bad `loras`; `lcm` refused on a scheduler that lists no Euler | nothing |
-| 4 | `http-media` for images: the five dialects, generations and edits, the `[models.*]` tables of `engine = "http"` and the provider's default, the key, `b64_json` and `url` replies with the format check, retries and the codes not retried, a cancel that closes the connection, the usage; its `agentTransports` entry and the merge's refusals; `wfpy models list --check` and `pull` of a server's table | `tests/test_http_media.py`: a loopback `http.server` stand-in per dialect, read as its server's documentation and source were, and every failure path counted by the requests the stand-in received (each code tried again and each not, a read timeout, a connect error, `Retry-After`, a wrong format, a URL on the same and on another origin, a redirect, a reply too large); the key in no file of a run and no line; a Ctrl-C on a worker and in a `loop()`; a resume and a replay that ask for no journalled picture. Needs `httpx`: skipped without it, runs in CI's `test-agent` job (3.10) | video |
+| 4 | `http-media` for images: the five dialects, generations and edits, the `[models.*]` tables of `engine = "http"` and the provider's default, the key, `b64_json` and `url` replies with the format check, retries and the codes not retried, a cancel that closes the connection, the usage; its `agentTransports` entry and the merge's refusals; `wfpy models list --check` and `pull` of a server's table | `tests/test_http_media.py`: a loopback `http.server` stand-in per dialect, read as its server's documentation and source were, and every failure path counted by the requests the stand-in received (each code tried again and each not, a read timeout, a connect error, `Retry-After`, a wrong format, a URL on the same and on another origin, a redirect, a reply too large); the key in no file of a run and no line; a Ctrl-C on a worker and in a `loop()`; a resume and a replay that ask for no journalled picture. Needs `httpx`: skipped without it, runs in CI's `test-agent` job (3.11, 3.10 before 1.5.0) and `test-agent-newer` (3.12, 3.13) | video |
 | 5 | Local video: the video branch of the diffusers engine (the class `model_index.json` names, one call for each output port, the VAE tiled unless the agent's `vae_tiling` is false, the frame count said), MP4 and GIF writing, the `video` extra, `sentencepiece` and `protobuf` in the `local` extra with the check of a SentencePiece tokenizer before a load (the offloads and the VAE's tiling act from pull request 2); the size check's factor (`_size_factor`) read from a video pipeline, which names it `vae_scale_factor_spatial` and its processor `video_processor`, and whose transformer can give `patch_size` as a tuple (Wan's is (1, 2, 2)): read against diffusers 0.43.0, the factor that pull request 2 computes would come out 1 for Wan and 2 for HunyuanVideo (whose `patch_size` is the int 2), where both need 16 (the spatial factor of 8 times the spatial patch of 2) | the signature mapping, against stub pipelines; `unsupported-pipeline`; the early `engine-missing` for imageio-ffmpeg | remote video |
-| 6 (droppable) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
+| 6 (droppable; not in 1.5.0) | Remote video jobs, the `/v1/videos` dialect: submit, poll, cancel, `media_job` in the actor state | a loopback stub with queued, in progress, completed and failed; a timeout sends `DELETE`; a resume polls the same job; an expired job is submitted again with the warning. Needs `httpx` | nothing |
 | 7 | The example, the skill section and its tests, the README section, the CHANGELOG, the version 1.5.0 | `test_examples.py` with the `png` mode; `test_shipped_skill_claims.py`; `test_version.py` | nothing |
 
 The example and the skill come last because their text describes the whole
@@ -3743,7 +3778,8 @@ untiled, with `offload = "model"`, a frame count it changes, a cancel, and
 
 1. **The four items once marked "to decide"** are built to the
    recommendations (`options` as a dictionary, the name `http-media`, remote
-   video last and droppable) or left to pull request 7 (the example's number).
+   video last and droppable) or left to pull request 7 (the example's number,
+   18).
    The maintainer may change any of them before the release; each lives in one
    place in the code.
 2. **The download of CogVideoX-2b (13.8 GB)** for the video check. Decided

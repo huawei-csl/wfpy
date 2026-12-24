@@ -1013,6 +1013,40 @@ def render(
     return ", ".join(part for part in parts if part)
 
 
+def empty_prompt_line(
+    instance: str, template: str, prompt: str, names: list[str], leave_out: set[str]
+) -> str | None:
+    """The warning a firing prints when its prompt came out empty or blank,
+    or None. The firing goes on: the model is given the empty prompt, as
+    the template and the tokens say. Both transports print it, each its own
+    way (``_http_media_runtime`` through its ``_Said``). The negative prompt
+    is not the prompt: a firing with only a negative prompt is warned too.
+    ``names`` are the agent's text inputs, ``leave_out`` those the negative
+    prompt names."""
+    if prompt.strip():
+        return None
+    if template.strip():
+        # A template that names no input is followed by the text inputs.
+        named = inputs_named(template, names) or set(names) - leave_out
+        used = [name for name in names if name in named]
+        how = f"its template {template!r} filled to nothing"
+        if used:
+            how += f" ({_were_empty(used)})"
+    else:
+        used = [name for name in names if name not in leave_out]
+        how = f"it has no template, and {_were_empty(used)}"
+    return (
+        f"[wfpy][agent] {instance} warning: the prompt is empty: {how}; the model is "
+        "given no prompt, and the firing goes on"
+    )
+
+
+def _were_empty(names: list[str]) -> str:
+    if len(names) == 1:
+        return f"its text input {names[0]} was empty"
+    return f"its text inputs {', '.join(names)} were empty"
+
+
 def _text_values(
     payload: dict[str, Any], ports: list[str], input_ports: dict[str, Any]
 ) -> dict[str, str]:
@@ -1575,7 +1609,11 @@ def invoke_generation(
         texts = _text_values(payload, names, input_ports)
         params = payload.get("parameters") or {}
         avoided = negative_inputs(options, names)
-        prompt = render(prompt_template(spec), texts, params, append=True, leave_out=avoided)
+        template = prompt_template(spec)
+        prompt = render(template, texts, params, append=True, leave_out=avoided)
+        empty = empty_prompt_line(instance, template, prompt, names, avoided)
+        if empty:
+            say(empty, flush=True)
         negative = options.get("negative_prompt")
         negative_text = render(str(negative), texts, params, append=False) if negative else None
         images = _image_paths(payload, image_roles(input_ports, options))

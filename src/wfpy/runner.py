@@ -2253,6 +2253,9 @@ def _step_agent(
                 f"[wfpy][agent] {actor.name} stopped on fire #{actor.fire_count} "
                 f"by the run's stop (Ctrl-C): {agent_error}"
             )
+        elif transport_mode == "local":
+            # A model on this machine: the firing sends no API request.
+            say(f"[wfpy][agent] {actor.name} FAILED on fire #{actor.fire_count}: {agent_error}")
         else:
             say(
                 f"[wfpy][agent] {actor.name} FAILED on fire #{actor.fire_count} "
@@ -3632,6 +3635,9 @@ def run(
         error_info: dict[str, Any] = {
             "message": error_message,
         }
+        if isinstance(exc, _model_host_client.ModelHostError):
+            # A generation agent's model host said why (`not-cached`, ...).
+            error_info["code"] = exc.code
         # Where it failed: the failing firing's own instance path, under every
         # nested workflow it is in (an IDE goes there from the root). Without
         # one -- a failure outside any firing -- the last actor seen active.
@@ -3649,6 +3655,8 @@ def run(
                 "type": type(cause).__name__,
                 "message": str(cause).strip() or type(cause).__name__,
             }
+            if isinstance(cause, _model_host_client.ModelHostError):
+                error_info["cause"]["code"] = cause.code
             cause_path = failed_instance_path(cause)
             if cause_path:
                 error_info["cause"]["entityInstancePath"] = cause_path

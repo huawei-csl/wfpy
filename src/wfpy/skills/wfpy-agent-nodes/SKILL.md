@@ -1,6 +1,6 @@
 ---
 name: wfpy-agent-nodes
-description: "Put an LLM in a wfpy graph as an @agent - transport and connector, the model name, loading an Agent Skill into it, mapping that skill's declared inputs and outputs onto ports, and never trusting what it returns. Use when adding an agent node, wiring a skill into one, building an agentic loop, saying how many times an agent with no input fires, deciding whether an agent keeps its conversation, or debugging an agent that returned nothing. Triggers: @agent, acp, connector, mock_outputs, agent skill, WF_SKILLS_ROOT, agentic loop, model, transport, fireable_without_input, agent with no input, agent returned nothing, stateful, conversation, context_budget."
+description: "Put an LLM, or an image or video model, in a wfpy graph as an @agent - transport and connector, the model name, loading an Agent Skill into it, mapping that skill's declared inputs and outputs onto ports, and never trusting what it returns. Use when adding an agent node, wiring a skill into one, building an agentic loop, saying how many times an agent with no input fires, deciding whether an agent keeps its conversation, or debugging an agent that returned nothing. Triggers: @agent, acp, connector, mock_outputs, agent skill, WF_SKILLS_ROOT, agentic loop, model, transport, fireable_without_input, agent with no input, agent returned nothing, stateful, conversation, context_budget, generation agent, image model, video model, transport local, http-media, model host, models table, residency, prompt template, roles."
 ---
 
 # Putting an agent in the graph
@@ -272,6 +272,65 @@ logging.getLogger("wfpy").setLevel(logging.INFO)
 That also surfaces `Session model set to <x>`. For large code payloads, prefer returning the
 few values to change (module-level constants, say) and applying them in a deterministic
 task, rather than a whole file through the envelope.
+
+## A model that draws is an agent
+
+An image or video model is an `@agent` whose transport runs it. `transport="local"` loads
+the model in a model host, a process that wfpy starts at the first firing that needs it and
+ends when the last run of the process ends, so that the next firing finds the model
+loaded; `transport="http-media"` asks an image server or a hosted API, for images only. The agent is an actor with ports like any other, and it does not converse:
+
+```python
+@agent(prompt="a poster of {in.Subject}", transport="local", model="vega",
+       options={"seed": 7, "size": "768x768", "negative_prompt": "{in.Avoid}"})
+class Painter:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Avoid = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+```
+
+- **The prompt is a template.** `{in.Port}` is the text of an input, `{in}` that of the
+  only text input, `{param.name}` a parameter. A placeholder that names no text input, and
+  `{out.Port}`, are refused when the class is made. A template that names an input must,
+  with the negative prompt (`options["negative_prompt"]`, a template too), name every
+  text input. A template that names none is followed by the text inputs, comma
+  separated; with no prompt at all, the text inputs are the prompt.
+- **An empty prompt is not refused.** A template that fills to nothing, or text inputs
+  that are all blank, give the model the empty prompt, and the run prints
+  `[wfpy][agent] <instance> warning: the prompt is empty: ...` for that firing.
+- **Inputs.** A `File` input with an image extension (`.png`, `.jpg`, `.jpeg`, `.webp`)
+  is given to the model by its path. A single one is the `reference`, for image to image
+  (`strength` on `local`); two or more need a role each in `options["roles"]`
+  (`reference`, `mask`). Every other input is text: a `str`, another type as JSON, a text
+  file's content.
+- **Outputs.** Every output port is a `File` of one medium, image (`.png`, `.jpg`,
+  `.jpeg`, `.webp`) or video (`.mp4`, `.gif`, with the options `frames` and `fps`; `local` only),
+  and gets one file a firing.
+- **`options` is checked when the class is made.** An unknown key is refused with the list
+  of the keys the transport takes, and a key of the other medium is refused too. Each
+  firing's seed is derived from `options["seed"]`, the node, the firing, the attempt and
+  the port, so a run gives the seeds of the run before it. An output validator that fails
+  makes the agent generate again with a new seed; no repair prompt is sent.
+- **What a conversing agent has, a model has not.** `skill=`, `mcp_servers=`,
+  `connector=`, `mock_outputs=` and the other fields of a conversation or of tools are
+  refused, all in one message; `stateful` is always false; `context_budget`,
+  `truncation_strategy` and the LSP settings are accepted and do nothing. To test
+  offline, write `model="fake"`: it writes a small PNG or GIF with the prompt in it, and
+  needs no extra (`examples/18_generation_agents.py`).
+- **Where the model lives.** `model=` names a `[models.<name>]` table of
+  `~/.config/wfpy/connectors.toml` or of the project's `.wfpy/connectors.toml`; without a
+  table, it is a hub id or a folder on `local`, and `openai/<model>` on `http-media`. A
+  `[hosts.<name>]` table gives a host its Python, its device and its memory. `residency`,
+  in either table, says what the host does with a model between firings: `auto` releases
+  an idle model when a load does not fit, `firing` releases a model after its
+  generation, and `run` keeps every model, so that a load that does not fit is refused.
+  A run downloads no model unless allowed: a model that is not in the cache fails its
+  firing, and the message names `wfpy models pull <name>` and `--allow-model-download`.
+- **What a run prints.** A start line with the transport, the model, the engine and the
+  host; at the first firing on a host `model host '<name>' started` and
+  `loaded <model> in <time>`; then for each port `<instance> generated <Port>:
+  <W>x<H>, seed <n>, ...`.
 
 ## Check the connector before blaming the model
 
