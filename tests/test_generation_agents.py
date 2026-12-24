@@ -546,6 +546,102 @@ def test_the_firing_renders_the_template_and_the_negative_prompt(tmp_path: Path)
     assert facts["negativePrompt"] == "no rain"
 
 
+# ── A prompt that came out empty is said, and the firing goes on ────────
+
+
+def _two_subjects(prompt: str, ext: str = ".png", **options: Any) -> Any:
+    @agent(prompt=prompt, transport="local", model="fake", options=options)
+    class Paint:
+        style: str  # a parameter, for {param.style}
+
+        class Ports:
+            Subject = Port[str](direction="in")
+            Place = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=ext)
+
+    return Paint
+
+
+def _two_subjects_flow(painter: Any, subject: str, place: str) -> Any:
+    Subjects, Places = _subjects(subject), _subjects(place)
+
+    @workflow(outputs={"Image": File})
+    def flow() -> None:
+        s, p, paint = Subjects(), Places(), painter(style="")
+        connect(s.Out, paint.Subject)
+        connect(p.Out, paint.Place)
+        connect(paint.Image, "Image")
+
+    return flow
+
+
+@pytest.mark.parametrize(
+    ("prompt", "subject", "place", "options", "said"),
+    [
+        (
+            "{in.Subject}{in.Place}",
+            " ",
+            "",
+            {},
+            "its template '{in.Subject}{in.Place}' filled to nothing (its text inputs "
+            "Subject, Place were empty)",
+        ),
+        ("", "  ", "\n", {}, "it has no template, and its text inputs Subject, Place were empty"),
+        # A negative prompt is not the prompt: its text does not count.
+        (
+            "",
+            "",
+            "rain",
+            {"negative_prompt": "{in.Place}"},
+            "it has no template, and its text input Subject was empty",
+        ),
+        ("{param.style}", "", "", {}, "filled to nothing (its text inputs Subject, Place were"),
+    ],
+    ids=["blank-template-result", "no-template-blank-inputs", "only-a-negative", "params-too"],
+)
+def test_an_empty_prompt_is_said_and_the_firing_goes_on(
+    tmp_path: Path,
+    capfd: Any,
+    prompt: str,
+    subject: str,
+    place: str,
+    options: dict[str, Any],
+    said: str,
+) -> None:
+    source = _project(tmp_path)
+    flow = _two_subjects_flow(_two_subjects(prompt, **options), subject, place)
+    out = _run(flow, tmp_path, source)
+    printed = capfd.readouterr().out
+    lines = [line for line in printed.splitlines() if "the prompt is empty" in line]
+    assert len(lines) == 1, printed
+    assert lines[0].startswith("[wfpy][agent] paint warning: the prompt is empty: ")
+    assert said in lines[0]
+    assert lines[0].endswith("the model is given no prompt, and the firing goes on")
+    # Nothing is refused: the model was given the empty prompt, and drew.
+    (path,) = out["Image"]
+    assert _png_facts(path)["prompt"] == ""
+
+
+def test_a_prompt_that_is_not_empty_is_not_said(tmp_path: Path, capfd: Any) -> None:
+    source = _project(tmp_path)
+    # The template fills to a separator only: not empty, and not said.
+    flow = _two_subjects_flow(_two_subjects("{in.Subject}, {in.Place}"), "", "")
+    out = _run(flow, tmp_path, source)
+    assert _png_facts(out["Image"][0])["prompt"] == ","
+    flow = _two_subjects_flow(_two_subjects(""), "a fox", "")
+    out = _run(flow, tmp_path, source, run_id="r2")
+    assert _png_facts(out["Image"][0])["prompt"] == "a fox"
+    assert "the prompt is empty" not in capfd.readouterr().out
+
+
+def test_an_empty_prompt_of_a_video_agent_is_said(tmp_path: Path, capfd: Any) -> None:
+    source = _project(tmp_path)
+    flow = _two_subjects_flow(_two_subjects("{in.Subject} {in.Place}", ext=".gif"), "", " ")
+    out = _run(flow, tmp_path, source)
+    assert _gif_frames(out["Image"][0]) == 8
+    assert "paint warning: the prompt is empty: its template" in capfd.readouterr().out
+
+
 # ── A negative prompt fed by an input ───────────────────────────────────
 
 
@@ -1045,12 +1141,74 @@ def test_a_firing_the_runs_stop_cancelled_is_said_stopped_not_failed(
     assert len(line) == 1, line
     if said == "stopped":
         assert line[0] == f"[wfpy][agent] i stopped on fire #0 by the run's stop (Ctrl-C): {error}"
+    elif case.startswith("local-"):
+        # A model on this machine sends no API request: the line says none.
+        assert line[0] == f"[wfpy][agent] i FAILED on fire #0: {error}"
     else:
         assert line[0] == f"[wfpy][agent] i FAILED on fire #0 after 0 API request(s): {error}"
     record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
     if ask:
         assert record["error"]["cause"]["message"] == str(error), record["error"]
         assert record["error"]["cause"]["type"] == type(error).__name__
+    # The host's code, where the error is one the host answered.
+    where = record["error"]["cause"] if ask else record["error"]
+    code = error.code if isinstance(error, client.ModelHostError) else None
+    assert where.get("code") == code, record["error"]
+    if ask:
+        assert "code" not in record["error"]  # the run was stopped: the stop has no code
+
+
+def test_a_failed_firing_of_a_local_agent_says_its_number_and_no_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The second firing fails: its line names it #1, as its files are
+    named (the first firing's picture is `i__Image__0__a0.png`), and says
+    nothing of API requests; the journal counts the first firing once done,
+    so its entry is `fireCount` 1. The record keeps the host's code."""
+    from wfpy import runner
+
+    real = runner._invoke_agent
+    calls: list[int] = []
+    error = client.ModelHostError("no-memory", "i: model 'fake:test': the model does not fit")
+
+    first: list[str] = []
+
+    def invoke(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) > 1:
+            return "", [], error, {}
+        answer = real(*args, **kwargs)
+        first.append(answer[0])
+        return answer
+
+    monkeypatch.setattr("wfpy.runner._invoke_agent", invoke)
+    with pytest.raises(client.ModelHostError):
+        _run(_flow(_illustrator(), ("a fox", "a cat")), tmp_path, _project(tmp_path))
+    out = capsys.readouterr().out
+    assert f"[wfpy][agent] i FAILED on fire #1: {error}" in out.splitlines()
+    assert "API request" not in out
+    run_dir = tmp_path / "out" / "r"
+    assert "i__Image__0__a0.png" in first[0]  # the first firing's picture
+    journal = [json.loads(x) for x in (run_dir / "run.wf-journal.jsonl").read_text().splitlines()]
+    assert [e["fireCount"] for e in journal if e.get("actor") == "i"] == [1]
+    record = json.loads((run_dir / "run.wf-run.json").read_text())
+    assert record["error"]["code"] == "no-memory", record["error"]
+
+
+def test_a_run_the_fake_engine_fails_with_not_cached_records_the_code(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A model host's error reaches the record as `error.code`, beside the
+    message the person reads."""
+    toml = '[models.gone]\nengine = "fake"\nfail = "not-cached"\nfail_at = "load"\n'
+    with pytest.raises(client.ModelHostError, match="told to fail"):
+        _run(_flow(_illustrator(model="gone")), tmp_path, _project(tmp_path, toml))
+    out = capsys.readouterr().out
+    assert "[wfpy][agent] i FAILED on fire #0: i: model 'gone'" in out
+    assert "API request" not in out
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    assert record["error"]["code"] == "not-cached", record["error"]
+    assert record["error"]["message"].startswith("i: model 'gone'")
 
 
 # ── A host that dies ────────────────────────────────────────────────────
@@ -1197,6 +1355,23 @@ def test_a_failed_validator_generates_again_with_a_new_seed(
     generated = sorted(p.name for p in (tmp_path / "out" / "r" / "work" / "generated").iterdir())
     assert generated == ["i__Image__0__a0.png", "i__Image__0__a1.png"]
     assert "generating again with a new seed" in capfd.readouterr().out
+
+
+def test_an_empty_prompt_is_said_once_a_firing_whatever_its_attempts(
+    tmp_path: Path, capfd: Any
+) -> None:
+    """A validator that rejects every picture: three generations for one
+    firing (``max_repair_attempts: 2``), the same empty prompt at each, and
+    one warning."""
+    source = _project(tmp_path)
+    validators = [
+        {"cmd": sys.executable, "args": ["-c", _REJECT_ALL, "{file}"], "max_repair_attempts": 2}
+    ]
+    flow = _flow(_illustrator(prompt="{in.Subject}", output_validators=validators), ("  ",))
+    out = _run(flow, tmp_path, source)
+    assert _png_facts(out["Image"][0])["attempt"] == 2  # three generations
+    printed = capfd.readouterr().out
+    assert printed.count("warning: the prompt is empty") == 1, printed
 
 
 def test_an_exhausted_validator_delivers_the_last_file(tmp_path: Path, caplog: Any) -> None:

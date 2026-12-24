@@ -19,6 +19,7 @@ wfpy is fully typed and ships `py.typed` for IDE support.
 ```bash
 pip install wfpy             # the core: workflows, tasks, the CLI
 pip install "wfpy[agent]"    # + the @agent transports: HTTP API, MCP tools, ACP
+pip install "wfpy[local]"    # + image and video models on this machine (PyTorch first)
 ```
 
 Each [release](https://github.com/huawei-csl/wfpy/releases) is published to
@@ -27,10 +28,10 @@ these to install a version that is not on PyPI, or without PyPI access:
 
 ```bash
 # a release wheel straight from GitHub
-pip install "wfpy @ https://github.com/huawei-csl/wfpy/releases/download/v1.4.1/wfpy-1.4.1-py3-none-any.whl"
+pip install "wfpy @ https://github.com/huawei-csl/wfpy/releases/download/v1.5.0/wfpy-1.5.0-py3-none-any.whl"
 
 # or a tagged source
-pip install "git+https://github.com/huawei-csl/wfpy@v1.4.1"
+pip install "git+https://github.com/huawei-csl/wfpy@v1.5.0"
 ```
 
 For local development, clone and install editable: `pip install -e ".[dev]"`.
@@ -48,26 +49,25 @@ Python itself does after a Ctrl-C.
 
 ## Dependencies
 
-wfpy needs Python 3.10 or newer. What `pip` installs beside it depends on the
-extra:
+wfpy needs Python 3.11 or newer (3.10 up to wfpy 1.4.1). What `pip` installs
+beside it depends on the extra:
 
 | Install | Package | Version | Used for |
 |---|---|---|---|
 | `wfpy` | `libcst` | `>=1.4` | the rewrite engine and the sidecar's source edits |
-| `wfpy` | `tomli` | `>=2.0`, on Python 3.10 only | reading `connectors.toml` (Python 3.11 has `tomllib`) |
 | `wfpy[agent]` | `httpx` | `>=0.27,<1` | the HTTP API transport of an `@agent`, and the `http-media` transport of a generation agent (an image server or a hosted image API) |
 | `wfpy[agent]` | `mcp` | `>=1.9` | MCP tools for an agent |
 | `wfpy[agent]` | `agent-client-protocol` | `>=1.0,<2` | the ACP transport (the package is imported as `acp`) |
-| `wfpy[local]` | `diffusers` | `>=0.43`, on Python 3.11 and newer | the diffusers engine of a model host on wfpy's own interpreter |
-| `wfpy[local]` | `transformers` | `>=5.27`, on Python 3.11 and newer | the models' text encoders |
-| `wfpy[local]` | `accelerate` | `>=1.16`, on Python 3.11 and newer | loading the weights |
-| `wfpy[local]` | `safetensors` | `>=0.8`, on Python 3.11 and newer | reading the weights |
-| `wfpy[local]` | `Pillow` | `>=13.0`, on Python 3.11 and newer | reading reference images, writing the images |
-| `wfpy[local]` | `peft` | `>=0.22`, on Python 3.11 and newer | loading a LoRA (`options["loras"]`); a host without it says so only for an agent that names one |
-| `wfpy[local]` | `sentencepiece` | `>=0.2.3`, on Python 3.11 and newer | reading a tokenizer that is one SentencePiece file with no `tokenizer.json` (the T5 tokenizer of CogVideoX) |
-| `wfpy[local]` | `protobuf` | `>=7.37`, on Python 3.11 and newer | the same tokenizers, which transformers reads through it |
-| `wfpy[video]` | `imageio` | `>=2.39`, on Python 3.11 and newer | writing a video agent's `.mp4` files |
-| `wfpy[video]` | `imageio-ffmpeg` | `>=0.8.2`, on Python 3.11 and newer | the ffmpeg program those files are encoded with |
+| `wfpy[local]` | `diffusers` | `>=0.43` | the diffusers engine of a model host on wfpy's own interpreter |
+| `wfpy[local]` | `transformers` | `>=5.27` | the models' text encoders |
+| `wfpy[local]` | `accelerate` | `>=1.16` | loading the weights |
+| `wfpy[local]` | `safetensors` | `>=0.8` | reading the weights |
+| `wfpy[local]` | `Pillow` | `>=13.0` | reading reference images, writing the images |
+| `wfpy[local]` | `peft` | `>=0.22` | loading a LoRA (`options["loras"]`); a host without it says so only for an agent that names one |
+| `wfpy[local]` | `sentencepiece` | `>=0.2.3` | reading a tokenizer that is one SentencePiece file with no `tokenizer.json` (the T5 tokenizer of CogVideoX) |
+| `wfpy[local]` | `protobuf` | `>=7.37` | the same tokenizers, which transformers reads through it |
+| `wfpy[video]` | `imageio` | `>=2.39` | writing a video agent's `.mp4` files |
+| `wfpy[video]` | `imageio-ffmpeg` | `>=0.8.2` | the ffmpeg program those files are encoded with |
 | `wfpy[dev]` | `pytest`, `pytest-asyncio`, `mypy`, `ruff` | | the tests, the type check, the lint |
 
 A workflow of tasks and tools needs the core only. The `agent` extra adds what
@@ -133,15 +133,18 @@ checked before a load unless the host's table sets `memory_mb`: the host then
 counts the models' weights, read from their files, against it, but no
 generation's size, which only CUDA measures.
 
-The `local` extra does not install PyTorch: install the build for your GPU from
-https://pytorch.org first; on a Volta or older NVIDIA GPU that is
-`torch==2.14.1` from the CUDA 12.6 index. Its packages need Python 3.11 or
-newer, so on Python 3.10 `pip install "wfpy[local]"` installs nothing more.
-There, make an environment of Python 3.11 or newer with PyTorch and
-`diffusers transformers accelerate safetensors Pillow sentencepiece protobuf`, and
-`imageio imageio-ffmpeg` for video (wfpy need not be
-installed in it), and name its interpreter in `[hosts.<name>] python` of
-`connectors.toml`: the model host runs on that interpreter, and wfpy on 3.10.
+Install the PyTorch build for your GPU from https://pytorch.org first; on a
+Volta or older NVIDIA GPU that is `torch==2.14.1` from the CUDA 12.6 index.
+wfpy does not name PyTorch, since its build depends on the GPU, but two
+libraries of the `local` extra require it: accelerate (1.16 needs
+`torch>=2.6.0`) and peft (0.22 needs `torch>=1.13.0`). Without a PyTorch 2.6
+or newer, pip installs PyPI's build (on Linux x86-64 a CUDA build of several
+GB), and it replaces an older one, a build from pytorch.org included. Its packages need Python 3.11 or
+newer, which is why wfpy does too. The model host can also run on an
+environment of its own, of Python 3.11 or newer, with PyTorch and
+`diffusers transformers accelerate safetensors Pillow sentencepiece protobuf`,
+and `imageio imageio-ffmpeg` for video (wfpy need not be installed in it):
+name its interpreter in `[hosts.<name>] python` of `connectors.toml`.
 
 An agent on the `acp` transport needs one thing more, which `pip` does not
 install: a connector, the command wfpy spawns. Most are Node.js packages; they
@@ -183,7 +186,7 @@ wfpy skills src/flow.py              # what a run of that workflow finds
 | `wfpy-workflow-builder` | the entry point: which skill to read, and the project layout a new project starts from |
 | `wfpy-actor-authoring` | one node: a field with a default is state not a parameter, a returned dict is a port map, `File` ports need `ext=`, and a `Schedule` and a `Priority` say which action fires |
 | `wfpy-graph-composition` | wiring and nesting: boundary ports, output ports broadcast but input ports do not fan in, a loop must stop itself |
-| `wfpy-agent-nodes` | an agent in the graph: transport, the connector's model names, loading a skill and matching its inputs and outputs onto ports |
+| `wfpy-agent-nodes` | an agent in the graph: transport, the connector's model names, loading a skill and matching its inputs and outputs onto ports; an image or video model as an agent |
 
 `install`, `path` and `list` are taken in place of the workflow file of
 `wfpy skills <workflow.py>` ([below](#agent-skills-skillmd-draft)), which
@@ -454,6 +457,7 @@ def double_pipeline():
 | `@tool(cmd=...)` external process tasks | ✅ |
 | `@agent(prompt=...)` LLM tasks | ✅ |
 | `@agent(transport="mock")` offline agents (no model, no credentials) | ✅ |
+| `@agent(transport="local" \| "http-media")` generation agents: image and video models ([below](#generation-agents)) | ✅ |
 | `@context(read=[...], write=[...])` task context policy | ✅ |
 | `@viewer(action_name=..., inputs=[...], viewType=...)` sink/view tasks | ✅ |
 | `@source(viewType=...)` one resource — file, folder or URL — emitted once | ✅ |
@@ -482,6 +486,85 @@ class Summarizer:
 Ports absent from `mock_outputs` are filled in from their declared type, so an
 `int` port receives an `int` and a `File` port is materialized as a real file.
 Swapping back to a real transport changes nothing else about the graph.
+
+## Generation agents
+
+An image or video model is an `@agent` too: an actor with ports, wired with
+`connect()`, whose transport runs a generation model instead of a
+conversation. Its prompt is a template filled from its text inputs, an image
+input reaches the model by its path, and each output port gets one file a
+firing:
+
+```python
+from wfpy import File, Port, agent
+
+@agent(
+    prompt="a poster of {in.Subject}, flat colours",
+    transport="local",
+    model="fake",               # or "segmind/Segmind-Vega", or a [models.*] table
+    options={"seed": 7, "size": "64x64"},
+)
+class Painter:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Picture = Port[File](direction="out", ext=".png")
+```
+
+- `transport="local"` runs the model with diffusers on this machine: images
+  (text to image, image to image, inpainting, LoRAs) and video (`.mp4` and
+  `.gif`). It needs the `local` extra and PyTorch, and the `video` extra for
+  `.mp4` (see Dependencies).
+- `transport="http-media"` asks an image server or a hosted API over HTTP, in
+  one of five dialects: `openai`, `localai`, `vllm-omni`, `sd-server` and
+  `sglang`. It makes images only, and needs the `agent` extra. None of the
+  dialects has been run against its real server: each is tested against a
+  stand-in written from the server's documentation and source.
+- `model="fake"` is an engine of the standard library that writes a small PNG
+  or GIF, so that a graph of generation agents runs offline and in tests, as
+  `transport="mock"` does for a conversing agent.
+
+`examples/18_generation_agents.py` is a text made into a picture, and that
+picture made into another in a style, on the fake engine; its docstring says
+what to change for a real model.
+
+Where a model runs is said in `connectors.toml`, in the same two files as
+the connectors: `~/.config/wfpy/connectors.toml` for the machine, the
+project's `.wfpy/connectors.toml` for the project, read in that order and
+merged key by key.
+
+```toml
+[hosts.default]                       # where the models run
+python = "/data/venvs/diffusers/bin/python"   # Python 3.11+ with PyTorch
+device = "cuda:1"
+memory_mb = 24000
+residency = "auto"                    # or "firing", or "run"
+
+[models.vega]                         # model="vega" on transport="local"
+model = "segmind/Segmind-Vega"
+revision = "7714c4363e5856ff974a4f4b068e8691f26d0b40"
+variant = "fp16"
+dtype = "float16"
+
+[models.server]                       # model="server" on transport="http-media"
+engine = "http"
+model = "the server's name of its model"
+endpoint = "http://127.0.0.1:8080/v1"
+api = "localai"
+api_key_env = "MEDIA_SERVER_KEY"
+```
+
+A local model runs in a model host: a process that wfpy starts, on the
+interpreter its `[hosts.*]` table names, at the first firing that needs it,
+and that keeps its models loaded between firings until the last run of the
+process ends. Several models share a host as their `residency` allows (see
+Dependencies), and a Ctrl-C cancels the run's generations at the end of a
+step. A run downloads no model unless it is allowed to: run
+`wfpy models pull <name>` first, pass `--allow-model-download`, or set
+`download = true` in the model's table of the user's file; `wfpy models list
+--check` says whether each model would load.
+
+The design, every option, every message and what 1.5.0 does not do are in
+[the proposal](docs/proposals/generation-agents.md).
 
 ## Shared context decorator
 

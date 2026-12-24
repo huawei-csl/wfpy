@@ -57,6 +57,7 @@ from wfpy._agent_tools_runtime import (
 )
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, invoke_generation
 from wfpy._mock_agent_runtime import MOCK_TRANSPORT, invoke_mock_agent
+from wfpy._stdio_runtime import say
 from wfpy.core import AgentSpec
 
 if TYPE_CHECKING:  # import cycle: runner imports this module at runtime
@@ -1094,7 +1095,7 @@ def _bound_agent_chat_history(actor: RuntimeActor, agent_spec: AgentSpec, *, ver
             # Once for each kind, for each agent of a run.
             if kind not in said:
                 said.add(kind)
-                print(f"[wfpy][agent] {actor.name} ({actor.meta.name}) warning: {text}", flush=True)
+                say(f"[wfpy][agent] {actor.name} ({actor.meta.name}) warning: {text}", flush=True)
 
         summarize_chat_history(
             actor.chat_history,

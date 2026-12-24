@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from wfpy._source_bytes import lenient_text
+from wfpy._stdio_runtime import keep_the_streams
 from wfpy._stop_runtime import RunStopped, the_process_is_the_run
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
@@ -379,6 +380,9 @@ def cmd_run(args: argparse.Namespace) -> None:
     """Execute the 'run' sub-command."""
     from wfpy.runner import run
 
+    # The process is the run: a reader of its output that goes (an IDE's
+    # window closed, a `| head`) changes nothing of it, to the flush at exit.
+    keep_the_streams()
     try:
         module = _load_module(args.file)
     except SourceNotImported as exc:

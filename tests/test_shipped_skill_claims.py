@@ -9,6 +9,7 @@ skill is wrong now: change the skill in the commit that changes the behaviour.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import sys
 from dataclasses import dataclass
@@ -1603,6 +1604,401 @@ class TestAnHttpAgentSaysAnEmptyOrCutReply:
         assert ("cut at the token limit" in line) is (finish == "length")
         # Whose limit it was: the server's, as wfpy's request sets none.
         assert ("the limit is the server's" in line) is (finish == "length")
+
+
+# ── wfpy-agent-nodes, a model that draws ────────────────────────────────────
+
+
+def _picture(path: str) -> dict[str, Any]:
+    """What the fake engine wrote into a PNG: its size, and the request it
+    was given (its `parameters` text chunk)."""
+    import struct
+
+    data = Path(path).read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", path
+    facts: dict[str, Any] = {}
+    at = 8
+    while at < len(data):
+        (length,) = struct.unpack(">I", data[at : at + 4])
+        kind, body = data[at + 4 : at + 8], data[at + 8 : at + 8 + length]
+        if kind == b"IHDR":
+            facts["size"] = struct.unpack(">II", body[:8])
+        if kind == b"tEXt" and body.startswith(b"parameters\x00"):
+            facts.update(json.loads(body[len(b"parameters\x00") :].decode("latin-1")))
+        at += 12 + length
+    return facts
+
+
+def _models_project(tmp_path: Path, toml: str = "") -> str:
+    """A project with its `.wfpy/connectors.toml`; the run's source is in it."""
+    root = tmp_path / "project"
+    (root / ".wfpy").mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    (root / ".wfpy" / "connectors.toml").write_text(toml)
+    source = root / "flow.py"
+    source.write_text("# the run's source\n")
+    return str(source)
+
+
+def _painter(prompt: str = "a poster of {in.Subject}", **fields: Any) -> Any:
+    fields.setdefault("model", "fake")
+    fields.setdefault("transport", "local")
+
+    @agent(prompt=prompt, **fields)
+    class Painter:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".png")
+
+    return Painter
+
+
+def _drawing(painter: Any, subjects: list[str]) -> Any:
+    """A workflow that sends `subjects` to one node of `painter`, one
+    firing each, and gives its pictures as `Image`."""
+
+    @task
+    class Feed:
+        _sent: int = 0
+
+        class Ports:
+            Out = Port[str](direction="out")
+
+        @action(produces={"Out": 1})
+        @guard(lambda self: self._sent < len(subjects))
+        def emit(self) -> str:
+            self._sent += 1
+            return subjects[self._sent - 1]
+
+    @workflow(outputs={"Image": File})
+    def wf() -> None:
+        feed, node = Feed(), painter()
+        connect(feed.Out, node.Subject)
+        connect(node.Image, "Image")
+
+    return wf
+
+
+def _drawn(painter: Any, tmp_path: Path, subjects: list[str], toml: str = "") -> list[Any]:
+    """The pictures `painter` makes of `subjects`, one firing each."""
+    source = _models_project(tmp_path, toml)
+    out = run(_drawing(painter, subjects), {}, out_dir=str(tmp_path / "out"), run_id="r",
+              max_workers=1, source_path=source)
+    return [_picture(p) for p in out["Image"]]
+
+
+class TestAModelThatDrawsIsAnAgent:
+    @pytest.fixture(autouse=True)
+    def hosts(self, monkeypatch):
+        """Every model host a test starts, which must have ended by its end."""
+        from wfpy._model_host_client import REGISTRY
+
+        monkeypatch.delenv("WFPY_MODEL_PYTHON", raising=False)
+        started: list[Any] = []
+        REGISTRY.on_start.append(started.append)
+        try:
+            yield started
+        finally:
+            REGISTRY.on_start.remove(started.append)
+        left = [h for h in started if h.running()]
+        for h in left:
+            h.kill()
+        assert not left, f"model hosts still running after the test: {[h.pid for h in left]}"
+
+    def test_the_host_starts_at_the_first_firing_and_ends_with_the_run(
+        self, tmp_path, hosts, capsys
+    ):
+        from wfpy.runner import build_plan
+
+        painter = _painter()
+        wf = _drawing(painter, ["a fox"])._wfpy_workflow
+        build_plan(_build_workflow_graph(wf), wf)
+        assert hosts == []  # a plan starts no host
+        pictures = _drawn(painter, tmp_path, ["a fox", "a hill"])
+        assert [p["prompt"] for p in pictures] == ["a poster of a fox", "a poster of a hill"]
+        (host,) = hosts
+        assert not host.running()
+        # The second firing found the model loaded: one load for two.
+        assert capsys.readouterr().out.count(": loaded fake in ") == 1
+
+    def test_the_template_fills_inputs_and_parameters(self, tmp_path):
+        @agent(prompt="{in.Subject} at {in.Hour}, in {param.style}", transport="local",
+               model="fake")
+        class Painter:
+            style: str
+
+            class Ports:
+                Subject = Port[str](direction="in")
+                Hour = Port[int](direction="in")
+                Image = Port[File](direction="out", ext=".png")
+
+        @agent(prompt="{in}, watercolor", transport="local", model="fake")
+        class FromAFile:
+            class Ports:
+                Brief = Port[File](direction="in", ext=".txt")
+                Image = Port[File](direction="out", ext=".png")
+
+        @workflow(inputs={"Subject": str, "Hour": int, "Brief": File},
+                  outputs={"A": File, "B": File})
+        def flow() -> None:
+            p, f = Painter(style="ink"), FromAFile()
+            connect("Subject", p.Subject)
+            connect("Hour", p.Hour)
+            connect("Brief", f.Brief)
+            connect(p.Image, "A")
+            connect(f.Image, "B")
+
+        brief = tmp_path / "brief.txt"
+        brief.write_text("a lighthouse")
+        out = run(flow, {"Subject": "a fox", "Hour": 6, "Brief": str(brief)},
+                  out_dir=str(tmp_path / "out"), source_path=_models_project(tmp_path))
+        assert _picture(out["A"][0])["prompt"] == "a fox at 6, in ink"
+        assert _picture(out["B"][0])["prompt"] == "a lighthouse, watercolor"
+
+    @staticmethod
+    def two_texts(prompt: str, **options: Any) -> Any:
+        @agent(prompt=prompt, transport="local", model="fake", options=options)
+        class Painter:
+            class Ports:
+                Subject = Port[str](direction="in")
+                Avoid = Port[str](direction="in")
+                Image = Port[File](direction="out", ext=".png")
+
+        return Painter
+
+    def test_what_a_template_names_is_checked_when_the_class_is_made(self):
+        with pytest.raises(TypeError, match=r"names \{in\.Place\}, and no text input"):
+            self.two_texts("{in.Place}")
+        with pytest.raises(TypeError, match=r"does not read their paths"):
+            self.two_texts("{out.Image}")
+        with pytest.raises(TypeError, match=r"not Avoid: an input that is never used"):
+            self.two_texts("{in.Subject}")
+        self.two_texts("{in.Subject}", negative_prompt="{in.Avoid}")
+
+    def test_with_no_input_named_the_text_inputs_follow_or_are_the_prompt(self, tmp_path):
+        def drawn(prompt: str, run_id: str) -> str:
+            Painter = self.two_texts(prompt)
+
+            @workflow(inputs={"Subject": str, "Avoid": str}, outputs={"Image": File})
+            def flow() -> None:
+                p = Painter()
+                connect("Subject", p.Subject)
+                connect("Avoid", p.Avoid)
+                connect(p.Image, "Image")
+
+            out = run(flow, {"Subject": "a fox", "Avoid": "a hill"}, run_id=run_id,
+                      out_dir=str(tmp_path / "out"), source_path=_models_project(tmp_path))
+            return str(_picture(out["Image"][0])["prompt"])
+
+        assert drawn("watercolor", "a") == "watercolor, a fox, a hill"
+        assert drawn("", "b") == "a fox, a hill"
+
+    def test_an_empty_prompt_is_said_and_given_to_the_model(self, tmp_path, capsys):
+        (picture,) = _drawn(_painter("{in.Subject}"), tmp_path, ["  "])
+        assert picture["prompt"] == ""
+        (line,) = [x for x in capsys.readouterr().out.splitlines() if "warning:" in x]
+        assert line.startswith("[wfpy][agent] node warning: the prompt is empty: ")
+        # Once for the firing, however many times a validator has it generate.
+        reject = [{"cmd": sys.executable, "args": ["-c", "import sys; sys.exit(1)", "{file}"],
+                   "max_repair_attempts": 2}]
+        (picture,) = _drawn(_painter("{in.Subject}", output_validators=reject),
+                            tmp_path / "again", ["  "])
+        assert picture["attempt"] == 2
+        assert capsys.readouterr().out.count("warning: the prompt is empty") == 1
+
+    def test_an_image_input_is_given_by_its_path_and_a_single_one_is_the_reference(
+        self, tmp_path
+    ):
+        @agent(prompt="{in.Style}", transport="local", model="fake",
+               options={"strength": 0.5})
+        class Restyler:
+            class Ports:
+                Photo = Port[File](direction="in", ext=".png")
+                Style = Port[str](direction="in")
+                Image = Port[File](direction="out", ext=".png")
+
+        Painter = _painter()
+
+        @workflow(inputs={"Subject": str, "Style": str}, outputs={"Image": File})
+        def flow() -> None:
+            p, r = Painter(), Restyler()
+            connect("Subject", p.Subject)
+            connect(p.Image, r.Photo)
+            connect("Style", r.Style)
+            connect(r.Image, "Image")
+
+        out = run(flow, {"Subject": "a fox", "Style": "ink"}, out_dir=str(tmp_path / "out"),
+                  source_path=_models_project(tmp_path))
+        picture = _picture(out["Image"][0])
+        assert picture["prompt"] == "ink"
+        (role,) = picture["inputs"]
+        assert role == "reference"
+        assert Path(picture["inputs"]["reference"]["path"]).is_file()
+
+    def test_two_image_inputs_need_a_role_each(self):
+        def make(**options: Any) -> Any:
+            @agent(prompt="a fox", transport="local", model="fake", options=options)
+            class Edit:
+                class Ports:
+                    Photo = Port[File](direction="in", ext=".png")
+                    Where = Port[File](direction="in", ext=".png")
+                    Image = Port[File](direction="out", ext=".png")
+
+            return Edit
+
+        with pytest.raises(TypeError, match=r"2 image inputs need a role each"):
+            make()
+        make(roles={"Photo": "reference", "Where": "mask"})
+
+    def test_outputs_are_files_of_one_medium_one_file_a_firing(self, tmp_path):
+        with pytest.raises(TypeError, match=r"every output port must be a File port"):
+            @agent(prompt="x", transport="local", model="fake")
+            class Mixed:
+                class Ports:
+                    Image = Port[File](direction="out", ext=".png")
+                    Video = Port[File](direction="out", ext=".mp4")
+
+        @agent(prompt="{in.Subject}", transport="local", model="fake",
+               options={"frames": 3, "fps": 6})
+        class Animate:
+            class Ports:
+                Subject = Port[str](direction="in")
+                A = Port[File](direction="out", ext=".gif")
+                B = Port[File](direction="out", ext=".gif")
+
+        @workflow(inputs={"Subject": str}, outputs={"A": File, "B": File})
+        def flow() -> None:
+            a = Animate()
+            connect("Subject", a.Subject)
+            connect(a.A, "A")
+            connect(a.B, "B")
+
+        out = run(flow, {"Subject": "a fox"}, out_dir=str(tmp_path / "out"),
+                  source_path=_models_project(tmp_path))
+        for port in ("A", "B"):
+            (path,) = out[port]
+            assert Path(path).read_bytes().count(b"\x21\xf9\x04") == 3  # three frames
+
+    def test_options_are_checked_when_the_class_is_made(self):
+        with pytest.raises(TypeError, match=r"no option 'colour'; the options it takes are size"):
+            _painter(options={"colour": "red"})
+        with pytest.raises(TypeError, match=r"'frames' is for video agents"):
+            _painter(options={"frames": 8})
+
+    def test_the_seeds_repeat_and_a_failed_validator_draws_again_with_a_new_one(
+        self, tmp_path, monkeypatch
+    ):
+        import wfpy.runner as runner_module
+
+        first = _drawn(_painter(options={"seed": 7}), tmp_path / "1", ["a fox", "a fox"])
+        again = _drawn(_painter(options={"seed": 7}), tmp_path / "2", ["a fox", "a fox"])
+        assert [p["seed"] for p in first] == [p["seed"] for p in again]
+        assert first[0]["seed"] != first[1]["seed"]  # each firing its own
+
+        def no_repair(*args: Any, **kwargs: Any) -> str:
+            raise AssertionError("a repair prompt was built for a model")
+
+        monkeypatch.setattr(runner_module, "_build_validation_repair_prompt", no_repair)
+        marker = tmp_path / "failed-once"
+        check = (
+            "import pathlib, sys\n"
+            f"m = pathlib.Path({str(marker)!r})\n"
+            "if not m.exists():\n    m.write_text('x'); sys.exit(1)\n"
+        )
+        validators = [{"cmd": sys.executable, "args": ["-c", check, "{file}"],
+                       "max_repair_attempts": 2}]
+        (picture,) = _drawn(_painter(output_validators=validators), tmp_path / "3", ["a fox"])
+        assert picture["attempt"] == 1
+        assert picture["seed"] != _drawn(_painter(), tmp_path / "4", ["a fox"])[0]["seed"]
+
+    def test_a_conversing_agents_fields_are_refused_forced_or_ignored(self, tmp_path):
+        with pytest.raises(TypeError) as refused:
+            _painter(skill="kernel", mcp_servers=["files"], connector="claude",
+                     mock_outputs={"Image": "x"})
+        for field in ("skill=", "mcp_servers=", "connector=", "mock_outputs="):
+            assert field in str(refused.value)
+        painter = _painter(stateful=True, context_budget=1, truncation_strategy="summarize",
+                           lsp_max_repair_attempts=3)
+        assert painter._wfpy_meta.agent_spec.stateful is False
+        assert [p["prompt"] for p in _drawn(painter, tmp_path, ["a fox", "a hill"])] == [
+            "a poster of a fox", "a poster of a hill"]
+
+    def test_where_the_model_and_its_host_are_named(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from wfpy import _generation_runtime as gen
+
+        source = _models_project(tmp_path, (
+            '[hosts.gpu]\npython = "/opt/py/bin/python"\ndevice = "cuda:1"\nmemory_mb = 9000\n'
+            '[models.vega]\nmodel = "segmind/Segmind-Vega"\nhost = "gpu"\n'
+        ))
+        table = gen.resolve(SimpleNamespace(model="vega"), {"source_path": source})
+        assert (table.model.model, table.host.python, table.host.device,
+                table.host.memory_mb) == ("segmind/Segmind-Vega", "/opt/py/bin/python",
+                                          "cuda:1", 9000)
+        hub = gen.resolve(SimpleNamespace(model="org/name"), {"source_path": source})
+        assert (hub.model.engine, hub.model.model, hub.host.name) == (
+            "diffusers", "org/name", "default")
+        folder = tmp_path / "weights"
+        folder.mkdir()
+        assert gen.resolve(SimpleNamespace(model=str(folder)), {}).model.model == str(folder)
+        # No request is sent: the start line says where one would go.
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-stand-in-not-a-key")
+        spec = _painter(transport="http-media", model="openai/gpt-image-1")._wfpy_meta.agent_spec
+        assert gen.start_summary(spec, {"source_path": source}).startswith(
+            "endpoint=https://api.openai.com/v1 (openai), model=gpt-image-1")
+
+    @pytest.mark.parametrize(("residency", "said"), [
+        ("auto", r"released (a|b) to make room for (a|b)"),
+        ("firing", r'released (a|b) after its firing \(residency = "firing"'),
+        ("run", r'Kept for the run \(residency = "run", which no load releases\)'),
+    ])
+    def test_residency_says_what_a_host_does_with_a_model_between_firings(
+        self, tmp_path, capsys, residency, said
+    ):
+        fake = 'engine = "fake"\nweights_mb = 600\n'
+        toml = (f'[hosts.default]\nmemory_mb = 1000\nresidency = "{residency}"\n'
+                f"[models.a]\n{fake}[models.b]\n{fake}")
+        A, B = _painter(model="a"), _painter(model="b")
+
+        @workflow(inputs={"Subject": str}, outputs={"A": File, "B": File})
+        def flow() -> None:
+            a, b = A(), B()
+            connect("Subject", a.Subject)
+            connect("Subject", b.Subject)
+            connect(a.Image, "A")
+            connect(b.Image, "B")
+
+        try:
+            run(flow, {"Subject": "a fox"}, out_dir=str(tmp_path / "out"),
+                source_path=_models_project(tmp_path, toml))
+        except Exception as error:  # noqa: BLE001 - the refusal is what is said
+            assert residency == "run"
+            assert getattr(error, "code", None) == "no-memory"
+            assert re.search(said, str(error)), error
+        else:
+            assert residency != "run"
+            assert re.search(said, capsys.readouterr().out)
+
+    def test_a_model_not_in_the_cache_fails_naming_how_to_get_it(self, tmp_path):
+        # The host's answer for a model it did not find; what the diffusers
+        # engine looks for is held by tests/test_generation_diffusers.py.
+        toml = '[models.m]\nengine = "fake"\nfail = "not-cached"\nfail_at = "load"\n'
+        with pytest.raises(Exception) as failed:
+            _drawn(_painter(model="m"), tmp_path, ["a fox"], toml=toml)
+        assert "wfpy models pull m" in str(failed.value)
+        assert "--allow-model-download" in str(failed.value)
+
+    def test_what_a_run_prints(self, tmp_path, capsys):
+        _drawn(_painter(), tmp_path, ["a fox"])
+        lines = capsys.readouterr().out.splitlines()
+        assert any("node (Painter) start: transport=local, model=fake, engine=fake, "
+                   "host=default" in x for x in lines)
+        assert any(x.startswith("[wfpy][agent] model host 'default' started (python ")
+                   for x in lines)
+        assert any(x.startswith("[wfpy][agent] node: loaded fake in ") for x in lines)
+        assert any(x.startswith("[wfpy][agent] node generated Image: 64x64, seed ")
+                   for x in lines)
 
 
 # ── wfpy-workflow-builder ──────────────────────────────────────────────────

@@ -8,7 +8,7 @@ run against the real server. Every test of a failure path counts the requests
 the stand-in received: nothing may send a paid request twice unasked.
 
 The transport needs ``httpx`` (wfpy's ``agent`` extra): the module is
-skipped without it, and runs in CI's ``test-agent`` job (Python 3.10) and
+skipped without it, and runs in CI's ``test-agent`` job (Python 3.11) and
 ``test-agent-newer`` job (3.12 and 3.13).
 """
 
@@ -1044,8 +1044,54 @@ def test_a_connect_error_is_tried_three_times(
     flow = _flow(_agent(endpoint=f"http://127.0.0.1:{closed}/v1"))
     with pytest.raises(RuntimeError, match="could not connect to .* in 3 attempts"):
         _run(flow, tmp_path, source)
-    assert capfd.readouterr().out.count("trying again") == 2
+    out = capfd.readouterr().out
+    assert out.count("trying again") == 2
     assert stand_in.requests == []
+    # None of the three reached a server: the firing's line counts none.
+    assert "d FAILED on fire #0 after 0 API request(s): " in out
+
+
+def test_a_failed_firing_says_its_number_and_the_requests_the_server_received(
+    tmp_path: Path, stand_ins: Callable[..., StandIn], capfd: Any
+) -> None:
+    """The second firing ends on a 500: its line names it #1, the number of
+    its files and of a conversing agent's line, and counts the one request
+    the server received. The record has no `code`: the error is not a model
+    host's."""
+    stand_in = stand_ins("openai")
+    source = _project(tmp_path, stand_in)
+    stand_in.script = [stand_in._dialect_answer, _error(500, "server_error")]
+    subjects = ["a fox", "a cat"]
+
+    @task
+    class Subjects:
+        _i: int = 0
+
+        class Ports:
+            Out = Port[str](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: self._i < len(subjects))
+        def emit(self) -> str:
+            self._i += 1
+            return subjects[self._i - 1]
+
+    drawer = _agent()
+
+    @workflow(outputs={"A": File})
+    def flow() -> None:
+        s = Subjects()
+        d = drawer()
+        connect(s.Out, d.Subject)
+        connect(d.A, "A")
+
+    with pytest.raises(RuntimeError, match="answered 500"):
+        run(flow, out_dir=str(tmp_path / "out"), run_id="r", source_path=source)
+    assert len(stand_in.posts()) == 2
+    out = capfd.readouterr().out
+    assert "d FAILED on fire #1 after 1 API request(s): " in out
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    assert "answered 500" in record["error"]["message"] and "code" not in record["error"]
 
 
 def test_retry_after_is_followed_and_capped(
@@ -1291,6 +1337,70 @@ def test_a_failed_validator_sends_one_more_request_with_the_next_seed(
     _run(_flow(_agent(output_validators=validators)), tmp_path, source)
     seeds = [p["read"]["seed"] for p in stand_in.posts()]
     assert seeds == [gen.firing_seed(0, "d", 0, a, "A") for a in (0, 1)]
+
+
+@pytest.mark.parametrize(
+    ("prompt", "subject", "said"),
+    [
+        (
+            "{in.Subject}",
+            " \n",
+            "its template '{in.Subject}' filled to nothing (its text input Subject was empty)",
+        ),
+        ("", "", "it has no template, and its text input Subject was empty"),
+        ("{in.Subject}, watercolor", "", None),
+        ("", "a fox", None),
+    ],
+    ids=["blank-template-result", "no-template-blank-input", "template-text", "input-text"],
+)
+def test_an_empty_prompt_is_said_through_the_firing_s_said_and_sent(
+    tmp_path: Path,
+    stand_ins: Callable[..., StandIn],
+    capfd: Any,
+    prompt: str,
+    subject: str,
+    said: str | None,
+) -> None:
+    """The line the local transport prints, here through `_Said`; nothing is
+    refused, and the server is sent the prompt as it came out."""
+    stand_in = stand_ins("vllm-omni")
+    source = _project(tmp_path, stand_in)
+    out = _run(_flow(_agent(prompt=prompt)), tmp_path, source, inputs={"Subject": subject})
+    (post,) = stand_in.posts()
+    assert Path(out["A"][0]).read_bytes() == _png()
+    printed = capfd.readouterr()
+    lines = [line for line in printed.out.splitlines() if "the prompt is empty" in line]
+    if said is None:
+        assert lines == []
+        assert post["read"]["prompt"].strip()
+    else:
+        assert lines == [
+            f"[wfpy][agent] d warning: the prompt is empty: {said}; the model is given no "
+            "prompt, and the firing goes on"
+        ]
+        assert post["read"]["prompt"] == ""
+    _no_key_in(tmp_path / "out", printed.out, printed.err)
+
+
+def test_an_empty_prompt_is_said_once_a_firing_whatever_its_attempts(
+    tmp_path: Path, stand_ins: Callable[..., StandIn], capfd: Any
+) -> None:
+    """A validator that rejects every picture: three requests for one
+    firing, the same empty prompt in each, and one warning."""
+    stand_in = stand_ins("vllm-omni")
+    source = _project(tmp_path, stand_in)
+    validators = [
+        {
+            "cmd": sys.executable,
+            "args": ["-c", "import sys; sys.exit('rejected')", "{file}"],
+            "max_repair_attempts": 2,
+        }
+    ]
+    drawer = _agent(prompt="{in.Subject}", output_validators=validators)
+    _run(_flow(drawer), tmp_path, source, inputs={"Subject": " "})
+    assert [post["read"]["prompt"] for post in stand_in.posts()] == ["", "", ""]
+    printed = capfd.readouterr().out
+    assert printed.count("warning: the prompt is empty") == 1, printed
 
 
 def _subjects(*values: str) -> Any:
@@ -1983,14 +2093,17 @@ def test_an_endpoint_is_said_without_its_user_password_query_and_fragment(
 
 
 def test_every_text_leaves_the_module_through_its_said() -> None:
-    """The module prints in `_Said.line` only, writes no stream or log of
-    its own, and `invoke`, `check_served` and `start_summary` return only
-    what their `_Said` said: a new line or return cannot forget the key."""
+    """The module prints in `_Said.line` only (by `say`, wfpy's `print` of
+    its own lines), writes no stream or log of its own, and `invoke`,
+    `check_served` and `start_summary` return only what their `_Said` said:
+    a new line or return cannot forget the key."""
     tree = ast.parse(Path(media.__file__).read_text(encoding="utf-8"))
 
     def prints(node: ast.AST) -> int:
         return sum(
-            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "print"
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id in ("print", "say")
             for n in ast.walk(node)
         )
 

@@ -33,7 +33,11 @@ EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 # multiset (for the nondeterministic merge in 03, whose order is unspecified);
 # "file" reads each token as the path of a file (a File port, 14) and compares
 # its name and its text, since the folder of the run changes every time: an
-# expected token is (file name, name of the example's constant holding the text).
+# expected token is (file name, name of the example's constant holding the text);
+# "png" reads each token as the path of a PNG (a generation agent's picture,
+# 18) and compares its name, its signature and its width and height, which do
+# not change when the fake engine's colours or its text chunk do: an expected
+# token is (file name, width, height).
 EXPECTATIONS: dict[str, tuple[str, dict[str, Any], dict[str, Any], str]] = {
     "01_simple_task": ("doubling", {"inputs": {"In": 21}}, {"Out": [42]}, "eq"),
     "02_pipeline": (
@@ -121,6 +125,12 @@ EXPECTATIONS: dict[str, tuple[str, dict[str, Any], dict[str, Any], str]] = {
         },
         "eq",
     ),
+    "18_generation_agents": (
+        "poster",
+        {"inputs": {"Subject": "a lighthouse at dusk", "Style": "watercolour"}},
+        {"Picture": [("Picture.png", 64, 64)], "Variation": [("Variation.png", 64, 64)]},
+        "png",
+    ),
 }
 
 EXAMPLE_FILES = sorted(EXAMPLES_DIR.glob("[0-9][0-9]_*.py"))
@@ -160,8 +170,20 @@ def test_example_runs_and_produces_documented_result(path: Path, tmp_path: Path)
             port: [(name, getattr(module, text)) for name, text in tokens]
             for port, tokens in expected.items()
         }
+    elif compare == "png":
+        assert {port: [_png_facts(Path(p)) for p in paths] for port, paths in outputs.items()} == (
+            expected
+        )
     else:
         assert outputs == expected
+
+
+def _png_facts(path: Path) -> tuple[str, int, int]:
+    """A PNG's file name, and its width and height from its header."""
+    data = path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", path
+    assert data[12:16] == b"IHDR", path
+    return path.name, int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
 @pytest.mark.parametrize("path", EXAMPLE_FILES, ids=_stem)

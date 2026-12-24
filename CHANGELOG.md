@@ -6,11 +6,28 @@ All notable changes to wfpy are documented here. The format follows
 
 ## [Unreleased]
 
-Four faults of an ACP turn, found by running wfpy against the Codex
-connector (`codex-acp` 2.12.0, Codex 0.171), and the `codex-cli` transport,
-which did not run unless `exec` was named as its subcommand. Two of the four
-are not Codex's alone: the stuck detector's "continue" message cost OpenCode
-and Claude Code a turn as well.
+## [1.5.0] — 2026-12-24
+
+Generation models as agents (`docs/proposals/generation-agents.md`). An
+`@agent` on `transport="local"` runs an image or video model with diffusers
+in a model host, a process that wfpy starts at the agent's first firing and
+that keeps its models loaded between firings; one on
+`transport="http-media"` asks an image server or a hosted API for its
+pictures (images only: remote video jobs are not in this release). The
+prompt is a template of the agent's text inputs, an image input is given to
+the model as a reference or a mask, and each output port gets one file a
+firing. A host keeps several models and, by their `residency`, releases idle
+ones when a load does not fit. A Ctrl-C now stops a run cleanly: the first
+waits for the firings in flight and writes a checkpoint, the second stops at
+once.
+
+The cycle also brings agent templates, agents that keep their conversation
+by default (`stateful=False` gives the old behaviour), binary `File` inputs
+given to an agent by path, `[connectors.opencode]` applied by a plain
+`wfpy run`, and fixes of ACP turns found by running against Codex. Read
+Changed before upgrading: wfpy now needs Python 3.11 or newer, and the
+conversation default, the order of a class's ports and the payload of a
+binary file input change what existing workflows send.
 
 ### Added
 - Templates of the classes a node is made from. wfpy ships eleven agent
@@ -40,6 +57,20 @@ and Claude Code a turn as well.
     no template is the nearest blank that can be used, so a workspace
     `agent/blank.py` sets the default of a team (a connector, a model, a
     skill), and a blank that breaks a rule does not stop every new agent.
+- Three templates of generation agents beside the eleven: Image generator
+  (text to image on `transport="local"`), Image editor (a picture changed
+  as its instruction says, on `transport="http-media"`, the picture in the
+  role `reference`) and Video generator (text to an `.mp4` on
+  `transport="local"`). Each names a model a person replaces
+  (`image-model`, `image-server`, `video-model`): the name of a
+  `[models.*]` table to write. Making, planning or exporting the class
+  loads, downloads and sends nothing. A first firing without the table
+  fails before any download or request. On `local` the run says the model
+  is not in the Hugging Face cache, with the three ways to allow a
+  download, and then that the name is no `[models.*]` table and no hub id
+  (`owner/name`), and what to write. On `http-media` it says the name
+  names no server, and gives the three ways to name one. The IDE's wizard
+  offers them as it offers the others.
 - A workflow instance's run is looked for in the other checkouts of the
   file's repository, and under the roots `WFPY_RUN_ROOTS` names, when it is
   not where its relative path puts it. A file merged from one git worktree
@@ -87,9 +118,15 @@ and Claude Code a turn as well.
     string. With no template (`prompt=""`, a prompt of spaces, or
     `use_prompt=False`), the prompt is the text inputs, in the order of the
     ports, separated by commas, as it follows a template that names no
-    input; an agent with no template and no text input is refused when the
-    class is made. `options=` holds the size, the steps, the base seed and the
-    like, in one dictionary checked when the class is made (a number is
+    input; an agent with no template and no text input that the negative
+    prompt does not name is refused when the class is made, since a negative
+    prompt is not a prompt. A firing whose prompt comes out empty (a
+    template that fills to nothing, or text inputs that are all empty or
+    blank) is not refused: the model is given the empty prompt, and the run
+    prints `[wfpy][agent] <instance> warning: the prompt is empty: ...` with
+    what made it empty, on both transports, once a firing (a validator that
+    has the firing generate again does not print it again). `options=`
+    holds the size, the steps, the base seed and the like, in one dictionary checked when the class is made (a number is
     finite, a size at most 8192 a side); each output port is a `File` port
     with an image or a video extension, which gets one file per firing. A
     field that would have the model converse or use tools (`skill=`,
@@ -143,10 +180,13 @@ and Claude Code a turn as well.
     writes lines of at most 256 KiB) fails its request at once, naming the
     limit.
   - An interrupted run (Ctrl-C) cancels its generations at the end of a step
-    before it waits for its firings, where it waited for the whole
-    generation, and a generation in a `loop()` or `if_()` body, whose wait
-    the Ctrl-C reaches itself, is cancelled the same way; a second Ctrl-C
-    within `cancel_grace_s` kills the host at once. Another run in the same
+    before it waits for its firings, where it would wait for the whole
+    generation, in a `loop()` or `if_()` body too; what the first and the
+    second Ctrl-C do to a run is under Changed (`run()` on the main thread).
+    Where the interrupt is raised in the wait for a host itself (`wfpy
+    models pull`, `wfpy models list --check`, `execute_plan` called on the
+    main thread without `run()`), a second Ctrl-C within `cancel_grace_s`
+    kills the host at once. Another run in the same
     process keeps its host and its generations, unless a host ignores the
     cancel and is killed after the grace. A run interrupted while its host
     starts stops the start at once, and one interrupted while it waits for a
@@ -164,11 +204,14 @@ and Claude Code a turn as well.
   `wfpy models pull <name>` downloads a model. What would otherwise
   surprise:
   - `pip install "wfpy[local]"` installs diffusers, transformers,
-    accelerate, safetensors and Pillow, and no PyTorch: install the build
-    for the GPU first. On Python 3.10 it installs nothing at all, since
-    diffusers needs 3.11 or newer: the host then runs on an interpreter of
-    Python 3.11 or newer, named in `[hosts.<name>] python`, which needs no
-    wfpy. A host whose interpreter lacks a package fails the firing with
+    accelerate, safetensors and Pillow (and `peft`, `sentencepiece` and
+    `protobuf`, below). wfpy does not name PyTorch, whose build depends on
+    the GPU, but accelerate (1.16: `torch>=2.6.0`) and peft (0.22:
+    `torch>=1.13.0`) require it, so without a PyTorch 2.6 or newer pip
+    installs PyPI's build (on Linux x86-64 a CUDA build of several GB),
+    replacing an older one: install the build for the GPU first. A host can also run on an interpreter of its own, of Python 3.11
+    or newer, named in `[hosts.<name>] python`, which needs no wfpy. A
+    host whose interpreter lacks a package fails the firing with
     `engine-missing`, naming the interpreter and the way out.
   - A model is loaded from the Hugging Face cache of the host's interpreter
     (its `HF_HOME`, which a host's `env` may set), and a download goes
@@ -236,12 +279,14 @@ and Claude Code a turn as well.
     cache, in the cache and refused (with the reason), not in the cache, or
     not checked because its host cannot start or cannot run the engine; the
     exit status is then 1 when one would not load.
-  - On CUDA, the memory budget is checked when a model loads, and only
-    then: a load that does not fit is refused with `no-memory`, which gives
-    the figures, and a generation is never refused for memory. Without
-    `memory_mb`, the free memory of the device, and what the host's PyTorch
-    holds unused, less `headroom_mb` (2048 by default), must hold the
-    model's weights; with `memory_mb`, what is left of it once the loaded
+  - The memory budget is checked when a model loads, and only then: a load
+    that does not fit makes room as its models' `residency` allows (below),
+    and one that still does not fit is refused with `no-memory`, which gives
+    the figures; a generation is never refused for memory. On the CPU and
+    MPS only `memory_mb` is checked, by the weights read from the model's
+    files. On CUDA, without `memory_mb`, the free memory of the device, and
+    what the host's PyTorch holds unused, less `headroom_mb` (2048 by
+    default), must hold the model's weights; with `memory_mb`, what is left of it once the loaded
     models' weights and their largest generations so far are counted. A
     generation larger than the model's earlier ones (a first one, or a
     larger size) can take the host past its budget, measured by the memory
@@ -287,10 +332,7 @@ and Claude Code a turn as well.
     (`negative_prompt = "{in.Avoid}"`): an input it names is used, and a
     prompt that names some inputs must leave none that neither names. With
     a prompt that names no input, only the inputs the negative prompt does
-    not name follow it. A class whose prompt names some inputs was refused
-    as leaving the negative prompt's input unused. A class whose prompt
-    names no input was accepted, and the inputs its negative prompt names
-    were added to the prompt as well; they no longer are.
+    not name follow it.
   - A negative prompt the pipeline did not use is said: at a guidance of 1
     or below, diffusers turns classifier-free guidance off and drops the
     negative prompt without a word. Read from the pipeline after the call
@@ -392,14 +434,14 @@ and Claude Code a turn as well.
     above it (`Port[File]` below a port named `File`).
   - The sidecar's feature `agentTransports` is not a flag. It gives, per
     transport, whether it is a generation transport and whether it is
-    available or reserved (`http-media`, with the decorator's refusal);
+    available or reserved (no transport of 1.5.0 is reserved);
     for `local`, the field it requires (`model`), every field of an agent
     as used, forced, ignored (a run does not act on it) or refused, the
     spellings of a refused field's default that are taken, the values of a
     field it takes that are refused, what the prompt is with a template and
     without one, the extensions, the default limit and the status of each
-    kind (video is `notBuilt`: no engine of this version makes one from a
-    model), and the option schema (type, kinds, bounds, notes, the names
+    kind (`available`: image and video on `local`, image only on
+    `http-media`), and the option schema (type, kinds, bounds, notes, the names
     `sampler` takes and the arguments `extra` may not set); and every name
     `transport=` takes. Whether a model's engine is installed is not in it:
     that is the host's to say.
@@ -454,7 +496,7 @@ and Claude Code a turn as well.
   generation-agents.md, The HTTP media transport). It is a generation agent
   as `local` is: the same template, seeds, output files, validator attempts,
   journal, resume and replay; only where the image is made differs. Images
-  only in this part: a video output is refused when the class is made. It
+  only in 1.5.0: a video output is refused when the class is made. It
   needs `httpx` from the `agent` extra, imported by the firing only, so the
   class is made, planned and exported without it; a firing without it names
   the extra. The extra now holds `httpx` below 1 (`httpx>=0.27,<1`): the
@@ -588,22 +630,23 @@ and Claude Code a turn as well.
     served). A load's `load_timeout_s` counts its own loading only: each of
     its waits for room, one load can have two, is bounded by
     `wait_timeout_s`.
+  - Two models whose weights fit together but not with the largest
+    generation of a loaded one take turns. Without `memory_mb`,
+    `max_concurrent` above 1 counts that many largest generations of the
+    loaded models. A LoRA's load inside a generation is checked with the
+    generations of the loaded models counted, and can release an idle
+    model for its room. A load's `no-memory` message says which models were
+    released for it, which are kept for the run, and whether it would fit
+    with every other model released.
 
 ### Changed
-- Two local models on CUDA whose weights fit together but not with the
-  largest generation of a loaded model now take turns, each released for
-  the other's load, where before both stayed loaded.
-- On the CPU and MPS, a host's `memory_mb` now checks each load by the
-  weights read from the model's files, where before it checked nothing
-  there.
-- Without `memory_mb`, `max_concurrent` above 1 now counts that many
-  largest generations of the loaded models in a load's check.
-- A LoRA's load inside a generation is checked with the generations of the
-  loaded models counted, and can release an idle model for its room.
-- A load that does not fit is no longer refused at once by default: see
-  `residency`. A load's `no-memory` message says which models were released
-  for it, which are kept for the run, and whether it would fit with every
-  other model released. One local model on a host is checked as before.
+- wfpy 1.5.0 needs Python 3.11 or newer; 1.4.1 ran on 3.10. The
+  libraries of the new `local` and `video` extras (diffusers,
+  transformers, accelerate, Pillow, peft, imageio) need 3.11, and the
+  extras install on wfpy's own interpreter. On Python 3.10, stay on wfpy
+  1.4.1 (`pip install "wfpy<1.5"`), or move to an interpreter of 3.11 or
+  newer. The `tomli` dependency, which
+  wfpy installed on 3.10 only, is gone. CI runs 3.11, 3.12 and 3.13.
 - `run()` called on the main thread runs the plan on a thread of its own
   (`wfpy-run`) and waits for it: a Ctrl-C is a request to stop, never an
   exception raised inside the run. The first stops the run once the
@@ -669,6 +712,20 @@ and Claude Code a turn as well.
     start time, to the second off Linux; `wfpy.cli.main()` called inside
     another program and interrupted leaves its `sys.excepthook` (and, for
     `run`, its SIGINT handler) in place, since it ends the process.
+- A generation agent's failure on `transport="local"` says
+  `FAILED on fire #N: ...`, without the `after 0 API request(s)` it
+  printed: a model on the machine sends no request. On `http-media` the
+  count stays, and counts only the requests that reached the server (a
+  request that could not connect was counted, so a server that refused
+  every connection gave `after 3 API request(s)`). `#N` is the number
+  the stop's line, a conversing agent's line and the firing's file
+  names use (the node's firings before it, from 0); the journal and the
+  run record count a firing once done, so the first is `fireCount` 1
+  there.
+- The run record of a run a model host's error ended keeps the host's
+  code: `error.code` in `run.wf-run.json` (`not-cached`, `no-memory`,
+  and the rest of the host's codes), and `error.cause.code` where a
+  stop waited for the firing that failed.
 - A `File` input that is not text reaches an agent by its path, and is no
   longer read into its payload. An image, audio, video, an archive or a PDF
   was read as text with replacement characters, and its first 200,000
@@ -836,12 +893,59 @@ and Claude Code a turn as well.
   bytes literal next to a text literal with an error that neither the
   export nor the plan handled: the diagram was lost and the plan ended on a
   traceback. libcst 1.10.0 also refuses two forms that Python runs: a line
-  that holds only a backslash before a statement, and, on Python 3.10 and
-  3.11, a generator without parentheses in an f-string's field
+  that holds only a backslash before a statement, and, on Python 3.11, a
+  generator without parentheses in an f-string's field
   (`f"{x for x in y}"`). The IDE draws no node of such a file and gives
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- `wfpy run` whose output nobody reads any more (an IDE's window closed
+  while it stops the run, a `wfpy run x.py | head -1`) runs as it does
+  with a reader. A print to the pipe with no reader raised
+  `BrokenPipeError` inside the firing in flight, wfpy's own line at its
+  end or the task's own print: the firing was lost, a Ctrl-C's stop was
+  no longer the stop asked (its record named the broken pipe as its
+  cause), no trace was written, and the interpreter's flush at exit ended
+  the process with 120. Now the first write that finds its reader gone
+  (`EPIPE`, `ECONNRESET`; `EIO`, `ENXIO` for a terminal hung up) points
+  that descriptor at the null device, for the rest of the process: the
+  firing goes on, the record, trace and checkpoint are written, and the
+  process ends by SIGINT after a stop and with 0 after a finished run.
+  With no signal the run goes on to its end. A child started after that
+  inherits the null device; a tool's output, which wfpy streams through
+  its own, is read to its end. A library caller of `run()` keeps its own
+  streams: there wfpy's own lines are lost rather than the firing they
+  are printed in, a tool's output is still read to its end (its stream
+  thread stopped at the first failed write, and a tool that printed more
+  than a pipe holds then waited for ever), and a task's own print fails
+  as the caller's stream fails. Of 300 runs whose pipes were closed at an
+  instant drawn over the run, with no SIGINT, one or two, none ends with
+  120, each leaves its record and trace, and each gives its output once
+  (resumed where it was stopped); before, 231 ended with 120 and 189 gave
+  an output twice.
+- A firing happens whole or not at all. One that failed after it had
+  queued its output (the line printed at its end, an overlay's record of
+  its second output port, a tool's result put in the shared context, an
+  agent's debug files) was given back its input and kept its output: its
+  checkpoint held both, and a resume fired it again, so its output came
+  out twice. Now a firing's outputs are held until the firing has
+  returned, and queued only then; a firing that fails before that leaves
+  none of them, gives back its input and puts back its fire count and an
+  agent's firing without input (a resume did not fire such an agent
+  again). Its journal entry is written before its outputs are queued, so
+  that a consumer's entry always follows its producer's; an entry that
+  cannot be written leaves the firing done (its outputs queued, its input
+  consumed, an agent's turn not asked again) and fails the run after it,
+  as before. A firing replayed from the journal holds to the same, and a
+  nested workflow's output whose copy into the run's folder fails stays
+  in the child. What an action did besides its tokens (its task's fields,
+  a conversation, the shared context, files) is not undone, as when the
+  action raises.
+- A StreamBlocks node's outputs are recorded as its edges' last tokens, as
+  every other step records them. A `run=False` node that hands its network
+  on, and an instance's outputs, put their tokens on the queues without
+  recording them, so a run's overlay drew those edges as never having
+  carried a token.
 - A Ctrl-C during `wfpy run` no longer leaves a run that never ends, a
   `RuntimeError: cannot release un-acquired lock` in place of the
   interrupt, or a lock of a queue or of the process held: it was raised
@@ -1123,12 +1227,11 @@ and Claude Code a turn as well.
 - The stuck detector ends its turn when its caller is cancelled: the agent is
   sent `session/cancel`, and the prompt and the monitor have ended when the
   cancellation goes on. They were left running until the event loop was
-  closed, and the agent was not told. A run reaches this when it is
-  interrupted (Ctrl-C) during the turn of an agent in a `loop()` body or an
-  `if_()` branch, from Python 3.11 on; a top-level agent fires on a worker
-  thread and is not cancelled so. The agent is given half a second to be
-  told: on Python 3.10, where the whole event loop is cancelled at an
-  interrupt, the notice cannot be written and the run ends without it.
+  closed, and the agent was not told. Since `run()` runs a plan off the
+  main thread (Changed), its Ctrl-C does not cancel a turn this way;
+  `execute_plan` called on the main thread without `run()` does, for an
+  agent in a `loop()` body or an `if_()` branch. The agent is given half a
+  second to be told.
 - An agent with `ask_user=True` on ACP may use the `ask_user` tool it is
   served. The tool policy line of an agent without native tools told it
   "Do not use external tools, shell commands, or MCP", and `ask_user` is
@@ -1187,6 +1290,20 @@ and Claude Code a turn as well.
   last entry's line to the new last one. Each comment stays where it is.
 
 ### Documentation
+- `examples/18_generation_agents.py`: a text made into a picture, and the
+  picture made into another in a style, by two generation agents on the
+  fake engine, so that it runs offline with no extra. Its docstring says
+  what to change for a local model and for a hosted API.
+  `tests/test_examples.py` holds a PNG token by its name, its signature and
+  its size.
+- The skill `wfpy-agent-nodes` has a section on generation agents: the two
+  transports, the prompt template, image inputs and their roles, the
+  options and the seeds, what a generation agent refuses or ignores of a
+  conversing agent's fields, where the model and its host are named, and
+  what a run prints. Each of its sentences is run by
+  `tests/test_shipped_skill_claims.py`. `wfpy-workflow-builder` routes an
+  image or video model to it.
+- The README has a section on generation agents.
 - A Codex session is opened in its own CLI with `codex resume <id>` (a
   subcommand, not an option). The README names it with the `claude` and
   `opencode` commands, and the `resume` line of a connectors file that gives

@@ -20,6 +20,7 @@ real debugging time, each with the evidence for it.
 | Writing or fixing one node, or saying which of its actions fires | `wfpy-actor-authoring` |
 | Wiring nodes, nesting workflows, building a loop | `wfpy-graph-composition` |
 | Putting an LLM in the graph, or loading a skill into one | `wfpy-agent-nodes` |
+| Putting an image or video model in the graph | `wfpy-agent-nodes`, "A model that draws is an agent" |
 | Starting a project, or deciding where a file goes | this file, below |
 
 Read one leaf, not all of them.

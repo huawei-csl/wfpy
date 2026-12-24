@@ -62,14 +62,9 @@ import os
 import re
 import shlex
 import shutil
-import sys
+import tomllib
 from pathlib import Path
 from typing import Any
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # Python 3.10: the standard library has no tomllib
-    import tomli as tomllib
 
 #: The agents wfpy knows how to spawn without being told.
 KNOWN: dict[str, dict[str, Any]] = {

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ._run_artifacts import _record_edge_token
+from ._stdio_runtime import say
 from .core import TaskMeta
 from .types import Resource, infer_resource_kind
 
@@ -158,7 +159,7 @@ def _step_streamblocks_instance(
             argv.append("--keep-artifacts")
 
     if verbose:
-        print(f"[wfpy][streamblocks] {actor.name}: {' '.join(argv)}", flush=True)
+        say(f"[wfpy][streamblocks] {actor.name}: {' '.join(argv)}", flush=True)
 
     proc = subprocess.run(
         argv,

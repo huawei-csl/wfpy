@@ -9,16 +9,11 @@ CHANGELOG's heading, is held to `pyproject.toml` here.
 from __future__ import annotations
 
 import re
-import sys
+import tomllib
 from importlib.metadata import version
 from pathlib import Path
 
 import wfpy
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # Python 3.10: the standard library has no tomllib
-    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 

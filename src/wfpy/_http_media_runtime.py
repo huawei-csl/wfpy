@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wfpy import _generation_runtime as gen
+from wfpy._stdio_runtime import say
 
 if TYPE_CHECKING:
     from wfpy._http_media_client import Reply, Session
@@ -957,6 +958,7 @@ def _send(
         except client.Unverified as exc:
             raise _unverified(server.endpoint, exc) from None
         except client.NOT_SENT as exc:
+            counts["requests"] -= 1  # it did not reach the server
             why = f"could not connect to {server.endpoint} ({exc})"
             if attempt == ATTEMPTS:
                 raise Failure(f"{why}, in {ATTEMPTS} attempts") from None
@@ -1257,7 +1259,7 @@ class _Said:
 
     def line(self, text: str) -> None:
         """A line of the run's output."""
-        print(self.text(text))
+        say(self.text(text))
 
 
 def invoke(
@@ -1320,9 +1322,11 @@ def _fire(
         texts = gen._text_values(payload, names, input_ports)
         params = payload.get("parameters") or {}
         avoided = gen.negative_inputs(options, names)
-        prompt = gen.render(
-            gen.prompt_template(spec), texts, params, append=True, leave_out=avoided
-        )
+        template = gen.prompt_template(spec)
+        prompt = gen.render(template, texts, params, append=True, leave_out=avoided)
+        empty = gen.empty_prompt_line(instance, template, prompt, names, avoided)
+        if empty and attempt == 0:  # the same prompt at each attempt: said once
+            said.line(empty)
         negative = options.get("negative_prompt")
         negative_text = gen.render(str(negative), texts, params, append=False) if negative else None
         images = gen._image_paths(payload, gen.image_roles(input_ports, options))

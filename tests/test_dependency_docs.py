@@ -8,13 +8,8 @@ expect another version, and nothing else would notice.
 from __future__ import annotations
 
 import re
-import sys
+import tomllib
 from pathlib import Path
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # Python 3.10: the standard library has no tomllib
-    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,7 +21,7 @@ NAMED_ONLY = {"dev"}
 def _declared() -> list[tuple[str, str, str]]:
     """`(group, package, bound)` for every requirement of the project: the
     group is `core` or the extra's name, the bound what follows the name up to
-    an environment marker (`>=2.0` of `tomli>=2.0; python_version < '3.11'`)."""
+    an environment marker (`>=2.0` of `name>=2.0; sys_platform == 'linux'`)."""
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     groups = {"core": project["dependencies"], **project["optional-dependencies"]}
     declared = []

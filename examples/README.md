@@ -17,7 +17,8 @@ wfpy plan examples/01_simple_task.py --format graph # the graph as JSON
 ```
 
 Nothing here needs credentials, a network, or an optional dependency — the one
-agent example (09) uses the offline `transport="mock"`.
+agent example (09) uses the offline `transport="mock"`, and the generation
+example (18) the fake engine of `model="fake"`.
 
 ## The dataflow model
 
@@ -61,6 +62,16 @@ IDE.
 | 16 | [`16_chat_start.py`](16_chat_start.py) | The smallest agent workflow, a starting point for the agent chat |
 | 17 | [`17_writer_critic.py`](17_writer_critic.py) | A writer agent and a critic agent in a loop, bounded by an editor task |
 
+## Generation agents
+
+An image or video model as an `@agent`. It runs offline on wfpy's fake
+engine, which writes a small PNG and needs no extra; its docstring says how
+to point the same agents at a local model or a hosted API.
+
+| | Example | Shows |
+|---|---|---|
+| 18 | [`18_generation_agents.py`](18_generation_agents.py) | A text becomes a picture, and a picture with a text becomes another picture: two generation agents on `transport="local"` |
+
 ## Advanced: workflows that write workflows
 
 [`advanced/`](advanced/README.md) holds five more, in which an agent emits a
@@ -80,4 +91,5 @@ network-level view: sources, sinks, fan-out, feedback. 09 is the payoff — an L
 agent slotted into the same model. 10–12 then apply that model to
 multi-agent orchestration: fan out and reduce, route, and loop. 13–17 build
 larger workflows from the same pieces: a workflow as a node, files and
-viewers, a graph of eleven nodes, and a loop with an agent on both sides.
+viewers, a graph of eleven nodes, and a loop with an agent on both sides. 18
+puts a model that draws in the graph, as an agent with ports like the others.

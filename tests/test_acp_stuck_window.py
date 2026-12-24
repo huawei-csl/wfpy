@@ -288,7 +288,7 @@ def test_an_event_that_arrives_with_the_end_of_the_turn_does_not_fail_it():
     With the default window that is five minutes of nothing after the
     answer, and then a failed firing with an empty message. From Python 3.12
     on `wait_for` passes the cancellation on, and this test holds on the old
-    monitor too: it is the 3.10 and 3.11 runs that it guards."""
+    monitor too: it is the 3.11 runs that it guards."""
 
     class LastEventWithTheAnswer(FakeClient):
         async def the_turn(self, session_id: str):
