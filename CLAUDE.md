@@ -106,6 +106,10 @@ src/wfpy/
 │                              thread's wait, the first stop and the stop at
 │                              once (under `wfpy run`, its hosts and
 │                              descendants ended, found by parent and pid)
+├── _stdio_runtime.py          A run's output with no reader: `say` (wfpy's own
+│                              lines, never failing a firing) and, under
+│                              `wfpy run`, `keep_the_streams` (a stream whose
+│                              reader is gone points at the null device)
 ├── _checkpoint_runtime.py     Run checkpoints: capture/restore a plan's state,
 │                              run.wf-checkpoint.json, resume_from
 ├── _journal_runtime.py        Firing journal (run.wf-journal.jsonl) + per-actor
