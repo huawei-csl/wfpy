@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wfpy import _generation_runtime as gen
+from wfpy._stdio_runtime import say
 
 if TYPE_CHECKING:
     from wfpy._http_media_client import Reply, Session
@@ -1257,7 +1258,7 @@ class _Said:
 
     def line(self, text: str) -> None:
         """A line of the run's output."""
-        print(self.text(text))
+        say(self.text(text))
 
 
 def invoke(

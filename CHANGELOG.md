@@ -842,6 +842,44 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- `wfpy run` whose output nobody reads any more (an IDE's window closed
+  while it stops the run, a `wfpy run x.py | head -1`) runs as it does
+  with a reader. A print to the pipe with no reader raised
+  `BrokenPipeError` inside the firing in flight, wfpy's own line at its
+  end or the task's own print: the firing was lost, a Ctrl-C's stop was
+  no longer the stop asked (its record named the broken pipe as its
+  cause), no trace was written, and the interpreter's flush at exit ended
+  the process with 120. Now the first write that finds its reader gone
+  (`EPIPE`, `ECONNRESET`; `EIO`, `ENXIO` for a terminal hung up) points
+  that descriptor at the null device, for the rest of the process: the
+  firing goes on, the record, trace and checkpoint are written, and the
+  process ends by SIGINT after a stop and with 0 after a finished run.
+  With no signal the run goes on to its end. A child started after that
+  inherits the null device; a tool's output, which wfpy streams through
+  its own, is read to its end. A library caller of `run()` keeps its own
+  streams: there wfpy's own lines are lost rather than the firing they
+  are printed in, a tool's output is still read to its end (its stream
+  thread stopped at the first failed write, and a tool that printed more
+  than a pipe holds then waited for ever), and a task's own print fails
+  as the caller's stream fails. Of 300 runs whose pipes were closed at an
+  instant drawn over the run, with no SIGINT, one or two, none ends with
+  120, each leaves its record and trace, and each gives its output once
+  (resumed where it was stopped); before, 231 ended with 120 and 189 gave
+  an output twice.
+- A firing happens whole or not at all. One that failed after it had
+  queued its output (the line printed at its end, an overlay's record of
+  its second output port, a tool's result put in the shared context, an
+  agent's debug files, the journal's write) was given back its input and
+  kept its output: its checkpoint held both, and a resume fired it again,
+  so its output came out twice. Now a firing's outputs are held until the
+  firing has returned and its journal entry is written, and queued only
+  then; a firing that fails before that leaves none of them, gives back
+  its input and puts back its fire count and an agent's firing without
+  input (a resume did not fire such an agent again). A firing replayed
+  from the journal holds to the same, and a nested workflow's output
+  whose copy into the run's folder fails stays in the child. What an
+  action did besides its tokens (its task's fields, a conversation, the
+  shared context, files) is not undone, as when the action raises.
 - A Ctrl-C during `wfpy run` no longer leaves a run that never ends, a
   `RuntimeError: cannot release un-acquired lock` in place of the
   interrupt, or a lock of a queue or of the process held: it was raised

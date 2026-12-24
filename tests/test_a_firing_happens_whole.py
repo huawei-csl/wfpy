@@ -1,0 +1,358 @@
+"""A firing happened or did not: there is no third state.
+
+It happened: its inputs consumed, its outputs queued, its journal entry
+written. It did not: its inputs back, no output of it left, nothing
+journalled. A firing that failed after it queued its output used to be
+given back its input and keep its output, and a resume from its checkpoint
+fired it again: its output came out twice. Each test here breaks one point
+of a firing after its action returned, checks the checkpoint of the run
+that failed, mends the point and resumes: the output comes out once.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import wfpy._action_runtime as action_runtime
+import wfpy._journal_runtime as journal_runtime
+import wfpy._step_external_runtime as external_runtime
+import wfpy.runner as runner
+from wfpy import File, Port, action, agent, connect, run, task, tool, workflow
+from wfpy._checkpoint_runtime import decode
+
+
+class Broken(Exception):
+    """The failure a test puts at one point of a firing."""
+
+
+@task
+class Bang:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: str) -> str:
+        return In + "!"
+
+
+@task
+class Ask:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: str) -> str:
+        return In + "?"
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def two() -> None:
+    a, b = Bang(), Ask()
+    connect("Text", a.In)
+    connect(a.Out, b.In)
+    connect(b.Out, "Out")
+
+
+@task
+class Both:
+    """Two output ports: its second is queued after its first."""
+
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+        Copy = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1, "Copy": 1})
+    def go(self, In: str) -> tuple[str, str]:
+        return In + "!", In + "="
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str, "Copy": str})
+def fork() -> None:
+    a, b = Both(), Ask()
+    connect("Text", a.In)
+    connect(a.Out, b.In)
+    connect(b.Out, "Out")
+    connect(a.Copy, "Copy")
+
+
+@tool(
+    cmd=sys.executable,
+    args=[
+        "-c",
+        "import sys; open(sys.argv[2], 'w').write(sys.argv[1] + '!')",
+        "{in.In}",
+        "{out.Out}",
+    ],
+)
+class Write:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[File](direction="out", ext=".txt")
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": File(ext=".txt")})
+def written() -> None:
+    a = Write()
+    connect("Text", a.In)
+    connect(a.Out, "Out")
+
+
+@agent(prompt="say it", transport="mock", mock_outputs={"Out": "said"})
+class Say:
+    """No input port: it fires once, from its budget, not from a token."""
+
+    class Ports:
+        Out = Port[str](direction="out")
+
+
+@workflow(outputs={"Out": str})
+def said() -> None:
+    a, b = Say(), Ask()
+    connect(a.Out, b.In)
+    connect(b.Out, "Out")
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def inner() -> None:
+    a = Bang()
+    connect("Text", a.In)
+    connect(a.Out, "Out")
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def outer() -> None:
+    c, b = inner(), Ask()
+    connect("Text", c.Text)
+    connect(c.Out, b.In)
+    connect(b.Out, "Out")
+
+
+def _checkpoint(run_dir: Path) -> dict[str, Any]:
+    return json.loads((run_dir / "run.wf-checkpoint.json").read_text())
+
+
+def _queues(saved: dict[str, Any]) -> dict[str, list[Any]]:
+    return {q["id"]: [decode(t) for t in q["tokens"]] for q in saved["queues"]}
+
+
+def _fail_then_resume(
+    wf: Any, tmp_path: Path, inputs: dict[str, Any] | None, mend: Any
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run *wf* to its failure, mend it, resume: the checkpoint of the
+    failed run, and the outputs of the resumed one."""
+    out = tmp_path / "wf-out"
+    with pytest.raises(Broken):
+        run(wf, inputs, out_dir=str(out), run_id="first")
+    checkpoint = _checkpoint(out / "first")
+    assert checkpoint["resumable"] is True
+    mend()
+    outputs = run(wf, out_dir=str(out), run_id="second", resume_from=str(out / "first"))
+    return checkpoint, outputs
+
+
+def _break_say(monkeypatch: pytest.MonkeyPatch, starts: str) -> Any:
+    """`say` of the runner raises at the line that starts with *starts*."""
+    real = runner.say
+    broken = {"on": True}
+
+    def say(*values: Any, **kwargs: Any) -> None:
+        if broken["on"] and values and str(values[0]).startswith(starts):
+            raise Broken(f"the line {starts!r}")
+        real(*values, **kwargs)
+
+    monkeypatch.setattr(runner, "say", say)
+    return lambda: broken.update(on=False)
+
+
+def test_a_failure_at_the_line_after_the_action_leaves_no_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewer's case: the action returned, its output was queued, the
+    line printed at the firing's end failed. The output is not left beside
+    the input given back, and the firing's count is put back."""
+    mend = _break_say(monkeypatch, "[wfpy][task] a finished")
+    checkpoint, outputs = _fail_then_resume(two, tmp_path, {"Text": "x"}, mend)
+
+    queues = _queues(checkpoint["plan"])
+    assert queues["WF.Text-->a.In"] == ["x"]
+    assert queues["a.Out-->b.In"] == []
+    assert checkpoint["plan"]["actors"]["a"]["fireCount"] == 0
+    assert outputs == {"Out": ["x!?"]}
+
+
+def test_a_failure_between_two_output_ports_leaves_neither(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first port's token was queued when the second's failed (its
+    overlay record, as a copy of a file can): neither is left."""
+    real = action_runtime._record_edge_token
+    broken = {"on": True}
+
+    def record(plan: Any, q: Any, value: Any) -> None:
+        if broken["on"] and q.from_port == "Copy":
+            raise Broken("the second port")
+        real(plan, q, value)
+
+    monkeypatch.setattr(action_runtime, "_record_edge_token", record)
+    checkpoint, outputs = _fail_then_resume(
+        fork, tmp_path, {"Text": "x"}, lambda: broken.update(on=False)
+    )
+
+    queues = _queues(checkpoint["plan"])
+    assert queues["WF.Text-->a.In"] == ["x"]
+    assert queues["a.Out-->b.In"] == []
+    assert queues["a.Copy-->WF.Copy"] == []
+    assert outputs == {"Out": ["x!?"], "Copy": ["x="]}
+
+
+def test_a_journal_entry_that_cannot_be_written_leaves_the_firing_undone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Journalled is part of happened: a firing whose entry fails is not
+    kept as done and missing from the journal."""
+    real = journal_runtime.Journal.record
+    broken = {"on": True}
+
+    def record(self: Any, plan: Any, actor: Any, *args: Any, **kwargs: Any) -> int:
+        if broken["on"] and actor.name == "a":
+            raise Broken("the journal")
+        return real(self, plan, actor, *args, **kwargs)
+
+    monkeypatch.setattr(journal_runtime.Journal, "record", record)
+    checkpoint, outputs = _fail_then_resume(
+        two, tmp_path, {"Text": "x"}, lambda: broken.update(on=False)
+    )
+
+    queues = _queues(checkpoint["plan"])
+    assert queues["WF.Text-->a.In"] == ["x"]
+    assert queues["a.Out-->b.In"] == []
+    journal = (tmp_path / "wf-out" / "first" / "run.wf-journal.jsonl").read_text()
+    assert '"actor": "a"' not in journal
+    assert outputs == {"Out": ["x!?"]}
+
+
+def test_a_tools_failure_after_its_output_was_queued_leaves_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tool queues its file, then records its result in the shared
+    context: a failure there leaves no file in the queue."""
+    real = external_runtime._apply_context_patch
+    broken = {"on": True}
+
+    def patch(plan: Any, actor: Any, policy: Any, patch: Any, *, source: str) -> Any:
+        ops = (patch or {}).get("ops") or []
+        result = any((op.get("value") or {}).get("phase") == "result" for op in ops)
+        if broken["on"] and result:
+            raise Broken("the tool's result")
+        return real(plan, actor, policy, patch, source=source)
+
+    monkeypatch.setattr(external_runtime, "_apply_context_patch", patch)
+    checkpoint, outputs = _fail_then_resume(
+        written, tmp_path, {"Text": "x"}, lambda: broken.update(on=False)
+    )
+
+    queues = _queues(checkpoint["plan"])
+    assert queues["WF.Text-->a.In"] == ["x"]
+    assert queues["a.Out-->WF.Out"] == []
+    (path,) = [outputs["Out"]] if not isinstance(outputs["Out"], list) else outputs["Out"]
+    assert Path(str(path)).read_text() == "x!"
+
+
+def test_an_agent_without_input_gets_its_firing_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent with no input port fires from its budget: a firing that
+    fails after its output was queued gives the budget back with the
+    output dropped, so the resume fires it, once."""
+    mend = _break_say(monkeypatch, "[wfpy][agent] a step finished")
+    checkpoint, outputs = _fail_then_resume(said, tmp_path, None, mend)
+
+    queues = _queues(checkpoint["plan"])
+    assert queues["a.Out-->b.In"] == []
+    assert checkpoint["plan"]["actors"]["a"]["agentFireBudget"] == 1
+    assert outputs == {"Out": ["said?"]}
+
+
+def test_a_replayed_firing_whose_entry_fails_leaves_no_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A firing replayed from the journal (`--at-step`) is a firing too."""
+    out = tmp_path / "wf-out"
+    run(two, {"Text": "x"}, out_dir=str(out), run_id="whole")
+    real = journal_runtime.Journal.record
+    broken = {"on": True}
+
+    def record(self: Any, plan: Any, actor: Any, *args: Any, **kwargs: Any) -> int:
+        if broken["on"] and actor.name == "a" and kwargs.get("replayed"):
+            raise Broken("the replay's entry")
+        return real(self, plan, actor, *args, **kwargs)
+
+    monkeypatch.setattr(journal_runtime.Journal, "record", record)
+    with pytest.raises(Broken):
+        run(two, out_dir=str(out), run_id="replayed", resume_from=str(out / "whole"), at_step=2)
+    queues = _queues(_checkpoint(out / "replayed")["plan"])
+    assert queues["WF.Text-->a.In"] == ["x"]
+    assert queues["a.Out-->b.In"] == []
+
+    broken["on"] = False
+    outputs = run(two, out_dir=str(out), run_id="again", resume_from=str(out / "replayed"))
+    assert outputs == {"Out": ["x!?"]}
+
+
+def test_a_nested_output_that_cannot_be_passed_on_stays_in_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A nested workflow passes its outputs on as they come: one whose
+    passing fails stays in the child's output queue, not lost."""
+    real = runner._streamed_output_path
+    broken = {"on": True}
+
+    def passed(plan: Any, port_name: str, value: Any, out_dir: Path) -> Any:
+        if broken["on"]:
+            raise Broken("passing it on")
+        return real(plan, port_name, value, out_dir)
+
+    monkeypatch.setattr(runner, "_streamed_output_path", passed)
+    checkpoint, outputs = _fail_then_resume(
+        outer, tmp_path, {"Text": "x"}, lambda: broken.update(on=False)
+    )
+
+    child = checkpoint["plan"]["actors"]["c"]["subPlan"]
+    assert _queues(child)["a.Out-->WF.Out"] == ["x!"]
+    assert _queues(checkpoint["plan"])["c.Out-->b.In"] == []
+    assert outputs == {"Out": ["x!?"]}
+
+
+def test_a_firing_that_happened_queues_its_outputs_in_the_order_it_put_them() -> None:
+    """Held while the firing runs, queued in order when it has happened;
+    a producer of another actor appends at once, as before."""
+
+    class Actor:
+        fire_count = 0
+        agent_fire_budget = None
+
+    out, other = runner.Queue("out"), runner.Queue("other")
+    actor = Actor()
+    actor.out_queues = {"Out": [out]}  # type: ignore[attr-defined]
+    with runner._atomic_firing(actor) as firing:  # type: ignore[arg-type]
+        out.enqueue(1)
+        other.enqueue("x")
+        out.enqueue(2)
+        assert list(out.items) == [] and list(other.items) == ["x"]
+    assert list(out.items) == [1, 2]
+    assert [(q.id, v) for q, v in firing.put] == [("out", 1), ("other", "x"), ("out", 2)]
+
+    with pytest.raises(Broken):
+        with runner._atomic_firing(actor):  # type: ignore[arg-type]
+            actor.fire_count += 1
+            out.enqueue(3)
+            raise Broken("after its output")
+    assert list(out.items) == [1, 2] and actor.fire_count == 0

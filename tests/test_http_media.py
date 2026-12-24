@@ -1983,14 +1983,17 @@ def test_an_endpoint_is_said_without_its_user_password_query_and_fragment(
 
 
 def test_every_text_leaves_the_module_through_its_said() -> None:
-    """The module prints in `_Said.line` only, writes no stream or log of
-    its own, and `invoke`, `check_served` and `start_summary` return only
-    what their `_Said` said: a new line or return cannot forget the key."""
+    """The module prints in `_Said.line` only (by `say`, wfpy's `print` of
+    its own lines), writes no stream or log of its own, and `invoke`,
+    `check_served` and `start_summary` return only what their `_Said` said:
+    a new line or return cannot forget the key."""
     tree = ast.parse(Path(media.__file__).read_text(encoding="utf-8"))
 
     def prints(node: ast.AST) -> int:
         return sum(
-            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "print"
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id in ("print", "say")
             for n in ast.walk(node)
         )
 
