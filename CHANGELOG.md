@@ -869,17 +869,21 @@ and Claude Code a turn as well.
 - A firing happens whole or not at all. One that failed after it had
   queued its output (the line printed at its end, an overlay's record of
   its second output port, a tool's result put in the shared context, an
-  agent's debug files, the journal's write) was given back its input and
-  kept its output: its checkpoint held both, and a resume fired it again,
-  so its output came out twice. Now a firing's outputs are held until the
-  firing has returned and its journal entry is written, and queued only
-  then; a firing that fails before that leaves none of them, gives back
-  its input and puts back its fire count and an agent's firing without
-  input (a resume did not fire such an agent again). A firing replayed
-  from the journal holds to the same, and a nested workflow's output
-  whose copy into the run's folder fails stays in the child. What an
-  action did besides its tokens (its task's fields, a conversation, the
-  shared context, files) is not undone, as when the action raises.
+  agent's debug files) was given back its input and kept its output: its
+  checkpoint held both, and a resume fired it again, so its output came
+  out twice. Now a firing's outputs are held until the firing has
+  returned, and queued only then; a firing that fails before that leaves
+  none of them, gives back its input and puts back its fire count and an
+  agent's firing without input (a resume did not fire such an agent
+  again). Its journal entry is written before its outputs are queued, so
+  that a consumer's entry always follows its producer's; an entry that
+  cannot be written leaves the firing done (its outputs queued, its input
+  consumed, an agent's turn not asked again) and fails the run after it,
+  as before. A firing replayed from the journal holds to the same, and a
+  nested workflow's output whose copy into the run's folder fails stays
+  in the child. What an action did besides its tokens (its task's fields,
+  a conversation, the shared context, files) is not undone, as when the
+  action raises.
 - A Ctrl-C during `wfpy run` no longer leaves a run that never ends, a
   `RuntimeError: cannot release un-acquired lock` in place of the
   interrupt, or a lock of a queue or of the process held: it was raised

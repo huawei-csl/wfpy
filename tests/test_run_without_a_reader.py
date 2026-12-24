@@ -20,6 +20,7 @@ lets the firing go.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -523,3 +524,56 @@ def test_a_kept_stream_points_its_descriptor_at_the_null_device() -> None:
     stream.close()
     with pytest.raises(ValueError):
         kept.write("closed by the program\n")
+
+
+class _Failing:
+    """A stream whose first write fails with *code*, as a write to a
+    terminal hung up does (EIO, ENXIO); the later ones are kept."""
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+        self.written: list[str] = []
+
+    def write(self, text: str) -> int:
+        if not self.written and self.code:
+            code, self.code = self.code, 0
+            raise OSError(code, os.strerror(code))
+        self.written.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.ENXIO])
+def test_a_terminal_hung_up_is_a_reader_gone(code: int) -> None:
+    """EIO and ENXIO, a terminal's, are a reader gone as EPIPE is: the
+    descriptor is pointed at the null device and the write made again."""
+    from wfpy._stdio_runtime import _Kept
+
+    read, write = os.pipe()
+    try:
+        stream = _Failing(code)
+        kept = _Kept(stream, write)
+        assert kept.write("after the hang-up\n") == len("after the hang-up\n")
+        assert kept.lost and stream.written == ["after the hang-up\n"]
+        assert os.path.samestat(os.fstat(write), os.stat(os.devnull))
+    finally:
+        os.close(read)
+        os.close(write)
+
+
+def test_a_full_disk_is_not_a_reader_gone() -> None:
+    """ENOSPC is a fault of the program's own, said as it comes."""
+    from wfpy._stdio_runtime import _Kept
+
+    read, write = os.pipe()
+    try:
+        kept = _Kept(_Failing(errno.ENOSPC), write)
+        with pytest.raises(OSError) as raised:
+            kept.write("no room\n")
+        assert raised.value.errno == errno.ENOSPC and not kept.lost
+        assert not os.path.samestat(os.fstat(write), os.stat(os.devnull))
+    finally:
+        os.close(read)
+        os.close(write)

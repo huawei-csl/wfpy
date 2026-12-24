@@ -311,10 +311,13 @@ def _held(queue: "Queue") -> bool:
 class _atomic_firing:
     """A firing happens whole or not at all.
 
-    It happened: its inputs consumed, its outputs queued, its journal entry
-    written. Or it did not: its inputs back at the head of their queues, in
-    order, no output of it left in a queue, nothing journalled. There is no
-    third state for a checkpoint to save and a resume to repeat.
+    It happened: its inputs consumed, its outputs queued. Or it did not: its
+    inputs back at the head of their queues, in order, no output of it left
+    in a queue, nothing journalled. There is no third state for a checkpoint
+    to save and a resume to repeat. A firing whose body returned has
+    happened, whatever its journal entry's write does: the journal is the
+    record of a firing, not part of what it did (an agent's reply is paid
+    for, and its conversation keeps the turn).
 
     Every actor kind takes its tokens before it runs -- an action after its
     guard, a tool or an agent on entry -- so a firing that raised had already
@@ -326,13 +329,19 @@ class _atomic_firing:
     The tokens it puts on its actor's output queues (*actor*'s, when given)
     are held here, and queued only once the body has returned: what fails
     before that (an output's copy, an overlay's write, the line printed at
-    the end, the journal's write in `_step_actor`) leaves no output where a
-    worker downstream could have taken it, and none in a checkpoint beside
-    the inputs given back. The counters the firing spent (its fire count, an
-    agent's firings without input) are put back with its inputs. What the
-    action did beyond its tokens and counters (its task's fields, a
-    conversation, the shared context, files) is not undone, as when an
-    action raises.
+    the end) leaves no output where a worker downstream could have taken
+    it, and none in a checkpoint beside the inputs given back. The counters
+    the firing spent (its fire count, an agent's firings without input) are
+    put back with its inputs. What the action did beyond its tokens and
+    counters (its task's fields, a conversation, the shared context, files)
+    is not undone, as when an action raises.
+
+    Its journal entry is written by `journal`, after the body and before the
+    outputs are queued, so that an entry of a consumer always follows its
+    producer's. An entry that cannot be written (an interrupt included)
+    leaves the firing happened: its outputs are queued, its inputs and
+    counters stay spent, and the error is raised by `raise_unjournalled`
+    once the firing is closed.
     """
 
     def __init__(self, actor: "RuntimeActor | None" = None) -> None:
@@ -340,6 +349,22 @@ class _atomic_firing:
         # What the firing took and put, in order: the journal records both.
         self.taken: list[tuple[Queue, Any]] = []
         self.put: list[tuple[Queue, Any]] = []
+        self.unjournalled: BaseException | None = None
+
+    def journal(self, write: Callable[[], Any]) -> None:
+        """Write the firing's journal entry with *write*, its body done: a
+        failure of the write is kept, to be raised once the firing has
+        happened (`raise_unjournalled`), never undoing it."""
+        try:
+            write()
+        except BaseException as exc:  # noqa: BLE001 - raised after the firing
+            self.unjournalled = exc
+
+    def raise_unjournalled(self) -> None:
+        """Raise the error of an entry that could not be written, if any."""
+        error, self.unjournalled = self.unjournalled, None
+        if error is not None:
+            raise error
 
     def __enter__(self) -> "_atomic_firing":
         self._outer = (
@@ -1400,10 +1425,11 @@ def _step_actor(
     journal = plan.journal
     actor.replayed = False
     if journal is not None and journal.replaying:
-        # A replayed firing is a firing: its outputs are queued once its
-        # entry is written, or not at all.
-        with _atomic_firing(actor):
-            replayed = journal.replay_firing(plan, actor)
+        # A replayed firing is a firing: its outputs are queued after its
+        # entry, and it has happened whatever the entry's write does.
+        with _atomic_firing(actor) as replay:
+            replayed = journal.replay_firing(plan, actor, replay)
+        replay.raise_unjournalled()
         if replayed is not None:
             actor.replayed = replayed
             return replayed
@@ -1419,10 +1445,14 @@ def _step_actor(
     try:
         with _atomic_firing(actor) as firing:
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
-            # Inside the firing: an entry that cannot be written leaves the
-            # firing undone, not done and missing from the journal.
+            # Before its outputs are queued, so that a consumer's entry
+            # follows it; a write that fails is raised once the firing has
+            # happened, as it was raised before the journal moved in here.
             if fired and journal is not None:
-                journal.record(plan, actor, firing.taken, firing.put, context_version)
+                firing.journal(
+                    lambda: journal.record(plan, actor, firing.taken, firing.put, context_version)
+                )
+        firing.raise_unjournalled()
     except BaseException as exc:
         _note_failed_firing(exc, plan, actor)
         raise

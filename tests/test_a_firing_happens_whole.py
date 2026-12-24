@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import wfpy._action_runtime as action_runtime
+import wfpy._invoke_runtime as invoke_runtime
 import wfpy._journal_runtime as journal_runtime
 import wfpy._step_external_runtime as external_runtime
 import wfpy.runner as runner
@@ -213,30 +215,133 @@ def test_a_failure_between_two_output_ports_leaves_neither(
     assert outputs == {"Out": ["x!?"], "Copy": ["x="]}
 
 
-def test_a_journal_entry_that_cannot_be_written_leaves_the_firing_undone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Journalled is part of happened: a firing whose entry fails is not
-    kept as done and missing from the journal."""
+def _break_the_journal(monkeypatch: pytest.MonkeyPatch, *, replayed: bool) -> Any:
+    """`Journal.record` raises for actor ``a`` (its replayed entry, or its
+    live one); the returned call mends it."""
     real = journal_runtime.Journal.record
     broken = {"on": True}
 
     def record(self: Any, plan: Any, actor: Any, *args: Any, **kwargs: Any) -> int:
-        if broken["on"] and actor.name == "a":
+        if broken["on"] and actor.name == "a" and bool(kwargs.get("replayed")) == replayed:
             raise Broken("the journal")
         return real(self, plan, actor, *args, **kwargs)
 
     monkeypatch.setattr(journal_runtime.Journal, "record", record)
-    checkpoint, outputs = _fail_then_resume(
-        two, tmp_path, {"Text": "x"}, lambda: broken.update(on=False)
-    )
+    return lambda: broken.update(on=False)
+
+
+#: Each firing of `Counted`, by its input.
+FIRED: list[str] = []
+
+
+@task
+class Counted:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: str) -> str:
+        FIRED.append(In)
+        return In + "!"
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def counted() -> None:
+    a, b = Counted(), Ask()
+    connect("Text", a.In)
+    connect(a.Out, b.In)
+    connect(b.Out, "Out")
+
+
+def test_a_journal_entry_that_cannot_be_written_leaves_the_firing_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The journal is the record of a firing, not part of what it did: a
+    firing whose body returned has happened, whatever the entry's write
+    does. Its output is queued, its input stays consumed, the error is
+    raised after it, and the resume fires it no more."""
+    FIRED.clear()
+    mend = _break_the_journal(monkeypatch, replayed=False)
+    checkpoint, outputs = _fail_then_resume(counted, tmp_path, {"Text": "x"}, mend)
 
     queues = _queues(checkpoint["plan"])
-    assert queues["WF.Text-->a.In"] == ["x"]
-    assert queues["a.Out-->b.In"] == []
-    journal = (tmp_path / "wf-out" / "first" / "run.wf-journal.jsonl").read_text()
-    assert '"actor": "a"' not in journal
+    assert queues["WF.Text-->a.In"] == []
+    assert queues["a.Out-->b.In"] == ["x!"]
+    assert checkpoint["plan"]["actors"]["a"]["fireCount"] == 1
     assert outputs == {"Out": ["x!?"]}
+    assert FIRED == ["x"]
+
+
+@agent(prompt="answer {in.In}", transport="mock", mock_outputs={"Out": "said"}, stateful=True)
+class Talk:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def talked() -> None:
+    a, b = Talk(), Ask()
+    connect("Text", a.In)
+    connect(a.Out, b.In)
+    connect(b.Out, "Out")
+
+
+def test_an_agents_turn_whose_entry_fails_is_not_asked_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stateful agent's reply is paid for and its conversation keeps the
+    turn: an entry that cannot be written leaves the firing done, and the
+    resume does not call the agent again."""
+    calls: list[str] = []
+    real = invoke_runtime.invoke_mock_agent
+
+    def invoke(*args: Any, **kwargs: Any) -> Any:
+        calls.append("call")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(invoke_runtime, "invoke_mock_agent", invoke)
+    mend = _break_the_journal(monkeypatch, replayed=False)
+    out = tmp_path / "wf-out"
+    with pytest.raises(Broken):
+        run(talked, {"Text": "x"}, out_dir=str(out), run_id="first")
+    assert calls == ["call"]
+    checkpoint = _checkpoint(out / "first")
+    queues = _queues(checkpoint["plan"])
+    assert queues["WF.Text-->a.In"] == [] and queues["a.Out-->b.In"] == ["said"]
+    assert len(decode(checkpoint["plan"]["actors"]["a"]["chatHistory"])) == 2
+
+    mend()
+    outputs = run(talked, out_dir=str(out), run_id="second", resume_from=str(out / "first"))
+    assert outputs == {"Out": ["said?"]}
+    assert calls == ["call"]
+
+
+def test_a_firings_entry_comes_before_its_outputs_are_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The entry of a firing is written before its outputs are queued: a
+    consumer's entry always follows its producer's. Here the producer's
+    write waits for the consumer to fire, up to half a second: had the
+    output been queued first, the consumer would fire meanwhile, and its
+    entry would come first."""
+    real = journal_runtime.Journal.record
+    consumed = threading.Event()
+
+    def record(self: Any, plan: Any, actor: Any, *args: Any, **kwargs: Any) -> int:
+        if actor.name == "a":
+            consumed.wait(0.5)
+        if actor.name == "b":
+            consumed.set()
+        return real(self, plan, actor, *args, **kwargs)
+
+    monkeypatch.setattr(journal_runtime.Journal, "record", record)
+    out = tmp_path / "wf-out"
+    assert run(two, {"Text": "x"}, out_dir=str(out), run_id="r") == {"Out": ["x!?"]}
+    lines = (out / "r" / "run.wf-journal.jsonl").read_text().splitlines()
+    actors = [json.loads(line)["actor"] for line in lines if '"seq"' in line]
+    assert actors == ["a", "b"]
 
 
 def test_a_tools_failure_after_its_output_was_queued_leaves_none(
@@ -281,30 +386,27 @@ def test_an_agent_without_input_gets_its_firing_back(
     assert outputs == {"Out": ["said?"]}
 
 
-def test_a_replayed_firing_whose_entry_fails_leaves_no_output(
+def test_a_replayed_firing_whose_entry_fails_is_done(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A firing replayed from the journal (`--at-step`) is a firing too."""
+    """A firing replayed from the journal (`--at-step`) is a firing too:
+    its entry's failure leaves it done, and the next resume fires it no
+    more."""
+    FIRED.clear()
     out = tmp_path / "wf-out"
-    run(two, {"Text": "x"}, out_dir=str(out), run_id="whole")
-    real = journal_runtime.Journal.record
-    broken = {"on": True}
-
-    def record(self: Any, plan: Any, actor: Any, *args: Any, **kwargs: Any) -> int:
-        if broken["on"] and actor.name == "a" and kwargs.get("replayed"):
-            raise Broken("the replay's entry")
-        return real(self, plan, actor, *args, **kwargs)
-
-    monkeypatch.setattr(journal_runtime.Journal, "record", record)
+    run(counted, {"Text": "x"}, out_dir=str(out), run_id="whole")
+    assert FIRED == ["x"]
+    mend = _break_the_journal(monkeypatch, replayed=True)
     with pytest.raises(Broken):
-        run(two, out_dir=str(out), run_id="replayed", resume_from=str(out / "whole"), at_step=2)
+        run(counted, out_dir=str(out), run_id="replayed", resume_from=str(out / "whole"), at_step=2)
     queues = _queues(_checkpoint(out / "replayed")["plan"])
-    assert queues["WF.Text-->a.In"] == ["x"]
-    assert queues["a.Out-->b.In"] == []
+    assert queues["WF.Text-->a.In"] == []
+    assert queues["a.Out-->b.In"] == ["x!"]
 
-    broken["on"] = False
-    outputs = run(two, out_dir=str(out), run_id="again", resume_from=str(out / "replayed"))
+    mend()
+    outputs = run(counted, out_dir=str(out), run_id="again", resume_from=str(out / "replayed"))
     assert outputs == {"Out": ["x!?"]}
+    assert FIRED == ["x"]
 
 
 def test_a_nested_output_that_cannot_be_passed_on_stays_in_the_child(

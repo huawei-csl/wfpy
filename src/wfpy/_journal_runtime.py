@@ -164,11 +164,14 @@ class Journal:
         self.replaying = False
         self._replay.clear()
 
-    def replay_firing(self, plan: Any, actor: Any) -> bool | None:
+    def replay_firing(self, plan: Any, actor: Any, firing: Any = None) -> bool | None:
         """Replay *actor*'s next recorded firing.
 
         ``None``: nothing to replay for it, so fire it live. ``False``: its
-        recorded inputs have not all arrived yet. ``True``: replayed.
+        recorded inputs have not all arrived yet. ``True``: replayed. With
+        *firing* (the runner's ``_atomic_firing`` around it), its entry is
+        written through ``firing.journal``: a write that fails leaves the
+        replayed firing happened, and is raised after it.
         """
         due = self._replay.get(actor_path(plan, actor))
         if not due:
@@ -225,7 +228,12 @@ class Journal:
             plan.context_store = decode(context["store"])
             plan.context_version = context["version"]
             plan.context_commit_seq = context["commitSeq"]
-        self.record(plan, actor, taken, put, context_version, replayed=True)
+        if firing is None:
+            self.record(plan, actor, taken, put, context_version, replayed=True)
+        else:
+            firing.journal(
+                lambda: self.record(plan, actor, taken, put, context_version, replayed=True)
+            )
         return True
 
 
