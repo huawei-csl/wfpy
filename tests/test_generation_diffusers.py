@@ -5661,6 +5661,21 @@ def test_the_estimate_reads_the_weights_from_the_files_and_the_room_from_the_dev
     )
 
 
+def test_the_estimate_names_a_device_that_gives_no_figures(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """On a device with no memory figures (the CPU here, mps on a Mac) the
+    estimate has no room to read, and still names the device, which the
+    run's line says: "model host 'default' (mps), the run's local models"."""
+    folder = _pipeline(tmp_path / "models" / "a", unet_mb=500)
+    with _stub_host(tmp_path, stub_python, {"device": "cpu"}) as host:
+        reply = host.request(
+            {"op": "estimate", "models": [_load(folder, key="a", name="a")]}, timeout=60
+        )
+    assert reply["capacityMb"] is None and reply["fits"] is None
+    assert reply["device"] == "cpu"
+
+
 def _until(ready: Any, seconds: float = 30.0) -> bool:
     deadline = time.monotonic() + seconds
     while not ready() and time.monotonic() < deadline:
@@ -6060,7 +6075,7 @@ def test_a_process_that_does_not_say_what_it_holds_is_left_out_of_the_room(
     from wfpy import _model_host as host_program
 
     bound = host_program._DEVICE_READ_S
-    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "abc"}
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "abcd"}
     with _stub_host(
         tmp_path, stub_python, {"headroom_mb": 0, "load_timeout_s": 90.0}, WFPY_STUB_FREE_MB=3000
     ) as host:
@@ -6075,6 +6090,11 @@ def test_a_process_that_does_not_say_what_it_holds_is_left_out_of_the_room(
             c_took = time.monotonic() - began
         finally:
             os.kill(a["pid"], signal.SIGCONT)
+        # Continued, it sends lines again (a generation's), and the next
+        # reading asks it again.
+        host.request({**_generate(tmp_path, folders["a"], 2), "key": "a"}, timeout=60)
+        d = host.request(_load(folders["d"], key="d", name="d"), timeout=60)
+    assert "leftOut" not in d
     left_out = [{"name": "a", "pid": a["pid"], "boundS": bound}]
     assert b["leftOut"] == left_out and c["leftOut"] == left_out
     # b waited for a once, and its load's time does not hold that wait.

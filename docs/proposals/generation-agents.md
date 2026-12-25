@@ -940,16 +940,17 @@ library is imported, as the host does.
   calls (a load, a generation, a pull, a LoRA's fetch, a load's start) are
   bounded by wfpy's limits through the request's cancel, past which the
   worker is killed (`kill_after_cancel`). The host's own calls have bounds
-  of their own, past which the worker is killed as one that died, the
-  message naming the bound:
+  of their own, each message naming its bound. Past it the worker is
+  killed as one that died, but for the two calls that run beside a model's
+  work, which leave the worker as it is:
 
-  | call | bound | why that long |
-  | --- | --- | --- |
-  | `release` | `WORKER_RELEASE_S`, 10 s | a pipeline's references dropped, a collection and PyTorch's cache given back; the time a worker ended for room gets to release its model and exit (`WORKER_END_S`) |
-  | `lorasMissing` | `WORKER_LOOK_S`, 10 s | a few calls to the file system |
-  | `estimate` | `WORKER_ESTIMATE_S`, 60 s | a model's index and the headers of its weights, nothing loaded |
-  | an estimate's `setup` | `WORKER_START_S`, 300 s | an interpreter that imports PyTorch and diffusers: 4.6 to 5.1 s warm on the GV100, many times that from a cold disk |
-  | an estimate's `device` with `create` | `WORKER_CONTEXT_S`, 60 s | a CUDA context made |
+  | call | bound | past it | why that long |
+  | --- | --- | --- | --- |
+  | `release` | `WORKER_RELEASE_S`, 10 s | the worker killed | a pipeline's references dropped, a collection and PyTorch's cache given back; the time a worker ended for room gets to release its model and exit (`WORKER_END_S`). The review measured 0.57 to 0.85 s on the GV100 |
+  | `lorasMissing` | `WORKER_LOOK_S`, 10 s | the load that asked fails; the worker, whose model may be generating for another firing, stays | a few calls to the file system |
+  | `estimate` | `WORKER_ESTIMATE_S`, 60 s | the worker killed | a model's index and the headers of its weights, nothing loaded |
+  | an estimate's `setup` | `WORKER_START_S`, 300 s | the worker killed | an interpreter that imports PyTorch and diffusers: 4.6 to 5.1 s warm on the GV100, many times that from a cold disk |
+  | an estimate's `device` with `create` | `WORKER_CONTEXT_S`, 60 s | the estimate goes without the device's figures; the worker stays, marked as one that has not answered (below) | a CUDA context made |
 
   A release past its bound frees its model's memory by the kill, and its
   `memoryNow` says so: "its process (pid N) did not answer its release
@@ -957,7 +958,8 @@ library is imported, as the host does.
 - A reading of the device (`device`) has a bound too, `_DEVICE_READ_S`, 5
   s, past which the worker is left as it is: a worker answers it on a
   thread of its own with a few calls into PyTorch, and one deep in a
-  library's call that holds Python's lock can be slow to answer. A worker
+  library's call that holds Python's lock can be slow to answer (the review
+  measured at most 634 ms from a worker generating on the GV100). A worker
   left out is not counted, neither what it holds as room nor its memory as
   free, which can only make the room smaller; it is not asked again until
   it has sent something, so a stopped worker costs a load one bound, once.
@@ -1027,7 +1029,7 @@ reads a `cancel` while a generation runs.
 | `{"op": "release"}` | drops the model, gives PyTorch's cache back, and stays | `memoryNow`, `figures` |
 | `{"op": "estimate", "request": <load request>}` | reads the model's files, without loading | the model's figures |
 | `{"op": "pull", "request": ...}`, `{"op": "lorasMissing", ...}`, `{"op": "fetchLoras", ...}` | a pull's check, and a LoRA's files, through the host's downloads | as the host's |
-| `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device` |
+| `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device`; on a device with no figures (`mps`, `cpu`) `freeMb` null, and `device` when `create` (the estimate's line names it) |
 | `{"op": "cancel", "target": ...}` | marks request `target` | none |
 | `{"op": "answer", "target": ..., ...}` | the host's answer to an `ask` | none |
 
@@ -3971,6 +3973,7 @@ untiled, with `offload = "model"`, a frame count it changes, a cancel, and
 | The memory budget is checked when a model loads: a generation is never refused for memory, and with `memory_mb`, the generation of a model being loaded is counted as the largest known, so its first, or one larger than its earlier ones, can take the host past its budget, which is said once the generation has run (`overBudget`, and a line of the run), and the host then gives PyTorch's cache back. The load's figures are PyTorch's allocated memory, a generation's its reserved memory (nvidia-smi shows each model process's CUDA context on top, 366 to 612 MiB on the GV100, and, for the load's, the cache); without `memory_mb` the free memory is read after the generation's peak | the peak each model reached at each shape (size, count, options) kept by the host, and a refusal before a generation of a shape it has seen that would not fit; a figure of each model's generation kept from an earlier run or given in its table |
 | A generation whose model is released under it more than two times (each by another generation's error) fails | nothing: a model that fails each time is not worth a third load for one generation |
 | The run's estimate starts a process for each model of the run it reads, whether the run reaches that model or not, and one that has made no CUDA context holds nothing of the device and is never ended for room: about 700 MiB of RAM each until the host ends. On a Mac that RAM is the memory the models use | an estimate that reads the files in one process, or ends the processes the run has not reached |
+| The last reading of the room before a load is let go, made with the caches given back when the reading before it was not, is held by no test: it matters only when the pool changes while the load reads the device rather than waits (the wake is then lost, and the next reading is made without a trim), and no gate holds a reading open | a gate on the stand-ins' reading of the device, or a count of the pool's changes in place of the wake |
 | A LoRA's room is decided outside the queue of the loads that wait for room: it is asked inside a generation, waits for nothing, and is refused when it does not fit at once | a LoRA's room served in the queue, the generation waiting for it under its own bound |
 | The NVML reading of a process's CUDA context (`nvmlDeviceGetComputeRunningProcesses_v3`, by ctypes) and the words of CUDA's out-of-memory error the engine reads are held by no drift check: the stand-ins answer neither, and a driver that changes them falls back to the assumed context, or to the error's own words | a check of the real driver's answers beside the drift check |
 | A partial file can be left by a download blocked in the kernel for more than `STOPPED_WAIT_S` (a slow or network file system), which opens a file after the host has read its files; on macOS, by the window of the next row; and on a system that is neither Linux nor macOS, by every download killed, since no process's open files are read there | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |

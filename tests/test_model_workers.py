@@ -556,3 +556,103 @@ def test_an_empty_process_being_ended_is_counted_until_it_has_ended() -> None:
     assert result == [None]
     with host._guard:
         assert host._held() == [("d", 700, 0)]
+
+
+def test_a_look_at_the_loras_past_its_bound_fails_its_load_and_leaves_the_model(
+    tmp_path: Path,
+) -> None:
+    """A load's look at its LoRAs' files runs in a loaded model's process,
+    beside that model's work: past its bound (``WORKER_LOOK_S``) the load
+    that asked fails, naming the bound, and the process stays, with the
+    generation another firing has in flight."""
+    from wfpy import _model_host as host_program
+
+    bound = host_program.WORKER_LOOK_S
+    with _host("slow-look") as host:
+        # A generation of four steps of 4 s: in flight past the bound.
+        a = host.request(_load("a", step_ms=4000), timeout=30)
+        generating = host.submit(_generate(tmp_path, "a", "a1"))
+        assert host.wait_started(generating, 30)
+        look = {
+            **_load("a", look_ms=int(bound * 1000) + 5000),
+            "loras": [{"name": "detail", "model": "org/detail"}],
+        }
+        with pytest.raises(ModelHostError) as err:
+            host.request(look, timeout=bound + 30)
+        assert (
+            f"model 'a': its process (pid {a['pid']}) did not answer its look at its LoRAs "
+            f"within {bound:g} s (WORKER_LOOK_S)"
+        ) in str(err.value)
+        assert _alive(a["pid"])
+        assert host.wait(generating, 60)["outputs"]
+
+
+def test_the_hosts_own_end_ends_its_processes_before_it_exits(tmp_path: Path) -> None:
+    """A host run by its path, with no wfpy: no group kill comes, and no
+    watch of wfpy. Its stdin closed, it ends its processes, the loaded one
+    and the empty one, and has reaped them when its own exit is reaped. The
+    loaded one releases its model first, which takes 3 s here: the host's
+    exit comes after it, where a host that did not end its processes would
+    exit at once and leave them to the kernel."""
+    import json
+
+    from wfpy import _model_host as host_program
+
+    host = subprocess.Popen(
+        [sys.executable, "-I", host_program.__file__],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert host.stdin is not None and host.stdout is not None
+    pids: list[int] = []
+
+    def ask(message: dict[str, Any]) -> dict[str, Any]:
+        assert host.stdin is not None and host.stdout is not None
+        host.stdin.write(json.dumps(message) + "\n")
+        host.stdin.flush()
+        while True:
+            line = json.loads(host.stdout.readline())
+            if line.get("id") == message["id"] and "event" not in line:
+                assert line.get("ok"), line
+                return line
+
+    try:
+        protocol = host_program.PROTOCOL
+        ask({"id": 1, "op": "hello", "protocol": protocol, "host": "own-end", "device": "cpu"})
+        gate = tmp_path / "gate"
+        gate.mkdir()
+        (gate / "release.open").write_text("")
+        settings = {"a": {"release_ms": 3000, "gate": str(gate), "gated": "release"}, "b": {}}
+        for rid, key in ((2, "a"), (3, "b")):
+            loaded = ask(
+                {
+                    "id": rid,
+                    "op": "load",
+                    "key": key,
+                    "engine": "fake",
+                    "name": key,
+                    "model": key,
+                    "settings": settings[key],
+                }
+            )
+            pids.append(int(loaded["pid"]))
+        ask({"id": 4, "op": "release", "key": "b"})
+        assert all(_alive(pid) for pid in pids)
+        closed = time.monotonic()
+        host.stdin.close()
+        assert host.wait(30) == 0
+        took = time.monotonic() - closed
+        assert [pid for pid in pids if _alive(pid)] == []
+        # a released its model at the end of its stdin, and the host waited.
+        assert (gate / "release.reached").read_text().split() == [str(pids[0])]
+        assert took >= 3.0
+    finally:
+        if host.poll() is None:
+            host.kill()
+            host.wait(30)
+        host.stdout.close()
+        for pid in pids:
+            if _alive(pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)

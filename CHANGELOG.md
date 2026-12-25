@@ -620,10 +620,11 @@ and Claude Code a turn as well.
     load answered at once (nothing released for it, the download ended
     with its partial files), and one that dies just after its load never
     enters the pool. No call from the host to a process waits without a
-    bound: a release, an estimate or a look at a model's LoRAs that gets no
-    answer within its bound (`WORKER_RELEASE_S` 10 s, `WORKER_ESTIMATE_S` 60
-    s, `WORKER_LOOK_S` 10 s) kills the process, as one that died, naming the
-    bound; a process that does not say what it holds of the device within
+    bound: a release or an estimate that gets no answer within its bound
+    (`WORKER_RELEASE_S` 10 s, `WORKER_ESTIMATE_S` 60 s) kills the process,
+    as one that died, naming the bound; a look at a loaded model's LoRAs
+    past `WORKER_LOOK_S` (10 s) fails the load that asked and leaves the
+    process, whose model may be generating; a process that does not say what it holds of the device within
     5 s is left out of the room's reading, once, and the load's reply
     (`leftOut`) and the run say so.
   - New fields: in a load's reply `pid`, `startMs`, `contextMb`,

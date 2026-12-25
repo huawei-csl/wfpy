@@ -233,13 +233,15 @@ LOAD_CANCEL_KILL_S = 1.0
 #: The bounds of what the host asks of a worker under no request's cancel
 #: (a request's own calls are bounded by wfpy's limits, through the cancel
 #: and ``kill_after_cancel``). A worker that does not answer within one is
-#: killed, as one that died, and the message names the bound. A release
+#: killed, as one that died, and the message names the bound (but for the
+#: two that run beside a model's work, below, which leave it). A release
 #: (``release``): a pipeline's references dropped, a collection, PyTorch's
 #: cache given back; what a worker does at its end too, which the host
 #: gives ``WORKER_END_S``.
 WORKER_RELEASE_S = 10.0
 #: A look at a loaded model's LoRA files in the cache (``lorasMissing``): a
-#: few calls to the file system.
+#: few calls to the file system. Past it the load that asked fails and the
+#: worker is left as it is: its model may be generating for another firing.
 WORKER_LOOK_S = 10.0
 #: An estimate's reading of a model's files (``estimate``): its index and the
 #: headers of its weights, nothing loaded.
@@ -249,6 +251,8 @@ WORKER_ESTIMATE_S = 60.0
 #: disk and many more from a cold one.
 WORKER_START_S = 300.0
 #: The CUDA context an estimate's first worker makes to read the device.
+#: Past it the estimate goes without the device's figures, and the worker is
+#: left as it is, marked ``unanswered``.
 WORKER_CONTEXT_S = 60.0
 #: wfpy's ``cancel_grace_s`` when a hello gives none: wfpy's default.
 CANCEL_GRACE_ASSUMED_S = 30.0
@@ -505,7 +509,8 @@ class FakeEngine(Engine):
     ``load_ms`` and ``step_ms`` (a negative time blocks), ``decode_ms`` (the
     time after the last step, which a cancel does not end, as a pipeline's
     decode), ``release_ms``, ``fail`` with ``fail_at``, ``crash_at_step``,
-    ``ignore_cancel``, ``stdout_noise``; ``gate`` (a folder) with ``gated``
+    ``ignore_cancel``, ``stdout_noise``, ``look_ms`` (a load's look at its
+    LoRAs' files); ``gate`` (a folder) with ``gated``
     (some of ``load``, ``generate``, ``release``, by commas) stops it at
     those points until a test opens them (``_gate``). ``weights_mb`` and
     ``call_mb`` are
@@ -531,6 +536,12 @@ class FakeEngine(Engine):
         _gate(settings, "load", None)
         _block(int(settings.get("load_ms", 0)), None, ignore_cancel=True)
         return FakeModel(str(request.get("model", "")), settings)
+
+    def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
+        # ``look_ms``: a slow look at the LoRAs' files (a cold cache).
+        settings = dict(request.get("settings") or {})
+        _block(int(settings.get("look_ms", 0)), None, ignore_cancel=True)
+        return False
 
     def estimate(self, request: dict[str, Any], host: Host) -> dict[str, Any]:
         settings = dict(request.get("settings") or {})
@@ -4475,11 +4486,18 @@ def _worker_run(
                 # for this process's next call, not for another process's
                 # load, which the host's room counts it as.
                 whost.torch.cuda.empty_cache()
+            named = ""
             if message.get("create") and whost.torch is None:
                 torch, device = engine.room_device(whost)  # type: ignore[arg-type]
                 if torch is not None and device.startswith("cuda"):
                     whost.make_context(torch, device)
+                elif torch is not None:
+                    # A device with no figures (mps, cpu): its name, which
+                    # the run's estimate line says.
+                    named = device
             result = whost.device_figures()
+            if named and result.get("device") is None:
+                result["device"] = named
         else:
             raise HostError("bad-request", f"no worker request {op!r}")
         whost.send({"id": rid, "ok": True, **result})
@@ -4768,11 +4786,13 @@ class _Worker:
             except ValueError:
                 sys.stderr.write(f"model host: worker {self.pid} wrote a line that is not JSON\n")
                 continue
-            self.unanswered = False
             with self._guard:
                 answers = self._calls.get(message.get("id"))
             if answers is not None:
                 answers.put(message)
+            # After the put: a call past its bound that finds no answer in
+            # its queue has its mark cleared here, never before.
+            self.unanswered = False
         status = self.proc.wait()
         self.ended = _how_ended(status)
         self._exited.set()
@@ -4841,6 +4861,9 @@ class _Worker:
                 except queue.Empty:
                     if deadline is not None and time.monotonic() > deadline:
                         assert timeout is not None
+                        if not answers.empty():
+                            # Its answer came after the last look: read it.
+                            continue
                         raise self._past(what or op, timeout, bound, end_past) from None
                     continue
                 if "_ended" in message:
@@ -5139,7 +5162,9 @@ class WorkerEngine(Engine):
             what="look at its LoRAs",
             timeout=WORKER_LOOK_S,
             bound="WORKER_LOOK_S",
-            end_past=True,
+            # Its model is loaded, and may be generating for another firing:
+            # past the bound the load that asked fails, and the worker stays.
+            end_past=False,
         )
         return bool(reply.get("missing"))
 
@@ -6673,7 +6698,7 @@ class Host:
             except (HostError, Cancelled):
                 return
             if said.get("free") is None:
-                box["figures"], box["device"] = None, ""
+                box["figures"], box["device"] = None, str(said.get("device") or "")
                 return
             worker.cuda = str(said.get("device") or "cuda")
             worker.note(
