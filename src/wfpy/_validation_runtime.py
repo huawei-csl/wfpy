@@ -857,7 +857,9 @@ def _execute_mcp_validator(
     }
 
     try:
-        proc = subprocess.run(
+        from wfpy import _child_group
+
+        proc = _child_group.run(
             [registry.mcp_bridge_cmd] + registry.mcp_bridge_args,
             input=json.dumps(payload),
             capture_output=True,

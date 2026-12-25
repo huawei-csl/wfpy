@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from wfpy import _run_folder
+from wfpy import _child_group, _run_folder
 
 
 def _parse_retry_after_ms(value: str | None) -> int | None:
@@ -234,7 +234,7 @@ def _run_mcp_bridge(
     try:
         cmd = [server_spec.command, *server_spec.args]
         env = _run_folder.environ({**os.environ, **server_spec.env})
-        result = subprocess.run(
+        result = _child_group.run(
             cmd,
             input=request_json,
             capture_output=True,
@@ -484,8 +484,9 @@ def _run_python_tool(
     last_err: Exception | None = None
     for cmd in candidates:
         try:
-            result = subprocess.run(
+            result = _child_group.run(
                 [cmd, str(script)],
+                stdin=subprocess.DEVNULL,
                 cwd=wd,
                 env=_run_folder.environ(),
                 capture_output=True,

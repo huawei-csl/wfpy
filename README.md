@@ -383,6 +383,25 @@ connector's command yet only copies the id too; the connectors file gives it:
 resume = "codex resume {sessionId}"
 ```
 
+### Follow a run's agents
+
+A run serves its events to a viewer such as the wfpy IDE: the output folder
+holds `run.wf-stream.live.json` while it runs, which names the address and the
+token of a stream of server-sent events. Each agent firing, of every transport
+and in a nested workflow too, is said there once at its start and once at its
+end. The `instance` field names the agent, by its path in a nested workflow
+(`inner/draw`).
+
+| Event | Fields beside `instance` |
+|---|---|
+| `agent.message.start` | `fire`, the firing's number. A firing that asks the agent again (a repair, an empty output, a validator's refusal) says each new turn's start, with `turn` |
+| `agent.message.end` | `fire`; `outcome`: `ended`, `failed` or `stopped` (by the run's stop, Ctrl-C); `error`: the first line of the error, when it failed or was stopped; `stopReason`: the turn's own when the firing ended, `error` when it failed, `cancelled` when it was stopped; `session`, as above |
+| `run.finished` | `status`: `done`, `failed` or `stopped` |
+
+The agent's text, its tool calls, a generation's progress and its questions
+come between a firing's start and its end. A firing that a second Ctrl-C
+leaves running is said `stopped` before `run.finished`.
+
 ### Configure connectors
 
 Two optional TOML files add connectors or override the discovered ones. Both

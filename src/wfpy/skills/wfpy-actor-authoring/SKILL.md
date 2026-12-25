@@ -1,6 +1,6 @@
 ---
 name: wfpy-actor-authoring
-description: "Write one wfpy node correctly - a @task, @tool, @source or @viewer, its fields, ports and actions, and the Schedule and Priority that say which action fires. Covers the rules that fail silently: a returned dict is a port map, a field with a default is state not a parameter, File ports need ext=, a @source emits a File object, an action left out of a schedule never fires. Use when adding or fixing a single actor, or when a task has several actions. Triggers: write a task, add an actor, @task, @tool, @source, @viewer, Port, action, guard, schedule, priority, action selection, state machine, produces, consumes, actor state, constructor parameter."
+description: "Write one wfpy node correctly - a @task, @tool, @source or @viewer, its fields, ports and actions, and the Schedule and Priority that say which action fires. Covers the rules that fail silently: a method named action with no return annotation emits nothing, a returned dict is a port map, a field with a default is state not a parameter, File ports need ext=, a @source emits a File object, an action left out of a schedule never fires. Use when adding or fixing a single actor, or when a task has several actions. Triggers: write a task, add an actor, @task, @tool, @source, @viewer, Port, action, guard, schedule, priority, action selection, state machine, produces, consumes, actor state, constructor parameter."
 ---
 
 # Writing one wfpy actor
@@ -56,8 +56,35 @@ and neither says which port gets what: a tuple or a list is handed out by positi
 order `produces` names the ports, and any other value is sent to **every** port. Return
 the dict.
 
+A dict with a key that is no port the action produces, a tuple or a list for several ports
+of another length than `produces` names, and a guard that returns something other than
+`True` or `False` are not refused either: the run prints one `[wfpy][task]` line the first
+time an action of a node does it (`d.split returned a tuple of 3 values for its 2 output
+ports ('A', 'B'), handed out by position, so the value past them went nowhere. ...`).
+
 Use **frozen dataclasses as tokens**, not dicts. Non-resource ports pass values through
 untouched, so a dataclass arrives as itself; a dict invites the rule above.
+
+### A method named `action` needs its return type
+
+A task with no `@action` and one method named `action` has that method as its action, its
+inputs taken from the parameters in port order. It **produces only if the method has a
+return annotation**: without one the action produces nothing, and what it returns is
+dropped.
+
+```python
+def action(self, In):            # WRONG: no annotation -> emits nothing
+    return In.upper()
+
+def action(self, In) -> str:     # emits on every output port
+    return In.upper()
+```
+
+wfpy warns where the class is made, at the method's line (a `UserWarning`:
+`Show.action has no return annotation, so the action wfpy infers from it produces
+nothing, ...`, with the two remedies), the IDE's graph shows the same words on the node,
+and a run that drops such a value prints one `[wfpy][task]` line. Prefer `@action` with
+`consumes` and `produces`: it says the rates.
 
 ## Ports
 
@@ -99,7 +126,8 @@ class Ports:
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of
   the token. An input port does **not** fan in; see `wfpy-graph-composition`.
 - One firing emits exactly **one** token per output port. The count in `produces` does not
-  change that: with `produces={"Out": 2}`, a returned list is one token.
+  change that: with `produces={"Out": 2}`, a returned list is one token, and wfpy warns of
+  such a count where the class is made.
 
 ## Which action fires: a schedule, then guards, then a priority
 
@@ -228,6 +256,10 @@ them: `@guard(lambda self, outcome: outcome.ok)`.
 again on every pass of the scheduler while the token waits (measured: three calls for one
 token). One that mutates state corrupts the run. Count in the action, on the way round.
 
+**A guard returns `True` or `False`.** Anything else is read as Python reads a condition
+(`None`, a guard with no `return`, as false; the text `"no"` as true), and the run prints
+one line saying so the first time.
+
 **A guard that raises counts as false.** wfpy logs `Guard <node>.<action> raised; treating
 as not fireable` with the traceback and carries on, so a typo in a guard gives a run that
 ends without an error and without that action ever firing.
@@ -239,10 +271,11 @@ ends without an error and without that action ever firing.
   graph, which prevents a gate from routing the failure into a repair loop. Run the
   fallible thing as a subprocess inside a `@task` and return its outcome as a token.
 - **`@source`** for the head of a run: no inputs, so nothing can trigger it and nothing can
-  stop it, and wfpy writes the emit-once latch. Its `path` is a **parameter**, so one class
+  stop it, and wfpy writes the emit-once latch (a plain method named `action` is never
+  called there, and wfpy warns of it; one under `@action` replaces the latch). Its `path` is a **parameter**, so one class
   serves many files.
-- **`@viewer`** is a sink: no outputs, no action of its own, and it opens a file **on
-  disk**. An upstream task must have written that file, so the port is `Port[File]`, never
+- **`@viewer`** is a sink: no outputs, no action of its own (a method it has for one is
+  never called, and wfpy warns of it), and it opens a file **on disk**. An upstream task must have written that file, so the port is `Port[File]`, never
   a string that only exists in memory. A viewer class holding no state can be instantiated
   several times, once per artifact to show.
 

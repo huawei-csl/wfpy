@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from wfpy import _run_folder
+from wfpy import _child_group, _run_folder
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import _actor_context_policy, _apply_context_patch
 from wfpy._run_artifacts import _record_edge_token
@@ -45,11 +45,14 @@ def _run_streaming(
     that inherited our stdio used to fail with "(no stderr)", hiding the one
     thing a person needs to see.
     """
-    proc = subprocess.Popen(
+    # A group of its own, as every child a firing waits for (`_child_group`),
+    # so its stdin is not the terminal it could no longer read.
+    proc = _child_group.popen(
         cmd,
         cwd=cwd,
         env=env,
         shell=shell,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -72,7 +75,10 @@ def _run_streaming(
     ]
     for thread in pumps:
         thread.start()
-    returncode = proc.wait()
+    try:
+        returncode = proc.wait()
+    finally:
+        _child_group.ended(proc)
     for thread in pumps:
         thread.join()
     return returncode, "".join(out_tail), "".join(err_tail)
@@ -287,11 +293,12 @@ def _step_external(
             run_cmd, cwd=cwd, env=env, shell=tool_spec.shell
         )
     else:
-        proc = subprocess.run(
+        proc = _child_group.run(
             run_cmd,
             cwd=cwd,
             env=env,
             shell=tool_spec.shell,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             errors="replace",

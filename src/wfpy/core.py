@@ -742,6 +742,19 @@ def _classify_fields(
 def task(cls: type) -> type:
     """Decorator that registers a class as a wfpy task.
 
+    Warns, where the class is made, of what it would drop without a word
+    (`_dropped_values.say_of_the_class`): the other decorators that make a
+    task of a class say it for their own kind."""
+    from wfpy._dropped_values import say_of_the_class
+
+    klass = _task(cls)
+    say_of_the_class(klass, "task")
+    return klass
+
+
+def _task(cls: type) -> type:
+    """The task of class ``cls``, as `task` makes it, said nothing of.
+
     Extracts ports, actions, parameters, and state from the class definition.
     The decorated class gains:
     - ``_wfpy_meta: TaskMeta`` attribute
@@ -942,7 +955,7 @@ def tool(
             resolved_args = [_sub(a) for a in _args]
 
             # Merge environment: OS env ← workflow @config(env=) ← per-tool env
-            from wfpy import _run_folder
+            from wfpy import _child_group, _run_folder
 
             # The run's folder is the firing's run's, not the process's.
             run_env: dict[str, str] = _run_folder.environ()
@@ -957,10 +970,12 @@ def tool(
             if _env:
                 run_env.update(_env)
 
-            result = _subprocess.run(
+            # A group of its own, as every child a firing waits for.
+            result = _child_group.run(
                 [resolved_cmd, *resolved_args],
                 cwd=_cwd,
                 env=run_env,
+                stdin=_subprocess.DEVNULL,
                 capture_output=not inherit_stdio,
                 text=True,
                 shell=shell,
@@ -980,7 +995,7 @@ def tool(
 
     def _wrap_class(klass: type) -> type:
         """Mark a class as an external-tool task."""
-        klass = task(klass)
+        klass = _task(klass)
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         meta.kind = "external"
         meta.tool_spec = ToolSpec(
@@ -1159,7 +1174,7 @@ def agent(
         # frame that runs the statement. `inspect` finds the first class of
         # a name in a file before Python 3.13, not the one in force.
         caller = _sys._getframe(1)
-        klass = task(klass)
+        klass = _task(klass)
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         meta.kind = "agent"
         meta.agent_site = (caller.f_code.co_filename, caller.f_lineno)
@@ -1361,7 +1376,10 @@ def viewer(
     """
 
     def decorator(klass: type) -> type:
-        klass = task(klass)
+        klass = _task(klass)
+        from wfpy._dropped_values import say_of_the_class
+
+        say_of_the_class(klass, "viewer")
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         meta.kind = "viewer"
         normalized_command = command if command is not None else command_name
@@ -1443,7 +1461,11 @@ def streamblocks(
     has_network = isinstance(network, str) and network.strip() != ""
 
     def decorator(klass: type) -> type:
-        klass = task(klass)
+        klass = _task(klass)
+        if facade == "design":
+            from wfpy._dropped_values import say_of_the_class
+
+            say_of_the_class(klass, "streamblocks")
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         if facade == "instance" and not has_network and "network" not in meta.parameters:
             raise TypeError(
@@ -1577,7 +1599,10 @@ def source(
             klass.__annotations__["_wfpy_source_emitted"] = bool
             setattr(klass, "_wfpy_source_emitted", False)
 
-        klass = task(klass)
+        klass = _task(klass)
+        from wfpy._dropped_values import say_of_the_class
+
+        say_of_the_class(klass, "source")
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
         meta.kind = "source"
 

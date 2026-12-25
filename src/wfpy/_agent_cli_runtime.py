@@ -16,7 +16,7 @@ import time
 import types
 from typing import Any
 
-from wfpy import _run_folder
+from wfpy import _child_group, _run_folder
 from wfpy._generation_runtime import GENERATION_TRANSPORTS
 from wfpy._generation_runtime import start_summary as _generation_start_summary
 from wfpy.core import AgentSpec
@@ -104,7 +104,7 @@ def _opencode_run_takes_variant(opencode_argv: tuple[str, ...], env: dict[str, s
     if key in _VARIANT_FLAG_CACHE:
         return _VARIANT_FLAG_CACHE[key]
     try:
-        result = subprocess.run([*opencode_argv, "run", "--help"], capture_output=True,
+        result = _child_group.run([*opencode_argv, "run", "--help"], capture_output=True,
                                 stdin=subprocess.DEVNULL,
                                 text=True, timeout=30, check=False, env=env)
     except (OSError, subprocess.SubprocessError):
@@ -410,7 +410,9 @@ def _run_opencode_process(
         # The run's own stdin is not the agent's. `opencode run` waits for a
         # stdin that is not a terminal to end before it starts: behind a
         # parent that keeps the pipe open (an IDE) the firing waited with it.
-        proc = subprocess.Popen(
+        # A group of its own: the Ctrl-C a terminal sends to wfpy's group
+        # does not end the turn the first stop waits for (`_child_group`).
+        proc = _child_group.popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -496,6 +498,8 @@ def _run_opencode_process(
         except RuntimeError:
             pass
         raise
+    finally:
+        _child_group.ended(proc)
 
     returncode = proc.returncode
     stderr_text = "".join(stderr_chunks)
@@ -1596,7 +1600,7 @@ def _invoke_agent_claude_cli(
         # stdin that is not a terminal to its end and adds it to the prompt:
         # behind a parent that keeps the pipe open (an IDE) the firing waited
         # with it, and what was piped to wfpy became part of the question.
-        proc = subprocess.run(
+        proc = _child_group.run(
             cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -1753,7 +1757,7 @@ def _invoke_agent_codex_cli(
         # The run's own stdin is not Codex's: `codex exec` appends a piped
         # stdin to the prompt, and waits for it to end. Behind a parent that
         # keeps the pipe open (an IDE) the firing waited until its timeout.
-        proc = subprocess.run(
+        proc = _child_group.run(
             cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,

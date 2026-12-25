@@ -57,6 +57,7 @@ from wfpy._generation_runtime import parse_reply as parse_generation_reply
 from wfpy._generation_runtime import prompt_template as generation_template
 from wfpy._generation_runtime import cancelled_by_an_interrupt as generation_cancelled
 from wfpy._elicitation_runtime import ElicitationCancelled
+from wfpy import _agent_firing_events
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
@@ -1421,7 +1422,7 @@ def _dispatch_step(
     elif actor.kind == "external":
         return _step_external(actor, out_dir, plan, verbose)
     elif actor.kind == "agent":
-        return _step_agent(actor, out_dir, plan, verbose)
+        return _agent_firing(actor, out_dir, plan, verbose)
     elif actor.kind == "workflow":
         return _step_workflow(actor, plan, out_dir, verbose)
     elif actor.kind == "viewer":
@@ -1444,6 +1445,26 @@ def _dispatch_step(
         return _step_control_loop(actor, plan, out_dir, verbose, active_scopes)
     else:
         raise ValueError(f"Unknown actor kind: {actor.kind}")
+
+
+def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: bool) -> bool:
+    """`_step_agent`, and the end of the firing it starts in the run's event
+    stream, with its outcome (`_agent_firing_events`)."""
+    try:
+        fired = _step_agent(actor, out_dir, plan, verbose)
+    except BaseException as exc:
+        events = actor.__dict__.pop("_wf_firing_events", None)
+        if events is not None:
+            stopped = isinstance(exc, KeyboardInterrupt) or (
+                _stop_runtime.in_force(plan.options.get("_wf_stop"))
+                and (generation_cancelled(exc) or isinstance(exc, ElicitationCancelled))
+            )
+            events.end("stopped" if stopped else "failed", exc)
+        raise
+    events = actor.__dict__.pop("_wf_firing_events", None)
+    if events is not None:
+        events.end("ended")
+    return fired
 
 
 # ── Internal (dataflow) actors ───────────────────────────────────────────
@@ -1766,6 +1787,11 @@ def _step_agent(
     payload_text = json.dumps(payload, default=str)
 
     # ── Print agent start info (always, matching TS runtime) ─────────
+    if plan.event_stream is not None:
+        # The firing's start in the run's events; `_agent_firing` publishes its end.
+        actor.__dict__["_wf_firing_events"] = _agent_firing_events.begin(
+            plan.event_stream, "/".join([*plan.overlay_path_prefix, actor.name]), actor.fire_count
+        )
     output_names = ", ".join(meta.output_ports)
     # The provider is the HTTP transport's; the usage summary at the end of
     # the firing reads it for a cost that an OpenRouter reply did not carry.
@@ -2026,14 +2052,11 @@ def _step_agent(
 
     # Live event sink: when a run event stream is active, agents publish their message
     # deltas / tool calls to it (tagged with this instance) for read-only observers (IDE).
-    if plan.event_stream is not None:
-        def _publish_agent_event(
-            event: dict[str, Any],
-            _stream: Any = plan.event_stream,
-            _instance: str = actor.name,
-        ) -> None:
-            _stream.publish({"instance": _instance, **event})
-        agent_options["_wf_event_publish"] = _publish_agent_event
+    # Its start and its end are the firing's own, published once each
+    # (`_agent_firing_events`), whatever the transport publishes.
+    firing_events = actor.__dict__.get("_wf_firing_events")
+    if firing_events is not None:
+        agent_options["_wf_event_publish"] = firing_events.publish
 
     # Human-in-the-loop: when this agent may pause to ask the user, inject the
     # actor-scoped elicitation closure (mirrors _wf_event_publish above). It is
@@ -2999,6 +3022,8 @@ def _run_sub_plan(
     sub_plan.journal = parent_plan.journal
     sub_plan.overlay_path_prefix = [*parent_plan.overlay_path_prefix, actor.name]
     sub_plan.agent_context_writer = parent_plan.agent_context_writer
+    # Its agents' firings are said in the run's events, by their path.
+    sub_plan.event_stream = parent_plan.event_stream
     sub_plan.context_store = parent_plan.context_store
     sub_plan.context_journal = parent_plan.context_journal
     sub_plan.context_version = parent_plan.context_version
@@ -3647,14 +3672,19 @@ def run(
 
     stream_ended = threading.Lock()
 
-    def _end_event_stream() -> None:
+    def _end_event_stream(status: str) -> None:
+        """``status``: how the run ended, ``done``, ``failed`` or ``stopped``."""
         if event_stream is None:
             return
         # Ended once, by the run's thread or by a stop at once; its live file
         # removed by both, since a stop at once ends the process meanwhile.
         if stream_ended.acquire(blocking=False):
             try:
-                event_stream.publish({"type": "run.finished"})
+                # A firing a stop at once left running ends with the stream.
+                _agent_firing_events.close_open(
+                    event_stream, "stopped" if status == "stopped" else "failed"
+                )
+                event_stream.publish({"type": "run.finished", "status": status})
                 event_stream.stop()
             except Exception:
                 pass
@@ -3675,7 +3705,7 @@ def run(
                 _record_failure(KeyboardInterrupt(), checkpoint=False)
         finally:
             control.record_written = True
-            _end_event_stream()
+            _end_event_stream("stopped")
             _cleanup_live_files()
         return len(plan.queue_trace.steps) if plan.queue_trace else 0
 
@@ -3691,7 +3721,7 @@ def run(
             if plan.journal is not None:
                 plan.journal.close()
             _restore_run_out_dir()
-            _end_event_stream()
+            _end_event_stream("stopped" if _stop_runtime.in_force(stop) else "failed")
         finally:
             _cleanup_live_files()
 
@@ -3743,9 +3773,16 @@ def run(
             # succeeded gets it below, and its live files go after it there.
             # A stop at once removed them itself.
             if control.record_by_run or not control.hard_started:
-                if sys.exc_info()[0] is not None:
+                failure = sys.exc_info()[1]
+                if failure is not None:
                     _cleanup_live_files()
-                _end_event_stream()
+                _end_event_stream(
+                    "done"
+                    if failure is None
+                    else "stopped"
+                    if isinstance(failure, KeyboardInterrupt) or _stop_runtime.in_force(stop)
+                    else "failed"
+                )
 
         # Finalize run: write overlays, queue trace, agent/context artifacts
         if not control.claim_record(by_run=True):

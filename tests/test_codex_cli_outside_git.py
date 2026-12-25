@@ -38,7 +38,7 @@ def fire(monkeypatch, *, returncode: int, stdout: str = "", stderr: str = "", **
         seen.append(list(cmd))
         return Proc()
 
-    monkeypatch.setattr("wfpy._agent_cli_runtime.subprocess.run", fake_run)
+    monkeypatch.setattr("wfpy._child_group.run", fake_run)
     result = _invoke_agent_codex_cli(
         AgentSpec(prompt="x", transport="codex-cli"),
         payload_text='{"inputs": {}}',

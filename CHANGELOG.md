@@ -903,6 +903,53 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A failed agent firing was not said in the run's events. The events a
+  viewer reads (the wfpy IDE's strip of running agents) had an agent's end
+  from its ACP turn only: a firing whose turn ended well and that failed
+  after it (a reply its validator refused, the repairs used up) was shown
+  done in a run that failed, and a generation, `mock`, `http-media` and a
+  CLI agent that does not stream said neither start nor end. Every agent
+  firing now says one `agent.message.start` and one `agent.message.end`,
+  with `fire` and its `outcome` (`ended`, `failed`, `stopped` by the run's
+  stop) and, unless it ended, the first line of its `error`; its
+  `stopReason` is `error` when it failed and `cancelled` when it was
+  stopped. A firing that asks the agent again says each new turn's start,
+  with `turn`. `run.finished` says `status` (`done`, `failed`, `stopped`).
+  An agent of a nested workflow, which published nothing, is said under its
+  path (`inner/a`). The README's "Follow a run's agents" lists the fields.
+- The first Ctrl-C ended the agents and tools it said it waited for. A
+  terminal sends a Ctrl-C to its whole foreground process group, and an
+  IDE's Stop sends SIGINT to the run's group; an agent's process (the
+  `opencode-cli`, `claude-cli` and `codex-cli` commands, an ACP agent) and
+  a tool's were in wfpy's group, and one that ends on SIGINT failed its
+  firing with "Connection closed" or its exit code. Each child a firing
+  waits for (those, a function tool's, `calpy run`, a validator, the MCP
+  bridge of the validators, an agent's tool script and tool server, a
+  prompt hook, an LSP server, `git rev-parse`, `opencode run --help`) now
+  starts in a process group of its own (`process_group=0`; on Python 3.10 a
+  session, as the model host's start), stays wfpy's child, and is ended by
+  the second Ctrl-C with the run's other descendants. Since a kill of
+  wfpy's group (an IDE's last press) or a terminal's close no longer
+  reaches it, a warden process (`wfpy/_child_group.py`, stdlib only, alive
+  while wfpy holds such a child) ends the groups it holds when wfpy is
+  gone: SIGTERM, then SIGKILL 2 s later. A tool's stdin is no longer wfpy's
+  own: a tool in a background group that read the terminal would stop.
+- An inferred action without a return annotation dropped its value with
+  no word, and so did other shapes of a returned value.
+  A task whose only action is the one wfpy infers from a method named
+  `action` with no return annotation, and which has an output port, is
+  warned of where the class is made, at the method's line (a
+  `UserWarning` naming the class, its ports and the two remedies, `-> T`
+  or `@action(consumes=..., produces=...)`), and the sidecar's graph
+  carries the same words on the node (`inferred_action_without_output`);
+  its rates are as before. So are a `produces` count other than 1 (a
+  firing sends one token a port), a plain method named `action` on a
+  `@source` and any action of a `@viewer` (neither is ever called). At a
+  firing, the first time an action of a node does it in a run, one
+  `[wfpy][task]` line says a value returned by an action that produces
+  nothing, a dict's keys that name no port the action produces, a tuple or
+  a list of another length than its ports, and a guard's return that is
+  neither `True` nor `False`.
 - A Ctrl-C to the process group could start a firing after it: the signal
   ended the firing's own child at once, and on a loaded machine the
   scheduler started the next firing before the main thread ran SIGINT's

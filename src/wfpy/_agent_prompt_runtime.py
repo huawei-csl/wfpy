@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Generic, NamedTuple, TypeVar, cast
 
-from wfpy import _run_folder
+from wfpy import _child_group, _run_folder
 from wfpy.core import AgentSpec
 
 logger = logging.getLogger("wfpy")
@@ -226,7 +226,7 @@ def _repository_root(start: Path) -> Path | None:
 
     env = {key: value for key, value in os.environ.items() if key not in GIT_REPOSITORY_VARIABLES}
     try:
-        found = subprocess.run(
+        found = _child_group.run(
             ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
             capture_output=True,
             stdin=subprocess.DEVNULL,
@@ -1425,7 +1425,7 @@ def _run_skill_hook(
 
     cmd = ["python3", str(script_path)] if interpreter == "python" else ["bash", str(script_path)]
     try:
-        proc = subprocess.run(
+        proc = _child_group.run(
             cmd,
             cwd=cwd,
             env=env,

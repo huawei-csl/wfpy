@@ -2314,3 +2314,46 @@ def test_a_cancel_ends_the_wait_between_two_attempts(
     _, _, error, debug = result["reply"]
     assert "interrupted" in str(error) and debug["requests"] == 1
     assert len(stand_in.posts()) == 1
+
+
+@pytest.mark.parametrize("ending", ["made", "refused"])
+def test_a_firing_s_end_in_the_run_s_events_says_its_outcome_and_holds_no_key(
+    tmp_path: Path,
+    stand_ins: Callable[..., StandIn],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: Any,
+    ending: str,
+) -> None:
+    """The run's events (``agent.message.start`` and ``agent.message.end``,
+    `_agent_firing_events`) say an http-media firing once each, the end
+    with its outcome and the first line of its error: the error the
+    transport has said through its `_Said`, so a server that quotes the key
+    in its refusal has it left out there too."""
+    from wfpy._run_event_stream import RunEventStream
+
+    seen: list[dict[str, Any]] = []
+    publish = RunEventStream.publish
+
+    def recorded(self: RunEventStream, event: dict[str, Any]) -> None:
+        seen.append(dict(event))
+        publish(self, event)
+
+    monkeypatch.setattr(RunEventStream, "publish", recorded)
+    stand_in = stand_ins("openai")
+    source = _project(tmp_path, stand_in)
+    stand_in.script = [_echoing(400)] if ending == "refused" else []
+    if ending == "refused":
+        with pytest.raises(Exception):
+            _run(_flow(_agent()), tmp_path, source)
+    else:
+        _run(_flow(_agent()), tmp_path, source)
+    pair = [e for e in seen if e.get("type") in ("agent.message.start", "agent.message.end")]
+    assert [e["type"] for e in pair] == ["agent.message.start", "agent.message.end"], pair
+    end = pair[1]
+    if ending == "made":
+        assert (end["outcome"], end["stopReason"]) == ("ended", "end_turn")
+    else:
+        assert (end["outcome"], end["stopReason"]) == ("failed", "error")
+        assert "Bearer [key]" in end["error"]
+    printed = capfd.readouterr()
+    _no_key_in(tmp_path / "out", json.dumps(seen), printed.out, printed.err)

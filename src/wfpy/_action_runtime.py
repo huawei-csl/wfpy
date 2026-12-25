@@ -15,6 +15,7 @@ from wfpy._context_runtime import (
     _apply_context_patch,
     _build_context_view,
 )
+from wfpy._dropped_values import say_of_a_guard, say_of_a_result
 from wfpy._run_artifacts import _record_edge_token
 from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
 from wfpy.types import File, Resource
@@ -100,6 +101,7 @@ def _try_fire_action(
                 exc_info=True,
             )
             return False, None
+        say_of_a_guard(actor, adef, guard_result, plan)
         if not guard_result:
             return False, None
 
@@ -237,6 +239,9 @@ def _try_fire_action(
             if pd.direction in ("out",)
             or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
         }
+
+    # What of the result goes to no port is said, once an action of a node.
+    say_of_a_result(actor, adef, result, plan)
 
     # Enqueue outputs (fan-out to all connected queues)
     if result is not None:

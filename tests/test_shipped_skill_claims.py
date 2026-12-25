@@ -182,16 +182,60 @@ class TestWhatAnActionReturns:
         assert self.two_outputs(tmp_path / "tuple", lambda v: (v, v.upper())) == ["k+K"]
         assert self.two_outputs(tmp_path / "plain", lambda v: v) == ["k+k"]
 
-    def test_one_firing_is_one_token_whatever_produces_counts(self, tmp_path):
-        @task
-        class Emit:
-            class Ports:
-                In = Port[str](direction="in")
-                Out = Port[object](direction="out")
+    def test_a_tuple_of_another_length_and_a_stray_key_are_said(self, tmp_path, capsys):
+        assert self.two_outputs(tmp_path / "long", lambda v: (v, v, v)) == ["k+k"]
+        assert self.two_outputs(tmp_path / "keys", lambda v: {"A": v, "B": v, "C": v}) == [
+            "k+k"
+        ]
+        said = [line for line in capsys.readouterr().out.splitlines() if "went nowhere" in line]
+        assert said == [
+            "[wfpy][task] split.go returned a tuple of 3 values for its 2 output ports "
+            "('A', 'B'), handed out by position, so the value past them went nowhere. "
+            "Return a dict keyed by port.",
+            "[wfpy][task] split.go returned a dict, which wfpy reads as a port map, and its "
+            "key 'C' names no port it produces ('A', 'B'), so its value went nowhere. Key "
+            "each value by the name of its port.",
+        ]
 
-            @action(consumes={"In": 1}, produces={"Out": 2})
-            def go(self, value: str) -> list[str]:
-                return [value, value + "2"]
+    def test_a_method_named_action_without_its_return_type_emits_nothing(
+        self, tmp_path, capsys
+    ):
+        with pytest.warns(UserWarning, match=r"Show\.action has no return annotation") as warned:
+
+            @task
+            class Show:
+                class Ports:
+                    In = Port[str](direction="in")
+                    Out = Port[str](direction="out")
+
+                def action(self, In):
+                    return In.upper()
+
+        assert "@action(consumes={\"In\": 1}, produces={\"Out\": 1})" in str(warned[0].message)
+        assert [a.produces for a in Show._wfpy_meta.actions] == [{}]
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def wf() -> None:
+            show = Show()
+            connect("In", show.In)
+            connect(show.Out, "Out")
+
+        assert run(wf, {"In": "k"}, out_dir=tmp_path)["Out"] is None
+        assert "show.action returned a value, and emitted nothing" in capsys.readouterr().out
+
+    def test_one_firing_is_one_token_whatever_produces_counts(self, tmp_path):
+        # A count of 2 on purpose: wfpy warns of it where the class is made.
+        with pytest.warns(UserWarning, match=r"asks for 2 tokens on Out at each firing"):
+
+            @task
+            class Emit:
+                class Ports:
+                    In = Port[str](direction="in")
+                    Out = Port[object](direction="out")
+
+                @action(consumes={"In": 1}, produces={"Out": 2})
+                def go(self, value: str) -> list[str]:
+                    return [value, value + "2"]
 
         @workflow(inputs={"In": str}, outputs={"O1": str, "O2": str})
         def wf() -> None:

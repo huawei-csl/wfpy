@@ -4378,6 +4378,28 @@ class RewriteEngine:
                 if "location" in entry:
                     notice["location"] = dict(entry["location"])
                 notices.append(notice)
+            if defined[ref] is not None:
+                # The runtime warns of a class whose inferred action drops
+                # what it returns when the class is made
+                # (`_dropped_values.say_of_the_class`): the same words here.
+                from wfpy._dropped_values import static_inferred_action
+
+                dropped = static_inferred_action(
+                    index, defined[ref][1], defined[ref][0], declared_by_ref[ref]
+                )
+                if dropped is not None:
+                    at = str(Path(defined[ref][1].file).resolve())
+                    notices.append(
+                        {
+                            "severity": "warning",
+                            "code": "inferred_action_without_output",
+                            "message": dropped[0],
+                            "location": {
+                                "file": self.file_path if at == here else at,
+                                "line": dropped[1],
+                            },
+                        }
+                    )
             node["ports"] = ports
             if notices:
                 # A warning is no fault of the graph: the node is not

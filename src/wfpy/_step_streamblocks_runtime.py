@@ -25,7 +25,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import _run_folder
+from . import _child_group, _run_folder
 from ._run_artifacts import _record_edge_token
 from .core import TaskMeta
 from .types import Resource, infer_resource_kind
@@ -161,8 +161,9 @@ def _step_streamblocks_instance(
     if verbose:
         print(f"[wfpy][streamblocks] {actor.name}: {' '.join(argv)}", flush=True)
 
-    proc = subprocess.run(
+    proc = _child_group.run(
         argv,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         cwd=str(getattr(plan, "source_dir", None) or Path.cwd()),

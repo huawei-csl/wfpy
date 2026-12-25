@@ -14,8 +14,10 @@ An **action** is one such step. You declare its token rates explicitly with
   is the method's return value.
 
 Always decorate an action with ``@action``. (An undecorated method named
-``action`` is inferred, but only emits output when it has a return annotation —
-``@action`` is explicit and never surprising.)
+``action`` is inferred, but only emits output when it has a return annotation:
+without one, wfpy warns where the class is made, ``Doubler.action has no return
+annotation, so the action wfpy infers from it produces nothing, ...``, and a
+run that drops its value prints one line saying so. ``@action`` is explicit.)
 
 Run it::
 

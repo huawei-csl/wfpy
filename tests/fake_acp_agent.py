@@ -12,6 +12,12 @@ and loads any session; `fail`, it offers it and refuses every load.
 its model refuses the connection: a retry it announces, then the error.
 `--echo-env NAME` replies with the value of the variable NAME of its
 environment, or `<unset>`, instead of `reply N`.
+`--cancel` ends each turn as `cancelled`, as Codex does when a permission
+request is refused.
+`--hold DIR` takes a while over each turn, as a model does: it writes its
+pid to DIR/started, waits for DIR/go (60 s at most), answers, and writes
+DIR/done. It keeps SIGINT's default action, as an agent written in Node or
+in a language whose runtime has no handler of its own does: a SIGINT ends it.
 """
 
 from __future__ import annotations
@@ -20,6 +26,8 @@ import argparse
 import asyncio
 import json
 import os
+import signal
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -45,6 +53,8 @@ LOAD = ""
 MODEL = ""
 UNREACHABLE = False
 ECHO_ENV = ""
+HOLD = ""
+CANCEL = False
 
 # What OpenCode 2.4 answers a prompt with when the server of its model
 # refuses the connection, after its retries.
@@ -97,6 +107,12 @@ class FakeAgent:
             ))
             raise RequestError(-32603, f"Internal error: {REFUSED}",
                                {"service": "session", "errorName": "provider.transport"})
+        if HOLD:
+            held = Path(HOLD)
+            (held / "started").write_text(str(os.getpid()), encoding="utf-8")
+            deadline = time.monotonic() + 60
+            while not (held / "go").exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
         out = os.environ.get(ECHO_ENV, "<unset>") if ECHO_ENV else f"reply {len(seen) + 1}"
         reply = json.dumps({"outputs": {"Out": out}})
         await self.conn.session_update(
@@ -106,20 +122,27 @@ class FakeAgent:
                 content=TextContentBlock(type="text", text=reply),
             ),
         )
-        return PromptResponse(stop_reason="end_turn")
+        if HOLD:
+            (Path(HOLD) / "done").write_text("1", encoding="utf-8")
+        return PromptResponse(stop_reason="cancelled" if CANCEL else "end_turn")
 
 
 def main() -> None:
-    global LOG, LOAD, MODEL, UNREACHABLE, ECHO_ENV
+    global LOG, LOAD, MODEL, UNREACHABLE, ECHO_ENV, HOLD, CANCEL
     parser = argparse.ArgumentParser()
     parser.add_argument("log")
     parser.add_argument("load", nargs="?", default="")
     parser.add_argument("--model", default="")
     parser.add_argument("--unreachable", action="store_true")
     parser.add_argument("--echo-env", default="")
+    parser.add_argument("--hold", default="")
+    parser.add_argument("--cancel", action="store_true")
     args = parser.parse_args()
     LOG, LOAD, MODEL = Path(args.log), args.load, args.model
-    UNREACHABLE, ECHO_ENV = args.unreachable, args.echo_env
+    UNREACHABLE, ECHO_ENV, HOLD = args.unreachable, args.echo_env, args.hold
+    CANCEL = args.cancel
+    if HOLD:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     asyncio.run(run_agent(FakeAgent()))
 
 
