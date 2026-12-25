@@ -20,7 +20,7 @@ from typing import Any, Literal, Optional, Union
 
 import pytest
 
-from wfpy import File, Port, action, connect, run, task, workflow
+from wfpy import File, Port, Resource, action, connect, run, task, workflow
 
 
 @task
@@ -112,10 +112,14 @@ def test_a_file_input_that_names_a_file_is_its_absolute_path(
     for declared in (File, File(ext=".txt")):
         got = _input_from_text("X", "inputs", _flow(declared)._wfpy_workflow)
         assert got == str(tmp_path / "inputs")
-    # An input of any other type that names the same folder is the text: the
-    # guess that makes a text a path is a File's or a Path's only.
-    for other in (str, Union[int, str], Any, object, Optional[str]):
+    # A `str` input that names the same folder is the text: a path is a
+    # File's or a Path's reading, and that of an input of no declared type,
+    # which an `Any` or `object` input is read as (as wfpy 1.4 read it).
+    for other in (str, Union[int, str], Optional[str]):
         assert _input_from_text("X", "inputs", _flow(other)._wfpy_workflow) == "inputs"
+    for undeclared in (Any, object, Union[int, Any]):
+        got = _input_from_text("X", "inputs", _flow(undeclared)._wfpy_workflow)
+        assert got == str(tmp_path / "inputs")
     assert _input_from_text("X", "inputs", _flow(Path)._wfpy_workflow) == str(tmp_path / "inputs")
 
 
@@ -296,15 +300,76 @@ def test_wfpy_run_decodes_the_json_string_the_ide_gives_a_str_input(
     assert outputs["Out"] == [f"str:{typed!r}"]
 
 
-def test_a_file_input_that_names_no_file_is_refused_before_the_run(tmp_path: Path) -> None:
+def _takes_none(declared: Any) -> bool:
+    return type(None) in getattr(declared, "__args__", ())
+
+
+@pytest.mark.parametrize(
+    ("declared", "kind"),
+    [
+        (File, "file"),
+        (File(ext=".txt"), "file"),
+        (Resource(kind="file"), "file"),
+        (Resource(kind="folder"), "folder"),
+        (Optional[File], "file"),
+    ],
+)
+def test_a_file_input_that_names_no_file_is_its_path_said_before_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    declared: Any, kind: str,
+) -> None:  # fmt: skip
+    """A file the run is to make, a folder a tool fills: the path is given,
+    made absolute, and one line says nothing is there. An empty text names
+    no path, and is refused."""
     from wfpy.cli import _input_from_text
 
-    for declared, kind in ((File, "file"), (File(ext=".txt"), "file")):
-        with pytest.raises(ValueError) as refused:
-            _input_from_text("X", "no such file", _flow(declared)._wfpy_workflow)
-        assert str(refused.value).endswith(
-            f": 'no such file' is not the path of a {kind} that exists"
-        )
+    monkeypatch.chdir(tmp_path)
+    got = _input_from_text("X", "no such file", _flow(declared)._wfpy_workflow)
+    assert got == str(tmp_path / "no such file")
+    assert capsys.readouterr().err.splitlines() == [
+        f"wfpy: input 'X' names {tmp_path / 'no such file'}, where there is no {kind}; "
+        "the run is given that path"
+    ]
+    if not _takes_none(declared):  # `X | None` reads the empty text as none
+        with pytest.raises(ValueError, match=f"'' is not the path of a {kind}$"):
+            _input_from_text("X", "", _flow(declared)._wfpy_workflow)
+
+
+def test_run_keeps_a_file_input_s_value_as_given(tmp_path: Path) -> None:
     # run() is given the caller's value: a path it may make before the run.
     flow = _flow(File)
     assert run(flow, {"X": "later.txt"}, out_dir=tmp_path, run_id="r")["Out"] == ["str:'later.txt'"]
+
+
+@pytest.mark.parametrize(
+    ("declared", "text", "read"),
+    [
+        (str, '"a b"', "a b"),
+        (Optional[str], '"a b"', "a b"),
+        (Union[int, str], '"5"', "5"),
+        (Literal["a", "b"], '"a"', "a"),
+        (Literal["a", "b"], "a", "a"),
+        (Literal[1, "a"], '"a"', "a"),
+        (Literal[1, "a"], "1", 1),
+        (str, '"a" "b"', '"a" "b"'),
+        (Any, '"a"', "a"),
+    ],
+)
+def test_one_whole_json_string_is_that_string(declared: Any, text: str, read: Any) -> None:
+    """A text that is one whole JSON string (the IDE's ``"a b"``) is that
+    string for a `str`, the `str` of a union, and a `Literal` of strings;
+    an input of no declared type (`Any`) reads JSON."""
+    from wfpy.cli import _input_from_text
+
+    assert _input_from_text("X", text, _flow(declared)._wfpy_workflow) == read
+
+
+@pytest.mark.parametrize(
+    ("declared", "text"),
+    [(Literal["a", "b"], '"c"'), (list[str], '"a"'), (int, '"5"'), (Literal[1, 2], '"1"')],
+)
+def test_a_json_string_is_no_other_type_s(declared: Any, text: str) -> None:
+    from wfpy.cli import _input_from_text
+
+    with pytest.raises(ValueError, match="is not"):
+        _input_from_text("X", text, _flow(declared)._wfpy_workflow)

@@ -926,6 +926,49 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A program that handles a signal through its own wakeup descriptor
+  (asyncio's `loop.add_signal_handler`, Twisted, a Qt program's socket)
+  lost that signal during `run()`: the run pointed `signal.set_wakeup_fd`
+  at its own pipe, to see a Ctrl-C before its handler runs, and read every
+  byte there. The byte of every signal but SIGINT now goes on to the
+  program's descriptor as it arrives, written as CPython writes it, and the
+  descriptor is put back at every way a run ends. A process forked during a
+  run (a firing's helper, `multiprocessing`'s fork start) had the run's
+  pipe too, so a SIGINT sent to the helper alone stopped the whole run: the
+  child of a fork now has the descriptor the process had before the run.
+- A node made on a thread a workflow body starts (`ThreadPoolExecutor.map`)
+  belongs to no graph, since the graph being built is a context variable,
+  and was left out of the run in silence. It is refused at `connect()`, in
+  words that name the thread and the cure (`ctx =
+  contextvars.copy_context()` in the body, then `executor.submit(ctx.run,
+  Node, ...)`; `asyncio.to_thread` copies the context), and one made there
+  and never connected, which wfpy 1.4 put in its graph, is warned of when
+  the body returns.
+- A question an agent asked could hide text from the person in characters
+  that show nothing beyond the format characters: variation selectors
+  (a run of them after an emoji or a letter is a known hiding place), the
+  Hangul fillers, the combining grapheme joiner. Each default ignorable
+  code point is shown as its escape now, but a selector right after the
+  character it selects a form of (an emoji's presentation, an ideograph's
+  variant), one only, and a Hangul filler inside a syllable; a zero-width
+  (non-)joiner is kept only between two letters of a script that uses it
+  (Arabic, the Indic scripts, Myanmar, Khmer, Mongolian), and shown between
+  two Latin letters.
+- The first Ctrl-C's cancel of a question wrote its byte after it let go of
+  the question's guard, so a question closed meanwhile, its descriptor's
+  number given to another file, had the byte written there; and its guard,
+  a plain lock, could be left held by a Ctrl-C on the main thread. The byte
+  is written under the guard the close takes, a guard of the model host
+  client's kind.
+- A project kept in the home folder itself, with only its `.wfpy`, had its
+  `.wfpy/connectors.toml` unread with no word. `wfpy run` and `wfpy models`
+  now say it in one line, once, with the remedy (a `pyproject.toml` or a
+  `.git` beside the `.wfpy`).
+- A question put on the elicit socket said `"run_id": ""`; it names the
+  run. With stdout and stderr in one file (`2>&1`), an agent's `start` line
+  came after the run's `stopped` line: stdout is a block when it is not a
+  terminal, and the stop's lines, the question's prompt among them, are
+  now written after what stdout holds.
 - A failed agent firing was not said in the run's events. The events a
   viewer reads (the wfpy IDE's strip of running agents) had an agent's end
   from its ACP turn only: a firing whose turn ended well and that failed
@@ -1042,13 +1085,21 @@ and Claude Code a turn as well.
   or of none, is read as before. `run(inputs=...)` reads a text value of a
   number, `bool`, `list` or `dict` input the same way. A `str` input given
   one whole JSON string, as the IDE sends every `str` input, is that string
-  (`"hello world"` had kept its quotes). `X | None` takes `null`, and the
-  empty text unless `X` takes a `str`; a union is read by its first member
-  that reads the text, `Literal` by its values, a `list`, `tuple` or `dict`
-  with its items checked where the type names them; an `int` is ASCII digits
-  and a `float` a finite number. Only a `File` or `Path` input is read as a
-  path: a `Union[int, str]` or `Any` input given `inputs` had become the
-  folder's path. A `File` input that names no file is refused before the run.
+  (`"hello world"` had kept its quotes), and so is the `str` of a union and
+  a `Literal` of strings (`"a"` for `Literal["a", "b"]`); no other type
+  decodes one. `X | None` takes `null`, and the empty text unless `X` takes
+  a `str`; a union is read by its members, the first that reads the text,
+  `Literal` by its values, a `list`, `tuple` or `dict` with its items
+  checked where the type names them; an `int` is ASCII digits and a `float`
+  a finite number. A `str` input is never read as a path: a
+  `Union[int, str]` input given `inputs` had become the folder's path. An
+  `Any` or `object` input is read as an input of no declared type, as
+  before (a number, JSON, the absolute path of a file or folder that
+  exists, or the text). A `File` input (a folder `File`, a `Resource` of
+  kind `file` or `folder`) is its path made absolute; one that names
+  nothing is given too, a file the run is to make, and one line before the
+  run says nothing is there (`wfpy: input 'X' names /abs/path, where there
+  is no file; the run is given that path`).
 - The line that resumes a stopped run names the run's folder: it gives
   `--out-dir` the stopped run's, so that the resumed run's folder goes
   beside it, and keeps the other options the run was given (its inputs and

@@ -226,3 +226,49 @@ def test_a_wfpy_in_the_users_own_folders_makes_no_project(
 
 def test_the_file_systems_root_is_no_project_by_its_wfpy() -> None:
     assert not connectors.holds_a_workspace(Path(os.path.abspath(os.sep)))
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["only .wfpy", "with a pyproject.toml"])
+def test_a_project_in_the_home_folder_is_said_unread_once(tmp_path: Path, marked: bool) -> None:
+    """A project kept in the home folder itself, with only its `.wfpy`:
+    its `.wfpy/connectors.toml` is not read (a `.wfpy` there marks no
+    project), and `wfpy run` says so in one line, once, with the remedy; a
+    `pyproject.toml` beside it makes the home folder the project, and the
+    file is read."""
+    home = tmp_path / "home"
+    (home / ".wfpy").mkdir(parents=True)
+    (home / ".wfpy" / "connectors.toml").write_text('[models.vega]\nengine = "fake"\n')
+    (home / "flow.py").write_text(_FLOW)
+    if marked:
+        (home / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    for folder in home.parents:
+        if (folder / "pyproject.toml").is_file() or (folder / ".git").exists():
+            pytest.skip(f"{folder} holds a pyproject.toml or a .git")
+    done = subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
+        + ["-i", "Subject=a fox", "--out-dir", str(tmp_path / "out"), "--run-id", "r"],
+        capture_output=True,
+        text=True,
+        cwd=home,
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "HF_HUB_OFFLINE": "1",
+        },
+        timeout=120,
+    )
+    said = [line for line in done.stderr.splitlines() if "is not read" in line]
+    if marked:
+        assert said == [], done.stderr
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert "model=vega, engine=fake" in done.stdout, done.stdout
+        return
+    assert said == [
+        f"wfpy: {home / '.wfpy' / 'connectors.toml'} is not read: a .wfpy in the home "
+        "folder, above it, or holding the configuration folder marks no project (it is the "
+        f"wfpy IDE's file of a folder it opened). To make {home} a project, put a "
+        "pyproject.toml or a .git in it beside the .wfpy; this machine's settings go in "
+        f"{home / '.config' / 'wfpy' / 'connectors.toml'}"
+    ], done.stderr
+    assert done.returncode != 0

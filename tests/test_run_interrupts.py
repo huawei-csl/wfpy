@@ -322,12 +322,16 @@ def _left_behind(plans: list[Any]) -> list[str]:
         if lock is not None and not _free(lock):
             wrong.append(f"{module.__name__}.{name} held")
     handler = signal.getsignal(signal.SIGINT)
+    # The wakeup descriptor the process had (none) is put back with it.
+    wakeup = signal.set_wakeup_fd(-1)
     if handler is not signal.default_int_handler:
         # An interrupt in the `finally` that puts it back leaves the run's
         # own, which acts as Python's once the wait is over.
         if not getattr(handler, "_wfpy_over", lambda: False)():
             wrong.append(f"SIGINT's handler is {handler!r}")
         signal.signal(signal.SIGINT, signal.default_int_handler)
+    elif wakeup != -1:
+        wrong.append(f"the wakeup descriptor is the run's ({wakeup}), not the process's")
     return wrong
 
 
@@ -2317,3 +2321,77 @@ def test_a_storm_of_sigints_leaves_nothing_held(tmp_path: Path, shape: str) -> N
     assert code == 0, (stdout, stderr[-3000:])
     result = _last_json(stdout)
     assert result["bad"] == {}, result
+
+
+@pytestmark_posix
+def test_a_question_on_the_socket_names_its_run(tmp_path: Path) -> None:
+    """The question's message on the elicit socket carries the run's id
+    (it carried ``""``)."""
+    source = tmp_path / "asks.py"
+    source.write_text(_ASKS)
+    sock = tmp_path / "e.sock"
+    silent = _Silent(sock)
+    argv = ["run", str(source), "-i", "In=x", "--out-dir", str(tmp_path / "out")]
+    proc = _wfpy(tmp_path, *argv, "--run-id", "r", "--elicit-socket", str(sock))
+    try:
+        _until(lambda: bool(silent.taken), proc, "the question", 30)
+        conn = silent.taken[0]
+        conn.settimeout(30)
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        message = json.loads(data.decode().splitlines()[0])
+        _interrupt(proc, "pid")
+        _ended(proc, 30)
+    finally:
+        silent.close()
+    assert message["type"] == "question", message
+    assert message["run_id"] == "r", message
+
+
+@pytestmark_posix
+def test_the_lines_of_a_stopped_run_are_in_order_in_one_log(tmp_path: Path) -> None:
+    """With stdout and stderr in one file (``2>&1``), the agent's ``start``
+    line (stdout, a block that is not a terminal's) came after the run's
+    ``stopped`` line (stderr, written at once): each line of the stop is
+    now written after what stdout holds."""
+    source = tmp_path / "asks.py"
+    source.write_text(_ASKS)
+    log = tmp_path / "both.log"
+    argv = ["run", str(source), "-i", "In=x", "--out-dir", str(tmp_path / "out")]
+    env = {**_env(tmp_path), "MARKS": str(tmp_path / "marks")}
+    # As a shell's `2>&1` into a file runs it: stdout a block.
+    env.pop("PYTHONUNBUFFERED", None)
+    with log.open("w") as both:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _BOOT + "from wfpy.cli import main; main()", "wfpy"]
+            + [*argv, "--run-id", "r", "--interactive"],
+            stdin=subprocess.PIPE,
+            stdout=both,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    try:
+        deadline = time.monotonic() + 30
+        while "your answer" not in log.read_text(errors="replace"):
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+        os.kill(proc.pid, signal.SIGINT)
+        proc.wait(30)
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    text = log.read_text(errors="replace")
+    places = [
+        text.find("[wfpy][agent] a (Asks) start: "),
+        text.find("└─ your answer"),
+        text.find("wfpy: run r stopped; resume it: "),
+    ]
+    assert -1 not in places and places == sorted(places), text

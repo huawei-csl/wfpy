@@ -40,6 +40,9 @@ class ElicitationUnavailableError(RuntimeError):
 
 def _say(text: str) -> None:
     try:
+        # What the run printed before it (a block of stdout, which is not a
+        # terminal's) comes before it in a log of both (`2>&1`).
+        sys.stdout.flush()
         sys.stderr.write(text)
         sys.stderr.flush()
     except (OSError, ValueError):
@@ -55,11 +58,23 @@ class QuestionStop:
     """What ends a question's wait from another thread: the run's stop
     (`Generations.add_cancel`, which the stop's watcher calls). The console
     waits on the read end of a pipe of its own beside stdin; the socket
-    handler's connection is shut down, which wakes a blocked read."""
+    handler's connection is shut down, which wakes a blocked read.
+
+    The question's wait can be on the main thread (``execute_plan`` called
+    there without ``run()``), which a Ctrl-C interrupts between any two
+    instructions, and the cancel is the stop's watcher's: the guard is the
+    model host client's (`_model_host_client._Guard`), taken by ``with``
+    alone, and held only around calls that do not block (a byte written to
+    a non-blocking pipe, a socket's shutdown, a close), never across a wait.
+    The byte is written, and the socket shut down, under the guard that the
+    close takes too: a descriptor closed, and its number given to another
+    file, between the copy and the write would otherwise get the byte."""
 
     def __init__(self) -> None:
+        from wfpy._model_host_client import _Guard
+
         self.cancelled = False
-        self._guard = threading.Lock()
+        self._guard = _Guard()
         self._pipe: tuple[int, int] | None = None
         self._sock: Any = None
         self._said: str | None = None
@@ -70,20 +85,28 @@ class QuestionStop:
         with self._guard:
             if self._pipe is None:
                 try:
-                    self._pipe = os.pipe()
+                    pipe = os.pipe()
                 except OSError:
                     return None
+                os.set_blocking(pipe[1], False)
+                self._pipe = pipe
                 if self.cancelled:
-                    os.write(self._pipe[1], b"x")
+                    self._wake(pipe)
             return self._pipe[0]
+
+    @staticmethod
+    def _wake(pipe: tuple[int, int]) -> None:
+        try:
+            os.write(pipe[1], b"x")
+        except OSError:  # full (written before), or closed
+            pass
 
     def watch(self, sock: Any) -> None:
         """Shut *sock* down when the question is cancelled (at once if it is)."""
         with self._guard:
             self._sock = sock
-            cancelled = self.cancelled
-        if cancelled:
-            self._shut(sock)
+            if self.cancelled:
+                self._shut(sock)
 
     def say_when_cancelled(self, text: str | None) -> None:
         """What the cancel writes to stderr before it wakes the wait (the
@@ -98,17 +121,14 @@ class QuestionStop:
     def cancel(self) -> None:
         with self._guard:
             self.cancelled = True
-            pipe, sock, said = self._pipe, self._sock, self._said
-            self._said = None
+            said, self._said = self._said, None
         if said:
             _say(said)
-        if pipe is not None:
-            try:
-                os.write(pipe[1], b"x")
-            except OSError:
-                pass
-        if sock is not None:
-            self._shut(sock)
+        with self._guard:
+            if self._pipe is not None:
+                self._wake(self._pipe)
+            if self._sock is not None:
+                self._shut(self._sock)
 
     @staticmethod
     def _shut(sock: Any) -> None:
@@ -122,11 +142,11 @@ class QuestionStop:
     def close(self) -> None:
         with self._guard:
             pipe, self._pipe, self._sock = self._pipe, None, None
-        for fd in pipe or ():
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            for fd in pipe or ():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 @dataclasses.dataclass
@@ -184,8 +204,7 @@ def console_elicitation_handler(req: ElicitationRequest) -> ElicitationResponse:
         if req.choices:
             lines.append(f"│ choices: {', '.join(_shown(str(c)) for c in req.choices)}")
         lines.append("└─ your answer (empty to decline):")
-        sys.stderr.write("\n".join(lines) + " ")
-        sys.stderr.flush()
+        _say("\n".join(lines) + " ")
 
         if req.stop is not None:
             # The prompt's line ended, and why no answer is read, by the
@@ -213,23 +232,109 @@ _ACTED_ON = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u
 #: presentation selector and the five skin tones.
 _EMOJI_TAIL = "\ufe0f\U0001f3fb\U0001f3fc\U0001f3fd\U0001f3fe\U0001f3ff"
 
+#: Unicode's Default_Ignorable_Code_Point property, which ``unicodedata``
+#: does not give: the code points a renderer shows nothing of when it has
+#: no glyph for them (DerivedCoreProperties.txt of Unicode 16.0.0, the same
+#: list since 9.0.0 but for U+180F, added in 14.0.0, kept here on every
+#: Python). Beside the format characters (``Cf``) it holds the variation
+#: selectors (``Mn``), the Hangul fillers (``Lo``), the combining grapheme
+#: joiner and the Khmer inherent vowels (``Mn``), and code points not yet
+#: assigned, which a later Unicode may make invisible.
+_DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+    (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E),
+    (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)  # fmt: skip
 
-def _joins(text: str, at: int) -> bool:
-    """Whether the zero-width (non-)joiner at *at* is one that ordinary text
-    needs to be read: between two letters (a mark before it, as after an
-    Indic virama), where Persian, Arabic and the Indic scripts use it to
-    shape a word; or, the joiner, between two emoji of one sequence
-    (``👩‍💻``). Anywhere else it hides nothing a reader needs, and is shown."""
-    if text[at] not in "\u200c\u200d" or at == 0 or at + 1 >= len(text):
-        return False
-    before, after = text[at - 1], text[at + 1]
-    if unicodedata.category(before)[0] in "LM" and unicodedata.category(after)[0] == "L":
+#: The scripts that use a zero-width (non-)joiner inside a word, by their
+#: blocks: Arabic (and its supplements and presentation forms), Syriac,
+#: N'Ko, the Brahmic scripts of India and Sri Lanka (Devanagari to Sinhala,
+#: and their extensions), Myanmar, Khmer and Mongolian.
+_JOINING_SCRIPTS = (
+    (0x0600, 0x06FF), (0x0700, 0x074F), (0x0750, 0x077F), (0x07C0, 0x07FF),
+    (0x0860, 0x086F), (0x0870, 0x08FF), (0x0900, 0x0DFF), (0x1000, 0x109F),
+    (0x1780, 0x17FF), (0x1800, 0x18AF), (0x19E0, 0x19FF), (0x1CD0, 0x1CFF),
+    (0xA8E0, 0xA8FF), (0xA9E0, 0xA9FF), (0xAA60, 0xAA7F), (0xFB50, 0xFDFF),
+    (0xFE70, 0xFEFE), (0x10EC0, 0x10EFF), (0x111E0, 0x111FF), (0x1E900, 0x1E95F),
+)  # fmt: skip
+
+#: The variation selectors, and the selectors of an emoji's presentation.
+_SELECTORS = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+_EMOJI_SELECTORS = "\ufe0e\ufe0f"
+#: The Mongolian free variation selectors, used after a Mongolian letter.
+_MONGOLIAN_SELECTORS = "\u180b\u180c\u180d\u180f"
+
+
+def _within(code: int, ranges: tuple[tuple[int, int], ...]) -> bool:
+    return any(low <= code <= high for low, high in ranges)
+
+
+def _hidden(char: str) -> bool:
+    """Whether *char* shows nothing: a format character of the Python's
+    Unicode (``Cf``) or a default ignorable code point (`_DEFAULT_IGNORABLE`)."""
+    return unicodedata.category(char) == "Cf" or _within(ord(char), _DEFAULT_IGNORABLE)
+
+
+def _joining(char: str) -> bool:
+    """Whether *char* is a letter or mark of a script that joins with a
+    zero-width (non-)joiner."""
+    return unicodedata.category(char)[0] in "LM" and _within(ord(char), _JOINING_SCRIPTS)
+
+
+def _ideograph(char: str) -> bool:
+    name = unicodedata.name(char, "")
+    return name.startswith(("CJK UNIFIED IDEOGRAPH", "CJK COMPATIBILITY IDEOGRAPH"))
+
+
+def _emoji_base(text: str, at: int) -> bool:
+    """Whether the character at *at* begins an emoji's presentation: a
+    symbol (``So``), or a keycap's digit, ``#`` or ``*`` before U+20E3."""
+    char = text[at]
+    if unicodedata.category(char) == "So":
         return True
-    if text[at] == "\u200d":
-        back = at - 1
-        while back > 0 and text[back] in _EMOJI_TAIL:
-            back -= 1
-        return unicodedata.category(text[back]) == "So" and unicodedata.category(after) == "So"
+    return char in "#*0123456789" and text[at + 2 : at + 3] == "\u20e3"
+
+
+def _needed(text: str, at: int) -> bool:
+    """Whether the invisible character at *at* is one that ordinary text
+    needs, and is kept as it is: a zero-width (non-)joiner between two
+    letters of a script that uses it inside a word (a mark before it, as
+    after an Indic virama), or, the joiner, between two emoji of one
+    sequence (``👩‍💻``); a variation selector right after the character it
+    selects a form of (an emoji's presentation, ``❤️``; an ideograph's
+    variant; a Mongolian letter's), one only: a run of selectors after one
+    character is the form text is hidden in; a Hangul filler inside a
+    conjoining syllable. Anything else is shown as its escape."""
+    char = text[at]
+    before = text[at - 1] if at > 0 else ""
+    after = text[at + 1] if at + 1 < len(text) else ""
+    if char in "\u200c\u200d":
+        if before and after and _joining(before) and _joining(after):
+            return True
+        if char == "\u200d" and before and after:
+            back = at - 1
+            while back > 0 and text[back] in _EMOJI_TAIL:
+                back -= 1
+            return unicodedata.category(text[back]) == "So" and (
+                unicodedata.category(after) == "So"
+            )
+        return False
+    if char == "\u115f":
+        return 0x1160 <= ord(after or "\0") <= 0x11A7
+    if char == "\u1160":
+        return bool(before) and 0x1100 <= ord(before) <= 0x115F
+    if not before or _hidden(before) and before not in _EMOJI_TAIL:
+        return False
+    if char in _EMOJI_SELECTORS and (
+        _emoji_base(text, at - 1) or (before == "\u20e3")
+    ):
+        return True
+    if _within(ord(char), _SELECTORS) and _ideograph(before):
+        return True
+    if char in _MONGOLIAN_SELECTORS and 0x1820 <= ord(before) <= 0x18AF:
+        return True
     return False
 
 
@@ -238,18 +343,18 @@ def _shown(text: str) -> str:
     terminal would act on written as its escape (``\\x1b``), so that a
     question cannot move the cursor over the frame that says whose it is,
     nor write a prompt of wfpy's of its own, nor reach the terminal's other
-    controls; and each of Unicode's format characters (category ``Cf``: the
-    zero-width space, the word joiner, the byte order mark, the soft hyphen,
-    the Mongolian vowel separator, the interlinear annotations, the tag
-    characters), which show nothing and so can hide text inside a question,
-    as its escape (``\\u200b``), but a zero-width (non-)joiner that ordinary
-    text needs (`_joins`). A tag character is shown as its escape inside a
-    subdivision's flag too: it is the form text is hidden in."""
+    controls; and each character that shows nothing (`_hidden`: Unicode's
+    format characters, ``Cf``, such as the zero-width space, the word
+    joiner, the byte order mark, the soft hyphen, the interlinear
+    annotations and the tag characters; and its other default ignorable
+    code points, such as the variation selectors and the Hangul fillers),
+    which can hide text inside a question, as its escape (``\\u200b``), but
+    one that ordinary text needs where it stands (`_needed`). A tag
+    character is shown as its escape inside a subdivision's flag too: it is
+    the form text is hidden in."""
     shown: list[str] = []
     for at, char in enumerate(text):
-        if _ACTED_ON.match(char) or (
-            unicodedata.category(char) == "Cf" and not _joins(text, at)
-        ):
+        if _ACTED_ON.match(char) or (_hidden(char) and not _needed(text, at)):
             shown.append(char.encode("unicode_escape").decode("ascii"))
         else:
             shown.append(char)

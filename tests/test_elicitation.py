@@ -256,8 +256,78 @@ def test_every_format_character_is_shown_but_a_needed_joiner():
     for code in range(sys.maxunicode + 1):
         char = chr(code)
         if unicodedata.category(char) == "Cf":
-            assert _shown(f"a{char} ") != f"a{char} " or char in "\u200c\u200d", hex(code)
+            assert _shown(f"a{char} ") != f"a{char} ", hex(code)
             assert _shown(f" {char} ") != f" {char} ", hex(code)
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        # Text hidden in variation selectors after an emoji, a letter, an
+        # ideograph: one selector is the form a character asks for, a run
+        # of them is the hiding place.
+        ("\U0001f600\ufe01\ufe02", "\U0001f600\\ufe01\\ufe02"),
+        ("\U0001f600\U000e0100", "\U0001f600\\U000e0100"),
+        ("A\ufe0fB", "A\\ufe0fB"),
+        ("\u4e00\U000e0100\U000e0101", "\u4e00\U000e0100\\U000e0101"),
+        ("\u2764\ufe0f\ufe0f", "\u2764\ufe0f\\ufe0f"),
+        # The Hangul fillers, alone; a joiner between two Latin letters.
+        ("x\u3164y", "x\\u3164y"),
+        ("x\uffa0y", "x\\uffa0y"),
+        ("a\u200db", "a\\u200db"),
+        ("a\u200cb", "a\\u200cb"),
+        ("a\u034fb", "a\\u034fb"),
+    ],
+)
+def test_an_invisible_character_beyond_the_format_ones_is_shown(text, shown):
+    from wfpy._elicitation_runtime import _shown
+
+    assert _shown(text) == shown
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u2764\ufe0f",  # a heart, its emoji presentation
+        "\u2764\ufe0e",  # its text presentation
+        "1\ufe0f\u20e3",  # a keycap
+        "\U0001f44d\U0001f3fd",  # a skin tone
+        "\u4e00\U000e0100",  # an ideograph's variant
+        "\u845b\ufe00",  # a compatibility variant
+        "\u1820\u180b",  # a Mongolian letter's variant
+        "\u1100\u1161\u11a8",  # a conjoining syllable
+        "\u1100\u1160",  # a choseong with its filler
+        "\u115f\u1161",  # a filler with its jungseong
+    ],
+)
+def test_a_selector_or_filler_that_its_character_takes_is_kept(text):
+    from wfpy._elicitation_runtime import _shown
+
+    assert _shown(text) == text
+
+
+def test_every_invisible_character_is_shown_where_nothing_needs_it():
+    """The walk over every code point: each format character (``Cf``, of
+    the Unicode of the Python that runs) and each default ignorable code
+    point (the derived table of Unicode 16.0.0) is shown as its escape
+    between two spaces and after a Latin letter, and a run of two after any
+    character keeps one at most."""
+    import sys
+    import unicodedata
+
+    from wfpy._elicitation_runtime import _DEFAULT_IGNORABLE, _shown
+
+    ignorable = {c for low, high in _DEFAULT_IGNORABLE for c in range(low, high + 1)}
+    for code in range(sys.maxunicode + 1):
+        char = chr(code)
+        if 0xD800 <= code <= 0xDFFF:
+            continue
+        if unicodedata.category(char) == "Cf" or code in ignorable:
+            assert _shown(f" {char} ") != f" {char} ", hex(code)
+            assert _shown(f"a{char}b") != f"a{char}b", hex(code)
+            for base in ("\u2764", "\u4e00", "\u1820", "a"):
+                twice = _shown(f"{base}{char}{char}")
+                assert twice.count(char) <= 1, (hex(code), base)
 
 
 class TestTheRunsStopEndsAQuestion:
@@ -611,3 +681,35 @@ class TestRunnerAskUserWiring:
         if isinstance(result, list):
             result = result[-1]
         assert result == "blue is the color"
+
+
+def test_a_cancel_never_writes_into_a_descriptor_the_close_gave_back(monkeypatch):
+    """The cancel's byte is written under the guard that the close takes:
+    a question closed, and its descriptors' numbers given to another pipe,
+    while the cancel writes its line, leaves that pipe untouched."""
+    import os
+
+    from wfpy import _elicitation_runtime as rt
+
+    stop = rt.QuestionStop()
+    first_read = stop.wake_fd()
+    first_write = stop._pipe[1]
+    stop.say_when_cancelled("the run is stopping")
+    other: list[tuple[int, int]] = []
+
+    def say(text):
+        stop.close()
+        other.append(os.pipe())
+
+    monkeypatch.setattr(rt, "_say", say)
+    stop.cancel()
+    read, write = other[0]
+    try:
+        if {read, write} != {first_read, first_write}:
+            pytest.skip("the descriptors' numbers were not given again")
+        os.set_blocking(read, False)
+        with pytest.raises(BlockingIOError):
+            os.read(read, 1)
+    finally:
+        os.close(read)
+        os.close(write)

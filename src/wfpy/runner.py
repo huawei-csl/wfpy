@@ -980,6 +980,10 @@ def _build_workflow_graph(
     # nothing of the run is said, not left to the queue trace alone.
     definition = wf_def.builder_fn or wf_def.cls
     warn_wiring_mistakes(graph, getattr(definition, "__module__", None))
+    # A node the body made on a thread without its context is in no graph.
+    from wfpy.graph import warn_made_beside
+
+    warn_made_beside(graph, wf_def.builder_fn)
     return graph
 
 
@@ -2147,6 +2151,7 @@ def _step_agent(
             plan.options,
             agent_name=actor.name,
             model=agent_spec.model or "",
+            run_id=str(plan.options.get("_wf_run_id") or ""),
             event_publish=agent_options.get("_wf_event_publish"),
         )
 
@@ -3545,6 +3550,8 @@ def run(
     # its nested workflows share.
     stop = _stop_runtime.StopRequest()
     plan.options["_wf_stop"] = stop
+    # The run's id, for what is said outside the run (a question's message).
+    plan.options["_wf_run_id"] = rid
 
     # Load validator registry
     plan.validator_registry = load_validator_registry(

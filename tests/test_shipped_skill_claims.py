@@ -1265,6 +1265,29 @@ class TestWiring:
         with pytest.raises(TypeError, match=r"a\.Out is a port of a node of parent's graph"):
             run(parent, {"A": "x"}, out_dir=tmp_path)
 
+    def test_a_node_made_on_a_helper_thread_needs_the_body_s_context(self, tmp_path):
+        import contextvars
+        from concurrent.futures import ThreadPoolExecutor
+
+        def flow(copied: bool):
+            @workflow(inputs={"A": str}, outputs={"Out": str})
+            def wf() -> None:
+                with ThreadPoolExecutor(1) as pool:
+                    if copied:
+                        ctx = contextvars.copy_context()
+                        a = pool.submit(ctx.run, Upper, tag="a").result()
+                    else:
+                        a = pool.submit(Upper, tag="a").result()
+                connect("A", a.In)
+                connect(a.Out, "Out")
+
+            return wf
+
+        with pytest.raises(TypeError, match="on a thread the body started"):
+            run(flow(False), {"A": "x"}, out_dir=tmp_path, run_id="plain")
+        out = run(flow(True), {"A": "x"}, out_dir=tmp_path, run_id="copied")
+        assert len(out["Out"]) == 1
+
     def test_a_sub_workflow_s_outputs_stream_out_before_it_is_done(self, tmp_path):
         import threading
 

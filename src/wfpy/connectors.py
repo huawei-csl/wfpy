@@ -206,6 +206,41 @@ def workspace_file(root: Path | None) -> Path | None:
     return (root / ".wfpy" / "connectors.toml") if root else None
 
 
+#: Whether the line of `_workspace_of` was said in this process.
+_SAID_UNREAD: list[bool] = []
+
+
+def _workspace_of(start: str | Path | None) -> Path | None:
+    """The connectors file of the project above ``start`` (`workspace_root`),
+    where a run and `wfpy models` look for it; and, the first time in the
+    process, one line on stderr when the walk up passed a ``.wfpy`` folder
+    whose ``connectors.toml`` is not read: one in the home folder, above
+    it, or holding the configuration folder (`_the_users_own`), which marks
+    no project."""
+    root = workspace_root(start)
+    if not _SAID_UNREAD and start:
+        current = Path(start).resolve()
+        if current.is_file():
+            current = current.parent
+        for candidate in (current, *current.parents):
+            if candidate == root:
+                break
+            unread = candidate / ".wfpy" / "connectors.toml"
+            if unread.is_file() and _the_users_own(candidate):
+                _SAID_UNREAD.append(True)
+                print(
+                    f"wfpy: {unread} is not read: a .wfpy in the home folder, above it, or "
+                    "holding the configuration folder marks no project (it is the wfpy "
+                    f"IDE's file of a folder it opened). To make {candidate} a project, put "
+                    "a pyproject.toml or a .git in it beside the .wfpy; this machine's "
+                    f"settings go in {user_file()}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
+    return workspace_file(root)
+
+
 def _available(argv: list[str]) -> bool:
     return bool(argv) and shutil.which(argv[0]) is not None
 
@@ -291,7 +326,7 @@ def load_connectors(start: str | Path | None = None, *,
     user_path = user if user is not None else user_file()
     for name, table in _read(user_path).items():
         found[name] = _from_table(name, table, "user", found.get(name))
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     for name, table in _read(ws_path).items():
         found[name] = _from_table(name, table, "workspace", found.get(name))
     return found
@@ -306,7 +341,7 @@ def run_default(start: str | Path | None = None, *,
     ``DEFAULT_CONNECTOR`` by default, so with the table a plain ``wfpy run``
     resolves the same connector as a run from the IDE."""
     user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     if DEFAULT_CONNECTOR in _read(user_path) or DEFAULT_CONNECTOR in _read(ws_path):
         return DEFAULT_CONNECTOR
     return None
@@ -528,7 +563,7 @@ def _merged_tables(
     merged key by key, with the source that set it last and the file that
     set each key."""
     user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     merged: dict[str, _Merged] = {}
     for source, path in (("user", user_path), ("workspace", ws_path)):
         for name, table in _read_kind(path, kind).items():
@@ -608,7 +643,7 @@ def load_hosts(
 ) -> dict[str, HostTable]:
     """Every ``[hosts.*]`` table a run starting at ``start`` sees."""
     found: dict[str, HostTable] = {}
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     for name, (table, source, files) in _merged_tables("hosts", start, user, workspace).items():
         read = _Table("hosts", name, table, files)
         read.check(_HOST_KEYS)
@@ -698,7 +733,7 @@ def load_models(
     """
     found: dict[str, ModelTable] = {}
     user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     project = _project_of(ws_path)
     user_in_project = project is not None and _path_is_within(user_path, project)
     for name, (table, source, files) in _merged_tables("models", start, user, workspace).items():
@@ -839,7 +874,7 @@ def load_loras(
     wfpy reads no other kind of weights."""
     found: dict[str, LoraTable] = {}
     user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     project = _project_of(ws_path)
     user_in_project = project is not None and _path_is_within(user_path, project)
     for name, (table, source, files) in _merged_tables("loras", start, user, workspace).items():

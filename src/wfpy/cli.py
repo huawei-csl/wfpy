@@ -363,28 +363,11 @@ def _workflow_to_draw(module: Any, workflows: dict[str, Any]) -> Any:
 
 
 def _parse_input_value(raw: str) -> Any:
-    """Parse a CLI --input value.  Supports int, float, bool, JSON, or plain string."""
-    # Try int
-    try:
-        return int(raw)
-    except ValueError:
-        pass
-    # Try float
-    try:
-        return float(raw)
-    except ValueError:
-        pass
-    # Try JSON
-    if raw.startswith(("{", "[", '"')):
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            pass
-    # Check for file path
-    if Path(raw).exists():
-        return str(Path(raw).resolve())
-    # Plain string
-    return raw
+    """Parse a CLI --input value of an input of no declared type
+    (`_validation_runtime.read_undeclared`)."""
+    from wfpy._validation_runtime import read_undeclared
+
+    return read_undeclared(raw)
 
 
 def _input_from_text(name: str, raw: str, wf_def: Any) -> Any:
@@ -544,6 +527,12 @@ def _interrupted(args: argparse.Namespace, exc: BaseException, line: str) -> NoR
     A run stopped at once does not wait for its firings' threads: the
     streams are flushed here and the signal sent at once. Where there is no
     such ending (Windows), the exit status is 130."""
+    # The run's lines on stdout (a block, unless it is a terminal) before
+    # the stop's on stderr, in a log of both.
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
     if getattr(args, "verbose", False):
         traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
     print(line, file=sys.stderr, flush=True)

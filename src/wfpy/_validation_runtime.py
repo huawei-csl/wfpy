@@ -10,6 +10,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -170,6 +171,41 @@ def _resource_kind(declared: Any) -> str | None:
     return kind if kind in {"file", "folder"} else ""
 
 
+def read_undeclared(text: str) -> Any:
+    """A text given on the command line to an input of no declared type, or
+    of ``Any`` or ``object``: an integer, a number, JSON, the absolute path
+    of a file or folder that exists, or the text (as wfpy 1.4 read every
+    input)."""
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    if text.startswith(("{", "[", '"')):
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
+    if text and Path(text).exists():
+        return str(Path(text).resolve())
+    return text
+
+
+def _json_string(text: str) -> str | None:
+    """The string *text* is when it is one whole JSON string literal (the
+    IDE's ``"hello world"``), else None."""
+    if not text.startswith('"'):
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, str) else None
+
+
 def _guess(text: str) -> Any:
     """A text given to an input of a type wfpy does not read (``Any``, a
     class of the workflow's own): an integer, a number, JSON, or the text;
@@ -239,7 +275,7 @@ def _read(text: str, declared: Any, command_line: bool) -> Any:
 
     declared = _unwrapped(declared)
     if declared is Any or declared is object:
-        return _guess(text) if command_line else text
+        return read_undeclared(text) if command_line else text
     members = _union_members(declared)
     if members is not None:
         others = [m for m in members if m is not type(None)]
@@ -264,28 +300,30 @@ def _read(text: str, declared: Any, command_line: bool) -> Any:
         if text and path.exists():
             return str(path.resolve())
         if kind in ("file", "folder"):
-            # A workflow's File input is a file it is given (what it makes is
-            # an output): one that is not there is refused before the run.
-            raise _NotOf(f"the path of a {kind} that exists")
+            # One that is not there is given as its path, made absolute (a
+            # file the run is to make, a folder a tool fills): the line
+            # before the run says it (`read_input_text`).
+            if not text:
+                raise _NotOf(f"the path of a {kind}")
+            return os.path.abspath(text)
         return text  # a `Path`, or a `Resource`'s opaque locator
     origin, args = get_origin(declared), get_args(declared)
     if origin is Literal:
         for value in args:
             if text == (value if isinstance(value, str) else json.dumps(value)):
                 return value
+        # One whole JSON string is that string, as for a `str`.
+        decoded = _json_string(text) if command_line else None
+        if decoded is not None and decoded in [v for v in args if isinstance(v, str)]:
+            return decoded
         raise _NotOf("one of " + ", ".join(json.dumps(v) for v in args))
     base = origin if origin is not None else declared
     stripped = text.strip()
     if base is str:
-        if command_line and text.startswith('"'):
-            # The IDE gives a str input as one JSON string (its quotes and
-            # escapes): decoded, as before. Any other text is as typed.
-            try:
-                value = json.loads(text)
-            except ValueError:
-                return text
-            return value if isinstance(value, str) else text
-        return text
+        # The IDE gives a str input as one JSON string (its quotes and
+        # escapes): decoded, as before. Any other text is as typed.
+        decoded = _json_string(text) if command_line else None
+        return text if decoded is None else decoded
     if base is bool:
         if stripped.lower() in _BOOL_WORDS:
             return _BOOL_WORDS[stripped.lower()]
@@ -321,7 +359,8 @@ def read_input_text(
     type declared for it (``inputs=`` or its ``Ports``):
 
     - ``str``: the text; on the command line, a text that is one whole JSON
-      string (the IDE's ``"hello world"``) is decoded;
+      string (the IDE's ``"hello world"``) is decoded, for a ``str``, the
+      ``str`` of a union, and a ``Literal`` of strings, and no other type;
     - ``int``: ASCII digits, a sign before them; ``float``: a finite number
       in ASCII digits, with a decimal point or an exponent; ``bool``:
       ``true``/``false``, ``yes``/``no``, ``on``/``off``, ``1``/``0``;
@@ -330,23 +369,51 @@ def read_input_text(
     - ``X | None``: ``null`` is None, and so is the empty text unless ``X``
       takes a ``str``; a union of several: the first member that reads it;
     - on the command line, ``File`` (and a ``Resource`` of kind ``file`` or
-      ``folder``): the path of one that exists, made absolute, or refused;
+      ``folder``): its path, made absolute; one where nothing is is given
+      too, said in a line before the run (an empty text is refused);
       ``Path`` and a ``Resource`` of no kind: made absolute when it exists,
       the text otherwise (a file to make, an opaque locator); a URL
       resource: the text;
-    - ``Any``, ``object``, a type of the workflow's own: an integer, a number,
-      JSON, or the text; never a path.
+    - on the command line, ``Any`` and ``object``: as an input of no
+      declared type (`read_undeclared`: a number, JSON, the absolute path of
+      a file or folder that exists, or the text); a type of the workflow's
+      own: an integer, a number, JSON, or the text; never a path.
 
     A text that is not one of its type is refused, with a message naming
     the input and the type."""
     try:
-        return _read(text, declared, command_line)
+        value = _read(text, declared, command_line)
     except _NotOf as exc:
         of = f" of workflow {workflow!r}" if workflow else ""
         raise ValueError(
             f"input {name!r}{of} is declared {_type_name(declared)}: {text!r} is not "
             f"{exc.expected}"
         ) from None
+    if command_line:
+        _say_a_path_with_nothing_there(name, value, declared)
+    return value
+
+
+def _say_a_path_with_nothing_there(name: str, value: Any, declared: Any) -> None:
+    """One line before the run for a ``File`` input (a folder ``File``, a
+    ``Resource`` of kind ``file`` or ``folder``) whose path names nothing:
+    the run is given the path, not refused."""
+    kinds = {
+        kind
+        for member in (_union_members(_unwrapped(declared)) or (_unwrapped(declared),))
+        if (kind := _resource_kind(_unwrapped(member))) in ("file", "folder")
+    }
+    if not kinds or not isinstance(value, str) or not os.path.isabs(value):
+        return
+    if os.path.exists(value):
+        return
+    what = " or ".join(sorted(kinds))
+    print(
+        f"wfpy: input {name!r} names {value}, where there is no {what}; the run is given "
+        "that path",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def read_workflow_inputs(

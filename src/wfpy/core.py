@@ -844,6 +844,10 @@ def _task(cls: type) -> type:
 
             if _graph_context._current_graph is not None:
                 _graph_context._current_graph.register_actor(self)
+            else:
+                from wfpy.graph import note_made_without_a_graph
+
+                note_made_without_a_graph(self)
         except Exception:
             pass
 

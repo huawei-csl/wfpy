@@ -122,6 +122,11 @@ class StopRequest:
         #: SIGINT's number to the moment it reaches the process, before the
         #: main thread runs its handler (`arrived`); None without one.
         self.arrivals: int | None = None
+        #: The wakeup descriptor the process had before the run (a program's
+        #: own: asyncio's, Twisted's, a Qt program's socket), which gets the
+        #: byte of every signal but SIGINT that arrives during the run, as
+        #: CPython would have written it (`_take`); None when it had none.
+        self.forward_to: int | None = None
         self._arrived: list[int] = []
 
     @property
@@ -135,16 +140,38 @@ class StopRequest:
         scheduler, which looks here, then starts no firing after it."""
         if self._arrived:
             return True
-        fd = self.arrivals
-        if fd is None:
-            return False
-        try:
-            data = os.read(fd, 512)
-        except OSError:  # nothing written (non-blocking), or closed
-            data = b""
-        if bytes([signal.SIGINT]) in data or _sigint_pending():
+        self.drain()
+        if not self._arrived and _sigint_pending():
             self._arrived.append(1)
         return bool(self._arrived)
+
+    def drain(self) -> None:
+        """Read what the pipe holds (`_take`). Two threads may read it at
+        once (the scheduler's look, the watcher's): each takes the bytes it
+        read, with no lock."""
+        fd = self.arrivals
+        while fd is not None:
+            try:
+                data = os.read(fd, 512)
+            except OSError:  # nothing written (non-blocking), or closed
+                return
+            if not data:
+                return
+            self._take(data)
+
+    def _take(self, data: bytes) -> None:
+        """A SIGINT's byte is the run's; every other goes on to the
+        program's own descriptor, written as CPython writes it: at once,
+        never blocking, a full buffer or a closed descriptor ignored."""
+        others = data.replace(bytes([signal.SIGINT]), b"")
+        if len(others) < len(data):
+            self._arrived.append(1)
+        target = self.forward_to
+        if others and target is not None:
+            try:
+                os.write(target, others)
+            except OSError:
+                pass
 
     def request(self) -> None:
         self._requests.append(1)
@@ -318,11 +345,14 @@ def run_off_the_main_thread(body: Callable[[], Any], control: RunControl) -> Any
                 # arrives (`StopRequest.arrived`).
                 pipe = _arrival_pipe()
                 if pipe is not None:
+                    _forget_in_a_forked_child()
                     try:
                         wakeup_before = signal.set_wakeup_fd(pipe[1])
                     except ValueError:  # pragma: no cover - not the main interpreter
                         pass
                     else:
+                        _IN_PLACE[pipe[1]] = wakeup_before
+                        stop.forward_to = wakeup_before if wakeup_before >= 0 else None
                         stop.arrivals = pipe[0]
         # The wait: each KeyboardInterrupt that reaches it is a request (with
         # ours in place, none does unless another thread's code raises one).
@@ -344,11 +374,60 @@ def run_off_the_main_thread(body: Callable[[], Any], control: RunControl) -> Any
         if wakeup_before is not None:
             signal.set_wakeup_fd(wakeup_before)
             wakeup_before = None
+        elif pipe is not None:
+            # An interrupt as the pipe was put in place: the process's own,
+            # if the pipe is not there yet. One that came as `set_wakeup_fd`
+            # returned (with the run's handler in place, only an exception
+            # of another thread's raises there) lost the descriptor it
+            # returned: none is put back.
+            current = signal.set_wakeup_fd(-1)
+            if current != pipe[1]:
+                signal.set_wakeup_fd(current)
         if signal.getsignal(signal.SIGINT) is _on_sigint:
             signal.signal(signal.SIGINT, previous)
         if pipe is not None:
+            _IN_PLACE.pop(pipe[1], None)
+            # What came before the descriptor was put back goes on to it.
+            stop.drain()
+            stop.forward_to = None
             _close_arrivals(pipe, stop, control)
     return outcome(control)
+
+
+#: The wakeup descriptor of each run in place, by its pipe's write end: the
+#: one the process had before it (`_forget_in_a_forked_child`).
+_IN_PLACE: dict[int, int] = {}
+_AT_FORK: list[bool] = []
+
+
+def _forget_in_a_forked_child() -> None:
+    """Have the child of a fork during a run (a firing's helper,
+    ``multiprocessing``'s fork start, a thread's fork) take the wakeup
+    descriptor the process had before the run: with the run's pipe, a
+    SIGINT sent to the child alone wrote its byte into the run's pipe, and
+    the run read it as its own Ctrl-C. Registered once in a process. The
+    child's SIGINT handler is the run's, which, outside the run's wait, is
+    the previous handler (Python's: the helper is interrupted). A fork
+    that runs no Python's after-fork hooks (a C library's own ``fork()``,
+    ``_posixsubprocess`` between its fork and its exec) keeps the run's
+    pipe until it execs."""
+    if _AT_FORK or not hasattr(os, "register_at_fork"):
+        return
+    _AT_FORK.append(True)
+
+    def in_the_child() -> None:
+        try:
+            current = signal.set_wakeup_fd(-1)
+        except ValueError:  # pragma: no cover - not the main interpreter
+            return
+        before = _IN_PLACE.get(current)
+        try:
+            signal.set_wakeup_fd(current if before is None else before)
+        except (ValueError, OSError):  # pragma: no cover
+            pass
+        _IN_PLACE.clear()
+
+    os.register_at_fork(after_in_child=in_the_child)
 
 
 def _arrival_pipe() -> tuple[int, int] | None:
@@ -483,6 +562,8 @@ def _watch(control: RunControl) -> None:
                     _say_waiting(control)
             if control.done:
                 return
+            # A program's own signals go on to its descriptor within a poll.
+            control.stop.drain()
             control._watch_waker.acquire(True, POLL_S)
     finally:
         control.watcher_done = True
@@ -490,6 +571,13 @@ def _watch(control: RunControl) -> None:
             control._main_waker.release()
         except RuntimeError:
             pass
+
+
+def _flush_stdout() -> None:
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
 
 
 #: What each kind of firing is, for the line of the first stop.
@@ -517,6 +605,9 @@ def _say_waiting(control: RunControl) -> None:
     names = ", ".join(f"{path} ({describe(actor)})" for path, actor in firings[:6])
     if len(firings) > 6:
         names += f" and {len(firings) - 6} more"
+    # What the run printed before it comes before it in a log of both
+    # streams (stdout is a block, not a line, unless it is a terminal).
+    _flush_stdout()
     print(
         f"wfpy: stopping: waiting for {names} to end; press Ctrl-C again to stop at once",
         file=sys.stderr,
