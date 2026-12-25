@@ -113,7 +113,14 @@ wins):
   needs its room waits for it (under `wait_timeout_s`). A released model is
   loaded again at its next firing, and the run says so, with why it had been
   released and the time the load took. A load that would not fit with every
-  other model released is refused with `no-memory`.
+  other model released is refused with `no-memory`. The room counts each
+  model as its weights and the largest generation once; PyTorch in a
+  model's process keeps a cache after the model generates, so before a
+  model generates, the other models' idle processes give that cache back
+  (with `memory_mb`, and on a Mac, each process gives it back after every
+  generation instead). A model that generates again and again keeps its
+  own cache; a switch from one model to another costs the next picture of
+  the model switched to the time to allocate that cache again.
 - `residency = "firing"` releases a model once its generation ends and no
   other generation of it waits. Each firing pays a load. It is for a device
   that something the host cannot see shares: a local LLM server on the same

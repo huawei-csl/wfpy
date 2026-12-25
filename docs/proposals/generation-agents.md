@@ -1037,6 +1037,12 @@ model loaded, released or done with, a worker ended), and in a last
 reading before it lets a load go on a reading made without it, so that what
 it counts as room is room when the load allocates. A generation running in
 that worker meanwhile loses nothing it holds, only the blocks it had freed.
+Each worker gives its cache back and reads the device's free memory in
+turn, and the room takes the last reading, the one made once every worker
+asked before it had given its cache back: an earlier reading counts a
+later worker's cache as used. Taking the
+lowest reading, as the host did before, read 896 MB free on the stand-ins
+where 1,396 MB were, and released a model for nothing.
 The readings of a wait, five a second, give nothing back: when every
 reading did, a 40-step generation of a model a load waited behind gave its
 cache back 21 times, and a real SDXL generation ran 7 % slower (both
@@ -1066,7 +1072,7 @@ reads a `cancel` while a generation runs.
 | `{"op": "release"}` | drops the model, gives PyTorch's cache back, and stays | `memoryNow`, `figures` |
 | `{"op": "estimate", "request": <load request>}` | reads the model's files, without loading | the model's figures |
 | `{"op": "pull", "request": ...}`, `{"op": "lorasMissing", ...}`, `{"op": "fetchLoras", ...}` | a pull's check, and a LoRA's files, through the host's downloads | as the host's |
-| `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device`; on `mps`, once the process has asked for room, `free` null, `contextMb` 0, `contextFrom` `mps` and `device`, and no other figure (the room there is `memory_mb`'s, counted from the `figures` of each process's last load, generation or release), and `trim` is not read (the process gives its cache back after each generation and release); on the CPU, or a process that has asked for none, `freeMb` null, and `device` when `create` (the estimate's line names it) |
+| `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go; and, without `memory_mb`, before another model generates, for an idle process that kept the cache of its own last generation) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device`; on `mps`, once the process has asked for room, `free` null, `contextMb` 0, `contextFrom` `mps` and `device`, and no other figure (the room there is `memory_mb`'s, counted from the `figures` of each process's last load, generation or release), and `trim` is not read (the process gives its cache back after each generation and release); on the CPU, or a process that has asked for none, `freeMb` null, and `device` when `create` (the estimate's line names it) |
 | `{"op": "cancel", "target": ...}` | marks request `target` | none |
 | `{"op": "answer", "target": ..., ...}` | the host's answer to an `ask` | none |
 
@@ -1589,8 +1595,34 @@ memory and 2 GB more left free) ended it; each process held about 9,500 MiB:
 each model's process now gives PyTorch's cache back after every generation,
 within the budget too (`_gives_its_cache_back`), as a Mac's does always: an
 idle model then holds its weights and its context, which the budget counts.
-Without `memory_mb` the cache stays for the next generation, and the reading
-of the device before a load has each process give it back. With the change,
+Without `memory_mb` the cache stays for that model's next generation, and a
+generation is given its room as a load is (`Host._give_room_to_generate`):
+before a model generates on CUDA, each other model's process that is idle
+and kept the cache of its own last generation gives it back (`device` with
+`trim`, through `_device_figures` and its bound, `_DEVICE_READ_S`, a
+process that does not answer within it left out and the generation going
+on). The generating process keeps its own cache, and a process busy with a
+generation, or kept for a firing, is not asked. The room counts each model
+as its weights and the largest generation once, so without this the caches
+of idle processes were room no count saw: on the stand-ins, three models
+of 502 MB with generations of 500 MB on a card of 2,400 MB each loaded and
+generated, and the next generation of the first ran out of memory beside
+the other two's caches; on a GV100 an idle process of Vega at 1024 by 1024
+held 9,538 MiB against 3,840 under a budget. So a model that generates
+again and again beside idle models pays nothing after its first picture,
+and a switch from one model to another pays once. Measured on a GV100
+beside a desktop (Vega twice, two processes of one host, 1024 by 1024, 8
+steps, three sessions of each commit interleaved, twelve pictures a case):
+four pictures of one model in a row beside the other took 2,531 ms on
+average (sd 38) against 2,536 (sd 54) before, the first of the four 2,591
+against 2,555; four pictures alternating between the two took 2,568 ms
+(sd 78) against 2,510 (sd 32), about 58 ms or 2 % a picture, of which the
+other process's answer is about 37 ms (`waitMs`). The card held at most
+15,770 MiB against 21,426. The cost is the trim alone
+(`torch.cuda.empty_cache`): giving the cache back after every generation,
+with a collection first, cost about 345 ms a picture in the review. Under
+`memory_mb` and on `mps` each process still gives its cache back after
+every generation, and nothing is asked before one. With the change,
 the same case on the same card held 6,192, 10,032 and 13,750 MiB after `x`,
 `y` and `z` (2,352 of them the desktop's), and at most 23,830 MiB during
 `z`'s generation.
@@ -4139,8 +4171,13 @@ untiled, with `offload = "model"`, a frame count it changes, a cancel, and
 The fixes that followed a process for each model were checked on a GV100
 with ECC off whose memory probe is clean and which a desktop shares (2,355 MiB of it), with
 `--shared-card`: the desktop's memory and 2 GB more were kept free, about
-28 GB of the card's 32 for the checks, and a watchdog ended the script past
-30,700 MiB. In that room ran: the drift check, `models list --check`, four
+28 GB of the card's 32 for the checks. The runs reported here had a
+watchdog of their own around the script (past 30,700 MiB it ended the
+script's group and each host's); the script now keeps one itself with
+`--shared-card`: past the card's memory less 2,048 MiB (30,720 of 32,768)
+it kills every process it started, the hosts and their model processes
+included (each host is in a session of its own, which a kill of the
+script's group does not reach), and ends with status 3. In that room ran: the drift check, `models list --check`, four
 agents on one load, the references and the refusals, a Ctrl-C, a cancel, a
 host killed in a step, the seed check (one file of six), the memory budget
 (9c whole: `memory_mb` 12,000 and 20,000, `headroom_mb` 20,000), a

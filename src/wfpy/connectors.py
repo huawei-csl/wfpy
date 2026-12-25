@@ -156,6 +156,21 @@ def workspace_file(root: Path | None) -> Path | None:
     return (root / ".wfpy" / "connectors.toml") if root else None
 
 
+def files_read(start: str | Path | None) -> str:
+    """The connectors files a run from ``start`` reads, as a refusal names
+    them: the user's, then the workspace's, each said missing where it is."""
+    said = []
+    for path in (user_file(), workspace_file(workspace_root(start))):
+        if path is not None:
+            said.append(str(path) + ("" if path.is_file() else " (missing)"))
+    return " and ".join(said)
+
+
+class Refusal(ValueError):
+    """What the connectors files cannot give a run that names it, found
+    before the run starts: ``wfpy run`` prints it in one line."""
+
+
 def _available(argv: list[str]) -> bool:
     return bool(argv) and shutil.which(argv[0]) is not None
 
@@ -377,18 +392,31 @@ class Grant:
     name: str
     keys: tuple[str, ...]
     origin: str
+    #: The keys it sets to false (``download = false``): it grants nothing
+    #: by them, and turns off the grant of a file before it.
+    off: tuple[str, ...] = ()
 
     def gives(self) -> str:
-        """``grants download``, ``limits memory_mb``, or both."""
-        grants = [key for key in self.keys if key in TABLE_KEYS[self.kind]["grants"]]
-        limits = [key for key in self.keys if key not in grants]
+        """``grants download``, ``turns download off``, ``limits memory_mb``,
+        or two of them."""
+        kinds = TABLE_KEYS[self.kind]["grants"]
+        grants = [key for key in self.keys if key in kinds and key not in self.off]
+        off = [key for key in self.keys if key in self.off]
+        limits = [key for key in self.keys if key not in kinds]
         return " and ".join(
             ([f"grants {', '.join(grants)}"] if grants else [])
+            + ([f"turns {', '.join(off)} off"] if off else [])
             + ([f"limits {', '.join(limits)}"] if limits else [])
         )
 
     def said(self) -> str:
-        to = "to" if all(key in TABLE_KEYS[self.kind]["grants"] for key in self.keys) else "of"
+        kinds = TABLE_KEYS[self.kind]["grants"]
+        if all(key in kinds and key not in self.off for key in self.keys):
+            to = "to"
+        elif all(key in self.off for key in self.keys):
+            to = "for"
+        else:
+            to = "of"
         return f"[{self.kind}.{self.name}] {self.gives()} {to} {_FOR[self.kind]}: {self.origin}"
 
 
@@ -800,7 +828,8 @@ def _grant(read: _Table, keys: dict[str, Any], what: str) -> Grant:
             f"not say which {read.kind[:-1]} it is may only grant or limit one of that name "
             f"that another table defines ({', '.join(parts['grants'] + parts['limits'])})"
         )
-    return Grant(read.kind, read.name, tuple(read.table), read.origin())
+    off = tuple(key for key in read.table if key == "download" and read.table[key] is False)
+    return Grant(read.kind, read.name, tuple(read.table), read.origin(), off)
 
 
 def _models(

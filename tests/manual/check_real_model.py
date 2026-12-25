@@ -29,9 +29,12 @@ What it does, and prints, with every local path replaced by a name:
    each followed by the partial files and download processes left; then
    listed, pulled to its end, and listed;
 9. with ``--memory-cases``, which take most of a GPU of 32 GB: a generation
-   out of memory and the one after it, a generation that waited for the
-   model while another ran out of memory with it, and the memory budget
-   with ``memory_mb`` and with ``headroom_mb``, beside nvidia-smi's figures;
+   out of memory and the one after it (9a), a generation that waited for
+   the model while another ran out of memory with it (9b), and the memory
+   budget with ``memory_mb`` and with ``headroom_mb`` (9c), beside
+   nvidia-smi's figures. ``--shared-card`` runs it in a smaller form: 9c
+   alone, and a line each for 9a and 9b, which run the card out of memory,
+   saying they were not run;
 10. with ``--over-budget``, a host of ``memory_mb = 20000`` that generates
    at 2048 by 2048, then at 512 by 512, then at 1024 by 1024: the run's
    line for the generation past the budget, and none for the two after it,
@@ -58,7 +61,13 @@ What it does, and prints, with every local path replaced by a name:
 
 ``--shared-card`` is for a card that other programs use too (a desktop's,
 which a run out of memory would starve): no case runs it out of memory, and
-the cases that held most of it run in a smaller form, said in 10 and 11.
+the cases that held most of it run in a smaller form, said in 9, 10 and 11.
+It needs ``--gpu-index``, and keeps a watchdog: nvidia-smi's figure of the
+card's use is read every half second, and once it passes the card's memory
+less ``WATCHDOG_FREE_MIB`` (30,720 MiB of a card of 32,768) every process
+the script started is killed, the model hosts and their processes
+included (each host is in a session of its own, which a kill of the
+script's process group does not reach), and the script ends with status 3.
 ``--only download``, ``--only over-budget``, ``--only video``, ``--only
 seed`` or ``--only budget`` runs that part alone (after the drift check of
 1). ``--only budget`` is 9c alone, the memory budget: it holds the card's
@@ -594,6 +603,82 @@ SCRUB = Scrub()
 
 def say(text: str = "") -> None:
     print(SCRUB(text), flush=True)
+
+
+#: ``--shared-card``: the memory the watchdog keeps free on the card.
+WATCHDOG_FREE_MIB = 2048
+
+
+def _descendants(root: int) -> list[int]:
+    """Every process below ``root``, by parent, as ``ps`` lists them: the
+    model hosts too, which start in sessions of their own."""
+    with subprocess.Popen(
+        ["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE, text=True
+    ) as ps:
+        listed, _ = ps.communicate(timeout=30)
+    children: dict[int, list[int]] = {ps.pid: []}
+    for line in listed.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found: list[int] = []
+    todo = [root]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            # Not the ps that listed them, which has ended.
+            if child not in found and child != ps.pid:
+                found.append(child)
+                todo.append(child)
+    return found
+
+
+class Watchdog:
+    """``--shared-card``: the card's use read every half second; past its
+    memory less ``WATCHDOG_FREE_MIB``, every process of the script killed
+    and the script ended, so that the other programs of the card keep
+    their memory."""
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+        total = subprocess.run(
+            [
+                "nvidia-smi",
+                f"--id={index}",
+                "--query-gpu=memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+        self.limit = int(total) - WATCHDOG_FREE_MIB
+        self.top = 0
+
+    def start(self) -> None:
+        threading.Thread(target=self._watch, name="watchdog", daemon=True).start()
+        say(f"watchdog: GPU {self.index}'s use is held under {self.limit:,} MiB")
+
+    def _watch(self) -> None:
+        gpu = GpuMemory(self.index)
+        while True:
+            time.sleep(0.5)
+            used = gpu.now()
+            if used is None:
+                continue
+            self.top = max(self.top, used)
+            if used > self.limit:
+                self._trip(used)
+
+    def _trip(self, used: int) -> None:
+        pids = _descendants(os.getpid())
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        say(
+            f"\nWATCHDOG: GPU {self.index} at {used:,} MiB, past {self.limit:,}: the check's "
+            f"{len(pids)} processes were killed, and it ends here"
+        )
+        os._exit(3)
 
 
 class GpuMemory:
@@ -1868,6 +1953,12 @@ def main() -> int:
         SCRUB.add(args.pull_cache.resolve(), "<pull cache>")
     gpu = GpuMemory(args.gpu_index)
     say(f"GPU memory used before: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
+    watchdog: Watchdog | None = None
+    if args.shared_card:
+        if args.gpu_index is None:
+            parser.error("--shared-card needs --gpu-index: its watchdog reads the card's use")
+        watchdog = Watchdog(args.gpu_index)
+        watchdog.start()
 
     say("## 1. The stand-ins against the real libraries")
     done = subprocess.run(
@@ -1899,6 +1990,8 @@ def main() -> int:
     if args.only is not None:
         time.sleep(1)
         say(f"\nGPU memory used after: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
+        if watchdog is not None:
+            say(f"watchdog: GPU {watchdog.index} at most {watchdog.top:,} MiB during the check")
         return 0
 
     source = project(work / "project", args.python, args.device, {})
@@ -1915,11 +2008,18 @@ def main() -> int:
     check_cancel_then_generate(work, args.python, args.device, args.size)
     check_kill(source, out_dir, gpu, args.size)
     if args.memory_cases and args.shared_card:
+        say("\n## 9a. A generation out of memory, and the one after it: not run (--shared-card)")
+        say(
+            "\n## 9b. A generation that waits for the model while another runs out of memory: "
+            "not run (--shared-card)"
+        )
         check_budget(work, args.python, args.device, gpu)
     elif args.memory_cases:
         check_memory(work, args.python, args.device, gpu)
     time.sleep(1)
     say(f"\nGPU memory used after: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
+    if watchdog is not None:
+        say(f"watchdog: GPU {watchdog.index} at most {watchdog.top:,} MiB during the check")
     return 0
 
 

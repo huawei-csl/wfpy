@@ -1105,6 +1105,12 @@ class Resolved:
         return f'residency = "{self.residency}"{where}'
 
 
+class UnknownModel(ValueError):
+    """A model name of a ``local`` agent that is no table that defines a
+    model, no folder and no hub id: ``LocalModels.refuse_unknown`` refuses
+    the run with it before anything fires."""
+
+
 def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     """The model an agent names, and the host it runs on, from the
     ``[models.*]`` and ``[hosts.*]`` tables the run sees."""
@@ -1133,10 +1139,11 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
             # Any other name would be asked of the hub as a repository the
             # person never wrote as one: a table's name written wrong, or a
             # table that only grants (``connectors.model_grants``).
-            raise ValueError(
+            raise UnknownModel(
                 f"model {name!r} is no [models.*] table that defines a model (the run's "
-                f"connectors files define {', '.join(sorted(tables)) or 'none'}), not 'fake', "
-                "no folder on this machine, and no hub id (org/name)"
+                f"connectors files, {connectors.files_read(source)}, define "
+                f"{', '.join(sorted(tables)) or 'none'}), not 'fake', no folder on this "
+                "machine, and no hub id (org/name)"
                 + _granted_only("models", name, connectors.model_grants(source))
             )
     hosts = connectors.load_hosts(source)
@@ -1161,9 +1168,10 @@ def _granted_only(kind: str, name: str, grants: list[connectors.Grant]) -> str:
     for grant in grants:
         if grant.name == name:
             what = "model = or engine =" if kind == "models" else "model ="
+            thing = "model" if kind == "models" else "LoRA"
             return (
                 f"; [{kind}.{name}] of {grant.origin} {grant.gives()}, and with no {what} it "
-                f"defines no {kind[:-1]}: it counts only for a {kind[:-1]} of that name that "
+                f"defines no {thing}: it counts only for a {thing} of that name that "
                 "a table of the project defines"
             )
     return ""
@@ -1194,14 +1202,20 @@ def _model_id(table: ModelTable) -> str:
     return table.model or table.name
 
 
-def resolve_loras(options: dict[str, Any], source: Any) -> list[tuple[LoraTable, float]]:
+#: What names a LoRA in a run, as its refusal says it.
+_LORAS_OF_A_RUN = "options['loras'] names"
+
+
+def resolve_loras(
+    options: dict[str, Any], source: Any, asked: str = _LORAS_OF_A_RUN
+) -> list[tuple[LoraTable, float]]:
     """The LoRAs of ``options["loras"]``, in the order written, each with its
     weight. A name is a ``[loras.*]`` table of the run's connectors files;
     without one, a folder or a ``.safetensors`` file on this machine, or a
     hub id (``org/name``), as ``model=`` takes a model without a table, so
     that a workflow can name a LoRA without a connectors file. Any other
     name is refused: a table's name written wrong would otherwise be looked
-    for on the hub."""
+    for on the hub. ``asked`` says what named it, in a refusal."""
     from wfpy import connectors
 
     given = options.get("loras") or {}
@@ -1217,7 +1231,7 @@ def resolve_loras(options: dict[str, Any], source: Any) -> list[tuple[LoraTable,
                 table = connectors.LoraTable(name=name, model=str(path.resolve()))
             elif path.exists():
                 raise ValueError(
-                    f"options['loras'] names the file {name}, which is not a .safetensors "
+                    f"{asked} the file {name}, which is not a .safetensors "
                     "file: wfpy reads no other kind of weights"
                 )
             elif _HUB_ID.fullmatch(name):
@@ -1225,8 +1239,9 @@ def resolve_loras(options: dict[str, Any], source: Any) -> list[tuple[LoraTable,
             else:
                 known = ", ".join(sorted(tables)) or "none"
                 raise ValueError(
-                    f"options['loras'] names {name!r}, which is no [loras.*] table of the "
-                    f"run's connectors files (they declare {known}), no folder or .safetensors "
+                    f"{asked} {name!r}, which is no [loras.*] table of the "
+                    + ("run's " if asked == _LORAS_OF_A_RUN else "")
+                    + f"connectors files (they declare {known}), no folder or .safetensors "
                     "file on this machine, and no hub id (org/name)"
                     + _granted_only("loras", name, connectors.lora_grants(source))
                 )
@@ -1329,6 +1344,8 @@ class LocalModels:
         self._said: dict[Any, Any] = {}
         #: An agent left out of the estimates, with the reason, said once.
         self.unread: list[str] = []
+        #: An agent whose model is no name the run can load (``UnknownModel``).
+        self.unknown: list[str] = []
         #: The models loaded again in the run, by host's name: how many, and
         #: their loads' time in milliseconds.
         self.reloads: dict[str, list[int]] = {}
@@ -1363,10 +1380,23 @@ class LocalModels:
                 revision = resolved.model.revision or agent_options.get("revision")
                 variant = resolved.model.variant or agent_options.get("variant")
                 load = load_request(resolved, medium, revision, variant, False)
+            except UnknownModel as exc:
+                self.unknown.append(f"agent '{actor.name}' ({actor.meta.name}): {exc}")
+                continue
             except Exception as exc:  # noqa: BLE001 - said once; its firing fails with it
                 self.unread.append(f"agent '{actor.name}' ({spec.model}): {exc}")
                 continue
             self.by_host.setdefault(resolved.host, {})[load["key"]] = (load, resolved)
+
+    def refuse_unknown(self) -> None:
+        """Refuse the run, before anything fires, when an agent of it names
+        a model no table defines (or one that only a grant names): every
+        agent of every workflow the run holds, whether or not a firing would
+        reach it, as the estimate reads them. One line for each."""
+        if self.unknown:
+            from wfpy import connectors
+
+            raise connectors.Refusal("\n".join(self.unknown))
 
     def say_once(self, host: Any, generations: Any, prefix: str, timeout_s: float) -> None:
         """Ask ``host`` what the run's models of it take, and print it, the
@@ -2278,7 +2308,9 @@ def pull_lora(
     pulled: it is loaded where it is."""
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
-    ((table, _),) = resolve_loras({"loras": {name: 1.0}}, workspace)
+    ((table, _),) = resolve_loras(
+        {"loras": {name: 1.0}}, workspace, "wfpy models pull --lora names"
+    )
     lora_id = _lora_id(table)
     if Path(lora_id).is_absolute():
         raise ValueError(
@@ -2387,6 +2419,14 @@ def model_tables(workspace: str) -> dict[str, Any]:
             for t in sorted(loras.values(), key=lambda t: t.name)
         ],
         "grants": [
-            {"kind": g.kind, "name": g.name, "keys": list(g.keys), "file": g.origin} for g in grants
+            {
+                "kind": g.kind,
+                "name": g.name,
+                "keys": list(g.keys),
+                "file": g.origin,
+                # The keys it sets to false, which grant nothing.
+                **({"off": list(g.off)} if g.off else {}),
+            }
+            for g in grants
         ],
     }

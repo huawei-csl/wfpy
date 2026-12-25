@@ -4853,6 +4853,10 @@ class _Worker:
         #: worker has sent nothing since: a reading of the device leaves it
         #: out at once (``Host._device_figures``).
         self.unanswered = False
+        #: Its model generated on CUDA without memory_mb, and it kept
+        #: PyTorch's cache since: the next generation of another model has it
+        #: give the cache back (``Host._give_room_to_generate``).
+        self.cache_kept = False
         self._guard = threading.Lock()
         self._write_lock = threading.Lock()
         self._calls: dict[int, queue.Queue[dict[str, Any]]] = {}
@@ -5633,17 +5637,21 @@ class Host:
         return [w for w in workers if w.context_mb is not None and not w.ended]
 
     def _device_figures(
-        self, asker: _Worker | None, *, trim: bool = True
+        self, asker: _Worker | None, *, trim: bool = True, among: list[_Worker] | None = None
     ) -> dict[str, Any] | None:
         """What the device has free and what the host's workers hold of it,
-        read from each worker that holds a context; None if none does. With
-        ``trim`` each gives PyTorch's cache back first: a cache is free to
-        its own process only, and the room counts what a worker holds as
-        room that a load in another process can have. A worker that does not
+        read from each worker that holds a context (or of ``among``); None
+        if none does. With ``trim`` each gives PyTorch's cache back first: a
+        cache is free to its own process only, and the room counts what a
+        worker holds as room that a load in another process can have. The
+        device's free memory is the last reading, made once every worker
+        asked before it had given its cache back, whatever their order: an
+        earlier one still counts a later worker's cache as used. A worker
+        that does not
         answer within ``_DEVICE_READ_S``, or has not answered since one such
         reading, is left out (``leftOut``), which can only make the room
         smaller: what it holds is not counted, and is not free."""
-        holders = self._context_holders(asker)
+        holders = self._context_holders(asker) if among is None else among
         if not holders:
             return None
         free: int | None = None
@@ -5666,9 +5674,11 @@ class Host:
                 if worker.unanswered:
                     left_out.append(_left_out(worker))
                 continue
+            if trim:
+                worker.cache_kept = False
             if figures.get("free") is None:
                 continue
-            free = int(figures["free"]) if free is None else min(free, int(figures["free"]))
+            free = int(figures["free"])
             held += int(figures.get("reserved") or 0)
             allocated += int(figures.get("allocated") or 0)
             contexts += int(figures.get("contextMb") or 0)
@@ -7002,6 +7012,7 @@ class Host:
                 self._acquire(self._slots, request)
             try:
                 loaded.holder = request.label
+                self._give_room_to_generate(loaded)
                 wait_ms = int((time.monotonic() - started) * 1000)
                 self.send({"id": request.id, "event": "started", "waitMs": wait_ms})
                 running = time.monotonic()
@@ -7040,6 +7051,44 @@ class Host:
                 self._slots.release()
         finally:
             loaded.call_lock.release()
+
+    def _give_room_to_generate(self, loaded: Loaded) -> None:
+        """A generation is given its room as a load is (``_device_figures``):
+        before a model generates on CUDA without ``memory_mb``, each idle
+        model's process that kept the cache of its last generation gives it
+        back. The room counts an idle model as its weights and the largest
+        generation once, and a cache an idle process kept is room no count
+        sees: three models of a card that fits them, each having generated,
+        leave the next generation too little. The generating model's own
+        process keeps its cache, its next generation's, so a model that
+        generates again and again beside idle ones pays nothing after the
+        first, and a switch to another model pays once: on Vega at 1024 by
+        1024, a GV100's next picture of the process that gave its cache back
+        took about 0.33 s more. A model busy with a generation, or kept for a
+        firing, is not asked; a process that does not answer within
+        ``_DEVICE_READ_S`` is left out, and the generation goes on. Under
+        ``memory_mb`` each process gives its cache back after every
+        generation (``_gives_its_cache_back``), and nothing is asked here."""
+        model = loaded.model
+        if self.memory_mb is not None or not isinstance(model, _WorkerModel):
+            return
+        own = model.worker
+        if not str(model.described.get("device") or own.cuda).startswith("cuda"):
+            return
+        own.cache_kept = True
+        with self._guard:
+            idle = {
+                entry.model.worker
+                for entry in self._loaded.values()
+                if isinstance(entry.model, _WorkerModel) and not self._busy(entry)
+            }
+        among = [
+            worker
+            for worker in self._context_holders(None)
+            if worker is not own and worker.cache_kept and worker in idle
+        ]
+        if among:
+            self._device_figures(None, trim=True, among=among)
 
     def _release_untrusted(self, loaded: Loaded) -> str:
         """Release a model whose pipeline raised, under its lock, and say so.

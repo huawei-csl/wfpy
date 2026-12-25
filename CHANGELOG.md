@@ -666,8 +666,39 @@ and Claude Code a turn as well.
     model as its weights and its context, and with a process for each model
     each kept the cache of its last generation. Three models of Vega at
     1024 by 1024 under `memory_mb = 20000` passed 29 GB of a GV100 (about
-    6 GB of cache each). Without `memory_mb` the cache stays for the next
-    generation, as before.
+    6 GB of cache each). Without `memory_mb` the cache stays for the
+    model's next generation, and a generation is given its room as a load
+    is: before a model generates on CUDA, the idle processes of the other
+    models that kept their last generation's cache give it back, through
+    the room's own reading and its bound (a process that does not answer is
+    left out, and the generation goes on); the generating process keeps its
+    own, and a busy one is not asked. Before, the room counted each model as
+    its weights and its largest generation once and saw no idle cache: three
+    models that fit a card each generated, and the next generation ran out
+    of memory, its process killed. On a GV100, Vega at 1024 by 1024, four
+    pictures of one model in a row beside a second took 2,531 ms against
+    2,536 before; four alternating between the two 2,568 against 2,510
+    (about 58 ms a switch); the card held at most 15,770 MiB against 21,426.
+  - The room's reading has each model's process give its cache back and
+    read the device's free memory in turn, and takes the last reading,
+    made once every process asked before it had given its cache back: the
+    lowest, which it took before, counted a later process's cache as used
+    (896 MB read free on the stand-ins where 1,396 were) and released a
+    model for nothing.
+  - A run refuses, before anything fires, a `local` agent whose model is
+    no table that defines one, no folder and no hub id (a name written
+    wrong, or one that only a grant names), in any workflow it holds,
+    nested ones and agents no token reaches included: `wfpy run` prints
+    one line naming the agent, the name and the connectors files read
+    (`connectors.Refusal`). Before, the agent's firing failed, after other
+    agents had fired, with a traceback.
+  - What says a table that only grants says what was asked: `wfpy models
+    pull --lora` names itself, not `options['loras']`; a table of
+    `download = false` alone "turns download off" (its JSON row has `off`),
+    it grants nothing; a run of `transport="http-media"` that names a
+    user's table of `endpoint` and `api_key_env` alone is told that the
+    table only grants, beside how to name a server. A `[loras."org/style"]`
+    of `download = true` alone stays the LoRA its hub id names.
   - A load's `loadMs`, and its line's time, leave out the download of its
     files, which the download's own line says: a firing on the Mac that
     downloaded for 7.0 s said "loaded tiny in 8.5 s".
