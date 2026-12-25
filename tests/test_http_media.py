@@ -1720,6 +1720,45 @@ def test_a_whole_run_with_its_debug_holds_the_key_nowhere(
             assert not path.is_file() or secret.encode() not in path.read_bytes(), path
 
 
+@pytest.mark.parametrize("verbose", [False, True], ids=["plain", "verbose"])
+def test_wfpy_run_ends_a_failed_request_with_its_message_and_no_traceback(
+    tmp_path: Path, stand_ins: Callable[..., StandIn], verbose: bool
+) -> None:
+    """A request the server ends (a 500) fails the firing with wfpy's own
+    message, which `wfpy run` prints as its last line, `Error: ...`, with
+    exit status 1 and no traceback but with ``--verbose``
+    (`_validation_runtime.told_to_the_person`)."""
+    stand_in = stand_ins("openai")
+    source = Path(_project(tmp_path, stand_in))
+    source.write_text(_A_FLOW)
+    stand_in.script = [_error(500, "server_error", "server_error")]
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            [str(Path(wfpy.__file__).resolve().parent.parent), os.environ.get("PYTHONPATH", "")]
+        ),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        KEY_ENV: KEY,
+    }
+    done = _cli(
+        "run",
+        str(source),
+        *(["--verbose"] if verbose else []),
+        "-i",
+        "Subject=a fox",
+        "-o",
+        str(tmp_path / "out"),
+        env=env,
+        cwd=source.parent,
+    )
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert len(stand_in.posts()) == 1
+    last = done.stderr.splitlines()[-1]
+    assert last.startswith("Error: d: model 'm' on transport='http-media': "), done.stderr
+    assert "500" in last, last
+    assert ("Traceback" in done.stderr) is verbose, done.stderr
+
+
 def test_a_key_is_left_out_in_each_form_and_before_a_cut() -> None:
     said = media._Said()
     key = 'sk/a+b"c d'

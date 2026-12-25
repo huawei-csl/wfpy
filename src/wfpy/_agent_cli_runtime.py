@@ -16,6 +16,7 @@ import time
 import types
 from typing import Any
 
+from wfpy import _run_folder
 from wfpy._generation_runtime import GENERATION_TRANSPORTS
 from wfpy._generation_runtime import start_summary as _generation_start_summary
 from wfpy.core import AgentSpec
@@ -235,7 +236,7 @@ def _resolve_opencode_prompt_stage_dir(options: dict[str, Any] | None = None) ->
     if debug_dir:
         candidate_roots.append(os.path.join(debug_dir, "work", "_opencode_prompts"))
 
-    run_out_dir = str(os.environ.get("WF_RUN_OUT_DIR") or "").strip()
+    run_out_dir = str(_run_folder.current() or "").strip()
     if run_out_dir:
         candidate_roots.append(os.path.join(run_out_dir, "work", "_opencode_prompts"))
 
@@ -694,7 +695,7 @@ def _invoke_agent_opencode_cli(
     opencode_argv = _expand_command(str(options.get("agent_cli_opencode_command", "")).strip(), "opencode")
     cmd_base = [*opencode_argv, "run", "--format", "json"]
 
-    env = os.environ.copy()
+    env = _run_folder.environ()
     if spec.endpoint:
         env["OPENCODE_BASE_URL"] = spec.endpoint
     if spec.provider:
@@ -1102,6 +1103,7 @@ def _acp_permission_handler(spec: AgentSpec, options: dict[str, Any]) -> Any:
     a question, and the user's questions come through the ``ask_user`` tool
     (`_ask_user_mcp`) instead.
     """
+    from wfpy._elicitation_runtime import ElicitationCancelled
     from wfpy.acp_client import option_of_kind
 
     ask = options.get("_wf_elicit") if getattr(spec, "ask_permissions", False) else None
@@ -1109,11 +1111,15 @@ def _acp_permission_handler(spec: AgentSpec, options: dict[str, Any]) -> Any:
 
         def via_user(title: str, offered: list[dict[str, str]]) -> str | None:
             choices = [o.get("name") or o.get("id") or "" for o in offered]
-            resp = ask(
-                title,
-                context="The agent asks permission for this tool call.",
-                choices=choices,
-            )
+            try:
+                resp = ask(
+                    title,
+                    context="The agent asks permission for this tool call.",
+                    choices=choices,
+                )
+            except ElicitationCancelled:
+                # The run's stop ended the wait: what nobody allowed is refused.
+                return option_of_kind(offered, "reject")
             if resp.declined or resp.answer is None:
                 return option_of_kind(offered, "reject")
             answer = str(resp.answer).strip().lower()
@@ -1362,7 +1368,7 @@ def _invoke_agent_opencode_acp(
     # environment when it is handed the extra variables alone: a provider's
     # API key, XDG_CONFIG_HOME (the agent's own configuration), a proxy or
     # OLLAMA_HOST never reached the agent, nor the tools it runs.
-    acp_env: dict[str, str] = dict(os.environ)
+    acp_env: dict[str, str] = _run_folder.environ()
     wf_env = options.get("_wf_env")
     if isinstance(wf_env, dict):
         acp_env.update(wf_env)
@@ -1584,7 +1590,7 @@ def _invoke_agent_claude_cli(
     )
     cmd.append(full_prompt)
 
-    env = os.environ.copy()
+    env = _run_folder.environ()
     try:
         # The run's own stdin is not the agent's. `claude --print` reads a
         # stdin that is not a terminal to its end and adds it to the prompt:
@@ -1742,7 +1748,7 @@ def _invoke_agent_codex_cli(
     )
     cmd.append(full_prompt)
 
-    env = os.environ.copy()
+    env = _run_folder.environ()
     try:
         # The run's own stdin is not Codex's: `codex exec` appends a piped
         # stdin to the prompt, and waits for it to end. Behind a parent that

@@ -50,11 +50,13 @@ import wfpy._agent_staging_runtime as _staging_runtime
 import wfpy._checkpoint_runtime as _checkpoint_runtime
 import wfpy._journal_runtime as _journal_runtime
 import wfpy._model_host_client as _model_host_client
+import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
 from wfpy._generation_runtime import prompt_template as generation_template
 from wfpy._generation_runtime import cancelled_by_an_interrupt as generation_cancelled
+from wfpy._elicitation_runtime import ElicitationCancelled
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
@@ -1325,7 +1327,20 @@ def _step_actor(
     verbose: bool,
     active_scopes: set[str] | None = None,
 ) -> bool:
-    """Attempt to fire one action on the given actor. Returns True if fired."""
+    """Attempt to fire one action on the given actor. Returns True if fired.
+    The firing has its run's folder (`_run_folder`) on whatever thread it
+    runs: two runs at once in one process each see their own."""
+    with _run_folder.firing(plan.options.get(_run_folder.OPTION)):
+        return _step_actor_of_the_run(actor, plan, out_dir, verbose, active_scopes)
+
+
+def _step_actor_of_the_run(
+    actor: RuntimeActor,
+    plan: FifoPlan,
+    out_dir: Path,
+    verbose: bool,
+    active_scopes: set[str] | None = None,
+) -> bool:
     if active_scopes is not None and actor.scope_id not in active_scopes:
         return False
     if actor.kind.startswith("control-") and actor._control_running:
@@ -2152,10 +2167,9 @@ def _step_agent(
         if not isinstance(_err_usage, dict) and isinstance(response_debug_meta, dict):
             # A generation agent on an image server counts its own requests.
             _err_nr = response_debug_meta.get("requests", 0)
-        if (
-            is_generation
-            and _stop_runtime.in_force(plan.options.get("_wf_stop"))
-            and generation_cancelled(agent_error)
+        if _stop_runtime.in_force(plan.options.get("_wf_stop")) and (
+            (is_generation and generation_cancelled(agent_error))
+            or isinstance(agent_error, ElicitationCancelled)
         ):
             # The person asked for the stop: the firing it cancelled did not fail.
             print(
@@ -3081,6 +3095,22 @@ def _step_viewer(actor: RuntimeActor, plan: FifoPlan, verbose: bool) -> bool:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _drop_unstarted_run(run_out_dir: Path, journal: Any, wdir: Path | None = None) -> None:
+    """Remove what ``run()`` made for a run it then refused: its journal,
+    still empty, its work folder and its folder, each only if empty (a
+    ``--work-dir`` of the caller's is left)."""
+    if journal is not None:
+        journal.close()
+        path = run_out_dir / _journal_runtime.JOURNAL
+        with contextlib.suppress(OSError):
+            if path.stat().st_size == 0:
+                path.unlink()
+    for folder in (wdir if wdir == run_out_dir / "work" else None, run_out_dir):
+        if folder is not None:
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+
+
 def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: int) -> Any:
     """Load the firings *source*'s run had completed by *step* for replay.
 
@@ -3260,23 +3290,39 @@ def run(
     # A text value of an input declared a number, a bool, a list or a dict is
     # read as `wfpy run -i` reads it, or refused, before anything is made.
     inputs = _val_runtime.read_workflow_inputs(wf_def.name or "", wf_def.input_names, inputs)
+    if at_step is not None and not resume_from:
+        raise _val_runtime.refused(
+            ValueError("run(at_step=...) needs resume_from=: the run whose step it is")
+        )
+    if resume_from and inputs:
+        raise _val_runtime.refused(
+            ValueError(
+                "run(resume_from=...) takes no inputs: the run's inputs are already "
+                "in its checkpoint, consumed or still queued"
+            )
+        )
 
     started_at = datetime.now(timezone.utc)
-
-    # Resolve output directories
-    base_out_dir = Path(out_dir) if out_dir else Path("./wf-out")
-    base_out_dir = base_out_dir.resolve()
-    base_out_dir.mkdir(parents=True, exist_ok=True)
-
-    rid = _sanitize_run_id(run_id or _default_run_id())
-    run_out_dir = base_out_dir / rid
-    run_out_dir.mkdir(parents=True, exist_ok=True)
 
     # Build the graph by executing the workflow builder
     graph = _build_workflow_graph(wf_def)
 
     # Compile to a plan
     plan = build_plan(graph, wf_def)
+    # An input the workflow does not have is refused before anything is made.
+    if inputs:
+        _val_runtime.check_input_names(wf_def.name or "", plan.wf_input_queues, inputs)
+
+    # Resolve output directories
+    base_out_dir = Path(out_dir) if out_dir else Path("./wf-out")
+    base_out_dir = base_out_dir.resolve()
+    rid = _sanitize_run_id(run_id or _default_run_id())
+    run_out_dir = base_out_dir / rid
+    try:
+        base_out_dir.mkdir(parents=True, exist_ok=True)
+        run_out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise _val_runtime.refused(exc, f"the run's folder cannot be made: {exc}")
 
     # Shared context configuration
     mode = (context_mode or "scoped").strip().lower()
@@ -3391,6 +3437,9 @@ def run(
     # The requests this run has on model hosts: one for the run, which its
     # nested workflows share, and which only an interrupt of this run cancels.
     plan.options["_wf_generations"] = _model_host_client.Generations()
+    # The run's folder, which each of its firings has (`_run_folder`): its
+    # nested workflows' plans copy it.
+    plan.options[_run_folder.OPTION] = str(run_out_dir)
     # The Ctrl-C's this run has had (`_stop_runtime`): one for the run, which
     # its nested workflows share.
     stop = _stop_runtime.StopRequest()
@@ -3412,12 +3461,22 @@ def run(
     has_external = any(a.kind == "external" for a in plan.actors)
 
     # Resolve workDir
-    if work_dir is not None:
-        wdir = Path(work_dir).resolve()
+    wdir = Path(work_dir).resolve() if work_dir is not None else run_out_dir / "work"
+    try:
         wdir.mkdir(parents=True, exist_ok=True)
-    else:
-        wdir = run_out_dir / "work"
-        wdir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _drop_unstarted_run(run_out_dir, None)
+        raise _val_runtime.refused(exc, f"the run's work folder cannot be made: {exc}")
+
+    # An input is a stream, which may stay empty: one given no value is said
+    # (at INFO, which `wfpy run` shows), not refused; a resume has its own.
+    if resume_from is None:
+        for name in plan.wf_input_queues:
+            if name not in (inputs or {}):
+                logger.info(
+                    "input %r of workflow %r is given no value: what it feeds gets no "
+                    "token from it", name, wf_def.name or ""
+                )
 
     # Restore chat histories from prior run if requested
     if resume_chat_from:
@@ -3442,26 +3501,27 @@ def run(
     resumed_from: str | None = None
     resume_extra: dict[str, Any] = {}
     record_inputs: dict[str, Any] | None = None
-    if at_step is not None and not resume_from:
-        raise ValueError("run(at_step=...) needs resume_from=: the run whose step it is")
     if resume_from:
-        if inputs:
-            raise ValueError(
-                "run(resume_from=...) takes no inputs: the run's inputs are already "
-                "in its checkpoint, consumed or still queued"
-            )
+        # A run that cannot be resumed (no checkpoint, no such step, a graph
+        # changed) is refused, and the folder made for it removed.
+        try:
+            if at_step is not None:
+                inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
+            else:
+                checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
+                _checkpoint_runtime.restore_checkpoint(
+                    plan, wf_def.name or "", checkpoint_path, checkpoint
+                )
+        except (ValueError, OSError) as exc:
+            _drop_unstarted_run(run_out_dir, plan.journal, wdir)
+            raise _val_runtime.refused(exc)
         if at_step is not None:
-            inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
             resumed_from = Path(resume_from).expanduser().resolve().name
             if Path(resume_from).is_file():
                 resumed_from = Path(resume_from).expanduser().resolve().parent.name
             resume_extra["resumedAtStep"] = at_step
             logger.info("Resuming run %s at its step %d", resumed_from, at_step)
         else:
-            checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
-            _checkpoint_runtime.restore_checkpoint(
-                plan, wf_def.name or "", checkpoint_path, checkpoint
-            )
             resumed_from = str(checkpoint.get("runId") or checkpoint_path.parent.name)
             logger.info("Resuming run %s from %s", resumed_from, checkpoint_path)
             # The record says the inputs the run had: the stopped run's (none
@@ -3481,8 +3541,9 @@ def run(
     if verbose:
         logger.info("Run %s  out=%s  work=%s", rid, run_out_dir, wdir or "(none)")
 
-    run_out_token = os.environ.get("WF_RUN_OUT_DIR")
-    os.environ["WF_RUN_OUT_DIR"] = str(run_out_dir)
+    # The process's variable, for the code that reads it: the run in flight
+    # started last (`_run_folder`). A firing has its own run's.
+    _run_folder.enter(str(run_out_dir))
 
     # ── Viewer & agent-context overlay writers ────────────────────────
     writers = _run_finalization._setup_run_writers(
@@ -3619,13 +3680,9 @@ def run(
         return len(plan.queue_trace.steps) if plan.queue_trace else 0
 
     def _restore_run_out_dir() -> None:
-        # Only while it still names this run: the thread of a run stopped at
-        # once ends later, maybe under the next run of the process.
-        if os.environ.get("WF_RUN_OUT_DIR") == str(run_out_dir):
-            if run_out_token is None:
-                os.environ.pop("WF_RUN_OUT_DIR", None)
-            else:
-                os.environ["WF_RUN_OUT_DIR"] = run_out_token
+        # Once, whichever ends it: the thread of a run stopped at once ends
+        # later, maybe under the next run of the process.
+        _run_folder.leave(str(run_out_dir))
 
     def _not_started() -> None:
         """An interrupt, or a thread that could not start, before the run
@@ -3638,7 +3695,15 @@ def run(
         finally:
             _cleanup_live_files()
 
+    def _cut_stopped_writes() -> int:
+        """Past RECORD_WRITE_S of a stop at once: the record's and trace's
+        writes given up, and the step a resume can start at."""
+        _art_runtime.cut_writes(run_out_dir)
+        trace = run_out_dir / "run.wf-queues.json"
+        return len(plan.queue_trace.steps) if plan.queue_trace and trace.is_file() else 0
+
     control.write_stopped = _write_stopped_at_once
+    control.cut_writes = _cut_stopped_writes
     control.clean_live = _cleanup_live_files
     control.not_started = _not_started
 

@@ -1855,37 +1855,6 @@ def cancelled_by_an_interrupt(error: BaseException) -> bool:
     )
 
 
-def told_in_full(error: BaseException) -> bool:
-    """Whether a generation agent's firing failed with wfpy's own message to
-    the person, which its line says whole: a host's answer (a refusal, a
-    model not in the cache, a bad option: ``ModelHostError``), a host that
-    died, could not start, or passed a bound, a cancel, or an ``http-media``
-    request's ``Failure``. Its traceback shows only wfpy's wait for the
-    answer, never where a fault is, so ``wfpy run`` prints it with
-    ``--verbose`` only. Any other error of a firing (a fault of wfpy's code,
-    or of the person's) keeps its traceback."""
-    from wfpy._http_media_runtime import Failure
-    from wfpy._model_host_client import (
-        ModelHostDied,
-        ModelHostError,
-        ModelHostInterrupted,
-        ModelHostStartError,
-        ModelHostTimeout,
-    )
-
-    return isinstance(
-        error,
-        (
-            ModelHostError,
-            ModelHostDied,
-            ModelHostTimeout,
-            ModelHostStartError,
-            ModelHostInterrupted,
-            Failure,
-        ),
-    )
-
-
 def _with_context(exc: Exception, instance: str, model: str, host: str) -> Exception:
     """The same error, saying which agent, model and host it is of."""
     from wfpy._model_host_client import (

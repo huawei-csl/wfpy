@@ -86,13 +86,16 @@ class Ports:
   the node `folder` reaches the next node as `work/folder__Images__0.png`. A node that needs
   the file's own name gets it on a port of its own. A file already in the run's work folder
   is not copied: it reaches the next node as it is, its name kept.
-- **A task that makes a file writes it in its run's folder**, which wfpy names in the
-  environment variable `WF_RUN_OUT_DIR` while the run lasts, under `wfpy run`, `run()` and a
-  resume alike (a resume is a run of its own, with a folder of its own). The current folder
-  is the one the command was typed in, not the run's. Write under
-  `$WF_RUN_OUT_DIR/work/<a folder of the task's>` to have the file handed on by its own
-  name (the work folder is elsewhere only with `--work-dir`). The variable is the process's:
-  of two runs at once in one process, it names the one started last.
+- **A task that makes a file writes it in its run's folder**, which `wfpy.run_out_dir()`
+  gives the firing as a `Path`, under `wfpy run`, `run()` and a resume alike (a resume is a
+  run of its own, with a folder of its own), in a nested workflow too. Call it in the action
+  itself: a thread the action starts does not have it, so pass the path on. The current
+  folder is the one the command was typed in, not the run's. Write under
+  `run_out_dir() / "work" / <a folder of the task's>` to have the file handed on by its own
+  name (the work folder is elsewhere only with `--work-dir`). A `@tool`'s process finds the
+  same folder in its own environment variable `WF_RUN_OUT_DIR`. A task reads
+  `run_out_dir()`, not `os.environ["WF_RUN_OUT_DIR"]`: the process's variable, which `run()`
+  still sets, names only the run started last when two runs are at once in one process.
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of
   the token. An input port does **not** fan in; see `wfpy-graph-composition`.
 - One firing emits exactly **one** token per output port. The count in `produces` does not

@@ -942,7 +942,10 @@ def tool(
             resolved_args = [_sub(a) for a in _args]
 
             # Merge environment: OS env ← workflow @config(env=) ← per-tool env
-            run_env: dict[str, str] = {**_os.environ}
+            from wfpy import _run_folder
+
+            # The run's folder is the firing's run's, not the process's.
+            run_env: dict[str, str] = _run_folder.environ()
             wf_cfg = _active_wf_config.get()
             if wf_cfg:
                 if wf_cfg.env:

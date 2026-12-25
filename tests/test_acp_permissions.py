@@ -100,6 +100,16 @@ class TestWhoAnswers:
         assert handler("Write hello.txt", OFFERED) == "reject"
         assert handler("Write hello.txt", OFFERED[:2]) is None   # nothing to refuse with: cancel
 
+    def test_a_question_the_runs_stop_ended_is_a_refusal(self):
+        from wfpy._elicitation_runtime import ElicitationCancelled
+
+        def elicit(question, *, context=None, choices=None):
+            raise ElicitationCancelled("the run is stopping (Ctrl-C)")
+
+        spec = types.SimpleNamespace(ask_permissions=True)
+        handler = _acp_permission_handler(spec, self._options(_wf_elicit=elicit))
+        assert handler("Write hello.txt", OFFERED) == "reject"
+
     def test_without_a_user_the_policy_answers(self):
         spec = types.SimpleNamespace(ask_user=False)
         assert _acp_permission_handler(spec, self._options()) is None

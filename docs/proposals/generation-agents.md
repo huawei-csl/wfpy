@@ -2699,7 +2699,11 @@ transport.
 - **No download unless allowed** (see Downloads), and a workspace's file
   cannot allow one, nor a user's file inside the project: the run's project
   root (the first folder up with a `pyproject.toml`, a `.git` or a `.wfpy`
-  folder), links resolved. Two cases are left. A user
+  folder), links resolved. A `.wfpy` alone makes no project of the home
+  folder, of a folder above it (the file system's root among them) or of one
+  that holds the user's configuration folder: the IDE writes
+  `.wfpy/connectors.toml` in whatever folder it opened, and opening the home
+  folder would otherwise refuse the user's own file for every run under it. Two cases are left. A user
   whose home folder is itself the project root of the run (a container, a
   CI job) is refused, since `~/.config/wfpy/connectors.toml` is then a file
   of the project, and told the two other ways: `wfpy run

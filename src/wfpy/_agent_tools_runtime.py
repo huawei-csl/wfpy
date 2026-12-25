@@ -13,6 +13,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from wfpy import _run_folder
+
 
 def _parse_retry_after_ms(value: str | None) -> int | None:
     """Parse an HTTP ``Retry-After`` header value to milliseconds."""
@@ -231,7 +233,7 @@ def _run_mcp_bridge(
 
     try:
         cmd = [server_spec.command, *server_spec.args]
-        env = {**os.environ, **server_spec.env} if server_spec.env else None
+        env = _run_folder.environ({**os.environ, **server_spec.env})
         result = subprocess.run(
             cmd,
             input=request_json,
@@ -485,6 +487,7 @@ def _run_python_tool(
             result = subprocess.run(
                 [cmd, str(script)],
                 cwd=wd,
+                env=_run_folder.environ(),
                 capture_output=True,
                 text=True,
                 timeout=timeout_ms / 1000,

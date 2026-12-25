@@ -61,7 +61,8 @@ def test_every_reader_finds_the_folder_that_holds_wfpy(project: Path) -> None:
     src = project / "src"
     assert connectors.workspace_root(src / "flow.py") == project
     assert type_templates.workspace_root(src / "flow.py") == project
-    assert _discover_project_root(src) == project
+    # The import path keeps a Python project's root (none here) and adds it.
+    assert _discover_project_root(src) is None
     assert project in _module_search_paths(src / "flow.py")
     assert project_top(src) == project
     if _repository_root(src) is None:
@@ -106,3 +107,122 @@ def test_wfpy_run_loads_the_projects_model_not_a_hub_id(project: Path, tmp_path:
     assert done.returncode == 0, done.stdout + done.stderr
     assert "model=vega, engine=fake" in done.stdout, done.stdout
     assert (tmp_path / "out" / "r" / "Image.png").is_file()
+
+
+_IMPORTS_THE_REPOSITORYS_LIB = """
+from mylib import X
+from wfpy import Port, action, connect, task, workflow
+
+
+@task
+class Times:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x):
+        return x * X
+
+
+@workflow(inputs={"In": int}, outputs={"Out": int})
+def w():
+    times = Times()
+    connect("In", times.In)
+    connect(times.Out, "Out")
+"""
+
+
+def test_a_wfpy_below_a_repository_keeps_the_repositorys_root_on_the_import_path(
+    tmp_path: Path,
+) -> None:
+    """`repo/pyproject.toml`, `repo/mylib/`, `repo/proj/.wfpy/`, and a workflow
+    in `repo/proj/flows/` that imports `mylib`: the `.wfpy` made `proj` the
+    root of the import path in place of `repo`, and `mylib` was not found.
+    The connectors' and the instances' root is `proj`, the nearest."""
+    repo = tmp_path / "repo"
+    (repo / "mylib").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "repo"\n')
+    (repo / "mylib" / "__init__.py").write_text("X = 6\n")
+    (repo / "proj" / ".wfpy").mkdir(parents=True)
+    (repo / "proj" / "flows").mkdir()
+    flow = repo / "proj" / "flows" / "w.py"
+    flow.write_text(_IMPORTS_THE_REPOSITORYS_LIB)
+    paths = _module_search_paths(flow)
+    assert repo.resolve() in paths and (repo / "proj").resolve() in paths
+    assert connectors.workspace_root(flow) == (repo / "proj").resolve()
+    assert project_top(flow.parent) == (repo / "proj").resolve()
+    done = subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", str(flow)]
+        + ["-i", "In=7", "--out-dir", str(tmp_path / "out"), "--run-id", "r"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "Out: 42" in done.stdout
+
+
+def test_a_file_named_wfpy_is_no_projects_root(project: Path) -> None:
+    (project / ".wfpy" / "connectors.toml").unlink()
+    (project / ".wfpy").rmdir()
+    (project / ".wfpy").write_text("")
+    src = project / "src"
+    for root in (
+        connectors.workspace_root(src),
+        type_templates.workspace_root(src),
+        project_top(src),
+    ):
+        assert root is None or root not in (project, project.resolve())
+    assert project not in _module_search_paths(src / "flow.py")
+
+
+@pytest.mark.parametrize("where", ["home", "above-home", "config-holder"])
+def test_a_wfpy_in_the_users_own_folders_makes_no_project(
+    where: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The IDE writes `.wfpy/connectors.toml` in whatever folder it opened: one
+    in the home folder (or above it, or in a folder that holds the user's
+    configuration folder) made that folder the project of everything under
+    it, and the user's own connectors file a file of the project, its
+    `download = true` refused."""
+    top = tmp_path / "top"
+    home = top / "home"
+    holder = tmp_path / "elsewhere"
+    config = holder / "config"
+    flows = home / "work" / "flows"
+    flows.mkdir(parents=True)
+    config.joinpath("wfpy").mkdir(parents=True)
+    config.joinpath("wfpy", "connectors.toml").write_text(
+        '[models.vega]\nmodel = "org/vega"\ndownload = true\n'
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config) if where == "config-holder" else "")
+    if where != "config-holder":
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+        (home / ".config" / "wfpy").mkdir(parents=True)
+        (home / ".config" / "wfpy" / "connectors.toml").write_text(
+            '[models.vega]\nmodel = "org/vega"\ndownload = true\n'
+        )
+    marked = {"home": home, "above-home": top, "config-holder": holder}[where]
+    (marked / ".wfpy").mkdir()
+    (marked / ".wfpy" / "connectors.toml").write_text("")
+    if where == "config-holder":
+        flows = holder / "flows"
+        flows.mkdir()
+    for folder in (flows, *flows.parents):
+        if (folder / "pyproject.toml").is_file() or (folder / ".git").exists():
+            pytest.skip(f"{folder} holds a pyproject.toml or a .git")
+    assert connectors.workspace_root(flows) is None
+    assert project_top(flows) is None
+    assert marked.resolve() not in _module_search_paths(flows / "flow.py")
+    models = connectors.load_models(flows)
+    assert models["vega"].download is True
+    # Below it, a `.wfpy` of a folder of its own is a project.
+    (flows / ".wfpy").mkdir()
+    assert connectors.workspace_root(flows) == flows.resolve()
+
+
+def test_the_file_systems_root_is_no_project_by_its_wfpy() -> None:
+    assert not connectors.holds_a_workspace(Path(os.path.abspath(os.sep)))

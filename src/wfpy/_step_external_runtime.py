@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wfpy import _run_folder
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import _actor_context_policy, _apply_context_patch
 from wfpy._run_artifacts import _record_edge_token
@@ -267,7 +268,7 @@ def _step_external(
         cwd = str(out_dir)
 
     # Merge environment: OS env ← workflow @config(env=) ← per-tool env
-    env: dict[str, str] = {**os.environ}
+    env: dict[str, str] = _run_folder.environ()
     if wf_env:
         env.update(wf_env)
     if tool_spec.env:

@@ -6,9 +6,11 @@ import dataclasses
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import subprocess
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -89,86 +91,353 @@ _BOOL_WORDS = {
     "true": True, "yes": True, "on": True, "1": True,
     "false": False, "no": False, "off": False, "0": False,
 }
-#: What the text of an input of each kind has to be.
+#: An integer, and a number, as an input's text gives them: ASCII digits
+#: (Python's own ``int()`` takes every script's digits, ``١٢``, and ``1_000``).
+_INT = re.compile(r"[+-]?[0-9]+")
+_FLOAT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+#: What the text of an input of each plain type has to be.
 _EXPECTED = {
-    "int": "an integer",
-    "float": "a number",
-    "bool": "true or false (yes or no, on or off, 1 or 0)",
-    "list": "a JSON list",
-    "dict": "a JSON object",
+    str: "a text",
+    int: "an integer (ASCII digits, a sign before them)",
+    float: "a finite number (ASCII digits, a decimal point, an exponent)",
+    bool: "true or false (yes or no, on or off, 1 or 0)",
 }
 
 
-def declared_input_kind(declared: Any) -> str | None:
-    """How the text of a workflow input is read, by the type its workflow
-    declares for it (``inputs=`` or its ``Ports``): ``str`` (as typed),
-    ``file`` (a path: ``File``, ``Resource``, an instance of one), ``int``,
-    ``float``, ``bool``, ``list`` or ``dict`` (JSON), ``X | None`` as ``X``.
-    None for any other type, or none: such an input is read as before
-    (``cli._parse_input_value``)."""
+class _NotOf(ValueError):
+    """A text that is not of the type it is read as: what it should be."""
+
+    def __init__(self, expected: str) -> None:
+        super().__init__(expected)
+        self.expected = expected
+
+
+def _type_name(declared: Any) -> str:
+    """*declared* as Python 3.10 and newer write it alike (``int | None``,
+    ``list[str]``, ``Literal['a']``)."""
+    from typing import Literal, get_args, get_origin
+
+    declared = _unwrapped(declared)
+    members = _union_members(declared)
+    if members is not None:
+        return " | ".join(_type_name(member) for member in members)
+    if declared is type(None):
+        return "None"
+    if declared is Ellipsis:
+        return "..."
+    origin, args = get_origin(declared), get_args(declared)
+    if origin is Literal:
+        return "Literal[" + ", ".join(repr(arg) for arg in args) + "]"
+    if origin is not None and args:
+        return f"{_type_name(origin)}[{', '.join(_type_name(arg) for arg in args)}]"
+    if isinstance(declared, type):
+        return declared.__name__
+    return str(declared).replace("typing.", "").replace("wfpy.types.", "")
+
+
+def _unwrapped(declared: Any) -> Any:
+    from typing import Annotated, get_args, get_origin
+
+    while get_origin(declared) is Annotated:
+        declared = get_args(declared)[0]
+    return declared
+
+
+def _union_members(declared: Any) -> tuple[Any, ...] | None:
     from types import UnionType
-    from typing import Annotated, Union, get_args, get_origin
+    from typing import Union, get_args, get_origin
 
-    from wfpy._agent_validation_runtime import _is_resource_type
-
-    if declared is None:
-        return None
-    if _is_resource_type(declared):
-        return "file"
     origin = get_origin(declared)
-    if origin is Annotated:
-        return declared_input_kind(get_args(declared)[0])
-    if origin is Union or origin is UnionType:
-        members = [arg for arg in get_args(declared) if arg is not type(None)]
-        return declared_input_kind(members[0]) if len(members) == 1 else None
+    return get_args(declared) if origin is Union or origin is UnionType else None
+
+
+def _resource_kind(declared: Any) -> str | None:
+    """``file``, ``folder``, ``url`` or ``""`` (a resource of no kind) for a
+    resource type (``File``, ``Resource``, an instance of one); None for
+    any other type."""
+    from wfpy.types import File, Resource
+
+    if isinstance(declared, Resource):
+        kind = declared.kind.strip().lower()
+    elif isinstance(declared, type) and issubclass(declared, Resource):
+        kind = "file" if issubclass(declared, File) else ""
+    else:
+        return None
+    if kind in {"dir", "directory"}:
+        return "folder"
+    if kind in {"http", "https", "url"}:
+        return "url"
+    return kind if kind in {"file", "folder"} else ""
+
+
+def _guess(text: str) -> Any:
+    """A text given to an input of a type wfpy does not read (``Any``, a
+    class of the workflow's own): an integer, a number, JSON, or the text;
+    never a path, which is a ``File`` or ``Path`` input's reading only."""
+    stripped = text.strip()
+    if _INT.fullmatch(stripped):
+        return int(stripped)
+    if _FLOAT.fullmatch(stripped) and math.isfinite(float(stripped)):
+        return float(stripped)
+    if stripped.startswith(("{", "[", '"')):
+        try:
+            return json.loads(stripped)
+        except ValueError:
+            pass
+    return text
+
+
+def _fits(value: Any, declared: Any) -> bool:
+    """Whether a value JSON gave (an item of a list, a value of a dict) is
+    of *declared*, where wfpy reads that type; any other type takes it."""
+    from typing import Literal, get_args, get_origin
+
+    declared = _unwrapped(declared)
+    if declared is Any or declared is object:
+        return True
+    members = _union_members(declared)
+    if members is not None:
+        return any(_fits(value, m) for m in members)
+    if declared is type(None):
+        return value is None
+    origin, args = get_origin(declared), get_args(declared)
+    if origin is Literal:
+        return value in args
     base = origin if origin is not None else declared
-    kinds: dict[Any, str] = {str: "str", bool: "bool", int: "int", float: "float"}
-    kinds.update({list: "list", dict: "dict"})
-    return next((name for kind, name in kinds.items() if base is kind), None)
+    if base is str:
+        return isinstance(value, str)
+    if base is bool:
+        return isinstance(value, bool)
+    if base is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if base is float:
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
+    if base in (list, tuple):
+        if not isinstance(value, list):
+            return False
+        if base is tuple and args and args[-1] is not Ellipsis:
+            return len(value) == len(args) and all(map(_fits, value, args))
+        return not args or all(_fits(item, args[0]) for item in value)
+    if base is dict:
+        if not isinstance(value, dict):
+            return False
+        return not args or all(
+            _fits(k, args[0]) and _fits(v, args[1]) for k, v in value.items()
+        )
+    return True
 
 
-def read_input_text(name: str, text: str, declared: Any, workflow: str = "") -> Any:
-    """The value of workflow input ``name`` given as ``text``, read by the
-    type declared for it: a number for ``int`` and ``float``, ``True`` or
-    ``False`` for ``bool``, JSON for ``list`` and ``dict``; the text itself
-    for any other kind. A text that is not one of its type is refused, with
-    a message naming the input and the type."""
-    kind = declared_input_kind(declared)
-    if kind not in _EXPECTED:
+def _read(text: str, declared: Any, command_line: bool) -> Any:
+    """*text* read as *declared* (see `read_input_text`); `_NotOf` when it
+    is not one."""
+    from pathlib import PurePath
+    from typing import Literal, get_args, get_origin
+
+    declared = _unwrapped(declared)
+    if declared is Any or declared is object:
+        return _guess(text) if command_line else text
+    members = _union_members(declared)
+    if members is not None:
+        others = [m for m in members if m is not type(None)]
+        if len(others) < len(members) and (
+            text == "null" or (text == "" and str not in map(_unwrapped, others))
+        ):
+            return None
+        expected = []
+        for member in others:
+            try:
+                return _read(text, member, command_line)
+            except _NotOf as exc:
+                expected.append(exc.expected)
+        if len(others) < len(members):
+            expected.append("null")
+        raise _NotOf(" or ".join(expected))
+    kind = _resource_kind(declared)
+    if kind is not None or (isinstance(declared, type) and issubclass(declared, PurePath)):
+        if not command_line or kind == "url":
+            return text
+        path = Path(text)
+        if text and path.exists():
+            return str(path.resolve())
+        if kind in ("file", "folder"):
+            # A workflow's File input is a file it is given (what it makes is
+            # an output): one that is not there is refused before the run.
+            raise _NotOf(f"the path of a {kind} that exists")
+        return text  # a `Path`, or a `Resource`'s opaque locator
+    origin, args = get_origin(declared), get_args(declared)
+    if origin is Literal:
+        for value in args:
+            if text == (value if isinstance(value, str) else json.dumps(value)):
+                return value
+        raise _NotOf("one of " + ", ".join(json.dumps(v) for v in args))
+    base = origin if origin is not None else declared
+    stripped = text.strip()
+    if base is str:
+        if command_line and text.startswith('"'):
+            # The IDE gives a str input as one JSON string (its quotes and
+            # escapes): decoded, as before. Any other text is as typed.
+            try:
+                value = json.loads(text)
+            except ValueError:
+                return text
+            return value if isinstance(value, str) else text
         return text
+    if base is bool:
+        if stripped.lower() in _BOOL_WORDS:
+            return _BOOL_WORDS[stripped.lower()]
+        raise _NotOf(_EXPECTED[bool])
+    if base is int:
+        if _INT.fullmatch(stripped):
+            return int(stripped)
+        raise _NotOf(_EXPECTED[int])
+    if base is float:
+        if _FLOAT.fullmatch(stripped) and math.isfinite(float(stripped)):
+            return float(stripped)
+        raise _NotOf(_EXPECTED[float])
+    if base in (list, tuple, dict):
+        what = "a JSON object" if base is dict else "a JSON list"
+        if args and args[-1] is not Ellipsis and base is tuple:
+            what += " of " + ", ".join(_type_name(a) for a in args)
+        elif args:
+            what += " of " + _type_name(args[-1] if base is dict else args[0])
+        try:
+            value = json.loads(text)
+        except ValueError:
+            raise _NotOf(what) from None
+        if not _fits(value, declared):
+            raise _NotOf(what)
+        return tuple(value) if base is tuple else value
+    return _guess(text) if command_line else text
+
+
+def read_input_text(
+    name: str, text: str, declared: Any, workflow: str = "", *, command_line: bool = False
+) -> Any:
+    """The value of workflow input ``name`` given as ``text``, read by the
+    type declared for it (``inputs=`` or its ``Ports``):
+
+    - ``str``: the text; on the command line, a text that is one whole JSON
+      string (the IDE's ``"hello world"``) is decoded;
+    - ``int``: ASCII digits, a sign before them; ``float``: a finite number
+      in ASCII digits, with a decimal point or an exponent; ``bool``:
+      ``true``/``false``, ``yes``/``no``, ``on``/``off``, ``1``/``0``;
+    - ``list``, ``tuple``, ``dict``: JSON, each item checked where the type
+      names it (``list[int]``); ``Literal[...]``: one of its values;
+    - ``X | None``: ``null`` is None, and so is the empty text unless ``X``
+      takes a ``str``; a union of several: the first member that reads it;
+    - on the command line, ``File`` (and a ``Resource`` of kind ``file`` or
+      ``folder``): the path of one that exists, made absolute, or refused;
+      ``Path`` and a ``Resource`` of no kind: made absolute when it exists,
+      the text otherwise (a file to make, an opaque locator); a URL
+      resource: the text;
+    - ``Any``, ``object``, a type of the workflow's own: an integer, a number,
+      JSON, or the text; never a path.
+
+    A text that is not one of its type is refused, with a message naming
+    the input and the type."""
     try:
-        if kind == "int":
-            return int(text)
-        if kind == "float":
-            return float(text)
-        if kind == "bool":
-            return _BOOL_WORDS[text.strip().lower()]
-        value = json.loads(text)
-        if isinstance(value, list if kind == "list" else dict):
-            return value
-    except (ValueError, KeyError):
-        pass
-    said = getattr(declared, "__name__", None) if isinstance(declared, type) else None
-    of = f" of workflow {workflow!r}" if workflow else ""
-    raise ValueError(
-        f"input {name!r}{of} is declared {said or declared}: {text!r} is not {_EXPECTED[kind]}"
-    )
+        return _read(text, declared, command_line)
+    except _NotOf as exc:
+        of = f" of workflow {workflow!r}" if workflow else ""
+        raise ValueError(
+            f"input {name!r}{of} is declared {_type_name(declared)}: {text!r} is not "
+            f"{exc.expected}"
+        ) from None
 
 
 def read_workflow_inputs(
     workflow: str, declared: dict[str, Any], inputs: dict[str, Any] | None
 ) -> dict[str, Any] | None:
     """The inputs ``run()`` is given, as ``wfpy run -i`` reads its text: a
-    ``str`` value of an input declared ``int``, ``float``, ``bool``, ``list``
-    or ``dict`` is read as one (``read_input_text``), or refused; every other
-    value is the caller's, as given."""
+    ``str`` value of a declared input is read by its type
+    (`read_input_text`), or refused; a ``str``, ``File`` or ``Path`` input
+    keeps it as given; every other value is the caller's, as given."""
     if not inputs:
         return inputs
     read = dict(inputs)
     for name, value in inputs.items():
-        if isinstance(value, str) and name in declared:
+        if isinstance(value, str) and declared.get(name) is not None:
             read[name] = read_input_text(name, value, declared[name], workflow)
     return read
+
+
+_REFUSAL = "_wfpy_refusal"
+
+
+def refused(exc: BaseException, said: str | None = None) -> BaseException:
+    """*exc*, marked as ``run()``'s refusal of what it was given, before the
+    run started: ``wfpy run`` prints *said* (or the error's own words) as
+    ``Error: ...``, with no traceback but under ``--verbose``. The error
+    keeps its type and its words for a library caller."""
+    setattr(exc, _REFUSAL, str(exc) if said is None else said)
+    return exc
+
+
+def refusal(exc: BaseException) -> str | None:
+    """The words of a refusal marked by `refused`; None for any other error."""
+    said = getattr(exc, _REFUSAL, None)
+    return said if isinstance(said, str) else None
+
+
+#: The host's error codes that are a fault of wfpy's own client, not a
+#: message to the person: their traceback is kept.
+_WFPYS_OWN_HOST_CODES = frozenset({"bad-request"})
+
+
+def told_to_the_person(exc: BaseException) -> str | None:
+    """What ``wfpy run`` prints of an error that is wfpy's message to the
+    person, about their files, settings, inputs or models, as ``Error:
+    <it>`` with no traceback (but with ``--verbose``); None for any other
+    error, a fault of wfpy's or of the person's code, which keeps its
+    traceback. The one place the line is drawn
+    (``tests/test_cli_refusals.py`` holds its table):
+
+    - what ``run()`` refused before the run started (`refused`);
+    - a connectors file's setting refused (``connectors.SettingRefused``);
+    - a model host's answer (``ModelHostError``) but ``bad-request``, which
+      is wfpy's own client's fault; a host that died, could not start,
+      passed a bound or was interrupted; an ``http-media`` request's
+      ``Failure``: the firing's line said it whole, and the traceback shows
+      only wfpy's wait for the answer.
+    """
+    from wfpy._http_media_runtime import Failure
+    from wfpy._model_host_client import (
+        ModelHostDied,
+        ModelHostError,
+        ModelHostInterrupted,
+        ModelHostStartError,
+        ModelHostTimeout,
+    )
+    from wfpy.connectors import SettingRefused
+
+    said = refusal(exc)
+    if said is not None:
+        return said
+    if isinstance(exc, ModelHostError):
+        return None if exc.code in _WFPYS_OWN_HOST_CODES else str(exc)
+    told = (
+        SettingRefused,
+        ModelHostDied,
+        ModelHostTimeout,
+        ModelHostStartError,
+        ModelHostInterrupted,
+        Failure,
+    )
+    return str(exc) if isinstance(exc, told) else None
+
+
+def check_input_names(workflow: str, accepted: Iterable[str], inputs: dict[str, Any]) -> None:
+    """Refuse an input name the workflow does not have (*accepted*: the
+    names its plan takes a token on), naming those it has."""
+    names = sorted(accepted)
+    for name in inputs:
+        if name not in names:
+            has = f"its inputs are {', '.join(names)}" if names else "it has no inputs"
+            raise refused(ValueError(f"workflow {workflow!r} has no input {name!r}; {has}"))
 
 
 def _find_nearest_file(start_dir: str, filename: str) -> str | None:

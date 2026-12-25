@@ -1455,7 +1455,7 @@ def _fire(
         error_type: type[Exception] = ValueError if isinstance(exc, ValueError) else RuntimeError
         if isinstance(exc, Failure) or from_client:
             # wfpy's own message, whole in the run's line
-            # (`gen.told_in_full`).
+            # (`_validation_runtime.told_to_the_person`).
             error_type = Failure
         debug_meta.update(requests=counts["requests"], fetches=counts["fetches"])
         error = error_type(f"{where}: {message}")

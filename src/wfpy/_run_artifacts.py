@@ -8,6 +8,7 @@ import json
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -57,9 +58,53 @@ def _write_text_atomic(path: Path, text: str) -> None:
     every platform the run supports.
     """
 
+    folder = str(path.parent)
+    if folder in _CUT:
+        return
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    token = object()
+    _WRITING[id(token)] = tmp
+    try:
+        if folder in _CUT:
+            return
+        tmp.write_text(text)
+        if folder in _CUT:
+            # A stop at once gave up on this write: nothing half written left.
+            tmp.unlink(missing_ok=True)
+            return
+        os.replace(tmp, path)
+    finally:
+        _WRITING.pop(id(token), None)
+
+
+#: The folders whose writes a stop at once gave up on (`cut_writes`), and the
+#: files being written now, by a token of each write. Lists and dicts whose
+#: one operation is one call into C: a stop on the main thread takes no lock.
+_CUT: list[str] = []
+_WRITING: dict[int, Path] = {}
+#: How long `cut_writes` keeps removing the files of the writes it cut.
+CUT_WAIT_S = 0.3
+
+
+def cut_writes(folder: Path) -> None:
+    """End the writes into *folder* (`_write_text_atomic`) that a stop at once
+    did not wait for: no write starts there again, and the file each one
+    is writing is removed, again until it has ended or for `CUT_WAIT_S`, so
+    that a process that ends next leaves nothing half written. A write that
+    ends after has replaced its file whole, or removed its own."""
+    name = str(folder)
+    _CUT.append(name)
+    deadline = time.monotonic() + CUT_WAIT_S
+    while True:
+        pending = [tmp for tmp in list(_WRITING.values()) if str(tmp.parent) == name]
+        for tmp in pending:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not pending or time.monotonic() >= deadline:
+            return
+        time.sleep(0.01)
 
 
 def _materialize_edge_token(plan: Any, q: Any, value: Any) -> Any:

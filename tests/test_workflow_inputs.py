@@ -16,7 +16,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional, Union
 
 import pytest
 
@@ -63,11 +63,36 @@ def _flow(declared: Any) -> Any:
         (list, '["a", 1]', ["a", 1]),
         (list[str], '["a"]', ["a"]),
         (dict, '{"a": 1}', {"a": 1}),
-        (File(ext=".txt"), "1.5", "1.5"),
-        (File, "no such file", "no such file"),
         # No type wfpy reads: as before, a number is a number.
         (object, "42", 42),
         (Any, "1.5", 1.5),
+        # The IDE gives a str input as one JSON string: decoded, as before.
+        (str, '"hello world"', "hello world"),
+        (
+            str,
+            json.dumps('a "quote", a \\ backslash,\na new line, é 😀'),
+            'a "quote", a \\ backslash,\na new line, é 😀',
+        ),
+        (str, '"only begins with a quote', '"only begins with a quote'),
+        (str, '"two" "strings"', '"two" "strings"'),
+        (str, "null", "null"),
+        # None for `X | None`: `null`, or the empty text unless X takes a str.
+        (Optional[int], "null", None),
+        (Optional[int], "", None),
+        (Optional[int], "3", 3),
+        (Optional[str], "", ""),
+        (Optional[str], "null", None),
+        # A union: the first member that reads it; never a path.
+        (Union[int, str], "inputs", "inputs"),
+        (Union[int, str], "7", 7),
+        (Any, "inputs", "inputs"),
+        (Path, "no such file", "no such file"),
+        (Literal["a", "b"], "b", "b"),
+        (tuple[int, str], '[1, "a"]', (1, "a")),
+        (list[str], '["a", "b"]', ["a", "b"]),
+        (dict[str, int], '{"a": 1}', {"a": 1}),
+        (float, "1e3", 1000.0),
+        (int, "+7", 7),
     ],
 )
 def test_a_text_is_read_by_the_declared_type(declared: Any, text: str, value: Any) -> None:
@@ -87,16 +112,33 @@ def test_a_file_input_that_names_a_file_is_its_absolute_path(
     for declared in (File, File(ext=".txt")):
         got = _input_from_text("X", "inputs", _flow(declared)._wfpy_workflow)
         assert got == str(tmp_path / "inputs")
-    # A str input that names the same folder is the text.
-    assert _input_from_text("X", "inputs", _flow(str)._wfpy_workflow) == "inputs"
+    # An input of any other type that names the same folder is the text: the
+    # guess that makes a text a path is a File's or a Path's only.
+    for other in (str, Union[int, str], Any, object, Optional[str]):
+        assert _input_from_text("X", "inputs", _flow(other)._wfpy_workflow) == "inputs"
+    assert _input_from_text("X", "inputs", _flow(Path)._wfpy_workflow) == str(tmp_path / "inputs")
+
+
+_INTEGER = "an integer (ASCII digits, a sign before them)"
+_NUMBER = "a finite number (ASCII digits, a decimal point, an exponent)"
 
 
 @pytest.mark.parametrize(
     ("declared", "text", "said"),
     [
-        (int, "1.5", "declared int: '1.5' is not an integer"),
-        (int, "true", "declared int: 'true' is not an integer"),
-        (float, "abc", "declared float: 'abc' is not a number"),
+        (int, "1.5", f"declared int: '1.5' is not {_INTEGER}"),
+        (int, "true", f"declared int: 'true' is not {_INTEGER}"),
+        (int, "١٢", f"declared int: '١٢' is not {_INTEGER}"),
+        (int, "1_000", f"declared int: '1_000' is not {_INTEGER}"),
+        (float, "abc", f"declared float: 'abc' is not {_NUMBER}"),
+        (float, "nan", f"declared float: 'nan' is not {_NUMBER}"),
+        (float, "inf", f"declared float: 'inf' is not {_NUMBER}"),
+        (float, "1e400", f"declared float: '1e400' is not {_NUMBER}"),
+        (Optional[int], "x", f"declared int | None: 'x' is not {_INTEGER} or null"),
+        (list[str], "[1, 2]", "declared list[str]: '[1, 2]' is not a JSON list of str"),
+        (list[float], "[NaN]", "declared list[float]: '[NaN]' is not a JSON list of float"),
+        (list[int], "[true]", "declared list[int]: '[true]' is not a JSON list of int"),
+        (Literal["a", "b"], "c", "declared Literal['a', 'b']: 'c' is not one of \"a\", \"b\""),
         (
             bool,
             "maybe",
@@ -216,6 +258,53 @@ def test_wfpy_run_refuses_a_text_that_is_not_of_its_type_without_a_traceback(
     )
     assert done.returncode == 1
     assert done.stderr.strip().splitlines() == [
-        "Error: input 'Steps' of workflow 'steps' is declared int: 'many' is not an integer"
+        f"Error: input 'Steps' of workflow 'steps' is declared int: 'many' is not {_INTEGER}"
     ]
     assert not (tmp_path / "out" / "r").exists()
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "hello world",
+        'a "quote", a \\ backslash,\na new line, é 😀',
+        "",
+    ],
+)
+def test_wfpy_run_decodes_the_json_string_the_ide_gives_a_str_input(
+    typed: str, tmp_path: Path
+) -> None:
+    """The IDE gives a `str` input as `JSON.stringify` of the text typed
+    (Dialogram's `runInputValue`): the run reads the text, not its quotes."""
+    (tmp_path / "flow.py").write_text(_COMMAND_FLOW)
+    out = tmp_path / "out"
+    done = _wfpy(
+        tmp_path,
+        "run",
+        "flow.py",
+        "-w",
+        "prompt",
+        "--input",
+        f"Prompt={json.dumps(typed)}",
+        "--out-dir",
+        str(out),
+        "--run-id",
+        "r",
+    )
+    assert done.returncode == 0, done.stderr
+    outputs = json.loads((out / "r" / "run.wf-run.json").read_text())["outputs"]
+    assert outputs["Out"] == [f"str:{typed!r}"]
+
+
+def test_a_file_input_that_names_no_file_is_refused_before_the_run(tmp_path: Path) -> None:
+    from wfpy.cli import _input_from_text
+
+    for declared, kind in ((File, "file"), (File(ext=".txt"), "file")):
+        with pytest.raises(ValueError) as refused:
+            _input_from_text("X", "no such file", _flow(declared)._wfpy_workflow)
+        assert str(refused.value).endswith(
+            f": 'no such file' is not the path of a {kind} that exists"
+        )
+    # run() is given the caller's value: a path it may make before the run.
+    flow = _flow(File)
+    assert run(flow, {"X": "later.txt"}, out_dir=tmp_path, run_id="r")["Out"] == ["str:'later.txt'"]

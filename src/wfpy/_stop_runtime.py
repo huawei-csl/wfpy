@@ -91,6 +91,19 @@ class the_process_is_the_run:  # noqa: N801 - a context manager, read as a phras
         _PROCESS_IS_THE_RUN.reset(self._token)
 
 
+def _sigint_pending() -> bool:
+    """Whether a SIGINT has been sent to the process and no thread has taken
+    it yet: the kernel may hand it to a thread a loaded machine has not run
+    yet, while the firing's own child, which had it too, has already ended."""
+    pending = getattr(signal, "sigpending", None)
+    if pending is None:  # pragma: no cover - Windows
+        return False
+    try:
+        return signal.SIGINT in pending()
+    except OSError:  # pragma: no cover
+        return False
+
+
 class StopRequest:
     """The Ctrl-C's a run has had. ``level`` is their count: one stops the
     run when its firings in flight end, two stop it at once.
@@ -105,10 +118,33 @@ class StopRequest:
         #: The firings running now, by a token of each: what the first stop
         #: waits for and names.
         self.firings: dict[object, tuple[str, Any]] = {}
+        #: The read end of the pipe that ``signal.set_wakeup_fd`` writes a
+        #: SIGINT's number to the moment it reaches the process, before the
+        #: main thread runs its handler (`arrived`); None without one.
+        self.arrivals: int | None = None
+        self._arrived: list[int] = []
 
     @property
     def level(self) -> int:
         return len(self._requests)
+
+    def arrived(self) -> bool:
+        """Whether a SIGINT has reached the process, its handler run or not.
+        A Ctrl-C to the process group ends a firing's own child at once,
+        while the main thread may not have run the handler yet: the
+        scheduler, which looks here, then starts no firing after it."""
+        if self._arrived:
+            return True
+        fd = self.arrivals
+        if fd is None:
+            return False
+        try:
+            data = os.read(fd, 512)
+        except OSError:  # nothing written (non-blocking), or closed
+            data = b""
+        if bytes([signal.SIGINT]) in data or _sigint_pending():
+            self._arrived.append(1)
+        return bool(self._arrived)
 
     def request(self) -> None:
         self._requests.append(1)
@@ -198,6 +234,11 @@ class RunControl:
         #: (when given True: the run's thread has not taken them), ends its
         #: live files, and returns the count of its trace's steps.
         self.write_stopped: Callable[[bool], int] | None = None
+        #: Set by run(): gives up on the record's and trace's writes past
+        #: ``RECORD_WRITE_S`` (nothing half written left), and returns the
+        #: step a resume can start at: the trace's last when it is on disk
+        #: whole, else 0, the run's start (its journal holds its inputs).
+        self.cut_writes: Callable[[], int] | None = None
         #: Set by run(): removes the live files again at the end of a stop
         #: at once (a firing still running may have been writing one).
         self.clean_live: Callable[[], None] | None = None
@@ -221,8 +262,10 @@ class RunControl:
 
 
 def in_force(stop: StopRequest | None) -> bool:
-    """Whether a stop was asked for (the scheduler's look, between firings)."""
-    return stop is not None and stop.level > 0
+    """Whether a stop was asked for (the scheduler's look, between firings):
+    a request counted, or a SIGINT that has reached the process and whose
+    handler has not run yet (`StopRequest.arrived`)."""
+    return stop is not None and (stop.level > 0 or stop.arrived())
 
 
 def run_off_the_main_thread(body: Callable[[], Any], control: RunControl) -> Any:
@@ -262,12 +305,25 @@ def run_off_the_main_thread(body: Callable[[], Any], control: RunControl) -> Any
     # its setup (`RunControl.not_started`). From the moment ours is in place
     # a Ctrl-C is a request, the threads' start included (`_launch`).
     previous = signal.getsignal(signal.SIGINT)
+    pipe: tuple[int, int] | None = None
+    wakeup_before: int | None = None
     try:
         if callable(previous):
             try:
                 signal.signal(signal.SIGINT, _on_sigint)
             except ValueError:  # pragma: no cover - not the main interpreter
                 pass
+            else:
+                # A SIGINT's number, written by the C handler the moment it
+                # arrives (`StopRequest.arrived`).
+                pipe = _arrival_pipe()
+                if pipe is not None:
+                    try:
+                        wakeup_before = signal.set_wakeup_fd(pipe[1])
+                    except ValueError:  # pragma: no cover - not the main interpreter
+                        pass
+                    else:
+                        stop.arrivals = pipe[0]
         # The wait: each KeyboardInterrupt that reaches it is a request (with
         # ours in place, none does unless another thread's code raises one).
         # It is written here, not in a function of its own, whose entry
@@ -285,9 +341,37 @@ def run_off_the_main_thread(body: Callable[[], Any], control: RunControl) -> Any
             except KeyboardInterrupt:
                 stop.request()
     finally:
+        if wakeup_before is not None:
+            signal.set_wakeup_fd(wakeup_before)
+            wakeup_before = None
         if signal.getsignal(signal.SIGINT) is _on_sigint:
             signal.signal(signal.SIGINT, previous)
+        if pipe is not None:
+            _close_arrivals(pipe, stop, control)
     return outcome(control)
+
+
+def _arrival_pipe() -> tuple[int, int] | None:
+    """A pipe for ``signal.set_wakeup_fd``, both ends non-blocking; None
+    where none can be made."""
+    try:
+        read, write = os.pipe()
+    except OSError:
+        return None
+    for fd in (read, write):
+        os.set_blocking(fd, False)
+    return read, write
+
+
+def _close_arrivals(pipe: tuple[int, int], stop: StopRequest, control: RunControl) -> None:
+    """The pipe's write end closed; its read end too once the run's thread
+    has ended (a run stopped at once leaves it running, and it still looks
+    at `StopRequest.arrived`: a descriptor closed under it could be another
+    file's by then, so it is left open)."""
+    os.close(pipe[1])
+    if control.done or not control.launched:
+        stop.arrivals = None
+        os.close(pipe[0])
 
 
 def _launch(body: Callable[[], Any], control: RunControl) -> None:
@@ -477,10 +561,16 @@ def hard_stop(control: RunControl) -> None:
         if written:
             control.steps = written[0]
         elif writer.is_alive():
+            if control.cut_writes is not None:
+                try:
+                    control.steps = control.cut_writes()
+                except Exception:  # noqa: BLE001 - the stop still ends
+                    pass
             print(
                 f"wfpy: the run's record and trace were not written within {RECORD_WRITE_S} s "
-                "(RECORD_WRITE_S of a stop at once): the disk did not keep up, and the run "
-                "cannot be resumed at a step",
+                "(RECORD_WRITE_S of a stop at once: a slow disk, or a trace too large to "
+                "write in it): what was not written is left out, nothing half written is "
+                "kept, and the run's journal holds every firing that ended",
                 file=sys.stderr,
                 flush=True,
             )

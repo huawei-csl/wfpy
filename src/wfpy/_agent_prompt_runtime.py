@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Generic, NamedTuple, TypeVar, cast
 
+from wfpy import _run_folder
 from wfpy.core import AgentSpec
 
 logger = logging.getLogger("wfpy")
@@ -292,8 +293,10 @@ def _project_top_outside_a_repository(workflow_dir: Path, cwd_root: Path) -> Pat
     top = workflow_dir
     if cwd_root == workflow_dir or cwd_root in workflow_dir.parents:
         top = cwd_root
+    from wfpy.connectors import holds_a_workspace
+
     for folder in (workflow_dir, *workflow_dir.parents):
-        if (folder / ".wfpy").is_dir():
+        if holds_a_workspace(folder):
             # The higher of the two: both hold the workflow's directory.
             return folder if folder in top.parents else top
     return top
@@ -1398,7 +1401,7 @@ def _run_skill_hook(
             "interpreter": interpreter,
         }
 
-    env = os.environ.copy()
+    env = _run_folder.environ()
     env.update(
         {
             "WF_SKILL_NAME": skill_name,

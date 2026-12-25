@@ -1,0 +1,291 @@
+"""A `wfpy run` command line wfpy refuses ends with one line, `Error: ...`,
+exit status 1 and no traceback (a traceback stays for a fault of wfpy's or
+of the person's own code, and is printed with ``--verbose``), and leaves no
+run's folder behind. ``run()`` raises what it raised before, with the same
+words."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from wfpy import Port, action, connect, run, task, workflow
+
+_FLOW = """
+from wfpy import Port, action, connect, task, workflow
+
+
+@task
+class Echo:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, value):
+        return value
+
+
+@workflow(inputs={"In": str, "Other": int}, outputs={"Out": str})
+def flow():
+    e = Echo()
+    connect("In", e.In)
+    connect("Other", e.In)
+    connect(e.Out, "Out")
+"""
+
+
+def _wfpy(cwd: Path, *argv: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", *argv],
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        timeout=120,
+    )
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    (tmp_path / "flow.py").write_text(_FLOW)
+    done = _wfpy(tmp_path, "run", "flow.py", "-i", "In=x", "--out-dir", "out", "--run-id", "ok")
+    assert done.returncode == 0, done.stderr
+    (tmp_path / "a-file").write_text("")
+    return tmp_path
+
+
+def _folders(out: Path) -> list[str]:
+    return sorted(p.name for p in out.iterdir()) if out.is_dir() else []
+
+
+_CASES = {
+    "an input the workflow does not have": (
+        ["-i", "Typo=x"],
+        "Error: workflow 'flow' has no input 'Typo'; its inputs are In, Other",
+    ),
+    "a resume from a folder that is no stopped run's": (
+        ["--resume-from", "{tmp}"],
+        "Error: no run.wf-checkpoint.json at {tmp}/run.wf-checkpoint.json: only a run "
+        "that failed or was stopped leaves one",
+    ),
+    "a resume from a folder that does not exist": (
+        ["--resume-from", "{tmp}/nowhere"],
+        "Error: no run.wf-checkpoint.json at {tmp}/nowhere: only a run that failed or "
+        "was stopped leaves one",
+    ),
+    "a step past the run's journal": (
+        ["--resume-from", "{tmp}/out/ok", "--at-step", "99"],
+        "Error: {tmp}/out/ok has no step 99; its steps are 1 to 1",
+    ),
+    "a step with no run to resume": (
+        ["-i", "In=x", "--at-step", "1"],
+        "Error: --at-step needs --resume-from: the run whose step it is",
+    ),
+    "a resume given inputs": (
+        ["--resume-from", "{tmp}/out/ok", "-i", "In=x"],
+        "Error: --resume-from takes no --input: the run's inputs are already in its "
+        "checkpoint, consumed or still queued",
+    ),
+    "an output folder that is a file": (
+        ["-i", "In=x", "--out-dir", "{tmp}/a-file"],
+        "Error: the run's folder cannot be made: [Errno 17] File exists: '{tmp}/a-file'",
+    ),
+    "a work folder that is a file": (
+        ["-i", "In=x", "--work-dir", "{tmp}/a-file"],
+        "Error: the run's work folder cannot be made: [Errno 17] File exists: '{tmp}/a-file'",
+    ),
+    "a chat history that is not there": (
+        ["-i", "In=x", "--resume-chat-from", "{tmp}/nowhere.json"],
+        "Error: --resume-chat-from: no file {tmp}/nowhere.json",
+    ),
+    "a context that is not there": (
+        ["-i", "In=x", "--resume-context-from", "{tmp}/nowhere.json"],
+        "Error: --resume-context-from: no file {tmp}/nowhere.json",
+    ),
+}
+
+
+@pytest.mark.parametrize("verbose", [False, True], ids=["plain", "verbose"])
+@pytest.mark.parametrize("case", list(_CASES))
+def test_a_refused_command_line_is_one_line_and_leaves_no_run(
+    project: Path, case: str, verbose: bool
+) -> None:
+    argv, said = _CASES[case]
+    tmp = str(project)
+    argv = [word.replace("{tmp}", tmp) for word in argv]
+    if "--out-dir" not in argv:
+        argv += ["--out-dir", "out"]
+    before = _folders(project / "out")
+    done = _wfpy(project, "run", "flow.py", *argv, *(["--verbose"] if verbose else []))
+    assert done.returncode == 1, done.stderr
+    lines = [line for line in done.stderr.splitlines() if line.strip()]
+    assert lines[-1] == said.replace("{tmp}", tmp), done.stderr
+    if not verbose:
+        assert "Traceback" not in done.stderr, done.stderr
+        assert [line for line in lines if not line.startswith("wfpy.")] == [lines[-1]]
+    assert _folders(project / "out") == before
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root writes anywhere")
+def test_an_output_folder_that_cannot_be_written_is_refused(project: Path) -> None:
+    shut = project / "shut"
+    shut.mkdir()
+    shut.chmod(0o555)
+    try:
+        done = _wfpy(project, "run", "flow.py", "-i", "In=x", "--out-dir", str(shut / "out"))
+    finally:
+        shut.chmod(0o755)
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    assert done.stderr.splitlines()[-1] == (
+        f"Error: the run's folder cannot be made: [Errno 13] Permission denied: '{shut / 'out'}'"
+    )
+
+
+def test_an_input_given_no_value_is_said_and_the_run_goes_on(project: Path) -> None:
+    done = _wfpy(project, "run", "flow.py", "-i", "In=x", "--out-dir", "out")
+    assert done.returncode == 0, done.stderr
+    assert (
+        "wfpy: input 'Other' of workflow 'flow' is given no value: what it "
+        "feeds gets no token from it"
+    ) in done.stderr.splitlines()
+    assert "'In'" not in done.stderr
+
+
+@task
+class _Echo:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, value: str) -> str:
+        return value
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def _flow() -> None:
+    e = _Echo()
+    connect("In", e.In)
+    connect(e.Out, "Out")
+
+
+def test_run_refuses_an_input_it_does_not_have_before_it_makes_a_folder(tmp_path: Path) -> None:
+    with pytest.raises(
+        ValueError, match=r"^workflow '_flow' has no input 'Typo'; its inputs are In$"
+    ):
+        run(_flow, {"Typo": "x"}, out_dir=tmp_path / "out")
+    assert _folders(tmp_path / "out") == []
+
+
+def test_run_refuses_a_resume_with_no_checkpoint_and_leaves_no_folder(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="only a run that failed"):
+        run(_flow, out_dir=tmp_path / "out", resume_from=tmp_path)
+    assert _folders(tmp_path / "out") == []
+
+
+def _told() -> dict[str, tuple[BaseException, bool]]:
+    """Each kind of error `wfpy run` may end with, and whether it is wfpy's
+    message to the person (`Error: <it>`, no traceback) or a fault of wfpy's
+    or of the person's code (its traceback kept)."""
+    from wfpy import _model_host_client as client
+    from wfpy._http_media_runtime import Failure
+    from wfpy._model_host import ERROR_CODES
+    from wfpy._validation_runtime import refused
+    from wfpy.connectors import SettingRefused
+
+    rows: dict[str, tuple[BaseException, bool]] = {
+        "refused by run()": (refused(ValueError("no such input")), True),
+        "a connectors file's setting": (SettingRefused("residency must be ..."), True),
+        "a host that died": (client.ModelHostDied("it died"), True),
+        "a host past a bound": (client.ModelHostTimeout("past load_timeout_s"), True),
+        "a host that could not start": (client.ModelHostStartError("no python"), True),
+        "a host interrupted": (client.ModelHostInterrupted("interrupted"), True),
+        "an http-media failure": (Failure("the server said 500"), True),
+        "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
+        "a ValueError of a task": (ValueError("a task's own"), False),
+        "a RuntimeError of wfpy": (RuntimeError("a bug"), False),
+        "a KeyError": (KeyError("k"), False),
+    }
+    for code in ERROR_CODES:
+        if code != "bad-request":
+            rows[f"the host's {code}"] = (client.ModelHostError(code, code), True)
+    return rows
+
+
+_TOLD_ROWS = [
+    "refused by run()",
+    "a connectors file's setting",
+    "a host that died",
+    "a host past a bound",
+    "a host that could not start",
+    "a host interrupted",
+    "an http-media failure",
+    "wfpy's own request to its host",
+    "a ValueError of a task",
+    "a RuntimeError of wfpy",
+    "a KeyError",
+    "the host's codes",
+]
+
+
+@pytest.mark.parametrize("row", _TOLD_ROWS)
+def test_which_errors_are_wfpys_message_to_the_person(row: str) -> None:
+    from wfpy._validation_runtime import told_to_the_person
+
+    rows = _told()
+    chosen = (
+        {name: value for name, value in rows.items() if name.startswith("the host's ")}
+        if row == "the host's codes"
+        else {row: rows[row]}
+    )
+    assert chosen
+    for name, (exc, told) in chosen.items():
+        assert (told_to_the_person(exc) is not None) is told, name
+
+
+_REFUSED_SETTING = """
+from wfpy import File, Port, agent, connect, workflow
+
+
+@agent(prompt="{in.Subject}", transport="local", model="ok")
+class Paint:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+
+@workflow(inputs={"Subject": str}, outputs={"Image": File})
+def flow():
+    paint = Paint()
+    connect("Subject", paint.Subject)
+    connect(paint.Image, "Image")
+"""
+
+
+def test_a_refused_setting_of_the_connectors_file_is_one_line(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / ".wfpy").mkdir(parents=True)
+    (project / ".wfpy" / "connectors.toml").write_text(
+        '[models.ok]\nengine = "fake"\nresidency = "bogus"\n'
+    )
+    (project / "flow.py").write_text(_REFUSED_SETTING)
+    done = subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
+        + ["-i", "Subject=a fox", "--out-dir", "out"],
+        capture_output=True,
+        text=True,
+        cwd=project,
+        env={**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config")},
+        timeout=120,
+    )
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    assert done.stderr.splitlines()[-1] == (
+        f"Error: {project / '.wfpy' / 'connectors.toml'}: [models.ok]: residency must be "
+        "one of auto, firing, run, not 'bogus'"
+    )

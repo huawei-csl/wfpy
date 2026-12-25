@@ -384,10 +384,13 @@ class TestPorts:
         assert seen["Images"] == str(work / "folder__Images__0.png")
         assert seen["Made"] == str(work / "made" / "teapot.png")
 
-    def test_a_task_finds_its_runs_folder_in_wf_run_out_dir(self, tmp_path, monkeypatch):
+    def test_a_task_finds_its_runs_folder_by_run_out_dir(self, tmp_path, monkeypatch):
         """Under `run()`, a resume of it (a run of its own, with its own
-        folder) and `wfpy run`, while the run lasts; not the current folder,
-        and not after the run."""
+        folder) and `wfpy run`, while the run lasts; not the current folder.
+        The process's variable says the same of a run alone, and is gone
+        after the run."""
+        from wfpy import run_out_dir
+
         monkeypatch.delenv("WF_RUN_OUT_DIR", raising=False)
         broken = {"on": True}
 
@@ -401,7 +404,8 @@ class TestPorts:
             def go(self, text: str) -> str:
                 if broken["on"]:
                     raise ValueError("broken")
-                return os.environ["WF_RUN_OUT_DIR"]
+                assert os.environ["WF_RUN_OUT_DIR"] == str(run_out_dir())
+                return str(run_out_dir())
 
         @workflow(inputs={"In": str}, outputs={"Out": str})
         def wf() -> None:
@@ -420,14 +424,13 @@ class TestPorts:
 
         source = tmp_path / "where.py"
         source.write_text(
-            "import os\n"
-            "from wfpy import Port, action, connect, task, workflow\n\n\n"
+            "from wfpy import Port, action, connect, run_out_dir, task, workflow\n\n\n"
             "@task\nclass Where:\n    class Ports:\n"
             '        In = Port[str](direction="in")\n'
             '        Out = Port[str](direction="out")\n\n'
             '    @action(consumes={"In": 1}, produces={"Out": 1})\n'
             "    def go(self, text: str) -> str:\n"
-            '        return "run=" + os.environ["WF_RUN_OUT_DIR"]\n\n\n'
+            '        return f"run={run_out_dir()}"\n\n\n'
             '@workflow(inputs={"In": str}, outputs={"Out": str})\n'
             "def wf() -> None:\n    where = Where()\n"
             '    connect("In", where.In)\n    connect(where.Out, "Out")\n'
@@ -454,8 +457,10 @@ class TestPorts:
         assert done.returncode == 0, done.stderr
         assert f"Out: run={out / 'cli'}" in done.stdout
 
-    def test_of_two_runs_at_once_in_one_process_the_variable_names_the_last(self, tmp_path):
+    def test_of_two_runs_at_once_in_one_process_each_task_finds_its_own_folder(self, tmp_path):
         import threading
+
+        from wfpy import run_out_dir
 
         a_firing, b_seen = threading.Event(), threading.Event()
         seen: dict[str, str] = {}
@@ -471,7 +476,7 @@ class TestPorts:
                 if who == "a":
                     a_firing.set()
                     b_seen.wait(30)
-                seen[who] = os.environ["WF_RUN_OUT_DIR"]
+                seen[who] = str(run_out_dir())
                 if who == "b":
                     b_seen.set()
                 return who
@@ -490,7 +495,7 @@ class TestPorts:
         assert a_firing.wait(30)
         run(wf, {"In": "b"}, out_dir=out, run_id="b")
         first.join(30)
-        assert seen == {"a": str(out / "b"), "b": str(out / "b")}
+        assert seen == {"a": str(out / "a"), "b": str(out / "b")}
 
     def test_a_file_is_made_from_text_not_from_a_path(self):
         with pytest.raises(AttributeError, match="startswith"):

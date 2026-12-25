@@ -13,6 +13,10 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- `wfpy.run_out_dir()`: the folder of the run whose firing calls it, where
+  a task writes the files it makes. Two runs at once in one process each
+  see their own, in a nested workflow and a resume too; the process's
+  `WF_RUN_OUT_DIR` names only the run started last.
 - Templates of the classes a node is made from. wfpy ships eleven agent
   templates in `wfpy/templates/agent/`: Blank agent, Summarizer, Classifier,
   Extractor, Writer, Critic, Code reviewer, Researcher, Checked generator,
@@ -899,6 +903,64 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A Ctrl-C to the process group could start a firing after it: the signal
+  ended the firing's own child at once, and on a loaded machine the
+  scheduler started the next firing before the main thread ran SIGINT's
+  handler; the first stop then waited for that firing (a test's run waited
+  60 s). The scheduler now sees a SIGINT the moment it reaches the process
+  (`signal.set_wakeup_fd`, for the time of the run).
+- Which errors of `wfpy run` lose their traceback is drawn in one place, by
+  what the error is: a refusal of a connectors file's setting (`residency =
+  "bogus"`) is wfpy's message to the person and ends with `Error: ...`
+  (it printed a traceback), and a model host's `bad-request`, a fault of
+  wfpy's own client, keeps its traceback (it was hidden).
+- A stop at once whose record and trace were not written within
+  `RECORD_WRITE_S` left `run.wf-run.json.tmp` or `run.wf-queues.json.tmp`
+  half written, and said the run could not be resumed at a step: its
+  journal can resume it from its start. The writes are given up and their
+  files removed, the line says what is left out without blaming the disk
+  alone, and it prints the command that resumes the run (`--at-step=0`, or
+  the trace's last step when the trace is whole).
+- The line that resumes a stopped run runs as printed from any folder: the
+  workflow file and every option that is a path are absolute (it mixed
+  absolute and relative paths), and every option with a value is one word,
+  `--flag=value`: `--agent-cli-claude-args=--verbose` was printed as two
+  words, which argparse refused.
+- A `.wfpy` folder below a repository's `pyproject.toml` or `.git` no longer
+  replaces that root on the import path: a workflow importing a package of
+  the repository's root failed with `ModuleNotFoundError`. `wfpy run` puts
+  both folders on it; the connectors' root stays the nearest. A file named
+  `.wfpy` marks no project for any reader (one reader took it), and a
+  `.wfpy` in the home folder, above it, or in a folder that holds the user's
+  configuration folder makes no project: the IDE writes one in whatever
+  folder it opened, and the home folder made a project refused the user's
+  own `download = true`.
+- `wfpy run` refuses a command line no run can do with one line, `Error:
+  ...`, exit status 1 and no traceback but with `--verbose`, and leaves no
+  run's folder: an input the workflow does not have (it failed the run, with
+  a checkpoint, a record and `Unknown workflow input port`), a
+  `--resume-from` that is no stopped run's, an `--at-step` past the journal
+  or without `--resume-from`, inputs given to a resume, an `--out-dir` or a
+  `--work-dir` that cannot be made. A `--resume-chat-from` or
+  `--resume-context-from` that is no file, read as none before, is refused
+  too, and an input given no value is said on stderr (the run goes on).
+  `run()` raises what it raised, with the same words but for the unknown
+  input's, before it makes the run's folder.
+- The first Ctrl-C ends a question an agent puts to the person (`ask_user`,
+  an ACP agent's permission request), at the terminal or on
+  `--elicit-socket`, at once: it waited up to `--elicit-timeout-ms` (ten
+  minutes). The firing is stopped by the run's stop, not failed, and a
+  resume asks again; the terminal shows the prompt ended, then the stop's
+  line. An ACP agent's question is answered that no answer will come, and a
+  permission request is refused.
+- Two runs at once in one process share nothing. A `@tool`'s process, an
+  agent's CLI process and its tools, a skill's script and a validator get
+  their own run's `WF_RUN_OUT_DIR` in their environment, and wfpy stages an
+  agent's files in the firing's run: each had the run started last. The
+  process's variable is gone once the runs end (it named the first run's
+  folder when two had overlapped). Two workflows built at once on two
+  threads (two runs, or nested workflows firing in parallel) each connect
+  into their own graph: a builder's `connect()` could go into the other's.
 - `wfpy run -i Name=value` reads the value by the type the workflow
   declares for the input. A `str` input is the text as typed: `-i
   Prompt=inputs` typed in a folder that has `inputs/` gave the prompt the
@@ -908,7 +970,15 @@ and Claude Code a turn as well.
   text that is not one is refused before the run starts, with a message
   naming the input and the type and no traceback. An input of another type,
   or of none, is read as before. `run(inputs=...)` reads a text value of a
-  number, `bool`, `list` or `dict` input the same way.
+  number, `bool`, `list` or `dict` input the same way. A `str` input given
+  one whole JSON string, as the IDE sends every `str` input, is that string
+  (`"hello world"` had kept its quotes). `X | None` takes `null`, and the
+  empty text unless `X` takes a `str`; a union is read by its first member
+  that reads the text, `Literal` by its values, a `list`, `tuple` or `dict`
+  with its items checked where the type names them; an `int` is ASCII digits
+  and a `float` a finite number. Only a `File` or `Path` input is read as a
+  path: a `Union[int, str]` or `Any` input given `inputs` had become the
+  folder's path. A `File` input that names no file is refused before the run.
 - The line that resumes a stopped run names the run's folder: it gives
   `--out-dir` the stopped run's, so that the resumed run's folder goes
   beside it, and keeps the other options the run was given (its inputs and
@@ -932,7 +1002,12 @@ and Claude Code a turn as well.
   request) shows the model's control characters as their escapes instead
   of writing them: a question could move the cursor over the line that
   says whose it is and write a prompt of its own, set the window's title or
-  write the clipboard.
+  write the clipboard. Every format character of Unicode (the zero-width
+  space, the word joiner, the byte order mark, the soft hyphen, the tag
+  characters, which spell a sentence no terminal draws) is shown as its
+  escape too, but a zero-width joiner or non-joiner between two letters
+  (Persian, the Indic scripts) or, the joiner, between two emoji of one
+  sequence, which ordinary text needs.
 - A stop at once writes the run's record and trace beside the end of the
   processes the run started, and waits for them 1 s at most
   (`RECORD_WRITE_S`): a slow disk kept those processes running until the
@@ -1283,8 +1358,8 @@ and Claude Code a turn as well.
   last entry's line to the new last one. Each comment stays where it is.
 
 ### Documentation
-- A task's folder for the files it makes: the run's, which wfpy names in
-  `WF_RUN_OUT_DIR` while the run lasts, under `wfpy run`, `run()` and a
+- A task's folder for the files it makes: the run's, which
+  `wfpy.run_out_dir()` gives the firing, under `wfpy run`, `run()` and a
   resume alike (the README and the actor-authoring skill). The skill also
   says that a copy wfpy makes of a file a task sends keeps the file's
   suffix and takes a name of wfpy's (`<node>__<port>__<firing>`), even for

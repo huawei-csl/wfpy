@@ -206,6 +206,140 @@ class TestConsoleHandler:
         assert "│ choices: Allow\\u202e, Reject\\x9b" in written
 
 
+@pytest.mark.parametrize(
+    ("char", "escape"),
+    [
+        ("\u200b", "\\u200b"),
+        ("\u200d", "\\u200d"),
+        ("\u2060", "\\u2060"),
+        ("\ufeff", "\\ufeff"),
+        ("\u00ad", "\\xad"),
+        ("\u180e", "\\u180e"),
+        ("\ufff9", "\\ufff9"),
+        ("\ufffa", "\\ufffa"),
+        ("\ufffb", "\\ufffb"),
+        ("\U000e0001", "\\U000e0001"),
+        ("\U000e0041", "\\U000e0041"),
+        ("\U000e007f", "\\U000e007f"),
+    ],
+)
+def test_an_invisible_format_character_is_shown_as_its_escape(char, escape):
+    """A format character shows nothing: inside a question it hides text
+    (the tag characters spell a whole sentence no terminal draws)."""
+    from wfpy._elicitation_runtime import _shown
+
+    assert _shown(f"Allow{char} it?") == f"Allow{escape} it?"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\U0001f469\u200d\U0001f4bb",  # woman technologist
+        "\U0001f468\U0001f3fd\u200d\U0001f692",  # a firefighter, a skin tone
+        "\u2764\ufe0f\u200d\U0001f525",  # heart on fire
+        "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",  # Persian: I want
+        "\u0915\u094d\u200d\u0937",  # Devanagari: a half form
+    ],
+)
+def test_a_joiner_that_ordinary_text_needs_is_kept(text):
+    from wfpy._elicitation_runtime import _shown
+
+    assert _shown(text) == text
+
+
+def test_every_format_character_is_shown_but_a_needed_joiner():
+    import sys
+    import unicodedata
+
+    from wfpy._elicitation_runtime import _shown
+
+    for code in range(sys.maxunicode + 1):
+        char = chr(code)
+        if unicodedata.category(char) == "Cf":
+            assert _shown(f"a{char} ") != f"a{char} " or char in "\u200c\u200d", hex(code)
+            assert _shown(f" {char} ") != f" {char} ", hex(code)
+
+
+class TestTheRunsStopEndsAQuestion:
+    """The first Ctrl-C cancels the run's requests (`Generations`), a
+    question among them: its wait ends at once, whichever handler waits."""
+
+    def test_the_console_wait_ends_and_says_so(self, monkeypatch):
+        import os
+        import threading
+        import time
+
+        from wfpy._elicitation_runtime import ElicitationCancelled, QuestionStop
+
+        read, write = os.pipe()
+        stdin = os.fdopen(read, "r")
+        err = io.StringIO()
+        monkeypatch.setattr("sys.stdin", stdin)
+        monkeypatch.setattr("sys.stderr", err)
+        stop = QuestionStop()
+        threading.Timer(0.2, stop.cancel).start()
+        began = time.monotonic()
+        try:
+            with pytest.raises(ElicitationCancelled):
+                console_elicitation_handler(ElicitationRequest(question="Which?", stop=stop))
+        finally:
+            stop.close()
+            stdin.close()
+            os.close(write)
+        assert time.monotonic() - began < 5
+        assert err.getvalue().endswith(
+            "└─ your answer (empty to decline): \n│ not answered: the run is stopping (Ctrl-C)\n"
+        )
+
+    def test_a_question_asked_after_the_stop_is_not_put(self, monkeypatch):
+        from wfpy._elicitation_runtime import ElicitationCancelled, QuestionStop
+
+        err = io.StringIO()
+        monkeypatch.setattr("sys.stderr", err)
+        stop = QuestionStop()
+        stop.cancel()
+        with pytest.raises(ElicitationCancelled, match="not put"):
+            console_elicitation_handler(ElicitationRequest(question="Which?", stop=stop))
+        assert err.getvalue() == ""
+
+    def test_the_closure_registers_the_question_with_the_runs_requests(self):
+        from wfpy._elicitation_runtime import ElicitationCancelled
+        from wfpy._model_host_client import Generations
+
+        generations = Generations()
+        seen = []
+
+        def handler(req):
+            seen.append(req.stop)
+            generations.interrupt()  # the first Ctrl-C, while the question waits
+            assert req.stop.cancelled
+            raise ElicitationCancelled("the run is stopping (Ctrl-C): not answered")
+
+        published = []
+        ask = build_elicit_closure(
+            {"_elicitation_handler": handler, "_wf_generations": generations},
+            agent_name="a",
+            event_publish=published.append,
+        )
+        with pytest.raises(ElicitationCancelled):
+            ask("Which?")
+        assert seen and seen[0] is not None
+        assert generations._cancels == {}
+        assert published[-1]["declined"] is True
+
+    def test_the_ask_user_tool_of_an_acp_agent_tells_the_agent(self):
+        from wfpy._ask_user_mcp import AskUserServer
+        from wfpy._elicitation_runtime import ElicitationCancelled
+
+        def ask(question, **_kw):
+            raise ElicitationCancelled("the run is stopping (Ctrl-C): not answered")
+
+        said = AskUserServer(ask).call({"question": "Which?"})
+        assert said == (
+            "No answer will come: the run is stopping (Ctrl-C): not answered. End your turn now."
+        )
+
+
 class TestRunAskUserTool:
     def test_returns_answer(self):
         call = AgentToolCall(id="c1", name=ASK_USER_TOOL_NAME, arguments={"question": "Q?"})

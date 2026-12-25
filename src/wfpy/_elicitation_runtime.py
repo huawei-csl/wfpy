@@ -23,9 +23,11 @@ prompt at once.
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 import sys
 import threading
+import unicodedata
 from typing import Any, Callable, cast
 
 # Serializes console prompts so concurrent agents never interleave on the tty.
@@ -34,6 +36,97 @@ _console_lock = threading.Lock()
 
 class ElicitationUnavailableError(RuntimeError):
     """Raised when an agent asks the user but strict mode has no way to answer."""
+
+
+def _say(text: str) -> None:
+    try:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+class ElicitationCancelled(ElicitationUnavailableError):
+    """The run's stop (its first Ctrl-C) ended a question before it was
+    answered: the firing that asked it ends, and a resume asks it again."""
+
+
+class QuestionStop:
+    """What ends a question's wait from another thread: the run's stop
+    (`Generations.add_cancel`, which the stop's watcher calls). The console
+    waits on the read end of a pipe of its own beside stdin; the socket
+    handler's connection is shut down, which wakes a blocked read."""
+
+    def __init__(self) -> None:
+        self.cancelled = False
+        self._guard = threading.Lock()
+        self._pipe: tuple[int, int] | None = None
+        self._sock: Any = None
+        self._said: str | None = None
+
+    def wake_fd(self) -> int | None:
+        """The descriptor a wait selects on beside its own; readable once
+        the question is cancelled. None where no pipe can be made."""
+        with self._guard:
+            if self._pipe is None:
+                try:
+                    self._pipe = os.pipe()
+                except OSError:
+                    return None
+                if self.cancelled:
+                    os.write(self._pipe[1], b"x")
+            return self._pipe[0]
+
+    def watch(self, sock: Any) -> None:
+        """Shut *sock* down when the question is cancelled (at once if it is)."""
+        with self._guard:
+            self._sock = sock
+            cancelled = self.cancelled
+        if cancelled:
+            self._shut(sock)
+
+    def say_when_cancelled(self, text: str | None) -> None:
+        """What the cancel writes to stderr before it wakes the wait (the
+        console's prompt ended, ahead of the stop's own line); written at
+        once if the question is cancelled already. None: nothing."""
+        with self._guard:
+            cancelled = self.cancelled
+            self._said = None if cancelled else text
+        if cancelled and text:
+            _say(text)
+
+    def cancel(self) -> None:
+        with self._guard:
+            self.cancelled = True
+            pipe, sock, said = self._pipe, self._sock, self._said
+            self._said = None
+        if said:
+            _say(said)
+        if pipe is not None:
+            try:
+                os.write(pipe[1], b"x")
+            except OSError:
+                pass
+        if sock is not None:
+            self._shut(sock)
+
+    @staticmethod
+    def _shut(sock: Any) -> None:
+        import socket
+
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        with self._guard:
+            pipe, self._pipe, self._sock = self._pipe, None, None
+        for fd in pipe or ():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 @dataclasses.dataclass
@@ -47,6 +140,9 @@ class ElicitationRequest:
     model: str = ""
     run_id: str = ""
     timeout_ms: int = 600_000
+    #: Ends the wait when the run is stopped (wfpy's own handlers read it;
+    #: a handler of the caller's may).
+    stop: QuestionStop | None = dataclasses.field(default=None, repr=False, compare=False)
 
 
 @dataclasses.dataclass
@@ -73,6 +169,8 @@ def console_elicitation_handler(req: ElicitationRequest) -> ElicitationResponse:
     """
 
     with _console_lock:
+        if req.stop is not None and req.stop.cancelled:
+            raise ElicitationCancelled("the run is stopping (Ctrl-C): the question was not put")
         who = f"Agent '{_shown(req.agent_name)}'" if req.agent_name else "Agent"
         if req.model:
             who = f"{who} ({_shown(req.model)})"
@@ -89,7 +187,15 @@ def console_elicitation_handler(req: ElicitationRequest) -> ElicitationResponse:
         sys.stderr.write("\n".join(lines) + " ")
         sys.stderr.flush()
 
-        raw = _read_line_with_timeout(req.timeout_ms)
+        if req.stop is not None:
+            # The prompt's line ended, and why no answer is read, by the
+            # cancel itself: before the stop says what it waits for.
+            req.stop.say_when_cancelled("\n│ not answered: the run is stopping (Ctrl-C)\n")
+        try:
+            raw = _read_line_with_timeout(req.timeout_ms, req.stop)
+        finally:
+            if req.stop is not None:
+                req.stop.say_when_cancelled(None)
         if raw is None:
             return ElicitationResponse(answer=None, declined=True, reason="timed out")
         answer = raw.strip()
@@ -103,6 +209,28 @@ def console_elicitation_handler(req: ElicitationRequest) -> ElicitationResponse:
 #: cursor, erase a line, set the window's title or write the clipboard), and
 #: the bidirectional controls, which reorder what is shown.
 _ACTED_ON = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+#: What may stand between the emoji a zero-width joiner joins: the emoji
+#: presentation selector and the five skin tones.
+_EMOJI_TAIL = "\ufe0f\U0001f3fb\U0001f3fc\U0001f3fd\U0001f3fe\U0001f3ff"
+
+
+def _joins(text: str, at: int) -> bool:
+    """Whether the zero-width (non-)joiner at *at* is one that ordinary text
+    needs to be read: between two letters (a mark before it, as after an
+    Indic virama), where Persian, Arabic and the Indic scripts use it to
+    shape a word; or, the joiner, between two emoji of one sequence
+    (``👩‍💻``). Anywhere else it hides nothing a reader needs, and is shown."""
+    if text[at] not in "\u200c\u200d" or at == 0 or at + 1 >= len(text):
+        return False
+    before, after = text[at - 1], text[at + 1]
+    if unicodedata.category(before)[0] in "LM" and unicodedata.category(after)[0] == "L":
+        return True
+    if text[at] == "\u200d":
+        back = at - 1
+        while back > 0 and text[back] in _EMOJI_TAIL:
+            back -= 1
+        return unicodedata.category(text[back]) == "So" and unicodedata.category(after) == "So"
+    return False
 
 
 def _shown(text: str) -> str:
@@ -110,22 +238,45 @@ def _shown(text: str) -> str:
     terminal would act on written as its escape (``\\x1b``), so that a
     question cannot move the cursor over the frame that says whose it is,
     nor write a prompt of wfpy's of its own, nor reach the terminal's other
-    controls."""
-    return _ACTED_ON.sub(lambda m: m.group().encode("unicode_escape").decode("ascii"), text)
+    controls; and each of Unicode's format characters (category ``Cf``: the
+    zero-width space, the word joiner, the byte order mark, the soft hyphen,
+    the Mongolian vowel separator, the interlinear annotations, the tag
+    characters), which show nothing and so can hide text inside a question,
+    as its escape (``\\u200b``), but a zero-width (non-)joiner that ordinary
+    text needs (`_joins`). A tag character is shown as its escape inside a
+    subdivision's flag too: it is the form text is hidden in."""
+    shown: list[str] = []
+    for at, char in enumerate(text):
+        if _ACTED_ON.match(char) or (
+            unicodedata.category(char) == "Cf" and not _joins(text, at)
+        ):
+            shown.append(char.encode("unicode_escape").decode("ascii"))
+        else:
+            shown.append(char)
+    return "".join(shown)
 
 
-def _read_line_with_timeout(timeout_ms: int) -> str | None:
+def _read_line_with_timeout(timeout_ms: int, stop: QuestionStop | None = None) -> str | None:
     """Read one line from stdin, returning ``None`` on EOF or timeout.
 
-    Uses ``select`` on POSIX so a slow human doesn't hang forever; falls back to
-    a blocking read where ``select`` on stdin is unavailable (e.g. Windows).
+    Uses ``select`` on POSIX so a slow human doesn't hang forever, beside the
+    descriptor *stop* wakes (``ElicitationCancelled`` once it does); falls back
+    to a blocking read where ``select`` on stdin is unavailable (e.g. Windows),
+    which the run's stop cannot end.
     """
 
-    if timeout_ms and timeout_ms > 0:
+    wake = stop.wake_fd() if stop is not None else None
+    if (timeout_ms and timeout_ms > 0) or wake is not None:
         try:
             import select
 
-            ready, _, _ = select.select([sys.stdin], [], [], timeout_ms / 1000)
+            watched: list[Any] = [sys.stdin] if wake is None else [sys.stdin, wake]
+            bound = timeout_ms / 1000 if timeout_ms and timeout_ms > 0 else None
+            ready, _, _ = select.select(watched, [], [], bound)
+            if wake is not None and wake in ready:
+                raise ElicitationCancelled(
+                    "the run is stopping (Ctrl-C): the question was not answered"
+                )
             if not ready:
                 return None
         except (ImportError, OSError, ValueError):
@@ -190,6 +341,8 @@ class SocketElicitationHandler:
         import json
 
         with _console_lock:
+            if req.stop is not None and req.stop.cancelled:
+                raise ElicitationCancelled("the run is stopping (Ctrl-C): the question was not put")
             if not self._connect():
                 return ElicitationResponse(answer=None, declined=True,
                                            reason=f"no listener on {self.path}")
@@ -200,6 +353,8 @@ class SocketElicitationHandler:
                 "run_id": req.run_id, "question": req.question, "context": req.context,
                 "choices": req.choices, "timeout_ms": req.timeout_ms,
             }
+            if req.stop is not None:
+                req.stop.watch(self._sock)
             try:
                 self._sock.sendall((json.dumps(message) + "\n").encode("utf-8"))
                 if req.timeout_ms and req.timeout_ms > 0:
@@ -207,7 +362,18 @@ class SocketElicitationHandler:
                 line = self._reader.readline()
             except OSError as exc:
                 self._close()
+                if req.stop is not None and req.stop.cancelled:
+                    raise ElicitationCancelled(
+                        "the run is stopping (Ctrl-C): the question was not answered"
+                    ) from None
                 return ElicitationResponse(answer=None, declined=True, reason=f"listener lost: {exc}")
+            if req.stop is not None and req.stop.cancelled:
+                # The run's stop shut the connection down: the listener did
+                # not close it, and the question was not answered.
+                self._close()
+                raise ElicitationCancelled(
+                    "the run is stopping (Ctrl-C): the question was not answered"
+                )
             if not line:
                 self._close()
                 return ElicitationResponse(answer=None, declined=True, reason="listener closed")
@@ -304,14 +470,27 @@ def build_elicit_closure(
 
         handler = resolve_base_handler(plan_options)
         if handler is not None:
+            # The run's stop ends the wait (`QuestionStop`): its first Ctrl-C
+            # cancels the run's requests, this question among them.
+            stop = req.stop = QuestionStop()
+            generations = plan_options.get("_wf_generations")
+            if generations is not None:
+                generations.add_cancel(id(stop), stop.cancel)
             try:
                 resp = handler(req)
+            except ElicitationCancelled as exc:
+                _publish_answer(event_publish, declined=True, reason=str(exc))
+                raise
             except ElicitationUnavailableError:
                 raise
             except Exception as exc:  # noqa: BLE001 — a failing handler must not crash the run
                 resp = ElicitationResponse(
                     answer=None, declined=True, reason=f"handler error: {exc}"
                 )
+            finally:
+                if generations is not None:
+                    generations.remove_cancel(id(stop))
+                stop.close()
         elif default_answer is not None:
             resp = ElicitationResponse(answer=str(default_answer), reason="elicit_default")
         elif require:
