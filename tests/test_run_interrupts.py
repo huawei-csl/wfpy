@@ -1126,6 +1126,9 @@ def test_a_second_ctrl_c_ends_the_process_and_what_it_started(tmp_path: Path, ho
     if how == "with-a-host":
         _until(lambda: "loaded slow" in proc.stdout() + proc.stderr(), proc, "the model loaded")
         (host,) = _hosts_of(proc.pid)
+        # The model loaded in a process of its own, the host's child.
+        models = _model_processes_of(host)
+        assert len(models) == 1, models
     _interrupt(proc, "group" if how == "group" else "pid")
     if how == "group":
         # The child had the SIGINT too, and ended: the run stops after it.
@@ -1149,6 +1152,9 @@ def test_a_second_ctrl_c_ends_the_process_and_what_it_started(tmp_path: Path, ho
         while _alive(host) and time.monotonic() < deadline:
             time.sleep(0.02)
         assert not _alive(host), "the model host outlived wfpy"
+        while any(_alive(pid) for pid in models) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not any(_alive(pid) for pid in models), "the model's process outlived wfpy"
         return
     run_dir = out / "r"
     assert not (run_dir / "run.wf-checkpoint.json").exists()
@@ -1420,6 +1426,25 @@ def _hosts_of(pid: int) -> list[int]:
         if len(parts) == 3 and parts[1] == str(pid) and "_model_host.py" in parts[2]:
             found.append(int(parts[0]))
     return found
+
+
+def _model_processes_of(host: int) -> list[int]:
+    """The model processes of host ``host``: its children whose command line
+    names ``_model_host.py --worker``."""
+    listing = subprocess.run(
+        ["ps", "-ww", "-A", "-o", "pid=", "-o", "ppid=", "-o", "args="],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout
+    return [
+        int(parts[0])
+        for parts in (line.split(None, 2) for line in listing.splitlines())
+        if len(parts) == 3
+        and parts[1] == str(host)
+        and "_model_host.py" in parts[2]
+        and "--worker" in parts[2].split()
+    ]
 
 
 class _HeldImages(http.server.BaseHTTPRequestHandler):

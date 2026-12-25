@@ -1425,10 +1425,6 @@ def estimate_lines(reply: dict[str, Any], spec: Any, resolved: dict[str, Resolve
             parts.append(f"{int(item['callMb']):,} MB more at its largest generation")
         elif item.get("offload") not in (None, "none"):
             parts.append("its generation not measured")
-        elif item.get("overlapped"):
-            parts.append(
-                "no figure of its generation yet: each ran beside a load or another generation"
-            )
         else:
             parts.append("no generation seen yet")
         if item.get("loadMs"):
@@ -1697,6 +1693,8 @@ def invoke_generation(
                 publish({"type": f"agent.generation.{event['event']}", **fields})
 
         def on_loaded(loaded: dict[str, Any]) -> None:
+            for ended in loaded.get("endedEmpty") or []:
+                print(f"[wfpy][agent] {instance}: {_ended_empty(ended, name)}")
             for made in loaded.get("madeRoom") or []:
                 print(f"[wfpy][agent] {instance}: {_made_room(made, name)}")
             load_ms = int(loaded.get("loadMs") or 0)
@@ -2012,6 +2010,15 @@ def _made_room(made: dict[str, Any], name: str) -> str:
     return (
         f"released {made.get('name')} to make room for {name} ({figures}; idle "
         f"{made.get('idleS')} s){now}"
+    )
+
+
+def _ended_empty(ended: dict[str, Any], name: str) -> str:
+    """An empty model process a load ended to make room, as the run says it."""
+    return (
+        f"ended the process of {ended.get('name')}, which held no model, to make room for "
+        f"{name} ({int(ended.get('heldMb') or 0):,} MB of the device: its CUDA context and "
+        f"what PyTorch kept in it; idle {ended.get('idleS')} s)"
     )
 
 

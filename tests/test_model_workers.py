@@ -19,12 +19,14 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import pytest
 
+from wfpy import _model_host_client as client
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 
 _STARTED: list[Any] = []
@@ -140,14 +142,29 @@ def test_each_model_runs_in_a_process_of_its_own_and_one_model_in_one() -> None:
         assert _workers(host) == {a["pid"], b["pid"]}
 
 
-def test_a_release_ends_the_models_process(tmp_path: Path) -> None:
-    with _host("release-ends") as host:
+def test_a_release_keeps_the_models_process_warm_for_its_next_load(tmp_path: Path) -> None:
+    """A release drops the model inside its process, which stays, empty and
+    warm: the next load of the model runs in it, and costs no start."""
+    with _host("release-keeps") as host:
         a = host.request(_load("a"), timeout=30)
         host.request(_generate(tmp_path, "a", "a1"), timeout=30)
         assert host.request({"op": "release", "key": "a"}, timeout=30)["released"]
-        assert _until(lambda: not _alive(a["pid"]))
+        assert _alive(a["pid"]) and _workers(host) == {a["pid"]}
         again = host.request(_load("a"), timeout=30)
-        assert again["pid"] != a["pid"] and again["reload"]["why"] == "by a release"
+        assert again["pid"] == a["pid"] and "startMs" not in again
+        assert again["reload"]["why"] == "by a release"
+        host.request(_generate(tmp_path, "a", "a2"), timeout=30)
+
+
+def test_a_hosts_end_ends_its_empty_processes_too(tmp_path: Path) -> None:
+    host_pid = 0
+    with _host("end-empty") as host:
+        a = host.request(_load("a"), timeout=30)
+        host.request({"op": "release", "key": "a"}, timeout=30)
+        assert _alive(a["pid"])
+        host_pid = int(host.pid or 0)
+    assert _until(lambda: not _alive(a["pid"]), 15)
+    assert not _model_processes({host_pid})
 
 
 def test_a_model_whose_process_dies_fails_its_generation_alone(tmp_path: Path) -> None:
@@ -193,11 +210,14 @@ def test_a_generation_that_ignores_its_cancel_ends_its_models_process_only(
         assert again["reload"]["why"] == "after it did not stop once cancelled"
 
 
-def test_a_load_cancelled_in_the_library_ends_its_models_process_only() -> None:
+def test_a_load_cancelled_in_the_library_ends_its_models_process_only(tmp_path: Path) -> None:
     """A load in the library offers no point at which to stop: its process
-    is killed, and the host answers the load as cancelled."""
+    is killed, and the host answers the load as cancelled. Another model's
+    generation, in flight the whole time, finishes."""
     with _host("load-cancelled", cancel_grace_s=4.0) as host:
-        b = host.request(_load("b"), timeout=30)
+        b = host.request(_load("b", step_ms=1000), timeout=30)
+        generating = host.submit(_generate(tmp_path, "b", "b1"))
+        assert host.wait_started(generating, 30)
         before = _workers(host)
         rid = host.submit(_load("a", load_ms=60_000))
         assert _until(lambda: len(_workers(host)) == len(before) + 1)
@@ -212,6 +232,9 @@ def test_a_load_cancelled_in_the_library_ends_its_models_process_only() -> None:
         assert time.monotonic() - began < 2.0
         assert _until(lambda: not _alive(loading))
         assert host.running() and _alive(b["pid"])
+        assert not host.wait_until(generating, lambda p: p.done, 0).done
+        assert host.wait(generating, 30)["outputs"]
+        assert (tmp_path / "b1.png").exists()
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG")
@@ -224,3 +247,92 @@ def test_a_host_killed_outright_leaves_no_model_process() -> None:
         assert host.pid is not None
         os.kill(host.pid, signal.SIGKILL)
         assert _until(lambda: not _alive(a["pid"]) and not _alive(b["pid"]), 10)
+
+
+def test_a_process_killed_from_outside_is_answered_and_its_waiters_reload(
+    tmp_path: Path,
+) -> None:
+    """The generation in its process fails, naming how the process ended; a
+    generation that waited for the model is told it was released, and wfpy
+    loads the model again, in a new process, and sends it again."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    with _host("killed-from-outside", max_concurrent=2) as host:
+        load = _load("a", gate=str(gate), gated="generate")
+        a = host.request(load, timeout=30)
+        first = host.submit(_generate(tmp_path, "a", "a1"))
+        assert _until(lambda: (gate / "generate.reached").exists())
+        events: list[dict[str, Any]] = []
+        second: list[Any] = []
+
+        def wait_then_generate() -> None:
+            try:
+                second.append(
+                    client.generate(
+                        host,
+                        {**load, "settings": {}},
+                        _generate(tmp_path, "a", "a2"),
+                        timeout_s=60,
+                        on_event=events.append,
+                    )
+                )
+            except BaseException as exc:  # noqa: BLE001 - the test reads it
+                second.append(exc)
+
+        waiter = threading.Thread(target=wait_then_generate, daemon=True)
+        waiter.start()
+        assert _until(lambda: any(e.get("event") == "waiting" for e in events))
+        os.kill(a["pid"], signal.SIGKILL)
+        with pytest.raises(ModelHostError) as err:
+            host.wait(first, 30)
+        assert f"its process (pid {a['pid']}) ended by signal 9 (SIGKILL)" in str(err.value)
+        waiter.join(60)
+        assert second and not isinstance(second[0], BaseException), second
+        loaded, reply = second[0]
+        assert loaded["pid"] != a["pid"] and reply["outputs"]
+        assert host.running()
+
+
+def test_an_interrupted_run_ends_a_load_in_the_library_with_its_process_only(
+    tmp_path: Path,
+) -> None:
+    """A run's Ctrl-C while its model loads in the library: the run stops at
+    once, the host kills that model's process, answers, and is kept."""
+    with _host("interrupted-load", cancel_grace_s=4.0) as host:
+        b = host.request(_load("b"), timeout=30)
+        before = _workers(host)
+        generations = client.Generations()
+        outcome: list[BaseException] = []
+
+        def fire() -> None:
+            try:
+                client.generate(
+                    host,
+                    _load("a", load_ms=60_000),
+                    _generate(tmp_path, "a", "a1"),
+                    timeout_s=600,
+                    generations=generations,
+                )
+            except BaseException as exc:  # noqa: BLE001 - the test reads it
+                outcome.append(exc)
+
+        firing = threading.Thread(target=fire, daemon=True)
+        firing.start()
+        assert _until(lambda: len(_workers(host)) == len(before) + 1)
+        (loading,) = _workers(host) - before
+        assert host.wait_for_event("loading", 2, timeout=30)
+        generations.interrupt()
+        firing.join(30)
+        assert outcome and isinstance(outcome[0], client.ModelHostInterrupted), outcome
+        assert _until(lambda: not _alive(loading), 10)
+        assert host.running() and _alive(b["pid"])
+
+
+def test_the_run_says_an_empty_process_ended_for_room() -> None:
+    from wfpy._generation_runtime import _ended_empty
+
+    said = _ended_empty({"name": "image-flow", "heldMb": 368, "idleS": 12.4}, "image-base")
+    assert said == (
+        "ended the process of image-flow, which held no model, to make room for image-base "
+        "(368 MB of the device: its CUDA context and what PyTorch kept in it; idle 12.4 s)"
+    )

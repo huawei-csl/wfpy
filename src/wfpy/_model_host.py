@@ -320,9 +320,6 @@ class Loaded:
         self.reserved: dict[str, float] = {}
         #: A hold of a ``firing`` model lapsed unused: it is released.
         self.lapsed = False
-        #: A generation of it ran while a load, a release or another
-        #: generation used the device: its figure was not kept.
-        self.overlapped = False
         #: Its entry among the releases under way, once taken out of the
         #: pool: each release is counted by its instance, not by its key,
         #: since a model can be loaded again while its last release runs.
@@ -383,6 +380,8 @@ class Job:
         self.released: list[dict[str, Any]] = []
         #: The time the load waited for room, which is not the load's own.
         self.waited_s = 0.0
+        #: The empty workers ended for the load's room (``Host.make_room``).
+        self.ended: list[dict[str, Any]] = []
         #: The process the model was loaded in (``WorkerEngine.load``).
         self.pid: int | None = None
         #: The time its process took to start, which is not the load's own.
@@ -1937,11 +1936,11 @@ class DiffusersEngine(Engine):
             # What the MPS allocator holds, cache included; the unified
             # memory's other users are not in it.
             held = int(torch.mps.driver_allocated_memory()) // _MIB
-            return f"PyTorch in the host holds {held:,} MB of the Mac's memory (mps) now"
+            return f"PyTorch in the model's process holds {held:,} MB of the Mac's memory (mps) now"
         if not model.device.startswith("cuda"):
             return ""
         held = int(torch.cuda.memory_reserved(model.device)) // _MIB
-        return f"PyTorch in the host holds {held:,} MB of {model.device} now"
+        return f"PyTorch in the model's process holds {held:,} MB of {model.device} now"
 
     def estimate(self, request: dict[str, Any], host: Host) -> dict[str, Any]:
         """The weights a load would put on the device, read from the files of
@@ -2673,17 +2672,18 @@ def _past_the_budget(host: Any, torch: Any, device: str) -> dict[str, Any] | Non
     budget, which ``Host.make_room`` holds a load to and no generation is
     refused for (its size is known once it has run): the figures, and a
     message that says them, or None. The measure is the memory PyTorch in the
-    host held of ``device`` at the generation's peak (reserved: what the
-    device gave PyTorch, its cache and the loaded models' weights included),
-    not what it had allocated in it: at 2048 by 2048, Vega's generation
-    allocated 15,633 MB at its peak and held 26,548. It leaves out the CUDA
-    context of the host's process, which nvidia-smi shows on top (400 to
-    612 MiB on a Volta GPU). With ``memory_mb``: that peak above it. Without
+    model's process held of ``device`` at the generation's peak (reserved:
+    what the device gave PyTorch, its cache and the model's weights
+    included), not what it had allocated in it: at 2048 by 2048, Vega's
+    generation allocated 15,633 MB at its peak and held 26,548. It leaves out
+    the process's CUDA context, which nvidia-smi shows on top (366 to 612 MiB
+    on a Volta GPU). With ``memory_mb``: that peak, and what the host's other
+    model processes held as they last said it (``othersMb``), above it. Without
     it: the device's memory left free at that peak below ``headroom_mb``;
     the free memory is read now, after the peak, and a program that took or
     gave back memory meanwhile moves the figure by as much. The peak is the
-    one since this generation began, and holds what a generation that
-    overlapped it took too, and the cache that an earlier generation inside
+    one since this generation began, in the model's own process, and holds
+    the cache that an earlier generation of the model inside
     the budget left. A generation past the budget gives the cache back once
     its outputs are written (``generate``), so the next one's peak is its
     own."""
@@ -4114,7 +4114,9 @@ class _Listed:
 
     def __init__(self, name: str, size: str, idle_s: float, model: Any = None) -> None:
         self.name = name
-        self.model = model
+        # Another worker's model is none of this worker's: never the model a
+        # message leaves out as its own (a load's is None until it loads).
+        self.model = model if model is not None else self
         self._size = size
         self.last_used = time.monotonic() - idle_s
 
@@ -4237,8 +4239,17 @@ class _WorkerHost:
             return
 
     def make_context(self, torch: Any, device: str) -> None:
-        """Make this process's CUDA context, and measure it."""
+        """Make this process's CUDA context and run a first small operation
+        on the device, which loads the kernels every context holds once it
+        has run anything (308 MiB at the context's making, 368 MiB after a
+        first operation, on a V100); then measure it (``_context_mb``)."""
         torch.cuda.mem_get_info(device)
+        try:
+            probe = torch.ones(16, device=device)
+            float((probe * 2).sum().item())
+            del probe
+        except Exception:  # noqa: BLE001 - measured as it is then
+            traceback.print_exc()
         self.torch, self.cuda = torch, device
         self.context_mb, self.context_from = _context_mb(torch, device)
 
@@ -4348,6 +4359,13 @@ def _figures_of(whost: _WorkerHost, model: Any) -> dict[str, Any]:
     }
     if whost.torch is not None:
         figures["reservedMb"] = int(whost.torch.cuda.memory_reserved(whost.cuda)) // _MIB
+        if whost.context_from == "nvml":
+            # Measured again: a context grows with the libraries' kernels a
+            # call loads (cuBLAS, cuDNN), and the room counts the largest.
+            measured, how = _context_mb(whost.torch, whost.cuda)
+            if how == "nvml" and measured > (whost.context_mb or 0):
+                whost.context_mb = measured
+                figures["contextMb"] = measured
     return figures
 
 
@@ -4392,9 +4410,15 @@ def _worker_run(
             result = engine.generate(whost.model, asked, request, on_step)
             result["figures"] = _figures_of(whost, whost.model)
         elif op == "release":
-            if whost.model is not None:
-                engine.release(whost.model)
-            whost.model = None
+            # The model dropped, the process kept: what it still holds is
+            # said, and is the empty worker's hold.
+            model = whost.model
+            if model is not None:
+                engine.release(model)
+                result["memoryNow"] = engine.memory_now(model)
+            if whost.model is model:
+                whost.model = None
+            result["figures"] = _figures_of(whost, None)
         elif op == "estimate":
             result = engine.estimate(asked, whost)  # type: ignore[arg-type]
         elif op == "pull":
@@ -4404,6 +4428,11 @@ def _worker_run(
         elif op == "fetchLoras":
             engine.fetch_loras(asked, Job(whost, request, asked))
         elif op == "device":
+            if message.get("trim") and whost.torch is not None:
+                # PyTorch's cache, which a model's generation leaves: free
+                # for this process's next call, not for another process's
+                # load, which the host's room counts it as.
+                whost.torch.cuda.empty_cache()
             if message.get("create") and whost.torch is None:
                 torch, device = engine.room_device(whost)  # type: ignore[arg-type]
                 if torch is not None and device.startswith("cuda"):
@@ -4445,7 +4474,8 @@ def _cut(message: str) -> str:
 
 def _worker_main(engine_name: str, host: int) -> None:
     """A model's worker: its engine, its model, its requests from the host.
-    It ends with the end of its stdin (a release, the host's end), with its
+    It ends with the end of its stdin (the host's end, or the host's end of
+    it once it is empty and its room is needed), with its
     host (``_die_with_the_host``, and its watch of its parent), or killed by
     the host."""
     global _WORKER_HOST
@@ -4620,6 +4650,13 @@ class _Worker:
         self.reserved_mb = 0
         #: Its CUDA device, once it holds a context.
         self.cuda = ""
+        #: The requests that use it as their model's (``Host.worker_for``),
+        #: the releases of its model under way, and when it was last used:
+        #: an empty worker none of these hold may be ended for room, the
+        #: least recently used first.
+        self.claims = 0
+        self.releases = 0
+        self.idle_since = time.monotonic()
         self._guard = threading.Lock()
         self._write_lock = threading.Lock()
         self._calls: dict[int, queue.Queue[dict[str, Any]]] = {}
@@ -4783,6 +4820,11 @@ class _Worker:
             f"during its {what}",
         )
 
+    def hold_mb(self) -> int:
+        """What its process holds of the device beside its model's weights:
+        its context and what PyTorch in it reserves, as it said last."""
+        return (self.context_mb or 0) + self.reserved_mb
+
     def note(self, figures: dict[str, Any]) -> None:
         """What a reply said of the process: its context and its memory."""
         if figures.get("contextMb") is not None:
@@ -4835,6 +4877,8 @@ class _WorkerModel:
         self.described = {k: v for k, v in reply.items() if k not in ("id", "ok")}
         self.device_weights_mb = int(figures.get("deviceWeightsMb") or 0)
         self.call_mb: int | None = figures.get("callMb")
+        #: What its process held of the device once its release had ended.
+        self.memory_now = ""
         worker.note(figures)
 
     def took(self, figures: dict[str, Any]) -> None:
@@ -4863,6 +4907,8 @@ class WorkerEngine(Engine):
         host = job.host
         key = str(request.get("key") or "")
         label = str(request.get("name") or request.get("model") or key)
+        # Its warm worker if it has one: one that an estimate started, or
+        # that a release of the model left empty.
         worker = host.worker_for(key, self.name, label, job)
         try:
             reply = worker.call(
@@ -4874,10 +4920,10 @@ class WorkerEngine(Engine):
                 kill_after=host.kill_after_cancel(LOAD_CANCEL_KILL_S),
                 what="load",
             )
-        except BaseException:
-            # It holds no model: its process goes with the load.
-            host.end_worker(worker, "")
-            raise
+        finally:
+            # A load that failed leaves its worker empty and warm; one the
+            # host killed for a cancel left none (``_Worker.call``).
+            host.unclaim(worker)
         job.pid = worker.pid
         return _WorkerModel(worker, label, reply)
 
@@ -4927,31 +4973,37 @@ class WorkerEngine(Engine):
         return {k: v for k, v in reply.items() if k not in ("id", "ok")}
 
     def release(self, model: Any) -> None:
+        """Drop the model inside its worker, which stays, empty and warm: its
+        libraries imported, its context kept, and what it still holds of the
+        device said in the reply (``memoryNow``) and counted as its hold."""
         worker: _Worker = model.worker
         try:
-            worker.call("release", what="release")
+            reply = worker.call("release", what="release")
         except (HostError, Cancelled):
-            pass  # ended below whatever it said
-        finally:
-            worker.host.end_worker(worker, "")
+            return  # its process ended: all it held is free
+        model.memory_now = str(reply.get("memoryNow") or "")
+        worker.note(reply.get("figures") or {})
+
+    def memory_now(self, model: Any) -> str:
+        now: str = getattr(model, "memory_now", "")
+        return now
 
     def estimate(self, request: dict[str, Any], host: Host) -> dict[str, Any]:
-        """The model's files read in a worker of its own, which loads
-        nothing and ends with the estimate: an idle worker holds 700 MB of
-        memory for its libraries, and the run may name models it fires late
-        or never. The first reads the device for the estimate."""
+        """The model's files read in its own worker, which stays as the
+        model's, warm for its first load. The first of an estimate that finds
+        no context on the device makes one to read it."""
         key = str(request.get("key") or "")
         label = str(request.get("name") or request.get("model") or key)
         worker: _Worker | None = None
         try:
-            worker = _Worker(host, f"estimate:{key}", self.name, label)
+            worker = host.worker_for(key, self.name, label, None)
             reply = worker.call("estimate", {"request": request}, what="estimate")
             host.estimate_device(worker)
         except HostError as exc:
             return {"weightsMb": None, "why": exc.message}
         finally:
             if worker is not None:
-                host.end_worker(worker, "")
+                host.unclaim(worker)
         return {k: v for k, v in reply.items() if k not in ("id", "ok")}
 
     def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
@@ -5036,12 +5088,6 @@ class Host:
         self._release_seq = 0
         #: The loads that wait for room, first come first served.
         self._queue: list[_Waiter] = []
-        #: What uses the device now (a load that has its room, a release, a
-        #: generation), and a count of every such start: a generation's
-        #: figure is kept only when nothing else used the device while it
-        #: ran (``_device_begin``, ``_device_end``).
-        self._device_active = 0
-        self._device_seq = 0
         self.reserved_s = float(os.environ.get("WFPY_MODEL_HOST_RESERVED_S") or RESERVED_S)
         self._load_locks: dict[str, threading.Lock] = {}
         self._requests: dict[Any, Request] = {}
@@ -5093,13 +5139,37 @@ class Host:
             with self._guard:
                 worker = self._workers.get(key)
                 if worker is not None and not worker.ending and not worker.ended:
+                    # Claimed: an empty worker in use is not ended for room.
+                    worker.claims += 1
                     return worker
             worker = _Worker(self, key, engine, label, job.cancel if job is not None else None)
             if job is not None:
                 job.start_s = worker.start_s
             with self._guard:
                 self._workers[key] = worker
+                worker.claims += 1
             return worker
+
+    def unclaim(self, worker: _Worker) -> None:
+        """A request of ``worker_for``'s has ended with its worker."""
+        with self._guard:
+            worker.claims -= 1
+            worker.idle_since = time.monotonic()
+            self._changed.notify_all()
+
+    def _endable(self, worker: _Worker, key: str) -> bool:
+        """Under the guard: whether ``worker`` is an empty worker that a load
+        of ``key`` may end for room: no model, none loading or being
+        released, no request of its own in flight."""
+        return (
+            worker.key != key
+            and worker.key not in self._loaded
+            and worker.key not in self._loading
+            and worker.claims == 0
+            and worker.releases == 0
+            and not worker.ending
+            and not worker.ended
+        )
 
     def model_worker(self, key: str) -> _Worker | None:
         """The worker of the loaded model ``key``; None if it is not loaded."""
@@ -5108,12 +5178,18 @@ class Host:
         model = loaded.model if loaded is not None else None
         return model.worker if isinstance(model, _WorkerModel) else None
 
-    def end_worker(self, worker: _Worker, why: str) -> None:
-        """End a worker the host has no more use for."""
+    def end_worker(self, worker: _Worker, why: str, *, kill: bool = False) -> None:
+        """End a worker the host has no more use for: by the end of its
+        stdin, or at once (``kill``)."""
         with self._guard:
             if self._workers.get(worker.key) is worker:
                 del self._workers[worker.key]
-        worker.end(why)
+        if kill:
+            worker.why = worker.why or why
+            worker.kill()
+            worker.wait(WORKER_END_S)
+        else:
+            worker.end(why)
 
     def _worker_ended(self, worker: _Worker) -> None:
         """A worker's process has ended. A model it held that is still in the
@@ -5278,7 +5354,10 @@ class Host:
 
     def _device_figures(self, asker: _Worker | None) -> dict[str, Any] | None:
         """What the device has free and what the host's workers hold of it,
-        read from each worker that holds a context; None if none does."""
+        read from each worker that holds a context; None if none does. Each
+        gives PyTorch's cache back first (``trim``): a cache is free to its
+        own process only, and the room counts what a worker holds as room
+        that a load in another process can have."""
         holders = self._context_holders(asker)
         if not holders:
             return None
@@ -5286,7 +5365,9 @@ class Host:
         held = allocated = contexts = 0
         for worker in holders:
             try:
-                figures = worker.call("device", timeout=_DEVICE_READ_S, what="device's figures")
+                figures = worker.call(
+                    "device", {"trim": True}, timeout=_DEVICE_READ_S, what="device's figures"
+                )
             except (HostError, Cancelled):
                 # Gone meanwhile, its memory free again, or too busy to say:
                 # left out, which can only make the room smaller.
@@ -5582,6 +5663,8 @@ class Host:
             reply.update(describe(model))
         if job.released:
             reply["madeRoom"] = job.released
+        if job.ended:
+            reply["endedEmpty"] = job.ended
         if job.pid is not None:
             reply["pid"] = job.pid
         if job.start_s > 0:
@@ -5621,23 +5704,7 @@ class Host:
 
     def _end_loading(self, key: str) -> None:
         """Under the guard: a load that had its room has ended."""
-        if self._loading.pop(key, None) is not None:
-            self._device_active -= 1
-
-    def _device_begin(self) -> tuple[int, bool]:
-        """Under the guard: a generation starts on the device; its mark."""
-        others = self._device_active > 0
-        self._device_active += 1
-        self._device_seq += 1
-        return self._device_seq, others
-
-    def _device_end(self, mark: tuple[int, bool]) -> bool:
-        """Under the guard: a generation of ``mark`` has ended; whether
-        anything else used the device while it ran (a load, a release,
-        another generation), which makes its figure another's too."""
-        self._device_active -= 1
-        seq, others = mark
-        return others or self._device_seq != seq
+        self._loading.pop(key, None)
 
     def _loaded_for(self, job: Job, key: str, residency: str, token: str) -> Loaded | None:
         """The model of ``key`` if it is loaded, kept for the firing of
@@ -5730,8 +5797,6 @@ class Host:
         call = loaded.call_mb()
         if call is not None:
             known["callMb"] = max(int(known.get("callMb") or 0), call)
-        if loaded.overlapped:
-            known["overlapped"] = True
         if loaded.load_ms:
             known["loadMs"] = loaded.load_ms
 
@@ -5784,15 +5849,17 @@ class Host:
         ]
         held += [(key, w, c) for key, (w, c, _r, _n) in self._loading.items() if key != without]
         held += [(tag, w, 0) for tag, (_key, w) in self._releasing.items()]
-        # A worker that holds a context and no model (the estimate's, a
-        # load's before its room): its context.
+        # A worker with no model (one a release left empty, an estimate's,
+        # a load's before its room): what it holds, its context and what
+        # PyTorch in it kept, as it said last.
         held += [
-            (key, worker.context_mb or 0, 0)
+            (key, worker.hold_mb(), 0)
             for key, worker in self._workers.items()
-            if worker.context_mb
+            if worker.hold_mb()
             and key != without
             and key not in self._loaded
             and key not in self._loading
+            and worker.releases == 0
             and not worker.ended
         ]
         return held
@@ -5862,6 +5929,8 @@ class Host:
                     self._queue.append(waiter)
             while True:
                 victim: Loaded | None = None
+                ending: _Worker | None = None
+                ending_tag = ""
                 holders: list[dict[str, str]] = []
                 figures = None
                 if (
@@ -5914,6 +5983,12 @@ class Host:
                             (e for e in movable if not self._busy(e) and self._lowers(held, e.key)),
                             key=lambda e: e.last_used,
                         )
+                        # The empty workers it may end, which go first.
+                        endable = [w for w in self._workers.values() if self._endable(w, key)]
+                        empties = sorted(
+                            (w for w in endable if self._lowers(held, w.key)),
+                            key=lambda w: w.idle_since,
+                        )
                         busy = [_holder(e.name, "in-use") for e in movable if self._busy(e)]
                         busy += [
                             _holder(n, "loading")
@@ -5928,6 +6003,7 @@ class Host:
                             {e.key for e in movable}
                             | {k for k, (_w, _c, r, _n) in self._loading.items() if r != "run"}
                             | set(self._releasing)
+                            | {w.key for w in endable}
                         )
                         # What would be left with every other model that may
                         # go gone. The model's own generation is left out
@@ -5953,7 +6029,9 @@ class Host:
                                     name,
                                 )
                             return
-                        if rest > capacity or not (idle or ((busy or coming) and waiter)):
+                        if rest > capacity or not (
+                            empties or idle or ((busy or coming) and waiter)
+                        ):
                             raise HostError(
                                 "no-memory",
                                 self._no_room(
@@ -5974,7 +6052,13 @@ class Host:
                                     advice,
                                 ),
                             )
-                        if idle:
+                        if empties:
+                            # An empty worker is ended before any model is
+                            # released: it serves no firing, and comes back
+                            # at the cost of a start only.
+                            ending = empties[0]
+                            ending_tag = self._end_empty(ending)
+                        elif idle:
                             victim = idle[0]
                             self._take_out(victim, f"to make room for '{name}'")
                         elif waiter is not None:
@@ -5984,6 +6068,11 @@ class Host:
                             holders = busy + coming
                     else:
                         holders = [_holder(self._queue[0].name, "turn")]
+                if ending is not None:
+                    ended = self._ended_empty(ending, ending_tag, name)
+                    if job is not None:
+                        job.ended.append(ended)
+                    continue
                 if victim is not None:
                     made = self._release_now(victim)
                     if job is not None:
@@ -6007,6 +6096,29 @@ class Host:
             if said and job is not None:
                 job.send("loading")
 
+    def _end_empty(self, worker: _Worker) -> str:
+        """Under the guard: take an empty worker out to end it for room; its
+        hold stays counted until it has ended (``_ended_empty``)."""
+        if self._workers.get(worker.key) is worker:
+            del self._workers[worker.key]
+        worker.ending = True
+        self._release_seq += 1
+        tag = f"ending:{self._release_seq}"
+        self._releasing[tag] = (worker.key, worker.hold_mb())
+        return tag
+
+    def _ended_empty(self, worker: _Worker, tag: str, name: str) -> dict[str, Any]:
+        """End an empty worker taken out for ``name``'s room, and what to say."""
+        idle = int(time.monotonic() - worker.idle_since)
+        held = worker.hold_mb()
+        try:
+            worker.end(f"to make room for '{name}'")
+        finally:
+            with self._guard:
+                self._releasing.pop(tag, None)
+                self._changed.notify_all()
+        return {"name": worker.label, "heldMb": held, "idleS": idle, "pid": worker.pid}
+
     def _own_context(self, asker: _Worker | None) -> int:
         """The context a load's worker already holds, which its room counts."""
         return (asker.context_mb or 0) if asker is not None else 0
@@ -6014,11 +6126,9 @@ class Host:
     def _start_loading(
         self, key: str, weights_mb: int, call: int, residency: str, name: str
     ) -> None:
-        """Under the guard: a load has its room, and uses the device from
-        here to its end (``_end_loading``)."""
+        """Under the guard: a load has its room, and holds it from here to
+        its end (``_end_loading``)."""
         self._loading[key] = (weights_mb, call, residency, name)
-        self._device_active += 1
-        self._device_seq += 1
 
     def _figure_name(self, key: str) -> str:
         """Under the guard: a model's name, from what the host keeps of it."""
@@ -6138,11 +6248,6 @@ class Host:
         (``_release_now``); its weights hold the device until then."""
         if self._loaded.get(loaded.key) is loaded:
             del self._loaded[loaded.key]
-        if isinstance(loaded.model, _WorkerModel):
-            # Its process ends with the release: a load of the same model
-            # from here on starts another.
-            if self._workers.get(loaded.key) is loaded.model.worker:
-                del self._workers[loaded.key]
         loaded.released = True
         loaded.why = why
         self._released[loaded.key] = (loaded.name, why, time.monotonic())
@@ -6153,8 +6258,10 @@ class Host:
                 loaded.key,
                 loaded.weights_mb() + _context_of(loaded),
             )
-            self._device_active += 1
-            self._device_seq += 1
+            if isinstance(loaded.model, _WorkerModel):
+                # Its process stays, and holds its context and the rest of
+                # its memory as an empty worker once the release has ended.
+                loaded.model.worker.releases += 1
         self._note_figures(loaded)
 
     def _end_releasing(self, loaded: Loaded) -> None:
@@ -6162,7 +6269,10 @@ class Host:
         given back. Only its own count ends: a release of another instance
         of the same model goes on being counted."""
         if self._releasing.pop(loaded.release_tag, None) is not None:
-            self._device_active -= 1
+            if isinstance(loaded.model, _WorkerModel):
+                worker = loaded.model.worker
+                worker.releases -= 1
+                worker.idle_since = time.monotonic()
         self._changed.notify_all()
 
     def _release_now(self, loaded: Loaded) -> dict[str, Any]:
@@ -6218,10 +6328,6 @@ class Host:
                 "callMb": known.get("callMb"),
                 "loadMs": known.get("loadMs"),
             }
-            if known.get("overlapped") and known.get("callMb") is None:
-                # Its generations ran beside a load, a release or another
-                # generation: none gave a figure of its own.
-                item["overlapped"] = True
             if item["weightsMb"] is None:
                 lookups.append((model, item, engine))
             items.append(item)
@@ -6292,7 +6398,7 @@ class Host:
         }
 
     def estimate_device(self, worker: _Worker) -> None:
-        """An estimate's worker, before it ends: the device's figures for the
+        """An estimate's worker, which stays its model's: the device's figures for the
         estimate, read once, from the workers that hold a context, or from
         this one, which then makes its own (``_estimate_box``)."""
         box = self._estimate_box
@@ -6344,10 +6450,12 @@ class Host:
             self._forget(loaded, "by a release")
             try:
                 loaded.engine.release(loaded.model)
+                now = loaded.engine.memory_now(loaded.model)
             finally:
                 with self._guard:
                     self._end_releasing(loaded)
-        return {"released": True}
+        # What the model's process, which stays, holds once it is released.
+        return {"released": True, **({"memoryNow": now} if now else {})}
 
     def _forget(self, loaded: Loaded, why: str) -> None:
         """Take a model out of the pool, and keep why: a generation that
@@ -6487,28 +6595,14 @@ class Host:
                         raise Cancelled()
 
                 failed: HostError | None = None
-                before = getattr(loaded.model, "call_mb", None)
-                with self._guard:
-                    mark = self._device_begin()
-                overlapped = True
+                # Its peak is its own process's: what another model loads,
+                # releases or generates meanwhile is another process's.
                 try:
                     result = loaded.engine.generate(loaded.model, message, request, on_step)
                 except HostError as exc:
                     if not exc.untrusted:
                         raise
                     failed = HostError(exc.code, exc.message)
-                finally:
-                    with self._guard:
-                        overlapped = self._device_end(mark)
-                        if overlapped and getattr(loaded.model, "call_mb", None) != before:
-                            # Its peak holds what another load, release or
-                            # generation did meanwhile: not its own figure.
-                            try:
-                                loaded.model.call_mb = before
-                            except AttributeError:
-                                pass
-                        if overlapped:
-                            loaded.overlapped = True
                 if failed is not None:
                     # Once the handler has ended: the engine's error held the
                     # frames of the call, and the pipeline in them.
@@ -6517,9 +6611,6 @@ class Host:
                     failed.message += self._release_untrusted(loaded)
                     raise failed
                 result["waitMs"] = wait_ms
-                if overlapped:
-                    result.pop("peakMb", None)
-                    result["overlapped"] = True
                 # A LoRA's first load is its own time (``adaptersLoaded``), as
                 # a model's load is the load's: not the call's.
                 loading = sum(
@@ -6541,17 +6632,21 @@ class Host:
         device. The next firing loads the model again."""
         self._forget(loaded, "after an error of the generation before it")
         try:
-            loaded.engine.release(loaded.model)
-            now = loaded.engine.memory_now(loaded.model)
+            # Its process ends with it: what the error left in the library's
+            # state, or on the device, goes with the process.
+            if isinstance(loaded.model, _WorkerModel):
+                self.end_worker(loaded.model.worker, "", kill=True)
+            else:
+                loaded.engine.release(loaded.model)
         except Exception:  # noqa: BLE001 - the error to say is the generation's
             traceback.print_exc()
-            now = ""
         finally:
             with self._guard:
                 self._end_releasing(loaded)
         return (
             f" wfpy does not call a pipeline again once it has raised: '{loaded.name}' was "
-            f"released, and its next firing loads it again{'; ' + now if now else ''}"
+            "released, and its next firing loads it again; its process was ended, and all it "
+            "held of the device with it"
         )
 
     def _acquire(self, lock: Any, request: Request) -> None:

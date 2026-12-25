@@ -714,17 +714,8 @@ def _model(name: str, weights: int | None, call: int | None = None, **more: Any)
             "whether they fit together is not known: the device gives no figures, and memory_mb "
             "is not set",
         ),
-        (
-            [_model("vega", 3141, None, overlapped=True), _model("cog", 12725, 2869)],
-            {"capacityMb": 29829, "needMb": 18735, "fits": True, "capacity": "the room"},
-            None,
-            "vega (3,141 MB of weights, no figure of its generation yet: each ran beside a "
-            "load or another generation); cog (12,725 MB",
-            "their weights fit together (18,735 MB in 29,829), but a generation not seen yet is "
-            "not counted",
-        ),
     ],
-    ids=["fit-known", "do-not-fit", "not-known", "no-figures", "overlapped"],
+    ids=["fit-known", "do-not-fit", "not-known", "no-figures"],
 )
 def test_the_estimates_two_lines(
     models: list[dict[str, Any]],
@@ -755,11 +746,9 @@ def test_the_host_file_names_the_three_residencies_as_the_tables_do() -> None:
 # ── What the review of the residency found ──────────────────────────────
 
 
-def test_a_generation_measured_beside_a_load_gives_no_figure(tmp_path: Path) -> None:
-    """A generation's figure is the device's peak over what was allocated
-    before it: a load, a release or another generation on the device in the
-    meantime is in it. Such a figure is not kept and not counted, and the
-    estimate says the model has none yet; one measured alone is kept."""
+def test_a_generation_measured_beside_a_load_gives_its_own_figure(tmp_path: Path) -> None:
+    """A generation's figure is its own process's peak: a load of another
+    model beside it is in another process, and the figure is kept at once."""
     gate = _Gate(tmp_path)
     with _host("overlap", memory_mb=2000) as host:
         host.request(_load("a", **gate.at("generate")), timeout=30)
@@ -769,15 +758,11 @@ def test_a_generation_measured_beside_a_load_gives_no_figure(tmp_path: Path) -> 
         assert gate.reached("load")
         gate.open("generate")
         reply = host.wait(generating, 30)
-        assert reply["overlapped"] is True and "peakMb" not in reply
+        assert "overlapped" not in reply
         gate.open("load")
         host.wait(loading, 30)
         for rid in (generating, loading):
             host.forget(rid)
-        [a] = host.request({"op": "estimate", "models": [_load("a")]}, timeout=30)["models"]
-        assert (a["callMb"], a.get("overlapped")) == (None, True)
-        # Alone on the device: its figure.
-        assert "overlapped" not in host.request(_generate(tmp_path, "a", "a2"), timeout=30)
         [a] = host.request({"op": "estimate", "models": [_load("a")]}, timeout=30)["models"]
     assert (a["callMb"], a.get("overlapped")) == (100, None)
 
@@ -1055,8 +1040,7 @@ def test_firings_that_reach_a_host_while_its_estimate_is_asked_wait_for_it(
 
 def _alone_after(host: ModelHost, tmp_path: Path) -> dict[str, Any]:
     """A generation of a model alone on the host once every use before it
-    has ended: it is overlapped only if a count of the device was left
-    raised by one of them."""
+    has ended, and the figure the host keeps of it."""
     host.request(_load("z", weights_mb=100, call_mb=50), timeout=30)
     reply = host.request(_generate(tmp_path, "z", "z1"), timeout=30)
     [z] = host.request({"op": "estimate", "models": [_load("z")]}, timeout=30)["models"]
@@ -1073,13 +1057,13 @@ def _alone_after(host: ModelHost, tmp_path: Path) -> dict[str, Any]:
         "two-releases-of-one-model",
     ],
 )
-def test_every_use_of_the_device_ends_its_own_count(tmp_path: Path, path: str) -> None:
-    """Each use of the device (a load, a release, a generation) ends its
-    count on every path it ends by, so that a generation alone afterwards
-    gives its figure. Two releases of one model at once (it was loaded
-    again while its first release ran) end each their own: counted by the
-    model's key, the second left the count raised for the host's life, and
-    every later generation was said overlapped."""
+def test_every_use_of_the_device_leaves_a_later_generation_its_figure(
+    tmp_path: Path, path: str
+) -> None:
+    """Whatever path a load, a release or a generation ended by, a
+    generation afterwards gives its figure and the host keeps it. Two
+    releases of one model at once (it was loaded again while its first
+    release ran) each end their own."""
     gate = _Gate(tmp_path)
     with _host(f"count-{path}", memory_mb=10000) as host:
         if path == "failed-generation":
@@ -1116,7 +1100,6 @@ def test_every_use_of_the_device_ends_its_own_count(tmp_path: Path, path: str) -
             assert host.wait(first, 30)["releasedAfter"]["name"] == "k"
             assert host.wait(second, 30)["releasedAfter"]["name"] == "k"
         alone = _alone_after(host, tmp_path)
-    assert not alone.get("overlapped"), alone
     assert alone["kept"] == 50, alone
 
 

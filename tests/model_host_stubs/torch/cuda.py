@@ -80,13 +80,34 @@ def _in_blocks(size: int) -> int:
 
 
 class _Memory:
-    """``mb`` MiB allocated on the device while this object lives."""
+    """``mb`` MiB allocated on the device while this object lives. With
+    ``WFPY_STUB_FULL_DEVICE=1``, an allocation that needs more than the card
+    has free fails as PyTorch's allocator fails it: once it has given its
+    own process's cache back and tried again; another process's cache is
+    not its to take."""
 
     def __init__(self, mb: float) -> None:
-        self.size = int(mb * stub.MIB)
+        # Nothing to give back if the allocation fails (``__del__`` runs).
+        self.size = 0
+        size = int(mb * stub.MIB)
         with _GUARD:
-            _STATE["allocated"] += self.size
-            _STATE["reserved"] = max(_STATE["reserved"], _in_blocks(_STATE["allocated"]))
+            allocated = _STATE["allocated"] + size
+            reserved = max(_STATE["reserved"], _in_blocks(allocated))
+            if stub.setting("FULL_DEVICE") == "1" and reserved > _STATE["reserved"]:
+                room = (
+                    int(stub.number("FREE_MB", 30000) * stub.MIB)
+                    - max(_STATE["context"], 0)
+                    - _others()
+                )
+                if reserved > room:
+                    reserved = _in_blocks(allocated)
+                if reserved > room:
+                    raise torch.OutOfMemoryError(
+                        f"CUDA out of memory. Tried to allocate {size / stub.MIB:.2f} MiB"
+                    )
+            self.size = size
+            _STATE["allocated"] = allocated
+            _STATE["reserved"] = reserved
             _STATE["peak"] = max(_STATE["peak"], _STATE["allocated"])
             _STATE["peak_reserved"] = max(_STATE["peak_reserved"], _STATE["reserved"])
         _touch()
