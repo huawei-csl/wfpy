@@ -1693,6 +1693,8 @@ def invoke_generation(
                 publish({"type": f"agent.generation.{event['event']}", **fields})
 
         def on_loaded(loaded: dict[str, Any]) -> None:
+            for out in loaded.get("leftOut") or []:
+                print(f"[wfpy][agent] {instance}: {_left_out(out, name)}")
             for ended in loaded.get("endedEmpty") or []:
                 print(f"[wfpy][agent] {instance}: {_ended_empty(ended, name)}")
             for made in loaded.get("madeRoom") or []:
@@ -2010,6 +2012,16 @@ def _made_room(made: dict[str, Any], name: str) -> str:
     return (
         f"released {made.get('name')} to make room for {name} ({figures}; idle "
         f"{made.get('idleS')} s){now}"
+    )
+
+
+def _left_out(out: dict[str, Any], name: str) -> str:
+    """A model process the room of a load read the device without, as the
+    run says it."""
+    return (
+        f"the process of {out.get('name')} (pid {out.get('pid')}) did not say what it holds "
+        f"of the device within {out.get('boundS')} s: the room for {name} was read without "
+        "it, which only makes the room smaller"
     )
 
 

@@ -612,9 +612,22 @@ and Claude Code a turn as well.
     CUDA context and what PyTorch kept in it; idle <S> s)".
   - The room counts each process's CUDA context (measured by NVML after a
     first operation on the device; 366 MB on a GV100), and has each process
-    give PyTorch's cache back before a load's room is read.
+    give PyTorch's cache back when a load first reads its room, when the
+    pool changes while it waits, and before it is let go. A load refused
+    for the contexts says their figures apart from the weights.
+  - The host watches a model's process while it works for it: a process
+    that dies while its load waits for room, or in its download, has its
+    load answered at once (nothing released for it, the download ended
+    with its partial files), and one that dies just after its load never
+    enters the pool. No call from the host to a process waits without a
+    bound: a release, an estimate or a look at a model's LoRAs that gets no
+    answer within its bound (`WORKER_RELEASE_S` 10 s, `WORKER_ESTIMATE_S` 60
+    s, `WORKER_LOOK_S` 10 s) kills the process, as one that died, naming the
+    bound; a process that does not say what it holds of the device within
+    5 s is left out of the room's reading, once, and the load's reply
+    (`leftOut`) and the run say so.
   - New fields: in a load's reply `pid`, `startMs`, `contextMb`,
-    `contextFrom` and `endedEmpty`; in a release's reply `memoryNow` ("PyTorch
+    `contextFrom`, `endedEmpty` and `leftOut`; in a release's reply `memoryNow` ("PyTorch
     in the model's process holds <N> MB of <device> now", which a
     `releasedAfter` and a `madeRoom` say too); in an estimate's reply
     `contextMb`; in `overBudget`, `othersMb`; in `hello`, `cancelGraceS`. The

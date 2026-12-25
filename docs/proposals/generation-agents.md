@@ -898,8 +898,10 @@ library is imported, as the host does.
   It is one more kind of holder in `make_room`, served in the same order as
   the loads that wait for room (first come, first served), so the ping-pong
   of two models that do not fit together stays away.
-- The host's end ends every worker: their stdin closed, then each killed
-  past the time left of `WORKER_END_S`.
+- The host's end ends every worker: their stdin closed, so that a worker
+  that holds a model releases it, then each killed past the time left of
+  `WORKER_END_AT_EXIT_S` (8 s, within the ten seconds wfpy gives a closing
+  host). A host whose parent or wfpy is gone kills them at once.
 - The host kills a worker where nothing else stops it: a load cancelled
   inside the library's build, which offers no point at which to stop (after
   `LOAD_CANCEL_KILL_S`, 1 s, or half of `cancel_grace_s` when shorter); a
@@ -914,6 +916,63 @@ library is imported, as the host does.
   and a generation that waited for the model is answered `released`, so
   that wfpy loads it again and sends it again. The host and its other
   models go on.
+- The host watches a worker's death while it works for it. A load's room
+  and its download are what a worker asks of the host (`ask`), and the host
+  answers on the thread that reads the worker's replies: the worker's end
+  would be read only once the answer was written. So the wait for room
+  looks at the asker at each of its looks, and before it ends or releases
+  anything for it, and the download's poll looks at it too: a worker that
+  dies there has its load answered at once with its death, nothing is
+  released for it once the room comes, and its download is ended by the
+  download's own end, its partial files removed. Without it, a load whose
+  process died while it waited for room was answered only when room came,
+  and an idle model was released for it; a worker killed in its download
+  had the download run to its end (in the review, the reply came 44.9 s
+  after the kill).
+- No model enters the pool for a worker that has ended: a worker that dies
+  between its load's reply and the pool's entry has its load answered with
+  its death (the entry is made under the host's guard only while the
+  worker's end is not seen, and the end is seen before the end's own look
+  at the pool takes the guard). Without it, the pool kept a dead model for
+  the host's life, every later generation of it failed, and a load of it
+  answered at once.
+- No call from the host to a worker waits without a bound. A request's own
+  calls (a load, a generation, a pull, a LoRA's fetch, a load's start) are
+  bounded by wfpy's limits through the request's cancel, past which the
+  worker is killed (`kill_after_cancel`). The host's own calls have bounds
+  of their own, past which the worker is killed as one that died, the
+  message naming the bound:
+
+  | call | bound | why that long |
+  | --- | --- | --- |
+  | `release` | `WORKER_RELEASE_S`, 10 s | a pipeline's references dropped, a collection and PyTorch's cache given back; the time a worker ended for room gets to release its model and exit (`WORKER_END_S`) |
+  | `lorasMissing` | `WORKER_LOOK_S`, 10 s | a few calls to the file system |
+  | `estimate` | `WORKER_ESTIMATE_S`, 60 s | a model's index and the headers of its weights, nothing loaded |
+  | an estimate's `setup` | `WORKER_START_S`, 300 s | an interpreter that imports PyTorch and diffusers: 4.6 to 5.1 s warm on the GV100, many times that from a cold disk |
+  | an estimate's `device` with `create` | `WORKER_CONTEXT_S`, 60 s | a CUDA context made |
+
+  A release past its bound frees its model's memory by the kill, and its
+  `memoryNow` says so: "its process (pid N) did not answer its release
+  within 10 s (WORKER_RELEASE_S), and was killed: what it held is free".
+- A reading of the device (`device`) has a bound too, `_DEVICE_READ_S`, 5
+  s, past which the worker is left as it is: a worker answers it on a
+  thread of its own with a few calls into PyTorch, and one deep in a
+  library's call that holds Python's lock can be slow to answer. A worker
+  left out is not counted, neither what it holds as room nor its memory as
+  free, which can only make the room smaller; it is not asked again until
+  it has sent something, so a stopped worker costs a load one bound, once.
+  The load's reply names it (`leftOut`: `name`, `pid`, `boundS`), and the
+  run says it in one line:
+
+  ```
+  [wfpy][agent] paint: the process of image-flow (pid 4242) did not say what
+  it holds of the device within 5.0 s: the room for image-base was read
+  without it, which only makes the room smaller
+  ```
+
+  Without it, a stopped idle worker cost a load of another model 20 s in the
+  review (two readings of 10 s), all counted as that load's `loadMs`, with
+  nothing said.
 
 **The room counts each process's CUDA context.** On CUDA each worker holds a
 context of its own beside its model's weights. A worker makes it after its
@@ -932,11 +991,17 @@ what PyTorch in each worker holds, plus each worker's context, less
 `headroom_mb`. What PyTorch holds includes its cache, which a generation
 leaves (SDXL's process held 12,842 MB after a generation at 1024 by 1024,
 6,616 of them weights, its generation's figure 3,243): in one process a
-load could use that cache, but another process cannot. Before it reads the
-room for a load, the host therefore has each worker give its cache back
-(`device` with `trim`), so that what it counts as room is room. A
-generation running in that worker meanwhile loses nothing it holds, only
-the blocks it had freed.
+load could use that cache, but another process cannot. The host therefore
+has each worker give its cache back (`device` with `trim`) when it first
+reads the room for a load, when the pool changes while the load waits (a
+model loaded, released or done with, a worker ended), and in a last
+reading before it lets a load go on a reading made without it, so that what
+it counts as room is room when the load allocates. A generation running in
+that worker meanwhile loses nothing it holds, only the blocks it had freed.
+The readings of a wait, five a second, give nothing back: when every
+reading did, a 40-step generation of a model a load waited behind gave its
+cache back 21 times, and a real SDXL generation ran 7 % slower (both
+measured in the review).
 
 **The estimate.** The run's `estimate` reads each model's files in its
 model's worker, two workers starting at once at most (`ESTIMATE_AT_ONCE`),
@@ -962,7 +1027,7 @@ reads a `cancel` while a generation runs.
 | `{"op": "release"}` | drops the model, gives PyTorch's cache back, and stays | `memoryNow`, `figures` |
 | `{"op": "estimate", "request": <load request>}` | reads the model's files, without loading | the model's figures |
 | `{"op": "pull", "request": ...}`, `{"op": "lorasMissing", ...}`, `{"op": "fetchLoras", ...}` | a pull's check, and a LoRA's files, through the host's downloads | as the host's |
-| `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (before every load's room) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device` |
+| `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device` |
 | `{"op": "cancel", "target": ...}` | marks request `target` | none |
 | `{"op": "answer", "target": ..., ...}` | the host's answer to an `ask` | none |
 
@@ -1045,7 +1110,7 @@ that wfpy does not see (see Each model in a process of its own).
 | request (wfpy to host) | what the host does | reply |
 | --- | --- | --- |
 | `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ..., "threads": ..., "memoryMb": ..., "headroomMb": ..., "cancelGraceS": ...}` | checks the protocol version and records the device, the number of slots, PyTorch's CPU threads, the memory budget (see The pool in the host) and wfpy's grace after a cancel, half of which a model's process that does not stop at a cancel is given before the host kills it (see Each model in a process of its own) | `python`, `pid`, `protocol`, `executable` |
-| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}, "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}], "residency": "auto"\|"firing"\|"run", "firing": ...}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` when its load starts, or when it joins another request's load of the key that has started, and `waiting` for `room` (`holders` `same-model-load`) while that other load waits for room, so that wfpy's `load_timeout_s` counts a load's own time only; makes room by releasing idle models as its `residency` allows, or waits for room (`waiting`, `for` `room`, then `loading` again), or refuses with `no-memory` (see Residency); keeps the model for the generation of the same `firing`, 30 s at most; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes`; `madeRoom` (for each model released for it: `name`, `weightsMb`, `callMb`, `idleS`, `residency`, `memoryNow`, what PyTorch in that model's process, which stays, holds once it is released), `endedEmpty` (for each empty model process ended for its room: `name`, `heldMb`, `idleS`, `pid`), `roomWaitMs`, and `reload` (`why`, `agoS`) for a model loaded again; for a load that loaded, `pid` (the model's process) and `startMs` when that process was started for it; from the diffusers engine on CUDA, `contextMb` and `contextFrom` (`nvml`, `setting` or `assumed`): the CUDA context of the model's process |
+| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}, "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}], "residency": "auto"\|"firing"\|"run", "firing": ...}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` when its load starts, or when it joins another request's load of the key that has started, and `waiting` for `room` (`holders` `same-model-load`) while that other load waits for room, so that wfpy's `load_timeout_s` counts a load's own time only; makes room by releasing idle models as its `residency` allows, or waits for room (`waiting`, `for` `room`, then `loading` again), or refuses with `no-memory` (see Residency); keeps the model for the generation of the same `firing`, 30 s at most; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded; the load's own time, a release made for its room in it, as before a process a model: not its wait for room, an empty process's end for it included, not its process's start, and not the reading of the other processes for its room), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes`; `madeRoom` (for each model released for it: `name`, `weightsMb`, `callMb`, `idleS`, `residency`, `memoryNow`, what PyTorch in that model's process, which stays, holds once it is released), `endedEmpty` (for each empty model process ended for its room: `name`, `heldMb`, `idleS`, `pid`), `leftOut` (for each model process left out of the reading of the device for its room, having not answered within its bound: `name`, `pid`, `boundS`), `roomWaitMs` (its wait for room, an empty process's end for it included), and `reload` (`why`, `agoS`) for a model loaded again; for a load that loaded, `pid` (the model's process) and `startMs` when that process was started for it; from the diffusers engine on CUDA, `contextMb` and `contextFrom` (`nvml`, `setting` or `assumed`): the CUDA context of the model's process |
 | `{"op": "estimate", "models": [<load request>...]}` | loads nothing: for each model, its weights as the load's check estimates them (from its files, without a download), its largest generation and its load's time if it has run in this host, and whether the set fits the room (see Residency) | `models` (`key`, `name`, `offload`, `residency`, `loaded`, `weightsMb`, `callMb`, `loadMs`, and `why` where the weights are not known), `contextMb` (on CUDA, the context each model's process holds, counted in `needMb`), `capacityMb` (the room, less the weights of the host's models that the request does not name: another run's), `capacity` (the room in words), `needMb`, `fits` (`null` when not known), `device` (`null` for an engine that reads none, as the fake one), `maxConcurrent` |
 | `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}], "firing": ...}` | waits for the model's lock and a slot on the device, and, without its `firing`'s token, behind a load that waits for its model's room; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can; a video with one call for each output, the step events counted across them, and a cancel taken at the end of a step or between two outputs); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames, and for a video `fps`, `seed`, `framesMade` (the frames the pipeline made; `frames` is the file's, a GIF's read back), `fileFps` (a GIF's rate when its frame time does not give `fps`), `fpsFrom` (`agent`, `call`, `family` or `wfpy`) and `ms` (the port's own call and write)), for a video `vaeTiling` (whether its VAE tiled), `framesAsked` when the frames made are not `options.frames`, and `framesRule` where a rule holds for every count, and `notes`, `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it, in the model's own process, for a model without an offload; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `othersMb` (what the host's other model processes held, counted against `memory_mb`), `freeMb` for the headroom, `device`, `message`); `releasedAfter` (`name`, `weightsMb`, `idleS`, `residency`, and `callMb` and `memoryNow` where the engine gives them) for a model released after its firing (`residency = "firing"`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
@@ -1183,8 +1248,12 @@ wait_timeout_s = 60 s of host 'default', set in
   `wait_timeout_s` in the host's table (3600 by default); past it the request
   is cancelled and the firing raises.
 - **The load,** from the host's `loading` event, a download it makes
-  included. It is limited by `load_timeout_s` in the host's table (900 by
-  default), and the message at the limit names the file that set it. The
+  included, and, where the model has no process (its first load in the
+  host, or its first after its process ended or was ended for room), the
+  start of that process: an interpreter that imports the engine's
+  libraries, said apart as `startMs` (4.6 to 5.1 s on the GV100, many
+  times that from a cold disk). It is limited by `load_timeout_s` in the
+  host's table (900 by default), and the message at the limit names the file that set it. The
   library's load cannot be cancelled, because `from_pretrained` offers no
   hook, so the host kills the model's process of a load that runs past its
   limit, and keeps its other models: the message ends "the model's process
@@ -1334,7 +1403,14 @@ and of the one asked for, with the largest generation of a loaded model (the
 model loaded again counts its own, kept from before its release), are within
 the room:
 
-- with `memory_mb` in the host's table: that figure, on any device;
+- with `memory_mb` in the host's table: that figure, on any device; on
+  CUDA the need counts each model process's CUDA context beside its
+  model's weights, the new process's own included, and what an empty
+  process holds, as without it, and a refusal names those figures apart
+  from the weights, so that they add up to it ("needs about 502 MB of
+  weights and 400 MB for its process's CUDA context, and 598 MB are left of
+  memory_mb = 1,500 once the 502 MB of weights loaded and the 400 MB of the
+  CUDA contexts of the models' processes are counted");
 - without it, on CUDA: the device's free memory (`torch.cuda.mem_get_info`)
   and all the memory PyTorch in the host's model processes holds
   (`torch.cuda.memory_reserved` in each: the loaded models' weights, a load
@@ -3894,6 +3970,9 @@ untiled, with `offload = "model"`, a frame count it changes, a cancel, and
 | A model is released whole, and only between firings: no part of an idle model (a text encoder, the VAE) moves to the CPU's memory to make room, and a model with an offload counts no weights and no generation, and is never released for room, which its release would not make. The estimate counts no generation of a model that has not run in this host, nor one measured beside other work on the device, and on the CPU and MPS no generation at all | moving an idle model's parts to the CPU's memory before a release; a figure of each model's generation kept from an earlier run or given in its table |
 | The memory budget is checked when a model loads: a generation is never refused for memory, and with `memory_mb`, the generation of a model being loaded is counted as the largest known, so its first, or one larger than its earlier ones, can take the host past its budget, which is said once the generation has run (`overBudget`, and a line of the run), and the host then gives PyTorch's cache back. The load's figures are PyTorch's allocated memory, a generation's its reserved memory (nvidia-smi shows each model process's CUDA context on top, 366 to 612 MiB on the GV100, and, for the load's, the cache); without `memory_mb` the free memory is read after the generation's peak | the peak each model reached at each shape (size, count, options) kept by the host, and a refusal before a generation of a shape it has seen that would not fit; a figure of each model's generation kept from an earlier run or given in its table |
 | A generation whose model is released under it more than two times (each by another generation's error) fails | nothing: a model that fails each time is not worth a third load for one generation |
+| The run's estimate starts a process for each model of the run it reads, whether the run reaches that model or not, and one that has made no CUDA context holds nothing of the device and is never ended for room: about 700 MiB of RAM each until the host ends. On a Mac that RAM is the memory the models use | an estimate that reads the files in one process, or ends the processes the run has not reached |
+| A LoRA's room is decided outside the queue of the loads that wait for room: it is asked inside a generation, waits for nothing, and is refused when it does not fit at once | a LoRA's room served in the queue, the generation waiting for it under its own bound |
+| The NVML reading of a process's CUDA context (`nvmlDeviceGetComputeRunningProcesses_v3`, by ctypes) and the words of CUDA's out-of-memory error the engine reads are held by no drift check: the stand-ins answer neither, and a driver that changes them falls back to the assumed context, or to the error's own words | a check of the real driver's answers beside the drift check |
 | A partial file can be left by a download blocked in the kernel for more than `STOPPED_WAIT_S` (a slow or network file system), which opens a file after the host has read its files; on macOS, by the window of the next row; and on a system that is neither Linux nor macOS, by every download killed, since no process's open files are read there | removing the partial files by their name from the hub's folder, which needs the hub's naming kept in step |
 | On macOS, a host killed outright between its stop of a download and its kill leaves the download stopped. The window is the host's wait for the stop to take hold and its read of the download's files: about 1 ms for a download that sleeps (median 1.08 ms, largest 1.41 ms over 40 stops, measured in review on the emulation of macOS on Linux), and up to `STOPPED_WAIT_S` (0.5 s) more for a download in the kernel, which a stop takes hold of only as it leaves the kernel: at the end of a file, the emulation measured 0.21 s and 0.50 s (whether macOS's stop waits so is not probed). It is reached only when something outside wfpy kills the host: alone, or after wfpy, since a host whose wfpy is gone ends its downloads (in the emulation, at the end of a file, a kill of wfpy and then of the host 0.1 s later left the download stopped 5 times of 5; the two kills back to back, 0 times of 5). wfpy's own kills end the host's whole group, and its end of the group stops, reads and removes as the host does, while wfpy lives. What is left: the stopped download and its memory (the Xet downloader holds the file in memory), until the user logs out, and its partial file only if the stop came while a file was still being written; at the end of a file, where the window is widest, the partial file has already been renamed whole (three reproductions in review held none); a later pull is not blocked, since the hub gives each download a partial file of its own | the download in a process group of its own inside the host's session, which the kernel sends SIGHUP and SIGCONT when the host, the session's leader, dies, so that it runs its watch and ends; not done here, since it changes which group wfpy ends when it ends a host |
 | Where the home folder is itself the checkout and the project has no `.wfpy`, the user's connectors file is a file of the project, and its `download = true` counts | nothing wfpy can see: such a project is trusted as the user |

@@ -145,8 +145,14 @@ VIDEO_EXTS = (".mp4", ".gif")
 _BLOCK_CAP_S = 600.0
 #: How often a request waiting for a model or a device looks at its cancel.
 _POLL_S = 0.2
-#: How long the host waits for a worker to say what it holds of the device.
-_DEVICE_READ_S = 10.0
+#: How long the host waits for a worker to say what it holds of the device
+#: (``device``). A worker answers on a thread of its own, with a few calls
+#: into PyTorch, while its other request runs; one deep in a library's call
+#: that holds Python's lock can be slow to. One that does not answer within
+#: this is left out of the room's reading, which can only make the room
+#: smaller, and is not asked again until it has sent something
+#: (``_Worker.unanswered``): a stopped worker costs a load this once.
+_DEVICE_READ_S = 5.0
 #: How often the host looks at its parent process and at wfpy's: a host whose
 #: wfpy is gone ends within this time, even when stdin does not end.
 PARENT_POLL_S = 1.0
@@ -224,6 +230,28 @@ WORKER_END_AT_EXIT_S = 8.0
 #: load in the library has no point at which to stop, and its process holds
 #: nothing of another model.
 LOAD_CANCEL_KILL_S = 1.0
+#: The bounds of what the host asks of a worker under no request's cancel
+#: (a request's own calls are bounded by wfpy's limits, through the cancel
+#: and ``kill_after_cancel``). A worker that does not answer within one is
+#: killed, as one that died, and the message names the bound. A release
+#: (``release``): a pipeline's references dropped, a collection, PyTorch's
+#: cache given back; what a worker does at its end too, which the host
+#: gives ``WORKER_END_S``.
+WORKER_RELEASE_S = 10.0
+#: A look at a loaded model's LoRA files in the cache (``lorasMissing``): a
+#: few calls to the file system.
+WORKER_LOOK_S = 10.0
+#: An estimate's reading of a model's files (``estimate``): its index and the
+#: headers of its weights, nothing loaded.
+WORKER_ESTIMATE_S = 60.0
+#: The start of a worker that no request's cancel bounds (an estimate's): an
+#: interpreter that imports PyTorch and diffusers, some seconds from a warm
+#: disk and many more from a cold one.
+WORKER_START_S = 300.0
+#: The CUDA context an estimate's first worker makes to read the device.
+WORKER_CONTEXT_S = 60.0
+#: wfpy's ``cancel_grace_s`` when a hello gives none: wfpy's default.
+CANCEL_GRACE_ASSUMED_S = 30.0
 #: The variable that gives a worker's CUDA context, in MB, where NVML cannot
 #: say what the process holds of the device (a container with a pid
 #: namespace of its own, a machine without NVML).
@@ -386,6 +414,11 @@ class Job:
         self.pid: int | None = None
         #: The time its process took to start, which is not the load's own.
         self.start_s = 0.0
+        #: The time its room took to read the device from the host's other
+        #: workers, which is not the load's own either, and the workers that
+        #: did not answer within ``_DEVICE_READ_S``, by pid.
+        self.read_s = 0.0
+        self.left_out: dict[int, dict[str, Any]] = {}
 
     def send(self, event: str, **fields: Any) -> None:
         self.host.send({"id": self.cancel.id, "event": event, **fields})
@@ -3719,10 +3752,13 @@ def _lora_fact(lora: dict[str, Any]) -> dict[str, Any]:
     return fact
 
 
-def _run_download(request: dict[str, Any], job: Job, cache: str) -> None:
+def _run_download(
+    request: dict[str, Any], job: Job, cache: str, asker: _Worker | None = None
+) -> None:
     """Download a model or a LoRA into the Hugging Face cache ``cache`` (the
     one the asking worker's hub reads), in a process of the host's own that
-    a cancel ends at once. The Hugging Face hub writes each file under a
+    a cancel, or the death of the worker that asked (``asker``), ends at
+    once. The Hugging Face hub writes each file under a
     temporary name and renames it once whole, so a download ended at any
     point leaves whole files and pieces, never a file that reads as whole:
     the cache check (``_cached``) then finds the model incomplete."""
@@ -3761,6 +3797,8 @@ def _run_download(request: dict[str, Any], job: Job, cache: str) -> None:
     )
     if job.cancel.cancelled.is_set():
         raise Cancelled()
+    if asker is not None and asker.ended:
+        raise asker._gone("download")
     started = time.monotonic()
     # The hub's progress bars would fill the host's stderr with carriage
     # returns: the events say how far the download is instead.
@@ -3785,6 +3823,10 @@ def _run_download(request: dict[str, Any], job: Job, cache: str) -> None:
         while proc.poll() is None:
             if job.cancel.cancelled.wait(_POLL_S):
                 raise Cancelled()
+            if asker is not None and asker.ended:
+                # Its worker is gone: the download is ended, its partial files
+                # removed (``download.end``), and the load answered.
+                raise asker._gone("download")
             if time.monotonic() >= next_report:
                 job.send(
                     "downloading",
@@ -4558,6 +4600,15 @@ def _crash_the_host(status: int) -> None:
 # The host's side of the workers ---------------------------------------------
 
 
+class _PastBound(HostError):
+    """A worker killed because a call of the host's got no answer within its
+    bound (``_Worker._past``): ``said`` says so."""
+
+    def __init__(self, code: str, message: str, *, said: str) -> None:
+        super().__init__(code, message)
+        self.said = said
+
+
 class _Spawner:
     """Starts every worker of the host, on one thread that lives as long as
     the host: on Linux a worker asks to be killed when the thread that
@@ -4657,6 +4708,10 @@ class _Worker:
         self.claims = 0
         self.releases = 0
         self.idle_since = time.monotonic()
+        #: A call with a bound that left it in place got no answer, and the
+        #: worker has sent nothing since: a reading of the device leaves it
+        #: out at once (``Host._device_figures``).
+        self.unanswered = False
         self._guard = threading.Lock()
         self._write_lock = threading.Lock()
         self._calls: dict[int, queue.Queue[dict[str, Any]]] = {}
@@ -4685,8 +4740,17 @@ class _Worker:
             _WORKERS.add(self)
         threading.Thread(target=self._read, name=f"worker-{self.pid}", daemon=True).start()
         try:
+            # A load's start is bounded by the load's cancel; an estimate's
+            # by a bound of its own.
             self.call(
-                "setup", host.worker_settings(), what="start", cancel=cancel, kill_after=0.0
+                "setup",
+                host.worker_settings(),
+                what="start",
+                cancel=cancel,
+                kill_after=0.0,
+                timeout=WORKER_START_S if cancel is None else None,
+                bound="WORKER_START_S",
+                end_past=True,
             )
         except BaseException:
             self.ending = True
@@ -4704,6 +4768,7 @@ class _Worker:
             except ValueError:
                 sys.stderr.write(f"model host: worker {self.pid} wrote a line that is not JSON\n")
                 continue
+            self.unanswered = False
             with self._guard:
                 answers = self._calls.get(message.get("id"))
             if answers is not None:
@@ -4739,11 +4804,15 @@ class _Worker:
         cancel: Request | None = None,
         kill_after: float | None = None,
         timeout: float | None = None,
+        bound: str = "",
+        end_past: bool = False,
         what: str = "",
     ) -> dict[str, Any]:
         """Send request ``op`` and wait for its reply, its events to
         ``on_event`` and its asks answered by ``on_ask``. A cancel is passed
-        on; past ``kill_after`` the worker is killed (``_WorkerKilled``)."""
+        on; past ``kill_after`` the worker is killed (``_WorkerKilled``).
+        Past ``timeout`` (the constant ``bound``) the worker is killed as one
+        that died (``end_past``), or left as it is and marked ``unanswered``."""
         with self._guard:
             if self.ended:
                 raise self._gone(what or op)
@@ -4771,9 +4840,8 @@ class _Worker:
                     message = answers.get(timeout=_POLL_S)
                 except queue.Empty:
                     if deadline is not None and time.monotonic() > deadline:
-                        raise HostError(
-                            "failed", f"model '{self.label}': its process did not answer"
-                        ) from None
+                        assert timeout is not None
+                        raise self._past(what or op, timeout, bound, end_past) from None
                     continue
                 if "_ended" in message:
                     if killed:
@@ -4812,6 +4880,22 @@ class _Worker:
         finally:
             with self._guard:
                 self._calls.pop(wid, None)
+
+    def _past(self, what: str, timeout: float, bound: str, end: bool) -> HostError:
+        """A call that got no answer within its bound: the worker killed, as
+        one that died (``end``), or left as it is, marked ``unanswered``."""
+        within = f"within {timeout:g} s" + (f" ({bound})" if bound else "")
+        said = f"its process (pid {self.pid}) did not answer its {what} {within}"
+        if not end:
+            self.unanswered = True
+            return HostError("failed", f"model '{self.label}': {said}")
+        self.why = self.why or f"after {said}"
+        self.ending = True
+        self.kill()
+        self.wait(WORKER_END_S)
+        sys.stderr.write(f"model host: model '{self.label}': {said}, and was killed\n")
+        sys.stderr.flush()
+        return _PastBound("failed", f"model '{self.label}': {said}, and was killed", said=said)
 
     def _gone(self, what: str) -> HostError:
         return HostError(
@@ -4925,6 +5009,10 @@ class WorkerEngine(Engine):
             # host killed for a cancel left none (``_Worker.call``).
             host.unclaim(worker)
         job.pid = worker.pid
+        if self.name == "fake":
+            # The fake engine's gate ``pool``, in the host, between the load's
+            # reply and its entry into the pool (``Host.load``).
+            _gate(dict(request.get("settings") or {}), "pool", None)
         return _WorkerModel(worker, label, reply)
 
     def describe(self, model: Any) -> dict[str, Any]:
@@ -4978,7 +5066,16 @@ class WorkerEngine(Engine):
         device said in the reply (``memoryNow``) and counted as its hold."""
         worker: _Worker = model.worker
         try:
-            reply = worker.call("release", what="release")
+            reply = worker.call(
+                "release",
+                what="release",
+                timeout=WORKER_RELEASE_S,
+                bound="WORKER_RELEASE_S",
+                end_past=True,
+            )
+        except _PastBound as exc:
+            model.memory_now = f"{exc.said}, and was killed: what it held is free"
+            return
         except (HostError, Cancelled):
             return  # its process ended: all it held is free
         model.memory_now = str(reply.get("memoryNow") or "")
@@ -4997,7 +5094,14 @@ class WorkerEngine(Engine):
         worker: _Worker | None = None
         try:
             worker = host.worker_for(key, self.name, label, None)
-            reply = worker.call("estimate", {"request": request}, what="estimate")
+            reply = worker.call(
+                "estimate",
+                {"request": request},
+                what="estimate",
+                timeout=WORKER_ESTIMATE_S,
+                bound="WORKER_ESTIMATE_S",
+                end_past=True,
+            )
             host.estimate_device(worker)
         except HostError as exc:
             return {"weightsMb": None, "why": exc.message}
@@ -5029,7 +5133,14 @@ class WorkerEngine(Engine):
         worker = host.model_worker(str(request.get("key") or ""))
         if worker is None:
             return True
-        reply = worker.call("lorasMissing", {"request": request}, what="look at its LoRAs")
+        reply = worker.call(
+            "lorasMissing",
+            {"request": request},
+            what="look at its LoRAs",
+            timeout=WORKER_LOOK_S,
+            bound="WORKER_LOOK_S",
+            end_past=True,
+        )
         return bool(reply.get("missing"))
 
     def fetch_loras(self, request: dict[str, Any], job: Job) -> None:
@@ -5043,8 +5154,15 @@ class WorkerEngine(Engine):
             on_event=host.relay(job.cancel.id),
             on_ask=lambda ask: host.answer_ask(ask, job, worker, None),
             cancel=job.cancel,
+            # Its model is loaded: killed only past half of the grace.
+            kill_after=host.kill_after_cancel(),
             what="fetch of its LoRAs",
         )
+
+
+def _left_out(worker: _Worker) -> dict[str, Any]:
+    """A worker left out of a reading of the device, as a reply says it."""
+    return {"name": worker.label, "pid": worker.pid, "boundS": _DEVICE_READ_S}
 
 
 class _NeedContext(Exception):
@@ -5086,6 +5204,11 @@ class Host:
         #: release ends, a reload of the same model's beside them.
         self._releasing: dict[str, tuple[str, int]] = {}
         self._release_seq = 0
+        #: Of what ``_loading`` and ``_releasing`` count, what is not a
+        #: model's weights: a process's CUDA context, or all that an empty
+        #: process being ended holds (``_no_room`` names them apart).
+        self._loading_contexts: dict[str, int] = {}
+        self._releasing_beside: dict[str, int] = {}
         #: The loads that wait for room, first come first served.
         self._queue: list[_Waiter] = []
         self.reserved_s = float(os.environ.get("WFPY_MODEL_HOST_RESERVED_S") or RESERVED_S)
@@ -5269,9 +5392,8 @@ class Host:
         """How long a cancelled request may go on before its model's process
         is killed: half of wfpy's ``cancel_grace_s``, so that the host
         answers within it and is kept, and ``at_most``."""
-        if self.cancel_grace_s is None:
-            return at_most
-        half = self.cancel_grace_s / 2
+        grace = CANCEL_GRACE_ASSUMED_S if self.cancel_grace_s is None else self.cancel_grace_s
+        half = grace / 2
         return half if at_most is None else min(half, at_most)
 
     def answer_ask(
@@ -5285,7 +5407,11 @@ class Host:
             if kind == "download":
                 if job is None:
                     raise HostError("failed", "a download asked outside a load or a pull")
-                _run_download(dict(ask.get("request") or {}), job, str(ask.get("cache") or ""))
+                # Ended at once, with its partial files, if the worker that
+                # asked for it dies: no one would read what it downloads.
+                _run_download(
+                    dict(ask.get("request") or {}), job, str(ask.get("cache") or ""), worker
+                )
                 return {"ok": True}
             raise HostError("bad-request", f"no ask {kind!r}")
         except Cancelled:
@@ -5352,25 +5478,39 @@ class Host:
             workers.append(asker)
         return [w for w in workers if w.context_mb is not None and not w.ended]
 
-    def _device_figures(self, asker: _Worker | None) -> dict[str, Any] | None:
+    def _device_figures(
+        self, asker: _Worker | None, *, trim: bool = True
+    ) -> dict[str, Any] | None:
         """What the device has free and what the host's workers hold of it,
-        read from each worker that holds a context; None if none does. Each
-        gives PyTorch's cache back first (``trim``): a cache is free to its
-        own process only, and the room counts what a worker holds as room
-        that a load in another process can have."""
+        read from each worker that holds a context; None if none does. With
+        ``trim`` each gives PyTorch's cache back first: a cache is free to
+        its own process only, and the room counts what a worker holds as
+        room that a load in another process can have. A worker that does not
+        answer within ``_DEVICE_READ_S``, or has not answered since one such
+        reading, is left out (``leftOut``), which can only make the room
+        smaller: what it holds is not counted, and is not free."""
         holders = self._context_holders(asker)
         if not holders:
             return None
         free: int | None = None
         held = allocated = contexts = 0
+        left_out: list[dict[str, Any]] = []
         for worker in holders:
+            if worker.unanswered and worker is not asker:
+                left_out.append(_left_out(worker))
+                continue
             try:
                 figures = worker.call(
-                    "device", {"trim": True}, timeout=_DEVICE_READ_S, what="device's figures"
+                    "device",
+                    {"trim": trim},
+                    timeout=_DEVICE_READ_S,
+                    bound="_DEVICE_READ_S",
+                    what="device's figures",
                 )
             except (HostError, Cancelled):
-                # Gone meanwhile, its memory free again, or too busy to say:
-                # left out, which can only make the room smaller.
+                # Gone meanwhile, its memory free again, or too busy to say.
+                if worker.unanswered:
+                    left_out.append(_left_out(worker))
                 continue
             if figures.get("free") is None:
                 continue
@@ -5381,7 +5521,13 @@ class Host:
             worker.reserved_mb = int(figures.get("reserved") or 0) // _MIB
         if free is None:
             return None
-        return {"free": free, "held": held, "allocated": allocated, "contexts": contexts}
+        return {
+            "free": free,
+            "held": held,
+            "allocated": allocated,
+            "contexts": contexts,
+            "leftOut": left_out,
+        }
 
     # Writing ------------------------------------------------------------
 
@@ -5617,12 +5763,22 @@ class Host:
                     started = time.monotonic()
                     name = str(message.get("name") or message.get("model") or key)
                     model = None
+                    gone: HostError | None = None
                     try:
                         model = engine.load(message, job)
-                        # Its own time: not the time it waited for room, nor
-                        # its process's start (``startMs``).
+                        # Its own time: not the time it waited for room (an
+                        # empty process's end for it included), nor its
+                        # process's start (``startMs``), nor the reading of
+                        # the other processes for its room.
                         load_ms = int(
-                            (time.monotonic() - started - job.waited_s - job.start_s) * 1000
+                            (
+                                time.monotonic()
+                                - started
+                                - job.waited_s
+                                - job.start_s
+                                - job.read_s
+                            )
+                            * 1000
                         )
                     finally:
                         # One hold of the guard: its room, held from its check
@@ -5631,6 +5787,13 @@ class Host:
                         # twice or not at all.
                         with self._guard:
                             self._end_loading(key)
+                            if isinstance(model, _WorkerModel) and model.worker.ended:
+                                # Its process ended after its reply, and its
+                                # end (``_worker_ended``, which comes after
+                                # ``ended`` is set) found no entry to take
+                                # out: none is made for a dead process.
+                                gone = model.worker._gone("load")
+                                model = None
                             if model is not None:
                                 entry = Loaded(key, engine, model, load_ms, name, residency)
                                 known = self._figures.get(key) or {}
@@ -5647,6 +5810,8 @@ class Host:
                                 self._keep(entry, residency, token)
                                 self._note_figures(entry)
                             self._changed.notify_all()
+                    if gone is not None:
+                        raise gone
                 if loras:
                     # The LoRAs' files, after the model's: the model stays
                     # loaded when one of them is not there.
@@ -5671,6 +5836,10 @@ class Host:
             reply["startMs"] = int(job.start_s * 1000)
         if job.waited_s >= 0.001:
             reply["roomWaitMs"] = int(job.waited_s * 1000)
+        if job.left_out:
+            # Processes that did not say what they hold of the device in
+            # time: the room was read without them.
+            reply["leftOut"] = list(job.left_out.values())
         if was is not None:
             reply["reload"] = {"why": was[1], "agoS": int(time.monotonic() - was[2])}
         return reply
@@ -5705,6 +5874,7 @@ class Host:
     def _end_loading(self, key: str) -> None:
         """Under the guard: a load that had its room has ended."""
         self._loading.pop(key, None)
+        self._loading_contexts.pop(key, None)
 
     def _loaded_for(self, job: Job, key: str, residency: str, token: str) -> Loaded | None:
         """The model of ``key`` if it is loaded, kept for the firing of
@@ -5923,30 +6093,52 @@ class Host:
             key, name, residency = entry.key, entry.name, entry.residency
         waiter = _Waiter(key, name) if job is not None else None
         said = False
+        # The use the asker's room serves, should its process die meanwhile.
+        use = "load" if job is not None else "generation"
+        # PyTorch's caches are given back at the first reading of the room,
+        # when the pool changes (``_changed``), and before a load is let go
+        # on a reading made without it: not at each look of a wait, which
+        # would have a generating worker give its cache back five times a
+        # second.
+        trim = True
         try:
             if waiter is not None:
                 with self._guard:
                     self._queue.append(waiter)
             while True:
+                if asker is not None and asker.ended:
+                    # The process that asked is gone: nothing is released for
+                    # it, and its request is answered now.
+                    raise asker._gone(use)
                 victim: Loaded | None = None
                 ending: _Worker | None = None
                 ending_tag = ""
                 holders: list[dict[str, str]] = []
                 figures = None
+                trimmed = False
                 if (
                     self.memory_mb is None
                     and device.startswith("cuda")
                     and (waiter is None or (self._queue and self._queue[0] is waiter))
                 ):
                     # Read outside the guard: each worker that holds a
-                    # context says what it holds.
-                    figures = self._device_figures(asker)
+                    # context says what it holds. The time is not the load's
+                    # own (``Job.read_s``).
+                    read_began = time.monotonic()
+                    figures = self._device_figures(asker, trim=trim)
+                    trimmed, trim = trim, False
+                    if job is not None:
+                        job.read_s += time.monotonic() - read_began
+                        for out in (figures or {}).get("leftOut") or []:
+                            job.left_out[int(out["pid"])] = out
                     if figures is None and asker is not None and asker.context_mb is None:
                         # The models it released held the last context: the
                         # host now holds nothing of the device, and the
                         # load's process makes its own to read it.
                         raise _NeedContext()
                 with self._guard:
+                    if asker is not None and asker.ended:
+                        raise asker._gone(use)
                     self._expire()
                     first = waiter is None or self._queue[0] is waiter
                     if first:
@@ -5954,7 +6146,7 @@ class Host:
                         if capacity is None:
                             if job is not None:
                                 self._start_loading(
-                                    key, weights_mb + context_mb, 0, residency, name
+                                    key, weights_mb, 0, residency, name, context=context_mb
                                 )
                             return
                         known = self._figures.get(key) or {}
@@ -6019,14 +6211,25 @@ class Host:
                             else [(k, w, 0 if k == key else c) for k, w, c in kept]
                         )
                         alone = not self._takes_room_beside(held, key)
+                        # The new process's CUDA context, which a load needs.
+                        asked_context = (
+                            0 if owner is not None else context_mb + self._own_context(asker)
+                        )
                         if need <= capacity or (alone and self._need(own) <= capacity):
+                            if figures is not None and not trimmed:
+                                # It fits on a reading made with the caches
+                                # held: read again, given back, before the
+                                # load allocates.
+                                trim = True
+                                continue
                             if job is not None:
                                 self._start_loading(
                                     key,
-                                    weights_mb + context_mb + self._own_context(asker),
+                                    weights_mb,
                                     call,
                                     residency,
                                     name,
+                                    context=context_mb + self._own_context(asker),
                                 )
                             return
                         if rest > capacity or not (
@@ -6050,6 +6253,7 @@ class Host:
                                     device,
                                     what,
                                     advice,
+                                    asked_context,
                                 ),
                             )
                         if empties:
@@ -6069,9 +6273,13 @@ class Host:
                     else:
                         holders = [_holder(self._queue[0].name, "turn")]
                 if ending is not None:
+                    # The time an empty worker takes to end is the room's, as
+                    # a wait for room is: not the load's own.
+                    ending_began = time.monotonic()
                     ended = self._ended_empty(ending, ending_tag, name)
                     if job is not None:
                         job.ended.append(ended)
+                        job.waited_s += time.monotonic() - ending_began
                     continue
                 if victim is not None:
                     made = self._release_now(victim)
@@ -6083,7 +6291,10 @@ class Host:
                     said = True
                 began = time.monotonic()
                 with self._guard:
-                    self._changed.wait(_POLL_S)
+                    if self._changed.wait(_POLL_S):
+                        # The pool changed: the next reading gives the caches
+                        # back.
+                        trim = True
                 if job is not None:
                     job.waited_s += time.monotonic() - began
                     if job.cancel.cancelled.is_set():
@@ -6105,6 +6316,7 @@ class Host:
         self._release_seq += 1
         tag = f"ending:{self._release_seq}"
         self._releasing[tag] = (worker.key, worker.hold_mb())
+        self._releasing_beside[tag] = worker.hold_mb()
         return tag
 
     def _ended_empty(self, worker: _Worker, tag: str, name: str) -> dict[str, Any]:
@@ -6116,6 +6328,7 @@ class Host:
         finally:
             with self._guard:
                 self._releasing.pop(tag, None)
+                self._releasing_beside.pop(tag, None)
                 self._changed.notify_all()
         return {"name": worker.label, "heldMb": held, "idleS": idle, "pid": worker.pid}
 
@@ -6124,11 +6337,13 @@ class Host:
         return (asker.context_mb or 0) if asker is not None else 0
 
     def _start_loading(
-        self, key: str, weights_mb: int, call: int, residency: str, name: str
+        self, key: str, weights_mb: int, call: int, residency: str, name: str, *, context: int = 0
     ) -> None:
-        """Under the guard: a load has its room, and holds it from here to
-        its end (``_end_loading``)."""
-        self._loading[key] = (weights_mb, call, residency, name)
+        """Under the guard: a load has its room, its weights and its
+        process's CUDA context (``context``), and holds it from here to its
+        end (``_end_loading``)."""
+        self._loading[key] = (weights_mb + context, call, residency, name)
+        self._loading_contexts[key] = context
 
     def _figure_name(self, key: str) -> str:
         """Under the guard: a model's name, from what the host keeps of it."""
@@ -6149,14 +6364,37 @@ class Host:
         device: str,
         what: str,
         advice: str,
+        context: int = 0,
     ) -> str:
         """Under the guard: the message of a load the host cannot make room
-        for: the figures, what was released for it and what was not."""
+        for: the figures, what was released for it and what was not. Each
+        figure apart, so that they add up to the refusal: the weights of the
+        models loaded or loading, those of the models being released
+        (``_held`` names them by their tag), the CUDA contexts of their
+        processes, what processes with no model hold, and the new process's
+        own context (``context``)."""
         others = [item for item in held if item[0] != key]
-        # The weights of the models loaded or loading, and apart those of
-        # the models being released (``_held`` names them by their tag).
-        releasing = sum(w for k, w, _c in others if k in self._releasing)
-        weights = sum(w for _k, w, _c in others) - releasing
+        weights = releasing = contexts = empty = being_released = 0
+        for k, w, _c in others:
+            loaded_entry = self._loaded.get(k)
+            if k in self._releasing:
+                beside = self._releasing_beside.get(k, 0)
+                if k.startswith("ending:"):
+                    empty += w
+                else:
+                    being_released += 1
+                    releasing += w - beside
+                    contexts += beside
+            elif loaded_entry is not None:
+                beside = _context_of(loaded_entry)
+                weights += w - beside
+                contexts += beside
+            elif k in self._loading:
+                beside = self._loading_contexts.get(k, 0)
+                weights += w - beside
+                contexts += beside
+            else:
+                empty += w
         calls = need - sum(w for _k, w, _c in held)
         loaded = list(self._loaded.values())
         mc = self.max_concurrent
@@ -6176,20 +6414,28 @@ class Host:
                 if mc == 1
                 else f"the {mc} largest generations of loaded models (max_concurrent = {mc})"
             )
-        being = (
-            "a model" if sum(1 for k, _w, _c in others if k in self._releasing) == 1 else "models"
-        )
-        spare = max(capacity - weights - releasing - calls, 0)
+        being = "a model" if being_released == 1 else "models"
+        spare = max(capacity - weights - releasing - contexts - empty - calls, 0)
+        beside_said = []
+        if contexts:
+            beside_said.append(f"the {contexts:,} MB of the CUDA contexts of the models' processes")
+        if empty:
+            beside_said.append(f"the {empty:,} MB that processes of the host with no model hold")
         if self.memory_mb is not None:
-            parts = [f"the {weights:,} MB of weights loaded"] if weights or not releasing else []
+            parts = (
+                [f"the {weights:,} MB of weights loaded"]
+                if weights or not (releasing or contexts or empty)
+                else []
+            )
             if releasing:
                 parts.append(f"the {releasing:,} MB of weights of {being} being released")
+            parts += beside_said
             if calls:
                 parts.append(f"the {calls:,} MB of {largest}")
             listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
             figures = f"{spare:,} MB are left of {have}" + (
                 f" once {listed} are counted"
-                if weights or releasing or calls
+                if weights or releasing or contexts or empty or calls
                 else ", with no weights of another model on the device"
                 if others
                 else ", with nothing loaded"
@@ -6203,12 +6449,14 @@ class Host:
                     if releasing
                     else ""
                 )
+                + "".join(f", less {said}" for said in beside_said)
                 + (f", and less the {calls:,} MB of {largest}" if calls else "")
             )
+        own = f" and {context:,} MB for its process's CUDA context" if context else ""
         text = (
             # An engine that reads no device (the fake one) names none.
             f"host '{self.name}'{f' ({device})' if device else ''}: "
-            f"{what or f'loading {name!r}'} needs about {weights_mb:,} MB of weights, and "
+            f"{what or f'loading {name!r}'} needs about {weights_mb:,} MB of weights{own}, and "
             f"{figures}."
         )
         text += f" Loaded: {_loaded_listing(loaded)}."
@@ -6258,6 +6506,7 @@ class Host:
                 loaded.key,
                 loaded.weights_mb() + _context_of(loaded),
             )
+            self._releasing_beside[loaded.release_tag] = _context_of(loaded)
             if isinstance(loaded.model, _WorkerModel):
                 # Its process stays, and holds its context and the rest of
                 # its memory as an empty worker once the release has ended.
@@ -6268,6 +6517,7 @@ class Host:
         """Under the guard: the release of ``loaded`` has ended, its memory
         given back. Only its own count ends: a release of another instance
         of the same model goes on being counted."""
+        self._releasing_beside.pop(loaded.release_tag, None)
         if self._releasing.pop(loaded.release_tag, None) is not None:
             if isinstance(loaded.model, _WorkerModel):
                 worker = loaded.model.worker
@@ -6414,7 +6664,11 @@ class Host:
                 return
             try:
                 said = worker.call(
-                    "device", {"create": True}, timeout=_DEVICE_READ_S, what="device's figures"
+                    "device",
+                    {"create": True},
+                    timeout=WORKER_CONTEXT_S,
+                    bound="WORKER_CONTEXT_S",
+                    what="CUDA context",
                 )
             except (HostError, Cancelled):
                 return
