@@ -951,24 +951,86 @@ and Claude Code a turn as well.
 - The graph says a port's extension: `"ext": ".png"` beside `"type":
   "File"` in each port of `wfpy plan --format graph`, of the sidecar's
   static graph and of the document of a file that does not import, absent
-  for a port that declares none. A node's port says its `ext=` (its own or
-  inherited); a workflow's input or output, and a nested workflow's port,
-  the `ext=` of its `Ports` entry or the `File(ext=...)` of `inputs=` /
-  `outputs=`. The static graph leaves out an `ext` written by a name
-  (`ext=PNG`). Before, nothing said it, and an editor could not tell a
-  viewer of pictures from one of text until a run's file came.
-- A nested workflow's call is refused, when the parent's graph is built,
-  where an argument is a node, a sub-workflow's instance, a port or a
-  control construct of the parent (or a list, tuple, set or dict holding
-  one): `child(s)` made the child wire the parent's own node, one object
-  in two plans, and the run's output was wrong without a word. The message
-  names the boundary port as the way across. A call with `instance=` and
-  arguments is refused too: the instance never runs its body, so the
-  arguments were dropped while the graph said them.
+  for a port that declares none. A port's extension is its declaration's,
+  by `ext=` or by its type (`Port[File(ext=".md")]`, `File(ext=...)` in
+  `inputs=` / `outputs=`), its own or inherited. The static graph leaves out
+  an `ext` written by a name (`ext=PNG`). Before, nothing said it, and an
+  editor could not tell a viewer of pictures from one of text until a run's
+  file came.
+- A node's port takes the extension of its type: `Port[File(ext=".md")]`
+  is `Port[File](ext=".md")`. Before, the type's extension was dropped
+  without a word: the run named the port's files without it, an agent wrote
+  and staged them as `.txt`, a generation agent refused
+  `Port[File(ext=".png")]` as no image, and the graph said no `ext`. A port
+  given two extensions that differ (`Port[File(ext=".md")](ext=".png")`) is
+  refused when the class is made, naming the port and both.
+- `wfpy plan --format graph --best-effort` of a file that does not import,
+  where the workflow drawn is written as a class (named by `--workflow`, or
+  the first by name), draws that workflow, its boundary ports and the
+  `connections` it writes, as the runtime does. Before, it drew another
+  workflow of the file in its place, under the id `wf:workflow`, and a
+  workflow's port as its source text in quotes (`'Doc'`).
+- The sidecar's graph names a node made in a `connect()` (`connect(Src().Out,
+  p.In)`) as the runtime does, `src`, `src_1`, ..., in its node, its edges'
+  ids and the warnings' texts. Before, it had no such node, and its edges
+  and warnings said `Src(value=2).Out`.
+- The sidecar's `connect` and `checkConnection` refuse a connection the
+  workflow already writes (code `duplicate_connection`, the line of the
+  `connect()` in `details.line`, and a message an editor can show: `a.Out is
+  already connected to b.In at line 20. ...`). Where a node's name is bound
+  more than once (in two branches, or again further down) only the block the
+  new `connect()` goes in is read. Before, `connect` wrote the second
+  `connect()`, which the runtime ignores with a warning.
+- A node belongs to one graph, the graph of the workflow body that made
+  it, and `connect()` refuses an end on a node of another graph, at its
+  line, naming the node, the graph it belongs to and the boundary port as
+  the way across (`connect() at flow.py:12: s.Out is a port of a node of
+  parent's graph, not of child's, ...`). An `if_`'s branches and a `loop`'s
+  body are scopes of their workflow's graph, and use its nodes as before;
+  an `if_` or a `loop` of another graph is refused too. Before, a
+  sub-workflow that reached a node of its parent (handed in a dataclass, an
+  attribute, a list, by a closure) wired the parent's own object, one node
+  in two plans, and the run's output was wrong without a word
+  (`{'Direct': [4], 'Out': None}`). A node made at import, outside any
+  workflow's body, is refused the same way: it was one object in every
+  graph and every run that used it, its state kept from one run to the
+  next. A call with `instance=` and arguments is refused: the instance
+  never runs its body, so the arguments were dropped while the graph said
+  them.
+- Whether a value is a node, or a module's attribute a workflow, is read
+  from what it is (its type's `TaskMeta`, a `WorkflowDef` it holds), never
+  from an attribute an object answers for any name: a `MagicMock` or an
+  object whose `__getattr__` answers every name is neither, as an
+  argument of a sub-workflow, a local of a workflow's body, a module's
+  attribute (`wfpy run`, `wfpy plan`) or the target of `run()`.
+- An `if_` or a `loop` is named as the body binds it (`l2 = loop(...)`) in
+  every text: the warnings, the graph's labels, the leftovers, the queue
+  ids (`l2.item-->p.In`, before `loop_1.item-->p.In`) and the run's
+  records. A construct bound to no name, or to a name another node has,
+  keeps the name it was made with (`loop`, `loop_1`).
+- A run's checkpoint and journal record the wfpy that made them
+  (`wfpyVersion`). A resume of a run whose graph is not the one the source
+  gives now says, for a run of another wfpy (or of one before 1.5.0, which
+  recorded none), that this wfpy's graph of the same source can differ
+  (two ports connected twice are joined once; a node made without a name,
+  and an `if_` or a `loop`, are named otherwise) and to run the workflow
+  again from its start, instead of blaming the wiring. A checkpoint or a
+  journal of a run before 1.5.0 is refused so whenever its graph had a pair
+  joined twice, a node made without a name, or a named `if_` or `loop`.
+- The sidecar's `exportWorkflowGraph` draws a workflow written as a class:
+  its `Ports`, each with its `ext`, and the `connections` it writes as name
+  pairs. Before, it was refused (`Workflow function not found`).
 - A nested workflow's node says the `*args` and `**kwargs` its body ran
-  with (`"variadic": "positional"` / `"keyword"` in `parameters` and
-  `definitionParams`). The refusal of too many positional arguments says
-  `takes 0 positional parameters but 1 was given`.
+  with, read only, in `meta.variadicParameters` (`name`, `"variadic":
+  "positional"` / `"keyword"`, `type`, `value`), not in `parameters` or
+  `definitionParams`, whose every name an editor offers to set. The
+  sidecar's `updateNodeParameter`, `updateDefinitionParameter` and
+  `createNode` refuse to write such a parameter by its name (code
+  `variadic_parameter`, `'rest' of c is *rest of child(...): ...`): before,
+  `rest` set on `c = child(1, 2, 3, z=9)` wrote `rest=(4, 5)` into the
+  call, and the run got `extra={'z': 9, 'rest': (4, 5)}` without a word.
+  The refusal of too many positional arguments says `takes 0 positional
+  parameters but 1 was given`.
 - A node made without a local name (in a comprehension) is named from its
   definition: a sub-workflow by its workflow (`child`, `child_1`), not
   `workflowinstanceproxy`, and the first task of a child no longer

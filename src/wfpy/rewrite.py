@@ -41,7 +41,12 @@ from wfpy._drawable_source import (
 )
 from wfpy._source_bytes import SourceError, SourceFile, lenient_text, read_source
 from wfpy._source_repair import SourceFault
-from wfpy.graph import READS_EVERY_PRODUCER, duplicate_connection_notice, second_producer_notice
+from wfpy.graph import (
+    READS_EVERY_PRODUCER,
+    duplicate_connection_notice,
+    duplicate_connection_refusal,
+    second_producer_notice,
+)
 from wfpy._source_text import python_literal, writable_between
 from wfpy.types import (
     ResourceNames,
@@ -2835,6 +2840,18 @@ class RewriteEngine:
 
         return helper_fn, self._build_call_bindings(helper_fn, call)
 
+    def _made_name(self, callee: str) -> str:
+        """The name the runtime gives the next node made by ``callee`` when
+        the body binds it to no name (`graph.register_actor`): its class's
+        name in lower case, numbered by the nodes of that class made before
+        it in the workflow's build. Counted for every node the export reads,
+        in the order of the source (`_made_counts`, set by the export)."""
+        kind = callee.rsplit(".", 1)[-1].split("(")[0].strip()
+        counts: dict[str, int] = self.__dict__.setdefault("_made_counts", {})
+        seen = counts.get(kind, 0)
+        counts[kind] = seen + 1
+        return f"{kind.lower()}_{seen}" if seen else kind.lower()
+
     def _collect_static_graph_items(
         self,
         body: cst.IndentedBlock,
@@ -2897,6 +2914,7 @@ class RewriteEngine:
 
                     if isinstance(target, cst.Name):
                         callee = self._resolve_expr_code(call.func, bindings)
+                        self._made_name(callee)
                         loc = _loc(written_at)
                         node = {
                             "id": target.value,
@@ -2934,8 +2952,47 @@ class RewriteEngine:
                     call = simple.value
                     if self._resolve_expr_code(call.func, bindings) != "connect" or len(call.args) != 2:
                         continue
-                    left = self._resolve_expr_code(call.args[0].value, bindings)
-                    right = self._resolve_expr_code(call.args[1].value, bindings)
+                    # A node made in the `connect()` itself (`Src(value=2).Out`)
+                    # has the name the runtime gives it (`graph.register_actor`).
+                    written_ends: list[str] = []
+                    for arg in call.args[:2]:
+                        made_at = arg.value
+                        if isinstance(made_at, cst.Attribute) and isinstance(
+                            made_at.value, cst.Call
+                        ):
+                            made = made_at.value
+                            callee = self._resolve_expr_code(made.func, bindings)
+                            name = self._made_name(callee)
+                            loc = _loc(made)
+                            nodes.append(
+                                {
+                                    "id": name,
+                                    "ref": callee,
+                                    "kind": "task",
+                                    "args": [
+                                        self._resolve_expr_code(a.value, bindings)
+                                        for a in made.args
+                                        if a.keyword is None
+                                    ],
+                                    "kwargs": {
+                                        _expr_to_code(a.keyword): self._resolve_expr_code(
+                                            a.value, bindings
+                                        )
+                                        for a in made.args
+                                        if a.keyword is not None
+                                    },
+                                    "scope": scope,
+                                    # Bound to no name: the runtime keeps it
+                                    # where it was made (`_static_plan`).
+                                    "unnamed": True,
+                                    **({"location": loc} if loc else {}),
+                                }
+                            )
+                            instance_to_type[name] = callee
+                            written_ends.append(f"{name}.{made_at.attr.value}")
+                        else:
+                            written_ends.append(self._resolve_expr_code(made_at, bindings))
+                    left, right = written_ends
                     if not left or not right:
                         continue
 
@@ -3169,6 +3226,8 @@ class RewriteEngine:
         block_indent = self._indent_of(target_body[min(at, len(target_body) - 1)]) if target_body else ""
         args: list[cst.Arg] = []
         written: set[str] = set()
+        for key in (*(params or {}), *(expressions or {})):
+            self._refuse_variadic(type_name, str(key), name)
         for key, value in (params or {}).items():
             if not str(key).isidentifier() or keyword.iskeyword(str(key)):
                 raise RewriteError(message=f"Invalid parameter name: {key}", diagnostic={"code": "invalid_parameter_name"})
@@ -3647,6 +3706,57 @@ class RewriteEngine:
                     and positional_names[index] == parameter:
                 return index
         return None
+
+    def _variadic_parameters(self, name: str) -> dict[str, str]:
+        """The `*args` and `**kwargs` of what `name` is, by their names:
+        ``positional`` or ``keyword``. None for a class or a name the
+        project does not define."""
+        import ast
+
+        from wfpy._project_index import resolve_type
+
+        try:
+            _index, _definition, node = resolve_type(self.file_path, name)
+        except RewriteError:
+            return {}
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return {}
+        found: dict[str, str] = {}
+        if node.args.vararg is not None:
+            found[node.args.vararg.arg] = "positional"
+        if node.args.kwarg is not None:
+            found[node.args.kwarg.arg] = "keyword"
+        return found
+
+    def _refuse_variadic(self, callee: str | None, parameter: str, entity: str) -> None:
+        """Refuse to write `parameter` by its name where it is `*parameter`
+        or `**parameter` of `callee`: `rest=(4, 5)` in a call is no value of
+        `*rest` but one more keyword, which `**extra` takes without a word,
+        or the call refuses."""
+        if not callee:
+            return
+        kind = self._variadic_parameters(callee).get(parameter)
+        if kind is None:
+            return
+        star = "*" if kind == "positional" else "**"
+        takes = (
+            "the positional arguments the named parameters leave"
+            if kind == "positional"
+            else "the keyword arguments no named parameter takes"
+        )
+        raise RewriteError(
+            message=(
+                f"'{parameter}' of {entity} is {star}{parameter} of {callee}(...): it takes "
+                f"{takes}, and is given no value by its name. Write those arguments in the "
+                f"call itself, in the source."
+            ),
+            diagnostic={
+                "code": "variadic_parameter",
+                "entity": entity,
+                "parameter": parameter,
+                "variadic": kind,
+            },
+        )
 
     def _callee_parameters(self, name: str) -> tuple[str | None, list[str] | None]:
         """What `name` is (`task`, `workflow`, `factory`, or a plain
@@ -4205,11 +4315,21 @@ class RewriteEngine:
         include_nested: bool = True,
         _visited_workflows: set[str] | None = None,
     ) -> dict[str, Any]:
+        written_as_class = self._class_workflow_graph(workflow)
+        if written_as_class is not None:
+            return written_as_class
         fn, body, parents = self._find_workflow_def(workflow)
         workflow_name = fn.name.value
-        nodes, edges, instance_to_type = self._collect_static_graph_items(
-            body, positions=self._source_positions()
-        )
+        # The runtime's numbering of the nodes a body leaves unnamed starts
+        # again for each workflow's graph (`_made_name`).
+        saved_counts = self.__dict__.get("_made_counts")
+        self._made_counts: dict[str, int] = {}
+        try:
+            nodes, edges, instance_to_type = self._collect_static_graph_items(
+                body, positions=self._source_positions()
+            )
+        finally:
+            self._made_counts = saved_counts if saved_counts is not None else {}
         # Additively attach canonical, stable element ids (contract v2) without
         # touching the existing fields the diagram server / tests rely on.
         _augment_graph_ids(nodes, edges)
@@ -4294,6 +4414,32 @@ class RewriteEngine:
                 graph["children"] = children
 
         return graph
+
+    def _class_workflow_graph(self, workflow: str | None) -> dict[str, Any] | None:
+        """The graph of a workflow written as a class (`@workflow class W`):
+        its `Ports` and the `connections` it writes as a list of name pairs,
+        read as `_static_plan` reads it for a file that does not import, with
+        the ids every graph has. None when `workflow` names no such class."""
+        import ast
+
+        from wfpy._project_index import ProjectIndex
+        from wfpy._static_plan import _class_workflow, _class_workflow_payload
+
+        if not workflow:
+            return None
+        try:
+            tree = ast.parse(self.module.code)
+        except (SyntaxError, ValueError):
+            return None
+        node = _class_workflow(tree, workflow)
+        if node is None:
+            return None
+        index = ProjectIndex.for_file(self.file_path)
+        index.use_text(self.file_path, self.module.code)
+        payload = _class_workflow_payload(node, self.module.code, index, self.file_path)
+        _augment_graph_ids(payload["nodes"], payload["edges"])
+        payload["file"] = self.file_path
+        return payload
 
     def _names_the_workflow_binds(
         self, fn: cst.FunctionDef, tree: ast.Module | None = None
@@ -4463,6 +4609,7 @@ class RewriteEngine:
         held_tree = index.tree(Path(self.file_path).resolve())
         the_workflows = self._names_the_workflow_binds(fn, held_tree)
         unknown = _bound_more_than_once(nodes)
+        last_of = {str(node.get("id", "")): node for node in nodes}
         for node in nodes:
             name, ref = str(node.get("id", "")), str(node.get("ref", ""))
             if ref not in declared_by_ref:
@@ -4578,10 +4725,14 @@ class RewriteEngine:
             control = str(known[0].get("control", "")) if known else ""
             if control:
                 # `graph.WorkflowGraph.register_control_node`: the first of a
-                # kind is the kind, the next ones are numbered from 1.
+                # kind is the kind, the next ones are numbered from 1; then
+                # named as the body binds it (`rename_control_node`), the last
+                # one bound to its name.
                 seen = controls.get(control, 0)
                 controls[control] = seen + 1
                 node["label"] = f"{control}_{seen}" if seen else control
+                if name.isidentifier() and last_of.get(name) is node and not node.get("unnamed"):
+                    node["label"] = name
 
         elsewhere: list[dict[str, Any]] = []
         faulty: dict[Path, dict[str, list[Any]]] = {}
@@ -5232,6 +5383,15 @@ class RewriteEngine:
             from_expr = self._port_expr_from_spec(from_port)
         if to_expr is None:
             to_expr = self._port_expr_from_spec(to_port)
+        joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
+        if joined_at is not None:
+            raise RewriteError(
+                message=duplicate_connection_refusal(from_expr, to_expr, joined_at),
+                diagnostic={
+                    "code": "duplicate_connection",
+                    "details": {"source": from_expr, "target": to_expr, "line": joined_at},
+                },
+            )
         call = cst.Call(
             func=cst.Name("connect"),
             args=[
@@ -5243,6 +5403,83 @@ class RewriteEngine:
         new_stmt_body = self._insert_statement(target_body, stmt, "connect")
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
+
+    def connection_written(
+        self,
+        fn: cst.FunctionDef,
+        block: cst.IndentedBlock,
+        from_expr: str,
+        to_expr: str,
+    ) -> int | None:
+        """The line of a `connect()` of workflow `fn` that already joins
+        `from_expr` to `to_expr`, or None. A `connect()` anywhere in the
+        workflow joins the same two ports when each node it names is bound
+        once in the workflow; a name bound more than once (in two branches,
+        or again further down) may be another node in another place, so only
+        a `connect()` of `block`, where the new one goes, is taken then. The
+        runtime would keep the first and warn of the second
+        (`graph.duplicate_connection_notice`)."""
+        positions = self._source_positions()
+        bound: dict[str, int] = {}
+
+        class _Bindings(cst.CSTVisitor):
+            def visit_AssignTarget(self, node: cst.AssignTarget) -> None:
+                if isinstance(node.target, cst.Name):
+                    bound[node.target.value] = bound.get(node.target.value, 0) + 1
+
+            def visit_AnnAssign(self, node: cst.AnnAssign) -> None:
+                if isinstance(node.target, cst.Name) and node.value is not None:
+                    bound[node.target.value] = bound.get(node.target.value, 0) + 1
+
+            def visit_For(self, node: cst.For) -> None:
+                if isinstance(node.target, cst.Name):
+                    bound[node.target.value] = bound.get(node.target.value, 0) + 2
+
+            def visit_NamedExpr(self, node: cst.NamedExpr) -> None:
+                if isinstance(node.target, cst.Name):
+                    bound[node.target.value] = bound.get(node.target.value, 0) + 1
+
+        fn.body.visit(_Bindings())
+
+        def _node(expr: str) -> str | None:
+            head = expr.strip().split(".", 1)
+            return head[0].strip() if len(head) == 2 else None
+
+        names = [n for n in (_node(from_expr), _node(to_expr)) if n is not None]
+        if any("(" in n or "[" in n for n in names):
+            return None  # a node made in the call is a new node each time
+        everywhere = all(bound.get(n, 0) == 1 for n in names)
+        found: list[cst.Call] = []
+
+        class _Connects(cst.CSTVisitor):
+            def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
+                return False  # a helper's body is not this workflow's text
+
+            def visit_ClassDef(self, node: cst.ClassDef) -> bool:
+                return False
+
+            def visit_Call(self, node: cst.Call) -> None:
+                args = [a for a in node.args if a.keyword is None]
+                if (
+                    isinstance(node.func, cst.Name)
+                    and node.func.value == "connect"
+                    and len(args) == 2
+                    and len(node.args) == 2
+                    and _same_endpoint(args[0].value, from_expr)
+                    and _same_endpoint(args[1].value, to_expr)
+                ):
+                    found.append(node)
+
+        if everywhere:
+            fn.body.visit(_Connects())
+        else:
+            for statement in block.body:
+                if isinstance(statement, cst.SimpleStatementLine):
+                    statement.visit(_Connects())
+        if not found:
+            return None
+        where = positions.get(found[0]) if positions is not None else None
+        return int(where.start.line) if where is not None else 0
 
     def delete_node(self, *, workflow: str | None = None, name: str) -> None:
         fn, _ = self._get_workflow_body(workflow)
@@ -5432,6 +5669,12 @@ class RewriteEngine:
         self._refuse_unbound(
             value, fn, f"the value of {entity}.{parameterName}", self._line_of(made) if made is not None else None
         )
+        if made is not None and isinstance(made.value, cst.Call):
+            maker = made.value
+            if isinstance(maker.func, cst.Call) and not maker.args:
+                maker = maker.func  # `factory(...)()`: the factory's parameters.
+            if isinstance(maker.func, cst.Name):
+                self._refuse_variadic(maker.func.value, str(parameterName), entity)
         positional = self._refuse_unwritable_argument(made, entity, parameterName)
 
         class _UpdateParam(_WorkflowBodyTransformer):
@@ -6177,6 +6420,13 @@ class RewriteEngine:
             self._update_init_parameter(target, parameterName, param)
             return
         if isinstance(target, cst.FunctionDef):
+            stars = {
+                star.name.value
+                for star in (target.params.star_arg, target.params.star_kwarg)
+                if isinstance(star, cst.Param)
+            }
+            if parameterName in stars:
+                self._refuse_variadic(entityType, parameterName, entityType)
             params = list(target.params.params)
             for idx, existing in enumerate(params):
                 if existing.name.value == parameterName:

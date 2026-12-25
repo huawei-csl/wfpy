@@ -930,7 +930,15 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
     }
     # The extension, which says what a generation agent makes
     # (`_agent_source.output_kind`): as written, or the text of one written
-    # by a name (`ext=EXT`), which is not followed.
+    # by a name (`ext=EXT`), which is not followed. A port's extension is
+    # its declaration's, by `ext=` or by its type (`Port[File(ext=".md")]`,
+    # `types.PortFactory`); two that differ are a class wfpy refuses, and
+    # no extension is said for it.
+    typed = type_ext(_segment(text, factory.slice) or "", resource_names(text))
+    if ext and typed and ext != typed:
+        ext = None
+    elif not ext and ext_text is None and typed:
+        ext = typed
     if ext is not None:
         entry["ext"] = ext
     if ext_text is not None:

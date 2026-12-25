@@ -49,6 +49,13 @@ parent's graph gave four. A node that gathers a stream with a token it keeps sta
 graph of the node that sends the stream: give a sub-workflow one token on every input for
 each firing you want from it.
 
+**A node belongs to the graph of the body that makes it.** A sub-workflow's body builds a
+graph of its own, so it cannot connect a node of its parent, however the node reaches it (an
+argument, a dataclass, a closure, a module global): `connect()` refuses it at its line and
+names the boundary port as the way across. Make every node inside a workflow's body, never
+at import. An `if_`'s branches and a `loop`'s body are part of the body around them and use
+its nodes freely.
+
 A phase earns a sub-workflow when it has its own inputs and outputs and could be swapped
 out. A step that only transforms one token is a task. Nesting one task is noise; nesting a
 four-actor measurement phase that two top-level workflows share is the point.

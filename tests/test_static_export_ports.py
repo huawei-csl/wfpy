@@ -309,8 +309,9 @@ def outer() -> None:
         ("out", "out", "any"),
     ]
     assert {port["role"] for port in stream["ports"]} == {"control"}
-    # It is shown by the name the runtime gives it; an op still goes by `id`.
-    assert stream["label"] == "loop"
+    # It is shown by the name the runtime gives it, the one the body binds
+    # it to (`WorkflowGraph.rename_control_node`); an op still goes by `id`.
+    assert stream["label"] == "stream"
     assert "label" not in _node(graph, "child")
     assert _loose_ends(graph) == []
     # The child's own graph is one a reader can draw too.

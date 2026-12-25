@@ -225,12 +225,14 @@ def _factory_parameter_entries(
 
 def _workflow_parameter_entries(
     rec: Any,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None:
     """A node of a nested function workflow whose ``def`` takes parameters
-    (``c = child(k=5)``): its parameters as a task's are said -- the value
+    (``c = child(k=5)``): its named parameters as a task's are said -- the value
     its body was given (``value``), the call's text where the call writes it
     (``expression``) -- and its definition's, the ``def``'s signature
-    (``defaultValue`` only where it declares one). None when it takes none."""
+    (``defaultValue`` only where it declares one); third, its ``*args`` and
+    ``**kwargs`` with what the body ran with, which no name sets. None when
+    it takes none."""
     wf_def: WorkflowDef = rec.meta
     fn = wf_def.builder_fn
     if fn is None:
@@ -264,6 +266,7 @@ def _workflow_parameter_entries(
     )
     parameters: list[dict[str, Any]] = []
     definition_params: list[dict[str, Any]] = []
+    variadics: list[dict[str, Any]] = []
     for p in params:
         declared = written.get(p.name, {})
         type_name = declared.get("type") or (
@@ -279,23 +282,28 @@ def _workflow_parameter_entries(
             variadic = "keyword"
         if variadic is not None:
             type_name = "tuple" if variadic == "positional" else "dict"
-        definition_param: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}
         if variadic is not None:
-            definition_param["variadic"] = variadic
+            # Not a parameter given by its name: no `parameters` or
+            # `definitionParams` entry, whose every name an editor offers to
+            # set (`updateNodeParameter`, which refuses it).
+            said: dict[str, Any] = {"name": p.name, "variadic": variadic, "type": type_name}
+            if p.name in values:
+                said["value"] = repr(values[p.name])
+            variadics.append(said)
+            continue
+        definition_param: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}
         if "defaultValue" in declared:
             definition_param["defaultValue"] = declared["defaultValue"]
         elif p.default is not p.empty:
             definition_param["defaultValue"] = _source_text.python_literal(p.default)
         definition_params.append(definition_param)
         parameter: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}
-        if variadic is not None:
-            parameter["variadic"] = variadic
         if p.name in values:
             parameter["value"] = repr(values[p.name])
         if p.name in expressions:
             parameter["expression"] = expressions[p.name]
         parameters.append(parameter)
-    return parameters, definition_params
+    return parameters, definition_params, variadics
 
 
 def _build_task_meta(
@@ -1088,7 +1096,15 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 ]
             # Its own parameters where its `def` takes some, else a
             # factory's: `factory(...)()` gives the factory's alone.
-            factory_entries = _workflow_parameter_entries(rec) or _factory_parameter_entries(rec)
+            own = _workflow_parameter_entries(rec)
+            if own is not None:
+                meta["parameters"], meta["definitionParams"], variadics = own
+                if variadics:
+                    # `*rest` and `**extra`, read only: what the body ran with.
+                    meta["variadicParameters"] = variadics
+            factory_entries = (
+                (own[0], own[1]) if own is not None else _factory_parameter_entries(rec)
+            )
             if factory_entries is not None:
                 meta["parameters"], meta["definitionParams"] = factory_entries
             exts = declared_port_exts(rec.meta)

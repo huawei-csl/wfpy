@@ -521,6 +521,7 @@ def write_checkpoint(
     }
     checkpoint: dict[str, Any] = {
         "version": VERSION,
+        "wfpyVersion": wfpy_version(),
         "runId": run_id,
         "workflowName": workflow_name,
         "sourcePath": source_path,
@@ -542,6 +543,44 @@ def _safe(value: Any, problems: list[str]) -> Any:
     except NotResumable as exc:
         problems.append(str(exc))
         return None
+
+
+def wfpy_version() -> str:
+    """The version of the wfpy that runs, as the checkpoint and the journal
+    record it (`wfpyVersion`)."""
+    from wfpy import __version__
+
+    return str(__version__)
+
+
+def graph_changed(where: Path, recorded: Any) -> str:
+    """Why a run cannot be resumed when its graph is not the one the plan
+    has: the person's wiring, or, for a run of another wfpy (``recorded``,
+    the run's `wfpyVersion`, absent before 1.5.0), wfpy's own reading of
+    the same source."""
+    now = wfpy_version()
+    if recorded == now:
+        return (
+            f"{where}: the workflow's graph changed since the run (its actors, their kinds "
+            "or its connections). An action's code can change before a resume; its wiring "
+            "cannot."
+        )
+    said = (
+        f"{where}: the workflow's graph is not the run's (its actors, their kinds or its "
+        "connections)."
+    )
+    made_by = (
+        f"wfpy {recorded}" if isinstance(recorded, str) and recorded else "a wfpy before 1.5.0"
+    )
+    return (
+        f"{said} The run was made by {made_by}, and this is wfpy {now}, whose graph of the "
+        "same source can differ: wfpy 1.5.0 joins two ports connected twice once, and "
+        "names a node made without a name (in a comprehension, in a connect()) from its "
+        "definition and an if_ or a loop by the name the body binds it to. If the source "
+        "did not change, run the workflow again from its start: a resume, at a step too, "
+        "takes the graph the run had. If it did, an "
+        "action's code can change before a resume; its wiring cannot."
+    )
 
 
 def load_checkpoint(path: str | Path) -> tuple[Path, dict[str, Any]]:
@@ -575,11 +614,7 @@ def restore_checkpoint(
         reasons = "; ".join(checkpoint.get("notResumable") or ["no reason recorded"])
         raise ValueError(f"{checkpoint_path} cannot be resumed: {reasons}")
     if checkpoint.get("graph") != graph_fingerprint(plan):
-        raise ValueError(
-            f"{checkpoint_path}: the workflow's graph changed since the run (its actors, "
-            "their kinds or its connections). An action's code can change before a "
-            "resume; its wiring cannot."
-        )
+        raise ValueError(graph_changed(checkpoint_path, checkpoint.get("wfpyVersion")))
     context = checkpoint.get("context") or {}
     try:
         restore(plan, checkpoint["plan"])

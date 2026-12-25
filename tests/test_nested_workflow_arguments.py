@@ -323,54 +323,6 @@ def _takes_anything(up: Any = None) -> None:
     connect(t.Out, "Out")
 
 
-@pytest.mark.parametrize(
-    ("given", "said"),
-    [
-        (lambda s, c: s, "a node of Once"),
-        (lambda s, c: s.Out, "the port Out of a node of Once"),
-        (lambda s, c: c, "an instance of the workflow child"),
-        (lambda s, c: c.Out, "the port Out of a node of child"),
-        (lambda s, c: [1, s], "a list holding a node of Once"),
-        (lambda s, c: {"up": (s.Out,)}, "a dict holding a tuple holding the port Out"),
-    ],
-    ids=["node", "port", "workflow", "workflow-port", "list", "dict"],
-)
-def test_a_parent_s_node_or_port_is_refused_as_a_child_s_argument(given: Any, said: str) -> None:
-    """Before, the child wired the parent's own object: one node, one state,
-    in two plans, renamed by the child's names, and the run's output was
-    wrong without a word (`{'Direct': [4], 'Out': None}`)."""
-
-    @workflow(inputs={"N": int}, outputs={"Out": int, "Direct": int})
-    def parent() -> None:
-        s, c = Once(), child()
-        connect("N", c.N)
-        connect(s.Out, "Direct")
-        d = _takes_anything(up=given(s, c))
-        connect("N", d.N)
-        connect(d.Out, "Out")
-
-    with pytest.raises(TypeError) as refused:
-        _build_workflow_graph(parent._wfpy_workflow)
-    message = str(refused.value)
-    assert message.startswith(f"_takes_anything(): argument 'up' is {said}"), message
-    assert "Give _takes_anything an input port" in message
-    assert "connect(node.Out, c.In)" in message
-
-
-def test_a_control_construct_is_refused_as_a_child_s_argument() -> None:
-    from wfpy import loop
-
-    @workflow(inputs={"N": int}, outputs={"Out": int})
-    def parent() -> None:
-        each = loop([1, 2])
-        d = _takes_anything(each.item)
-        connect("N", d.N)
-        connect(d.Out, "Out")
-
-    with pytest.raises(TypeError, match=r"argument 1 is the port 'item' of a control construct"):
-        _build_workflow_graph(parent._wfpy_workflow)
-
-
 def test_an_instance_takes_no_arguments(tmp_path: Path) -> None:
     """Before, `child(k=5, instance=...)` dropped `k` without a word (the
     instance is answered from its run, its body never called) and the graph
@@ -409,20 +361,103 @@ def _calls_variadic() -> None:
 
 
 def test_the_node_says_every_argument_the_body_ran_with(tmp_path: Path) -> None:
+    """`*rest` and `**extra` are said apart, read only: an editor offers every
+    name of `parameters` and `definitionParams` to set by its name, and
+    `rest=(4, 5)` written in the call is one more keyword for `**extra`."""
     assert run(_calls_variadic, {"N": 1}, out_dir=tmp_path)["Out"] == [15]
     [node] = [n for n in _graph(_calls_variadic)["nodes"] if n["kind"] == "workflow"]
-    said = {
-        p["name"]: (p["type"], p.get("value"), p.get("variadic"))
-        for p in node["meta"]["parameters"]
-    }
-    assert said == {
-        "k": ("int", "1", None),
-        "rest": ("tuple", "(2, 3)", "positional"),
-        "tag": ("str", "'d'", None),
-        "extra": ("dict", "{'z': 9}", "keyword"),
-    }
-    variadic = {p["name"]: p.get("variadic") for p in node["meta"]["definitionParams"]}
-    assert variadic == {"k": None, "rest": "positional", "tag": None, "extra": "keyword"}
+    said = {p["name"]: (p["type"], p.get("value")) for p in node["meta"]["parameters"]}
+    assert said == {"k": ("int", "1"), "tag": ("str", "'d'")}
+    assert [p["name"] for p in node["meta"]["definitionParams"]] == ["k", "tag"]
+    assert node["meta"]["variadicParameters"] == [
+        {"name": "rest", "variadic": "positional", "type": "tuple", "value": "(2, 3)"},
+        {"name": "extra", "variadic": "keyword", "type": "dict", "value": "{'z': 9}"},
+    ]
+
+
+_VARIADIC_FILE = """\
+from wfpy import Port, action, connect, task, workflow
+
+
+@task
+class Times:
+    k: int
+
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def times(self, n: int) -> int:
+        return n * self.k
+
+
+@workflow(inputs={"N": int}, outputs={"Out": int})
+def child(k: int, *rest: int, tag: str = "d", **extra: int) -> None:
+    t = Times(k=k + sum(rest) + sum(extra.values()))
+    connect("N", t.In)
+    connect(t.Out, "Out")
+
+
+@workflow(inputs={"N": int}, outputs={"Out": int})
+def flow() -> None:
+    c = child(1, 2, 3, z=9)
+    connect("N", c.N)
+    connect(c.Out, "Out")
+"""
+
+
+@pytest.mark.parametrize(
+    ("op", "args", "name", "kind"),
+    [
+        (
+            "wfpy.updateNodeParameter",
+            {"workflow": "flow", "entity": "c", "parameterName": "rest", "newValue": "(4, 5)"},
+            "rest",
+            "positional",
+        ),
+        (
+            "wfpy.updateNodeParameter",
+            {"workflow": "flow", "entity": "c", "parameterName": "extra", "newValue": "{}"},
+            "extra",
+            "keyword",
+        ),
+        (
+            "wfpy.updateDefinitionParameter",
+            {"entityType": "child", "parameterName": "rest", "parameterText": "rest: int = 0"},
+            "rest",
+            "positional",
+        ),
+        (
+            "wfpy.createNode",
+            {"workflow": "flow", "type": "child", "name": "d", "params": {"k": 1, "extra": 2}},
+            "extra",
+            "keyword",
+        ),
+    ],
+    ids=["node-rest", "node-extra", "definition", "create"],
+)
+def test_a_variadic_parameter_is_refused_by_an_edit_by_its_name(
+    tmp_path: Path, op: str, args: dict[str, Any], name: str, kind: str
+) -> None:
+    """Before, `rest` set on `c` wrote `c = child(1, 2, 3, z=9, rest=(4, 5))`,
+    and the run got `extra={'z': 9, 'rest': (4, 5)}` without a word."""
+    from wfpy.sidecar import _handle_request
+
+    path = tmp_path / "variadic.py"
+    path.write_text(_VARIADIC_FILE, encoding="utf-8")
+    reply = _handle_request({"file": str(path), "op": op, "args": args})
+    assert reply.status == "error", reply
+    assert (reply.diagnostic or {})["code"] == "variadic_parameter"
+    assert (reply.diagnostic or {})["variadic"] == kind
+    star = "*" if kind == "positional" else "**"
+    assert f"is {star}{name} of child(...)" in reply.message
+    assert path.read_text(encoding="utf-8") == _VARIADIC_FILE
+    # A named parameter is set as before.
+    if op == "wfpy.updateNodeParameter":
+        args = {**args, "parameterName": "tag", "newValue": "'e'"}
+        assert _handle_request({"file": str(path), "op": op, "args": args}).status == "ok"
+        assert "c = child(1, 2, 3, z=9, tag='e')" in path.read_text(encoding="utf-8")
 
 
 @workflow(inputs={"N": int}, outputs={"Out": int})

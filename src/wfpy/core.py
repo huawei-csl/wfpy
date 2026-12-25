@@ -126,7 +126,7 @@ def _make_workflow_proxy(wf_def: WorkflowDef) -> Any:
                         name=attr,
                         port_type=wf_def.input_names[attr],
                         direction="in",
-                        ext="",
+                        ext=getattr(wf_def.input_names[attr], "ext", "") or "",
                         validate=[],
                         attr_name=attr,
                     ),
@@ -138,13 +138,16 @@ def _make_workflow_proxy(wf_def: WorkflowDef) -> Any:
                         name=attr,
                         port_type=wf_def.output_names[attr],
                         direction="out",
-                        ext="",
+                        ext=getattr(wf_def.output_names[attr], "ext", "") or "",
                         validate=[],
                         attr_name=attr,
                     ),
                 )
             raise AttributeError(f"{wf_def.name!s} has no port '{attr}'")
 
+    # Said by its type (`graph.node_definition`), not by its `__getattr__`.
+    WorkflowInstanceProxy._wfpy_workflow = wf_def  # type: ignore[attr-defined]
+    WorkflowInstanceProxy._wfpy_proxy = True  # type: ignore[attr-defined]
     proxy = WorkflowInstanceProxy()
     proxy._wfpy_workflow = wf_def  # type: ignore[attr-defined]
     proxy._wfpy_instance_name = ""  # type: ignore[attr-defined]
@@ -1777,43 +1780,6 @@ def workflow(
     return decorator
 
 
-def _graph_element(value: Any, depth: int = 0) -> str | None:
-    """What of a workflow's graph ``value`` is, or holds in a list, a tuple,
-    a set or a dict: a node, a sub-workflow's instance, a port, a control
-    construct or its port; ``None`` when it is none of them."""
-    from wfpy.graph import ControlPortInstance, _IfContext, _IfScope, _LoopContext
-
-    # By its definition: its name is given when the parent's builder returns.
-    def defined_as(node: Any) -> str:
-        wf = getattr(node, "_wfpy_workflow", None)
-        return str(getattr(wf, "name", "") or type(node).__name__)
-
-    if isinstance(value, PortInstance):
-        return f"the port {value.port_name} of a node of {defined_as(value.actor_instance)}"
-    if isinstance(value, ControlPortInstance):
-        return f"the port {value.port_name!r} of a control construct"
-    if isinstance(value, (_IfContext, _IfScope, _LoopContext)):
-        return "a control construct (if_, loop)"
-    if not isinstance(value, type) and not inspect.isroutine(value):
-        if getattr(value, "_wfpy_meta", None) is not None:
-            return f"a node of {defined_as(value)}"
-        if getattr(value, "_wfpy_workflow", None) is not None and hasattr(
-            value, "_wfpy_instance_name"
-        ):
-            return f"an instance of the workflow {defined_as(value)}"
-    if depth < 8 and isinstance(value, (list, tuple, set, frozenset)):
-        for item in value:
-            found = _graph_element(item, depth + 1)
-            if found is not None:
-                return f"a {type(value).__name__} holding {found}"
-    if depth < 8 and isinstance(value, dict):
-        for item in (*value.keys(), *value.values()):
-            found = _graph_element(item, depth + 1)
-            if found is not None:
-                return f"a dict holding {found}"
-    return None
-
-
 def _nested_workflow_arguments(
     wf_def: WorkflowDef, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
@@ -1822,19 +1788,10 @@ def _nested_workflow_arguments(
 
     Refused here, when the parent's graph is built, in the words a task's
     parameters are refused in: a call its body would refuse otherwise fails
-    later, inside wfpy, or not at all (an argument dropped on the way)."""
-    each = [(f"argument {i + 1}", a) for i, a in enumerate(args)]
-    each += [(f"argument {k!r}", v) for k, v in kwargs.items()]
-    for where, value in each:
-        crossing = _graph_element(value)
-        if crossing is not None:
-            raise TypeError(
-                f"{wf_def.name}(): {where} is {crossing} of the parent's graph. A sub-workflow's "
-                "graph is its own: a node, a port or a control construct of the parent cannot "
-                f"be used inside it. Give {wf_def.name} an input port "
-                "(@workflow(inputs={...})) and connect the parent's port to it: "
-                f"c = {wf_def.name}(); connect(node.Out, c.In)."
-            )
+    later, inside wfpy, or not at all (an argument dropped on the way). An
+    argument that holds a node of the parent, in whatever holder, is not
+    looked for: the child's `connect()` of it is refused, as every
+    connection of a node of another graph is (`WorkflowGraph.connect`)."""
     fn = wf_def.builder_fn
     try:
         signature = inspect.signature(fn) if fn is not None else None

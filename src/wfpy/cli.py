@@ -248,10 +248,14 @@ def _load_module(filepath: str) -> Any:
 
 def _find_workflows(module: Any) -> dict[str, Any]:
     """Find all @workflow-decorated objects in a module."""
+    from wfpy.core import WorkflowDef
+
     workflows: dict[str, Any] = {}
     for name in dir(module):
         obj = getattr(module, name)
-        if hasattr(obj, "_wfpy_workflow"):
+        # A definition, by what it holds: an object whose `__getattr__`
+        # answers every name (a `MagicMock`) is none.
+        if isinstance(getattr(obj, "_wfpy_workflow", None), WorkflowDef):
             workflows[name] = obj
     return workflows
 
@@ -1155,7 +1159,9 @@ def _elaborate_factory_for_display(factory: Any) -> Any:
             )
         kwargs[param.name] = f"<{param.name}>"
     target = factory(**kwargs)
-    if not hasattr(target, "_wfpy_workflow"):
+    from wfpy.core import WorkflowDef
+
+    if not isinstance(getattr(target, "_wfpy_workflow", None), WorkflowDef):
         raise TypeError(f"{factory.__name__}() did not return a @workflow")
     return target
 

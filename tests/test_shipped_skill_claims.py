@@ -375,6 +375,22 @@ class TestPorts:
         run(top, {"Kernel": "k"}, out_dir=tmp_path / "out")
         assert seen["name"] == name
 
+    def test_an_ext_given_by_the_type_is_the_same_and_two_that_differ_are_refused(self):
+        @task
+        class Two:
+            class Ports:
+                Typed = Port[File(ext=".md")](direction="out")
+                Given = Port[File](direction="out", ext=".md")
+
+        ports = Two._wfpy_meta.ports
+        assert ports["Typed"].ext == ports["Given"].ext == ".md"
+        with pytest.raises(TypeError, match=r"Twice\.Ports\.Out: two extensions"):
+
+            @task
+            class Twice:
+                class Ports:
+                    Out = Port[File(ext=".md")](direction="out", ext=".png")
+
     def test_a_file_is_made_from_text_not_from_a_path(self):
         with pytest.raises(AttributeError, match="startswith"):
             File(Path("/x/kernel.txt"))  # type: ignore[arg-type]
@@ -858,9 +874,12 @@ class TestWiring:
 
         import warnings
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        # Only the warning this is about: any other one a run or another
+        # thread gives meanwhile is not this test's.
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
             run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="viewer")
+        assert [str(w.message) for w in said if "show.In" in str(w.message)] == []
         assert leftovers(tmp_path, "viewer") == []
 
     def test_a_sub_workflow_s_leftovers_are_named_by_its_path(self, tmp_path):
@@ -1014,6 +1033,26 @@ class TestWiring:
         text = " ".join(skill.read_text(encoding="utf-8").split())
         assert "fires only when every connected boundary input holds a token" in text
         assert "its outputs stream out as its nodes make them, before the child is done" in text
+
+    def test_a_node_belongs_to_the_graph_of_the_body_that_makes_it(self, tmp_path):
+        @workflow(outputs={"Out": str})
+        def child(held=None) -> None:
+            connect(held["node"].Out, "Out")
+
+        @workflow(inputs={"A": str}, outputs={"Out": str, "Branch": str})
+        def parent() -> None:
+            a = Upper(tag="a")
+            connect("A", a.In)
+            c = child({"node": a})
+            connect(c.Out, "Out")
+            each = loop(["x"])
+            with each:
+                b = Upper(tag="b")
+                connect(a.Out, b.In)  # a body of the same graph
+            connect(b.Out, "Branch")
+
+        with pytest.raises(TypeError, match=r"a\.Out is a port of a node of parent's graph"):
+            run(parent, {"A": "x"}, out_dir=tmp_path)
 
     def test_a_sub_workflow_s_outputs_stream_out_before_it_is_done(self, tmp_path):
         import threading

@@ -8,7 +8,7 @@ from wfpy._static_plan import static_graph_document
 from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
-from wfpy.graph import WorkflowGraph
+from wfpy.graph import WorkflowGraph, node_definition
 
 
 @dataclass
@@ -77,6 +77,12 @@ def build_partial_graph(
         return _finalize_graph(graph, errors, partial=True)
 
     target_fn = _find_workflow_fn(module_ast, workflow_name)
+    if target_fn is None and not imports:
+        # A file of workflows written as classes only has no function to
+        # replay, but the static reading draws it.
+        drawn = static_graph_document(file_path, workflow_name, exc)
+        if drawn is not None:
+            return drawn
     if target_fn is None:
         errors.append(PartialError(message="Workflow function not found", file=file_path))
         graph = WorkflowGraph(name=workflow_name or "workflow")
@@ -192,7 +198,7 @@ def _build_from_real_module(
         if not name or name.startswith("_"):
             continue
         try:
-            if hasattr(val, "_wfpy_meta") or hasattr(val, "_wfpy_workflow"):
+            if node_definition(val) is not None:
                 graph.rename_actor_instance(val, name)
         except Exception:
             continue
@@ -326,6 +332,10 @@ def _call_name(func: ast.AST) -> str | None:
 
 
 def _expr_text(expr: ast.AST) -> str:
+    # A workflow port is the string's value, as the runtime names it: not
+    # its source text in quotes.
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
     try:
         return ast.unparse(expr)
     except Exception:

@@ -78,7 +78,9 @@ class Ports:
   A port named `Verdict` with no direction is an input. **Always state the direction.**
   A port without `direction="in"` or `direction="out"` is deprecated: wfpy warns of it
   at the line that declares it (a `FutureWarning`), and wfpy 2.0 will refuse it.
-- **Declare `ext=` on every `File` port, and return a path that ends in it.** The copy
+- **Declare `ext=` on every `File` port, and return a path that ends in it.**
+  `Port[File(ext=".md")]` says the same as `Port[File](ext=".md")`; give it once, since
+  two that differ are refused when the class is made. The copy
   wfpy makes of a file a task returns keeps that path's own suffix, and `ext` names it
   only when the path has none. Measured on ports of one task: `ext=".md"` handed `a` came
   out `writer__Bare__0.md`, `ext=".md"` handed `b.txt` came out `writer__Suffixed__0.txt`,

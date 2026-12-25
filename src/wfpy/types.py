@@ -375,13 +375,18 @@ class PortFactory:
         ext: str = "",
         validate: list[str] | None = None,
     ) -> PortDescriptor:
-        return PortDescriptor(
+        descriptor = PortDescriptor(
             name=name,
             port_type=self._type,
             direction=direction,
-            ext=ext,
+            ext=ext or _type_ext(self._type),
             validate=validate or [],
         )
+        if ext and _type_ext(self._type) and ext != _type_ext(self._type):
+            # Two extensions for one port: refused when the class is made
+            # (`extract_ports`), where the port has its name.
+            descriptor._ext_conflict = (ext, _type_ext(self._type))
+        return descriptor
 
     # Allow ``Port[int]()`` with no args — __set_name__ fills in the name.
     # Also allow bare ``Port[int]`` without calling (no parens).
@@ -390,9 +395,16 @@ class PortFactory:
             name=attr_name,
             port_type=self._type,
             direction="inout",
-            ext="",
+            ext=_type_ext(self._type),
             validate=[],
         )
+
+
+def _type_ext(port_type: Any) -> str:
+    """The extension a port's type gives it (``File(ext=".md")``), or ``""``.
+    A port's extension is its declaration's, by ``ext=`` or by its type."""
+    ext = port_type.ext if isinstance(port_type, Resource) else ""
+    return ext if isinstance(ext, str) else ""
 
 
 class Port(metaclass=_PortMeta):
@@ -431,6 +443,10 @@ class PortDescriptor:
     # share its declaration and however often their ports are read.
     _direction_warned: bool = dataclasses.field(
         default=False, init=False, repr=False, compare=False
+    )
+    # `ext=` and the type's extension, when the two differ (`PortFactory`).
+    _ext_conflict: tuple[str, str] | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
     )
 
     def __set_name__(self, owner: type, name: str) -> None:
@@ -549,6 +565,13 @@ def extract_ports(
             # class that writes it, so that a `Ports` that inherits it does
             # not come to hold it itself (its place in the order would move).
             setattr(written_in.get(attr_name, ports_cls), attr_name, desc)
+    for attr_name, desc in result.items():
+        if desc._ext_conflict is not None:
+            given, typed = desc._ext_conflict
+            raise TypeError(
+                f"{cls.__name__}.Ports.{attr_name}: two extensions, ext={given!r} and the "
+                f"type's {typed!r}. A port has one: give it by ext= or by the type, not both."
+            )
     for attr_name, desc in result.items():
         if desc.direction in ("in", "out") or desc._direction_warned:
             continue

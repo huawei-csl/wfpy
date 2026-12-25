@@ -76,6 +76,7 @@ from wfpy.graph import (
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
+    node_definition,
     warn_wiring_mistakes,
 )
 from wfpy.types import File, PortDescriptor, PortInstance, Resource, infer_resource_kind
@@ -624,6 +625,11 @@ class FifoPlan:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _control_name(graph: WorkflowGraph, port: ControlPortInstance) -> str:
+    record = graph.control_nodes.get(port.control_node_id)
+    return record.name if record is not None else port.control_name
+
+
 def build_plan(
     graph: WorkflowGraph,
     wf_def: WorkflowDef | None = None,
@@ -684,7 +690,9 @@ def build_plan(
             src_actor_name = ""
             src_port_name = src
         elif isinstance(src, ControlPortInstance):
-            src_actor_name = src.control_name
+            # Its construct's name as the body binds it (`rename_control_node`),
+            # given after the port was taken.
+            src_actor_name = _control_name(graph, src)
             src_port_name = src.port_name
         elif isinstance(src, PortInstance):
             src_actor_name = src.actor_instance._wfpy_instance_name
@@ -696,7 +704,7 @@ def build_plan(
             tgt_actor_name = ""
             tgt_port_name = tgt
         elif isinstance(tgt, ControlPortInstance):
-            tgt_actor_name = tgt.control_name
+            tgt_actor_name = _control_name(graph, tgt)
             tgt_port_name = tgt.port_name
         elif isinstance(tgt, PortInstance):
             tgt_actor_name = tgt.actor_instance._wfpy_instance_name
@@ -928,12 +936,15 @@ def _build_workflow_graph(
                     if not name or name.startswith("_"):
                         continue
                     try:
-                        if hasattr(val, "_wfpy_meta") or hasattr(val, "_wfpy_workflow"):
+                        if node_definition(val) is not None:
                             graph.rename_actor_instance(val, name)
                         # `l = loop(...)`: what the body calls the construct.
                         record = getattr(val, "_record", None)
-                        if isinstance(record, ControlNodeRecord):
-                            graph.control_local_names.setdefault(record.node_id, name)
+                        if isinstance(record, ControlNodeRecord) and (
+                            record.node_id not in graph.control_local_names
+                        ):
+                            graph.control_local_names[record.node_id] = name
+                            graph.rename_control_node(record.node_id, name)
                     except Exception:
                         continue
         elif wf_def.cls is not None:
@@ -3159,11 +3170,7 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
             f"{run_dir} is a run of {header.get('workflowName')!r}, not {workflow_name!r}"
         )
     if header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan):
-        raise ValueError(
-            f"{run_dir}: the workflow's graph changed since the run (its actors, their "
-            "kinds or its connections). An action's code can change before a resume; "
-            "its wiring cannot."
-        )
+        raise ValueError(_checkpoint_runtime.graph_changed(run_dir, header.get("wfpyVersion")))
     if "inputs" not in header:
         reason = header.get("inputsNotSaved") or (
             f"it was itself resumed from {header.get('resumedFrom')!r}; resume at a step "
@@ -3314,7 +3321,8 @@ def run(
         outputs = run(my_pipeline, inputs={"Input": 42})
         print(outputs["Output"])
     """
-    wf_def: WorkflowDef | None = getattr(target, "_wfpy_workflow", None)
+    held = getattr(target, "_wfpy_workflow", None)
+    wf_def: WorkflowDef | None = held if isinstance(held, WorkflowDef) else None
     if wf_def is None:
         raise TypeError(
             f"{target!r} is not a @workflow-decorated function or class. Apply @workflow first."

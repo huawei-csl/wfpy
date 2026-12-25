@@ -567,6 +567,14 @@ def via_helper():
 
 
 @workflow(outputs={"Output": int})
+def anonymous():
+    p = Pass()
+    connect(Src(value=1).Out, p.In)
+    connect(Src(value=2).Out, p.In)
+    connect(p.Out, "Output")
+
+
+@workflow(outputs={"Output": int})
 def alias():
     a = Src(value=1); b = Src(value=2); p = Pass()
     q = p
@@ -688,9 +696,12 @@ def test_a_streamblocks_node_reads_every_producer() -> None:
         connect(b.Out, d.stimulus)
         connect(d.out, "Out")
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    # Only the warning this is about: any other one given meanwhile, from
+    # this thread or another, is not this test's.
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
         _build_workflow_graph(flow._wfpy_workflow)
+    assert [str(w.message) for w in said if "d.stimulus" in str(w.message)] == []
 
 
 def test_a_class_workflow_s_connection_written_twice_is_said_at_its_line(
@@ -717,3 +728,60 @@ def test_a_class_workflow_s_connection_written_twice_is_said_at_its_line(
     [said] = [w for w in caught if "a second time" in str(w.message)]
     assert (said.filename, said.lineno) == (str(path), 9)
     assert str(said.message) == duplicate_connection_notice('"Out"', '"A"', 9)
+
+
+def test_a_node_made_in_a_connect_has_the_runtime_s_name_in_both(more: Path) -> None:
+    """Before, the runtime said `source_1.Out` (here `src_1.Out`) and the
+    sidecar's graph `Src(value=2).Out`, with no node of that name."""
+    line = _line(more, "    connect(Src(value=2).Out, p.In)")
+    text = second_producer_notice("p.In", "src.Out", "src_1.Out")
+    assert _warned(more, "anonymous") == [(line, text)]
+    assert _noticed(more, "anonymous") == [("p", line, text)]
+    answer = _handle_request(
+        {"file": str(more), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "anonymous"}}
+    )
+    graph = (answer.diagnostic or {})["graph"]
+    assert {n["id"]: n.get("ref") for n in graph["nodes"] if n.get("ref")} == {
+        "p": "Pass",
+        "src": "Src",
+        "src_1": "Src",
+    }
+    assert [e["edgeId"] for e in graph["edges"]] == [
+        "e:n:src:p:Out->n:p:p:In",
+        "e:n:src_1:p:Out->n:p:p:In",
+        "e:n:p:p:Out->wf:Output",
+    ]
+
+
+def test_a_control_construct_has_its_body_s_name_in_every_text(more: Path, tmp_path: Path) -> None:
+    """Before, the warning said `l2.item` while the leftovers, the queue ids
+    and the run's records said `loop_1.item-->p.In`."""
+    import json
+
+    from wfpy.runner import _build_workflow_graph, build_plan
+
+    module = _load_module(str(more))
+    wf_def = module.twoloops._wfpy_workflow
+    [said] = _warned(more, "twoloops")
+    assert said[1].startswith("p.In: l2.item is connected into this input port after l1.item.")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # said above, by `_warned`
+        plan = build_plan(_build_workflow_graph(wf_def), wf_def)
+    assert sorted(q.id for q in plan.all_queues) == [
+        "l1.item-->p.In",
+        "l2.item-->p.In",
+        "p.Out-->WF.Output",
+    ]
+    assert sorted(a.name for a in plan.actors) == ["l1", "l2", "p"]
+    out = tmp_path / "out"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        run(module.twoloops, out_dir=out, run_id="r")
+    trace = json.loads((out / "r" / "run.wf-queues.json").read_text(encoding="utf-8"))
+    assert [left["queueId"] for left in trace["leftovers"]] == ["l2.item-->p.In"]
+    from wfpy.graph import export_graph_json
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        graph = export_graph_json(_build_workflow_graph(wf_def))["graph"]
+    assert sorted(n["label"] for n in graph["nodes"] if n["kind"] == "loop") == ["l1", "l2"]

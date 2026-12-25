@@ -110,11 +110,18 @@ def static_graph_document(
     index.use_text(file_path, source_text)
     if workflow_name is None and tree is not None:
         workflow_name = _default_workflow(tree, index, file_path)
-    try:
-        engine = RewriteEngine(file_path, module, source_text, faults)
-        payload = engine.export_workflow_graph(workflow=workflow_name, include_nested=False)
-    except RewriteError:
-        return None
+    written_as_class = (
+        _class_workflow(tree, workflow_name) if tree is not None and workflow_name else None
+    )
+    if written_as_class is not None:
+        # A workflow written as a class: the sidecar's export reads functions.
+        payload = _class_workflow_payload(written_as_class, source_text, index, file_path)
+    else:
+        try:
+            engine = RewriteEngine(file_path, module, source_text, faults)
+            payload = engine.export_workflow_graph(workflow=workflow_name, include_nested=False)
+        except RewriteError:
+            return None
 
     document, doc_ids = _document(payload, index, file_path)
 
@@ -133,6 +140,89 @@ def static_graph_document(
             owner = owner_of(tree, int(raised["line"]))
             _flag(document, payload, doc_ids, owner, str(raised["message"]))
     return document
+
+
+# ── A workflow written as a class ───────────────────────────────────────
+
+
+def _class_workflow(tree: ast.Module, name: str) -> ast.ClassDef | None:
+    """The top-level `@workflow` class `name` of the file, if it is one."""
+    for statement in tree.body:
+        if (
+            isinstance(statement, ast.ClassDef)
+            and statement.name == name
+            and any(_decorator_name(d) == "workflow" for d in statement.decorator_list)
+        ):
+            return statement
+    return None
+
+
+def _class_workflow_payload(
+    node: ast.ClassDef, text: str, index: ProjectIndex, file_path: str
+) -> dict[str, Any]:
+    """The static reading of a workflow written as a class, in the sidecar's
+    shape: its boundary ports (`inputs=`/`outputs=` of its decorator, else
+    its `Ports`, each on the side the runtime takes it for) and the
+    `connections` its body writes as a literal list of name pairs, which the
+    runtime connects as the workflow's own ports (`runner._build_workflow_graph`)."""
+    from wfpy._project_index import workflow_ports
+
+    declared = workflow_ports(text, Path(file_path), cast(Any, node))
+    if not declared:
+        declared = declared_ports(index, file_path, node.name) or []
+    nodes: list[dict[str, Any]] = []
+    for direction, kind in (("in", "wf-input"), ("out", "wf-output")):
+        for port in sorted(
+            (p for p in declared if p.get("direction") == direction),
+            key=lambda p: str(p.get("name")),
+        ):
+            name = str(port.get("name"))
+            entry: dict[str, Any] = {
+                "id": f"wf:{name}",
+                "name": name,
+                "direction": "out" if kind == "wf-input" else "in",
+                "type": port.get("type", "any"),
+                "role": "data",
+            }
+            if isinstance(port.get("ext"), str) and port["ext"]:
+                entry["ext"] = port["ext"]
+            if port.get("line"):
+                entry["location"] = {"file": file_path, "line": port["line"]}
+            node_id = f"{'wf:input' if kind == 'wf-input' else 'wf:output'}:{name}"
+            nodes.append(
+                {
+                    "id": node_id,
+                    "kind": kind,
+                    "label": name,
+                    "scope": "scope:root",
+                    "ports": [entry],
+                }
+            )
+    edges: list[dict[str, Any]] = []
+    for statement in node.body:
+        if not (
+            isinstance(statement, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "connections" for t in statement.targets)
+            and isinstance(statement.value, (ast.List, ast.Tuple))
+        ):
+            continue
+        for pair in statement.value.elts:
+            ends = pair.elts if isinstance(pair, (ast.Tuple, ast.List)) else []
+            names = [
+                e.value for e in ends if isinstance(e, ast.Constant) and isinstance(e.value, str)
+            ]
+            if len(ends) != 2 or len(names) != 2:
+                continue
+            edges.append(
+                {
+                    "id": f"e{len(edges) + 1}",
+                    "from": {"kind": "workflow", "port": names[0], "portId": f"wf:{names[0]}"},
+                    "to": {"kind": "workflow", "port": names[1], "portId": f"wf:{names[1]}"},
+                    "scope": "scope:root",
+                    "location": {"file": file_path, "line": statement.lineno},
+                }
+            )
+    return {"workflow": node.name, "nodes": nodes, "edges": edges}
 
 
 # ── From the static reading to the runtime's document ──────────────────
@@ -514,7 +604,10 @@ def _document(
         count = made.get(class_name, 0)
         made[class_name] = count + 1
         key = name
-        if last[name] != position:
+        if node.get("unnamed"):
+            # Made in a `connect()`: the sidecar gave it the runtime's name.
+            pass
+        elif last[name] != position:
             # The name is bound again further down, and the runtime names a
             # node by the name it has at the end. This one keeps the name it
             # was made with (`graph.WorkflowGraph.register_actor`).
@@ -533,7 +626,7 @@ def _document(
         # `graph.actors` in the runtime's order: a node that kept the name it
         # was made with stays where it was made, a named one is where its
         # name was first bound.
-        order = (0, position) if key != name else (1, first[name])
+        order = (0, position) if key != name or node.get("unnamed") else (1, first[name])
         actors.append((order, position, binding, actor))
         declared_directions = {
             str(entry["attr"]): str(entry["declared"])
@@ -555,6 +648,12 @@ def _document(
         taken.add(key)
         graph.actors[key] = actor
         graph._creation_order.append(("actor", key))
+    # A control construct is named as the body binds it, as the runtime
+    # names it once the body has returned (`WorkflowGraph.rename_control_node`):
+    # the last one bound to a name.
+    for name, record in controls.items():
+        if name.isidentifier():
+            graph.rename_control_node(record.node_id, name)
 
     for edge in payload.get("edges", []):
         ends: list[Any] = []
