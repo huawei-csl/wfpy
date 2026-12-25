@@ -71,6 +71,34 @@ def _no_model_host_left() -> Iterator[None]:
     for h in left:
         h.kill()
     assert not left, f"model hosts still running after the tests: {[h.pid for h in left]}"
+    # A host's models each run in a process of its own, which ends with it.
+    hosts = {h.pid for h in _STARTED if h.pid}
+    deadline = time.monotonic() + 10
+    while (workers := _model_processes(hosts)) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    for pid in workers:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    assert not workers, f"model processes still running after the tests: {workers}"
+
+
+def _model_processes(hosts: set[int]) -> list[int]:
+    """The model processes (``_model_host.py --worker``) of these hosts that
+    run, found by their command line, which names their host."""
+    if os.name != "posix" or not hosts:
+        return []
+    listed = subprocess.run(
+        ["ps", "-A", "-ww", "-o", "pid=,args="], capture_output=True, text=True, check=False
+    ).stdout
+    found = []
+    for line in listed.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        words = args.split()
+        if "--worker" in words and words.index("--worker") + 2 < len(words):
+            host = words[words.index("--worker") + 2]
+            if host.isdigit() and int(host) in hosts:
+                found.append(int(pid))
+    return found
 
 
 @pytest.fixture(autouse=True)
@@ -2808,16 +2836,25 @@ def test_a_cancel_read_before_its_generation_cancels_it(tmp_path: Path) -> None:
             host.cancel(rid)
 
 
-def test_a_load_has_a_limit_of_its_own_and_its_host_is_killed_past_it(tmp_path: Path) -> None:
+def test_a_load_has_a_limit_of_its_own_and_its_models_process_is_killed_past_it(
+    tmp_path: Path,
+) -> None:
+    """A load in the library offers no point at which to stop: past its
+    limit, the host kills the model's process, answers within the grace,
+    and is kept; the run's end then closes it."""
     source = _project(
         tmp_path,
         '[hosts.default]\nload_timeout_s = 0.5\n[models.heavy]\nengine = "fake"\nload_ms = 30000\n',
     )
     count = len(_STARTED)
-    with pytest.raises(ModelHostTimeout, match="loading took longer than load_timeout_s = 0.5 s"):
+    with pytest.raises(
+        ModelHostTimeout,
+        match="loading took longer than load_timeout_s = 0.5 s",
+    ) as err:
         _run(_flow(_illustrator(model="heavy", timeout_ms=60_000)), tmp_path, source)
+    assert str(err.value).endswith("; the model's process was stopped, and the host kept")
     (host,) = _started_since(count)
-    assert host._proc.returncode not in (0, None)
+    assert host._proc.returncode == 0
 
 
 def test_a_load_is_not_counted_against_timeout_ms(tmp_path: Path) -> None:
@@ -3186,7 +3223,7 @@ print(json.dumps(result))
 
 
 _IN_A_BODY = """
-import json, os, signal, sys, threading, time
+import json, os, signal, subprocess, sys, threading, time
 from pathlib import Path
 from wfpy import action, guard, if_, loop, run, task
 from wfpy._model_host_client import REGISTRY, ModelHost
@@ -3314,13 +3351,23 @@ if with_other:
         time.sleep(0.05)
     result.update(other=other, other_in_flight=sent["other_in_flight"])
 if times == 2:
-    # A program's stop at once signals no process: the host is left to the
-    # registry's rule, which kills a host that ignores the cancel after the
-    # grace.
+    # A program's stop at once signals no process: the host kills its
+    # model's process, which ignores the cancel, at half the grace, and
+    # lives on.
     result["status_at_return"] = hosts[0]._proc.poll()
+
+    def workers():
+        found = subprocess.run(
+            ["pgrep", "-P", str(hosts[0].pid), "-f", "_model_host.py --worker"],
+            capture_output=True,
+            text=True,
+        )
+        return found.stdout.split()
+
     deadline = time.monotonic() + 30
-    while hosts[0]._proc.poll() is None and time.monotonic() < deadline:
+    while workers() and time.monotonic() < deadline:
         time.sleep(0.05)
+    result["workers"] = workers()
 result.update(hosts=len(hosts), status=hosts[0]._proc.poll())
 REGISTRY.run_finished()
 print(json.dumps(result))
@@ -3349,8 +3396,8 @@ def test_an_interrupt_in_a_generation_of_a_control_body_cancels_it(
     keeps its host and its generation; one that ends anyway, in a decode a
     cancel does not stop, leaves no file. Twice: the second interrupt, in the
     cancel's grace, ends the run at once; the host, which a program's run
-    signals no process of, is killed by the registry's own rule at the end
-    of the grace (3 s here)."""
+    signals no process of, kills the model's process, which ignores the
+    cancel, at half the grace (3 s here), and lives on."""
     script = _script(tmp_path, _IN_A_BODY)
     slow, steps = _SLOW_MODEL[model]
     with_other = times == 1 and model == "steps"
@@ -3394,7 +3441,7 @@ def test_an_interrupt_in_a_generation_of_a_control_body_cancels_it(
         assert result["again"] == 1 and result["status"] is None, result
     else:
         assert result["status_at_return"] is None, result
-        assert result["status"] == -signal.SIGKILL, result
+        assert result["workers"] == [] and result["status"] is None, result
 
 
 @pytest.mark.skipif(os.name != "posix", reason="SIGINT to itself")
@@ -3766,10 +3813,10 @@ def test_an_interrupt_in_a_generations_own_wait_interrupts_the_runs_others_at_on
         ):
             generate(host, load, request, timeout_s=600, generations=generations)
         watcher.join(30)
-        # Marked at the interrupt, before the grace was over and the host
-        # killed: the step ignored the cancel.
-        assert order[:2] == ["sibling interrupted=True", "killed"], order
-        assert not host.running()
+        # Marked at the interrupt: the step ignored the cancel, and the host
+        # killed the model's process within the grace, and lives on.
+        assert order == ["sibling interrupted=True"], order
+        assert host.running()
 
 
 @_ON_THE_MAIN_THREAD
@@ -3795,10 +3842,11 @@ def test_an_interrupt_during_a_timeouts_cancel_waits_out_that_cancel_only(
             generate(host, load, request, timeout_s=0.5)
         # The interrupt comes in the grace of the cancel sent at the limit:
         # it waits that out, and sends no second cancel with a grace of its
-        # own. The limit and the grace are 1.5 s.
+        # own. The limit and the grace are 1.5 s. The host killed the model's
+        # process, which ignored the cancel, and lives on.
         assert len(cancels) == 1, cancels
         assert time.monotonic() - started < 1.5 + 5
-        assert not host.running()
+        assert host.running()
 
 
 class _PollSpy:

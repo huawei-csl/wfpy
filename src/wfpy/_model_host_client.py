@@ -543,6 +543,7 @@ class ModelHost:
                     "threads": self.spec.threads,
                     "memoryMb": self.spec.memory_mb,
                     "headroomMb": self.spec.headroom_mb,
+                    "cancelGraceS": self.spec.cancel_grace_s,
                 },
                 timeout=HELLO_TIMEOUT_S,
                 limit=limit,
@@ -2019,9 +2020,10 @@ def _downloading(host: ModelHost, rid: int) -> bool:
 
 
 def _past_load_timeout(host: ModelHost, rid: int) -> None:
-    """A load or a pull past ``load_timeout_s``: a download is cancelled, and
-    the host kept if it ends it within the grace; a load in the library,
-    which cannot be stopped, ends with the host."""
+    """A load or a pull past ``load_timeout_s``: it is cancelled, and the
+    host kept if it answers within the grace. A download ends at once; a
+    load in the library, which cannot be stopped, ends with the model's own
+    process, which the host kills, and nothing else."""
     spec = host.spec
     limit = spec.limit("load_timeout_s")
     if _downloading(host, rid):
@@ -2032,8 +2034,15 @@ def _past_load_timeout(host: ModelHost, rid: int) -> None:
             + ("" if ended is not None else ", and the host with it")
             + ". The files it completed stay in the cache, and a later download fetches the rest"
         )
-    host.kill()
-    raise ModelHostTimeout(f"loading took longer than {limit}; the host was stopped")
+    ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+    raise ModelHostTimeout(
+        f"loading took longer than {limit}; "
+        + (
+            "the model's process was stopped, and the host kept"
+            if ended is not None
+            else "the host was stopped"
+        )
+    )
 
 
 def _stop_load(host: ModelHost, rid: int, who: str = "the run") -> str:
@@ -2041,7 +2050,7 @@ def _stop_load(host: ModelHost, rid: int, who: str = "the run") -> str:
     what it was doing. The cancel is not waited for: the host ends a
     download at once (it kills the process that downloads), a load that has
     not begun its download does not begin it, and one in the library's load
-    ends on the host, where the next firing finds the model loaded."""
+    ends with the model's process, which the host kills."""
     spec = host.spec
     downloading = _downloading(host, rid)
     grace = spec.limit("cancel_grace_s")

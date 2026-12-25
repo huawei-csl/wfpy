@@ -1,6 +1,11 @@
 """A stand-in for ``torch.cuda``: one device of the capability, kernels and
 free memory the ``WFPY_STUB_*`` variables give, and PyTorch's caching
-allocator on it. Memory a stand-in pipeline holds (``Memory``) is allocated
+allocator on it. The device is shared by every process of the stand-ins
+that names one ``WFPY_STUB_DEVICE`` folder, as a host's model processes
+share a card: each writes there what it holds (its reserved memory and its
+CUDA context, ``WFPY_STUB_CONTEXT_MB``, made at its first call that uses the
+device, as the real one is), and the free memory is the card's less all of
+it, from the processes that are alive. Memory a stand-in pipeline holds (``Memory``) is allocated
 while the object lives and reserved until ``empty_cache`` gives back what
 nothing allocates: as with the real allocator, a tensor that an error's
 traceback still holds, or a cycle of references that no collection has
@@ -11,6 +16,7 @@ allocated within one generation, with no cache left from an earlier one."""
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any
 
@@ -19,7 +25,52 @@ import _wfpy_stub as stub
 import torch
 
 _GUARD = threading.RLock()
-_STATE = {"allocated": 0, "reserved": 0, "peak": 0, "peak_reserved": 0}
+_STATE = {"allocated": 0, "reserved": 0, "peak": 0, "peak_reserved": 0, "context": -1}
+
+
+def _touch() -> None:
+    """The device used: the process's context made at its first use, and
+    what it holds written to the device's folder."""
+    with _GUARD:
+        if _STATE["context"] < 0:
+            context = int(stub.number("CONTEXT_MB", 0) * stub.MIB)
+            free = int(stub.number("FREE_MB", 30000) * stub.MIB) - _others()
+            if context > free:
+                # As CUDA fails to make a context on a card that has no room
+                # for it.
+                raise RuntimeError("CUDA error: out of memory")
+            _STATE["context"] = context
+        folder = stub.setting("DEVICE")
+        if not folder:
+            return
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, str(os.getpid()))
+        with open(path + ".tmp", "w", encoding="utf-8") as fp:
+            fp.write(str(_STATE["reserved"] + _STATE["context"]))
+        os.replace(path + ".tmp", path)
+
+
+def _others() -> int:
+    """What the other live processes of the device hold."""
+    folder = stub.setting("DEVICE")
+    total = 0
+    if not folder or not os.path.isdir(folder):
+        return 0
+    for name in os.listdir(folder):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            os.kill(int(name), 0)
+        except ProcessLookupError:
+            continue
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as fp:
+                total += int(fp.read() or 0)
+        except (OSError, ValueError):
+            continue
+    return total
 
 
 def _in_blocks(size: int) -> int:
@@ -38,6 +89,7 @@ class _Memory:
             _STATE["reserved"] = max(_STATE["reserved"], _in_blocks(_STATE["allocated"]))
             _STATE["peak"] = max(_STATE["peak"], _STATE["allocated"])
             _STATE["peak_reserved"] = max(_STATE["peak_reserved"], _STATE["reserved"])
+        _touch()
 
     def __del__(self) -> None:
         try:
@@ -77,8 +129,15 @@ def get_arch_list() -> list[str]:
 
 def mem_get_info(device: Any = None) -> tuple[int, int]:
     """The device's free memory: ``WFPY_STUB_FREE_MB`` less what this
-    process reserves."""
-    free = int(stub.number("FREE_MB", 30000) * stub.MIB) - _STATE["reserved"]
+    process reserves and its context, and what the other processes of the
+    device hold."""
+    _touch()
+    free = (
+        int(stub.number("FREE_MB", 30000) * stub.MIB)
+        - _STATE["reserved"]
+        - _STATE["context"]
+        - _others()
+    )
     return max(free, 0), int(32768 * stub.MIB)
 
 
@@ -108,6 +167,7 @@ def reset_peak_memory_stats(device: Any = None) -> None:
 def empty_cache() -> None:
     with _GUARD:
         _STATE["reserved"] = _in_blocks(_STATE["allocated"])
+    _touch()
     stub.record(
         "torch.cuda.empty_cache",
         allocated_mb=_STATE["allocated"] // stub.MIB,
