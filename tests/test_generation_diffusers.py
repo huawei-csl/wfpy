@@ -6144,7 +6144,7 @@ def load(key):
     return {"op": "load", "key": key, "engine": "fake", "name": key, "model": key, "settings": {}}
 
 REGISTRY.run_started()
-host, _ = REGISTRY.host_for(HostSpec(name="two-processes", python=sys.executable))
+host, _ = REGISTRY.host_for(HostSpec(name="two-processes", python=sys.argv[1]))
 a = host.request(load("a"), timeout=60)
 b = host.request(load("b"), timeout=60)
 host.request({"op": "release", "key": "b"}, timeout=60)
@@ -6155,14 +6155,20 @@ time.sleep(600)
 
 @_SYSTEMS
 def test_wfpy_killed_outright_leaves_neither_a_loaded_nor_an_empty_process(
-    tmp_path: Path, host_python: str
+    tmp_path: Path, host_python: str, on_system: str
 ) -> None:
     """No group kill comes when wfpy is killed outright: the host's own end
     ends its processes, the empty one too. On macOS (``macos-on-linux``)
     there is no PR_SET_PDEATHSIG to end them as well."""
     script = tmp_path / "wfpy_run.py"
     script.write_text(_A_LOADED_AND_AN_EMPTY_PROCESS)
-    proc = subprocess.Popen([host_python, str(script)], stdout=subprocess.PIPE, text=True)
+    # wfpy on this interpreter, which has it; the host on the stand-ins'.
+    proc = subprocess.Popen(
+        [sys.executable, str(script), host_python],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path, on_system),
+    )
     pids: list[int] = []
     try:
         assert proc.stdout is not None
