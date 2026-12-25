@@ -425,6 +425,65 @@ class Up:
 
 """
 
+VARIADIC = (
+    "from wfpy import Port, action, connect, task, workflow\n"
+    + UP
+    + """
+XS = [2, 3]
+KW = {"z": 4}
+
+
+@workflow(inputs={"data": str}, outputs={"res": str})
+def child(k: int = 1, *rest: int, tag: str = "d", **extra: int) -> None:
+    u = Up()
+    connect("data", u.In)
+    connect(u.Out, "res")
+
+
+alias = child
+
+
+def helper(n: int):
+    return child(n, tag="helper")
+
+
+@workflow(
+    inputs={"data": str},
+    outputs={"A": str, "C": str, "S": str, "T": str, "U": str, "M": str, "D": str, "E": str},
+)
+def main() -> None:
+    a = child(5)
+    c = child(1, 2, 3, z=9)
+    s = child(1, *XS)
+    t = child(*XS)
+    u = child(1, **KW)
+    m = child(
+        1,
+        (2 +
+         3),
+        z=4,  y = 5,
+    )
+    d = alias(7, 8)
+    e = helper(8)
+    connect("data", a.data)
+    connect("data", c.data)
+    connect("data", s.data)
+    connect("data", t.data)
+    connect("data", u.data)
+    connect("data", m.data)
+    connect("data", d.data)
+    connect("data", e.data)
+    connect(a.res, "A")
+    connect(c.res, "C")
+    connect(s.res, "S")
+    connect(t.res, "T")
+    connect(u.res, "U")
+    connect(m.res, "M")
+    connect(d.res, "D")
+    connect(e.res, "E")
+"""
+)
+
 CASES = {
     # `Port[T]("Text")` and `Port[T](name="Shout")`: the port goes by that name.
     "a port declared with its own name": """from wfpy import Port, action, connect, task, workflow
@@ -533,6 +592,19 @@ def flow() -> None:
     connect(Up().Out, "res")
     connect(a.Out, "res")
 """,
+    # `q = p` names no node: the node is `p`, and `q.In` its port.
+    "a node reached by another name": "from wfpy import Port, action, connect, task, workflow\n"
+    + UP
+    + """
+@workflow(inputs={"data": str}, outputs={"res": str})
+def flow() -> None:
+    p = Up()
+    q = p
+    connect("data", q.In)
+    connect(q.Out, "res")
+""",
+    # A workflow called by an alias of it, and one a helper returns.
+    "a workflow called by an alias, and one a helper returns": VARIADIC,
     # With no `--workflow`, the command takes the first by name of several.
     "two workflows, the first by name second in the file": (
         "from wfpy import Port, action, connect, task, workflow\n"
@@ -1179,3 +1251,62 @@ def test_the_stub_names_a_workflow_port_as_the_runtime_does() -> None:
 
     assert _expr_text(ast.parse('"Doc"', mode="eval").body) == "Doc"
     assert _expr_text(ast.parse("a.Out", mode="eval").body) == "a.Out"
+
+
+# What a nested workflow's `*rest` and `**extra` take, as the call writes it:
+# the same in the sidecar's static export, in the document of a file that
+# does not import, and in the runtime's (which adds the value the body ran
+# with). Absent where the source does not say which arguments they take.
+VARIADIC_TEXTS = {
+    "a": {"rest": "", "extra": ""},
+    "c": {"rest": "2, 3", "extra": "z=9"},
+    "s": {"rest": "*XS", "extra": ""},
+    "t": {"extra": ""},
+    "u": {"rest": ""},
+    "m": {"rest": "(2 +\n         3)", "extra": "z=4, y = 5"},
+    "d": {"rest": "8", "extra": ""},
+    # Made in a helper: the call's text is the helper's, not the workflow's.
+    "e": {},
+}
+
+
+def test_a_variadic_parameter_says_the_call_s_text_in_every_export(tmp_path: Path) -> None:
+    good = tmp_path / "good.py"
+    good.write_text(VARIADIC, encoding="utf-8")
+    broken = tmp_path / "broken.py"
+    broken.write_text("import not_a_module_of_this_test\n" + VARIADIC, encoding="utf-8")
+
+    def said(entries: list[dict[str, Any]] | None) -> list[tuple[str, str, str]]:
+        return [(e["name"], e["variadic"], e["type"]) for e in entries or []]
+
+    def texts(entries: list[dict[str, Any]] | None) -> dict[str, str]:
+        return {e["name"]: e["expression"] for e in entries or [] if "expression" in e}
+
+    runtime = {
+        n["id"].rsplit(":", 1)[-1]: n["meta"].get("variadicParameters")
+        for n in _best_effort(good)["graph"]["nodes"]
+        if n["kind"] == "workflow"
+    }
+    static = {
+        n["id"].rsplit(":", 1)[-1]: n["meta"].get("variadicParameters")
+        for n in _best_effort(broken)["graph"]["nodes"]
+        if n["kind"] == "workflow"
+    }
+    answer = _handle_request(
+        {"file": str(good), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "main"}}
+    )
+    assert answer.diagnostic is not None
+    sidecar = {
+        n["id"]: (n.get("metadata") or {}).get("variadicParameters")
+        for n in answer.diagnostic["graph"]["nodes"]
+        if n.get("ref")
+    }
+    assert set(runtime) == set(static) == set(sidecar) == set(VARIADIC_TEXTS)
+    for name, expected in VARIADIC_TEXTS.items():
+        whole = [("rest", "positional", "tuple"), ("extra", "keyword", "dict")]
+        assert said(runtime[name]) == said(static[name]) == said(sidecar[name]) == whole, name
+        assert texts(runtime[name]) == texts(static[name]) == texts(sidecar[name]) == expected, name
+        assert all("value" in e for e in runtime[name] or [])
+        assert not any("value" in e for e in [*(static[name] or []), *(sidecar[name] or [])])
+    values = {e["name"]: e["value"] for e in runtime["c"] or []}
+    assert values == {"rest": "(2, 3)", "extra": "{'z': 9}"}

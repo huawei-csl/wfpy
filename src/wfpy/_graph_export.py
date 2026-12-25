@@ -260,10 +260,11 @@ def _workflow_parameter_entries(
         text, node = found
         written = {p["name"]: p for p in _source_text.signature_parameters(text, node)}
     positional = [p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-    expressions = _source_text.call_expressions(
-        _source_text.instantiation_call(getattr(rec.instance, "_wfpy_source", None), wf_def.name),
-        positional,
-    )
+    call = _source_text.instantiation_call(getattr(rec.instance, "_wfpy_source", None), wf_def.name)
+    expressions = _source_text.call_expressions(call, positional)
+    # `*rest` and `**extra` as the call writes them (`2, 3`, `z=9`), where
+    # the source says which arguments they take.
+    spread = _source_text.variadic_expressions(signature, call)
     parameters: list[dict[str, Any]] = []
     definition_params: list[dict[str, Any]] = []
     variadics: list[dict[str, Any]] = []
@@ -289,6 +290,8 @@ def _workflow_parameter_entries(
             said: dict[str, Any] = {"name": p.name, "variadic": variadic, "type": type_name}
             if p.name in values:
                 said["value"] = repr(values[p.name])
+            if p.name in spread:
+                said["expression"] = spread[p.name]
             variadics.append(said)
             continue
         definition_param: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}

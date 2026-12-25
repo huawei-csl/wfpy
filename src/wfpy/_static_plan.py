@@ -705,6 +705,10 @@ def _document(
             meta["agent"] = read["agent"]
             if isinstance(read.get("definitionAnnotations"), list):
                 meta["definitionAnnotations"] = read["definitionAnnotations"]
+        if isinstance(read, dict) and isinstance(read.get("variadicParameters"), list):
+            # A workflow's `*rest` and `**extra`, with the call's text of
+            # what each takes; the value is a run's.
+            meta["variadicParameters"] = read["variadicParameters"]
         place = _place(node.get("location"), file_path)
         if place:
             meta["source"] = place

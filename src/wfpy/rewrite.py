@@ -2840,6 +2840,89 @@ class RewriteEngine:
 
         return helper_fn, self._build_call_bindings(helper_fn, call)
 
+    def _made_by(self, node: dict[str, Any], call: cst.Call, *, read: bool = True) -> None:
+        """Keep the call that made `node` (a node of the static export) for
+        what the export reads of it later (`_variadic_entries`); `read`
+        False where its text is not the workflow's (a helper's call)."""
+        calls: dict[int, tuple[dict[str, Any], cst.Call, bool]] = self.__dict__.setdefault(
+            "_node_calls", {}
+        )
+        calls[id(node)] = (node, call, read)
+
+    def _call_of(self, node: dict[str, Any]) -> tuple[cst.Call, bool] | None:
+        kept = self.__dict__.get("_node_calls", {}).get(id(node))
+        return (kept[1], kept[2]) if kept is not None and kept[0] is node else None
+
+    @staticmethod
+    def _returned_call(helper: cst.FunctionDef) -> cst.Call | None:
+        """The call a helper ends in (`return child(n)`), if it does."""
+        body = helper.body.body if isinstance(helper.body, cst.IndentedBlock) else []
+        last = body[-1] if body else None
+        if isinstance(last, cst.SimpleStatementLine) and len(last.body) == 1:
+            ret = last.body[0]
+            if isinstance(ret, cst.Return) and isinstance(ret.value, cst.Call):
+                return ret.value
+        return None
+
+    def _variadic_entries(
+        self, index: Any, defined: Any, ref: str, node: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """A workflow node's `*rest` and `**extra`, as the runtime's export
+        says them (`_graph_export._workflow_parameter_entries`) less the
+        value, which only a run knows: the call's text of the arguments
+        each takes (`_source_text.variadic_expressions`)."""
+        import ast
+
+        from wfpy._source_text import signature_from_ast, variadic_expressions
+
+        kept = self._call_of(node)
+        if kept is None or defined is None or defined[0] != "workflow" or "(" in ref:
+            return []
+        call, read = kept
+        made = index.definition_node(defined[1])
+        if not isinstance(made, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return []
+        signature = signature_from_ast(made.args)
+        # The call's text as the file has it, its later lines at the file's
+        # columns (`code_for_node` would write them at the block's own
+        # indentation): the runtime's reading of the file gives the same.
+        place = self._positions_of(call)
+        if place is None:
+            return []
+        lines = self.module.code.splitlines(keepends=True)
+        if place.end.line > len(lines):
+            return []
+        first, last = place.start.line - 1, place.end.line - 1
+        if first == last:
+            written = lines[first][place.start.column : place.end.column]
+        else:
+            written = (
+                lines[first][place.start.column :]
+                + "".join(lines[first + 1 : last])
+                + lines[last][: place.end.column]
+            )
+        try:
+            parsed = ast.parse(written, mode="eval").body
+        except SyntaxError:
+            return []
+        if not isinstance(parsed, ast.Call):
+            return []
+        spread = variadic_expressions(signature, (written, parsed)) if read else {}
+        entries: list[dict[str, Any]] = []
+        for p in signature.parameters.values():
+            if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+                continue
+            positional = p.kind is p.VAR_POSITIONAL
+            entry: dict[str, Any] = {
+                "name": p.name,
+                "variadic": "positional" if positional else "keyword",
+                "type": "tuple" if positional else "dict",
+            }
+            if p.name in spread:
+                entry["expression"] = spread[p.name]
+            entries.append(entry)
+        return entries
+
     def _made_name(self, callee: str) -> str:
         """The name the runtime gives the next node made by ``callee`` when
         the body binds it to no name (`graph.register_actor`): its class's
@@ -2860,11 +2943,16 @@ class RewriteEngine:
         visited_helpers: set[str] | None = None,
         positions: Any | None = None,
         scope: str = "scope:root",
+        aliases: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
         nodes: list[dict[str, Any]] = []
         edges: list[dict[str, Any]] = []
         instance_to_type: dict[str, str] = {}
         active_helpers = set(visited_helpers or set())
+        # A name bound to a node another name holds (`q = p`): the node is
+        # `p`'s, as the run names it (the first name the body writes), and
+        # `q.In` is its port. Shared with the scopes inside this one.
+        aliases = aliases if aliases is not None else {}
 
         def _loc(node: cst.CSTNode) -> dict[str, Any] | None:
             # Best-effort source location from libcst PositionProvider metadata.
@@ -2886,6 +2974,7 @@ class RewriteEngine:
                     visited_helpers=active_helpers,
                     positions=positions,
                     scope=child_scope,
+                    aliases=aliases,
                 )
                 nodes.extend(nested_nodes)
                 edges.extend(nested_edges)
@@ -2894,6 +2983,20 @@ class RewriteEngine:
             if not isinstance(stmt, cst.SimpleStatementLine):
                 continue
             for simple in stmt.body:
+                if isinstance(simple, cst.Assign):
+                    for assigned in simple.targets:
+                        if isinstance(assigned.target, cst.Name):
+                            aliases.pop(assigned.target.value, None)
+                    if (
+                        len(simple.targets) == 1
+                        and isinstance(simple.targets[0].target, cst.Name)
+                        and isinstance(simple.value, cst.Name)
+                    ):
+                        held = aliases.get(simple.value.value, simple.value.value)
+                        if held in instance_to_type or held in aliases.values() or any(
+                            str(n.get("id")) == held for n in nodes
+                        ):
+                            aliases[simple.targets[0].target.value] = held
                 for target, call, written_at in _assigned_calls(simple):
                     helper_call = self._get_same_file_helper_call(call)
                     if helper_call is not None:
@@ -2910,6 +3013,37 @@ class RewriteEngine:
                             nodes.extend(nested_nodes)
                             edges.extend(nested_edges)
                             instance_to_type.update(nested_instances)
+                            # `e = helper(8)` of a helper that ends in `return
+                            # child(n, ...)`: the node it returns, named as the
+                            # body binds it, as a run names it.
+                            returned = self._returned_call(helper_fn)
+                            if isinstance(target, cst.Name) and returned is not None:
+                                callee = self._resolve_expr_code(returned.func, helper_bindings)
+                                self._made_name(callee)
+                                loc = _loc(returned)
+                                node = {
+                                    "id": target.value,
+                                    "ref": callee,
+                                    "kind": "task",
+                                    "args": [
+                                        self._resolve_expr_code(arg.value, helper_bindings)
+                                        for arg in returned.args if arg.keyword is None
+                                    ],
+                                    "kwargs": {
+                                        _expr_to_code(arg.keyword): self._resolve_expr_code(
+                                            arg.value, helper_bindings
+                                        )
+                                        for arg in returned.args if arg.keyword is not None
+                                    },
+                                    "scope": scope,
+                                    **({"location": loc} if loc else {}),
+                                }
+                                instance_to_type[target.value] = callee
+                                # Written in the helper, not in the workflow: the
+                                # call's text is the helper's (the runtime's says
+                                # none either).
+                                self._made_by(node, returned, read=False)
+                                nodes.append(node)
                         continue
 
                     if isinstance(target, cst.Name):
@@ -2929,6 +3063,7 @@ class RewriteEngine:
                             **({"location": loc} if loc else {}),
                         }
                         instance_to_type[target.value] = callee
+                        self._made_by(node, call)
                         nodes.append(node)
 
                 if isinstance(simple, cst.Expr) and isinstance(simple.value, cst.Call):
@@ -2988,10 +3123,15 @@ class RewriteEngine:
                                     **({"location": loc} if loc else {}),
                                 }
                             )
+                            self._made_by(nodes[-1], made)
                             instance_to_type[name] = callee
                             written_ends.append(f"{name}.{made_at.attr.value}")
                         else:
-                            written_ends.append(self._resolve_expr_code(made_at, bindings))
+                            end = self._resolve_expr_code(made_at, bindings)
+                            head, dot, rest = end.partition(".")
+                            if dot and head in aliases:
+                                end = f"{aliases[head]}.{rest}"
+                            written_ends.append(end)
                     left, right = written_ends
                     if not left or not right:
                         continue
@@ -4703,6 +4843,14 @@ class RewriteEngine:
                     noted = {}
                     node["metadata"] = noted
                 noted.setdefault("diagnostics", []).extend(notices)
+            variadics = self._variadic_entries(index, defined[ref], ref, node)
+            if variadics:
+                # Read only: `*rest` and `**extra` are given no value by name.
+                noted = node.get("metadata")
+                if not isinstance(noted, dict):
+                    noted = {}
+                    node["metadata"] = noted
+                noted["variadicParameters"] = variadics
             if defined[ref] is not None and defined[ref][0] == "agent":
                 definition = defined[ref][1]
                 # This file is read from the text the engine holds, which is
@@ -6442,29 +6590,136 @@ class RewriteEngine:
             self._update_init_parameter(target, parameterName, param)
             return
         if isinstance(target, cst.FunctionDef):
-            stars = {
-                star.name.value
-                for star in (target.params.star_arg, target.params.star_kwarg)
-                if isinstance(star, cst.Param)
-            }
-            if parameterName in stars:
-                self._refuse_variadic(entityType, parameterName, entityType)
-            params = list(target.params.params)
-            for idx, existing in enumerate(params):
-                if existing.name.value == parameterName:
-                    params[idx] = existing.with_changes(
-                        name=param.name, annotation=param.annotation, default=param.default,
-                        equal=param.equal,
-                    )
-                    break
-            else:
-                params.append(param.with_changes(comma=cst.MaybeSentinel.DEFAULT))
-            self._replace_node(target, target.with_changes(params=target.params.with_changes(params=params)))
+            # A parameter of any kind, `*rest` and `**extra` too, is
+            # changed where it is; a new one goes where no call of the file
+            # binds otherwise (`_signature_edit`).
+            edited = self._edited_signature(
+                target, entityType, parameterName, param, callees={entityType}, skip_first=False
+            )
+            self._replace_checked(target, edited)
             return
         raise RewriteError(
             message=f"Definition parameter update failed: {entityType}.{parameterName}",
             diagnostic={"code": "definition_not_found", "entityType": entityType},
         )
+
+    def _calls_of(self, names: set[str]) -> list[cst.Call]:
+        """Every call of the file whose callee is one of `names`, or a name
+        the file binds to one of them (`alias = child`)."""
+        names = set(names)
+
+        class _Aliases(cst.CSTVisitor):
+            def visit_Assign(self, node: cst.Assign) -> None:
+                if (
+                    len(node.targets) == 1
+                    and isinstance(node.targets[0].target, cst.Name)
+                    and isinstance(node.value, cst.Name)
+                    and node.value.value in names
+                ):
+                    names.add(node.targets[0].target.value)
+
+        for _ in range(3):
+            self.module.visit(_Aliases())
+        calls: list[cst.Call] = []
+
+        class _Calls(cst.CSTVisitor):
+            def visit_Call(self, node: cst.Call) -> None:
+                if isinstance(node.func, cst.Name) and node.func.value in names:
+                    calls.append(node)
+
+        self.module.visit(_Calls())
+        return calls
+
+    def _call_words(self, call: cst.Call) -> tuple[str, int | None]:
+        text = " ".join(self.module.code_for_node(call).split())
+        return (text if len(text) <= 120 else text[:117] + "..."), self._line_of(call)
+
+    def _edited_signature(
+        self,
+        fn: cst.FunctionDef,
+        owner: str,
+        parameter_name: str,
+        param: cst.Param,
+        *,
+        callees: set[str],
+        skip_first: bool,
+    ) -> cst.FunctionDef:
+        """`fn` with its parameter `parameter_name` changed, or a new one
+        added, as `_signature_edit` places it; its body's uses renamed with
+        it. Refused where Python would refuse the signature or a call of the
+        file would bind otherwise."""
+        from wfpy._signature_edit import (
+            SignatureRefusal,
+            binding_change,
+            call_arguments,
+            edited_parameters,
+            renamed_in_body,
+            signature_of,
+        )
+
+        try:
+            params, renamed = edited_parameters(
+                fn.params, parameter_name, param, owner, skip_first=skip_first
+            )
+            try:
+                before = signature_of(fn.params, skip_first=skip_first)
+            except ValueError:
+                before = None
+            after = signature_of(params, skip_first=skip_first)
+            for call in self._calls_of(callees):
+                if before is None:
+                    break
+                change = binding_change(before, after, renamed, call_arguments(call, self.module))
+                if change is None:
+                    continue
+                text, line = self._call_words(call)
+                advice = (
+                    f" Give '{param.name.value}' a default."
+                    if "no longer bind" in change and param.default is None
+                    else ""
+                )
+                raise SignatureRefusal(
+                    f"{text} at line {line} would bind otherwise with this edit: {change}. "
+                    f"An edit of {owner}'s parameters keeps what each call of the file "
+                    f"binds.{advice}",
+                    {
+                        "code": "call_binding_changed",
+                        "entityType": owner,
+                        "parameter": param.name.value,
+                        "call": text,
+                        **({"line": line} if line else {}),
+                    },
+                )
+            edited = fn
+            if renamed:
+                edited = renamed_in_body(
+                    self.module, fn, parameter_name, renamed[parameter_name], owner
+                )
+        except SignatureRefusal as refusal:
+            raise RewriteError(
+                message=refusal.message, diagnostic={**refusal.diagnostic, "file": self.file_path}
+            ) from None
+        return edited.with_changes(params=params)
+
+    def _replace_checked(self, target: cst.CSTNode, replacement: cst.CSTNode) -> None:
+        """`_replace_node`, refused where the module compiled before and
+        would not after: an edit never leaves a file Python cannot read."""
+        before = self.module
+        self._replace_node(target, replacement)
+        try:
+            compile(self.module.code, self.file_path, "exec", dont_inherit=True)
+        except SyntaxError as error:
+            try:
+                compile(before.code, self.file_path, "exec", dont_inherit=True)
+            except SyntaxError:
+                return
+            self.module = before
+            raise RewriteError(
+                message=f"the edit would leave {Path(self.file_path).name} without Python's "
+                f"reading: {error.msg} (line {error.lineno})",
+                diagnostic={"code": "invalid_signature", "file": self.file_path,
+                            **({"line": error.lineno} if error.lineno else {})},
+            ) from None
 
     @staticmethod
     def _is_task_class(cls: cst.ClassDef) -> bool:
@@ -6511,6 +6766,62 @@ class RewriteEngine:
              if (f := field_of(stmt)) is not None and isinstance(f.target, cst.Name) and f.target.value == parameter_name),
             None,
         )
+        taken = next(
+            (i for i, stmt in enumerate(body)
+             if i != existing and (f := field_of(stmt)) is not None
+             and isinstance(f.target, cst.Name) and f.target.value == name),
+            None,
+        )
+        if taken is not None:
+            raise RewriteError(
+                message=(
+                    f"'{name}' is a field of {cls.name.value} already: a class has each field once."
+                ),
+                diagnostic={"code": "duplicate_parameter", "entityType": cls.name.value,
+                            "parameter": name, "file": self.file_path},
+            )
+        # A node of the class is made by its fields' names (`T(k=1)`): a
+        # rename is refused where one of the file gives the old name, and a
+        # new parameter, which has no default, is said for each that does
+        # not give it.
+        nodes = self._calls_of({cls.name.value})
+        if existing is not None and name != parameter_name:
+            for call in nodes:
+                if any(
+                    arg.keyword is not None and arg.keyword.value == parameter_name
+                    for arg in call.args
+                ):
+                    text, at_line = self._call_words(call)
+                    raise RewriteError(
+                        message=(
+                            f"{text} at line {at_line} gives '{parameter_name}', which the "
+                            f"edit names '{name}': the node would not be made. Rename it in the "
+                            f"calls too, or "
+                            f"add '{name}' and take '{parameter_name}' away after."
+                        ),
+                        diagnostic={"code": "call_binding_changed", "entityType": cls.name.value,
+                                    "parameter": name, "call": text, "file": self.file_path,
+                                    **({"line": at_line} if at_line else {})},
+                    )
+        elif existing is None:
+            for call in nodes:
+                if any(arg.star == "**" or (arg.keyword is not None and arg.keyword.value == name)
+                       for arg in call.args):
+                    continue
+                text, at_line = self._call_words(call)
+                self.warnings.append({
+                    "code": "parameter_not_given",
+                    "message": (
+                        f"{text} at line {at_line} does not give '{name}', a parameter of "
+                        f"{cls.name.value} now: the node is not made until it does."
+                    ),
+                    "entityType": cls.name.value,
+                    "parameter": name,
+                    "call": text,
+                    **({"line": at_line} if at_line else {}),
+                })
+        if existing is not None and name != parameter_name:
+            body = self._renamed_self_attributes(cls, body, parameter_name, name)
         if existing is not None:
             stmt = body[existing]
             assert isinstance(stmt, cst.SimpleStatementLine)
@@ -6536,32 +6847,105 @@ class RewriteEngine:
         if param.annotation is None and "Any" not in self._module_level_names():
             self._set_module(self._ensure_any_import(self.module))
 
+    def _renamed_self_attributes(
+        self, cls: cst.ClassDef, body: list[cst.BaseStatement], old: str, new: str
+    ) -> list[cst.BaseStatement]:
+        """`body` (of `cls`) with each `self.<old>` of its methods named
+        `self.<new>`, `self` being each method's first parameter. Refused
+        where a method reads `self.<new>` already."""
+        renamed: list[cst.BaseStatement] = []
+        for stmt in body:
+            if not isinstance(stmt, cst.FunctionDef):
+                renamed.append(stmt)
+                continue
+            first = [*stmt.params.posonly_params, *stmt.params.params]
+            if not first or any(_decorator_name(dec) == "staticmethod" for dec in stmt.decorators):
+                renamed.append(stmt)
+                continue
+            me = first[0].name.value
+            clash: list[cst.Attribute] = []
+
+            class _Rename(cst.CSTTransformer):
+                def leave_Attribute(
+                    self, original: cst.Attribute, updated: cst.Attribute
+                ) -> cst.Attribute:
+                    if isinstance(original.value, cst.Name) and original.value.value == me:
+                        if original.attr.value == new:
+                            clash.append(original)
+                        elif original.attr.value == old:
+                            return updated.with_changes(attr=cst.Name(new))
+                    return updated
+
+            done = stmt.visit(_Rename())
+            if clash:
+                line = self._line_of(clash[0])
+                raise RewriteError(
+                    message=(
+                        f"{cls.name.value}.{stmt.name.value} reads {me}.{new} already "
+                        f"(line {line}): a field of that name would be another value there. "
+                        f"Choose another name."
+                    ),
+                    diagnostic={"code": "parameter_name_taken", "entityType": cls.name.value,
+                                "parameter": new, "file": self.file_path,
+                                **({"line": line} if line else {})},
+                )
+            assert isinstance(done, cst.FunctionDef)
+            renamed.append(done)
+        return renamed
+
     def _update_init_parameter(self, cls: cst.ClassDef, parameter_name: str, param: cst.Param) -> None:
-        """A plain class (no wfpy decorator) takes its parameters in `__init__`."""
+        """A plain class (no wfpy decorator) takes its parameters in `__init__`,
+        edited as a function's signature is (`_edited_signature`), its `self`
+        left first. A class with no `__init__` of its own is given one only
+        where nothing else makes it: not one with a base or a decorator,
+        whose `__init__` (a dataclass's, a base's) the new one would hide."""
+        owner = cls.name.value
         body: list[cst.BaseStatement] = [stmt for stmt in cls.body.body if isinstance(stmt, cst.BaseStatement)]
         init_idx = next(
             (i for i, stmt in enumerate(body) if isinstance(stmt, cst.FunctionDef) and stmt.name.value == "__init__"),
             None,
         )
         if init_idx is None:
-            body.append(cst.FunctionDef(
+            made_elsewhere = [
+                self.module.code_for_node(arg.value) for arg in cls.bases
+            ] + [self.module.code_for_node(dec.decorator) for dec in cls.decorators]
+            made_elsewhere = [text for text in made_elsewhere if text != "object"]
+            if made_elsewhere:
+                raise RewriteError(
+                    message=(
+                        f"{owner} has no __init__ of its own: its parameters are "
+                        f"{made_elsewhere[0]}'s to make, which an __init__ written here would "
+                        f"hide. Write its __init__ in the source, or edit {made_elsewhere[0]}."
+                    ),
+                    diagnostic={"code": "init_made_elsewhere", "entityType": owner,
+                                "parameter": param.name.value, "file": self.file_path},
+                )
+            init_fn = cst.FunctionDef(
                 name=cst.Name("__init__"),
-                params=cst.Parameters(params=[cst.Param(name=cst.Name("self")), param.with_changes(comma=cst.MaybeSentinel.DEFAULT)]),
+                params=cst.Parameters(params=[cst.Param(name=cst.Name("self"))]),
                 body=cst.IndentedBlock(body=[cst.SimpleStatementLine([cst.Pass()])]),
-            ))
-            body = self._strip_placeholder_pass(body)
+            )
         else:
-            init_fn = body[init_idx]
-            assert isinstance(init_fn, cst.FunctionDef)
-            params = list(init_fn.params.params)
-            for idx, existing in enumerate(params):
-                if existing.name.value == parameter_name:
-                    params[idx] = param.with_changes(comma=existing.comma)
-                    break
-            else:
-                params.append(param.with_changes(comma=cst.MaybeSentinel.DEFAULT))
-            body[init_idx] = init_fn.with_changes(params=init_fn.params.with_changes(params=params))
-        self._replace_node(cls, cls.with_changes(body=cls.body.with_changes(body=body)))
+            found = body[init_idx]
+            assert isinstance(found, cst.FunctionDef)
+            init_fn = found
+        if init_idx is None:
+            # The calls bind to `object()`'s signature before: none.
+            body.append(init_fn)
+            body = self._strip_placeholder_pass(body)
+            placed = cls.with_changes(body=cls.body.with_changes(body=body))
+            self._replace_node(cls, placed)
+            found_cls = self._class_def(owner)
+            assert found_cls is not None
+            cls = found_cls
+            init_fn = next(
+                stmt for stmt in cls.body.body
+                if isinstance(stmt, cst.FunctionDef) and stmt.name.value == "__init__"
+            )
+        edited = self._edited_signature(
+            init_fn, owner, parameter_name, param, callees={owner}, skip_first=True
+        )
+        self._replace_checked(init_fn, edited)
 
     # ── A class's own ports: `class Ports:` of a task ────────────────────
 

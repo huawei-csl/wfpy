@@ -167,20 +167,45 @@ the node the connection goes into, or on its producer when it goes into an
 output of the workflow). The second of two such `connect()` calls is one edge
 with the first, here and at run time: the graph has one edge for the pair.
 Only what the source shows is said: nothing is said of an edge on a name the
-body binds to two nodes (in `then` and `else_`, or bound again), of a node
-reached through another name (`q = p`), or of a `connect()` inside a helper
-function; the runtime warns of the last two. A node made in the `connect()`
+body binds to two nodes (in `then` and `else_`, or bound again), or of a
+`connect()` inside a helper function; the runtime warns of the last. A name
+bound to another's node (`q = p`) is that node, named by the first name, as
+the run names it, and its connections and warnings are the node's. A node made in the `connect()`
 itself (`connect(Src().Out, p.In)`) is a node of the graph, named as the
 runtime names it (`src`, `src_1`, ...).
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
-`type`, `value`), read only: they are not in `parameters` or
-`definitionParams`, whose every name an editor offers to set. Every op that
-writes a parameter by its name (`updateNodeParameter`,
-`updateDefinitionParameter`, `createNode`) refuses one of them, with code
-`variadic_parameter` and a message an editor can show: `rest=(4, 5)` written
-in the call is no value of `*rest` but one more keyword for `**extra`.
+`type`, `value`, `expression`), read only: they are not in `parameters` or
+`definitionParams`, whose every name an editor offers to set. `expression`
+is the call's own text of the arguments each takes, in their order (`2, 3`;
+`z=9`; `""` for none); it is left out where the source does not say which
+arguments those are (`child(*xs)`, `**kw` for `**extra`) and for a node a
+helper's call makes. The static export says the same entries in the node's
+`metadata.variadicParameters`, without `value`, which only a run knows.
+`updateNodeParameter` and `createNode` refuse to write one of them by its
+name, with code `variadic_parameter` and a message an editor can show:
+`rest=(4, 5)` written in the call is no value of `*rest` but one more keyword
+for `**extra`.
+
+`updateDefinitionParameter` edits a signature as Python reads it: a
+parameter that exists is changed where it is, whatever its kind
+(positional-only, positional-or-keyword, `*args`, keyword-only, `**kwargs`),
+and its uses in the body are renamed with it; a new one goes where no call
+binds otherwise (keyword-only, last, where the signature has `*args` or a
+bare `*`; else the last positional-or-keyword parameter; one without a
+default after a bare `*` written for it where a positional parameter has a
+default). It is refused, nothing written, with one of these codes:
+`duplicate_parameter`, `parameter_order` (a positional parameter without a
+default after one with), `variadic_default`, `parameter_name_taken` (the
+body uses the new name), `call_binding_changed` (a call of the file would
+give an argument to another parameter, or no longer bind: `details.call`
+and `details.line` name it), `init_made_elsewhere` (a plain class whose
+`__init__` a base or a decorator makes), `invalid_signature`. A task's
+field is renamed the same way (its methods' `self.<old>` too) and refused
+where a node of the file gives the old name; a new field is written with a
+`parameter_not_given` warning for each node of the file that does not give
+it. Calls in other files are not read.
 
 A workflow written as a class (`@workflow class W`) is drawn from its `Ports`
 and the `connections` it writes as a list of name pairs.
