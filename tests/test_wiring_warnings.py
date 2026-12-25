@@ -662,12 +662,15 @@ def test_a_connect_in_a_helper_is_said_at_the_body_s_call(more: Path) -> None:
     assert _noticed(more, "via_helper") == []
 
 
-def test_an_alias_is_warned_of_by_the_run_and_withheld_by_the_static_graph(more: Path) -> None:
-    [(line, _text)] = _warned(more, "alias")
+def test_an_alias_is_warned_of_by_the_run_and_by_the_static_graph(more: Path) -> None:
+    """`q = p` names no node: the node is `p`'s, in the run and in the
+    drawing, and `q.In` is its port. Before, the static graph withheld the
+    warning, and drew neither edge `q` was written in."""
+    [(line, text)] = _warned(more, "alias")
     lines = more.read_text(encoding="utf-8").splitlines()
     assert lines[line - 1] == "    connect(b.Out, p.In)"
     assert lines[line - 3] == "    q = p"
-    assert _noticed(more, "alias") == []
+    assert _noticed(more, "alias") == [("p", line, text)]
 
 
 def test_a_streamblocks_node_reads_every_producer() -> None:

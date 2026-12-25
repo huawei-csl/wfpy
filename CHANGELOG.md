@@ -1020,15 +1020,61 @@ and Claude Code a turn as well.
 - The sidecar's `exportWorkflowGraph` draws a workflow written as a class:
   its `Ports`, each with its `ext`, and the `connections` it writes as name
   pairs. Before, it was refused (`Workflow function not found`).
+- The sidecar's `updateDefinitionParameter` reads a signature as Python
+  does: positional-only (before `/`), positional-or-keyword, `*args` or a
+  bare `*`, keyword-only, `**kwargs`. A parameter that exists is changed
+  where it is, whatever its kind (`*rest: int` too; a default for it is
+  refused, `variadic_default`), and a rename renames the body's uses of
+  it (refused, `parameter_name_taken`, where the body uses the new name).
+  A new parameter goes where no call changes what it binds: keyword-only,
+  the last of them, where the signature has `*args` or a bare `*`;
+  otherwise the last positional-or-keyword one, and a parameter without a
+  default after a bare `*` written for it where a positional parameter has
+  a default. An edit Python would refuse (`duplicate_parameter`,
+  `parameter_order`), or after which a call of the file binds an argument
+  to another parameter or no longer binds (`call_binding_changed`, which
+  names the call, its line and what moves; a spread is read for every
+  length and key it could have), is refused and nothing is written; the
+  result of every edit compiles (`invalid_signature` otherwise). Before,
+  `tag` (keyword-only) of `def child(k=1, *rest, tag="d", **extra)` was
+  written a second time before `*rest`, a file that no longer imported; a
+  new `x = 0` went before `*rest`, and `child(1, 2, 3, z=9)` gave `2` to
+  `x`; a new `y` without a default was `internal_error`. A plain class's
+  `__init__` is edited the same way, and one with no `__init__` of its own
+  but a base or a decorator (a dataclass) is refused
+  (`init_made_elsewhere`), where before an `__init__` that hid the made
+  one was written. A task's field renamed is refused where a node of the
+  file gives the old name (`call_binding_changed`), and its methods'
+  `self.<old>` are renamed with it; a new field (which has no default) is
+  written with a warning for each node of the file that does not give it
+  (`parameter_not_given`).
+- The static readings follow what the run follows: a workflow called by a
+  module-level alias of it (`alias = child`) is a node of `child`, with its
+  ports (before, a node of no kind with none); a node a helper function
+  returns (`e = helper(8)`, `return child(n)`) is drawn, named `e` (before,
+  not drawn); and a name bound to another's node (`q = p`) is that node,
+  its connections drawn and its wiring warned of (before, both edges on
+  `q` were left out). The run names a node bound to two names by the first
+  the body writes (`p`; `h`, not a later loop variable `x`), as it names an
+  `if_` or a `loop`; before, by the last.
 - A nested workflow's node says the `*args` and `**kwargs` its body ran
   with, read only, in `meta.variadicParameters` (`name`, `"variadic":
   "positional"` / `"keyword"`, `type`, `value`), not in `parameters` or
-  `definitionParams`, whose every name an editor offers to set. The
-  sidecar's `updateNodeParameter`, `updateDefinitionParameter` and
-  `createNode` refuse to write such a parameter by its name (code
-  `variadic_parameter`, `'rest' of c is *rest of child(...): ...`): before,
-  `rest` set on `c = child(1, 2, 3, z=9)` wrote `rest=(4, 5)` into the
-  call, and the run got `extra={'z': 9, 'rest': (4, 5)}` without a word.
+  `definitionParams`, whose every name an editor offers to set; with
+  `expression`, the call's own text of the arguments each takes (`2, 3`,
+  `z=9`), in the runtime's graph and in the two static readings (the
+  sidecar's `metadata.variadicParameters`, and `meta.variadicParameters`
+  of the document of a file that does not import), which say no `value`.
+  `expression` is left out where the source does not say which arguments
+  they take (`child(*xs)`, whose elements may fill `k`; `**kw` for
+  `**extra`), and for a node a helper function's call makes (its text is
+  the helper's, not the workflow's); a spread that all goes to `*rest` is
+  written as itself (`1, *xs` gives `*xs`). The sidecar's
+  `updateNodeParameter` and `createNode` refuse to write such a parameter
+  by its name (code `variadic_parameter`, `'rest' of c is *rest of
+  child(...): ...`): before, `rest` set on `c = child(1, 2, 3, z=9)` wrote
+  `rest=(4, 5)` into the call, and the run got `extra={'z': 9, 'rest': (4,
+  5)}` without a word.
   The refusal of too many positional arguments says `takes 0 positional
   parameters but 1 was given`.
 - A node made without a local name (in a comprehension) is named from its

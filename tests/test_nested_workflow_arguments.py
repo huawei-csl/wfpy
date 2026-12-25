@@ -370,8 +370,20 @@ def test_the_node_says_every_argument_the_body_ran_with(tmp_path: Path) -> None:
     assert said == {"k": ("int", "1"), "tag": ("str", "'d'")}
     assert [p["name"] for p in node["meta"]["definitionParams"]] == ["k", "tag"]
     assert node["meta"]["variadicParameters"] == [
-        {"name": "rest", "variadic": "positional", "type": "tuple", "value": "(2, 3)"},
-        {"name": "extra", "variadic": "keyword", "type": "dict", "value": "{'z': 9}"},
+        {
+            "name": "rest",
+            "variadic": "positional",
+            "type": "tuple",
+            "value": "(2, 3)",
+            "expression": "2, 3",
+        },
+        {
+            "name": "extra",
+            "variadic": "keyword",
+            "type": "dict",
+            "value": "{'z': 9}",
+            "expression": "z=9",
+        },
     ]
 
 
@@ -423,25 +435,21 @@ def flow() -> None:
             "keyword",
         ),
         (
-            "wfpy.updateDefinitionParameter",
-            {"entityType": "child", "parameterName": "rest", "parameterText": "rest: int = 0"},
-            "rest",
-            "positional",
-        ),
-        (
             "wfpy.createNode",
             {"workflow": "flow", "type": "child", "name": "d", "params": {"k": 1, "extra": 2}},
             "extra",
             "keyword",
         ),
     ],
-    ids=["node-rest", "node-extra", "definition", "create"],
+    ids=["node-rest", "node-extra", "create"],
 )
 def test_a_variadic_parameter_is_refused_by_an_edit_by_its_name(
     tmp_path: Path, op: str, args: dict[str, Any], name: str, kind: str
 ) -> None:
     """Before, `rest` set on `c` wrote `c = child(1, 2, 3, z=9, rest=(4, 5))`,
-    and the run got `extra={'z': 9, 'rest': (4, 5)}` without a word."""
+    and the run got `extra={'z': 9, 'rest': (4, 5)}` without a word. (The
+    definition's `*rest` itself is edited in place: its declaration, not a
+    value; `tests/test_signature_edits.py`.)"""
     from wfpy.sidecar import _handle_request
 
     path = tmp_path / "variadic.py"

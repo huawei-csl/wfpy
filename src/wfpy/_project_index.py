@@ -747,13 +747,40 @@ def _ref_binding(
     parts.append(written.id)
     name, module = parts[0], ".".join(reversed(parts[1:]))
     if not module:
-        return index.binding(here, name), called
+        return _past_aliases(index, index.binding(here, name)), called
     home = _dotted_module(index, here, module)
     if home is not None:
         return index.binding(home, name), called
     # `wfpy.loop`: a name of a module the project does not hold.
     head = index.binding(here, module.split(".")[0])
     return (External(head.module, name) if isinstance(head, External) else None), called
+
+
+def _past_aliases(
+    index: ProjectIndex, bound: Definition | External | None
+) -> Definition | External | None:
+    """`bound`, or where a top-level ``alias = name`` of its module points
+    (``alias = child``: a node ``alias(7)`` is a node of ``child``, as a run
+    makes it), followed a few times."""
+    for _ in range(8):
+        if not isinstance(bound, Definition) or index.definition_node(bound) is not None:
+            return bound
+        tree = index.tree(bound.file)
+        if tree is None:
+            return bound
+        value = None
+        for stmt in tree.body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == bound.name
+            ):
+                value = stmt.value
+        if not isinstance(value, ast.Name) or value.id == bound.name:
+            return bound
+        bound = index.binding(bound.file, value.id)
+    return bound
 
 
 def workflow_ports(text: str, file: Path, fn: ast.FunctionDef) -> list[dict[str, object]]:

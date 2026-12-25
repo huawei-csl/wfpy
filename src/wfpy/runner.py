@@ -932,11 +932,17 @@ def _build_workflow_graph(
                     pass
                 _active_wf_builder_depth.reset(depth_token)
             if locals_snapshot:
+                # A node bound to two names (`q = p`, a loop's `for x in
+                # (a, h)`) is named by the first the body writes (locals
+                # are in the order of the code), as a control construct is
+                # below and as the static reading draws it.
+                named: set[int] = set()
                 for name, val in locals_snapshot.items():
                     if not name or name.startswith("_"):
                         continue
                     try:
-                        if node_definition(val) is not None:
+                        if node_definition(val) is not None and id(val) not in named:
+                            named.add(id(val))
                             graph.rename_actor_instance(val, name)
                         # `l = loop(...)`: what the body calls the construct.
                         record = getattr(val, "_record", None)
