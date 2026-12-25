@@ -1530,7 +1530,10 @@ def test_an_http_table_takes_its_keys_and_refuses_a_loaded_model_s(tmp_path: Pat
         ('[models.m]\nengine = "http"\napi = "comfy"\n', "api must be one of"),
         ('[models.m]\nengine = "http"\nendpoint = "http://u:p@h/v1"\n', "user name or a password"),
         ('[models.m]\nengine = "http"\napi_key_env = "not a name"\n', "api_key_env names"),
-        ('[models.m]\nengine = "diffusers"\nendpoint = "http://h/v1"\n', "has no key 'endpoint'"),
+        (
+            '[models.m]\nengine = "diffusers"\nmodel = "org/m"\nendpoint = "http://h/v1"\n',
+            "has no key 'endpoint'",
+        ),
     ]:
         with pytest.raises(ValueError, match=said):
             load(toml)
@@ -2211,6 +2214,38 @@ def test_a_user_s_key_goes_to_the_provider_s_own_endpoint_and_not_to_the_agent_s
     spec.endpoint = "http://127.0.0.1:9/v1"
     with pytest.raises(ValueError, match="is the agent's own endpoint="):
         media.resolve_server(spec, {}, {"source_path": source})
+
+
+@pytest.mark.parametrize("granted", ["api_key_env", "endpoint"])
+def test_a_user_table_that_only_grants_names_no_server(
+    tmp_path: Path,
+    stand_ins: Callable[..., StandIn],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    granted: str,
+) -> None:
+    """The user's ``[models.m]`` with only the variable of a key, or only an
+    endpoint, and no project that defines m: no model, read by no run (an
+    agent that names m with its own endpoint is sent no key), and one line
+    of ``wfpy models list``."""
+    from wfpy import cli, connectors
+
+    stand_in = stand_ins("openai", key=None)
+    value = KEY_ENV if granted == "api_key_env" else "http://127.0.0.1:9/v1"
+    source = _two_files(tmp_path, monkeypatch, {granted: value}, {})
+    _run(_flow(_agent(endpoint=stand_in.endpoint)), tmp_path, source)
+    (post,) = stand_in.posts()
+    assert post["json"]["model"] == "m" and "authorization" not in post["headers"]
+    assert connectors.load_models(source) == {}
+    user = str(tmp_path / "config" / "wfpy" / "connectors.toml")
+    capsys.readouterr()
+    monkeypatch.chdir(tmp_path / "project")
+    monkeypatch.setattr(sys, "argv", ["wfpy", "models", "list", "--check", "--json"])
+    cli.main()
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["models"] == []
+    assert listed["grants"] == [{"kind": "models", "name": "m", "keys": [granted], "file": user}]
+    assert stand_in.gets() == []
 
 
 # ── A certificate, a cancel between attempts ────────────────────────────

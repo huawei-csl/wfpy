@@ -1586,6 +1586,55 @@ def test_out_of_memory_is_said_with_what_is_loaded(
         assert _events(tmp_path, "torch.cuda.empty_cache")[-1]["reserved_mb"] == 0
 
 
+@pytest.mark.parametrize("kind", ["image", "video"])
+@pytest.mark.parametrize("budget", [None, 5000])
+def test_under_memory_mb_a_generation_gives_its_cache_back(
+    tmp_path: Path, stub_python: str, budget: int | None, kind: str
+) -> None:
+    """Under memory_mb, which counts each loaded model as its weights and the
+    largest generation once, a model's process gives PyTorch's cache back
+    after each generation, within the budget too: each model has a process
+    of its own, and the caches idle processes kept would be room no count
+    sees. Without it the cache stays for the next generation (the next
+    generation of another model has it given back). A video gives it back
+    once, after its last port's call."""
+    table = {} if budget is None else {"memory_mb": budget}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        table,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_DECODE_MB=200,
+    ) as host:
+        if kind == "image":
+            folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+            loaded = host.request(_load(folder), timeout=60)
+            reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+        else:
+            folder = _video_pipeline(tmp_path / "models" / "v")
+            loaded = host.request(_video_load(folder), timeout=60)
+            options = {"steps": 2, "size": "64x64"}
+            reply = host.request(
+                _video_generate(tmp_path, folder, options, exts=(".mp4", ".mp4")), timeout=60
+            )
+    assert "overBudget" not in reply
+    log = _log(tmp_path)
+    kinds = [entry["event"] for entry in log]
+    first = kinds.index("pipe.decoded")
+    last = len(kinds) - 1 - kinds[::-1].index("pipe.decoded")
+    assert kinds.count("pipe.decoded") == (1 if kind == "image" else 2)
+    assert "torch.cuda.empty_cache" not in kinds[first:last]
+    emptied = [e for e in log[last + 1 :] if e["event"] == "torch.cuda.empty_cache"]
+    if budget is None:
+        assert emptied == [] or emptied[0]["allocated_mb"] == 0
+    else:
+        # The stand-in's weights on the device (WFPY_STUB_WEIGHTS_MB), its
+        # cache of 300 MB less once given back.
+        assert loaded["weightsMb"] and emptied[0]["allocated_mb"] == 502
+        assert emptied[0]["reserved_mb"] < 802
+
+
 @pytest.mark.parametrize("fails", ["oom", "error", "value"])
 def test_a_pipeline_that_raised_is_released_and_loaded_again(
     tmp_path: Path, stub_python: str, fails: str
@@ -2801,6 +2850,23 @@ def _in_a_download(
             time.sleep(0.01)
         assert download and _incomplete(tmp_path, "org/vega"), "the download never began"
         yield host, rid, download
+
+
+def test_a_loads_time_leaves_out_its_download(tmp_path: Path, stub_python: str) -> None:
+    """A load whose model is downloaded first: the download's time is the
+    download's line's (the run's ``downloaded`` line), and the load's time
+    (``loadMs``) is the load's own, as its wait for room is left out of it."""
+    _publish(tmp_path, "org/vega")
+    with _stub_host(tmp_path, stub_python, None, WFPY_STUB_DOWNLOAD_S=0.4) as host:
+        load = _load(tmp_path, key="vega", name="vega", model="org/vega", download=True)
+        began = time.monotonic()
+        loaded = host.request(load, timeout=120)
+        took = time.monotonic() - began
+        again = host.request({**load, "key": "vega-2"}, timeout=120)
+    # The download of the stand-in's files takes 0.4 s each; the load of
+    # what is then in the cache, as the second load shows, well under it.
+    assert took > 2.0
+    assert loaded["loadMs"] < again["loadMs"] + 1000, (loaded["loadMs"], took)
 
 
 def _ended_with_its_host(tmp_path: Path, host: ModelHost, download: list[int]) -> None:
@@ -6001,16 +6067,229 @@ def test_a_release_on_mps_gives_pytorchs_cache_back(tmp_path: Path, stub_python:
         "PyTorch in the model's process holds 0 MB of the Mac's memory (mps) now"
     )
     assert kept
-    [emptied] = _events(tmp_path, "torch.mps.empty_cache")
+    # The picture's, then the release's.
+    emptied = _events(tmp_path, "torch.mps.empty_cache")[-1]
     assert (emptied["allocated_mb"], emptied["driver_mb"]) == (0, 0)
+
+
+def _mps_host(
+    tmp_path: Path, stub_python: str, table: dict[str, Any] | None = None, **env: Any
+) -> Any:
+    """A host of the stand-ins on a Mac's MPS device."""
+    return _stub_host(
+        tmp_path,
+        stub_python,
+        {"device": "mps", **(table or {})},
+        WFPY_STUB_CUDA=0,
+        WFPY_STUB_MPS=1,
+        **env,
+    )
+
+
+def test_a_generation_on_mps_is_measured_and_gives_its_cache_back(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """On a Mac a model's process keeps PyTorch's MPS cache after a picture
+    (12 GB held against 3.1 GB of weights on an M1 Max), and PyTorch keeps no
+    peak of it: the generation's figure is the Metal driver's allocation for
+    the process, read at each step's end and after the call, and the cache
+    is given back once the picture is written, so that an idle model holds
+    its weights. Without memory_mb nothing is checked against it."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_DECODE_MB=200,
+    ) as host:
+        loaded = host.request(_load(folder), timeout=60)
+        reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+        # The cache given back: the next picture's figure is its own again.
+        second = host.request(_generate(tmp_path, folder, 2), timeout=60)
+        estimate = host.request({"op": "estimate", "models": [_load(folder)]}, timeout=60)
+    assert (loaded["contextMb"], loaded["contextFrom"]) == (0, "mps")
+    # 502 of weights, 300 for the steps and 200 for the decode beside them.
+    assert reply["peakMb"] == second["peakMb"] == 1002 and "overBudget" not in reply
+    assert estimate["models"][0]["callMb"] == 500 and estimate["device"] == "mps"
+    # The estimate read what the process holds as a CUDA process is read,
+    # from PyTorch's MPS figures: CUDA's, which a Mac's build has not, were
+    # not called.
+    assert "Torch not compiled with CUDA enabled" not in "\n".join(host._stderr_tail)
+    log = [entry["event"] for entry in _log(tmp_path)]
+    after = _log(tmp_path)[log.index("pipe.decoded") + 1 :]
+    emptied = next(entry for entry in after if entry["event"] == "torch.mps.empty_cache")
+    assert (emptied["allocated_mb"], emptied["driver_mb"]) == (502, 502)
+
+
+def test_a_generation_on_mps_past_memory_mb_is_said(tmp_path: Path, stub_python: str) -> None:
+    """Under memory_mb, a Mac's generation is checked as a CUDA one is: by
+    what its process held at its peak, and the reply says it."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 900},
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_DECODE_MB=200,
+    ) as host:
+        host.request(_load(folder), timeout=60)
+        reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+    past = reply["overBudget"]
+    assert (past["setting"], past["overMb"], past["peakMb"], past["heldAfterMb"]) == (
+        "memory_mb",
+        102,
+        1002,
+        502,
+    )
+    assert "allocatedMb" not in past
+    assert past["message"] == (
+        f"host 'stub-{tmp_path.name}' (mps) went past memory_mb = 900 by 102 MB: PyTorch in "
+        "the model's process held 1,002 MB of the Mac's memory (mps) at this generation's "
+        "peak, the model's weights included; it gave PyTorch's cache back after the "
+        "generation, and holds 502 MB of the Mac's memory (mps) now"
+    )
+
+
+def test_an_empty_process_on_mps_is_ended_for_room_by_what_it_holds(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A Mac's model process says what the Metal driver holds for it, so an
+    empty one is counted, and ended for room as on CUDA: here each keeps
+    400 MB once its cache is emptied, under memory_mb = 1,200."""
+    from wfpy._generation_runtime import _ended_empty
+
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "abc"}
+
+    def load(key: str) -> dict[str, Any]:
+        return host.request(_load(folders[key], key=key, name=key), timeout=60)
+
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 1200},
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_MPS_KEPT_MB=400,
+    ) as host:
+        a = load("a")
+        host.request({"op": "release", "key": "a"}, timeout=60)
+        # a's 400 and b's 502 fit.
+        b = load("b")
+        assert "endedEmpty" not in b
+        host.request({"op": "release", "key": "b"}, timeout=60)
+        # 400 + 400 + 502 do not: a, the older empty one, is ended.
+        c = load("c")
+        assert _gone_within([a["pid"]], 15) and _alive(b["pid"])
+    [ended] = c["endedEmpty"]
+    assert (ended["name"], ended["heldMb"], ended["device"]) == ("a", 400, "mps")
+    assert _ended_empty({**ended, "idleS": 3}, "c") == (
+        "ended the process of a, which held no model, to make room for c (400 MB of the "
+        "Mac's memory (mps): what PyTorch kept in it; idle 3 s)"
+    )
+
+
+def test_a_steps_peak_on_mps_given_back_before_the_end_is_counted(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Past its low watermark, PyTorch's MPS allocator gives its cached
+    blocks back to the system before a new allocation, so a step's
+    activations, given back before the step's end, may be gone from the
+    driver's figure when the call ends: the reading at each step's end holds
+    them. Here each step takes 400 MB in four blocks of 100, which the
+    decode's block of 200 cannot reuse; past a watermark of 1,100 MB the
+    decode's allocation gives the 400 back first, and the end reads 1,002."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_DECODE_MB=200,
+        WFPY_STUB_STEP_MB=400,
+        WFPY_STUB_STEP_BLOCKS=4,
+        WFPY_STUB_MPS_LOW_WATERMARK_MB=1100,
+    ) as host:
+        host.request(_load(folder), timeout=60)
+        reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+    assert [e["released_mb"] for e in _events(tmp_path, "torch.mps.released_cached")] == [400]
+    # 502 of weights, 300 for the call and 400 for a step's activations.
+    assert reply["peakMb"] == 1202
+
+
+def test_a_video_on_mps_gives_its_cache_back(tmp_path: Path, stub_python: str) -> None:
+    """As after a picture, a Mac's model process gives PyTorch's cache back
+    once its video is written, so that an idle model holds its weights: once,
+    after the last port's call, and not between two ports, whose calls take
+    the same blocks from the cache."""
+    folder = _video_pipeline(tmp_path / "models" / "v")
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=80,
+        WFPY_STUB_DECODE_MB=200,
+    ) as host:
+        loaded = host.request(_video_load(folder), timeout=60)
+        options = {"steps": 2, "size": "64x64"}
+        reply = host.request(
+            _video_generate(tmp_path, folder, options, exts=(".mp4", ".mp4")), timeout=60
+        )
+    log = _log(tmp_path)
+    kinds = [entry["event"] for entry in log]
+    assert kinds.count("pipe.decoded") == 2
+    first = kinds.index("pipe.decoded")
+    last = len(kinds) - 1 - kinds[::-1].index("pipe.decoded")
+    assert "torch.mps.empty_cache" not in kinds[first:last]
+    emptied = next(e for e in log[last + 1 :] if e["event"] == "torch.mps.empty_cache")
+    assert (emptied["allocated_mb"], emptied["driver_mb"]) == (502, 502)
+    # 130 for the call of 49 frames (13 latent frames) and 200 for its decode.
+    assert reply["peakMb"] - loaded["weightsMb"] == 330
+
+
+def test_an_offload_on_mps_is_refused_before_anything_is_loaded(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """diffusers' offloads move a model's weights between the CPU's memory
+    and a GPU's; on a Mac the two are one memory, and an offloaded model
+    asks no room, so it would hold memory that nothing of the host counts.
+    The load is refused before the pipeline is made, and the model's process
+    holds nothing of the device."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _mps_host(tmp_path, stub_python, WFPY_STUB_WEIGHTS_MB=502) as host:
+        with pytest.raises(ModelHostError) as err:
+            host.request(_load(folder, offload="model"), timeout=60)
+    assert err.value.code == "bad-options"
+    assert (
+        "offload = 'model' keeps the weights in the CPU's memory between uses of a GPU, and "
+        f"host 'stub-{tmp_path.name}' runs on mps: set offload = \"none\" in [models.m], or "
+        "name a CUDA host for it"
+    ) in str(err.value)
+    assert _events(tmp_path, "from_pretrained") == []
+    assert _events(tmp_path, "pipe.to") == []
 
 
 # ── A worker that dies, or does not answer, while the host works for it ──
 
 
-def _model_process_of(host: ModelHost) -> list[int]:
-    """The model processes (``--worker``) of ``host``."""
+def _model_process_of(host: ModelHost, *, by_ps: bool = not _LINUX_PROC) -> list[int]:
+    """The model processes (``--worker``) of ``host``: from /proc on Linux,
+    from ``ps`` elsewhere, as ``_children`` reads them."""
     assert host.pid is not None
+    if by_ps:
+        listed = subprocess.run(
+            ["ps", "-A", "-ww", "-o", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout
+        return [
+            int(child)
+            for child, parent, *args in (
+                line.split() for line in listed.splitlines() if line.strip()
+            )
+            if int(parent) == host.pid and "--worker" in args
+        ]
     found: list[int] = []
     for task_dir in Path(f"/proc/{host.pid}/task").glob("*"):
         with contextlib.suppress(OSError):
@@ -6018,17 +6297,18 @@ def _model_process_of(host: ModelHost) -> list[int]:
     return [pid for pid in found if _is_a_model_process(pid)]
 
 
-@pytest.mark.skipif(not _LINUX_PROC, reason="a host's children read from /proc")
 @_READS_OPEN_FILES
 @_SYSTEMS
 def test_a_download_whose_models_process_dies_ends_with_its_partial_files(
-    tmp_path: Path, host_python: str
+    tmp_path: Path, host_python: str, on_system: str
 ) -> None:
     """The host watches the worker that asked for a download: its death ends
     the download at once, by the download's own end (its partial files
-    removed), and answers the load."""
+    removed), and answers the load. The worker is found as a Mac finds it,
+    by ``ps``, in the case that takes macOS's ways."""
     with _in_a_download(tmp_path, host_python) as (host, rid, download):
-        (worker,) = _model_process_of(host)
+        by_ps = on_system == "macos-on-linux" or not _LINUX_PROC
+        (worker,) = _model_process_of(host, by_ps=by_ps)
         os.kill(worker, signal.SIGKILL)
         assert host.wait_until(rid, lambda p: p.done, 10).done
         with pytest.raises(ModelHostError) as err:
@@ -6134,6 +6414,177 @@ def test_a_wait_for_room_trims_a_generating_process_only_when_the_pool_changes(
     assert len(during) <= 3, during
 
 
+#: Three models of 502 MB, whose generations take 500 MB more, on a card
+#: of 2,400 MB: each generation fits beside the other two models, and not
+#: beside their caches too.
+_A_FULL_CARD = {
+    "WFPY_STUB_FULL_DEVICE": "1",
+    "WFPY_STUB_FREE_MB": "2400",
+    "WFPY_STUB_WEIGHTS_MB": "502",
+    "WFPY_STUB_CALL_MB": "300",
+    "WFPY_STUB_DECODE_MB": "200",
+}
+
+
+def _given_back_before(log: list[dict[str, Any]], pid: int, call: int) -> list[int]:
+    """The processes that gave PyTorch's cache back between the end of the
+    generation before ``pid``'s call number ``call`` (from 0) and that call."""
+    calls = [i for i, e in enumerate(log) if e["event"] == "pipe.call" and e["pid"] == pid]
+    at = calls[call]
+    ends = [i for i, e in enumerate(log[:at]) if e["event"] == "image.save"]
+    since = ends[-1] + 1 if ends else 0
+    return [e["pid"] for e in log[since:at] if e["event"] == "torch.cuda.empty_cache"]
+
+
+def test_a_generation_has_the_idle_processes_give_their_caches_back(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Without memory_mb the room counts an idle model as its weights and the
+    largest generation once, and a model's process keeps PyTorch's cache
+    after it generates. A generation is given its room as a load is: before
+    it, each idle process that kept the cache of its own last generation
+    gives it back, and the generating one keeps its own. Three models that
+    fit the card each generate, then each again: without it, the second
+    round's first generation ran out of memory beside the two caches."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "abc"}
+    with _stub_host(tmp_path, stub_python, {"headroom_mb": 100}, **_A_FULL_CARD) as host:
+        pids: dict[str, int] = {}
+        for key in "abc":
+            pids[key] = host.request(_load(folders[key], key=key, name=key), timeout=60)["pid"]
+            host.request(_keyed(tmp_path, folders[key], key), timeout=60)
+        replies = [host.request(_keyed(tmp_path, folders[k], k), timeout=60) for k in "abc"]
+    assert all(reply["outputs"] for reply in replies)
+    log = _log(tmp_path)
+    # Each asks the one process that generated before it, which kept its
+    # cache: c before a, a before b, b before c. The loads' readings had
+    # the others give theirs back already.
+    assert _given_back_before(log, pids["a"], 1) == [pids["c"]]
+    assert _given_back_before(log, pids["b"], 1) == [pids["a"]]
+    assert _given_back_before(log, pids["c"], 1) == [pids["b"]]
+
+
+def test_a_model_that_generates_again_asks_no_process_anything(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A switch from one model to another has the one before give its cache
+    back, once; the generations of one model in a row ask nothing more, and
+    the model keeps its own cache from one to the next."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
+    with _stub_host(tmp_path, stub_python, {"headroom_mb": 100}, **_A_FULL_CARD) as host:
+        a = host.request(_load(folders["a"], key="a", name="a"), timeout=60)["pid"]
+        b = host.request(_load(folders["b"], key="b", name="b"), timeout=60)["pid"]
+        host.request(_keyed(tmp_path, folders["b"], "b"), timeout=60)
+        for _ in range(4):
+            host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)
+    log = _log(tmp_path)
+    assert _given_back_before(log, a, 0) == [b]
+    for call in (1, 2, 3):
+        assert _given_back_before(log, a, call) == []
+
+
+def test_a_generation_asks_no_busy_process(tmp_path: Path, stub_python: str) -> None:
+    """Two generations at once (``max_concurrent = 2``): the second asks
+    nothing of the process that generates the first, which keeps its cache
+    for the rest of its steps."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"headroom_mb": 0, "max_concurrent": 2},
+        WFPY_STUB_FREE_MB=30000,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_GATE=gate,
+        WFPY_STUB_GATED="step",
+    ) as host:
+        a = host.request(_load(folders["a"], key="a", name="a"), timeout=60)["pid"]
+        host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        generating = host.submit(_keyed(tmp_path, folders["a"], "a"))
+        assert _until(lambda: (gate / "step.reached").exists())
+        beside = host.submit(_keyed(tmp_path, folders["b"], "b"))
+        # b's room is given before it starts; its steps then wait at the gate.
+        assert host.wait_for_event("started", 2, timeout=60)
+        log = _log(tmp_path)
+        (gate / "step.open").touch()
+        assert host.wait(generating, 60)["outputs"]
+        assert host.wait(beside, 60)["outputs"]
+    kinds = [(e["event"], e["pid"]) for e in log]
+    since = kinds.index(("pipe.call", a))
+    assert [e for e in log[since:] if e["event"] == "torch.cuda.empty_cache"] == []
+
+
+def test_an_idle_process_that_does_not_answer_leaves_the_generation_to_go_on(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """An idle process that does not give its cache back within the reading's
+    bound (a stopped one here) is left out, as a load's reading leaves it
+    out: the generation goes on, and the next one does not wait for it."""
+    from wfpy import _model_host as host_program
+
+    bound = host_program._DEVICE_READ_S
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
+    with _stub_host(
+        tmp_path, stub_python, {"headroom_mb": 0}, WFPY_STUB_FREE_MB=30000, WFPY_STUB_WEIGHTS_MB=502
+    ) as host:
+        a = host.request(_load(folders["a"], key="a", name="a"), timeout=60)["pid"]
+        host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)
+        os.kill(a, signal.SIGSTOP)
+        try:
+            began = time.monotonic()
+            first = host.request(_keyed(tmp_path, folders["b"], "b"), timeout=60)
+            first_took = time.monotonic() - began
+            began = time.monotonic()
+            second = host.request(_keyed(tmp_path, folders["b"], "b"), timeout=60)
+            second_took = time.monotonic() - began
+        finally:
+            os.kill(a, signal.SIGCONT)
+    assert first["outputs"] and second["outputs"]
+    assert bound <= first_took < bound + 20
+    assert second_took < bound
+
+
+def test_the_room_is_read_once_every_process_gave_its_cache_back(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Each process gives its cache back and reads the device's free memory
+    in turn: a reading made before a later process gave its cache back
+    counts that cache as used, and the lowest reading, which the host took
+    before, read 896 MB free where 1,396 were. The room is the reading made
+    once all have, whatever order the processes are asked in, so the load
+    of c, which fits the card once the caches are given back, releases
+    nothing. a and b generate at once (``max_concurrent = 2``), so that
+    neither asks the other, busy, for its cache, and both keep one; with two
+    generations at once the room counts two (2,506 MB), on a card of 2,900."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "abc"}
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"headroom_mb": 100, "max_concurrent": 2},
+        WFPY_STUB_GATE=gate,
+        WFPY_STUB_GATED="step",
+        **{**_A_FULL_CARD, "WFPY_STUB_FREE_MB": "2900"},
+    ) as host:
+        for key in "ab":
+            host.request(_load(folders[key], key=key, name=key), timeout=60)
+        both = [host.submit(_keyed(tmp_path, folders[key], key)) for key in "ab"]
+        reached = gate / "step.reached"
+        assert _until(lambda: reached.exists() and len(reached.read_text().split()) == 2)
+        (gate / "step.open").touch()
+        for rid in both:
+            assert host.wait(rid, 60)["outputs"]
+        c = host.request(_load(folders["c"], key="c", name="c"), timeout=60)
+        # A model released for c's room would not be loaded for these.
+        for key in "ab":
+            host.request(_keyed(tmp_path, folders[key], key), timeout=60)
+    assert c.get("madeRoom", []) == []
+    assert len(_events(tmp_path, "from_pretrained")) == 3
+
+
 #: A wfpy with a host that holds a loaded model's process and an empty one
 #: (a release left it warm), which prints the three pids and waits.
 _A_LOADED_AND_AN_EMPTY_PROCESS = """
@@ -6187,3 +6638,403 @@ def test_wfpy_killed_outright_leaves_neither_a_loaded_nor_an_empty_process(
             if _alive(pid):
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
+
+
+# ── A user's table that defines no model ────────────────────────────────
+
+#: The Mac's user connectors file of round 6, as it was: a grant for the
+#: project's vega, and one for vega32, which no project of that round
+#: defines.
+_MAC_USER_FILE = (
+    "# The user's side of the two models: only a user's file, outside the project,\n"
+    "# may allow a download.\n"
+    "[models.vega]\ndownload = true\n\n[models.vega32]\ndownload = true\n"
+)
+
+
+def _mac_project(tmp_path: Path, python: str, tables: str = "", host: str = "") -> str:
+    """The project's vega, the Mac's user file, and on the stand-in hub
+    both org/vega and somebody's repository named vega32, which a grant
+    taken for a model would reach."""
+    _publish(tmp_path, "org/vega")
+    _publish(tmp_path, "vega32")
+    source = _project(
+        tmp_path,
+        python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n' + tables,
+        host=host,
+    )
+    (tmp_path / "config" / "wfpy" / "connectors.toml").write_text(_MAC_USER_FILE)
+    return source
+
+
+def _asked_for(tmp_path: Path, repository: str) -> list[dict[str, Any]]:
+    """What the stand-ins were asked of ``repository``: a look into the
+    cache, a download process's call, a file of it."""
+    said = (json.dumps(repository), "models--" + repository.replace("/", "--"))
+    return [entry for entry in _log(tmp_path) if any(s in json.dumps(entry) for s in said)]
+
+
+def test_a_user_table_that_only_grants_is_no_model_of_models_list(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """vega's grant joins the project's vega; vega32's is said in one line
+    as a grant with no model here, is not checked, and leaves the status
+    alone."""
+    source = _mac_project(tmp_path, stub_python)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "list", "--json") == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [row["name"] for row in listed["models"]] == ["vega"]
+    assert listed["models"][0]["download"] is True
+    user = str(tmp_path / "config" / "wfpy" / "connectors.toml")
+    assert listed["grants"] == [
+        {"kind": "models", "name": "vega32", "keys": ["download"], "file": user}
+    ]
+    assert _cli(monkeypatch, "models", "list", "--check") == 0
+    printed = capsys.readouterr().out
+    assert [line for line in printed.splitlines() if "vega32" in line] == [
+        f"[models.vega32] grants download to a model of that name, which no table here "
+        f"defines (model = or engine =): {user}"
+    ]
+    assert _asked_for(tmp_path, "vega32") == []
+
+
+def test_a_pull_of_a_name_that_only_has_a_grant_asks_no_hub(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _mac_project(tmp_path, stub_python)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega32") == 1
+    err = capsys.readouterr().err
+    user = str(tmp_path / "config" / "wfpy" / "connectors.toml")
+    assert err.startswith("Error: model 'vega32' is no [models.*] table that defines a model")
+    assert f"[models.vega32] of {user} grants download" in err
+    assert len(err.splitlines()) == 1
+    assert _asked_for(tmp_path, "vega32") == []
+    assert not _snapshot(tmp_path, "vega32").exists()
+
+
+def test_a_run_reads_a_grant_only_for_the_model_the_project_defines(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The project's vega is downloaded by the user's grant, and the run
+    says nothing of vega32; a workflow that names vega32 is refused before
+    any host is asked."""
+    source = _mac_project(tmp_path, stub_python)
+    _run(_flow(_illustrator("vega")), tmp_path, source)
+    captured = capsys.readouterr()
+    assert "vega32" not in captured.out + captured.err
+    fetched = [e["model"] for e in _events(tmp_path, "download") if not e.get("local_files_only")]
+    assert fetched == ["org/vega"]
+    with pytest.raises(ValueError) as err:
+        run(
+            _flow(_illustrator("vega32")),
+            out_dir=str(tmp_path / "second"),
+            run_id="r2",
+            source_path=source,
+            allow_model_download=True,
+        )
+    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert _asked_for(tmp_path, "vega32") == []
+
+
+def test_the_estimate_reads_no_table_that_only_grants(tmp_path: Path, stub_python: str) -> None:
+    """Two agents on one host: the run's estimate resolves each, and the
+    one that names vega32 is refused there and at its firing, never asked
+    of the hub."""
+    source = _mac_project(tmp_path, stub_python)
+    with pytest.raises(ValueError) as err:
+        _run(_flow(_illustrator("vega"), _illustrator("vega32")), tmp_path, source)
+    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert _asked_for(tmp_path, "vega32") == []
+
+
+def test_a_table_without_a_repository_never_reaches_the_download_process(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every way wfpy reads the tables, each with leave to download: the
+    download process (the stand-ins' ``download`` call without
+    ``local_files_only``) is only ever given org/vega, and nothing of
+    wfpy's asks anything of a repository named vega32."""
+    source = _mac_project(tmp_path, stub_python)
+    monkeypatch.chdir(Path(source).parent)
+    _cli(monkeypatch, "models", "list", "--check")
+    _cli(monkeypatch, "models", "pull", "vega32")
+    _cli(monkeypatch, "models", "pull", "vega")
+    for index, flow in enumerate(
+        (_flow(_illustrator("vega32")), _flow(_illustrator("vega"), _illustrator("vega32")))
+    ):
+        with contextlib.suppress(ValueError):
+            run(
+                flow,
+                out_dir=str(tmp_path / f"run{index}"),
+                run_id=f"r{index}",
+                source_path=source,
+                allow_model_download=True,
+            )
+    capsys.readouterr()
+    fetched = [e["model"] for e in _events(tmp_path, "download") if not e.get("local_files_only")]
+    assert fetched == ["org/vega"]
+    assert _asked_for(tmp_path, "vega32") == []
+
+
+def test_a_user_lora_table_that_only_grants_is_no_lora(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``[loras.style]`` with only ``download = true``: no LoRA of the
+    project, so ``options["loras"]`` naming it is refused, the hub not
+    asked of somebody's repository named style, and ``models list`` says
+    the grant in one line."""
+    _publish_lora(tmp_path, "style")
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.write_text("[loras.style]\ndownload = true\n")
+    with pytest.raises(ValueError) as err:
+        _run(_flow(_illustrator(options={"loras": {"style": 1}})), tmp_path, source)
+    assert "options['loras'] names 'style', which is no [loras.*] table" in str(err.value)
+    assert f"[loras.style] of {user} grants download" in str(err.value)
+    capsys.readouterr()
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["loras"] == []
+    assert listed["grants"] == [
+        {"kind": "loras", "name": "style", "keys": ["download"], "file": str(user)}
+    ]
+    assert _asked_for(tmp_path, "style") == []
+
+
+def test_a_lora_table_named_by_a_hub_id_is_that_lora(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``[loras."org/style"]`` with only ``download = true`` is no grant: a
+    hub id names its repository, so the table defines the LoRA its name
+    names (as ``[models."org/vega"]`` defines a model), and its
+    ``download = true`` lets a run fetch it. Read as a grant, it would
+    leave ``options["loras"]`` naming org/style without leave to download."""
+    _publish_lora(tmp_path, "org/style")
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.write_text('[loras."org/style"]\ndownload = true\n')
+    _run(_flow(_illustrator(options={"steps": 2, "loras": {"org/style": 1}})), tmp_path, source)
+    (fetched,) = _events(tmp_path, "download.files")
+    assert fetched["model"] == "org/style"
+    capsys.readouterr()
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--json") == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [(row["name"], row["model"], row["download"]) for row in listed["loras"]] == [
+        ("org/style", "org/style", True)
+    ]
+    assert listed["grants"] == []
+
+
+def test_a_lora_pull_of_a_grant_says_what_was_asked(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``wfpy models pull --lora style`` of a table that only grants: the
+    refusal names the command, not ``options['loras']``, which it never
+    read, and says that the table only grants."""
+    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.write_text("[loras.style]\ndownload = true\n")
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "--lora", "style") == 1
+    err = capsys.readouterr().err
+    assert err.startswith(
+        "Error: wfpy models pull --lora names 'style', which is no [loras.*] table of the "
+        "connectors files (they declare none)"
+    )
+    assert "options" not in err
+    assert f"[loras.style] of {user} grants download, and with no model = it defines no LoRA" in err
+
+
+def test_a_table_that_turns_download_off_is_said_to_grant_nothing(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A workspace's ``[models.x]`` with only ``download = false`` grants
+    nothing: it turns off a user's grant for a model x, and ``models list``
+    says so."""
+    source = _project(tmp_path, stub_python, "[models.x]\ndownload = false\n")
+    workspace = str(Path(source).parent / ".wfpy" / "connectors.toml")
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--json") == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["grants"] == [
+        {
+            "kind": "models",
+            "name": "x",
+            "keys": ["download"],
+            "file": workspace,
+            "off": ["download"],
+        }
+    ]
+    assert _cli(monkeypatch, "models", "list") == 0
+    assert [line for line in capsys.readouterr().out.splitlines() if "[models.x]" in line] == [
+        f"[models.x] turns download off for a model of that name, which no table here defines "
+        f"(model = or engine =): {workspace}"
+    ]
+
+
+def test_a_server_table_that_only_grants_is_said_so(tmp_path: Path, stub_python: str) -> None:
+    """A user's ``[models.served]`` with only ``endpoint`` and ``api_key_env``
+    defines no model (no ``engine = "http"``): the run that names it is told
+    the table only grants, beside how to name a server."""
+    from types import SimpleNamespace
+
+    from wfpy._http_media_runtime import resolve_server
+
+    source = _project(tmp_path, stub_python, "")
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.write_text('[models.served]\nendpoint = "http://127.0.0.1:9/v1"\napi_key_env = "K"\n')
+    spec = SimpleNamespace(model="served", provider=None, endpoint=None)
+    with pytest.raises(ValueError) as err:
+        resolve_server(spec, {}, {"source_path": source})
+    message = str(err.value)
+    assert message.startswith("model 'served' names no server: give endpoint= on the decorator")
+    assert message.endswith(
+        f"; [models.served] of {user} grants endpoint, api_key_env, and with no model = or "
+        "engine = it defines no model: it counts only for a model of that name that a table "
+        "of the project defines"
+    )
+
+
+def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A run names its local agents' models before it starts: one that no
+    table defines (here vega32, which only a grant names), inside a nested
+    workflow, and on an agent no token would ever reach, refuses the run
+    before any firing, the project's vega not loaded, in one line that names
+    the agent, the name and the files read. ``wfpy run`` prints that line."""
+    source = _mac_project(tmp_path, stub_python)
+    Vega, Vega32 = _illustrator("vega"), _illustrator("vega32")
+
+    @workflow(inputs={"Subject": str}, outputs={"Image": File})
+    def child() -> None:
+        g, never = Vega(), Vega32()
+        connect("Subject", g.Subject)
+        connect(g.Image, "Image")
+        assert never is not None
+
+    Subjects = _subjects("a fox")
+
+    @workflow(outputs={"Image": File})
+    def parent() -> None:
+        s, c = Subjects(), child()
+        connect(s.Out, c.Subject)
+        connect(c.Image, "Image")
+
+    # Before, the run loaded vega, generated, and ended well: no token
+    # reaches the agent that names vega32.
+    with pytest.raises(ValueError) as err:
+        _run(parent, tmp_path, source)
+    assert type(err.value).__name__ == "Refusal"
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    workspace = Path(source).parent / ".wfpy" / "connectors.toml"
+    (line,) = str(err.value).splitlines()
+    assert line.startswith(
+        f"agent 'never' (Illustrate): model 'vega32' is no [models.*] table that defines a model "
+        f"(the run's connectors files, {user} and {workspace}, define vega)"
+    )
+    assert f"[models.vega32] of {user} grants download" in line
+    assert _log(tmp_path) == []
+    # wfpy run: the same line, after "Error: ", and no traceback.
+    flow = Path(source).parent / "named.py"
+    flow.write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n"
+        '@agent(prompt="x", transport="local", model="vega32")\n'
+        "class P:\n"
+        "    class Ports:\n"
+        '        Out = Port[File](direction="out", ext=".png")\n'
+        '@workflow(outputs={"Out": File(ext=".png")})\n'
+        "def flow() -> None:\n"
+        "    p = P()\n"
+        '    connect(p.Out, "Out")\n'
+    )
+    monkeypatch.chdir(flow.parent)
+    capsys.readouterr()
+    assert _cli(monkeypatch, "run", str(flow)) == 1
+    printed = capsys.readouterr().err
+    assert printed.startswith("Error: agent 'p' (P): model 'vega32' is no [models.*] table")
+    assert "Traceback" not in printed and len(printed.strip().splitlines()) == 1
+    assert _log(tmp_path) == []
+
+
+def test_a_grant_only_table_names_no_host_of_a_lora_pull(tmp_path: Path, stub_python: str) -> None:
+    """``wfpy models pull --lora`` fills the one host the models run on: a
+    table that only grants runs on none."""
+    from wfpy._generation_runtime import lora_host
+
+    hosts = f"[hosts.gpu]\npython = {json.dumps(stub_python)}\n"
+    source = _mac_project(tmp_path, stub_python, 'host = "gpu"\n', host=hosts)
+    assert lora_host(source).name == "gpu"
+    # Nor does a server's model (engine = "http").
+    _mac_project(
+        tmp_path,
+        stub_python,
+        'host = "gpu"\n[models.served]\nengine = "http"\nendpoint = "http://127.0.0.1:9/v1"\n',
+        host=hosts,
+    )
+    assert lora_host(source).name == "gpu"
+
+
+def test_a_host_table_of_limits_alone_is_a_host_only_where_a_model_runs_on_it(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The user's ``[hosts.gpu]`` with only ``memory_mb``: a limit of a host
+    gpu, listed as a host where a model of the project runs on gpu, and
+    said in one line as limits with no host here otherwise."""
+    from wfpy import connectors
+
+    source = _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\n')
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.write_text("[hosts.gpu]\nmemory_mb = 20000\n")
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--json") == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [row["name"] for row in listed["hosts"]] == ["default"]
+    assert listed["grants"] == [
+        {"kind": "hosts", "name": "gpu", "keys": ["memory_mb"], "file": str(user)}
+    ]
+    assert _cli(monkeypatch, "models", "list") == 0
+    assert [line for line in capsys.readouterr().out.splitlines() if "gpu" in line] == [
+        f"[hosts.gpu] limits memory_mb of a host of that name, which no model here runs on: {user}"
+    ]
+    _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nhost = "gpu"\n')
+    user.write_text("[hosts.gpu]\nmemory_mb = 20000\n")
+    assert connectors.load_hosts(source)["gpu"].memory_mb == 20000
+    assert _cli(monkeypatch, "models", "list", "--json") == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [row["name"] for row in listed["hosts"]] == ["default", "gpu"]
+    assert listed["grants"] == []

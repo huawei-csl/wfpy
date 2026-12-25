@@ -165,6 +165,55 @@ class TestTheCommand:
         assert "opencode" in names and data["user_file"].endswith("wfpy/connectors.toml")
 
 
+class TestLimitsWithoutAConnector:
+    """A table that holds only limits (``stuck_timeout_ms``, ``stuck_retries``)
+    and names no connector wfpy knows: no connector, read by no run, the
+    limit of one a later file declares, and one line of `wfpy connectors`."""
+
+    def test_it_is_no_connector_and_breaks_nothing(self, path_with, tmp_path):
+        path_with("opencode")
+        user = tmp_path / "u.toml"
+        user.write_text("[connectors.slowpoke]\nstuck_timeout_ms = 900000\n")
+        found = C.load_connectors(user=user, workspace=tmp_path / "n2.toml")
+        assert "slowpoke" not in found and found["opencode"].argv == ["opencode", "acp"]
+        (limits,) = C.connector_limits(user=user, workspace=tmp_path / "n2.toml")
+        assert (limits.kind, limits.name, limits.keys, limits.origin) == (
+            "connectors", "slowpoke", ("stuck_timeout_ms",), str(user))
+        with pytest.raises(ValueError) as err:
+            C.resolve_connector("slowpoke", found)
+        assert "Unknown ACP connector 'slowpoke'" in str(err.value)
+
+    def test_a_later_file_that_declares_it_takes_the_limit(self, path_with, tmp_path):
+        path_with("slow-agent")
+        user = tmp_path / "u.toml"
+        user.write_text("[connectors.slowpoke]\nstuck_timeout_ms = 900000\n")
+        ws = tmp_path / "w.toml"
+        ws.write_text('[connectors.slowpoke]\ncommand = "slow-agent --acp"\n')
+        found = C.load_connectors(user=user, workspace=ws)
+        assert found["slowpoke"].argv == ["slow-agent", "--acp"]
+        assert found["slowpoke"].stuck_timeout_ms == 900_000
+        assert C.connector_limits(user=user, workspace=ws) == []
+
+    def test_wfpy_connectors_says_it_in_one_line(self, tmp_path):
+        (tmp_path / "wfpy").mkdir()
+        user = tmp_path / "wfpy" / "connectors.toml"
+        user.write_text("[connectors.slowpoke]\nstuck_retries = 9\n")
+        env = {**__import__("os").environ, "XDG_CONFIG_HOME": str(tmp_path),
+               "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+        command = [sys.executable, "-m", "wfpy.cli", "connectors", "--workspace", str(tmp_path)]
+        out = subprocess.run(command, capture_output=True, text=True, check=True, env=env).stdout
+        assert [line for line in out.splitlines() if "slowpoke" in line] == [
+            f"[connectors.slowpoke] limits stuck_retries of a connector of that name, which "
+            f"no table here declares (command =): {user}"
+        ]
+        data = json.loads(subprocess.run(command + ["--json"], capture_output=True, text=True,
+                                         check=True, env=env).stdout)
+        assert "slowpoke" not in {r["name"] for r in data["connectors"]}
+        assert data["limits"] == [
+            {"kind": "connectors", "name": "slowpoke", "keys": ["stuck_retries"], "file": str(user)}
+        ]
+
+
 class TestTheRunResolvesTheWindow:
     """`_acp_stuck_policy`: the run's option, then the connector's, then the
     default — the same precedence as everything else about an ACP agent."""

@@ -175,7 +175,14 @@ wins):
   needs its room waits for it (under `wait_timeout_s`). A released model is
   loaded again at its next firing, and the run says so, with why it had been
   released and the time the load took. A load that would not fit with every
-  other model released is refused with `no-memory`.
+  other model released is refused with `no-memory`. The room counts each
+  model as its weights and the largest generation once; PyTorch in a
+  model's process keeps a cache after the model generates, so before a
+  model generates, the other models' idle processes give that cache back
+  (with `memory_mb`, and on a Mac, each process gives it back after every
+  generation instead). A model that generates again and again keeps its
+  own cache; a switch from one model to another costs the next picture of
+  the model switched to the time to allocate that cache again.
 - `residency = "firing"` releases a model once its generation ends and no
   other generation of it waits. Each firing pays a load. It is for a device
   that something the host cannot see shares: a local LLM server on the same
@@ -187,13 +194,21 @@ A model loaded again costs its load each time: at the run's end, one line
 per host says how many loads again there were and their time, and what to
 set instead (more room, `residency = "run"` for a model, or firings ordered
 so that each model's come together). With one local model on a host none of
-this is said, and its load is checked as before. The same seed after a
-reload gives the same picture to the eye, not always the same bytes.
+this is said, and its load is checked as before. A reload hands the
+library the same seed and request again; whether that gives the same bytes
+is PyTorch's, the pipeline's and the card's, not wfpy's. On one machine
+(Quadro GV100, CUDA 12.6, PyTorch 2.14.1, diffusers 0.43) SDXL and Vega with
+VegaRT gave the same file for one seed in three hosts and in every call of
+one, where the card's memory kept what was written to it; a card with ECC off
+and a fault did not (`tests/manual/check_real_model.py --only seed` shows
+the symptom). The journal keeps each firing's file.
 
-On a device that gives no memory figures (the CPU, Apple's MPS), nothing is
-checked before a load unless the host's table sets `memory_mb`: the host then
-counts the models' weights, read from their files, against it, but no
-generation's size, which only CUDA measures.
+On a Mac (MPS) each model's process says what the Metal driver holds for it,
+and each generation is measured, as on CUDA; each picture gives PyTorch's
+cache back after it. The Mac gives no free memory, so nothing is checked
+before a load unless the host's table sets `memory_mb`, which then counts the
+models' weights, their largest generations and what each process holds. On
+the CPU, `memory_mb` counts the weights only.
 
 The `local` extra does not install PyTorch: install the build for your GPU from
 https://pytorch.org first; on a Volta or older NVIDIA GPU that is
@@ -477,7 +492,10 @@ wfpy run flow.py --acp-stuck-timeout-ms 600000 --acp-stuck-retries 6
 `wfpy connectors` prints the effective window and count in its `stuck` column.
 Set their product longer than the longest silent tool call the agent makes;
 the cost of a generous budget is only that a genuinely hung agent takes longer
-to notice.
+to notice. A table of these two keys alone, in your file, for a connector that
+only some projects declare, is that connector's limits where a project
+declares it, and elsewhere no connector: `wfpy connectors` says it in one
+line, and no run fails on it.
 
 An alternative worth preferring where it fits: keep the long-running work out
 of the agent entirely. A compile or a test run in a plain `@task` with

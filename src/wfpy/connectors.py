@@ -241,6 +241,21 @@ def _workspace_of(start: str | Path | None) -> Path | None:
     return workspace_file(root)
 
 
+def files_read(start: str | Path | None) -> str:
+    """The connectors files a run from ``start`` reads, as a refusal names
+    them: the user's, then the workspace's, each said missing where it is."""
+    said = []
+    for path in (user_file(), workspace_file(workspace_root(start))):
+        if path is not None:
+            said.append(str(path) + ("" if path.is_file() else " (missing)"))
+    return " and ".join(said)
+
+
+class Refusal(ValueError):
+    """What the connectors files cannot give a run that names it, found
+    before the run starts: ``wfpy run`` prints it in one line."""
+
+
 def _available(argv: list[str]) -> bool:
     return bool(argv) and shutil.which(argv[0]) is not None
 
@@ -317,19 +332,48 @@ def load_connectors(start: str | Path | None = None, *,
                     user: Path | None = None, workspace: Path | None = None) -> dict[str, Connector]:
     """Every connector a run starting at ``start`` sees: discovered, then the
     user's file, then the workspace's, later ones overriding earlier ones by
-    name. ``user`` and ``workspace`` name the files explicitly (tests)."""
+    name. ``user`` and ``workspace`` name the files explicitly (tests). A
+    table of limits alone for a name no earlier file declares is no
+    connector (``connector_limits``): a later file's table of that name
+    takes its limits."""
+    return _connectors(start, user, workspace)[0]
+
+
+def connector_limits(
+    start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
+) -> list[Grant]:
+    """The ``[connectors.*]`` tables that hold only limits
+    (``TABLE_KEYS``) of a connector no file declares: read by no run, and
+    said by ``wfpy connectors``."""
+    return _connectors(start, user, workspace)[1]
+
+
+def _connectors(
+    start: str | Path | None, user: Path | None, workspace: Path | None
+) -> tuple[dict[str, Connector], list[Grant]]:
     found: dict[str, Connector] = {}
     for name, spec in KNOWN.items():
         argv = shlex.split(spec["command"])
         found[name] = Connector(name=name, argv=argv, source="discovered",
                                 available=_available(argv), http_api=bool(spec.get("http_api")))
+    limits = TABLE_KEYS["connectors"]["limits"]
+    # The tables of limits alone not yet declared, with the files that set them.
+    held: dict[str, tuple[dict[str, Any], list[Path]]] = {}
     user_path = user if user is not None else user_file()
-    for name, table in _read(user_path).items():
-        found[name] = _from_table(name, table, "user", found.get(name))
     ws_path = workspace if workspace is not None else _workspace_of(start)
-    for name, table in _read(ws_path).items():
-        found[name] = _from_table(name, table, "workspace", found.get(name))
-    return found
+    for source, path in (("user", user_path), ("workspace", ws_path)):
+        for name, table in _read(path).items():
+            earlier, files = held.pop(name, ({}, []))
+            table = {**earlier, **table}
+            if name not in found and table and all(key in limits for key in table):
+                held[name] = (table, [*files, path] if path else files)
+                continue
+            found[name] = _from_table(name, table, source, found.get(name))
+    said = [
+        Grant("connectors", name, tuple(table), ", ".join(dict.fromkeys(map(str, files))))
+        for name, (table, files) in sorted(held.items())
+    ]
+    return found, said
 
 
 def run_default(start: str | Path | None = None, *,
@@ -360,6 +404,105 @@ def resolve_connector(name: str, connectors: dict[str, Connector]) -> Connector:
 
 def describe_all(connectors: dict[str, Connector]) -> list[dict[str, Any]]:
     return [c.describe() for c in sorted(connectors.values(), key=lambda c: c.name)]
+
+
+#: A Hugging Face hub id, ``organisation/name``: a table named by one is
+#: that repository, and a model or LoRA without a table may be named by one.
+HUB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+
+#: Each key of each kind of table, by what it does. ``defines`` makes a
+#: table a thing of its own: a model by the repository or folder it loads or
+#: by an engine that loads none (``fake``, ``http``; a table named by a hub
+#: id is that repository), a LoRA by its repository or file, a host by its
+#: interpreter, device or environment, a connector by its command (or a
+#: name wfpy knows). ``grants`` and ``limits`` are what a machine gives, or
+#: bounds, of a thing of that name that a table defines; a table of those
+#: alone defines nothing, and is read only where a project's table defines
+#: the thing (the host ``default`` is always defined, and a host is defined
+#: by a model that runs on it). ``own`` says what the thing is made of, and
+#: a table that does not define it may not say it.
+TABLE_KEYS: dict[str, dict[str, tuple[str, ...]]] = {
+    "models": {
+        "defines": ("model", "engine"),
+        "grants": ("download", "token_env", "api_key_env", "endpoint"),
+        "limits": ("host", "residency", "dtype", "offload", "vae_tiling"),
+        "own": ("revision", "variant", "api"),
+    },
+    "loras": {
+        "defines": ("model",),
+        "grants": ("download", "token_env"),
+        "limits": (),
+        "own": ("revision", "weight_name"),
+    },
+    "hosts": {
+        "defines": ("python", "device", "env"),
+        "grants": (),
+        "limits": (
+            "max_concurrent",
+            "load_timeout_s",
+            "cancel_grace_s",
+            "wait_timeout_s",
+            "threads",
+            "memory_mb",
+            "headroom_mb",
+            "residency",
+        ),
+        "own": (),
+    },
+    "connectors": {
+        "defines": ("command",),
+        "grants": (),
+        "limits": ("stuck_timeout_ms", "stuck_retries"),
+        "own": ("env", "http_api", "model", "mode"),
+    },
+}
+
+#: What a table that defines nothing is for, by its kind, as a line says it.
+_FOR = {
+    "models": "a model of that name, which no table here defines (model = or engine =)",
+    "loras": "a LoRA of that name, which no table here defines (model =)",
+    "hosts": "a host of that name, which no model here runs on",
+    "connectors": "a connector of that name, which no table here declares (command =)",
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class Grant:
+    """A table that defines nothing (``TABLE_KEYS``): its grants and
+    limits, for a thing of its name that no table here defines. No run
+    reads it; ``wfpy models list`` and ``wfpy connectors`` say it, in one
+    line, so that a grant left behind is seen."""
+
+    kind: str
+    name: str
+    keys: tuple[str, ...]
+    origin: str
+    #: The keys it sets to false (``download = false``): it grants nothing
+    #: by them, and turns off the grant of a file before it.
+    off: tuple[str, ...] = ()
+
+    def gives(self) -> str:
+        """``grants download``, ``turns download off``, ``limits memory_mb``,
+        or two of them."""
+        kinds = TABLE_KEYS[self.kind]["grants"]
+        grants = [key for key in self.keys if key in kinds and key not in self.off]
+        off = [key for key in self.keys if key in self.off]
+        limits = [key for key in self.keys if key not in kinds]
+        return " and ".join(
+            ([f"grants {', '.join(grants)}"] if grants else [])
+            + ([f"turns {', '.join(off)} off"] if off else [])
+            + ([f"limits {', '.join(limits)}"] if limits else [])
+        )
+
+    def said(self) -> str:
+        kinds = TABLE_KEYS[self.kind]["grants"]
+        if all(key in kinds and key not in self.off for key in self.keys):
+            to = "to"
+        elif all(key in self.off for key in self.keys):
+            to = "for"
+        else:
+            to = "of"
+        return f"[{self.kind}.{self.name}] {self.gives()} {to} {_FOR[self.kind]}: {self.origin}"
 
 
 # ── Model hosts and models: where a generation agent's model runs ─────────
@@ -508,7 +651,7 @@ class ModelTable:
     name: str
     source: str = "default"
     engine: str = "diffusers"
-    model: str = ""                   # empty: the table's name
+    model: str = ""                   # empty: the table's name (a hub id, or fake's or http's)
     revision: str | None = None
     variant: str | None = None
     dtype: str = "auto"
@@ -715,7 +858,8 @@ def _path_is_within(path: Path, folder: Path) -> bool:
 def load_models(
     start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
 ) -> dict[str, ModelTable]:
-    """Every ``[models.*]`` table a run starting at ``start`` sees.
+    """Every ``[models.*]`` table a run starting at ``start`` sees that
+    defines a model (``TABLE_KEYS``); the others are ``model_grants``.
 
     ``download`` counts in the user's file only: it is the permission of the
     person whose machine runs the download, and a project's file that gave
@@ -731,7 +875,53 @@ def load_models(
     choose the host's interpreter and environment (whose ``env`` can name
     another endpoint of the hub), so a project is trusted as its own code is.
     """
+    return _models(start, user, workspace)[0]
+
+
+def model_grants(
+    start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
+) -> list[Grant]:
+    """The ``[models.*]`` tables that define no model: each grants or limits
+    one of its name that no table here defines, and is said by ``wfpy
+    models list`` only. Its name is never a repository: the user's
+    ``[models.vega32]`` with ``download = true`` alone is asked of no hub."""
+    return _models(start, user, workspace)[1]
+
+
+def _defines_model(name: str, table: dict[str, Any]) -> bool:
+    """Whether a merged ``[models.*]`` table says which model it is: the
+    repository or folder it loads, an engine that loads none, or a name
+    that is a hub id."""
+    return (
+        "model" in table
+        or table.get("engine") in ("fake", "http")
+        or bool(HUB_ID.fullmatch(name))
+    )
+
+
+def _grant(read: _Table, keys: dict[str, Any], what: str) -> Grant:
+    """A table that defines nothing, its keys checked as the kind's are;
+    refused where it says what is loaded (``own`` of ``TABLE_KEYS``), which
+    only a table that defines the thing may say. ``what`` names the key
+    that would define it, for the message."""
+    read.check(keys)
+    parts = TABLE_KEYS[read.kind]
+    own = [key for key in read.table if key not in parts["grants"] + parts["limits"]]
+    if own:
+        raise SettingRefused(
+            f"{read.where(own[0])} gives {', '.join(own)} and no {what}: a table that does "
+            f"not say which {read.kind[:-1]} it is may only grant or limit one of that name "
+            f"that another table defines ({', '.join(parts['grants'] + parts['limits'])})"
+        )
+    off = tuple(key for key in read.table if key == "download" and read.table[key] is False)
+    return Grant(read.kind, read.name, tuple(read.table), read.origin(), off)
+
+
+def _models(
+    start: str | Path | None, user: Path | None, workspace: Path | None
+) -> tuple[dict[str, ModelTable], list[Grant]]:
     found: dict[str, ModelTable] = {}
+    grants: list[Grant] = []
     user_path = user if user is not None else user_file()
     ws_path = workspace if workspace is not None else _workspace_of(start)
     project = _project_of(ws_path)
@@ -739,6 +929,28 @@ def load_models(
     for name, (table, source, files) in _merged_tables("models", start, user, workspace).items():
         read = _Table("models", name, table, files)
         engine = read.one_of("engine", "diffusers", MODEL_ENGINES)
+        if not _defines_model(name, table):
+            # Its values are checked as a model's are: a key written wrong
+            # is refused wherever it is, never left to the model it joins.
+            read.check({**_MODEL_KEYS, **_HTTP_MODEL_KEYS})
+            for key, allowed in (
+                ("dtype", _DTYPES),
+                ("offload", _OFFLOADS),
+                ("residency", RESIDENCIES),
+            ):
+                if key in table:
+                    read.one_of(key, allowed[0], allowed)
+            grants.append(
+                _grant(
+                    read,
+                    {**_MODEL_KEYS, **_HTTP_MODEL_KEYS},
+                    "model = (a hub id, organisation/name, or a folder)",
+                )
+            )
+            _check_download(read, user_path, project if user_in_project else None, "model")
+            _token_env(read)
+            _server_keys(read)
+            continue
         if engine == "http":
             found[name] = _http_model(read, source, user_path)
             continue
@@ -773,7 +985,26 @@ def load_models(
             settings=tuple(sorted((k, table[k]) for k in _FAKE_KEYS if k in table)),
             origin=read.origin(),
         )
-    return found
+    return found, grants
+
+
+def unused_hosts(
+    start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
+) -> list[Grant]:
+    """The ``[hosts.*]`` tables of limits alone (``TABLE_KEYS``) for a host
+    that no model here runs on, and that is not the host ``default``: no
+    host, said by ``wfpy models list`` in one line. A run reads a host only
+    by the name a model gives, so it reads none of them."""
+    models = load_models(start, user=user, workspace=workspace)
+    used = {"default"} | {table.host for table in models.values() if table.engine != "http"}
+    defines = TABLE_KEYS["hosts"]["defines"]
+    return [
+        Grant("hosts", name, tuple(table), _Table("hosts", name, table, files).origin())
+        for name, (table, _, files) in sorted(
+            _merged_tables("hosts", start, user, workspace).items()
+        )
+        if name not in used and not any(key in table for key in defines)
+    ]
 
 
 def _http_model(read: _Table, source: str, user_path: Path) -> ModelTable:
@@ -785,26 +1016,14 @@ def _http_model(read: _Table, source: str, user_path: Path) -> ModelTable:
     ``endpoint`` and ``api_key_env`` was set is kept, since a key the user's
     file names goes only to an endpoint the user's file names
     (``_http_media_runtime.key_fault``)."""
-    from wfpy._http_media_runtime import DIALECTS, endpoint_fault, said_endpoint
+    from wfpy._http_media_runtime import DIALECTS
 
     read.check(_HTTP_MODEL_KEYS)
     table = read.table
-    endpoint = table.get("endpoint")
-    if endpoint is not None:
-        fault = endpoint_fault(endpoint)
-        if fault:
-            raise SettingRefused(
-                f"{read.where('endpoint')}: endpoint {said_endpoint(endpoint)!r} {fault}"
-            )
+    endpoint, key_env = _server_keys(read)
     api = table.get("api")
     if api is not None:
         read.one_of("api", "openai", tuple(DIALECTS))
-    key_env = table.get("api_key_env")
-    if key_env is not None and not _VARIABLE.fullmatch(key_env):
-        raise SettingRefused(
-            f"{read.where('api_key_env')}: api_key_env names the environment variable that "
-            f"holds the server's key, not {key_env!r}"
-        )
     return ModelTable(
         name=read.name,
         source=source,
@@ -819,6 +1038,26 @@ def _http_model(read: _Table, source: str, user_path: Path) -> ModelTable:
         api_key_env_file=_file_of(read, "api_key_env"),
         user_file=str(user_path),
     )
+
+
+def _server_keys(read: _Table) -> tuple[Any, Any]:
+    """A table's ``endpoint`` and ``api_key_env``, refused where the one is
+    no base URL or the other no variable's name."""
+    from wfpy._http_media_runtime import endpoint_fault, said_endpoint
+
+    endpoint, key_env = read.table.get("endpoint"), read.table.get("api_key_env")
+    if endpoint is not None:
+        fault = endpoint_fault(endpoint)
+        if fault:
+            raise SettingRefused(
+                f"{read.where('endpoint')}: endpoint {said_endpoint(endpoint)!r} {fault}"
+            )
+    if key_env is not None and not _VARIABLE.fullmatch(key_env):
+        raise SettingRefused(
+            f"{read.where('api_key_env')}: api_key_env names the environment variable that "
+            f"holds the server's key, not {key_env!r}"
+        )
+    return endpoint, key_env
 
 
 def _file_of(read: _Table, key: str) -> str | None:
@@ -872,7 +1111,23 @@ def load_loras(
     and outside the project only (``load_models``). ``weight_name`` is a
     ``.safetensors`` file of the repository or folder, by a path inside it:
     wfpy reads no other kind of weights."""
+    return _loras(start, user, workspace)[0]
+
+
+def lora_grants(
+    start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
+) -> list[Grant]:
+    """The ``[loras.*]`` tables that name no LoRA (no ``model``, and a name
+    that is no hub id): grants for a LoRA of that name that no table here
+    defines, as ``model_grants`` are for models."""
+    return _loras(start, user, workspace)[1]
+
+
+def _loras(
+    start: str | Path | None, user: Path | None, workspace: Path | None
+) -> tuple[dict[str, LoraTable], list[Grant]]:
     found: dict[str, LoraTable] = {}
+    grants: list[Grant] = []
     user_path = user if user is not None else user_file()
     ws_path = workspace if workspace is not None else _workspace_of(start)
     project = _project_of(ws_path)
@@ -894,6 +1149,10 @@ def load_loras(
                     f"the repository or folder, by a relative path, not {weight_name!r}: wfpy "
                     "reads no other kind of weights"
                 )
+        if "model" not in table and not HUB_ID.fullmatch(name):
+            grants.append(_grant(read, _LORA_KEYS, "model = (a hub id, a folder or a file)"))
+            _token_env(read)
+            continue
         found[name] = LoraTable(
             name=name,
             source=source,
@@ -904,4 +1163,4 @@ def load_loras(
             token_env=_token_env(read),
             origin=read.origin(),
         )
-    return found
+    return found, grants

@@ -537,6 +537,9 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
             f"model {name!r} names no server: give endpoint= on the decorator, a "
             f'[models.{name}] table with engine = "http" and its endpoint, or a provider '
             f"with a default endpoint ({_PROVIDERS_SAID})"
+            + gen._granted_only(
+                "models", name, connectors.model_grants(plan_options.get("source_path"))
+            )
         )
     fault = endpoint_fault(endpoint)
     if fault:

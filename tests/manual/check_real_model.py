@@ -29,13 +29,18 @@ What it does, and prints, with every local path replaced by a name:
    each followed by the partial files and download processes left; then
    listed, pulled to its end, and listed;
 9. with ``--memory-cases``, which take most of a GPU of 32 GB: a generation
-   out of memory and the one after it, a generation that waited for the
-   model while another ran out of memory with it, and the memory budget
-   with ``memory_mb`` and with ``headroom_mb``, beside nvidia-smi's figures;
+   out of memory and the one after it (9a), a generation that waited for
+   the model while another ran out of memory with it (9b), and the memory
+   budget with ``memory_mb`` and with ``headroom_mb`` (9c), beside
+   nvidia-smi's figures. ``--shared-card`` runs it in a smaller form: 9c
+   alone, and a line each for 9a and 9b, which run the card out of memory,
+   saying they were not run;
 10. with ``--over-budget``, a host of ``memory_mb = 20000`` that generates
    at 2048 by 2048, then at 512 by 512, then at 1024 by 1024: the run's
    line for the generation past the budget, and none for the two after it,
    since the host gave PyTorch's cache back; nvidia-smi after each.
+   ``--shared-card`` makes it ``memory_mb = 12000`` at 1792 by 1792, then
+   512 and 1024: the 2048 run held up to 29 GB of the card.
 
 11. with ``--video``, ``zai-org/CogVideoX-2b`` at revision 1137dac (part V):
    ``wfpy models list --check``, a run of two ports (``.mp4``, ``.gif``) of 9
@@ -44,19 +49,39 @@ What it does, and prints, with every local path replaced by a name:
    GPU of 32 GB) and a run after it, the defaults with ``offload = "model"``,
    a cancel at a step followed by a generation on the model it kept, and a
    cancel in the decode; ``--video-small`` leaves out the two runs of the
-   whole defaults. The model must be in
+   whole defaults; ``--shared-card`` leaves out the defaults untiled and the
+   run after them, which run the card out of memory. The model must be in
    the Hugging Face cache, and the host's interpreter needs ``wfpy[video]``'s
    packages and ``sentencepiece`` and ``protobuf``.
 
-``--only download``, ``--only over-budget`` or ``--only video`` runs that
-part alone (after the drift check of 1).
+12. one seed three times, Vega at ``--size`` and ``--steps``: in three
+   hosts (the first call of each model's process, as three runs make it),
+   then three times in one host; the files' sha256, the number of distinct
+   files, and where they differ, the mean and largest difference of a pixel.
+
+``--shared-card`` is for a card that other programs use too (a desktop's,
+which a run out of memory would starve): no case runs it out of memory, and
+the cases that held most of it run in a smaller form, said in 9, 10 and 11.
+It needs ``--gpu-index``, and keeps a watchdog: nvidia-smi's figure of the
+card's use is read every half second, and once it passes the card's memory
+less ``WATCHDOG_FREE_MIB`` (30,720 MiB of a card of 32,768) every process
+the script started is killed, the model hosts and their processes
+included (each host is in a session of its own, which a kill of the
+script's process group does not reach), and the script ends with status 3.
+``--only download``, ``--only over-budget``, ``--only video``, ``--only
+seed`` or ``--only budget`` runs that part alone (after the drift check of
+1). ``--only budget`` is 9c alone, the memory budget: it holds the card's
+use to ``memory_mb`` (20,000 at most) or leaves ``headroom_mb`` (20,000)
+free, so it runs beside a desktop's programs on a card of 32 GB, where 9a
+and 9b, which run the card out of memory, do not.
 
 Run it::
 
     python tests/manual/check_real_model.py --python <interpreter of the host> \\
         --device cuda --gpu-index <the GPU as nvidia-smi numbers it> \\
         --work <an empty folder> [--pull-cache <a folder>] [--memory-cases] \\
-        [--over-budget] [--video] [--only download|over-budget|video]
+        [--over-budget] [--video] [--shared-card] \\
+        [--only download|over-budget|video|seed|budget]
 
 The host's interpreter needs PyTorch and ``diffusers transformers accelerate
 safetensors Pillow``; this one needs wfpy. ``segmind/Segmind-Vega`` at
@@ -70,6 +95,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import hashlib
 import importlib
 import importlib.util
 import inspect
@@ -577,6 +603,82 @@ SCRUB = Scrub()
 
 def say(text: str = "") -> None:
     print(SCRUB(text), flush=True)
+
+
+#: ``--shared-card``: the memory the watchdog keeps free on the card.
+WATCHDOG_FREE_MIB = 2048
+
+
+def _descendants(root: int) -> list[int]:
+    """Every process below ``root``, by parent, as ``ps`` lists them: the
+    model hosts too, which start in sessions of their own."""
+    with subprocess.Popen(
+        ["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE, text=True
+    ) as ps:
+        listed, _ = ps.communicate(timeout=30)
+    children: dict[int, list[int]] = {ps.pid: []}
+    for line in listed.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found: list[int] = []
+    todo = [root]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            # Not the ps that listed them, which has ended.
+            if child not in found and child != ps.pid:
+                found.append(child)
+                todo.append(child)
+    return found
+
+
+class Watchdog:
+    """``--shared-card``: the card's use read every half second; past its
+    memory less ``WATCHDOG_FREE_MIB``, every process of the script killed
+    and the script ended, so that the other programs of the card keep
+    their memory."""
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+        total = subprocess.run(
+            [
+                "nvidia-smi",
+                f"--id={index}",
+                "--query-gpu=memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+        self.limit = int(total) - WATCHDOG_FREE_MIB
+        self.top = 0
+
+    def start(self) -> None:
+        threading.Thread(target=self._watch, name="watchdog", daemon=True).start()
+        say(f"watchdog: GPU {self.index}'s use is held under {self.limit:,} MiB")
+
+    def _watch(self) -> None:
+        gpu = GpuMemory(self.index)
+        while True:
+            time.sleep(0.5)
+            used = gpu.now()
+            if used is None:
+                continue
+            self.top = max(self.top, used)
+            if used > self.limit:
+                self._trip(used)
+
+    def _trip(self, used: int) -> None:
+        pids = _descendants(os.getpid())
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        say(
+            f"\nWATCHDOG: GPU {self.index} at {used:,} MiB, past {self.limit:,}: the check's "
+            f"{len(pids)} processes were killed, and it ends here"
+        )
+        os._exit(3)
 
 
 class GpuMemory:
@@ -1345,6 +1447,11 @@ def check_download(python: str, device: str, work: Path, cache: Path) -> None:
 
 
 def check_memory(work: Path, python: str, device: str, gpu: GpuMemory) -> None:
+    check_out_of_memory(work, python, device, gpu)
+    check_budget(work, python, device, gpu)
+
+
+def check_out_of_memory(work: Path, python: str, device: str, gpu: GpuMemory) -> None:
     folder = work / "memory"
     folder.mkdir(parents=True, exist_ok=True)
     say("\n## 9a. A generation out of memory, and the one after it")
@@ -1396,7 +1503,12 @@ def check_memory(work: Path, python: str, device: str, gpu: GpuMemory) -> None:
     for name, fact in pictures(python, folder, folder / "waiter.png").items():
         say(f"{name}: {fact['size'][0]}x{fact['size'][1]}, mean grey {fact['mean']}")
 
+
+def check_budget(work: Path, python: str, device: str, gpu: GpuMemory) -> None:
+    folder = work / "memory"
+    folder.mkdir(parents=True, exist_ok=True)
     say("\n## 9c. The memory budget")
+    say(f"  nvidia-smi before: {gpu.now():,} MiB used")
     cases = [
         ({"memory_mb": 12000}, [("a", "1024x1024", {}), ("b", "512x512", {"vaeTiling": True})]),
         (
@@ -1455,10 +1567,10 @@ def used(index):
     return done.stdout.strip() or "unknown"
 
 
-# One host for the three runs: the model loads once, at 2048 by 2048.
+# One host for the three runs: the model loads once, at the first size.
 REGISTRY.run_started()
 try:
-    for side in (2048, 512, 1024):
+    for side in [int(side) for side in sys.argv[4].split(",")]:
         print(f"== {side}x{side}", flush=True)
         run(flow_of(side), out_dir=sys.argv[1], run_id=f"over-{side}", source_path=sys.argv[2])
         print(f"== nvidia-smi after {side}x{side}: {used(sys.argv[3])} MiB used", flush=True)
@@ -1467,17 +1579,29 @@ finally:
 """
 
 
-def check_over_budget(work: Path, python: str, device: str, gpu: GpuMemory) -> None:
-    say("\n## 10. A generation past memory_mb")
+def check_over_budget(
+    work: Path, python: str, device: str, gpu: GpuMemory, shared: bool = False
+) -> None:
+    budget, sides = (12000, "1792,512,1024") if shared else (20000, "2048,512,1024")
+    say(f"\n## 10. A generation past memory_mb = {budget}, at {sides}")
     root = work / "over-project"
     source = project(root, python, device, {"HF_HUB_OFFLINE": "1"})
     toml = root / ".wfpy" / "connectors.toml"
-    toml.write_text(toml.read_text().replace("[hosts.gpu]\n", "[hosts.gpu]\nmemory_mb = 20000\n"))
+    toml.write_text(
+        toml.read_text().replace("[hosts.gpu]\n", f"[hosts.gpu]\nmemory_mb = {budget}\n")
+    )
     script = root / "over_run.py"
     script.write_text(OVER_BUDGET_SCRIPT)
     with gpu.sampled():
         done = subprocess.run(
-            [sys.executable, str(script), str(work / "over-out"), str(source), str(gpu.index)],
+            [
+                sys.executable,
+                str(script),
+                str(work / "over-out"),
+                str(source),
+                str(gpu.index),
+                sides,
+            ],
             cwd=str(root),
             env={**os.environ, "PYTHONUNBUFFERED": "1"},
             capture_output=True,
@@ -1574,7 +1698,9 @@ def _video_load(key: str, **fields: Any) -> dict[str, Any]:
     )
 
 
-def check_video(work: Path, python: str, device: str, gpu: GpuMemory, small: bool = False) -> None:
+def check_video(
+    work: Path, python: str, device: str, gpu: GpuMemory, small: bool = False, shared: bool = False
+) -> None:
     """CogVideoX-2b through the engine: ``wfpy models list --check``, two
     ports of a few frames (each with its own time; the GIF's rate as its
     file holds it), frame counts the model changes (5, 10 and 13 asked), the
@@ -1614,22 +1740,25 @@ def check_video(work: Path, python: str, device: str, gpu: GpuMemory, small: boo
         )
     if not small:
         _video_run(source, out_dir, gpu, "defaults, tiled", model="cogvideo", options={"seed": 3})
-    _video_run(
-        source,
-        out_dir,
-        gpu,
-        "defaults with 2 steps, untiled",
-        model="cogvideo",
-        options={"seed": 3, "steps": 2, "vae_tiling": False},
-    )
-    _video_run(
-        source,
-        out_dir,
-        gpu,
-        "defaults with 2 steps, tiled, after the error",
-        model="cogvideo",
-        options={"seed": 3, "steps": 2},
-    )
+    if shared:
+        say("defaults with 2 steps, untiled, and the run after it: not run (--shared-card)")
+    else:
+        _video_run(
+            source,
+            out_dir,
+            gpu,
+            "defaults with 2 steps, untiled",
+            model="cogvideo",
+            options={"seed": 3, "steps": 2, "vae_tiling": False},
+        )
+        _video_run(
+            source,
+            out_dir,
+            gpu,
+            "defaults with 2 steps, tiled, after the error",
+            model="cogvideo",
+            options={"seed": 3, "steps": 2},
+        )
     if not small:
         _video_run(
             source,
@@ -1718,6 +1847,64 @@ def check_video(work: Path, python: str, device: str, gpu: GpuMemory, small: boo
     say(f"the one cancelled at a step left a file: {(folder / 'cancelled.mp4').exists()}")
 
 
+DIFFERENCES = r"""
+import json, sys
+from PIL import Image, ImageChops, ImageStat
+first = Image.open(sys.argv[1]).convert("RGB")
+facts = {}
+for path in sys.argv[2:]:
+    diff = ImageChops.difference(first, Image.open(path).convert("RGB"))
+    mean = sum(ImageStat.Stat(diff).mean) / 3
+    facts[path] = {"mean": round(mean, 3), "max": max(high for _low, high in diff.getextrema())}
+print(json.dumps(facts))
+"""
+
+
+def check_same_seed(work: Path, python: str, device: str, size: str, steps: int) -> None:
+    """One seed, three times: in three hosts (each the first call of its
+    model's process, as three runs are), then three times in one host;
+    the files' bytes compared, and where they differ, by how much."""
+    say("\n## S. One seed three times: the same bytes?")
+    folder = work / "same-seed"
+    folder.mkdir(parents=True, exist_ok=True)
+    seed = 1314792932
+    made: list[Path] = []
+    from wfpy._model_host_client import generate
+
+    def one(host: Any, path: Path) -> str:
+        started = time.monotonic()
+        request = _generate_request("vega", path, size, steps, seed=seed)
+        _loaded, reply = generate(host, _load_request("vega"), request, timeout_s=600)
+        made.append(path)
+        return f"{time.monotonic() - started:.1f} s, peakMb {reply.get('peakMb')}"
+
+    for index in range(3):
+        host = _host(python, device, name=f"seed{index}")
+        try:
+            say(f"host {index}: {one(host, folder / f'host{index}.png')}")
+        finally:
+            host.close()
+    host = _host(python, device, name="seed-one")
+    try:
+        for index in range(3):
+            say(f"one host, call {index}: {one(host, folder / f'one{index}.png')}")
+    finally:
+        host.close()
+    sums = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()[:16] for path in made}
+    for name, digest in sums.items():
+        say(f"{name}: sha256 {digest}")
+    say(f"distinct files: {len(set(sums.values()))} of {len(sums)}")
+    if len(set(sums.values())) > 1:
+        done = subprocess.run(
+            [python, "-I", "-c", DIFFERENCES, *map(str, made)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        for path, fact in json.loads(done.stdout or "{}").items():
+            say(f"{Path(path).name} against {made[0].name}: mean {fact['mean']}, max {fact['max']}")
+
+
 def main() -> int:
     if sys.argv[1:] == ["--drift"]:
         return 1 if drift() else 0
@@ -1736,6 +1923,11 @@ def main() -> int:
         "--over-budget", action="store_true", help="a generation past memory_mb = 20000"
     )
     parser.add_argument(
+        "--shared-card",
+        action="store_true",
+        help="a card other programs use: nothing out of memory, smaller over-budget and video",
+    )
+    parser.add_argument(
         "--video", action="store_true", help=f"{VIDEO_MODEL} through the engine (part V)"
     )
     parser.add_argument(
@@ -1743,7 +1935,9 @@ def main() -> int:
         action="store_true",
         help="part V without its two runs of the whole defaults (about 7 minutes each)",
     )
-    parser.add_argument("--only", choices=["download", "over-budget", "video"], default=None)
+    parser.add_argument(
+        "--only", choices=["download", "over-budget", "video", "seed", "budget"], default=None
+    )
     parser.add_argument("--steps", type=int, default=25)
     parser.add_argument("--size", default="1024x1024")
     args = parser.parse_args()
@@ -1759,6 +1953,12 @@ def main() -> int:
         SCRUB.add(args.pull_cache.resolve(), "<pull cache>")
     gpu = GpuMemory(args.gpu_index)
     say(f"GPU memory used before: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
+    watchdog: Watchdog | None = None
+    if args.shared_card:
+        if args.gpu_index is None:
+            parser.error("--shared-card needs --gpu-index: its watchdog reads the card's use")
+        watchdog = Watchdog(args.gpu_index)
+        watchdog.start()
 
     say("## 1. The stand-ins against the real libraries")
     done = subprocess.run(
@@ -1778,12 +1978,20 @@ def main() -> int:
         args.pull_cache.mkdir(parents=True, exist_ok=True)
         check_download(args.python, args.device, work, args.pull_cache.resolve())
     if args.only == "over-budget" or (args.only is None and args.over_budget):
-        check_over_budget(work, args.python, args.device, gpu)
+        check_over_budget(work, args.python, args.device, gpu, shared=args.shared_card)
     if args.only == "video" or (args.only is None and args.video):
-        check_video(work, args.python, args.device, gpu, small=args.video_small)
+        check_video(
+            work, args.python, args.device, gpu, small=args.video_small, shared=args.shared_card
+        )
+    if args.only in (None, "seed"):
+        check_same_seed(work, args.python, args.device, args.size, args.steps)
+    if args.only == "budget":
+        check_budget(work, args.python, args.device, gpu)
     if args.only is not None:
         time.sleep(1)
         say(f"\nGPU memory used after: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
+        if watchdog is not None:
+            say(f"watchdog: GPU {watchdog.index} at most {watchdog.top:,} MiB during the check")
         return 0
 
     source = project(work / "project", args.python, args.device, {})
@@ -1799,10 +2007,19 @@ def main() -> int:
     check_interrupt(source, out_dir, gpu, args.size)
     check_cancel_then_generate(work, args.python, args.device, args.size)
     check_kill(source, out_dir, gpu, args.size)
-    if args.memory_cases:
+    if args.memory_cases and args.shared_card:
+        say("\n## 9a. A generation out of memory, and the one after it: not run (--shared-card)")
+        say(
+            "\n## 9b. A generation that waits for the model while another runs out of memory: "
+            "not run (--shared-card)"
+        )
+        check_budget(work, args.python, args.device, gpu)
+    elif args.memory_cases:
         check_memory(work, args.python, args.device, gpu)
     time.sleep(1)
     say(f"\nGPU memory used after: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")
+    if watchdog is not None:
+        say(f"watchdog: GPU {watchdog.index} at most {watchdog.top:,} MiB during the check")
     return 0
 
 
