@@ -2803,6 +2803,23 @@ def _in_a_download(
         yield host, rid, download
 
 
+def test_a_loads_time_leaves_out_its_download(tmp_path: Path, stub_python: str) -> None:
+    """A load whose model is downloaded first: the download's time is the
+    download's line's (the run's ``downloaded`` line), and the load's time
+    (``loadMs``) is the load's own, as its wait for room is left out of it."""
+    _publish(tmp_path, "org/vega")
+    with _stub_host(tmp_path, stub_python, None, WFPY_STUB_DOWNLOAD_S=0.4) as host:
+        load = _load(tmp_path, key="vega", name="vega", model="org/vega", download=True)
+        began = time.monotonic()
+        loaded = host.request(load, timeout=120)
+        took = time.monotonic() - began
+        again = host.request({**load, "key": "vega-2"}, timeout=120)
+    # The download of the stand-in's files takes 0.4 s each; the load of
+    # what is then in the cache, as the second load shows, well under it.
+    assert took > 2.0
+    assert loaded["loadMs"] < again["loadMs"] + 1000, (loaded["loadMs"], took)
+
+
 def _ended_with_its_host(tmp_path: Path, host: ModelHost, download: list[int]) -> None:
     """Once the host's end has returned: no process of its download, and no
     partial file, with no wait (``_end_group`` waits for them)."""
@@ -6001,16 +6018,149 @@ def test_a_release_on_mps_gives_pytorchs_cache_back(tmp_path: Path, stub_python:
         "PyTorch in the model's process holds 0 MB of the Mac's memory (mps) now"
     )
     assert kept
-    [emptied] = _events(tmp_path, "torch.mps.empty_cache")
+    # The picture's, then the release's.
+    emptied = _events(tmp_path, "torch.mps.empty_cache")[-1]
     assert (emptied["allocated_mb"], emptied["driver_mb"]) == (0, 0)
+
+
+def _mps_host(
+    tmp_path: Path, stub_python: str, table: dict[str, Any] | None = None, **env: Any
+) -> Any:
+    """A host of the stand-ins on a Mac's MPS device."""
+    return _stub_host(
+        tmp_path,
+        stub_python,
+        {"device": "mps", **(table or {})},
+        WFPY_STUB_CUDA=0,
+        WFPY_STUB_MPS=1,
+        **env,
+    )
+
+
+def test_a_generation_on_mps_is_measured_and_gives_its_cache_back(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """On a Mac a model's process keeps PyTorch's MPS cache after a picture
+    (12 GB held against 3.1 GB of weights on an M1 Max), and PyTorch keeps no
+    peak of it: the generation's figure is the Metal driver's allocation for
+    the process, read at each step's end and after the call, and the cache
+    is given back once the picture is written, so that an idle model holds
+    its weights. Without memory_mb nothing is checked against it."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_DECODE_MB=200,
+    ) as host:
+        loaded = host.request(_load(folder), timeout=60)
+        reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+        # The cache given back: the next picture's figure is its own again.
+        second = host.request(_generate(tmp_path, folder, 2), timeout=60)
+        estimate = host.request({"op": "estimate", "models": [_load(folder)]}, timeout=60)
+    assert (loaded["contextMb"], loaded["contextFrom"]) == (0, "mps")
+    # 502 of weights, 300 for the steps and 200 for the decode beside them.
+    assert reply["peakMb"] == second["peakMb"] == 1002 and "overBudget" not in reply
+    assert estimate["models"][0]["callMb"] == 500 and estimate["device"] == "mps"
+    # The estimate read what the process holds as a CUDA process is read,
+    # from PyTorch's MPS figures: CUDA's, which a Mac's build has not, were
+    # not called.
+    assert "Torch not compiled with CUDA enabled" not in "\n".join(host._stderr_tail)
+    log = [entry["event"] for entry in _log(tmp_path)]
+    after = _log(tmp_path)[log.index("pipe.decoded") + 1 :]
+    emptied = next(entry for entry in after if entry["event"] == "torch.mps.empty_cache")
+    assert (emptied["allocated_mb"], emptied["driver_mb"]) == (502, 502)
+
+
+def test_a_generation_on_mps_past_memory_mb_is_said(tmp_path: Path, stub_python: str) -> None:
+    """Under memory_mb, a Mac's generation is checked as a CUDA one is: by
+    what its process held at its peak, and the reply says it."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 900},
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_DECODE_MB=200,
+    ) as host:
+        host.request(_load(folder), timeout=60)
+        reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+    past = reply["overBudget"]
+    assert (past["setting"], past["overMb"], past["peakMb"], past["heldAfterMb"]) == (
+        "memory_mb",
+        102,
+        1002,
+        502,
+    )
+    assert "allocatedMb" not in past
+    assert past["message"] == (
+        f"host 'stub-{tmp_path.name}' (mps) went past memory_mb = 900 by 102 MB: PyTorch in "
+        "the model's process held 1,002 MB of the Mac's memory (mps) at this generation's "
+        "peak, the model's weights included; it gave PyTorch's cache back after the "
+        "generation, and holds 502 MB of the Mac's memory (mps) now"
+    )
+
+
+def test_an_empty_process_on_mps_is_ended_for_room_by_what_it_holds(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A Mac's model process says what the Metal driver holds for it, so an
+    empty one is counted, and ended for room as on CUDA: here each keeps
+    400 MB once its cache is emptied, under memory_mb = 1,200."""
+    from wfpy._generation_runtime import _ended_empty
+
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "abc"}
+
+    def load(key: str) -> dict[str, Any]:
+        return host.request(_load(folders[key], key=key, name=key), timeout=60)
+
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 1200},
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_MPS_KEPT_MB=400,
+    ) as host:
+        a = load("a")
+        host.request({"op": "release", "key": "a"}, timeout=60)
+        # a's 400 and b's 502 fit.
+        b = load("b")
+        assert "endedEmpty" not in b
+        host.request({"op": "release", "key": "b"}, timeout=60)
+        # 400 + 400 + 502 do not: a, the older empty one, is ended.
+        c = load("c")
+        assert _gone_within([a["pid"]], 15) and _alive(b["pid"])
+    [ended] = c["endedEmpty"]
+    assert (ended["name"], ended["heldMb"], ended["device"]) == ("a", 400, "mps")
+    assert _ended_empty({**ended, "idleS": 3}, "c") == (
+        "ended the process of a, which held no model, to make room for c (400 MB of the "
+        "Mac's memory (mps): what PyTorch kept in it; idle 3 s)"
+    )
 
 
 # ── A worker that dies, or does not answer, while the host works for it ──
 
 
-def _model_process_of(host: ModelHost) -> list[int]:
-    """The model processes (``--worker``) of ``host``."""
+def _model_process_of(host: ModelHost, *, by_ps: bool = not _LINUX_PROC) -> list[int]:
+    """The model processes (``--worker``) of ``host``: from /proc on Linux,
+    from ``ps`` elsewhere, as ``_children`` reads them."""
     assert host.pid is not None
+    if by_ps:
+        listed = subprocess.run(
+            ["ps", "-A", "-ww", "-o", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout
+        return [
+            int(child)
+            for child, parent, *args in (
+                line.split() for line in listed.splitlines() if line.strip()
+            )
+            if int(parent) == host.pid and "--worker" in args
+        ]
     found: list[int] = []
     for task_dir in Path(f"/proc/{host.pid}/task").glob("*"):
         with contextlib.suppress(OSError):
@@ -6018,17 +6168,18 @@ def _model_process_of(host: ModelHost) -> list[int]:
     return [pid for pid in found if _is_a_model_process(pid)]
 
 
-@pytest.mark.skipif(not _LINUX_PROC, reason="a host's children read from /proc")
 @_READS_OPEN_FILES
 @_SYSTEMS
 def test_a_download_whose_models_process_dies_ends_with_its_partial_files(
-    tmp_path: Path, host_python: str
+    tmp_path: Path, host_python: str, on_system: str
 ) -> None:
     """The host watches the worker that asked for a download: its death ends
     the download at once, by the download's own end (its partial files
-    removed), and answers the load."""
+    removed), and answers the load. The worker is found as a Mac finds it,
+    by ``ps``, in the case that takes macOS's ways."""
     with _in_a_download(tmp_path, host_python) as (host, rid, download):
-        (worker,) = _model_process_of(host)
+        by_ps = on_system == "macos-on-linux" or not _LINUX_PROC
+        (worker,) = _model_process_of(host, by_ps=by_ps)
         os.kill(worker, signal.SIGKILL)
         assert host.wait_until(rid, lambda p: p.done, 10).done
         with pytest.raises(ModelHostError) as err:

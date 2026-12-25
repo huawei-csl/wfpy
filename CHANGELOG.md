@@ -645,6 +645,34 @@ and Claude Code a turn as well.
     takes the same time. With `memory_mb`, each process's context counts
     against it: SDXL and Sana need 15,990 MB together, where they needed
     15,258.
+  - On a Mac (`mps`) the host counts what each model's process holds, as on
+    CUDA, where it counted only the weights: the Metal driver's allocation
+    for the process (`torch.mps.driver_allocated_memory`, PyTorch's cache
+    in it), and the tensors' (`current_allocated_memory`). A generation is
+    measured (PyTorch keeps no peak on `mps`: the driver's figure is read at
+    each step's end and after the call), its figure counted in a load's
+    room under `memory_mb`, and one past `memory_mb` said, as on CUDA. Each
+    picture or video gives PyTorch's cache back after it: the Mac's round 6
+    saw an idle process of Vega hold about 12 GB (`footprint`) against
+    3,141 MB of weights. An empty process is counted by what the driver
+    holds for it, and ended for room as on CUDA. Tested on the stand-ins;
+    the Mac's figures and the time of the next picture are its round 7's.
+  - A load's `loadMs`, and its line's time, leave out the download of its
+    files, which the download's own line says: a firing on the Mac that
+    downloaded for 7.0 s said "loaded tiny in 8.5 s".
+  - The same seed gives the same bytes on the same card, libraries and
+    settings, where the card's memory keeps what is written to it. The
+    differences measured before (two processes of one seed, a model loaded
+    again, the first call after a LoRA's load, two models resident; SDXL
+    gave five files of six through the host) came from this machine's GPU
+    1, which runs with ECC off and has two regions of 64 bytes that read
+    zero: each load of SDXL put 64 zeros into one of its UNet's tensors.
+    With those regions held back, SDXL gave one file in three hosts and in
+    every call, and Vega with VegaRT one file in every host and call.
+    `tests/manual/check_real_model.py --only seed` makes one seed three times
+    in three hosts and three times in one host, and compares the files.
+    Nothing in wfpy changes for it; the setting asked for (PyTorch's
+    deterministic algorithms) did not make the files equal on that card.
 
 ### Changed
 - Two local models on CUDA whose weights fit together but not with the

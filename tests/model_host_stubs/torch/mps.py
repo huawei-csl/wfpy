@@ -1,7 +1,10 @@
 """A stand-in for ``torch.mps``: PyTorch's MPS allocator on a Mac's unified
 memory. As CUDA's caching allocator, it keeps the memory a tensor gave back
 for the next one (``driver_allocated_memory`` counts it) until
-``empty_cache`` gives it back to the system."""
+``empty_cache`` gives it back to the system. ``WFPY_STUB_MPS_KEPT_MB`` is
+what the Metal driver keeps allocated for a process that has used the
+device once its cache is emptied (MPS's and MPSGraph's own: 10 MB after a
+picture on an M1 Max)."""
 
 from __future__ import annotations
 
@@ -10,7 +13,11 @@ import threading
 import _wfpy_stub as stub
 
 _GUARD = threading.RLock()
-_STATE = {"allocated": 0, "driver": 0}
+_STATE = {"allocated": 0, "driver": 0, "used": 0}
+
+
+def _kept() -> int:
+    return int(stub.number("MPS_KEPT_MB", 0) * stub.MIB) if _STATE["used"] else 0
 
 
 class _Memory:
@@ -19,8 +26,9 @@ class _Memory:
     def __init__(self, mb: float) -> None:
         self.size = int(mb * stub.MIB)
         with _GUARD:
+            _STATE["used"] = 1
             _STATE["allocated"] += self.size
-            _STATE["driver"] = max(_STATE["driver"], _STATE["allocated"])
+            _STATE["driver"] = max(_STATE["driver"], _STATE["allocated"] + _kept())
 
     def __del__(self) -> None:
         try:
@@ -40,7 +48,7 @@ def driver_allocated_memory() -> int:
 
 def empty_cache() -> None:
     with _GUARD:
-        _STATE["driver"] = _STATE["allocated"]
+        _STATE["driver"] = _STATE["allocated"] + _kept()
     stub.record(
         "torch.mps.empty_cache",
         allocated_mb=_STATE["allocated"] // stub.MIB,

@@ -151,7 +151,10 @@ def get_arch_list() -> list[str]:
 def mem_get_info(device: Any = None) -> tuple[int, int]:
     """The device's free memory: ``WFPY_STUB_FREE_MB`` less what this
     process reserves and its context, and what the other processes of the
-    device hold."""
+    device hold. A build without CUDA (a Mac's, ``WFPY_STUB_CUDA=0``)
+    refuses, as PyTorch's lazy CUDA initialisation does."""
+    if not is_available():
+        raise AssertionError("Torch not compiled with CUDA enabled")
     _touch()
     free = (
         int(stub.number("FREE_MB", 30000) * stub.MIB)

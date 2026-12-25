@@ -14,7 +14,8 @@ incomplete. ``WFPY_STUB_DOWNLOAD_S`` is the time each file takes, and
 On a CUDA device a pipeline holds ``WFPY_STUB_WEIGHTS_MB`` once moved there,
 and a call ``WFPY_STUB_CALL_MB`` and its decode ``WFPY_STUB_DECODE_MB`` for
 each image of 64 by 64 pixels it makes, which the allocator of ``torch.cuda``
-counts. The pipelines refuse what the real ones refuse, the way they do: a
+counts; on a Mac's MPS device, ``torch.mps``'s. The pipelines refuse what
+the real ones refuse, the way they do: a
 strength that leaves no step fails image to image inside PyTorch and
 inpainting with a ValueError, a size that is not a multiple of 8 fails text
 to image and inpainting in their check of the arguments, before any step,
@@ -635,8 +636,17 @@ class DiffusionPipeline:
         return image
 
     def _held(self, mb: float) -> Any:
-        on_device = str(self._device or "").startswith("cuda")
-        return torch.cuda._Memory(mb) if on_device and mb else None
+        """``mb`` MiB the call takes on its device while it runs: on CUDA, or
+        on a Mac's MPS device, whose allocator keeps it in its cache once
+        the call is done, as the real one does."""
+        device = str(self._device or "")
+        if not mb:
+            return None
+        if device.startswith("cuda"):
+            return torch.cuda._Memory(mb)
+        if device == "mps":
+            return torch.mps._Memory(mb)
+        return None
 
     def _decode(self, width: int, height: int, tiles: float) -> None:
         """SDXL's decode: the VAE upcast to float32 for it when it is in

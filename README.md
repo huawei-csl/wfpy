@@ -126,12 +126,16 @@ per host says how many loads again there were and their time, and what to
 set instead (more room, `residency = "run"` for a model, or firings ordered
 so that each model's come together). With one local model on a host none of
 this is said, and its load is checked as before. The same seed after a
-reload gives the same picture to the eye, not always the same bytes.
+reload gives the same bytes on the same card, libraries and settings, where
+the card's memory keeps what is written to it (a card with ECC off and a
+fault does not: `tests/manual/check_real_model.py --only seed` shows it).
 
-On a device that gives no memory figures (the CPU, Apple's MPS), nothing is
-checked before a load unless the host's table sets `memory_mb`: the host then
-counts the models' weights, read from their files, against it, but no
-generation's size, which only CUDA measures.
+On a Mac (MPS) each model's process says what the Metal driver holds for it,
+and each generation is measured, as on CUDA; each picture gives PyTorch's
+cache back after it. The Mac gives no free memory, so nothing is checked
+before a load unless the host's table sets `memory_mb`, which then counts the
+models' weights, their largest generations and what each process holds. On
+the CPU, `memory_mb` counts the weights only.
 
 The `local` extra does not install PyTorch: install the build for your GPU from
 https://pytorch.org first; on a Volta or older NVIDIA GPU that is

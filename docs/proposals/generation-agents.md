@@ -579,13 +579,30 @@ options it already gives `_invoke_agent`. The keys are `_wf_instance_path`,
 (`runner._step_agent`), together with `_wf_out_dir`, the folder chosen above,
 and `_wf_input_ports`, which tells text inputs from image inputs.
 
-A seed promises the same picture, not the same file. The second study (section
-4.4) measured this: with one seed and one setting, two processes gave images
-that differed in 85 to 92 per cent of their pixels, by 1.5 to 2.2 levels out of
-255 on average. The two were the same picture to the eye, and
-`torch.use_deterministic_algorithms(True)` did not make them equal. Only the
-file recorded in the journal gives the same bytes again (see The journal, the
-checkpoint and replay).
+A seed gives the same file again on the same card, libraries and settings,
+on a card whose memory keeps what is written to it. The second study (section
+4.4) measured two processes whose images, with one seed and one setting,
+differed in 85 to 92 per cent of their pixels, by 1.5 to 2.2 levels out of 255
+on average, and `torch.use_deterministic_algorithms(True)` did not make them
+equal; 1.5.0's review found the same with SDXL through the host (five files of
+six, two to three tenths of a level apart on average, up to 95), and found its
+cause in the card, not in the arithmetic. This machine's two GV100s run with
+ECC off, and on GPU 1, of 28 GB written with known bytes and read back, two
+regions of 64 bytes read zero, at the same place in every process. Each load
+of SDXL's UNet placed one of its tensors there (64 of its values zero, another
+tensor each time, the file's values on the CPU before the move), and a
+generation's activations could land there too. With those two regions held
+back (the probe allocates them first and keeps them), SDXL gave the same file
+in three hosts and in every call of each, and Vega with VegaRT the same in two
+hosts, three calls each, also beside SDXL. Alone, on its own inputs, the
+second text encoder was the same bits in 30 calls of each of three processes,
+under 100 MB of free memory and beside GEMMs on another stream; so were a
+convolution of the UNet under four states of the allocator and a GEMM in 50
+calls. What wfpy holds to is the seed; a card whose memory loses bits (ECC off,
+or a fault ECC cannot correct) loses the same bytes, and the journal's file is
+then the one copy of them (see The journal, the checkpoint and replay).
+`python tests/manual/check_real_model.py ... --only seed` makes one seed three
+times in three hosts and three times in one, and compares the files.
 
 On `http-media`, a server that takes no seed (OpenAI's Images API) receives
 none, and `options["seed"]` is refused there. The seed is still derived and
@@ -1029,7 +1046,7 @@ reads a `cancel` while a generation runs.
 | `{"op": "release"}` | drops the model, gives PyTorch's cache back, and stays | `memoryNow`, `figures` |
 | `{"op": "estimate", "request": <load request>}` | reads the model's files, without loading | the model's figures |
 | `{"op": "pull", "request": ...}`, `{"op": "lorasMissing", ...}`, `{"op": "fetchLoras", ...}` | a pull's check, and a LoRA's files, through the host's downloads | as the host's |
-| `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device`; on a device with no figures (`mps`, `cpu`) `freeMb` null, and `device` when `create` (the estimate's line names it) |
+| `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device`; on `mps`, once the process has asked for room, `free` null, `reserved` and `allocated` from PyTorch's MPS figures, `contextMb` 0 and `contextFrom` `mps`; on the CPU, or a process that has asked for none, `freeMb` null, and `device` when `create` (the estimate's line names it) |
 | `{"op": "cancel", "target": ...}` | marks request `target` | none |
 | `{"op": "answer", "target": ..., ...}` | the host's answer to an `ask` | none |
 
@@ -1112,7 +1129,7 @@ that wfpy does not see (see Each model in a process of its own).
 | request (wfpy to host) | what the host does | reply |
 | --- | --- | --- |
 | `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ..., "threads": ..., "memoryMb": ..., "headroomMb": ..., "cancelGraceS": ...}` | checks the protocol version and records the device, the number of slots, PyTorch's CPU threads, the memory budget (see The pool in the host) and wfpy's grace after a cancel, half of which a model's process that does not stop at a cancel is given before the host kills it (see Each model in a process of its own) | `python`, `pid`, `protocol`, `executable` |
-| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}, "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}], "residency": "auto"\|"firing"\|"run", "firing": ...}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` when its load starts, or when it joins another request's load of the key that has started, and `waiting` for `room` (`holders` `same-model-load`) while that other load waits for room, so that wfpy's `load_timeout_s` counts a load's own time only; makes room by releasing idle models as its `residency` allows, or waits for room (`waiting`, `for` `room`, then `loading` again), or refuses with `no-memory` (see Residency); keeps the model for the generation of the same `firing`, 30 s at most; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded; the load's own time, a release made for its room in it, as before a process a model: not its wait for room, an empty process's end for it included, not its process's start, and not the reading of the other processes for its room), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes`; `madeRoom` (for each model released for it: `name`, `weightsMb`, `callMb`, `idleS`, `residency`, `memoryNow`, what PyTorch in that model's process, which stays, holds once it is released), `endedEmpty` (for each empty model process ended for its room: `name`, `heldMb`, `idleS`, `pid`), `leftOut` (for each model process left out of the reading of the device for its room, having not answered within its bound: `name`, `pid`, `boundS`), `roomWaitMs` (its wait for room, an empty process's end for it included), and `reload` (`why`, `agoS`) for a model loaded again; for a load that loaded, `pid` (the model's process) and `startMs` when that process was started for it; from the diffusers engine on CUDA, `contextMb` and `contextFrom` (`nvml`, `setting` or `assumed`): the CUDA context of the model's process |
+| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}, "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}], "residency": "auto"\|"firing"\|"run", "firing": ...}` | loads the model, unless the key is already loaded, under the key's load lock; the event `loading` when its load starts, or when it joins another request's load of the key that has started, and `waiting` for `room` (`holders` `same-model-load`) while that other load waits for room, so that wfpy's `load_timeout_s` counts a load's own time only; makes room by releasing idle models as its `residency` allows, or waits for room (`waiting`, `for` `room`, then `loading` again), or refuses with `no-memory` (see Residency); keeps the model for the generation of the same `firing`, 30 s at most; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded; the load's own time, a release made for its room in it, as before a process a model: not its wait for room, an empty process's end for it included, not its process's start, not the reading of the other processes for its room, and not the download of its files, which the run's `downloaded` line says), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `offload`, `packages` (torch's and diffusers' versions) and `notes`; `madeRoom` (for each model released for it: `name`, `weightsMb`, `callMb`, `idleS`, `residency`, `memoryNow`, what PyTorch in that model's process, which stays, holds once it is released), `endedEmpty` (for each empty model process ended for its room: `name`, `heldMb`, `idleS`, `pid`, `device`), `leftOut` (for each model process left out of the reading of the device for its room, having not answered within its bound: `name`, `pid`, `boundS`), `roomWaitMs` (its wait for room, an empty process's end for it included), and `reload` (`why`, `agoS`) for a model loaded again; for a load that loaded, `pid` (the model's process) and `startMs` when that process was started for it; from the diffusers engine on CUDA, `contextMb` and `contextFrom` (`nvml`, `setting` or `assumed`): the CUDA context of the model's process (on `mps`, 0 and `mps`: a Mac's process makes none) |
 | `{"op": "estimate", "models": [<load request>...]}` | loads nothing: for each model, its weights as the load's check estimates them (from its files, without a download), its largest generation and its load's time if it has run in this host, and whether the set fits the room (see Residency) | `models` (`key`, `name`, `offload`, `residency`, `loaded`, `weightsMb`, `callMb`, `loadMs`, and `why` where the weights are not known), `contextMb` (on CUDA, the context each model's process holds, counted in `needMb`), `capacityMb` (the room, less the weights of the host's models that the request does not name: another run's), `capacity` (the room in words), `needMb`, `fits` (`null` when not known), `device` (`null` for an engine that reads none, as the fake one), `maxConcurrent` |
 | `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}], "firing": ...}` | waits for the model's lock and a slot on the device, and, without its `firing`'s token, behind a load that waits for its model's room; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can; a video with one call for each output, the step events counted across them, and a cancel taken at the end of a step or between two outputs); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames, and for a video `fps`, `seed`, `framesMade` (the frames the pipeline made; `frames` is the file's, a GIF's read back), `fileFps` (a GIF's rate when its frame time does not give `fps`), `fpsFrom` (`agent`, `call`, `family` or `wfpy`) and `ms` (the port's own call and write)), for a video `vaeTiling` (whether its VAE tiled), `framesAsked` when the frames made are not `options.frames`, and `framesRule` where a rule holds for every count, and `notes`, `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it, in the model's own process, for a model without an offload; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `othersMb` (what the host's other model processes held, counted against `memory_mb`), `freeMb` for the headroom, `device`, `message`); `releasedAfter` (`name`, `weightsMb`, `idleS`, `residency`, and `callMb` and `memoryNow` where the engine gives them) for a model released after its firing (`residency = "firing"`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
@@ -1678,12 +1695,14 @@ load, between its own load and its request, past its 30 s) is answered
 `released`, and the client loads the model again and sends it again, as for
 a model released after an error (`RELOADS_AT_MOST`).
 
-A reload does not always give the same bytes for the same seed. Within one
-host the first generation of a model already differs from the later ones,
-and a reload moves to another stable value: measured on Vega, the mean
-difference of a plain picture is 0.14 to 0.2 of 255, and with a LoRA 2.7,
-with pixels up to 176 apart; the same picture to the eye. A run that needs
-the same bytes again keeps its model loaded (`residency = "run"`).
+A reload gives the same bytes for the same seed, on a card whose memory
+keeps what is written. The differences measured before on GPU 1 (within one
+host, the first generation against the later ones; a reload moving to
+another stable value, a mean of 0.14 to 0.2 of 255 on Vega, 2.7 with a LoRA,
+pixels up to 176 apart; the first call after a LoRA's load against the next;
+two models resident against one) are where a weight, a LoRA's weight or an
+activation lands on its two faulty regions, which a load, a release and
+another model's load move (see "A seed gives the same file again" above).
 
 **A release gives the memory back.** The host drops the pipeline and its
 forms, collects, and gives PyTorch's cache back (`torch.cuda.empty_cache`,
@@ -1692,8 +1711,8 @@ keeps a released model's memory for its own next tensors, and no other
 application gets it back); the release's reply says what PyTorch in the
 host holds of the device then (`memoryNow`; on MPS the allocator's
 `torch.mps.driver_allocated_memory`, its cache included): 20 MB after a
-release of Vega or of CogVideoX-2b on the GV100 (below). On a Mac this is
-not measured here: the Mac's checks observe it.
+release of Vega or of CogVideoX-2b on the GV100 (below); 10 MB on the Mac
+(round 6), whose `footprint` of the process fell to 0.41 GB.
 
 **What the run says.** Before a host's first load, the run tells it the
 models the run can ask for, with a new request, `estimate`: every `local`
@@ -1753,22 +1772,55 @@ run, 10.5 s of loading in all; to keep them loaded, give the host more room
 order the firings so that each model's come together
 ```
 
-**On a device without figures.** PyTorch gives no free memory on the CPU, and
-on MPS none that wfpy reads, and the engine measures a generation on CUDA
-only. There:
+**On a Mac (`mps`).** A model's process says what it holds as a CUDA
+process does, from PyTorch's own figures for the process: the Metal
+driver's allocation (`torch.mps.driver_allocated_memory`, which, as its
+docstring says, includes PyTorch's MPS cache and what MPS and MPSGraph
+allocate of their own) in place of CUDA's reserved memory, and the tensors'
+(`torch.mps.current_allocated_memory`, no cache in it) in place of CUDA's
+allocated memory. It makes no context (`contextMb` 0, `contextFrom`
+`mps`). PyTorch keeps no peak on `mps`, so a generation's figure is the
+driver's allocation read before the call, at each step's end and after the
+call, less the first (`_Peak`): the MPS allocator keeps a block a tensor gave
+back in its cache until the cache is emptied, so the reading after the call
+holds the decode's peak. Then:
 
-- without `memory_mb`, nothing is checked before a load, and the estimate
-  says that whether the models fit is not known; `auto` then never releases
-  a model for room (a load is never found not to fit), so it keeps every
-  model as `run` does, and a load that does not fit fails in the library, as
-  `out-of-memory` or the system's own refusal;
-- with `memory_mb`, the host counts the models' weights, read from their
-  files, against it, and releases or refuses as on CUDA; no generation is
-  counted, since none is measured, so `memory_mb` must leave room for the
-  largest generation;
-- `firing` releases each model after its firing whatever the figures, and is
-  the one value that keeps a Mac's shared memory free between firings
-  without a figure.
+- after each picture or video the process gives its cache back
+  (`torch.mps.empty_cache`), where on CUDA only a generation past the budget
+  does: on a Mac that memory is the machine's own, and the Mac's round 6
+  saw two idle processes of Vega hold about 12 GB each (`footprint`) against
+  3,141 MB of weights, and 0.41 GB once released. The cost is the next
+  picture's: its allocator asks the driver for its memory again. That cost
+  is measured on the Mac (round 7), not here;
+- with `memory_mb`, the host counts the models' weights and their largest
+  generations, as measured, against it, releases or refuses as on CUDA,
+  counts an empty process by what the driver holds for it (ending one for
+  room when that lowers the need), and says a generation that took the
+  host past it (`overBudget`, and the run's line: "PyTorch in the model's
+  process held N MB of the Mac's memory (mps) at this generation's peak");
+- without `memory_mb`, nothing is checked before a load, and no generation
+  is checked after it: the machine's free memory is not a figure PyTorch
+  gives, so there is nothing to hold `headroom_mb` to. The estimate says
+  that whether the models fit is not known, and `auto` keeps every model as
+  `run` does;
+- `firing` releases each model after its firing whatever the figures.
+
+What a process holds beside PyTorch's MPS allocations (the interpreter and
+its libraries: 0.41 GB of `footprint` for a released model's process in round
+6) is not counted, as a CUDA process's own RAM is not, though on a Mac it is
+the same memory.
+
+On the CPU nothing is measured: PyTorch gives no figure of its own there,
+and the host counts the weights against `memory_mb` only.
+
+What the Mac has to confirm, since no Mac runs here (the stand-ins of
+`tests/model_host_stubs` hold the rest): that `driver_allocated_memory`
+and `current_allocated_memory` are in the Mac's PyTorch (2.16.0 in round
+6) with the meaning above; that the MPS allocator keeps a freed block in
+its cache until `empty_cache`, under no memory pressure, so that the
+reading after the call holds the decode's peak; that `empty_cache` brings
+`footprint` down to about the weights after a picture; and the time of the
+picture after it.
 
 **Measured.** On the GV100 of 32 GB, with torch 2.14.1 and diffusers 0.43.0,
 a workflow laid out as the shipped skills say: a picture with Segmind Vega
@@ -3469,8 +3521,9 @@ The hosted services each need a dialect of their own, and none is in 1.5.0.
 - **Progress.** The host's step events go to the event stream, so a long
   firing shows where it is.
 - **A failure loses the work done.** A firing that fails after four minutes is
-  run again on resume, from the start, with the same seed: the same picture,
-  not the same bytes.
+  run again on resume, from the start, with the same seed: the same bytes on
+  the same card, libraries and settings, where the card's memory keeps what
+  is written to it.
 
 ### What 1.5.0 promises for video, and what it does not
 
@@ -4000,7 +4053,7 @@ untiled, with `offload = "model"`, a frame count it changes, a cancel, and
 | Only CogVideoX-2b ran on a real model; Wan, LTX and Sana Video are held by stand-ins of their pipelines' source, and Kandinsky 5 and Motif by nothing but the engine's reading of their signatures | runs of each family on a GPU that fits it |
 | A GIF's frame count is read back from the file, which Pillow makes smaller when two frames that follow are equal (a still video is one frame); its rate is in whole hundredths of a second | an .mp4 where the frames and the rate must be exact |
 | An output of one colour is refused as a sign of numbers that were not finite, so a prompt that truly asks for one flat colour is refused too; a picture broken in another way (noise, stripes) is delivered | a check the user can turn off, and finer signs of a broken picture |
-| The same seed gives the same picture, not the same bytes, across runs | nothing in wfpy; the journal's file is the only copy of the bytes |
+| The same seed gives the same bytes only where the card's memory keeps what is written: on a card with ECC off and a fault (this machine's GPU 1), a weight or an activation placed on the fault changes the picture, and nothing in wfpy sees it | ECC on (`nvidia-smi -i <gpu> -e 1`, then a reboot); `check_real_model.py --only seed` shows the symptom |
 | One model never spans several GPUs | `device = "balanced"` with diffusers' device map |
 | Hosted video APIs (fal, Replicate, Runway, the Gemini API, xAI), xAI's images and job-style image APIs are not supported | one dialect each |
 | `http-media` makes images only: no video, no LoRA, no sampler, and an option a dialect's route does not take is refused, not sent another way | video in pull request 6; a dialect's own fields through `extra` |
@@ -4025,6 +4078,7 @@ untiled, with `offload = "model"`, a frame count it changes, a cancel, and
 | No `.webm` | another imageio writer |
 | No cost in money | phase 1 of `observability.md`, with a price table someone keeps |
 | No moderation of local output | a validator |
+| On a Mac without `memory_mb` nothing is checked before a load or after a generation: the machine's free memory is not a figure PyTorch gives. The figures a Mac's process says (the Metal driver's allocation, read at each step's end and after the call, since PyTorch keeps no peak on `mps`) are tested on stand-ins only until the Mac's round 7 | a reading of the machine's free memory (`host_statistics64`, by ctypes) held to `headroom_mb` |
 | MPS and CPU hosts are designed but not measured here; macOS is in no CI job, and the process calls the host makes there (libproc, `os.waitid`) are checked by probes on one Mac (an M1 Max, macOS 26.5.1) | a CI job on macOS, and runs on other Macs |
 | Windows is not tested; the host is started in a process group of its own there, a kill ends the host alone, its pipes are read and written with no time limit, the watch of wfpy's own process does not run, and only the end of its stdin ends a host whose wfpy is gone | a CI job on Windows |
 | Where `os.waitid` is missing (macOS before Python 3.13, as Python's documentation says; not probed on a Mac), the helpers of a host that exited by itself are not killed | a pidfd or a kqueue watch of the host's exit |

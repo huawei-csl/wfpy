@@ -48,8 +48,13 @@ What it does, and prints, with every local path replaced by a name:
    the Hugging Face cache, and the host's interpreter needs ``wfpy[video]``'s
    packages and ``sentencepiece`` and ``protobuf``.
 
-``--only download``, ``--only over-budget`` or ``--only video`` runs that
-part alone (after the drift check of 1).
+12. one seed three times, Vega at ``--size`` and ``--steps``: in three
+   hosts (the first call of each model's process, as three runs make it),
+   then three times in one host; the files' sha256, the number of distinct
+   files, and where they differ, the mean and largest difference of a pixel.
+
+``--only download``, ``--only over-budget``, ``--only video`` or ``--only
+seed`` runs that part alone (after the drift check of 1).
 
 Run it::
 
@@ -70,6 +75,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import hashlib
 import importlib
 import importlib.util
 import inspect
@@ -1718,6 +1724,64 @@ def check_video(work: Path, python: str, device: str, gpu: GpuMemory, small: boo
     say(f"the one cancelled at a step left a file: {(folder / 'cancelled.mp4').exists()}")
 
 
+DIFFERENCES = r"""
+import json, sys
+from PIL import Image, ImageChops, ImageStat
+first = Image.open(sys.argv[1]).convert("RGB")
+facts = {}
+for path in sys.argv[2:]:
+    diff = ImageChops.difference(first, Image.open(path).convert("RGB"))
+    mean = sum(ImageStat.Stat(diff).mean) / 3
+    facts[path] = {"mean": round(mean, 3), "max": max(high for _low, high in diff.getextrema())}
+print(json.dumps(facts))
+"""
+
+
+def check_same_seed(work: Path, python: str, device: str, size: str, steps: int) -> None:
+    """One seed, three times: in three hosts (each the first call of its
+    model's process, as three runs are), then three times in one host;
+    the files' bytes compared, and where they differ, by how much."""
+    say("\n## S. One seed three times: the same bytes?")
+    folder = work / "same-seed"
+    folder.mkdir(parents=True, exist_ok=True)
+    seed = 1314792932
+    made: list[Path] = []
+    from wfpy._model_host_client import generate
+
+    def one(host: Any, path: Path) -> str:
+        started = time.monotonic()
+        request = _generate_request("vega", path, size, steps, seed=seed)
+        _loaded, reply = generate(host, _load_request("vega"), request, timeout_s=600)
+        made.append(path)
+        return f"{time.monotonic() - started:.1f} s, peakMb {reply.get('peakMb')}"
+
+    for index in range(3):
+        host = _host(python, device, name=f"seed{index}")
+        try:
+            say(f"host {index}: {one(host, folder / f'host{index}.png')}")
+        finally:
+            host.close()
+    host = _host(python, device, name="seed-one")
+    try:
+        for index in range(3):
+            say(f"one host, call {index}: {one(host, folder / f'one{index}.png')}")
+    finally:
+        host.close()
+    sums = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()[:16] for path in made}
+    for name, digest in sums.items():
+        say(f"{name}: sha256 {digest}")
+    say(f"distinct files: {len(set(sums.values()))} of {len(sums)}")
+    if len(set(sums.values())) > 1:
+        done = subprocess.run(
+            [python, "-I", "-c", DIFFERENCES, *map(str, made)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        for path, fact in json.loads(done.stdout or "{}").items():
+            say(f"{Path(path).name} against {made[0].name}: mean {fact['mean']}, max {fact['max']}")
+
+
 def main() -> int:
     if sys.argv[1:] == ["--drift"]:
         return 1 if drift() else 0
@@ -1743,7 +1807,9 @@ def main() -> int:
         action="store_true",
         help="part V without its two runs of the whole defaults (about 7 minutes each)",
     )
-    parser.add_argument("--only", choices=["download", "over-budget", "video"], default=None)
+    parser.add_argument(
+        "--only", choices=["download", "over-budget", "video", "seed"], default=None
+    )
     parser.add_argument("--steps", type=int, default=25)
     parser.add_argument("--size", default="1024x1024")
     args = parser.parse_args()
@@ -1781,6 +1847,8 @@ def main() -> int:
         check_over_budget(work, args.python, args.device, gpu)
     if args.only == "video" or (args.only is None and args.video):
         check_video(work, args.python, args.device, gpu, small=args.video_small)
+    if args.only in (None, "seed"):
+        check_same_seed(work, args.python, args.device, args.size, args.steps)
     if args.only is not None:
         time.sleep(1)
         say(f"\nGPU memory used after: {gpu.now()} MiB; GPU processes: {len(gpu.processes())}")

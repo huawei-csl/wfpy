@@ -2027,10 +2027,14 @@ def _left_out(out: dict[str, Any], name: str) -> str:
 
 def _ended_empty(ended: dict[str, Any], name: str) -> str:
     """An empty model process a load ended to make room, as the run says it."""
+    if ended.get("device") == "mps":
+        # No context on a Mac: what the Metal driver had allocated for it.
+        held = "of the Mac's memory (mps): what PyTorch kept in it"
+    else:
+        held = "of the device: its CUDA context and what PyTorch kept in it"
     return (
         f"ended the process of {ended.get('name')}, which held no model, to make room for "
-        f"{name} ({int(ended.get('heldMb') or 0):,} MB of the device: its CUDA context and "
-        f"what PyTorch kept in it; idle {ended.get('idleS')} s)"
+        f"{name} ({int(ended.get('heldMb') or 0):,} MB {held}; idle {ended.get('idleS')} s)"
     )
 
 
