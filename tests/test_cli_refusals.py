@@ -6,6 +6,7 @@ words."""
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from wfpy import Port, action, connect, task, workflow
 class Echo:
     class Ports:
         In = Port[str](direction="in")
+        More = Port[int](direction="in")
         Out = Port[str](direction="out")
 
     @action(consumes={"In": 1}, produces={"Out": 1})
@@ -34,7 +36,7 @@ class Echo:
 def flow():
     e = Echo()
     connect("In", e.In)
-    connect("Other", e.In)
+    connect("Other", e.More)
     connect(e.Out, "Out")
 """
 
@@ -289,3 +291,72 @@ def test_a_refused_setting_of_the_connectors_file_is_one_line(tmp_path: Path) ->
         f"Error: {project / '.wfpy' / 'connectors.toml'}: [models.ok]: residency must be "
         "one of auto, firing, run, not 'bogus'"
     )
+
+
+_FAILS = """
+import os
+
+from wfpy import Port, action, connect, task, workflow
+
+
+@task
+class Echo:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, value):
+        if os.environ.get("ECHO_FAILS"):
+            raise RuntimeError("told to fail")
+        return value
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow():
+    e = Echo()
+    connect("In", e.In)
+    connect(e.Out, "Out")
+"""
+
+
+@pytest.mark.parametrize("at_step", [False, True], ids=["checkpoint", "at a step"])
+def test_a_resume_of_another_wfpy_s_run_is_refused_in_one_line(
+    tmp_path: Path, at_step: bool
+) -> None:
+    """The refusal of a run whose graph is not the plan's, made by another
+    wfpy (`_checkpoint_runtime.graph_changed`, which names the versions),
+    is wfpy's message to the person: one line, no traceback."""
+    (tmp_path / "flow.py").write_text(_FAILS)
+    env = {**os.environ, "ECHO_FAILS": "1"}
+    first = subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
+        + ["-i", "In=x", "--out-dir", "out", "--run-id", "r"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=120,
+    )
+    assert first.returncode == 1, first.stderr
+    run_dir = tmp_path / "out" / "r"
+    if at_step:
+        journal = run_dir / "run.wf-journal.jsonl"
+        lines = journal.read_text().splitlines()
+        record = json.loads(lines[0])
+        record["header"].update(wfpyVersion="1.4.1", graph="another")
+        journal.write_text("\n".join([json.dumps(record), *lines[1:]]) + "\n")
+        argv = ["--resume-from", str(run_dir), "--at-step", "0"]
+    else:
+        checkpoint = run_dir / "run.wf-checkpoint.json"
+        doc = json.loads(checkpoint.read_text())
+        doc.update(wfpyVersion="1.4.1", graph="another")
+        checkpoint.write_text(json.dumps(doc))
+        argv = ["--resume-from", str(run_dir)]
+    done = _wfpy(tmp_path, "run", "flow.py", *argv, "--out-dir", "out")
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    lines = [line for line in done.stderr.splitlines() if line.strip()]
+    assert [line for line in lines if not line.startswith("wfpy.")] == [lines[-1]], lines
+    assert lines[-1].startswith(f"Error: {run_dir}"), lines[-1]
+    assert "The run was made by wfpy 1.4.1, and this is wfpy " in lines[-1]

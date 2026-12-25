@@ -86,7 +86,14 @@ class Journal:
         inputs: dict[str, Any] | None,
         resumed_from: str | None = None,
     ) -> None:
-        head: dict[str, Any] = {"version": VERSION, "workflowName": workflow_name, "graph": graph}
+        from wfpy._checkpoint_runtime import wfpy_version
+
+        head: dict[str, Any] = {
+            "version": VERSION,
+            "wfpyVersion": wfpy_version(),
+            "workflowName": workflow_name,
+            "graph": graph,
+        }
         if resumed_from is not None:
             head["resumedFrom"] = resumed_from
         else:

@@ -114,7 +114,8 @@ def _shape(document: dict[str, Any]) -> tuple[Any, Any, Any]:
             node.get("type"),
             node["scope"],
             sorted(
-                (p["id"], p["name"], p["direction"], p["type"], p["role"]) for p in node["ports"]
+                (p["id"], p["name"], p["direction"], p["type"], p.get("ext"), p["role"])
+                for p in node["ports"]
             ),
         )
         for node in graph["nodes"]
@@ -520,6 +521,18 @@ def flow() -> None:
         connect(b.Out, z.In)
     connect(z.Out, "res")
 """,
+    # A node made in the `connect()` itself has the name the runtime gives it.
+    "a node made in a connect()": "from wfpy import Port, action, connect, task, workflow\n"
+    + UP
+    + """
+@workflow(inputs={"data": str}, outputs={"res": str})
+def flow() -> None:
+    a = Up()
+    connect("data", a.In)
+    connect("data", Up().In)
+    connect(Up().Out, "res")
+    connect(a.Out, "res")
+""",
     # With no `--workflow`, the command takes the first by name of several.
     "two workflows, the first by name second in the file": (
         "from wfpy import Port, action, connect, task, workflow\n"
@@ -924,3 +937,245 @@ def test_a_call_counts_in_the_scope_python_gives_it_in_a_class_and_after_a_rebin
     source: str, expected: list[str]
 ) -> None:
     test_a_call_counts_in_the_scope_python_gives_it(source, expected)
+
+
+EXTENSIONS = """\
+from wfpy import File, Port, action, connect, task, viewer, workflow
+
+PNG = ".png"
+
+
+@task
+class Base:
+    class Ports:
+        In = Port[File](direction="in", ext=".png")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def name(self, path: str) -> str:
+        return path
+
+
+@task
+class Kid(Base):
+    pass
+
+
+@task
+class Make:
+    class Ports:
+        Name = Port[str](direction="in")
+        Out = Port[File](direction="out", ext=".png")
+        Typed = Port[File(ext=".md")](direction="out")
+        Named = Port[File](direction="out", ext=PNG)
+        Plain = Port[File](direction="out", ext="")
+
+    @action(consumes={"Name": 1}, produces={"Out": 1})
+    def make(self, name: str) -> str:
+        return name
+
+
+@viewer
+class Show:
+    class Ports:
+        In = Port[File](direction="in", ext=".png")
+
+
+@workflow(inputs={"Doc": File(ext=".txt")}, outputs={"Pic": File(ext=".png"), "Any": File})
+def child() -> None:
+    connect("Doc", "Pic")
+
+
+@workflow(inputs={"Name": str, "Doc": File(".txt")}, outputs={"Pic": File(ext=".png")})
+def flow() -> None:
+    m, s, k, c = Make(), Show(), Kid(), child()
+    connect("Name", m.Name)
+    connect(m.Out, s.In)
+    connect(m.Out, k.In)
+    connect("Doc", c.Doc)
+    connect(c.Pic, "Pic")
+
+
+@workflow
+class Boxed:
+    class Ports:
+        In = Port[File](direction="in", ext=".txt")
+        Out = Port[File](direction="out", ext=".png")
+
+    connections = []
+"""
+
+
+def _exts(graph: dict[str, Any]) -> dict[tuple[str, str], str | None]:
+    """The `ext` of each port, by its node's label and its name."""
+    return {
+        (str(node.get("label") or node["id"]), port["name"]): port.get("ext")
+        for node in graph["nodes"]
+        for port in node.get("ports") or []
+        if port.get("role", "data") == "data"
+    }
+
+
+def test_a_port_says_its_extension_in_every_export(tmp_path: Path) -> None:
+    """The `ext` a port declares is a field of its own beside its `type`, in
+    the runtime's graph, the sidecar's static one and the document of a file
+    that does not import: a node's port (its own or inherited), a workflow's
+    boundary port (`File(ext=...)` in `inputs=`/`outputs=`, a class
+    workflow's `Ports`) and a nested workflow's. A port of none has none, and
+    the static reading withholds one written by a name."""
+    good = tmp_path / "port_extensions.py"
+    good.write_text(EXTENSIONS, encoding="utf-8")
+    broken = tmp_path / "port_extensions_broken.py"
+    broken.write_text("import not_a_module_of_this_test\n" + EXTENSIONS, encoding="utf-8")
+
+    expected: dict[tuple[str, str], str | None] = {
+        ("Name", "Name"): None,
+        ("Doc", "Doc"): ".txt",
+        ("Pic", "Pic"): ".png",
+        ("m", "Name"): None,
+        ("m", "Out"): ".png",
+        # A port's extension is its declaration's, by `ext=` or by its type.
+        ("m", "Typed"): ".md",
+        ("m", "Named"): ".png",
+        ("m", "Plain"): None,
+        ("s", "In"): ".png",
+        ("k", "In"): ".png",
+        ("k", "Out"): None,
+        ("c", "Doc"): ".txt",
+        ("c", "Pic"): ".png",
+        ("c", "Any"): None,
+    }
+    module = _load_module(str(good))
+    runtime = export_graph_json(_build_workflow_graph(module.flow._wfpy_workflow))
+    assert _exts(runtime["graph"]) == expected
+    port = next(p for n in runtime["graph"]["nodes"] if n["label"] == "m" for p in n["ports"])
+    assert list(port) == ["id", "name", "direction", "type", "role", "source"]
+    out = next(
+        p
+        for n in runtime["graph"]["nodes"]
+        if n["label"] == "m"
+        for p in n["ports"]
+        if p["name"] == "Out"
+    )
+    assert (out["type"], out["ext"]) == ("File", ".png")
+    assert list(out)[:5] == ["id", "name", "direction", "type", "ext"]
+
+    # From the source: a name is not followed to its value.
+    withheld = {**expected, ("m", "Named"): None}
+    answer = _handle_request(
+        {"file": str(good), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "flow"}}
+    )
+    assert answer.status == "ok", answer
+    assert _exts((answer.diagnostic or {})["graph"]) == withheld
+    for path, said in ((broken, withheld), (good, expected)):
+        done = _plan(path, "--best-effort", "--workflow", "flow")
+        assert done.returncode == 0, done.stderr
+        document = json.loads(done.stdout)
+        assert ("partial" in document) is (path == broken)
+        assert _exts(document["graph"]) == said, path.name
+
+    boxed = export_graph_json(_build_workflow_graph(module.Boxed._wfpy_workflow))
+    assert _exts(boxed["graph"]) == {("In", "In"): ".txt", ("Out", "Out"): ".png"}
+
+
+CLASS_FIRST = """\
+from wfpy import File, Port, action, connect, task, workflow
+
+
+@task
+class Up:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def up(self, text: str) -> str:
+        return text.upper()
+
+
+@workflow(inputs={"Doc": str}, outputs={"Pic": str})
+def child() -> None:
+    connect("Doc", "Pic")
+
+
+@workflow
+class Boxed:
+    class Ports:
+        In = Port[File](direction="in", ext=".txt")
+        Copy = Port[File](direction="out", ext=".txt")
+        Out = Port[File](direction="out")
+
+    connections = [("In", "Copy"), ("In", "Out")]
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def flow() -> None:
+    u = Up()
+    connect("In", u.In)
+    connect(u.Out, "Out")
+"""
+
+
+def test_a_class_workflow_first_by_name_is_drawn_as_a_run_draws_it(tmp_path: Path) -> None:
+    """Before, a file that does not import whose first workflow by name is a
+    class fell back to the AST stub: another workflow (`child`) was drawn as
+    `wf:workflow`, its boundary labels in quotes (`'Doc'`)."""
+    good = tmp_path / "class_first.py"
+    good.write_text(CLASS_FIRST, encoding="utf-8")
+    broken = tmp_path / "class_first_broken.py"
+    broken.write_text("import not_a_module_of_this_test\n" + CLASS_FIRST, encoding="utf-8")
+
+    # In this process, on the source it imports.
+    module = _load_module(str(good))
+    read = static_graph_document(str(broken), None, RuntimeError("not imported"))
+    assert read is not None
+    real = export_graph_json(_build_workflow_graph(module.Boxed._wfpy_workflow))
+    assert _shape(read) == _shape(real)
+
+    runtime = _best_effort(good)
+    static = _best_effort(broken)
+    assert "partial" not in runtime
+    assert static["partial"] is True
+    assert runtime["graph"]["id"] == static["graph"]["id"] == "wf:Boxed"
+    assert _shape(static) == _shape(runtime)
+    labels = sorted(node["label"] for node in static["graph"]["nodes"])
+    assert labels == ["Copy", "In", "Out"]
+    # By name too, and a function workflow of the same file as before.
+    for name in ("Boxed", "flow"):
+        drawn = [
+            json.loads(_plan(path, "--best-effort", "--workflow", name).stdout)
+            for path in (good, broken)
+        ]
+        assert _shape(drawn[1]) == _shape(drawn[0]), name
+
+
+def test_a_file_of_class_workflows_only_is_drawn_too(tmp_path: Path) -> None:
+    """With no function at all in the file, the stub found no workflow and
+    drew none."""
+    only = (
+        "from wfpy import File, Port, workflow\n"
+        "\n"
+        "\n"
+        "@workflow\n"
+        "class Boxed:\n"
+        "    class Ports:\n"
+        '        In = Port[File](direction="in", ext=".txt")\n'
+        '        Out = Port[File](direction="out")\n'
+        "\n"
+        '    connections = [("In", "Out")]\n'
+    )
+    good = tmp_path / "only_classes.py"
+    good.write_text(only, encoding="utf-8")
+    broken = tmp_path / "only_classes_broken.py"
+    broken.write_text("import not_a_module_of_this_test\n" + only, encoding="utf-8")
+    assert "def " not in only
+    runtime, static = _best_effort(good), _best_effort(broken)
+    assert static["graph"]["id"] == "wf:Boxed"
+    assert _shape(static) == _shape(runtime)
+
+
+def test_the_stub_names_a_workflow_port_as_the_runtime_does() -> None:
+    from wfpy.partial import _expr_text
+
+    assert _expr_text(ast.parse('"Doc"', mode="eval").body) == "Doc"
+    assert _expr_text(ast.parse("a.Out", mode="eval").body) == "a.Out"

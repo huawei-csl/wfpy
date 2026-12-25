@@ -131,8 +131,53 @@ class TestWhatAnActionReturns:
 
         return run(wf, {"Kernel": "k"}, out_dir=tmp_path)["Out"]
 
-    def test_a_dict_without_the_port_emits_nothing_and_raises_nothing(self, tmp_path):
+    def test_a_dict_without_the_port_emits_nothing_and_raises_nothing(self, tmp_path, capsys):
         assert self.one_output(tmp_path, lambda k: {"kernel": k, "name": "x"}) is None
+        # It is said, in one line, and nothing more.
+        said = [line for line in capsys.readouterr().out.splitlines() if "no key" in line]
+        assert said == [
+            "[wfpy][task] prepare.prepare returned a dict with no key 'Job', its only output "
+            "port, so it emitted nothing (the dict's keys: 'kernel', 'name'). Return the "
+            "value itself, or {'Job': value}."
+        ]
+
+    @pytest.mark.parametrize("inferred", [False, True], ids=["action", "inferred"])
+    def test_a_dict_token_goes_through_the_port_map_only(self, tmp_path, capsys, inferred):
+        @task
+        class MakeDict:
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[dict](direction="out")
+
+            if inferred:
+
+                def action(self, value: str) -> dict:
+                    return self.made(value)
+
+            else:
+
+                @action(consumes={"In": 1}, produces={"Out": 1})
+                def go(self, value: str) -> dict:
+                    return self.made(value)
+
+            def made(self, value: str) -> Any:
+                return {"name": value} if value == "bare" else {"Out": {"name": value}}
+
+        @workflow(inputs={"In": str}, outputs={"Out": dict})
+        def wf() -> None:
+            m = MakeDict()
+            connect("In", m.In)
+            connect(m.Out, "Out")
+
+        assert run(wf, {"In": "bare"}, out_dir=tmp_path / "a")["Out"] is None
+        said = [line for line in capsys.readouterr().out.splitlines() if "no key" in line]
+        action_name = "action" if inferred else "go"
+        assert said == [
+            f"[wfpy][task] m.{action_name} returned a dict with no key 'Out', its only output "
+            "port, so it emitted nothing (the dict's keys: 'name'). To send a dict through "
+            "'Out', return {'Out': value}."
+        ]
+        assert run(wf, {"In": "x"}, out_dir=tmp_path / "b")["Out"] == [{"name": "x"}]
 
     def test_the_three_shapes_that_emit(self, tmp_path):
         assert self.one_output(tmp_path / "a", JobSpec) == ["got:JobSpec(kernel='k')"]
@@ -540,6 +585,22 @@ class TestPorts:
         run(wf, {"In": "b"}, out_dir=out, run_id="b")
         first.join(30)
         assert seen == {"a": str(out / "a"), "b": str(out / "b")}
+
+    def test_an_ext_given_by_the_type_is_the_same_and_two_that_differ_are_refused(self):
+        @task
+        class Two:
+            class Ports:
+                Typed = Port[File(ext=".md")](direction="out")
+                Given = Port[File](direction="out", ext=".md")
+
+        ports = Two._wfpy_meta.ports
+        assert ports["Typed"].ext == ports["Given"].ext == ".md"
+        with pytest.raises(TypeError, match=r"Twice\.Ports\.Out: two extensions"):
+
+            @task
+            class Twice:
+                class Ports:
+                    Out = Port[File(ext=".md")](direction="out", ext=".png")
 
     def test_a_file_is_made_from_text_not_from_a_path(self):
         with pytest.raises(AttributeError, match="startswith"):
@@ -973,9 +1034,302 @@ class TestWiring:
             connect(b.Out, t.In)
             connect(t.Out, "Out")
 
-        result = run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="fan-in")
+        with pytest.warns(UserWarning) as warned:
+            result = run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="fan-in")
         assert result == {"Out": ["t:\"a:'x'\""]}
         assert leftovers(tmp_path, "fan-in") == [{"queueId": "b.Out-->t.In", "count": 1}]
+        # Said when the graph is built, at the second `connect()`.
+        [said] = [w for w in warned if "connected into this input port" in str(w.message)]
+        assert str(said.message).startswith(
+            "t.In: b.Out is connected into this input port after a.Out."
+        )
+        assert said.filename == __file__
+        assert "connect(b.Out, t.In)" in Path(__file__).read_text().splitlines()[said.lineno - 1]
+
+    def test_the_same_connection_written_twice_is_one_and_is_warned_of(self, tmp_path):
+        @workflow(inputs={"A": str}, outputs={"Out": str})
+        def wf() -> None:
+            a, t = Upper(tag="a"), Upper(tag="t")
+            connect("A", a.In)
+            connect(a.Out, t.In)
+            connect(a.Out, t.In)
+            connect(t.Out, "Out")
+
+        with pytest.warns(UserWarning) as warned:
+            result = run(wf, {"A": "x"}, out_dir=tmp_path, run_id="twice")
+        assert result == {"Out": ["t:\"a:'x'\""]}
+        assert leftovers(tmp_path, "twice") == []
+        [said] = [w for w in warned if "a second time" in str(w.message)]
+        assert str(said.message).startswith(
+            "t.In: a.Out is connected into this port a second time;"
+        )
+        lines = Path(__file__).read_text().splitlines()
+        written = "            connect(a.Out, t.In)"
+        assert lines[said.lineno - 1] == lines[said.lineno - 2] == written
+
+    def test_a_viewer_reads_every_producer(self, tmp_path):
+        from wfpy import viewer
+
+        @viewer
+        class Show:
+            class Ports:
+                In = Port[str](direction="in")
+
+        @workflow(inputs={"A": str, "B": str}, outputs={})
+        def wf() -> None:
+            a, b, show = Upper(tag="a"), Upper(tag="b"), Show()
+            connect("A", a.In)
+            connect("B", b.In)
+            connect(a.Out, show.In)
+            connect(b.Out, show.In)
+
+        import warnings
+
+        # Only the warning this is about: any other one a run or another
+        # thread gives meanwhile is not this test's.
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="viewer")
+        assert [str(w.message) for w in said if "show.In" in str(w.message)] == []
+        assert leftovers(tmp_path, "viewer") == []
+
+    def test_a_sub_workflow_s_leftovers_are_named_by_its_path(self, tmp_path):
+        @task
+        class Two:
+            class Ports:
+                A = Port[str](direction="in")
+                B = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"A": 1, "B": 1}, produces={"Out": 1})
+            def both(self, a: str, b: str) -> str:
+                return a + b
+
+        @workflow(inputs={"X": str}, outputs={"Out": str})
+        def stuck() -> None:
+            copy, two = Upper(tag="c"), Two()
+            connect("X", copy.In)
+            connect(copy.Out, two.A)  # B is never fed
+            connect(two.Out, "Out")
+
+        @workflow(inputs={"X": str}, outputs={"Out": str})
+        def middle() -> None:
+            first, inner = Upper(tag="f"), stuck()
+            connect("X", first.In)
+            connect(first.Out, inner.X)
+            connect(inner.Out, "Out")
+
+        @workflow(inputs={"X": str}, outputs={"Out": str})
+        def top() -> None:
+            child = middle()
+            connect("X", child.X)
+            connect(child.Out, "Out")
+
+        assert run(top, {"X": "a"}, out_dir=tmp_path, run_id="nested") == {"Out": None}
+        assert leftovers(tmp_path, "nested") == [
+            {
+                "queueId": "child/inner:copy.Out-->two.A",
+                "count": 1,
+                "instancePath": ["child", "inner"],
+            }
+        ]
+        # The path is the one the journal names the instance's nodes by.
+        journal = (tmp_path / "nested" / "run.wf-journal.jsonl").read_text().splitlines()
+        assert "child/inner/copy" in {json.loads(line).get("actor") for line in journal}
+
+    def test_a_sub_workflow_fires_only_with_a_token_on_every_input(self, tmp_path):
+        @task
+        class Prompts:
+            _sent: int = 0
+
+            class Ports:
+                Out = Port[str](direction="out")
+
+            @action(consumes={}, produces={"Out": 1})
+            @guard(lambda self: self._sent < 4)
+            def emit(self) -> str:
+                self._sent += 1
+                return f"p{self._sent}"
+
+        @task
+        class Paint:
+            _batch: int = 0
+
+            class Ports:
+                Prompt = Port[str](direction="in")
+                Batch = Port[int](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"Prompt": 1, "Batch": 1}, produces={"Out": 1})
+            def first(self, prompt: str, batch: int) -> str:
+                self._batch = batch
+                return f"{prompt}x{batch}"
+
+            @action(consumes={"Prompt": 1}, produces={"Out": 1})
+            @guard(lambda self, prompt: self._batch > 0)
+            def more(self, prompt: str) -> str:
+                return f"{prompt}x{self._batch}"
+
+        @workflow(inputs={"Prompt": str, "Batch": int}, outputs={"Out": str})
+        def painter() -> None:
+            p = Paint()
+            connect("Prompt", p.Prompt)
+            connect("Batch", p.Batch)
+            connect(p.Out, "Out")
+
+        @workflow(inputs={"Batch": int}, outputs={"Out": str})
+        def nested() -> None:
+            prompts, paint = Prompts(), painter()
+            connect(prompts.Out, paint.Prompt)
+            connect("Batch", paint.Batch)
+            connect(paint.Out, "Out")
+
+        @workflow(inputs={"Batch": int}, outputs={"Out": str})
+        def flat() -> None:
+            prompts, paint = Prompts(), Paint()
+            connect(prompts.Out, paint.Prompt)
+            connect("Batch", paint.Batch)
+            connect(paint.Out, "Out")
+
+        assert run(nested, {"Batch": 2}, out_dir=tmp_path, run_id="nested") == {"Out": ["p1x2"]}
+        assert leftovers(tmp_path, "nested") == [
+            {"queueId": "prompts.Out-->paint.Prompt", "count": 3}
+        ]
+        assert run(flat, {"Batch": 2}, out_dir=tmp_path, run_id="flat") == {
+            "Out": ["p1x2", "p2x2", "p3x2", "p4x2"]
+        }
+        assert leftovers(tmp_path, "flat") == []
+
+    def test_an_unconnected_boundary_input_is_not_waited_for(self, tmp_path):
+        @task
+        class Three:
+            _sent: int = 0
+
+            class Ports:
+                Out = Port[int](direction="out")
+
+            @action(consumes={}, produces={"Out": 1})
+            @guard(lambda self: self._sent < 3)
+            def emit(self) -> int:
+                self._sent += 1
+                return self._sent
+
+        @task
+        class Pass:
+            class Ports:
+                In = Port[int](direction="in")
+                Out = Port[int](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: int) -> int:
+                return value
+
+        @workflow(inputs={"A": int, "B": int}, outputs={"Out": int})
+        def child() -> None:
+            p = Pass()
+            connect("A", p.In)
+            connect(p.Out, "Out")
+
+        @workflow(inputs={}, outputs={"Out": int})
+        def parent() -> None:
+            t, c = Three(), child()
+            connect(t.Out, c.A)
+            connect(c.Out, "Out")
+
+        assert run(parent, {}, out_dir=tmp_path) == {"Out": [1, 2, 3]}
+        # The skill says so, and no longer that every input must hold one.
+        import wfpy
+
+        skill = Path(wfpy.__file__).parent / "skills" / "wfpy-graph-composition" / "SKILL.md"
+        text = " ".join(skill.read_text(encoding="utf-8").split())
+        assert "fires only when every connected boundary input holds a token" in text
+        assert "its outputs stream out as its nodes make them, before the child is done" in text
+
+    def test_a_node_belongs_to_the_graph_of_the_body_that_makes_it(self, tmp_path):
+        @workflow(outputs={"Out": str})
+        def child(held=None) -> None:
+            connect(held["node"].Out, "Out")
+
+        @workflow(inputs={"A": str}, outputs={"Out": str, "Branch": str})
+        def parent() -> None:
+            a = Upper(tag="a")
+            connect("A", a.In)
+            c = child({"node": a})
+            connect(c.Out, "Out")
+            each = loop(["x"])
+            with each:
+                b = Upper(tag="b")
+                connect(a.Out, b.In)  # a body of the same graph
+            connect(b.Out, "Branch")
+
+        with pytest.raises(TypeError, match=r"a\.Out is a port of a node of parent's graph"):
+            run(parent, {"A": "x"}, out_dir=tmp_path)
+
+    def test_a_sub_workflow_s_outputs_stream_out_before_it_is_done(self, tmp_path):
+        import threading
+
+        released, consumed = threading.Event(), threading.Event()
+
+        @task
+        class Fast:
+            class Ports:
+                In = Port[int](direction="in")
+                Out = Port[int](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: int) -> int:
+                return value + 1
+
+        @task
+        class Slow:
+            class Ports:
+                In = Port[int](direction="in")
+                Out = Port[int](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: int) -> int:
+                # Released only once the parent's consumer has fired, or
+                # after the wait below gave up.
+                released.wait(timeout=60)
+                return value
+
+        @task
+        class Consumer:
+            class Ports:
+                In = Port[int](direction="in")
+                Out = Port[int](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, value: int) -> int:
+                consumed.set()
+                return value
+
+        @workflow(inputs={"In": int}, outputs={"Fast": int, "Slow": int})
+        def child() -> None:
+            f, s = Fast(), Slow()
+            connect("In", f.In)
+            connect("In", s.In)
+            connect(f.Out, "Fast")
+            connect(s.Out, "Slow")
+
+        @workflow(inputs={"In": int}, outputs={"Out": int})
+        def parent() -> None:
+            c, k = child(), Consumer()
+            connect("In", c.In)
+            connect(c.Fast, k.In)
+            connect(k.Out, "Out")
+
+        result: dict[str, Any] = {}
+        thread = threading.Thread(
+            target=lambda: result.update(run(parent, {"In": 1}, out_dir=tmp_path))
+        )
+        thread.start()
+        try:
+            assert consumed.wait(timeout=30)
+        finally:
+            released.set()
+            thread.join(timeout=60)
+        assert result == {"Out": [2]}
 
     def test_a_run_in_which_nothing_fired_writes_no_queue_trace(self, tmp_path):
         @workflow(inputs={"In": str}, outputs={"Out": str})

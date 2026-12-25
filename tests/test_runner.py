@@ -6359,7 +6359,10 @@ class TestNestedWorkflows:
 
             def action(self, value: int) -> int:
                 slow_started.set()
-                if not release_slow.wait(timeout=5):
+                # Released by the test alone, after it saw the consumer fire
+                # (or gave up): the consumer can fire only from a token the
+                # child streamed while this sibling was blocked.
+                if not release_slow.wait(timeout=60):
                     raise RuntimeError("slow sibling was not released")
                 return value
 
@@ -6402,8 +6405,11 @@ class TestNestedWorkflows:
         thread = threading.Thread(target=_run_parent)
         thread.start()
         try:
-            assert slow_started.wait(timeout=2)
-            assert consumer_seen.wait(timeout=2)
+            # Bounds on events, wider than any build: before Python 3.13 the
+            # plan's build parsed this file once for each node's class, about
+            # 2.4 s on a 3.10 here, past the 2 s these waits had.
+            assert slow_started.wait(timeout=30)
+            assert consumer_seen.wait(timeout=30)
         finally:
             release_slow.set()
             thread.join(timeout=10)
@@ -6505,7 +6511,12 @@ class TestNestedWorkflows:
             outputs = run(parent, inputs={"Input": 3}, out_dir=str(tmp_path), verbose=True)
 
         assert outputs["Output"] == [3]
-        assert not any("Leftover tokens in queue" in r.message for r in caplog.records)
+        # The child's own quiescence, after each of its firings, says
+        # nothing; the run's end names the token it left, once, by the
+        # child's path.
+        assert [r.message for r in caplog.records if "Leftover tokens in queue" in r.message] == [
+            "Leftover tokens in queue nested:WF.In-->stalled.In: 1 item(s)"
+        ]
 
 
 class TestParallelSchedulerAsksAgain:

@@ -32,7 +32,9 @@ parameter.
 
 With a **single** declared output port, wfpy does `result.get(port_name)` on a returned
 dict. So this emits **nothing at all**, with no error, and the run reaches quiescence
-early:
+early. The run prints one line the first time each action of a node does it
+(`[wfpy][task] prepare.prepare returned a dict with no key 'Job', its only output port, so
+it emitted nothing (the dict's keys: 'kernel', 'name'). ...`), and nothing more:
 
 ```python
 @action(consumes={"Kernel": 1}, produces={"Job": 1})
@@ -47,6 +49,10 @@ return JobSpec(kernel=kernel, name="x")         # a frozen dataclass token
 return {"Job": JobSpec(...)}                    # explicit port map
 return str(path)                                # a plain value, for a scalar port
 ```
+
+A port whose token *is* a dict (`Port[dict]`, `Port[Map]`) gets it only through the port
+map: `return {"Out": {"name": "x"}}`. Returned bare, the dict is read as a port map with no
+key `Out`, and the line says `To send a dict through 'Out', return {'Out': value}.`
 
 With **several** output ports a dict *is* the port map, and every declared port must get a
 key on every firing. A firing that fills only some of its ports leaves the consumers of the
@@ -99,7 +105,9 @@ class Ports:
   A port named `Verdict` with no direction is an input. **Always state the direction.**
   A port without `direction="in"` or `direction="out"` is deprecated: wfpy warns of it
   at the line that declares it (a `FutureWarning`), and wfpy 2.0 will refuse it.
-- **Declare `ext=` on every `File` port, and return a path that ends in it.** The copy
+- **Declare `ext=` on every `File` port, and return a path that ends in it.**
+  `Port[File(ext=".md")]` says the same as `Port[File](ext=".md")`; give it once, since
+  two that differ are refused when the class is made. The copy
   wfpy makes of a file a task returns keeps that path's own suffix, and `ext` names it
   only when the path has none. Measured on ports of one task: `ext=".md"` handed `a` came
   out `writer__Bare__0.md`, `ext=".md"` handed `b.txt` came out `writer__Suffixed__0.txt`,

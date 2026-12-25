@@ -651,6 +651,29 @@ and Claude Code a turn as well.
     15,258.
 
 ### Changed
+- A second producer connected into one input port is warned of when the
+  graph is built: a `UserWarning` at the line of the later `connect()`,
+  naming the port and both producers (`t.In: b.Out is connected into this
+  input port after a.Out. ...`). The sidecar's graph puts the same text on
+  the node (`metadata.diagnostics`, code `second_producer`), as it does the
+  warning of a port without a direction. The run is unchanged: the node
+  reads the producer connected first. A viewer, which reads every producer,
+  is not warned of, nor in the sidecar's graph a node whose class it does
+  not read.
+- An action with one output port that returns a dict with no key of that
+  port prints one line the first time each action of a node does it in a
+  run, naming the node (by its path in a sub-workflow), the action, the
+  port and the dict's keys. It still emits nothing.
+- `leftovers` in `run.wf-queues.json` lists the queues of sub-workflows too,
+  at any depth: `{"queueId": "child/inner:copy.Out-->two.A", "count": 1,
+  "instancePath": ["child", "inner"]}`, the path being the one the firing
+  journal names the instance's nodes by. An entry of the top-level graph is
+  as it was. `wfpy run --verbose` names them in its leftover lines too.
+- The `wfpy-graph-composition` skill says that a sub-workflow fires only
+  when every connected boundary input holds a token, and takes one from
+  each: a stream on one input beside one token on another is read once,
+  and the rest waits in the parent's queue; its outputs stream out before
+  it is done.
 - Two local models on CUDA whose weights fit together but not with the
   largest generation of a loaded model now take turns, each released for
   the other's load, where before both stayed loaded.
@@ -1060,6 +1083,136 @@ and Claude Code a turn as well.
   (`RECORD_WRITE_S`): a slow disk kept those processes running until the
   write ended, or until wfpy ended without them ended. A record not written
   in time is said, and the run is then not resumed at a step.
+- A nested function workflow runs with the arguments its parent's call
+  gives it (`c = child(k=5)`, by keyword or by position), each instance with
+  its own, at any depth, in a run, a resumed run and a run replayed at a
+  step. Before, its body was called with no argument when the plan was
+  built, so it ran with its defaults and the call's arguments were dropped
+  without a word. A call the child's `def` does not take is refused when the
+  parent's graph is built, in the words a task's parameters are refused in
+  (`child() got unexpected parameter(s): 'z'`, `child() missing required
+  parameter 'k'`). `wfpy plan --format graph` says them on the node as it
+  says a task's (`parameters` with `value` and `expression`,
+  `definitionParams`), and `--hierarchy` elaborates each instance with its
+  own.
+- A `connect()` of two ports already connected (`connect(a.Out, t.In)`
+  written twice) is one connection, and is warned of when the graph is
+  built: a `UserWarning` at the line of the later `connect()`, naming the
+  port, the producer and the line of the first (`t.In: a.Out is connected
+  into this port a second time; it was connected at line 18 already. ...`).
+  The sidecar's graph puts the same text on the node (code
+  `duplicate_connection`) and has one edge for the pair. Before, each
+  `connect()` made a queue of the same id: every token was sent into both,
+  the node read the first, and the other's token was left under the id of
+  the queue read, without a word; a boundary output had each token twice,
+  and a run replayed with `--at-step` from 1 on gave no output, its tokens
+  put into the queue that was not read. Two connections whose queues would
+  still share an id (a node named `WF` beside a port of the workflow of the
+  same name) are refused when the plan is built.
+- The graph says a port's extension: `"ext": ".png"` beside `"type":
+  "File"` in each port of `wfpy plan --format graph`, of the sidecar's
+  static graph and of the document of a file that does not import, absent
+  for a port that declares none. A port's extension is its declaration's,
+  by `ext=` or by its type (`Port[File(ext=".md")]`, `File(ext=...)` in
+  `inputs=` / `outputs=`), its own or inherited. The static graph leaves out
+  an `ext` written by a name (`ext=PNG`). Before, nothing said it, and an
+  editor could not tell a viewer of pictures from one of text until a run's
+  file came.
+- A node's port takes the extension of its type: `Port[File(ext=".md")]`
+  is `Port[File](ext=".md")`. Before, the type's extension was dropped
+  without a word: the run named the port's files without it, an agent wrote
+  and staged them as `.txt`, a generation agent refused
+  `Port[File(ext=".png")]` as no image, and the graph said no `ext`. A port
+  given two extensions that differ (`Port[File(ext=".md")](ext=".png")`) is
+  refused when the class is made, naming the port and both.
+- `wfpy plan --format graph --best-effort` of a file that does not import,
+  where the workflow drawn is written as a class (named by `--workflow`, or
+  the first by name), draws that workflow, its boundary ports and the
+  `connections` it writes, as the runtime does. Before, it drew another
+  workflow of the file in its place, under the id `wf:workflow`, and a
+  workflow's port as its source text in quotes (`'Doc'`).
+- The sidecar's graph names a node made in a `connect()` (`connect(Src().Out,
+  p.In)`) as the runtime does, `src`, `src_1`, ..., in its node, its edges'
+  ids and the warnings' texts. Before, it had no such node, and its edges
+  and warnings said `Src(value=2).Out`.
+- The sidecar's `connect` and `checkConnection` refuse a connection the
+  workflow already writes (code `duplicate_connection`, the line of the
+  `connect()` in `details.line`, and a message an editor can show: `a.Out is
+  already connected to b.In at line 20. ...`). Where a node's name is bound
+  more than once (in two branches, or again further down) only the block the
+  new `connect()` goes in is read. Before, `connect` wrote the second
+  `connect()`, which the runtime ignores with a warning.
+- A node belongs to one graph, the graph of the workflow body that made
+  it, and `connect()` refuses an end on a node of another graph, at its
+  line, naming the node, the graph it belongs to and the boundary port as
+  the way across (`connect() at flow.py:12: s.Out is a port of a node of
+  parent's graph, not of child's, ...`). An `if_`'s branches and a `loop`'s
+  body are scopes of their workflow's graph, and use its nodes as before;
+  an `if_` or a `loop` of another graph is refused too. Before, a
+  sub-workflow that reached a node of its parent (handed in a dataclass, an
+  attribute, a list, by a closure) wired the parent's own object, one node
+  in two plans, and the run's output was wrong without a word
+  (`{'Direct': [4], 'Out': None}`). A node made at import, outside any
+  workflow's body, is refused the same way: it was one object in every
+  graph and every run that used it, its state kept from one run to the
+  next. A call with `instance=` and arguments is refused: the instance
+  never runs its body, so the arguments were dropped while the graph said
+  them.
+- Whether a value is a node, or a module's attribute a workflow, is read
+  from what it is (its type's `TaskMeta`, a `WorkflowDef` it holds), never
+  from an attribute an object answers for any name: a `MagicMock` or an
+  object whose `__getattr__` answers every name is neither, as an
+  argument of a sub-workflow, a local of a workflow's body, a module's
+  attribute (`wfpy run`, `wfpy plan`) or the target of `run()`.
+- An `if_` or a `loop` is named as the body binds it (`l2 = loop(...)`) in
+  every text: the warnings, the graph's labels, the leftovers, the queue
+  ids (`l2.item-->p.In`, before `loop_1.item-->p.In`) and the run's
+  records. A construct bound to no name, or to a name another node has,
+  keeps the name it was made with (`loop`, `loop_1`).
+- A run's checkpoint and journal record the wfpy that made them
+  (`wfpyVersion`). A resume of a run whose graph is not the one the source
+  gives now says, for a run of another wfpy (or of one before 1.5.0, which
+  recorded none), that this wfpy's graph of the same source can differ
+  (two ports connected twice are joined once; a node made without a name,
+  and an `if_` or a `loop`, are named otherwise) and to run the workflow
+  again from its start, instead of blaming the wiring. A checkpoint or a
+  journal of a run before 1.5.0 is refused so whenever its graph had a pair
+  joined twice, a node made without a name, or a named `if_` or `loop`.
+- The sidecar's `exportWorkflowGraph` draws a workflow written as a class:
+  its `Ports`, each with its `ext`, and the `connections` it writes as name
+  pairs. Before, it was refused (`Workflow function not found`).
+- A nested workflow's node says the `*args` and `**kwargs` its body ran
+  with, read only, in `meta.variadicParameters` (`name`, `"variadic":
+  "positional"` / `"keyword"`, `type`, `value`), not in `parameters` or
+  `definitionParams`, whose every name an editor offers to set. The
+  sidecar's `updateNodeParameter`, `updateDefinitionParameter` and
+  `createNode` refuse to write such a parameter by its name (code
+  `variadic_parameter`, `'rest' of c is *rest of child(...): ...`): before,
+  `rest` set on `c = child(1, 2, 3, z=9)` wrote `rest=(4, 5)` into the
+  call, and the run got `extra={'z': 9, 'rest': (4, 5)}` without a word.
+  The refusal of too many positional arguments says `takes 0 positional
+  parameters but 1 was given`.
+- A node made without a local name (in a comprehension) is named from its
+  definition: a sub-workflow by its workflow (`child`, `child_1`), not
+  `workflowinstanceproxy`, and the first task of a child no longer
+  `self`. A checkpoint or a journal of a run that named them the old way
+  is refused on resume as a changed graph.
+- The second-producer warning covers an `if_`'s `cond` and a `loop`'s
+  `iter`, names a control construct as the body binds it (`l1.item`, not
+  `loop.item`, in the runtime as in the sidecar), and is said at the line
+  of the body's call for a `connect()` written in a helper, and at the
+  `connections` line of a class workflow. The sidecar's graph no longer
+  says it, nor a duplicate connection, where one name is bound to two
+  nodes (`p` in `then` and in `else_`, or bound again), and keeps both
+  edges there.
+- The line of a dict returned without its port's key says, for a port
+  whose token is a dict (`Port[dict]`), `To send a dict through 'Out',
+  return {'Out': value}.`, not to return the value itself.
+- Before Python 3.13, building a workflow no longer parses its file once
+  for each node of a class: the line of a node's class is read from the
+  parse of the file that its ports' reading keeps, once for each version of
+  the file. In a file of 6,700 lines on Python 3.10 the four nodes of a
+  workflow took 2.4 s before its first firing.
 - A Ctrl-C during `wfpy run` no longer leaves a run that never ends, a
   `RuntimeError: cannot release un-acquired lock` in place of the
   interrupt, or a lock of a queue or of the process held: it was raised

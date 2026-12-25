@@ -63,7 +63,11 @@ file that does not import. It is one a reader can draw:
 - Every node has `ports`. An instance's are those its class declares in
   `class Ports:` (a nested workflow's `inputs` and `outputs`, a `loop` or
   `if_`'s own), followed through the project's imports, then any port a
-  connection names that the declaration does not have.
+  connection names that the declaration does not have. A port that declares
+  an extension, by `ext=` or by its type (`Port[File(ext=".png")]`), says it
+  as `ext` beside its `type` (`"type": "File", "ext": ".png"`), as the
+  runtime's graph does; one written by a name (`ext=PNG`) is not followed,
+  and a port of none has no `ext`.
 - The `id` of a port is the `portId` an edge ends on, so each end of each edge
   is a port of a node of the graph. One case needs the side of the edge to
   tell: a workflow with an input and an output of one name has the port
@@ -71,6 +75,11 @@ file that does not import. It is one a reader can draw:
   input's and the `to` end the output's.
 - A name the workflow assigns is a local of it and no port of the workflow:
   `src = a.Out` then `connect(src, b.In)` adds no input `src`.
+- Only the statements of the builder's own body are read (with a `with`
+  scope's and those of a helper function of the same file it calls), never a
+  Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
+  written inside one is not in the graph, though a run makes it. Write the
+  branches and loops of the graph with `if_()` and `loop()`, which are drawn.
 
 ```json
 {
@@ -147,6 +156,41 @@ the direction is stated.
 A direction written by a name (`direction=OUT`) is stated, and this reading
 does not follow the name: the port is drawn by its name, no warning is given
 for it, and no connection is refused for it.
+
+Two wiring mistakes the runtime warns of when the graph is built are said on
+the node too, in the runtime's words and at the later `connect()`: a producer
+connected into an input port after another (code `second_producer`, on the
+node of the input, an `if_`'s `cond` and a `loop`'s `iter` included; not for a
+viewer, which reads every producer), and a
+`connect()` of two ports already connected (code `duplicate_connection`, on
+the node the connection goes into, or on its producer when it goes into an
+output of the workflow). The second of two such `connect()` calls is one edge
+with the first, here and at run time: the graph has one edge for the pair.
+Only what the source shows is said: nothing is said of an edge on a name the
+body binds to two nodes (in `then` and `else_`, or bound again), of a node
+reached through another name (`q = p`), or of a `connect()` inside a helper
+function; the runtime warns of the last two. A node made in the `connect()`
+itself (`connect(Src().Out, p.In)`) is a node of the graph, named as the
+runtime names it (`src`, `src_1`, ...).
+
+A nested workflow's node says the `*args` and `**kwargs` its body ran with in
+`meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
+`type`, `value`), read only: they are not in `parameters` or
+`definitionParams`, whose every name an editor offers to set. Every op that
+writes a parameter by its name (`updateNodeParameter`,
+`updateDefinitionParameter`, `createNode`) refuses one of them, with code
+`variadic_parameter` and a message an editor can show: `rest=(4, 5)` written
+in the call is no value of `*rest` but one more keyword for `**extra`.
+
+A workflow written as a class (`@workflow class W`) is drawn from its `Ports`
+and the `connections` it writes as a list of name pairs.
+
+`connect` and `checkConnection` refuse a connection the workflow already
+writes, with code `duplicate_connection`, the line of that `connect()` in
+`details.line`, and a message an editor can show (`a.Out is already connected
+to b.In at line 20. One connection joins two ports: wfpy would keep the first
+and ignore a second.`). Where a node's name is bound more than once, only the
+block the new `connect()` goes in is read for it.
 
 #### A file that does not parse
 

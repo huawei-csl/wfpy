@@ -31,7 +31,7 @@ from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
 from wfpy._source_repair import SourceFault, repair_source
 from wfpy._source_text import signature_parameters
-from wfpy.types import resource_names, type_text
+from wfpy.types import resource_names, type_ext, type_text
 
 # Folders that hold no project source: environments, caches, build output.
 _SKIP_DIRS = {
@@ -769,19 +769,23 @@ def workflow_ports(text: str, file: Path, fn: ast.FunctionDef) -> list[dict[str,
                     continue
                 for key, value in zip(keyword.value.keys, keyword.value.values):
                     if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                        ports.append(
-                            {
-                                "attr": key.value,
-                                "name": key.value,
-                                "direction": direction,
-                                "type": type_text(
-                                    _segment(text, value) or "any", resource_names(text)
-                                ),
-                                "role": "data",
-                                "file": str(file),
-                                "line": key.lineno,
-                            }
-                        )
+                        written = _segment(text, value) or "any"
+                        entry: dict[str, object] = {
+                            "attr": key.value,
+                            "name": key.value,
+                            "direction": direction,
+                            "type": type_text(written, resource_names(text)),
+                            "role": "data",
+                            "file": str(file),
+                            "line": key.lineno,
+                        }
+                        # The extension of a resource type of literal
+                        # arguments (`File(ext=".png")`), which the run gives
+                        # the port (`core.declared_port_exts`).
+                        ext = type_ext(written, resource_names(text))
+                        if ext:
+                            entry["ext"] = ext
+                        ports.append(entry)
     return ports
 
 
@@ -926,7 +930,15 @@ def _port_entry(text: str, file: Path, stmt: ast.stmt) -> dict[str, object] | No
     }
     # The extension, which says what a generation agent makes
     # (`_agent_source.output_kind`): as written, or the text of one written
-    # by a name (`ext=EXT`), which is not followed.
+    # by a name (`ext=EXT`), which is not followed. A port's extension is
+    # its declaration's, by `ext=` or by its type (`Port[File(ext=".md")]`,
+    # `types.PortFactory`); two that differ are a class wfpy refuses, and
+    # no extension is said for it.
+    typed = type_ext(_segment(text, factory.slice) or "", resource_names(text))
+    if ext and typed and ext != typed:
+        ext = None
+    elif not ext and ext_text is None and typed:
+        ext = typed
     if ext is not None:
         entry["ext"] = ext
     if ext_text is not None:

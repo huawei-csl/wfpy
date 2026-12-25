@@ -534,6 +534,59 @@ class Drop:
     ]
 
 
+
+def test_a_key_beside_a_dict_port_s_says_how_to_send_the_dict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = (
+        """
+@task
+class Drop:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[dict](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def look(self, In):
+        return {"Out": In, "Note": "x"}
+"""
+        + WIRED
+    )
+    _, lines = _ran(tmp_path, body, capsys)
+    assert lines == [
+        "[wfpy][task] d.look returned a dict, which wfpy reads as a port map, and its key "
+        "'Note' names no port it produces ('Out'), so its value went nowhere. To send a "
+        "dict through 'Out', return {'Out': value}."
+    ]
+
+
+def test_a_dict_without_the_only_port_s_key_is_said_by_one_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The line of a dict without its port's key (the composition fix's)
+    says it; the line of a key that names no port does not say it again."""
+    body = (
+        """
+@task
+class Drop:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def look(self, In):
+        return {"Note": In}
+"""
+        + WIRED
+    )
+    _, lines = _ran(tmp_path, body, capsys)
+    assert lines == [
+        "[wfpy][task] d.look returned a dict with no key 'Out', its only output port, so it "
+        "emitted nothing (the dict's keys: 'Note'). Return the value itself, or "
+        "{'Out': value}."
+    ]
+
+
 SPLIT = """
 @task
 class Drop:

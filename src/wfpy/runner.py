@@ -72,12 +72,15 @@ from wfpy.core import (
     _active_wf_builder_depth,
     _active_wf_config,
     _WorkflowEnvConfig,
+    declared_port_exts,
 )
 from wfpy.graph import (
     ControlNodeRecord,
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
+    node_definition,
+    warn_wiring_mistakes,
 )
 from wfpy.types import File, PortDescriptor, PortInstance, Resource, infer_resource_kind
 
@@ -473,6 +476,12 @@ class RuntimeActor:
         # Whether its last firing was replayed from another run's journal.
         self.replayed = False
 
+        # The actions of this actor that have returned a dict with no key of
+        # their only output port, said once a run each
+        # (`_action_runtime._say_dict_without_its_port`). Not checkpointed: a
+        # resumed run is another run, and says it again.
+        self.said_dicts_without_port: set[str] = set()
+
         # Conversation history used for UI/debug overlays; only stateful agents
         # feed it back into subsequent requests.
         self.chat_history: list[dict[str, str]] = []
@@ -619,6 +628,11 @@ class FifoPlan:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _control_name(graph: WorkflowGraph, port: ControlPortInstance) -> str:
+    record = graph.control_nodes.get(port.control_node_id)
+    return record.name if record is not None else port.control_name
+
+
 def build_plan(
     graph: WorkflowGraph,
     wf_def: WorkflowDef | None = None,
@@ -664,7 +678,12 @@ def build_plan(
             actor_map[record.name] = ra
             plan.actors.append(ra)
 
-    # 2. Wire connections → create queues
+    # 2. Wire connections → create queues. A queue's id names it in every
+    # file of the run (the trace, the journal, the checkpoint), so no two may
+    # share one: a pair of ports joined twice is one edge already
+    # (`WorkflowGraph.add_connection`), and two pairs that would read alike
+    # (a node named `WF` beside a boundary port) are refused.
+    queue_ids: set[str] = set()
     for conn in graph.connections:
         src = conn.from_port
         tgt = conn.to_port
@@ -674,7 +693,9 @@ def build_plan(
             src_actor_name = ""
             src_port_name = src
         elif isinstance(src, ControlPortInstance):
-            src_actor_name = src.control_name
+            # Its construct's name as the body binds it (`rename_control_node`),
+            # given after the port was taken.
+            src_actor_name = _control_name(graph, src)
             src_port_name = src.port_name
         elif isinstance(src, PortInstance):
             src_actor_name = src.actor_instance._wfpy_instance_name
@@ -686,7 +707,7 @@ def build_plan(
             tgt_actor_name = ""
             tgt_port_name = tgt
         elif isinstance(tgt, ControlPortInstance):
-            tgt_actor_name = tgt.control_name
+            tgt_actor_name = _control_name(graph, tgt)
             tgt_port_name = tgt.port_name
         elif isinstance(tgt, PortInstance):
             tgt_actor_name = tgt.actor_instance._wfpy_instance_name
@@ -697,6 +718,13 @@ def build_plan(
         queue_id = (
             f"{src_actor_name or 'WF'}.{src_port_name}-->{tgt_actor_name or 'WF'}.{tgt_port_name}"
         )
+        if queue_id in queue_ids:
+            raise ValueError(
+                f"workflow {graph.name!r}: two connections would have one queue id, "
+                f"{queue_id!r}: a node named 'WF' reads as the workflow's own ports, and a "
+                "node named as a control node (if, loop) as that node. Rename the node."
+            )
+        queue_ids.add(queue_id)
         q = Queue(
             queue_id=queue_id,
             from_actor=src_actor_name,
@@ -774,7 +802,10 @@ def build_plan(
                 raise recorded.exc
             if recorded is not None:
                 continue
-            sub_graph = _build_workflow_graph(ra.meta)
+            # Built with the arguments the parent's call gave it
+            # (`core._nested_workflow_arguments`), for each instance its own.
+            args, kwargs = nested_workflow_arguments(ra.instance)
+            sub_graph = _build_workflow_graph(ra.meta, args, kwargs)
             sub_plan = build_plan(sub_graph, ra.meta)
             _inherit_plan_config(plan, sub_plan)
             ra.sub_plan = sub_plan
@@ -844,8 +875,26 @@ def _declared_port_sources(wf_def: WorkflowDef) -> dict[str, dict[str, Any]]:
     return sources
 
 
-def _build_workflow_graph(wf_def: WorkflowDef) -> WorkflowGraph:
-    """Execute a @workflow builder function to produce its WorkflowGraph."""
+def nested_workflow_arguments(instance: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """The ``(args, kwargs)`` a parent's call gave the nested workflow
+    ``instance``: none for a workflow that is not nested."""
+    arguments = getattr(instance, "_wfpy_workflow_arguments", None)
+    if arguments is None:
+        return (), {}
+    args, kwargs = arguments
+    return tuple(args), dict(kwargs)
+
+
+def _build_workflow_graph(
+    wf_def: WorkflowDef,
+    args: tuple[Any, ...] = (),
+    kwargs: dict[str, Any] | None = None,
+) -> WorkflowGraph:
+    """Execute a @workflow builder function to produce its WorkflowGraph.
+
+    ``args`` and ``kwargs`` are what the builder is called with: a nested
+    workflow's are its parent's call's (`nested_workflow_arguments`); a
+    workflow run on its own takes its defaults."""
     graph = WorkflowGraph(name=wf_def.name)
     graph.factory_name = wf_def.factory_name
     if wf_def.factory_name:
@@ -855,6 +904,7 @@ def _build_workflow_graph(wf_def: WorkflowDef) -> WorkflowGraph:
     graph.input_names = dict(wf_def.input_names)
     graph.output_names = dict(wf_def.output_names)
     graph.port_sources = _declared_port_sources(wf_def)
+    graph.port_exts = declared_port_exts(wf_def)
     with graph:
         builder_fn = wf_def.builder_fn
         if builder_fn is not None:
@@ -875,7 +925,8 @@ def _build_workflow_graph(wf_def: WorkflowDef) -> WorkflowGraph:
 
                 prev = sys_mod.getprofile()
                 sys_mod.setprofile(_trace)
-                builder_fn()
+                graph.builder_code = getattr(builder_fn, "__code__", None)
+                builder_fn(*args, **(kwargs or {}))
             finally:
                 try:
                     if sys_mod is not None:
@@ -888,18 +939,41 @@ def _build_workflow_graph(wf_def: WorkflowDef) -> WorkflowGraph:
                     if not name or name.startswith("_"):
                         continue
                     try:
-                        if hasattr(val, "_wfpy_meta") or hasattr(val, "_wfpy_workflow"):
+                        if node_definition(val) is not None:
                             graph.rename_actor_instance(val, name)
+                        # `l = loop(...)`: what the body calls the construct.
+                        record = getattr(val, "_record", None)
+                        if isinstance(record, ControlNodeRecord) and (
+                            record.node_id not in graph.control_local_names
+                        ):
+                            graph.control_local_names[record.node_id] = name
+                            graph.rename_control_node(record.node_id, name)
                     except Exception:
                         continue
         elif wf_def.cls is not None:
             # Class-based: look for connections attribute or a build() method
             connections = getattr(wf_def.cls, "connections", None)
             if connections is not None:
-                for src_str, tgt_str in connections:
-                    from wfpy.graph import connect
+                from wfpy.graph import connect
+                from wfpy.types import _assigned_lines
 
+                # Each is said at the class's `connections` line, not at
+                # this line of wfpy's.
+                written = _assigned_lines(wf_def.cls).get("connections")
+                where = {"file": written[0], "line": written[1]} if written else None
+                for src_str, tgt_str in connections:
+                    made, again = len(graph.connections), len(graph.duplicate_connections)
                     connect(src_str, tgt_str)
+                    if where is None:
+                        continue
+                    if len(graph.connections) > made:
+                        graph.connections[-1].source = dict(where)
+                    elif len(graph.duplicate_connections) > again:
+                        graph.duplicate_connections[-1][1].source = dict(where)
+    # Once the nodes have their names: a mistake of wiring that changes
+    # nothing of the run is said, not left to the queue trace alone.
+    definition = wf_def.builder_fn or wf_def.cls
+    warn_wiring_mistakes(graph, getattr(definition, "__module__", None))
     return graph
 
 
@@ -1310,10 +1384,9 @@ def _seed_inputs(plan: FifoPlan, inputs: dict[str, Any]) -> None:
 
 
 def _report_leftover_tokens(plan: FifoPlan) -> None:
-    """Warn about tokens left in non-output queues."""
-    for q in plan.all_queues:
-        if q.size() > 0 and all(q not in qs for qs in plan.wf_output_queues.values()):
-            logger.warning("Leftover tokens in queue %s: %d item(s)", q.id, q.size())
+    """Warn about tokens left in non-output queues, a sub-workflow's too."""
+    for entry in _art_runtime.leftover_queues(plan):
+        logger.warning("Leftover tokens in queue %s: %d item(s)", entry["queueId"], entry["count"])
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -3152,11 +3225,7 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
             f"{run_dir} is a run of {header.get('workflowName')!r}, not {workflow_name!r}"
         )
     if header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan):
-        raise ValueError(
-            f"{run_dir}: the workflow's graph changed since the run (its actors, their "
-            "kinds or its connections). An action's code can change before a resume; "
-            "its wiring cannot."
-        )
+        raise ValueError(_checkpoint_runtime.graph_changed(run_dir, header.get("wfpyVersion")))
     if "inputs" not in header:
         reason = header.get("inputsNotSaved") or (
             f"it was itself resumed from {header.get('resumedFrom')!r}; resume at a step "
@@ -3307,7 +3376,8 @@ def run(
         outputs = run(my_pipeline, inputs={"Input": 42})
         print(outputs["Output"])
     """
-    wf_def: WorkflowDef | None = getattr(target, "_wfpy_workflow", None)
+    held = getattr(target, "_wfpy_workflow", None)
+    wf_def: WorkflowDef | None = held if isinstance(held, WorkflowDef) else None
     if wf_def is None:
         raise TypeError(
             f"{target!r} is not a @workflow-decorated function or class. Apply @workflow first."

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -227,7 +228,11 @@ def test_sidecar_export_graph_has_additive_stable_ids(tmp_path: Path) -> None:
 
 def test_sidecar_check_connection_validates_existence(tmp_path: Path) -> None:
     src = tmp_path / "wf.py"
-    src.write_text(_WF_WITH_EDGE, encoding="utf-8")
+    # The pair not yet joined: one the file has is refused as written already
+    # (`test_a_connection_the_workflow_already_has_is_refused`).
+    src.write_text(
+        _WF_WITH_EDGE.replace("    connect(producer.Out, consumer.In)\n", ""), encoding="utf-8"
+    )
 
     ok = _handle_request(
         {
@@ -730,3 +735,99 @@ def demo():
 
     one = _handle_request({"file": str(src), "op": "wfpy.listTaskTypes", "args": {"kind": "agent"}})
     assert one.diagnostic["types"] == ["Summarize"]
+
+
+_WF_JOINED = """
+from wfpy import Port, action, connect, if_, task, workflow
+
+
+@task
+class P:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def step(self, value: int) -> int:
+        return value
+
+
+@workflow(inputs={"X": int}, outputs={"Y": int})
+def demo() -> None:
+    a = P()
+    b = P()
+    connect("X", a.In)
+    connect(a.Out, b.In)
+    ctrl = if_(True)
+    with ctrl.then:
+        z = P()
+        connect(b.Out, z.In)
+    with ctrl.else_:
+        z = P()
+    connect(b.Out, "Y")
+""".lstrip()
+
+
+@pytest.mark.parametrize("op", ["wfpy.connect", "wfpy.checkConnection"])
+@pytest.mark.parametrize(
+    ("source", "target", "line"),
+    [
+        ("n:a:p:Out", "n:b:p:In", 20),
+        ("a.Out", "b.In", 20),
+        ("wf:X", "n:a:p:In", 19),
+        ("n:b:p:Out", "wf:Y", 27),
+    ],
+)
+def test_a_connection_the_workflow_already_has_is_refused(
+    tmp_path: Path, op: str, source: str, target: str, line: int
+) -> None:
+    """Before, `connect` wrote a second `connect()` of two ports already
+    joined, which the runtime ignores with a warning."""
+    src = tmp_path / "wf.py"
+    src.write_text(_WF_JOINED, encoding="utf-8")
+    reply = _handle_request(
+        {
+            "file": str(src),
+            "op": op,
+            "args": {"workflow": "demo", "sourceId": source, "targetId": target},
+        }
+    )
+    assert reply.status == "error"
+    assert (reply.diagnostic or {})["code"] == "duplicate_connection"
+    assert (reply.diagnostic or {})["details"]["line"] == line
+    assert reply.message.endswith(
+        f"at line {line}. One connection joins two ports: wfpy would keep the first and "
+        "ignore a second."
+    )
+    assert src.read_text(encoding="utf-8") == _WF_JOINED
+
+
+def test_a_name_bound_twice_is_refused_only_where_the_connection_is_written(
+    tmp_path: Path,
+) -> None:
+    """`z` of the `then` branch and `z` of the `else` branch are two nodes:
+    `b.Out` into the `else` branch's `z` is a new connection."""
+    src = tmp_path / "wf.py"
+    src.write_text(_WF_JOINED, encoding="utf-8")
+
+    def connect(branch: str) -> Any:
+        return _handle_request(
+            {
+                "file": str(src),
+                "op": "wfpy.connect",
+                "args": {
+                    "workflow": "demo",
+                    "from_expr": "b.Out",
+                    "to_expr": "z.In",
+                    "scope_control": "ctrl",
+                    "scope_branch": branch,
+                },
+            }
+        )
+
+    refused = connect("then")
+    assert refused.status == "error"
+    assert (refused.diagnostic or {})["code"] == "duplicate_connection"
+    written = connect("else")
+    assert written.status == "ok", written.message
+    assert src.read_text(encoding="utf-8").count("connect(b.Out, z.In)") == 2

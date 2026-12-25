@@ -346,6 +346,11 @@ def say_of_a_result(actor: Any, adef: Any, result: Any, plan: Any) -> None:
             # all, which the line of a dict without its port says.
             return
         one = len(stray) == 1
+        advice = "Key each value by the name of its port."
+        if len(produces) == 1 and _carries_dicts(actor, produces[0]):
+            # The dict may have been meant as the token itself, as the line
+            # of a dict without its port's key says it.
+            advice = f"To send a dict through {produces[0]!r}, return {{{produces[0]!r}: value}}."
         _say_once(
             actor,
             plan,
@@ -354,7 +359,7 @@ def say_of_a_result(actor: Any, adef: Any, result: Any, plan: Any) -> None:
             f"returned a dict, which wfpy reads as a port map, and its key"
             f"{'' if one else 's'} {_named(stray)} name{'s' if one else ''} no port it "
             f"produces ({_named(produces)}), so {'its value' if one else 'their values'} "
-            "went nowhere. Key each value by the name of its port.",
+            f"went nowhere. {advice}",
         )
         return
     if isinstance(result, (tuple, list)) and len(produces) > 1 and len(result) != len(produces):
@@ -374,6 +379,17 @@ def say_of_a_result(actor: Any, adef: Any, result: Any, plan: Any) -> None:
             f"ports ({_named(produces)}), handed out by position, so {lost}. Return a dict "
             "keyed by port.",
         )
+
+
+def _carries_dicts(actor: Any, port: str) -> bool:
+    """Whether ``actor``'s output port ``port`` carries dicts."""
+    from wfpy._action_runtime import _holds_dicts
+
+    ports = getattr(getattr(actor, "meta", None), "output_ports", None) or {}
+    declared = next(
+        (pd for attr, pd in ports.items() if (getattr(pd, "name", None) or attr) == port), None
+    )
+    return declared is not None and _holds_dicts(declared.port_type)
 
 
 def say_of_a_guard(actor: Any, adef: Any, verdict: Any, plan: Any) -> None:

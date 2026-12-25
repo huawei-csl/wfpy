@@ -5,7 +5,8 @@ graph as ``--format graph`` does, plus a ``hierarchy``: one entry per nested
 workflow *instance*, at its path from the root, carrying its own graph.
 
 Each nested graph is elaborated from the instance the parent built -- the
-workflow definition that instance holds, factory parameters and all -- which is
+workflow definition that instance holds, factory parameters and all, its body
+called with the arguments the parent's call gave it -- which is
 what a run does (``runner.build_plan``) and what a standalone
 ``plan --workflow <name>`` does not. An IDE navigating the hierarchy reads every
 view from one export instead of starting a ``wfpy plan`` per drill-down, and
@@ -59,9 +60,10 @@ def _export_instance(
     node_id: str | None,
     source_path: str | None,
     lineage: tuple[str, ...],
+    instance: Any = None,
 ) -> dict[str, Any]:
     from wfpy.graph import export_graph_json
-    from wfpy.runner import _build_workflow_graph
+    from wfpy.runner import _build_workflow_graph, nested_workflow_arguments
 
     entry: dict[str, Any] = {
         "path": path,
@@ -71,7 +73,9 @@ def _export_instance(
         "children": [],
     }
     try:
-        graph = _build_workflow_graph(wf_def)
+        # A nested instance with the arguments its parent's call gave it.
+        args, kwargs = nested_workflow_arguments(instance)
+        graph = _build_workflow_graph(wf_def, args, kwargs)
         exported = export_graph_json(graph)
     except Exception as exc:  # an instance that does not elaborate is reported, not fatal
         entry["error"] = f"{type(exc).__name__}: {exc}"
@@ -99,7 +103,12 @@ def _export_instance(
             continue
         entry["children"].append(
             _export_instance(
-                child_def, child_path, child_node_id, child_source, (*lineage, child_def.name)
+                child_def,
+                child_path,
+                child_node_id,
+                child_source,
+                (*lineage, child_def.name),
+                rec.instance,
             )
         )
     return entry
