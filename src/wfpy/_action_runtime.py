@@ -70,12 +70,36 @@ def _say_dict_without_its_port(
     said.add(action)
     name = "/".join([*getattr(plan, "overlay_path_prefix", []), actor.name])
     keys = ", ".join(repr(key) for key in result) or "none"
+    # For a port whose token is a dict, the value itself is what was
+    # returned: only the port map sends it.
+    ports = getattr(getattr(actor, "meta", None), "output_ports", None) or {}
+    declared = next(
+        (pd for attr, pd in ports.items() if (getattr(pd, "name", None) or attr) == port), None
+    )
+    advice = (
+        f"To send a dict through {port!r}, return {{{port!r}: value}}"
+        if declared is not None and _holds_dicts(declared.port_type)
+        else f"Return the value itself, or {{{port!r}: value}}"
+    )
     print(
         f"[wfpy][task] {name}.{action} returned a dict with no key {port!r}, its only "
-        f"output port, so it emitted nothing (the dict's keys: {keys}). Return the "
-        f"value itself, or {{{port!r}: value}}.",
+        f"output port, so it emitted nothing (the dict's keys: {keys}). {advice}.",
         flush=True,
     )
+
+
+def _holds_dicts(port_type: Any) -> bool:
+    """Whether a port of ``port_type`` carries dicts (``dict``,
+    ``dict[str, int]``, a ``Mapping``, wfpy's ``Map``)."""
+    import collections.abc
+    import typing
+
+    from wfpy.types import Map
+
+    if port_type is Map or isinstance(port_type, Map):
+        return True
+    origin = typing.get_origin(port_type) or port_type
+    return isinstance(origin, type) and issubclass(origin, (dict, collections.abc.Mapping))
 
 
 def _try_fire_action(

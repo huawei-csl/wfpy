@@ -7,7 +7,7 @@ from typing import Any
 
 from wfpy import _source_text
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
-from wfpy.core import TaskMeta, WorkflowDef
+from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy.types import Resource, infer_resource_kind
 
 
@@ -33,6 +33,13 @@ def _display_type(tp: Any) -> str:
         return s
     except Exception:
         return "Any"
+
+
+def _ext_field(ext: Any) -> dict[str, str]:
+    """A port's ``ext``, the extension it declares (``.png``), as a field of
+    its own beside ``type``; none when it declares none. The ``type`` stays
+    the type (``File``)."""
+    return {"ext": ext} if isinstance(ext, str) and ext else {}
 
 
 def _upsert_definition_annotation(
@@ -232,9 +239,7 @@ def _workflow_parameter_entries(
         signature = inspect.signature(fn)
     except (TypeError, ValueError):
         return None
-    params = [
-        p for p in signature.parameters.values() if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
-    ]
+    params = list(signature.parameters.values())
     if not params:
         return None
     from wfpy.runner import nested_workflow_arguments
@@ -264,13 +269,27 @@ def _workflow_parameter_entries(
         type_name = declared.get("type") or (
             "Any" if p.annotation is p.empty else _display_type(p.annotation)
         )
+        # `*rest` and `**extra` take what the named parameters leave: the
+        # body runs with them, so the node says them, as the tuple and the
+        # dict they are (`variadic` says which).
+        variadic: str | None = None
+        if p.kind is p.VAR_POSITIONAL:
+            variadic = "positional"
+        elif p.kind is p.VAR_KEYWORD:
+            variadic = "keyword"
+        if variadic is not None:
+            type_name = "tuple" if variadic == "positional" else "dict"
         definition_param: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}
+        if variadic is not None:
+            definition_param["variadic"] = variadic
         if "defaultValue" in declared:
             definition_param["defaultValue"] = declared["defaultValue"]
         elif p.default is not p.empty:
             definition_param["defaultValue"] = _source_text.python_literal(p.default)
         definition_params.append(definition_param)
         parameter: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}
+        if variadic is not None:
+            parameter["variadic"] = variadic
         if p.name in values:
             parameter["value"] = repr(values[p.name])
         if p.name in expressions:
@@ -472,6 +491,7 @@ def _build_task_meta(
                 "name": port_name,
                 "direction": pd.direction,
                 "type": _display_type(pd.port_type),
+                **_ext_field(pd.ext),
                 "role": "data",
                 "source": {
                     "file": pd.source_file,
@@ -914,6 +934,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             # the `@workflow(inputs=, outputs=)` type, shown as a task port's
             # is; a port only connected by name has none
             "type": _display_type(declared[name]) if name in declared else "any",
+            **_ext_field(getattr(graph, "port_exts", {}).get(name)),
             "role": "data",
         }
         source = graph.port_sources.get(name)
@@ -1070,6 +1091,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             factory_entries = _workflow_parameter_entries(rec) or _factory_parameter_entries(rec)
             if factory_entries is not None:
                 meta["parameters"], meta["definitionParams"] = factory_entries
+            exts = declared_port_exts(rec.meta)
             for port_name, port_type in rec.meta.input_names.items():
                 ports.append(
                     {
@@ -1077,6 +1099,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                         "name": port_name,
                         "direction": "in",
                         "type": _display_type(port_type),
+                        **_ext_field(exts.get(port_name)),
                         "role": "data",
                     }
                 )
@@ -1087,6 +1110,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                         "name": port_name,
                         "direction": "out",
                         "type": _display_type(port_type),
+                        **_ext_field(exts.get(port_name)),
                         "role": "data",
                     }
                 )

@@ -69,13 +69,14 @@ from wfpy.core import (
     _active_wf_builder_depth,
     _active_wf_config,
     _WorkflowEnvConfig,
+    declared_port_exts,
 )
 from wfpy.graph import (
     ControlNodeRecord,
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
-    warn_second_producers,
+    warn_wiring_mistakes,
 )
 from wfpy.types import File, PortDescriptor, PortInstance, Resource, infer_resource_kind
 
@@ -668,7 +669,12 @@ def build_plan(
             actor_map[record.name] = ra
             plan.actors.append(ra)
 
-    # 2. Wire connections → create queues
+    # 2. Wire connections → create queues. A queue's id names it in every
+    # file of the run (the trace, the journal, the checkpoint), so no two may
+    # share one: a pair of ports joined twice is one edge already
+    # (`WorkflowGraph.add_connection`), and two pairs that would read alike
+    # (a node named `WF` beside a boundary port) are refused.
+    queue_ids: set[str] = set()
     for conn in graph.connections:
         src = conn.from_port
         tgt = conn.to_port
@@ -701,6 +707,13 @@ def build_plan(
         queue_id = (
             f"{src_actor_name or 'WF'}.{src_port_name}-->{tgt_actor_name or 'WF'}.{tgt_port_name}"
         )
+        if queue_id in queue_ids:
+            raise ValueError(
+                f"workflow {graph.name!r}: two connections would have one queue id, "
+                f"{queue_id!r}: a node named 'WF' reads as the workflow's own ports, and a "
+                "node named as a control node (if, loop) as that node. Rename the node."
+            )
+        queue_ids.add(queue_id)
         q = Queue(
             queue_id=queue_id,
             from_actor=src_actor_name,
@@ -880,6 +893,7 @@ def _build_workflow_graph(
     graph.input_names = dict(wf_def.input_names)
     graph.output_names = dict(wf_def.output_names)
     graph.port_sources = _declared_port_sources(wf_def)
+    graph.port_exts = declared_port_exts(wf_def)
     with graph:
         builder_fn = wf_def.builder_fn
         if builder_fn is not None:
@@ -900,6 +914,7 @@ def _build_workflow_graph(
 
                 prev = sys_mod.getprofile()
                 sys_mod.setprofile(_trace)
+                graph.builder_code = getattr(builder_fn, "__code__", None)
                 builder_fn(*args, **(kwargs or {}))
             finally:
                 try:
@@ -915,20 +930,36 @@ def _build_workflow_graph(
                     try:
                         if hasattr(val, "_wfpy_meta") or hasattr(val, "_wfpy_workflow"):
                             graph.rename_actor_instance(val, name)
+                        # `l = loop(...)`: what the body calls the construct.
+                        record = getattr(val, "_record", None)
+                        if isinstance(record, ControlNodeRecord):
+                            graph.control_local_names.setdefault(record.node_id, name)
                     except Exception:
                         continue
         elif wf_def.cls is not None:
             # Class-based: look for connections attribute or a build() method
             connections = getattr(wf_def.cls, "connections", None)
             if connections is not None:
-                for src_str, tgt_str in connections:
-                    from wfpy.graph import connect
+                from wfpy.graph import connect
+                from wfpy.types import _assigned_lines
 
+                # Each is said at the class's `connections` line, not at
+                # this line of wfpy's.
+                written = _assigned_lines(wf_def.cls).get("connections")
+                where = {"file": written[0], "line": written[1]} if written else None
+                for src_str, tgt_str in connections:
+                    made, again = len(graph.connections), len(graph.duplicate_connections)
                     connect(src_str, tgt_str)
+                    if where is None:
+                        continue
+                    if len(graph.connections) > made:
+                        graph.connections[-1].source = dict(where)
+                    elif len(graph.duplicate_connections) > again:
+                        graph.duplicate_connections[-1][1].source = dict(where)
     # Once the nodes have their names: a mistake of wiring that changes
     # nothing of the run is said, not left to the queue trace alone.
     definition = wf_def.builder_fn or wf_def.cls
-    warn_second_producers(graph, getattr(definition, "__module__", None))
+    warn_wiring_mistakes(graph, getattr(definition, "__module__", None))
     return graph
 
 

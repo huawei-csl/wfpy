@@ -114,7 +114,8 @@ def _shape(document: dict[str, Any]) -> tuple[Any, Any, Any]:
             node.get("type"),
             node["scope"],
             sorted(
-                (p["id"], p["name"], p["direction"], p["type"], p["role"]) for p in node["ports"]
+                (p["id"], p["name"], p["direction"], p["type"], p.get("ext"), p["role"])
+                for p in node["ports"]
             ),
         )
         for node in graph["nodes"]
@@ -924,3 +925,143 @@ def test_a_call_counts_in_the_scope_python_gives_it_in_a_class_and_after_a_rebin
     source: str, expected: list[str]
 ) -> None:
     test_a_call_counts_in_the_scope_python_gives_it(source, expected)
+
+
+EXTENSIONS = """\
+from wfpy import File, Port, action, connect, task, viewer, workflow
+
+PNG = ".png"
+
+
+@task
+class Base:
+    class Ports:
+        In = Port[File](direction="in", ext=".png")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def name(self, path: str) -> str:
+        return path
+
+
+@task
+class Kid(Base):
+    pass
+
+
+@task
+class Make:
+    class Ports:
+        Name = Port[str](direction="in")
+        Out = Port[File](direction="out", ext=".png")
+        Typed = Port[File(ext=".md")](direction="out")
+        Named = Port[File](direction="out", ext=PNG)
+        Plain = Port[File](direction="out", ext="")
+
+    @action(consumes={"Name": 1}, produces={"Out": 1})
+    def make(self, name: str) -> str:
+        return name
+
+
+@viewer
+class Show:
+    class Ports:
+        In = Port[File](direction="in", ext=".png")
+
+
+@workflow(inputs={"Doc": File(ext=".txt")}, outputs={"Pic": File(ext=".png"), "Any": File})
+def child() -> None:
+    connect("Doc", "Pic")
+
+
+@workflow(inputs={"Name": str, "Doc": File(".txt")}, outputs={"Pic": File(ext=".png")})
+def flow() -> None:
+    m, s, k, c = Make(), Show(), Kid(), child()
+    connect("Name", m.Name)
+    connect(m.Out, s.In)
+    connect(m.Out, k.In)
+    connect("Doc", c.Doc)
+    connect(c.Pic, "Pic")
+
+
+@workflow
+class Boxed:
+    class Ports:
+        In = Port[File](direction="in", ext=".txt")
+        Out = Port[File](direction="out", ext=".png")
+
+    connections = []
+"""
+
+
+def _exts(graph: dict[str, Any]) -> dict[tuple[str, str], str | None]:
+    """The `ext` of each port, by its node's label and its name."""
+    return {
+        (str(node.get("label") or node["id"]), port["name"]): port.get("ext")
+        for node in graph["nodes"]
+        for port in node.get("ports") or []
+        if port.get("role", "data") == "data"
+    }
+
+
+def test_a_port_says_its_extension_in_every_export(tmp_path: Path) -> None:
+    """The `ext` a port declares is a field of its own beside its `type`, in
+    the runtime's graph, the sidecar's static one and the document of a file
+    that does not import: a node's port (its own or inherited), a workflow's
+    boundary port (`File(ext=...)` in `inputs=`/`outputs=`, a class
+    workflow's `Ports`) and a nested workflow's. A port of none has none, and
+    the static reading withholds one written by a name."""
+    good = tmp_path / "port_extensions.py"
+    good.write_text(EXTENSIONS, encoding="utf-8")
+    broken = tmp_path / "port_extensions_broken.py"
+    broken.write_text("import not_a_module_of_this_test\n" + EXTENSIONS, encoding="utf-8")
+
+    expected: dict[tuple[str, str], str | None] = {
+        ("Name", "Name"): None,
+        ("Doc", "Doc"): ".txt",
+        ("Pic", "Pic"): ".png",
+        ("m", "Name"): None,
+        ("m", "Out"): ".png",
+        # The extension the run gives a port is its `ext=`: the type's is not
+        # read for a node's port, and the graph says what the run takes.
+        ("m", "Typed"): None,
+        ("m", "Named"): ".png",
+        ("m", "Plain"): None,
+        ("s", "In"): ".png",
+        ("k", "In"): ".png",
+        ("k", "Out"): None,
+        ("c", "Doc"): ".txt",
+        ("c", "Pic"): ".png",
+        ("c", "Any"): None,
+    }
+    module = _load_module(str(good))
+    runtime = export_graph_json(_build_workflow_graph(module.flow._wfpy_workflow))
+    assert _exts(runtime["graph"]) == expected
+    port = next(p for n in runtime["graph"]["nodes"] if n["label"] == "m" for p in n["ports"])
+    assert list(port) == ["id", "name", "direction", "type", "role", "source"]
+    out = next(
+        p
+        for n in runtime["graph"]["nodes"]
+        if n["label"] == "m"
+        for p in n["ports"]
+        if p["name"] == "Out"
+    )
+    assert (out["type"], out["ext"]) == ("File", ".png")
+    assert list(out)[:5] == ["id", "name", "direction", "type", "ext"]
+
+    # From the source: a name is not followed to its value.
+    withheld = {**expected, ("m", "Named"): None}
+    answer = _handle_request(
+        {"file": str(good), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": "flow"}}
+    )
+    assert answer.status == "ok", answer
+    assert _exts((answer.diagnostic or {})["graph"]) == withheld
+    for path, said in ((broken, withheld), (good, expected)):
+        done = _plan(path, "--best-effort", "--workflow", "flow")
+        assert done.returncode == 0, done.stderr
+        document = json.loads(done.stdout)
+        assert ("partial" in document) is (path == broken)
+        assert _exts(document["graph"]) == said, path.name
+
+    boxed = export_graph_json(_build_workflow_graph(module.Boxed._wfpy_workflow))
+    assert _exts(boxed["graph"]) == {("In", "In"): ".txt", ("Out", "Out"): ".png"}

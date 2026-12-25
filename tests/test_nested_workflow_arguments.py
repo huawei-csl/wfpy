@@ -96,12 +96,23 @@ def test_a_child_run_on_its_own_takes_its_defaults(tmp_path: Path) -> None:
     assert run(child, {"N": 3}, out_dir=tmp_path) == {"Out": [6]}
 
 
+@workflow(inputs={"N": int}, outputs={"Out": int})
+def _keyword_only(*, k: int = 2) -> None:
+    t = Times(k=k)
+    connect("N", t.In)
+    connect(t.Out, "Out")
+
+
 @pytest.mark.parametrize(
     ("call", "message"),
     [
         (lambda: child(z=1), r"^child\(\) got unexpected parameter\(s\): 'z'$"),
         (lambda: child(k=1, y=2, x=3), r"^child\(\) got unexpected parameter\(s\): 'x', 'y'$"),
-        (lambda: child(1, 2), r"^child\(\) takes 1 positional parameter\(s\) but 2 were given$"),
+        (lambda: child(1, 2), r"^child\(\) takes 1 positional parameter but 2 were given$"),
+        (
+            lambda: _keyword_only(1),
+            r"^_keyword_only\(\) takes 0 positional parameters but 1 was given$",
+        ),
         (lambda: child(1, k=2), r"^child\(\) got more than one value for parameter 'k'$"),
         (lambda: middle(), r"^middle\(\) missing required parameter 'k'$"),
     ],
@@ -285,3 +296,166 @@ def test_the_ide_s_three_readings_agree_on_a_nested_call(tmp_path: Path) -> None
 
     engine.update_node_parameter(workflow="parent", entity="c", parameterName="k", newValue="9")
     assert "    c = child(k=9)\n" in engine.module.code
+
+
+# --- what may not cross into a child, and what an instance takes ------------
+
+
+@task
+class Once:
+    _fired: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self) -> int | None:
+        if self._fired:
+            return None
+        self._fired = True
+        return 4
+
+
+@workflow(inputs={"N": int}, outputs={"Out": int})
+def _takes_anything(up: Any = None) -> None:
+    t = Times(k=1)
+    connect("N", t.In)
+    connect(t.Out, "Out")
+
+
+@pytest.mark.parametrize(
+    ("given", "said"),
+    [
+        (lambda s, c: s, "a node of Once"),
+        (lambda s, c: s.Out, "the port Out of a node of Once"),
+        (lambda s, c: c, "an instance of the workflow child"),
+        (lambda s, c: c.Out, "the port Out of a node of child"),
+        (lambda s, c: [1, s], "a list holding a node of Once"),
+        (lambda s, c: {"up": (s.Out,)}, "a dict holding a tuple holding the port Out"),
+    ],
+    ids=["node", "port", "workflow", "workflow-port", "list", "dict"],
+)
+def test_a_parent_s_node_or_port_is_refused_as_a_child_s_argument(given: Any, said: str) -> None:
+    """Before, the child wired the parent's own object: one node, one state,
+    in two plans, renamed by the child's names, and the run's output was
+    wrong without a word (`{'Direct': [4], 'Out': None}`)."""
+
+    @workflow(inputs={"N": int}, outputs={"Out": int, "Direct": int})
+    def parent() -> None:
+        s, c = Once(), child()
+        connect("N", c.N)
+        connect(s.Out, "Direct")
+        d = _takes_anything(up=given(s, c))
+        connect("N", d.N)
+        connect(d.Out, "Out")
+
+    with pytest.raises(TypeError) as refused:
+        _build_workflow_graph(parent._wfpy_workflow)
+    message = str(refused.value)
+    assert message.startswith(f"_takes_anything(): argument 'up' is {said}"), message
+    assert "Give _takes_anything an input port" in message
+    assert "connect(node.Out, c.In)" in message
+
+
+def test_a_control_construct_is_refused_as_a_child_s_argument() -> None:
+    from wfpy import loop
+
+    @workflow(inputs={"N": int}, outputs={"Out": int})
+    def parent() -> None:
+        each = loop([1, 2])
+        d = _takes_anything(each.item)
+        connect("N", d.N)
+        connect(d.Out, "Out")
+
+    with pytest.raises(TypeError, match=r"argument 1 is the port 'item' of a control construct"):
+        _build_workflow_graph(parent._wfpy_workflow)
+
+
+def test_an_instance_takes_no_arguments(tmp_path: Path) -> None:
+    """Before, `child(k=5, instance=...)` dropped `k` without a word (the
+    instance is answered from its run, its body never called) and the graph
+    said `k=5`."""
+
+    @workflow(outputs={"Out": int})
+    def emits(k: int = 1) -> None:
+        e = Once()
+        connect(e.Out, "Out")
+
+    @workflow(outputs={"Out": int})
+    def parent() -> None:
+        c = emits(k=5, instance=str(tmp_path / "runs" / "past"))
+        connect(c.Out, "Out")
+
+    with pytest.raises(TypeError) as refused:
+        _build_workflow_graph(parent._wfpy_workflow)
+    assert str(refused.value) == (
+        "emits(instance=...): an instance answers from its past run and takes no arguments, "
+        "but the call gives k=5. Remove them, or leave out instance= to run emits with them."
+    )
+
+
+@workflow(inputs={"N": int}, outputs={"Out": int})
+def _variadic(k: int, *rest: int, tag: str = "d", **extra: int) -> None:
+    t = Times(k=k + sum(rest) + sum(extra.values()))
+    connect("N", t.In)
+    connect(t.Out, "Out")
+
+
+@workflow(inputs={"N": int}, outputs={"Out": int})
+def _calls_variadic() -> None:
+    c = _variadic(1, 2, 3, z=9)
+    connect("N", c.N)
+    connect(c.Out, "Out")
+
+
+def test_the_node_says_every_argument_the_body_ran_with(tmp_path: Path) -> None:
+    assert run(_calls_variadic, {"N": 1}, out_dir=tmp_path)["Out"] == [15]
+    [node] = [n for n in _graph(_calls_variadic)["nodes"] if n["kind"] == "workflow"]
+    said = {
+        p["name"]: (p["type"], p.get("value"), p.get("variadic"))
+        for p in node["meta"]["parameters"]
+    }
+    assert said == {
+        "k": ("int", "1", None),
+        "rest": ("tuple", "(2, 3)", "positional"),
+        "tag": ("str", "'d'", None),
+        "extra": ("dict", "{'z': 9}", "keyword"),
+    }
+    variadic = {p["name"]: p.get("variadic") for p in node["meta"]["definitionParams"]}
+    assert variadic == {"k": None, "rest": "positional", "tag": None, "extra": "keyword"}
+
+
+@workflow(inputs={"N": int}, outputs={"Out": int})
+def _made_in_a_comprehension() -> None:
+    steps = [Times(k=k) for k in (2, 3)]
+    connect("N", steps[0].In)
+    connect(steps[0].Out, steps[1].In)
+    connect(steps[1].Out, "Out")
+
+
+@workflow(inputs={"N": int}, outputs={"A": int, "B": int})
+def _children_in_a_comprehension() -> None:
+    kids = [_made_in_a_comprehension() for _ in range(2)]
+    connect("N", kids[0].N)
+    connect("N", kids[1].N)
+    connect(kids[0].Out, "A")
+    connect(kids[1].Out, "B")
+
+
+def test_a_node_made_without_a_name_is_named_from_its_definition(tmp_path: Path) -> None:
+    """Before, the two children were `workflowinstanceproxy` and
+    `workflowinstanceproxy_1` (the proxy's class), and the first node made in
+    a comprehension inside each was `self` (wfpy's own `__init__`)."""
+    out = tmp_path / "out"
+    assert run(_children_in_a_comprehension, {"N": 1}, out_dir=out, run_id="r") == {
+        "A": [6],
+        "B": [6],
+    }
+    lines = (out / "r" / "run.wf-journal.jsonl").read_text().splitlines()
+    actors = sorted(json.loads(line)["actor"] for line in lines[1:])
+    assert actors == [
+        "_made_in_a_comprehension/times",
+        "_made_in_a_comprehension/times_1",
+        "_made_in_a_comprehension_1/times",
+        "_made_in_a_comprehension_1/times_1",
+    ]

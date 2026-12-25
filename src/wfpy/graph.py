@@ -49,11 +49,25 @@ def _definition_location(definition: Any) -> dict[str, Any]:
     definition is its first decorator: the IDE resolves "go to source" from
     the line it is given, and on ``@viewer(...)`` that resolves to wfpy's
     ``viewer`` rather than the class it decorates.
+
+    Before Python 3.13 ``inspect`` finds a class by parsing its whole file,
+    at each call: called for every node a workflow makes, that took a
+    builder in a long file seconds before its first firing. There a class
+    is read from the parse of its file that ``types.extract_ports`` keeps
+    (`types._class_in_file`, the statement ``inspect`` finds), made once
+    for each version of the file. From 3.13 a class records its line.
     """
     import ast
+    import sys
     import textwrap
 
     file = inspect.getsourcefile(definition) or ""
+    if sys.version_info < (3, 13) and isinstance(definition, type) and file:
+        from wfpy.types import _class_in_file
+
+        found = _class_in_file(definition, file)
+        if found is not None:
+            return {"file": file, "line": found.lineno}
     lines, start = inspect.getsourcelines(definition)
     try:
         tree = ast.parse(textwrap.dedent("".join(lines)))
@@ -84,12 +98,41 @@ def second_producer_notice(port: str, first: str, second: str) -> str:
     )
 
 
-def _endpoint_text(endpoint: Any) -> str:
-    """A connection's end as the ``connect()`` call writes it."""
+def duplicate_connection_notice(port: str, producer: str, first_line: int | None) -> str:
+    """What wfpy says of a ``connect()`` of two ports already joined:
+    ``port`` the end it goes into (``t.In``, or a boundary output as
+    ``"Out"``), ``producer`` its source, ``first_line`` the line of the
+    ``connect()`` that joined them first. The runtime's warning and the
+    sidecar's are this one text."""
+    first = f" at line {first_line}" if first_line is not None else ""
+    return (
+        f"{port}: {producer} is connected into this port a second time; it was "
+        f"connected{first} already. One connection joins two ports: wfpy keeps the "
+        "first and ignores this one. Remove one of the two."
+    )
+
+
+def _endpoint_key(endpoint: Any) -> tuple[Any, ...]:
+    """What makes two ends of a connection the same port."""
+    if isinstance(endpoint, str):
+        return ("workflow", endpoint)
+    if isinstance(endpoint, ControlPortInstance):
+        return ("control", endpoint.control_node_id, endpoint.port_name)
+    owner = getattr(endpoint, "actor_instance", None)
+    if owner is not None:
+        return ("port", id(owner), endpoint.port_name)
+    return ("other", id(endpoint))
+
+
+def _endpoint_text(endpoint: Any, control_names: dict[str, str] | None = None) -> str:
+    """A connection's end as the ``connect()`` call writes it: a control
+    construct by the name the body binds it to (``control_names``, by node
+    id), else by its label (``loop``, ``loop_1``)."""
     if isinstance(endpoint, str):
         return f'"{endpoint}"'
     if isinstance(endpoint, ControlPortInstance):
-        return f"{endpoint.control_name}.{endpoint.port_name}"
+        name = (control_names or {}).get(endpoint.control_node_id) or endpoint.control_name
+        return f"{name}.{endpoint.port_name}"
     if isinstance(endpoint, PortInstance):
         name = getattr(endpoint.actor_instance, "_wfpy_instance_name", "") or "?"
         descriptor = endpoint.port_descriptor
@@ -97,42 +140,25 @@ def _endpoint_text(endpoint: Any) -> str:
     return repr(endpoint)
 
 
-def warn_second_producers(graph: WorkflowGraph, module: str | None = None) -> None:
-    """Warn of each producer connected into an input port after another, at
-    the line of its ``connect()``. It changes nothing of the run: the node
-    reads the first, and the other's tokens stay in their queue (the queue
-    trace's ``leftovers``). Called once the builder has returned, when the
-    nodes have the names the workflow's locals give them.
+def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> None:
+    """Warn of each producer connected into an input port after another, and
+    of each ``connect()`` of two ports already joined, at the line of the
+    later ``connect()``. Neither changes the run: a node reads the first
+    producer, and the other's tokens stay in their queue (the queue trace's
+    ``leftovers``); a pair joined twice is one edge (`add_connection`).
+    Called once the builder has returned, when the nodes have the names the
+    workflow's locals give them.
 
     ``module`` is the name of the module of the workflow's function, whose
     registry counts the warning as one raised there would be."""
     import sys
     import warnings
 
-    kinds: dict[int, str] = {}
-    for record in graph.actors.values():
-        meta = record.meta
-        kinds[id(record.instance)] = meta.kind if isinstance(meta, TaskMeta) else "workflow"
-    first: dict[tuple[int, str], Any] = {}
-    for conn in graph.connections:
-        target = conn.to_port
-        if not isinstance(target, PortInstance):
-            continue
-        owner = target.actor_instance
-        if kinds.get(id(owner)) in READS_EVERY_PRODUCER:
-            continue
-        key = (id(owner), target.port_name)
-        earlier = first.setdefault(key, conn.from_port)
-        if earlier is conn.from_port or _endpoint_text(earlier) == _endpoint_text(conn.from_port):
-            continue
-        message = second_producer_notice(
-            _endpoint_text(target), _endpoint_text(earlier), _endpoint_text(conn.from_port)
-        )
-        where = conn.source or {}
-        file, line = where.get("file"), where.get("line")
+    def warn(message: str, where: dict[str, Any] | None) -> None:
+        file, line = (where or {}).get("file"), (where or {}).get("line")
         if not isinstance(file, str) or not isinstance(line, int):
-            warnings.warn(message, UserWarning, stacklevel=2)
-            continue
+            warnings.warn(message, UserWarning, stacklevel=3)
+            return
         module_globals = getattr(sys.modules.get(module or ""), "__dict__", None)
         warnings.warn_explicit(
             message,
@@ -147,6 +173,43 @@ def warn_second_producers(graph: WorkflowGraph, module: str | None = None) -> No
             ),
         )
 
+    def names(endpoint: Any) -> str:
+        return _endpoint_text(endpoint, graph.control_local_names)
+
+    for first_conn, again in graph.duplicate_connections:
+        first_line = (first_conn.called_at or first_conn.source or {}).get("line")
+        message = duplicate_connection_notice(
+            names(again.to_port),
+            names(again.from_port),
+            first_line if isinstance(first_line, int) else None,
+        )
+        warn(message, again.called_at or again.source)
+
+    kinds: dict[int, str] = {}
+    for record in graph.actors.values():
+        meta = record.meta
+        kinds[id(record.instance)] = meta.kind if isinstance(meta, TaskMeta) else "workflow"
+    first: dict[tuple[Any, ...], Any] = {}
+    for conn in graph.connections:
+        target = conn.to_port
+        # A node's input port, or a control construct's (an `if_`'s `cond`,
+        # a `loop`'s `iter`), which reads its first producer too.
+        if isinstance(target, PortInstance):
+            if kinds.get(id(target.actor_instance)) in READS_EVERY_PRODUCER:
+                continue
+        elif not isinstance(target, ControlPortInstance):
+            continue
+        key = _endpoint_key(target)
+        earlier = first.setdefault(key, conn.from_port)
+        # By what the ends are, never by their text: two nodes may be
+        # written alike (one name bound twice).
+        if _endpoint_key(earlier) == _endpoint_key(conn.from_port):
+            continue
+        message = second_producer_notice(
+            names(target), names(earlier), names(conn.from_port)
+        )
+        warn(message, conn.called_at or conn.source)
+
 
 @dataclasses.dataclass
 class Connection:
@@ -156,6 +219,10 @@ class Connection:
     to_port: PortInstance | ControlPortInstance | str  # str = workflow-level output port name
     scope_id: str = "scope:root"
     source: dict[str, Any] | None = None
+    # For a `connect()` written in a helper the workflow's body calls, the
+    # line of that call in the body, which the warnings name
+    # (`warn_wiring_mistakes`): the helper's own line is the same for each call.
+    called_at: dict[str, Any] | None = None
 
 
 @dataclasses.dataclass
@@ -222,8 +289,21 @@ class WorkflowGraph:
         self.input_names: dict[str, Any] = {}
         self.output_names: dict[str, Any] = {}
         self.port_sources: dict[str, dict[str, Any]] = {}
+        # The code of the workflow's builder, whose frame names the line of a
+        # helper's call (`Connection.called_at`); None for a class workflow.
+        self.builder_code: Any = None
+        # The name the workflow's body binds each control construct to
+        # (`l = loop(...)`), by its node id: what a warning calls it.
+        self.control_local_names: dict[str, str] = {}
+        # The extension of each boundary port that declares one
+        # (`core.declared_port_exts`), said as the port's `ext` in the export.
+        self.port_exts: dict[str, str] = {}
         self.actors: dict[str, ActorRecord] = {}
         self.connections: list[Connection] = []
+        # Each `connect()` of two ports already joined, with the connection
+        # that joined them first (`add_connection`): said once the builder
+        # has returned (`warn_wiring_mistakes`), and never a second edge.
+        self.duplicate_connections: list[tuple[Connection, Connection]] = []
         self.scopes: dict[str, ScopeRecord] = {}
         self.control_nodes: dict[str, ControlNodeRecord] = {}
         self._creation_order: list[tuple[str, str]] = []
@@ -303,7 +383,13 @@ class WorkflowGraph:
         meta = getattr(instance, "_wfpy_meta", None)
         wf_def = getattr(instance, "_wfpy_workflow", None)
 
-        type_name = type(instance).__name__
+        # An unnamed node is named from its definition: a task's class, a
+        # sub-workflow's workflow (its instance's class is wfpy's proxy).
+        type_name = (
+            str(wf_def.name)
+            if meta is None and wf_def is not None and getattr(wf_def, "name", None)
+            else type(instance).__name__
+        )
         if explicit_name:
             name = explicit_name
         else:
@@ -415,6 +501,7 @@ class WorkflowGraph:
             del frame
 
         source_meta: dict[str, Any] | None = None
+        called_at: dict[str, Any] | None = None
         frame = None
         try:
             frame = inspect.currentframe()
@@ -428,6 +515,13 @@ class WorkflowGraph:
                 info = inspect.getframeinfo(where)
                 if info.filename and info.lineno:
                     source_meta = {"file": info.filename, "line": info.lineno}
+            body = where
+            while body is not None and self.builder_code is not None:
+                if body.f_code is self.builder_code:
+                    if body is not where:
+                        called_at = {"file": body.f_code.co_filename, "line": body.f_lineno}
+                    break
+                body = body.f_back
         except Exception:
             source_meta = None
         finally:
@@ -437,14 +531,28 @@ class WorkflowGraph:
             except Exception:
                 pass
 
-        self.connections.append(
+        self.add_connection(
             Connection(
                 from_port=source,
                 to_port=target,
                 scope_id=self.current_scope_id,
                 source=source_meta,
+                called_at=called_at,
             )
         )
+
+    def add_connection(self, connection: Connection) -> None:
+        """Add ``connection`` to the graph, unless its two ports are joined
+        already. An edge is its pair of ports (its queue's id, its edge id,
+        the journal's and the checkpoint's keys are made of them): a second
+        `connect()` of the same pair is the same edge said twice, kept as
+        one, and recorded to be said (`warn_wiring_mistakes`)."""
+        key = (_endpoint_key(connection.from_port), _endpoint_key(connection.to_port))
+        for existing in self.connections:
+            if (_endpoint_key(existing.from_port), _endpoint_key(existing.to_port)) == key:
+                self.duplicate_connections.append((existing, connection))
+                return
+        self.connections.append(connection)
 
     # ── Context manager ──────────────────────────────────────────────────
 

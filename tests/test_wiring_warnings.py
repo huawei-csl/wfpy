@@ -22,7 +22,7 @@ import pytest
 
 from wfpy import Port, action, connect, run, task, workflow
 from wfpy.cli import _load_module
-from wfpy.graph import second_producer_notice
+from wfpy.graph import duplicate_connection_notice, second_producer_notice
 from wfpy.sidecar import _handle_request
 
 FLOW = """\
@@ -282,3 +282,438 @@ def test_not_said_of_none_of_a_keyed_dict_or_of_an_action_with_no_output(
     for kernel in ("none", "other"):
         assert run(flow, {"K": kernel}, out_dir=tmp_path / kernel) == {"Out": None}
     assert _said(capsys.readouterr().out) == []
+
+
+# --- two ports joined twice -------------------------------------------------
+
+TWICE = """\
+from wfpy import Port, action, connect, task, workflow
+
+
+@task
+class Up:
+    tag: str
+
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, value):
+        if value == "boom":
+            raise ValueError("boom")
+        return f"{self.tag}:{value}"
+
+
+@workflow(inputs={"A": str}, outputs={"Out": str})
+def flow():
+    a, t = Up(tag="a"), Up(tag="t")
+    connect("A", a.In)
+    connect(a.Out, t.In)
+    connect(a.Out, t.In)
+    connect(t.Out, "Out")
+    connect(t.Out, "Out")
+"""
+
+
+def _twice(tmp_path: Path) -> tuple[Path, Any]:
+    path = _file(tmp_path, TWICE)
+    return path, _load_module(str(path))
+
+
+def _joined_twice(path: Path) -> list[warnings.WarningMessage]:
+    from wfpy.runner import _build_workflow_graph
+
+    module = _load_module(str(path))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        graph = _build_workflow_graph(module.flow._wfpy_workflow)
+    assert len(graph.connections) == 3
+    return [w for w in caught if "a second time" in str(w.message)]
+
+
+def test_a_pair_joined_twice_is_one_edge_and_is_said_at_the_second_connect(
+    tmp_path: Path,
+) -> None:
+    path, _module = _twice(tmp_path)
+    into_t, into_out = _joined_twice(path)
+    # One producer twice is no second producer.
+    assert _built(path) == []
+    first = _line(path, "    connect(a.Out, t.In)")
+    assert (into_t.category, into_t.filename, into_t.lineno) == (UserWarning, str(path), first + 1)
+    assert str(into_t.message) == duplicate_connection_notice("t.In", "a.Out", first)
+    assert str(into_t.message) == (
+        f"t.In: a.Out is connected into this port a second time; it was connected at line "
+        f"{first} already. One connection joins two ports: wfpy keeps the first and ignores "
+        "this one. Remove one of the two."
+    )
+    first_out = _line(path, '    connect(t.Out, "Out")')
+    assert into_out.lineno == first_out + 1
+    assert str(into_out.message) == duplicate_connection_notice('"Out"', "t.Out", first_out)
+
+
+def _quiet_run(flow: Any, inputs: dict[str, Any] | None = None, **options: Any) -> Any:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return run(flow, inputs, **options)
+
+
+def test_a_pair_joined_twice_runs_as_one_edge(tmp_path: Path) -> None:
+    """Before, the second queue held a copy of every token: `t` never read
+    it, and its token was left under the id of the queue `t` read; the
+    boundary output had each token twice."""
+    import json
+
+    _path, module = _twice(tmp_path)
+    out = tmp_path / "out"
+    assert _quiet_run(module.flow, {"A": "x"}, out_dir=out, run_id="r") == {"Out": ["t:a:x"]}
+    trace = json.loads((out / "r" / "run.wf-queues.json").read_text())
+    assert trace["leftovers"] == []
+    for step in trace["steps"]:
+        ids = [q["queueId"] for q in step["queueSizes"]]
+        assert len(ids) == len(set(ids)), ids
+    for line in (out / "r" / "run.wf-journal.jsonl").read_text().splitlines():
+        produced = [queue for queue, _tokens in json.loads(line).get("produced", [])]
+        assert len(produced) == len(set(produced)), line
+
+
+def test_a_run_with_a_pair_joined_twice_is_replayed_at_every_step(tmp_path: Path) -> None:
+    """Before, the replay put both of the journal's tokens of `a.Out-->t.In`
+    into the second queue, which `t` does not read: from step 1 on, the
+    replayed run gave no output."""
+    import json
+
+    _path, module = _twice(tmp_path)
+    out = tmp_path / "out"
+    assert _quiet_run(module.flow, {"A": "x"}, out_dir=out, run_id="first") == {"Out": ["t:a:x"]}
+    steps = json.loads((out / "first" / "run.wf-queues.json").read_text())["steps"]
+    for step in range(len(steps) + 1):
+        outputs = _quiet_run(
+            module.flow,
+            out_dir=out,
+            run_id=f"at{step}",
+            resume_from=str(out / "first"),
+            at_step=step,
+        )
+        assert outputs == {"Out": ["t:a:x"]}, step
+
+
+def test_the_checkpoint_of_a_pair_joined_twice_has_one_queue_of_each_id(tmp_path: Path) -> None:
+    import json
+
+    _path, module = _twice(tmp_path)
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="boom"):
+        _quiet_run(module.flow, {"A": "boom"}, out_dir=out, run_id="failed")
+    saved = json.loads((out / "failed" / "run.wf-checkpoint.json").read_text())
+    text = json.dumps(saved)
+    assert text.count('"a.Out-->t.In"') <= 1
+    assert text.count('"t.Out-->WF.Out"') <= 1
+
+
+def test_the_graph_says_a_pair_joined_twice_on_the_node_in_the_runtime_s_words(
+    tmp_path: Path,
+) -> None:
+    path, _module = _twice(tmp_path)
+    warned = _joined_twice(path)
+    nodes = {n["id"]: n for n in _graph(path)["nodes"]}
+    said = [
+        (n["code"], n["message"], n["location"]["line"])
+        for name in ("t",)
+        for n in nodes[name]["metadata"]["diagnostics"]
+    ]
+    # Into `t.In` on `t`, and into the boundary output on its producer, `t`.
+    assert said == [("duplicate_connection", str(w.message), w.lineno) for w in warned]
+    assert "metadata" not in nodes["a"]
+
+
+def test_two_pairs_that_would_share_a_queue_id_are_refused() -> None:
+    @task
+    class Up:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, value: str) -> str:
+            return value
+
+    @workflow(inputs={"Out": str}, outputs={"R": str})
+    def flow() -> None:
+        WF, t = Up(), Up()  # noqa: N806 - the name is the case
+        connect(WF.Out, t.In)
+        connect("Out", t.In)
+        connect(t.Out, "R")
+
+    from wfpy.runner import _build_workflow_graph, build_plan
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        graph = _build_workflow_graph(flow._wfpy_workflow)
+    with pytest.raises(ValueError, match=r"one queue id, 'WF\.Out-->t\.In'"):
+        build_plan(graph, flow._wfpy_workflow)
+
+
+def test_the_graph_has_one_edge_for_a_pair_joined_twice(tmp_path: Path) -> None:
+    path, _module = _twice(tmp_path)
+    edge_ids = [edge["edgeId"] for edge in _graph(path)["edges"]]
+    assert edge_ids == [
+        "e:wf:A->n:a:p:In",
+        "e:n:a:p:Out->n:t:p:In",
+        "e:n:t:p:Out->wf:Out",
+    ]
+
+
+# --- what is one node, what reads its first producer, and where it is said ---
+
+MORE = """\
+from wfpy import Port, action, connect, if_, loop, task, workflow
+
+
+@task
+class Src:
+    value: int
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self):
+        return None
+
+
+@task
+class Pass:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x):
+        return x
+
+
+@workflow(outputs={"Output": int})
+def samename():
+    a = Src(value=1); b = Src(value=2)
+    cond = if_(True)
+    with cond.then:
+        p = Pass()
+        connect(a.Out, p.In)
+        connect(p.Out, "Output")
+    with cond.else_:
+        p = Pass()
+        connect(b.Out, p.In)
+        connect(p.Out, "Output")
+
+
+@workflow(outputs={"Output": int})
+def rebound():
+    a = Src(value=1); b = Src(value=2)
+    p = Pass()
+    connect(a.Out, p.In)
+    connect(p.Out, "Output")
+    p = Pass()
+    connect(b.Out, p.In)
+    connect(p.Out, "Output")
+
+
+@workflow(outputs={"Output": int})
+def twoloops():
+    p = Pass()
+    l1 = loop([1, 2])
+    with l1:
+        connect(l1.item, p.In)
+    l2 = loop([10, 20])
+    with l2:
+        connect(l2.item, p.In)
+    connect(p.Out, "Output")
+
+
+@workflow(outputs={"Output": int})
+def into_cond():
+    a = Src(value=1); b = Src(value=2)
+    c = if_(True)
+    connect(a.Out, c.cond)
+    connect(b.Out, c.cond)
+    with c.then:
+        p = Pass()
+        connect(a.Out, p.In)
+        connect(p.Out, "Output")
+
+
+@workflow(outputs={"Output": int})
+def into_iter():
+    a = Src(value=1); b = Src(value=2)
+    each = loop([])
+    connect(a.Out, each.iter)
+    connect(b.Out, each.iter)
+    with each:
+        p = Pass()
+        connect(each.item, p.In)
+    connect(p.Out, "Output")
+
+
+def wire(x, y):
+    connect(x.Out, y.In)
+
+
+@workflow(outputs={"Output": int})
+def via_helper():
+    a = Src(value=1); b = Src(value=2); p = Pass()
+    wire(a, p)
+    wire(b, p)
+    connect(p.Out, "Output")
+
+
+@workflow(outputs={"Output": int})
+def alias():
+    a = Src(value=1); b = Src(value=2); p = Pass()
+    q = p
+    connect(a.Out, q.In)
+    connect(b.Out, p.In)
+    connect(p.Out, "Output")
+"""
+
+
+def _warned(path: Path, name: str) -> list[tuple[int, str]]:
+    from wfpy.runner import _build_workflow_graph
+
+    module = _load_module(str(path))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _build_workflow_graph(getattr(module, name)._wfpy_workflow)
+    return [(w.lineno, str(w.message)) for w in caught if "connected into this" in str(w.message)]
+
+
+def _noticed(path: Path, name: str) -> list[tuple[str, int, str]]:
+    answer = _handle_request(
+        {"file": str(path), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": name}}
+    )
+    assert answer.status == "ok", answer
+    return [
+        (node["id"], notice["location"]["line"], notice["message"])
+        for node in (answer.diagnostic or {})["graph"]["nodes"]
+        for notice in (node.get("metadata") or {}).get("diagnostics", [])
+        if notice["code"] in ("second_producer", "duplicate_connection")
+    ]
+
+
+@pytest.fixture
+def more(tmp_path: Path) -> Path:
+    path = tmp_path / "more.py"
+    path.write_text(MORE, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("name", ["samename", "rebound"])
+def test_one_name_bound_to_two_nodes_is_two_nodes(more: Path, name: str) -> None:
+    """Each `p` reads one producer. Before, the sidecar's graph said a
+    second producer and a duplicate connection on both, and kept one edge of
+    the two `p.Out --> "Output"`."""
+    assert _warned(more, name) == []
+    assert _noticed(more, name) == []
+    answer = _handle_request(
+        {"file": str(more), "op": "wfpy.exportWorkflowGraph", "args": {"workflow": name}}
+    )
+    edges = (answer.diagnostic or {})["graph"]["edges"]
+    assert len(edges) == 4
+
+
+def test_a_control_construct_is_named_as_the_body_names_it(more: Path) -> None:
+    """Before, the runtime said `after loop.item` (the construct's label)
+    where the sidecar said `after l1.item`, the name the person wrote."""
+    line = _line(more, "        connect(l2.item, p.In)")
+    text = second_producer_notice("p.In", "l1.item", "l2.item")
+    assert _warned(more, "twoloops") == [(line, text)]
+    assert _noticed(more, "twoloops") == [("p", line, text)]
+
+
+@pytest.mark.parametrize(
+    ("name", "port", "written"),
+    [
+        ("into_cond", "c.cond", "    connect(b.Out, c.cond)"),
+        ("into_iter", "each.iter", "    connect(b.Out, each.iter)"),
+    ],
+)
+def test_a_control_construct_s_input_reads_its_first_producer(
+    more: Path, name: str, port: str, written: str
+) -> None:
+    line = _line(more, written)
+    text = second_producer_notice(port, "a.Out", "b.Out")
+    assert _warned(more, name) == [(line, text)]
+    node = port.split(".")[0]
+    assert _noticed(more, name) == [(node, line, text)]
+
+
+def test_a_connect_in_a_helper_is_said_at_the_body_s_call(more: Path) -> None:
+    """Before, every call was said at the helper's own `connect()` line."""
+    line = _line(more, "    wire(b, p)")
+    assert _warned(more, "via_helper") == [(line, second_producer_notice("p.In", "a.Out", "b.Out"))]
+    # The static reading reads the helper with its parameters: it withholds.
+    assert _noticed(more, "via_helper") == []
+
+
+def test_an_alias_is_warned_of_by_the_run_and_withheld_by_the_static_graph(more: Path) -> None:
+    [(line, _text)] = _warned(more, "alias")
+    lines = more.read_text(encoding="utf-8").splitlines()
+    assert lines[line - 1] == "    connect(b.Out, p.In)"
+    assert lines[line - 3] == "    q = p"
+    assert _noticed(more, "alias") == []
+
+
+def test_a_streamblocks_node_reads_every_producer() -> None:
+    from wfpy import streamblocks
+    from wfpy.runner import _build_workflow_graph
+
+    @task
+    class Feed:
+        class Ports:
+            Out = Port[str](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        def go(self) -> None:
+            return None
+
+    @streamblocks(facade="instance", network="n.py")
+    class Design:
+        class Ports:
+            stimulus = Port[str](direction="in")
+            out = Port[str](direction="out")
+
+    @workflow(outputs={"Out": str})
+    def flow() -> None:
+        a, b, d = Feed(), Feed(), Design()
+        connect(a.Out, d.stimulus)
+        connect(b.Out, d.stimulus)
+        connect(d.out, "Out")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _build_workflow_graph(flow._wfpy_workflow)
+
+
+def test_a_class_workflow_s_connection_written_twice_is_said_at_its_line(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "boxed.py"
+    path.write_text(
+        "from wfpy import Port, workflow\n"
+        "\n"
+        "@workflow\n"
+        "class Boxed:\n"
+        "    class Ports:\n"
+        '        A = Port[int](direction="in")\n'
+        '        Out = Port[int](direction="out")\n'
+        "\n"
+        '    connections = [("A", "Out"), ("A", "Out")]\n',
+        encoding="utf-8",
+    )
+    module = _load_module(str(path))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = run(module.Boxed, {"A": 3}, out_dir=tmp_path / "out")
+    assert result == {"Out": [3]}
+    [said] = [w for w in caught if "a second time" in str(w.message)]
+    assert (said.filename, said.lineno) == (str(path), 9)
+    assert str(said.message) == duplicate_connection_notice('"Out"', '"A"', 9)

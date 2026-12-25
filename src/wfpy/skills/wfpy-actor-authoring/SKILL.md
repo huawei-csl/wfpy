@@ -50,6 +50,10 @@ return {"Job": JobSpec(...)}                    # explicit port map
 return str(path)                                # a plain value, for a scalar port
 ```
 
+A port whose token *is* a dict (`Port[dict]`, `Port[Map]`) gets it only through the port
+map: `return {"Out": {"name": "x"}}`. Returned bare, the dict is read as a port map with no
+key `Out`, and the line says `To send a dict through 'Out', return {'Out': value}.`
+
 With **several** output ports a dict *is* the port map, and every declared port must get a
 key on every firing. A firing that fills only some of its ports leaves the consumers of the
 others waiting forever. If a port's value is sometimes unavailable, emit a fallback (a stub

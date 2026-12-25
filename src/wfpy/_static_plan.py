@@ -467,6 +467,8 @@ def _document(
             port = ports[0] if ports else {}
             names = graph.input_names if kind == "wf-input" else graph.output_names
             names[label] = _Shown(str(port.get("type", "any")))
+            if isinstance(port.get("ext"), str) and port["ext"]:
+                graph.port_exts[label] = port["ext"]
             place = _place(port.get("location"), file_path)
             if place:
                 graph.port_sources.setdefault(label, place)
@@ -571,7 +573,8 @@ def _document(
                 ends.append(_Port(binding.instance, binding.port_names.get(port, port)))
         if len(ends) != 2:
             continue  # an end on a name the workflow does not bind
-        graph.connections.append(
+        # A pair of ports joined twice is one edge, as in the runtime's graph.
+        graph.add_connection(
             Connection(
                 from_port=cast(Any, ends[0]),
                 to_port=cast(Any, ends[1]),
@@ -692,6 +695,7 @@ def _port(
         "name": name,
         "direction": directions.get(attr) or port.get("direction", "in"),
         "type": port.get("type", "any"),
+        **({"ext": port["ext"]} if isinstance(port.get("ext"), str) and port["ext"] else {}),
         "role": port.get("role", "data"),
     }
     place = _place(port.get("location"), file_path)

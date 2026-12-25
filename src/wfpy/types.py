@@ -230,10 +230,25 @@ def type_text(source: str, names: ResourceNames | None = None) -> str:
     compared by their types. `names` are the file's names for the types
     (`resource_names`); without them a type goes by wfpy's own name. Any
     other type is its source text, and so is one that cannot be made."""
+    made = _made_resource(source, names)
+    return source if made is None else made.as_type()
+
+
+def type_ext(source: str, names: ResourceNames | None = None) -> str | None:
+    """The extension of a port type written as `source`, read as `type_text`
+    reads it (`File(ext=".png")`, `Resource('.md')`); None for a type that
+    is not a resource of literal arguments, or one of no extension."""
+    made = _made_resource(source, names)
+    return made.ext if made is not None and made.ext else None
+
+
+def _made_resource(source: str, names: ResourceNames | None) -> Resource | None:
+    """The value a resource type written as `source` makes, when its
+    arguments are literals; None otherwise."""
     try:
         expression = ast.parse(source.strip(), mode="eval").body
         if not isinstance(expression, ast.Call):
-            return source
+            return None
         func = expression.func
         made: type[Resource] | None = None
         if isinstance(func, ast.Name):
@@ -243,14 +258,14 @@ def type_text(source: str, names: ResourceNames | None = None) -> str:
             known = base in ("wfpy", "wfpy.types") if names is None else base in names.modules
             made = _resource_types().get(func.attr) if known else None
         if made is None or any(keyword.arg is None for keyword in expression.keywords):
-            return source
+            return None
         args = [ast.literal_eval(arg) for arg in expression.args]
         kwargs = {
             str(keyword.arg): ast.literal_eval(keyword.value) for keyword in expression.keywords
         }
-        return made(*args, **kwargs).as_type()
+        return made(*args, **kwargs)
     except Exception:
-        return source
+        return None
 
 
 @dataclasses.dataclass(frozen=True)

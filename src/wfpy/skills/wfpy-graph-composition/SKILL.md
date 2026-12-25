@@ -35,10 +35,13 @@ its own copy came out `writer__Report__0.md`, while the boundary re-export of th
 came out `flow__Report__0`, with no extension, because the boundary output was declared as
 a bare `File`. Declared `File(ext=".md")`, it came out `flow__Report__0.md`.
 
-**A sub-workflow fires only when every boundary input holds a token, and takes one from
-each.** One firing is one token per input in, the child run until nothing in it can fire,
-and its outputs out; nothing else crosses the boundary. So a stream on one input beside a
-single token on another is read once. Measured: a sub-workflow with the inputs `Prompt`
+**A sub-workflow fires only when every connected boundary input holds a token, and takes
+one from each.** One firing is one token per connected input in, and the child run until
+nothing in it can fire; nothing else crosses the boundary in, but its outputs stream out as
+its nodes make them, before the child is done (a consumer in the parent fires on them while
+the child still runs). An input the parent leaves unconnected is not waited for: a child with
+the inputs `A` and `B`, fed three tokens on `A` alone, fires three times. So a stream on one
+input beside a single token on another is read once. Measured: a sub-workflow with the inputs `Prompt`
 (a stream of four) and `Batch` (one token) fired once and gave one picture; the other three
 prompts stayed in the parent's queue, under `leftovers` as
 `{"queueId": "prompts.Out-->paint.Prompt", "count": 3}`. The same `Paint` node put in the
@@ -73,7 +76,8 @@ connected first, and the other producer's tokens are never read. They show under
 the single most common wiring mistake. wfpy says it when the graph is built, as a
 `UserWarning` at the second `connect()` line (`t.In: b.Out is connected into this input
 port after a.Out. ...`); the run still goes on as written. A `@viewer` is the exception:
-it reads every producer.
+it reads every producer. The same `connect(a.Out, t.In)` written twice is one connection,
+warned of at the second line (`t.In: a.Out is connected into this port a second time; ...`).
 
 So a loop head needs **two input ports on one actor**, and a schedule that says in which
 order they are read:

@@ -17,6 +17,7 @@ from typing import Any, Callable
 from wfpy.types import (
     PortDescriptor,
     PortInstance,
+    Resource,
     extract_ports,
 )
 
@@ -777,12 +778,15 @@ def task(cls: type) -> type:
         try:
             import inspect
 
+            # wfpy's own `self` (of `__init__`, of `__getattr__`) is no name
+            # of a node: a node is named from the workflow's locals when its
+            # builder returns, or from its definition.
             frame = inspect.currentframe()
             caller = frame.f_back if frame is not None else None
             if caller is None:
                 return
             for key, val in caller.f_locals.items():
-                if val is self and key and not key.startswith("_"):
+                if val is self and key and key != "self" and not key.startswith("_"):
                     if not getattr(self, "_wfpy_instance_name", ""):
                         self._wfpy_instance_name = key
                     try:
@@ -1704,6 +1708,29 @@ class WorkflowDef:
     factory_parameters: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
+def declared_port_exts(wf_def: WorkflowDef) -> dict[str, str]:
+    """The extension of each boundary port of ``wf_def`` that declares one,
+    by port name, as the run takes it: a ``Ports`` entry's ``ext=`` (a class
+    workflow's), else the type of ``inputs=``/``outputs=`` when it is a
+    resource with one (``File(ext=".png")``), which is the extension a
+    function workflow's output keeps (`runner.build_plan`)."""
+    exts: dict[str, str] = {}
+    described: set[str] = set()
+    for attr, pd in (wf_def.ports or {}).items():
+        name = pd.name or attr
+        described.add(name)
+        if pd.ext:
+            exts[name] = pd.ext
+    for names in (wf_def.input_names, wf_def.output_names):
+        for name, port_type in (names or {}).items():
+            if name in described or name in exts:
+                continue
+            ext = getattr(port_type, "ext", "") if isinstance(port_type, Resource) else ""
+            if ext:
+                exts[name] = ext
+    return exts
+
+
 def workflow(
     fn_or_cls: Any = None,
     *,
@@ -1750,6 +1777,43 @@ def workflow(
     return decorator
 
 
+def _graph_element(value: Any, depth: int = 0) -> str | None:
+    """What of a workflow's graph ``value`` is, or holds in a list, a tuple,
+    a set or a dict: a node, a sub-workflow's instance, a port, a control
+    construct or its port; ``None`` when it is none of them."""
+    from wfpy.graph import ControlPortInstance, _IfContext, _IfScope, _LoopContext
+
+    # By its definition: its name is given when the parent's builder returns.
+    def defined_as(node: Any) -> str:
+        wf = getattr(node, "_wfpy_workflow", None)
+        return str(getattr(wf, "name", "") or type(node).__name__)
+
+    if isinstance(value, PortInstance):
+        return f"the port {value.port_name} of a node of {defined_as(value.actor_instance)}"
+    if isinstance(value, ControlPortInstance):
+        return f"the port {value.port_name!r} of a control construct"
+    if isinstance(value, (_IfContext, _IfScope, _LoopContext)):
+        return "a control construct (if_, loop)"
+    if not isinstance(value, type) and not inspect.isroutine(value):
+        if getattr(value, "_wfpy_meta", None) is not None:
+            return f"a node of {defined_as(value)}"
+        if getattr(value, "_wfpy_workflow", None) is not None and hasattr(
+            value, "_wfpy_instance_name"
+        ):
+            return f"an instance of the workflow {defined_as(value)}"
+    if depth < 8 and isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            found = _graph_element(item, depth + 1)
+            if found is not None:
+                return f"a {type(value).__name__} holding {found}"
+    if depth < 8 and isinstance(value, dict):
+        for item in (*value.keys(), *value.values()):
+            found = _graph_element(item, depth + 1)
+            if found is not None:
+                return f"a dict holding {found}"
+    return None
+
+
 def _nested_workflow_arguments(
     wf_def: WorkflowDef, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
@@ -1759,6 +1823,18 @@ def _nested_workflow_arguments(
     Refused here, when the parent's graph is built, in the words a task's
     parameters are refused in: a call its body would refuse otherwise fails
     later, inside wfpy, or not at all (an argument dropped on the way)."""
+    each = [(f"argument {i + 1}", a) for i, a in enumerate(args)]
+    each += [(f"argument {k!r}", v) for k, v in kwargs.items()]
+    for where, value in each:
+        crossing = _graph_element(value)
+        if crossing is not None:
+            raise TypeError(
+                f"{wf_def.name}(): {where} is {crossing} of the parent's graph. A sub-workflow's "
+                "graph is its own: a node, a port or a control construct of the parent cannot "
+                f"be used inside it. Give {wf_def.name} an input port "
+                "(@workflow(inputs={...})) and connect the parent's port to it: "
+                f"c = {wf_def.name}(); connect(node.Out, c.In)."
+            )
     fn = wf_def.builder_fn
     try:
         signature = inspect.signature(fn) if fn is not None else None
@@ -1785,10 +1861,10 @@ def _nested_workflow_arguments(
             p for p in params.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
         ]
         if inspect.Parameter.VAR_POSITIONAL not in kinds and len(args) > len(positional):
-            raise TypeError(
-                f"{wf_def.name}() takes {len(positional)} positional parameter(s) "
-                f"but {len(args)} were given"
-            ) from None
+            takes = f"{len(positional)} positional parameter"
+            takes += "" if len(positional) == 1 else "s"
+            given_count = f"{len(args)} " + ("was" if len(args) == 1 else "were")
+            raise TypeError(f"{wf_def.name}() takes {takes} but {given_count} given") from None
         given = {p.name for p in positional[: len(args)]}
         twice = sorted(given & set(kwargs))
         if twice:
@@ -1851,6 +1927,15 @@ def _process_workflow_function(
             )
 
         if graph is not None and nested:
+            if instance_path is not None and (args or kwargs):
+                # An instance answers from its past run, which never runs its
+                # body again: an argument would be dropped without a word.
+                given = [*(repr(a) for a in args), *(f"{k}={v!r}" for k, v in kwargs.items())]
+                raise TypeError(
+                    f"{wf_def.name}(instance=...): an instance answers from its past run "
+                    f"and takes no arguments, but the call gives {', '.join(given)}. "
+                    f"Remove them, or leave out instance= to run {wf_def.name} with them."
+                )
             # The child's body runs later, when the plan is built
             # (`runner.build_plan`): what the caller wrote is kept on the
             # instance for it, and checked now, as a task's are.
