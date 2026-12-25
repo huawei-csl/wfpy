@@ -10,7 +10,8 @@ defaults. The set a run sees is, in order of precedence:
    (``~/.config/wfpy/connectors.toml``), adding connectors or overriding the
    discovered ones;
 3. the WORKSPACE's file, ``.wfpy/connectors.toml`` at the project root (the
-   directory with a ``pyproject.toml`` or ``.git`` above the workflow file),
+   directory with a ``pyproject.toml``, a ``.git`` or a ``.wfpy`` folder
+   above the workflow file),
    overriding both, so a workflow checked into a repository names a
    connector without carrying a path.
 
@@ -140,14 +141,19 @@ def user_file() -> Path:
 
 def workspace_root(start: str | Path | None) -> Path | None:
     """The project root above ``start``: the first directory up with a
-    ``pyproject.toml`` or a ``.git``, else None."""
+    ``pyproject.toml``, a ``.git`` or a ``.wfpy`` folder (the folder that
+    holds ``.wfpy`` is a project root by itself), else None."""
     if not start:
         return None
     current = Path(start).resolve()
     if current.is_file():
         current = current.parent
     for candidate in (current, *current.parents):
-        if (candidate / "pyproject.toml").is_file() or (candidate / ".git").exists():
+        if (
+            (candidate / "pyproject.toml").is_file()
+            or (candidate / ".git").exists()
+            or (candidate / ".wfpy").is_dir()
+        ):
             return candidate
     return None
 

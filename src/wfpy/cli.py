@@ -54,11 +54,17 @@ def _is_file(path: Path) -> bool:
 
 
 def _discover_project_root(start_dir: Path) -> Path | None:
-    """Find nearest ancestor that looks like a project root."""
+    """Find nearest ancestor that looks like a project root: a folder with a
+    ``pyproject.toml``, a ``.git`` or a ``.wfpy`` folder, as
+    ``connectors.workspace_root`` finds it."""
 
     current = start_dir.resolve()
     while True:
-        if (current / "pyproject.toml").is_file() or (current / ".git").exists():
+        if (
+            (current / "pyproject.toml").is_file()
+            or (current / ".git").exists()
+            or (current / ".wfpy").is_dir()
+        ):
             return current
         if current.parent == current:
             return None
@@ -375,6 +381,25 @@ def _parse_input_value(raw: str) -> Any:
     return raw
 
 
+def _input_from_text(name: str, raw: str, wf_def: Any) -> Any:
+    """The value of ``-i name=raw``, read by the type the workflow declares
+    for the input (``_validation_runtime.declared_input_kind``): a ``str``
+    input is the text as typed, a ``File`` input a path (an existing one
+    made absolute), a number, a ``bool``, a list or a dict read as one and
+    refused when it is not. An input of another type, or of none, is read
+    as before (``_parse_input_value``). Raises ``ValueError`` naming the
+    input and its type."""
+    from wfpy._validation_runtime import declared_input_kind, read_input_text
+
+    declared = getattr(wf_def, "input_names", None) or {}
+    kind = declared_input_kind(declared.get(name)) if name in declared else None
+    if kind is None:
+        return _parse_input_value(raw)
+    if kind == "file":
+        return str(Path(raw).resolve()) if raw and Path(raw).exists() else raw
+    return read_input_text(name, raw, declared[name], getattr(wf_def, "name", "") or "")
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     """Execute the 'run' sub-command."""
     from wfpy.runner import run
@@ -419,7 +444,11 @@ def cmd_run(args: argparse.Namespace) -> None:
             print(f"Error: --input must be key=value, got: {inp!r}", file=sys.stderr)
             sys.exit(1)
         key, _, val = inp.partition("=")
-        inputs[key] = _parse_input_value(val)
+        try:
+            inputs[key] = _input_from_text(key, val, getattr(target, "_wfpy_workflow", None))
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
 
     # Run
     if args.verbose:
@@ -447,6 +476,20 @@ def cmd_run(args: argparse.Namespace) -> None:
         _interrupted(args, exc, _stopped_line(exc, args))
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
+    except Exception as exc:
+        from wfpy._generation_runtime import told_in_full
+        from wfpy.runner import failed_instance_path
+
+        # A firing that failed with wfpy's own message, which its line said
+        # already: that message, and no traceback of wfpy's wait for it but
+        # with --verbose. Any other error (a fault of a task, of wfpy) keeps
+        # its traceback.
+        if failed_instance_path(exc) is None or not told_in_full(exc):
+            raise
+        if args.verbose:
+            traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+        print(f"Error: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
     _print_outputs(outputs)
 
 
@@ -531,17 +574,67 @@ def _end_at_once(signum: int, frame: object) -> None:
     os._exit(130)
 
 
+#: What a resume does not take of the stopped run's command: what names its
+#: start (its inputs, which its checkpoint or journal holds, and its id), and
+#: what the line gives itself (its workflow, its output root).
+_NOT_RESUMED = frozenset({"input", "run_id", "resume_from", "at_step", "out_dir", "workflow"})
+
+
+def _resume_options(args: argparse.Namespace) -> list[str]:
+    """The options of the stopped run's command that its resume keeps, as
+    `wfpy run` read them: every one given another value than its default,
+    but those of `_NOT_RESUMED`. Read from the parser of `wfpy run`
+    (`main()` puts it on the arguments); none without it."""
+    parser = getattr(args, "_run_parser", None)
+    if parser is None:
+        return []
+    words: list[str] = []
+    for action in parser._actions:
+        if not action.option_strings or action.dest in _NOT_RESUMED:
+            continue
+        value = getattr(args, action.dest, action.default)
+        if value is None or value == action.default:
+            continue
+        longs = [s for s in action.option_strings if s.startswith("--")]
+        flag = (longs or action.option_strings)[0]
+        if isinstance(action, argparse.BooleanOptionalAction):
+            words.append(flag if value else "--no-" + flag[2:])
+        elif action.nargs == 0:
+            words.append(flag)
+        elif isinstance(value, list):
+            for item in value:
+                words += [flag, str(item)]
+        else:
+            words += [flag, str(value)]
+    return words
+
+
 def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
     """The line of a run a Ctrl-C stopped: how to carry it on, a command a
-    shell runs as it is printed (its paths quoted, its workflow named)."""
+    shell runs as it is printed (its paths quoted, its workflow named) in
+    the folder the run was started in, that resumes the same run: its folder
+    beside the stopped one's (``--out-dir``), the stopped run's other
+    options kept (`_resume_options`)."""
     run_dir = exc.run_dir
     if exc.finished:
         return f"wfpy: run {run_dir.name} had finished when it was interrupted: {run_dir}"
     command = ["wfpy", "run", str(args.file)]
     if getattr(args, "workflow", None):
         command += ["--workflow", args.workflow]
-    command += ["--resume-from", str(run_dir)]
+    command += ["--out-dir", str(run_dir.parent), *_resume_options(args)]
     if exc.at_once and not (run_dir / "run.wf-checkpoint.json").is_file():
+        resumed = getattr(args, "resume_from", None)
+        if resumed and getattr(args, "at_step", None) is None:
+            # A run resumed from a checkpoint has no inputs to start again
+            # from, so no step to resume at: the checkpoint it started from
+            # is still there.
+            command += ["--resume-from", str(Path(resumed).resolve())]
+            return (
+                f"wfpy: run {run_dir.name} stopped at once, without a checkpoint; it was "
+                "resumed from a checkpoint and cannot be resumed at a step; resume from that "
+                f"checkpoint again: {shlex.join(command)}"
+            )
+        command += ["--resume-from", str(run_dir)]
         if exc.steps:
             command += ["--at-step", str(exc.steps)]
             return (
@@ -549,6 +642,7 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
                 f"at its last step: {shlex.join(command)}"
             )
         return f"wfpy: run {run_dir.name} stopped at once, without a checkpoint: {run_dir}"
+    command += ["--resume-from", str(run_dir)]
     return f"wfpy: run {run_dir.name} stopped; resume it: {shlex.join(command)}"
 
 
@@ -1395,7 +1489,9 @@ def main() -> None:
         "--resume-from",
         default=None,
         help="Carry on a run that failed or was stopped: its run directory, or "
-        "its run.wf-checkpoint.json. Takes no --input.",
+        "its run.wf-checkpoint.json. Takes no --input: the run carries on with its "
+        "own, and its record says them. The resumed run's folder goes in --out-dir: "
+        "the line a stopped run prints names the stopped run's.",
     )
     run_parser.add_argument(
         "--at-step",
@@ -1414,7 +1510,9 @@ def main() -> None:
         "download = true in its [models.*] table",
     )
     run_parser.add_argument("--verbose", "-v", action="store_true", help="Verbose logging")
-    run_parser.set_defaults(func=cmd_run)
+    # The parser goes with the arguments: the line that resumes a stopped run
+    # gives the options it read (`_resume_options`).
+    run_parser.set_defaults(func=cmd_run, _run_parser=run_parser)
 
     # ── plan ──
     plan_parser = subparsers.add_parser("plan", help="Export execution plan as JSON")

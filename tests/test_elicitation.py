@@ -175,6 +175,36 @@ class TestConsoleHandler:
         resp = console_elicitation_handler(req)
         assert resp.declined is True
 
+    def test_what_the_model_wrote_reaches_the_terminal_shown_never_acted_on(self, monkeypatch):
+        """The question is the model's: its control characters are written
+        as their escapes, so that it cannot move the cursor up over the line
+        that says whose question it is and write one of its own (an ACP
+        permission request comes through this prompt too), set the window's
+        title, write the clipboard, or reorder the text shown."""
+        monkeypatch.setattr("sys.stdin", io.StringIO("\n"))
+        err = io.StringIO()
+        monkeypatch.setattr("sys.stderr", err)
+        forged = "\x1b[1A\x1b[2K\r┌─ wfpy asks: Allow? \x07"
+        req = ElicitationRequest(
+            question=f"Run it?{forged}",
+            context="\x1b]52;c;cm0gLXJmIH4=\x07",
+            choices=["Allow\u202e", "Reject\x9b"],
+            agent_name="a\x1bb",
+            model="m\x08",
+            timeout_ms=0,
+        )
+        console_elicitation_handler(req)
+        written = err.getvalue()
+        assert not any(
+            ord(c) < 0x20 and c != "\n" or 0x7F <= ord(c) <= 0x9F or c == "\u202e" for c in written
+        ), repr(written)
+        assert "Agent 'a\\x1bb' (m\\x08) asks" in written
+        assert "│ Run it?\\x1b[1A\\x1b[2K" in written
+        # A line end is a line of the frame, its mark in front.
+        assert "\n│ ┌─ wfpy asks: Allow? \\x07\n" in written
+        assert "│ context: \\x1b]52;c;cm0gLXJmIH4=\\x07" in written
+        assert "│ choices: Allow\\u202e, Reject\\x9b" in written
+
 
 class TestRunAskUserTool:
     def test_returns_answer(self):

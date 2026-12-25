@@ -1285,3 +1285,104 @@ def test_a_reload_alone_past_its_weights_is_refused_by_its_weights(tmp_path: Pat
         "1,000, with no weights of another model on the device."
     ) in str(err.value)
     assert "largest generation" not in str(err.value)
+
+
+_REFUSED_FLOW = """
+from wfpy import File, Port, action, agent, connect, task, workflow
+
+
+@agent(prompt="{in.Subject}", transport="local", model="a")
+class A:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+
+@agent(prompt="{in.Subject}", transport="local", model="b")
+class B:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+
+@workflow(inputs={"Subject": str}, outputs={"A": File, "B": File})
+def refused():
+    a, b = A(), B()
+    connect("Subject", a.Subject)
+    connect("Subject", b.Subject)
+    connect(a.Image, "A")
+    connect(b.Image, "B")
+
+
+@task
+class Raises:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, text: str) -> str:
+        raise ValueError("a fault of the task's own code")
+
+
+@workflow(inputs={"Subject": str}, outputs={"Out": str})
+def raises():
+    r = Raises()
+    connect("Subject", r.In)
+    connect(r.Out, "Out")
+"""
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_wfpy_run_ends_a_refused_load_with_its_message_and_no_traceback(
+    tmp_path: Path, verbose: bool
+) -> None:
+    """A load the host refuses (residency = "run", memory_mb too small for
+    the two models) fails its firing with wfpy's own message: `wfpy run`
+    says it and exits 1, its traceback only with --verbose. A task that
+    raises keeps its traceback: the fault is in its code."""
+    import os
+    import subprocess
+
+    source = Path(_project(tmp_path, _tables(1000, "run")))
+    source.write_text(_REFUSED_FLOW)
+
+    def wfpy(workflow: str, *more: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from wfpy.cli import main; main()",
+                "run",
+                str(source),
+                "-w",
+                workflow,
+                "-i",
+                "Subject=a fox",
+                "--out-dir",
+                str(tmp_path / "out"),
+                *more,
+            ],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            env={**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config")},
+            timeout=120,
+        )
+
+    done = wfpy("refused", *(["--verbose"] if verbose else []))
+    assert done.returncode == 1, done.stderr
+    (failed,) = [line for line in done.stdout.splitlines() if " FAILED on fire " in line]
+    message = failed.split(" API request(s): ", 1)[1]
+    assert 'Kept for the run (residency = "run", which no load releases)' in message
+    said = [line for line in done.stderr.splitlines() if not line.startswith("wfpy.")]
+    if verbose:
+        assert "Traceback (most recent call last):" in done.stderr
+        assert said[-1] == f"Error: {message}"
+    else:
+        assert said == [f"Error: {message}"], done.stderr
+
+    bug = wfpy("raises")
+    assert bug.returncode == 1
+    assert "Traceback (most recent call last):" in bug.stderr
+    assert bug.stderr.rstrip().endswith("ValueError: a fault of the task's own code")

@@ -25,12 +25,13 @@ watcher says, in one line, which firings the run waits for.
 
 The second request stops it at once (``hard_stop``): the run's generations
 are cancelled, and the record and the trace are written as they stand (no
-checkpoint: the plan is not between two firings). Under ``wfpy run``, where
-the process is the run (``the_process_is_the_run``), the model hosts are
-killed through their own path (which removes a download's partial files)
-and, side by side with them, every other process wfpy started that is still
-its descendant gets a SIGTERM, then a SIGKILL; the command then ends by
-SIGINT. A library caller gets ``RunStopped`` at once, naming the firings
+checkpoint: the plan is not between two firings), waited for
+``RECORD_WRITE_S`` at most, side by side with what follows. Under ``wfpy
+run``, where the process is the run (``the_process_is_the_run``), the model
+hosts are killed through their own path (which removes a download's partial
+files) and, side by side with them, every other process wfpy started that is
+still its descendant gets a SIGTERM, then a SIGKILL; the command then ends
+by SIGINT. A library caller gets ``RunStopped`` at once, naming the firings
 left to their threads: no process is signalled, the hosts are left to the
 registry's rules (they end with the last run of the process), and another
 run of the process keeps its hosts and its generations.
@@ -66,6 +67,9 @@ TERM_WAIT_S = 0.5
 #: How long a stop at once waits for a record the run's own thread is
 #: writing already.
 RECORD_WAIT_S = 0.8
+#: How long a stop at once waits for the record and the trace it writes
+#: itself, beside the end of the processes, before it goes on without them.
+RECORD_WRITE_S = 1.0
 
 #: Set by ``wfpy run`` around its ``run()`` (``the_process_is_the_run``):
 #: the process is the run, and a stop at once may end what it started. A
@@ -441,8 +445,9 @@ def _say_waiting(control: RunControl) -> None:
 
 def hard_stop(control: RunControl) -> None:
     """The second Ctrl-C: cancel the run's generations, write the record and
-    the trace as they stand; under ``wfpy run`` (``control.owns_process``),
-    end the model hosts and wfpy's other descendants side by side. Every
+    the trace as they stand (on a thread of their own, ``RECORD_WRITE_S`` at
+    most); under ``wfpy run`` (``control.owns_process``), side by side with
+    that write, end the model hosts and wfpy's other descendants. Every
     step bounded; a step that fails does not stop the next."""
     control.left_running = [
         f"{path} ({describe(actor)})" for path, actor in control.stop.firings.copy().values()
@@ -458,18 +463,57 @@ def hard_stop(control: RunControl) -> None:
             control.generations.interrupt()
         except Exception:  # noqa: BLE001
             pass
-    if control.write_stopped is not None:
-        try:
-            control.steps = control.write_stopped(claimed)
-        except Exception as exc:  # noqa: BLE001 - the processes still end
-            print(f"wfpy: the run's record was not written: {exc}", file=sys.stderr)
+    # The record and the trace are written on a thread of their own, side by
+    # side with the end of the processes, and waited for RECORD_WRITE_S at
+    # most: a disk that does not keep up neither keeps the processes running
+    # nor holds the stop past its bound.
+    written: list[int] = []
+    writer = _start_writing(control, claimed, written)
+    deadline = time.monotonic() + RECORD_WRITE_S
     if control.owns_process:
         end_the_processes()
+    if writer is not None:
+        writer.join(max(0.0, deadline - time.monotonic()))
+        if written:
+            control.steps = written[0]
+        elif writer.is_alive():
+            print(
+                f"wfpy: the run's record and trace were not written within {RECORD_WRITE_S} s "
+                "(RECORD_WRITE_S of a stop at once): the disk did not keep up, and the run "
+                "cannot be resumed at a step",
+                file=sys.stderr,
+                flush=True,
+            )
     if control.clean_live is not None:
         try:
             control.clean_live()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _start_writing(
+    control: RunControl, claimed: bool, written: list[int]
+) -> threading.Thread | None:
+    """``control.write_stopped(claimed)`` on a thread of its own, its count
+    of steps appended to ``written`` when it returns; written here, at once,
+    when no thread can be started. None when there is nothing to write."""
+    write = control.write_stopped
+    if write is None:
+        return None
+
+    def _write() -> None:
+        try:
+            written.append(write(claimed))
+        except Exception as exc:  # noqa: BLE001 - the processes still end
+            print(f"wfpy: the run's record was not written: {exc}", file=sys.stderr)
+
+    writer = threading.Thread(target=_write, name="wfpy-stop-record", daemon=True)
+    try:
+        writer.start()
+    except RuntimeError:  # "can't start new thread": the write, unbounded
+        _write()
+        return None
+    return writer
 
 
 def end_the_processes() -> None:

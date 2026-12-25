@@ -81,6 +81,18 @@ class Ports:
   editor or a viewer command is that filename, so a correct run with no suffix opens as
   plain text. On an `@agent`, `ext` names the file wfpy writes and reaches the prompt as
   `Port (format: json)`.
+- **The rest of a copy's name is wfpy's, `<node>__<port>__<firing>`**, for a file the task
+  found outside the run as for one it made: `inputs/photos/teapot.png` sent on `Images` by
+  the node `folder` reaches the next node as `work/folder__Images__0.png`. A node that needs
+  the file's own name gets it on a port of its own. A file already in the run's work folder
+  is not copied: it reaches the next node as it is, its name kept.
+- **A task that makes a file writes it in its run's folder**, which wfpy names in the
+  environment variable `WF_RUN_OUT_DIR` while the run lasts, under `wfpy run`, `run()` and a
+  resume alike (a resume is a run of its own, with a folder of its own). The current folder
+  is the one the command was typed in, not the run's. Write under
+  `$WF_RUN_OUT_DIR/work/<a folder of the task's>` to have the file handed on by its own
+  name (the work folder is elsewhere only with `--work-dir`). The variable is the process's:
+  of two runs at once in one process, it names the one started last.
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of
   the token. An input port does **not** fan in; see `wfpy-graph-composition`.
 - One firing emits exactly **one** token per output port. The count in `produces` does not

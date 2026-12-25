@@ -609,3 +609,54 @@ def test_the_cli_resumes_a_failed_run(tmp_path: Path) -> None:
     assert record["resumedFrom"] == "first"
     assert record["outputs"]["Out"] == [2, 4, 6]
     assert (tmp_path / "fired.log").read_text().count("count") == 3
+
+
+def test_a_resumed_run_records_the_inputs_the_run_had(tmp_path: Path) -> None:
+    """A run resumed from its checkpoint is given no inputs (the checkpoint
+    holds them, consumed or queued), and its record says those the stopped
+    run had, not none; so does the record of a run resumed from that one."""
+    broken = {"on": True}
+
+    @task
+    class Twice:
+        class Ports:
+            In = Port[int](direction="in")
+            Out = Port[int](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, x: int) -> int:
+            if broken["on"]:
+                raise ValueError("broken")
+            return x * 2
+
+    @task
+    class Seen:
+        class Ports:
+            In = Port[str](direction="in")
+
+        @action(consumes={"In": 1}, produces={})
+        def go(self, label: str) -> None:
+            return None
+
+    @workflow(inputs={"N": int, "Label": str}, outputs={"Out": int})
+    def flow() -> None:
+        t, u = Twice(), Seen()
+        connect("N", t.In)
+        connect("Label", u.In)
+        connect(t.Out, "Out")
+
+    out = tmp_path / "out"
+    for run_id, resume_from in (("first", None), ("second", out / "first")):
+        with pytest.raises(ValueError, match="broken"):
+            run(
+                flow,
+                None if resume_from else {"N": 21, "Label": "x"},
+                out_dir=out,
+                run_id=run_id,
+                resume_from=str(resume_from) if resume_from else None,
+            )
+    broken["on"] = False
+    assert run(flow, out_dir=out, run_id="third", resume_from=str(out / "second"))["Out"] == [42]
+    for run_id in ("first", "second", "third"):
+        record = json.loads((out / run_id / "run.wf-run.json").read_text())
+        assert record["inputs"] == {"N": 21, "Label": "x"}, run_id

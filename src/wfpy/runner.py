@@ -3257,6 +3257,9 @@ def run(
         raise TypeError(
             f"{target!r} is not a @workflow-decorated function or class. Apply @workflow first."
         )
+    # A text value of an input declared a number, a bool, a list or a dict is
+    # read as `wfpy run -i` reads it, or refused, before anything is made.
+    inputs = _val_runtime.read_workflow_inputs(wf_def.name or "", wf_def.input_names, inputs)
 
     started_at = datetime.now(timezone.utc)
 
@@ -3438,6 +3441,7 @@ def run(
     # at a step, replay the firings it had completed by then.
     resumed_from: str | None = None
     resume_extra: dict[str, Any] = {}
+    record_inputs: dict[str, Any] | None = None
     if at_step is not None and not resume_from:
         raise ValueError("run(at_step=...) needs resume_from=: the run whose step it is")
     if resume_from:
@@ -3460,6 +3464,9 @@ def run(
             )
             resumed_from = str(checkpoint.get("runId") or checkpoint_path.parent.name)
             logger.info("Resuming run %s from %s", resumed_from, checkpoint_path)
+            # The record says the inputs the run had: the stopped run's (none
+            # is given again, and none is seeded).
+            record_inputs = _checkpoint_runtime.recorded_inputs(checkpoint_path)
 
     if plan.journal is not None:
         plan.journal.header(
@@ -3495,7 +3502,8 @@ def run(
         _run_finalization._persist_run_record(
             plan, rid, wf_def, run_out_dir, base_out_dir,
             started_at, finished_at_value, outputs_payload,
-            inputs=inputs, has_external=has_external, wdir=wdir, error=error,
+            inputs=inputs if record_inputs is None else record_inputs,
+            has_external=has_external, wdir=wdir, error=error,
             resumed_from=resumed_from,
             extra={
                 **resume_extra,

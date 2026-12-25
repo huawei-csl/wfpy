@@ -217,9 +217,10 @@ def _repository_root(start: Path) -> Path | None:
     workflow's directory is in, not which one the environment names.
 
     `cli._discover_project_root` answers another question: it also stops at
-    a `pyproject.toml`. The project folders bounded here (`_project`) are
-    wfpy's own and those of Codex and OpenCode, which stop at the git
-    repository.
+    a `pyproject.toml` or a `.wfpy` (outside a repository, a `.wfpy` bounds
+    the project here too: `_project_top_outside_a_repository`). The project
+    folders bounded here (`_project`) are wfpy's own and those of Codex and
+    OpenCode, which stop at the git repository.
     """
 
     env = {key: value for key, value in os.environ.items() if key not in GIT_REPOSITORY_VARIABLES}
@@ -284,11 +285,18 @@ class Project(NamedTuple):
 def _project_top_outside_a_repository(workflow_dir: Path, cwd_root: Path) -> Path:
     """The top of a project that is no git repository: the run's working
     directory `cwd_root` when the workflow's directory is in it, else the
-    workflow's directory. Both are resolved."""
+    workflow's directory; and at least the folder that holds the project's
+    `.wfpy`, a project root by itself (`connectors.workspace_root`). Both
+    are resolved."""
 
+    top = workflow_dir
     if cwd_root == workflow_dir or cwd_root in workflow_dir.parents:
-        return cwd_root
-    return workflow_dir
+        top = cwd_root
+    for folder in (workflow_dir, *workflow_dir.parents):
+        if (folder / ".wfpy").is_dir():
+            # The higher of the two: both hold the workflow's directory.
+            return folder if folder in top.parents else top
+    return top
 
 
 def _project(workflow_dir: Path, cwd_root: Path) -> Project:
@@ -299,7 +307,9 @@ def _project(workflow_dir: Path, cwd_root: Path) -> Project:
     repository git accepts, it is the run's working directory, when the
     workflow's directory is in it: the user started the run there, and its
     own folders are searched anyway. Otherwise it is the workflow's
-    directory alone. Every project folder found by walking up, wfpy's own
+    directory alone. Either way it reaches up to the folder that holds the
+    project's `.wfpy`, when there is one. Every project folder found by
+    walking up, wfpy's own
     (`.wf/skills`, `.claude/skills`, `.claude/agents`) and the other tools'
     (`OTHER_TOOL_PROJECT_SKILL_DIRS`), is searched from where the walk
     starts up to the project's top, included, and never above it

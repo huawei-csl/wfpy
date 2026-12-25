@@ -82,6 +82,95 @@ def normalize_validation_mode(options: dict[str, Any] | None = None) -> Validati
     raise ValueError(f"Invalid validation mode '{raw}'. Expected: off, warn, enforce.")
 
 
+# ── A workflow input given as text ────────────────────────────────────────
+
+#: The words a ``bool`` input is given as, in any case.
+_BOOL_WORDS = {
+    "true": True, "yes": True, "on": True, "1": True,
+    "false": False, "no": False, "off": False, "0": False,
+}
+#: What the text of an input of each kind has to be.
+_EXPECTED = {
+    "int": "an integer",
+    "float": "a number",
+    "bool": "true or false (yes or no, on or off, 1 or 0)",
+    "list": "a JSON list",
+    "dict": "a JSON object",
+}
+
+
+def declared_input_kind(declared: Any) -> str | None:
+    """How the text of a workflow input is read, by the type its workflow
+    declares for it (``inputs=`` or its ``Ports``): ``str`` (as typed),
+    ``file`` (a path: ``File``, ``Resource``, an instance of one), ``int``,
+    ``float``, ``bool``, ``list`` or ``dict`` (JSON), ``X | None`` as ``X``.
+    None for any other type, or none: such an input is read as before
+    (``cli._parse_input_value``)."""
+    from types import UnionType
+    from typing import Annotated, Union, get_args, get_origin
+
+    from wfpy._agent_validation_runtime import _is_resource_type
+
+    if declared is None:
+        return None
+    if _is_resource_type(declared):
+        return "file"
+    origin = get_origin(declared)
+    if origin is Annotated:
+        return declared_input_kind(get_args(declared)[0])
+    if origin is Union or origin is UnionType:
+        members = [arg for arg in get_args(declared) if arg is not type(None)]
+        return declared_input_kind(members[0]) if len(members) == 1 else None
+    base = origin if origin is not None else declared
+    kinds: dict[Any, str] = {str: "str", bool: "bool", int: "int", float: "float"}
+    kinds.update({list: "list", dict: "dict"})
+    return next((name for kind, name in kinds.items() if base is kind), None)
+
+
+def read_input_text(name: str, text: str, declared: Any, workflow: str = "") -> Any:
+    """The value of workflow input ``name`` given as ``text``, read by the
+    type declared for it: a number for ``int`` and ``float``, ``True`` or
+    ``False`` for ``bool``, JSON for ``list`` and ``dict``; the text itself
+    for any other kind. A text that is not one of its type is refused, with
+    a message naming the input and the type."""
+    kind = declared_input_kind(declared)
+    if kind not in _EXPECTED:
+        return text
+    try:
+        if kind == "int":
+            return int(text)
+        if kind == "float":
+            return float(text)
+        if kind == "bool":
+            return _BOOL_WORDS[text.strip().lower()]
+        value = json.loads(text)
+        if isinstance(value, list if kind == "list" else dict):
+            return value
+    except (ValueError, KeyError):
+        pass
+    said = getattr(declared, "__name__", None) if isinstance(declared, type) else None
+    of = f" of workflow {workflow!r}" if workflow else ""
+    raise ValueError(
+        f"input {name!r}{of} is declared {said or declared}: {text!r} is not {_EXPECTED[kind]}"
+    )
+
+
+def read_workflow_inputs(
+    workflow: str, declared: dict[str, Any], inputs: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """The inputs ``run()`` is given, as ``wfpy run -i`` reads its text: a
+    ``str`` value of an input declared ``int``, ``float``, ``bool``, ``list``
+    or ``dict`` is read as one (``read_input_text``), or refused; every other
+    value is the caller's, as given."""
+    if not inputs:
+        return inputs
+    read = dict(inputs)
+    for name, value in inputs.items():
+        if isinstance(value, str) and name in declared:
+            read[name] = read_input_text(name, value, declared[name], workflow)
+    return read
+
+
 def _find_nearest_file(start_dir: str, filename: str) -> str | None:
     """Walk up from *start_dir* looking for *filename*."""
 

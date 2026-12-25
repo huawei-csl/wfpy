@@ -9,7 +9,10 @@ skill is wrong now: change the skill in the commit that changes the behaviour.
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -329,6 +332,165 @@ class TestPorts:
 
         run(top, {"Kernel": "k"}, out_dir=tmp_path / "out")
         assert seen["name"] == name
+
+    def test_a_file_from_outside_the_run_is_copied_under_wfpy_s_name_one_in_work_is_not(
+        self, tmp_path
+    ):
+        """A picture of the project's `inputs/` sent on a port reaches the
+        next node as wfpy's copy, its suffix kept and its name wfpy's; one the
+        task wrote in the run's work folder reaches it as it is."""
+        photos = tmp_path / "inputs" / "photos"
+        photos.mkdir(parents=True)
+        (photos / "teapot.png").write_bytes(b"a picture")
+        seen: dict[str, str] = {}
+
+        @task
+        class Folder:
+            class Ports:
+                In = Port[str](direction="in")
+                Images = Port[File](direction="out", ext=".png")
+                Made = Port[File](direction="out", ext=".png")
+
+            @action(consumes={"In": 1}, produces={"Images": 1, "Made": 1})
+            def send(self, folder: str) -> dict[str, str]:
+                made = Path(os.environ["WF_RUN_OUT_DIR"]) / "work" / "made"
+                made.mkdir(parents=True, exist_ok=True)
+                shutil.copy(Path(folder) / "teapot.png", made / "teapot.png")
+                sent = Path(folder) / "teapot.png"
+                return {"Images": str(sent), "Made": str(made / "teapot.png")}
+
+        @task
+        class Names:
+            class Ports:
+                A = Port[File](direction="in")
+                B = Port[File](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"A": 1, "B": 1}, produces={"Out": 1})
+            def go(self, a: object, b: object) -> str:
+                seen.update(Images=str(a), Made=str(b))
+                return "seen"
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def wf() -> None:
+            folder, names = Folder(), Names()
+            connect("In", folder.In)
+            connect(folder.Images, names.A)
+            connect(folder.Made, names.B)
+            connect(names.Out, "Out")
+
+        run(wf, {"In": str(photos)}, out_dir=tmp_path / "out", run_id="r")
+        work = tmp_path / "out" / "r" / "work"
+        assert seen["Images"] == str(work / "folder__Images__0.png")
+        assert seen["Made"] == str(work / "made" / "teapot.png")
+
+    def test_a_task_finds_its_runs_folder_in_wf_run_out_dir(self, tmp_path, monkeypatch):
+        """Under `run()`, a resume of it (a run of its own, with its own
+        folder) and `wfpy run`, while the run lasts; not the current folder,
+        and not after the run."""
+        monkeypatch.delenv("WF_RUN_OUT_DIR", raising=False)
+        broken = {"on": True}
+
+        @task
+        class Where:
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, text: str) -> str:
+                if broken["on"]:
+                    raise ValueError("broken")
+                return os.environ["WF_RUN_OUT_DIR"]
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def wf() -> None:
+            where = Where()
+            connect("In", where.In)
+            connect(where.Out, "Out")
+
+        out = tmp_path / "out"
+        with pytest.raises(ValueError, match="broken"):
+            run(wf, {"In": "x"}, out_dir=out, run_id="first")
+        broken["on"] = False
+        resumed = run(wf, out_dir=out, run_id="second", resume_from=str(out / "first"))
+        assert resumed["Out"] == [str(out / "second")]
+        assert run(wf, {"In": "x"}, out_dir=out, run_id="third")["Out"] == [str(out / "third")]
+        assert "WF_RUN_OUT_DIR" not in os.environ
+
+        source = tmp_path / "where.py"
+        source.write_text(
+            "import os\n"
+            "from wfpy import Port, action, connect, task, workflow\n\n\n"
+            "@task\nclass Where:\n    class Ports:\n"
+            '        In = Port[str](direction="in")\n'
+            '        Out = Port[str](direction="out")\n\n'
+            '    @action(consumes={"In": 1}, produces={"Out": 1})\n'
+            "    def go(self, text: str) -> str:\n"
+            '        return "run=" + os.environ["WF_RUN_OUT_DIR"]\n\n\n'
+            '@workflow(inputs={"In": str}, outputs={"Out": str})\n'
+            "def wf() -> None:\n    where = Where()\n"
+            '    connect("In", where.In)\n    connect(where.Out, "Out")\n'
+        )
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from wfpy.cli import main; main()",
+                "run",
+                str(source),
+                "-i",
+                "In=x",
+                "--out-dir",
+                str(out),
+                "--run-id",
+                "cli",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            timeout=120,
+        )
+        assert done.returncode == 0, done.stderr
+        assert f"Out: run={out / 'cli'}" in done.stdout
+
+    def test_of_two_runs_at_once_in_one_process_the_variable_names_the_last(self, tmp_path):
+        import threading
+
+        a_firing, b_seen = threading.Event(), threading.Event()
+        seen: dict[str, str] = {}
+
+        @task
+        class Where:
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, who: str) -> str:
+                if who == "a":
+                    a_firing.set()
+                    b_seen.wait(30)
+                seen[who] = os.environ["WF_RUN_OUT_DIR"]
+                if who == "b":
+                    b_seen.set()
+                return who
+
+        @workflow(inputs={"In": str}, outputs={"Out": str})
+        def wf() -> None:
+            where = Where()
+            connect("In", where.In)
+            connect(where.Out, "Out")
+
+        out = tmp_path / "out"
+        first = threading.Thread(
+            target=run, args=(wf, {"In": "a"}), kwargs={"out_dir": out, "run_id": "a"}
+        )
+        first.start()
+        assert a_firing.wait(30)
+        run(wf, {"In": "b"}, out_dir=out, run_id="b")
+        first.join(30)
+        assert seen == {"a": str(out / "b"), "b": str(out / "b")}
 
     def test_a_file_is_made_from_text_not_from_a_path(self):
         with pytest.raises(AttributeError, match="startswith"):

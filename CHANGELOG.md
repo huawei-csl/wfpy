@@ -899,6 +899,45 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- `wfpy run -i Name=value` reads the value by the type the workflow
+  declares for the input. A `str` input is the text as typed: `-i
+  Prompt=inputs` typed in a folder that has `inputs/` gave the prompt the
+  folder's absolute path, and `-i Prompt=1.5` the float 1.5. A `File` input
+  is a path (an existing one made absolute, as before), never a number; an
+  `int`, a `float`, a `bool`, a `list` or a `dict` is read as one, and a
+  text that is not one is refused before the run starts, with a message
+  naming the input and the type and no traceback. An input of another type,
+  or of none, is read as before. `run(inputs=...)` reads a text value of a
+  number, `bool`, `list` or `dict` input the same way.
+- The line that resumes a stopped run names the run's folder: it gives
+  `--out-dir` the stopped run's, so that the resumed run's folder goes
+  beside it, and keeps the other options the run was given (its inputs and
+  its `--run-id` aside), after a first stop (`--resume-from`) as after a
+  stop at once (`--at-step`). A run resumed from a checkpoint records the
+  inputs the run had (`"inputs"` of `run.wf-run.json`), where it said `{}`;
+  stopped at once, it cannot be resumed at a step, and its line resumes
+  from the checkpoint it started from, where it gave no command.
+- The folder that holds `.wfpy` is a project root by itself: a project with
+  neither a `pyproject.toml` nor a `.git` above it was not found, its
+  `.wfpy/connectors.toml` not read, and a model name its workflow wrote was
+  taken as a hub id, so the run tried to load a model nobody named. The
+  import path of `wfpy run`, the connectors and models, the templates, a
+  workflow instance's project and the skills' search find it alike.
+- A firing that failed with wfpy's own message (a load a host refused, a
+  model not in the cache, a bad option, a host that died or passed a
+  bound, an `http-media` request's failure) ends `wfpy run` with that
+  message on stderr and exit status 1, with no traceback of wfpy's wait
+  for it but with `--verbose`. A task that raises keeps its traceback.
+- An agent's question at the terminal (`ask_user`, and an ACP permission
+  request) shows the model's control characters as their escapes instead
+  of writing them: a question could move the cursor over the line that
+  says whose it is and write a prompt of its own, set the window's title or
+  write the clipboard.
+- A stop at once writes the run's record and trace beside the end of the
+  processes the run started, and waits for them 1 s at most
+  (`RECORD_WRITE_S`): a slow disk kept those processes running until the
+  write ended, or until wfpy ended without them ended. A record not written
+  in time is said, and the run is then not resumed at a step.
 - A Ctrl-C during `wfpy run` no longer leaves a run that never ends, a
   `RuntimeError: cannot release un-acquired lock` in place of the
   interrupt, or a lock of a queue or of the process held: it was raised
@@ -1244,6 +1283,13 @@ and Claude Code a turn as well.
   last entry's line to the new last one. Each comment stays where it is.
 
 ### Documentation
+- A task's folder for the files it makes: the run's, which wfpy names in
+  `WF_RUN_OUT_DIR` while the run lasts, under `wfpy run`, `run()` and a
+  resume alike (the README and the actor-authoring skill). The skill also
+  says that a copy wfpy makes of a file a task sends keeps the file's
+  suffix and takes a name of wfpy's (`<node>__<port>__<firing>`), even for
+  a file from outside the run, and that a file in the run's work folder is
+  handed on as it is, its name kept.
 - A Codex session is opened in its own CLI with `codex resume <id>` (a
   subcommand, not an option). The README names it with the `claude` and
   `opencode` commands, and the `resume` line of a connectors file that gives

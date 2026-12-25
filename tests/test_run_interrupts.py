@@ -841,7 +841,10 @@ class Spawn:
     @action(consumes={"In": 1}, produces={"Out": 1})
     def go(self, In: int) -> str:
         child = subprocess.Popen(["sleep", os.environ.get("SPAWN_S", "60")])
-        (MARKS / f"child-{In}").write_text(str(child.pid))
+        # Written whole under another name, then renamed: the test reads the
+        # mark as soon as it exists, and a file being written can be empty.
+        (MARKS / f".child-{In}.part").write_text(str(child.pid))
+        os.replace(MARKS / f".child-{In}.part", MARKS / f"child-{In}")
         child.wait()
         return f"{In} waited"
 
@@ -972,6 +975,45 @@ def media():
     connect(s.Out, t.In)
     connect(t.Out, m.In)
     connect(m.Out, "Out")
+
+
+@task
+class Repeat:
+    """As many numbers as its input says."""
+
+    _left: int = 0
+    _n: int = 0
+
+    class Ports:
+        Times = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"Times": 1}, produces={})
+    def take(self, Times: int) -> None:
+        self._left = Times
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._left > 0)
+    def emit(self) -> int:
+        self._left -= 1
+        self._n += 1
+        return self._n
+
+
+@workflow(inputs={"Times": int}, outputs={"Out": str})
+def times():
+    r, w = Repeat(), Slow()
+    connect("Times", r.Times)
+    connect(r.Out, w.In)
+    connect(w.Out, "Out")
+
+
+@workflow(inputs={"Times": int}, outputs={"Out": str})
+def spawned():
+    r, p = Repeat(), Spawn()
+    connect("Times", r.Times)
+    connect(r.Out, p.In)
+    connect(p.Out, "Out")
 '''
 
 
@@ -1180,6 +1222,89 @@ def test_a_second_ctrl_c_ends_the_process_and_what_it_started(tmp_path: Path, ho
     )
     _, whole_out, _, _ = _ended(whole, 60)
     assert _outputs(stdout) == _outputs(whole_out) != ""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("stops", ["once", "at-once"])
+def test_the_resume_line_keeps_the_runs_folder_and_options_and_its_record_the_inputs(
+    tmp_path: Path, stops: str
+) -> None:
+    """The line a stopped run prints resumes the same run: run as printed in
+    the folder the run was started in, the resumed run's folder is beside
+    the stopped one's (not in that folder's ./wf-out), the options the run
+    was given go with it, its inputs and id do not, and the resumed run's
+    record says the inputs the run had. After one Ctrl-C (a checkpoint) and
+    after two (at a step)."""
+    source = _project(tmp_path)
+    out = tmp_path / "out dir"
+    workflow = "times" if stops == "once" else "spawned"
+    proc = _wfpy(
+        tmp_path, "run", str(source), "--workflow", workflow, "-i", "Times=2",
+        "--out-dir", str(out), "--run-id", "r", "--validate", "warn", "--keep-intermediates",
+    )  # fmt: skip
+    _wait_for(tmp_path / "marks" / ("slow-1" if stops == "once" else "child-1"), proc)
+    _interrupt(proc, "pid")
+    if stops == "at-once":
+        _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+        _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    line = _lines(stderr)[-1]
+    assert ("--at-step" in line) == (stops == "at-once"), line
+    words = shlex.split(line.split(": ", 2)[-1])
+    assert words[words.index("--out-dir") + 1] == str(out), words
+    assert words[words.index("--validate") + 1] == "warn", words
+    assert "--keep-intermediates" in words, words
+    assert not {"-i", "--input", "--run-id"} & set(words), words
+    stopped = _record(out / "r")
+    assert stopped["inputs"] == {"Times": 2}
+
+    env = {**_env(tmp_path), "SLOW_S": "0.05", "SPAWN_S": "0.1"}
+    resumed = _as_printed(tmp_path, line, env=env)
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    assert not (tmp_path / "wf-out").exists()
+    (again,) = [p for p in out.iterdir() if p.is_dir() and p.name != "r"]
+    record = _record(again)
+    assert record["resumedFrom" if stops == "once" else "resumedAtStep"]
+    assert record["inputs"] == stopped["inputs"]
+    assert _outputs(stdout) != ""
+
+
+@pytestmark_posix
+def test_a_resumed_run_stopped_at_once_prints_a_line_that_resumes_it(tmp_path: Path) -> None:
+    """A run resumed from a checkpoint cannot be resumed at a step (its
+    journal has no inputs to start again from): stopped at once, the line it
+    prints resumes from the checkpoint it started from, and runs as printed."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    proc = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "spawned", "-i", "Times=3",
+        "--out-dir", str(out), "--run-id", "r", env={**_env(tmp_path), "SPAWN_S": "1"},
+    )  # fmt: skip
+    _wait_for(tmp_path / "marks" / "child-1", proc)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT, stderr
+    first = _lines(stderr)[-1]
+    assert "--at-step" not in first, first
+
+    resumed = _as_printed(tmp_path, first)
+    _wait_for(tmp_path / "marks" / "child-2", resumed)
+    _interrupt(resumed, "pid")
+    _until(lambda: "Ctrl-C again" in resumed.stderr(), resumed, "the line of the first stop", 30)
+    _interrupt(resumed, "pid")
+    code, _, stderr, _ = _ended(resumed, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    line = _lines(stderr)[-1]
+    words = shlex.split(line.split(": ", 2)[-1])
+    assert "--at-step" not in words and "--resume-from" in words, line
+    assert words[words.index("--resume-from") + 1] == str(out / "r"), line
+
+    again = _as_printed(tmp_path, line, env={**_env(tmp_path), "SPAWN_S": "0.1"})
+    code, stdout, stderr, _ = _ended(again, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) != ""
 
 
 @pytestmark_posix
@@ -1875,6 +2000,50 @@ def test_with_no_table_a_stop_at_once_says_nothing_was_ended(
     assert capsys.readouterr().err == (
         "wfpy: the processes this run started could not be listed: none of them was ended\n"
     )
+
+
+@pytest.mark.parametrize("disk", ["slow", "quick"])
+def test_a_stop_at_once_waits_for_the_record_beside_the_processes_end_and_for_a_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], disk: str
+) -> None:
+    """The record and the trace are written on a thread of their own, side
+    by side with the end of the processes: a disk that does not keep up
+    neither keeps wfpy's processes running nor holds the stop past
+    RECORD_WRITE_S, which its line names; the run is then not resumed at a
+    step. A record written in time gives the count of steps."""
+    release = threading.Event()
+    seen: list[str] = []
+
+    def write(claimed: bool) -> int:
+        seen.append("writing")
+        if disk == "slow":
+            release.wait(10)
+        seen.append("written")
+        return 7
+
+    control = stop_runtime.RunControl(stop_runtime.StopRequest(), tmp_path / "r", None)
+    control.write_stopped = write
+    control.owns_process = True
+    monkeypatch.setattr(stop_runtime, "end_the_processes", lambda: seen.append("ended"))
+    started = time.monotonic()
+    try:
+        stop_runtime.hard_stop(control)
+        took = time.monotonic() - started
+    finally:
+        release.set()
+    err = capsys.readouterr().err
+    if disk == "slow":
+        assert seen[:2] == ["writing", "ended"] or seen[:2] == ["ended", "writing"], seen
+        assert took < stop_runtime.RECORD_WRITE_S + 1.0, took
+        assert control.steps == 0
+        assert err == (
+            f"wfpy: the run's record and trace were not written within "
+            f"{stop_runtime.RECORD_WRITE_S} s (RECORD_WRITE_S of a stop at once): the disk did "
+            "not keep up, and the run cannot be resumed at a step\n"
+        )
+    else:
+        assert sorted(seen) == ["ended", "writing", "written"]
+        assert control.steps == 7 and err == ""
 
 
 # ── The storm ────────────────────────────────────────────────────────────

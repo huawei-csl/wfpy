@@ -2698,8 +2698,8 @@ transport.
   trusted is not run.
 - **No download unless allowed** (see Downloads), and a workspace's file
   cannot allow one, nor a user's file inside the project: the run's project
-  root (the first folder up with a `pyproject.toml` or a `.git`), whether or
-  not it has a `.wfpy` folder, links resolved. Two cases are left. A user
+  root (the first folder up with a `pyproject.toml`, a `.git` or a `.wfpy`
+  folder), links resolved. Two cases are left. A user
   whose home folder is itself the project root of the run (a container, a
   CI job) is refused, since `~/.config/wfpy/connectors.toml` is then a file
   of the project, and told the two other ways: `wfpy run

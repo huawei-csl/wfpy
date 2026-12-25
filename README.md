@@ -44,7 +44,33 @@ outputs. A Ctrl-C stops a run once its firings in flight have ended, with a
 checkpoint to resume it from; a second stops it at once. `run()` then raises
 `wfpy.RunStopped`, a `KeyboardInterrupt` that names the run's directory, and
 `wfpy run` prints the command that resumes the run and ends by SIGINT, as
-Python itself does after a Ctrl-C.
+Python itself does after a Ctrl-C. Run as printed, in the folder the run was
+started in, that command resumes the same run: its folder goes beside the
+stopped run's (`--out-dir`), the other options the run was given go with it,
+and the resumed run's record says the inputs the run had (`--resume-from`
+takes none).
+
+`wfpy run flow.py -i Name=value` gives a workflow input its value, read by
+the type the workflow declares for the input (`@workflow(inputs=...)`, or its
+`Ports`): a `str` input is the text as typed, even when it names a file or
+looks like a number; a `File` input is a path (an existing one made
+absolute); an `int`, a `float`, a `bool` (`true`, `false`, `yes`, `no`, `on`,
+`off`, `1`, `0`), a `list` or a `dict` (JSON) is read as one, and a text that
+is not one is refused with a message naming the input and the type. An input
+of any other type is read as before: a number, JSON, or a path when it names
+a file. `run(workflow, inputs=...)` reads a text value given to a number, a
+`bool`, a `list` or a `dict` input the same way.
+
+A task that makes a file writes it in its run's folder, which wfpy names in
+the environment variable `WF_RUN_OUT_DIR` while the run lasts (under `wfpy
+run`, `run()` and a resume alike; a resume has a folder of its own). A file
+written under its `work` folder is handed to the next node as it is; any other
+is copied there, its suffix kept and its name wfpy's,
+`<node>__<port>__<firing>`.
+
+A project's root, where `.wfpy/connectors.toml` and `.wfpy/templates/` are
+read and which `wfpy run` puts on the import path, is the nearest folder at or
+above the workflow file with a `pyproject.toml`, a `.git` or a `.wfpy` folder.
 
 ## Dependencies
 
@@ -330,9 +356,9 @@ are read by `wfpy` and by the wfpy IDE:
 
 - `~/.config/wfpy/connectors.toml` (or `$XDG_CONFIG_HOME/wfpy/connectors.toml`)
   holds this machine's settings, such as paths and your model choices.
-- `.wfpy/connectors.toml`, at the project root (the directory with
-  `pyproject.toml` or `.git`), is checked in with the project and overrides
-  the user file.
+- `.wfpy/connectors.toml`, at the project root (the nearest directory with
+  `pyproject.toml`, `.git` or the `.wfpy` folder itself), is checked in with
+  the project and overrides the user file.
 
 ```toml
 [connectors.claude]

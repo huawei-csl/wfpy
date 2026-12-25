@@ -1453,6 +1453,10 @@ def _fire(
             message = str(exc)
         where = f"{instance}: model {str(spec.model)!r} on transport='http-media'"
         error_type: type[Exception] = ValueError if isinstance(exc, ValueError) else RuntimeError
+        if isinstance(exc, Failure) or from_client:
+            # wfpy's own message, whole in the run's line
+            # (`gen.told_in_full`).
+            error_type = Failure
         debug_meta.update(requests=counts["requests"], fetches=counts["fetches"])
         error = error_type(f"{where}: {message}")
         if from_client and type(exc).__name__ == "Interrupted":

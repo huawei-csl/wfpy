@@ -23,6 +23,7 @@ prompt at once.
 from __future__ import annotations
 
 import dataclasses
+import re
 import sys
 import threading
 from typing import Any, Callable, cast
@@ -65,23 +66,25 @@ def console_elicitation_handler(req: ElicitationRequest) -> ElicitationResponse:
     """Default TTY handler: print an attributed prompt and read one reply.
 
     The prompt is written to stderr and clearly attributed to the *agent* — the
-    question text is authored by the (untrusted) model, never by wfpy itself.
+    question text is authored by the (untrusted) model, never by wfpy itself,
+    so every text of the request reaches the terminal through `_shown`: a
+    control character in it is shown, never acted on.
     Serialized under :data:`_console_lock`. Honors ``req.timeout_ms`` on POSIX.
     """
 
     with _console_lock:
-        who = f"Agent '{req.agent_name}'" if req.agent_name else "Agent"
+        who = f"Agent '{_shown(req.agent_name)}'" if req.agent_name else "Agent"
         if req.model:
-            who = f"{who} ({req.model})"
+            who = f"{who} ({_shown(req.model)})"
         lines = [
             "",
             f"┌─ {who} asks ─────────────────────────────",
-            *[f"│ {line}" for line in req.question.splitlines() or [""]],
+            *[f"│ {_shown(line)}" for line in req.question.splitlines() or [""]],
         ]
         if req.context:
-            lines += [f"│ context: {line}" for line in req.context.splitlines()]
+            lines += [f"│ context: {_shown(line)}" for line in req.context.splitlines()]
         if req.choices:
-            lines.append(f"│ choices: {', '.join(str(c) for c in req.choices)}")
+            lines.append(f"│ choices: {', '.join(_shown(str(c)) for c in req.choices)}")
         lines.append("└─ your answer (empty to decline):")
         sys.stderr.write("\n".join(lines) + " ")
         sys.stderr.flush()
@@ -93,6 +96,22 @@ def console_elicitation_handler(req: ElicitationRequest) -> ElicitationResponse:
         if not answer:
             return ElicitationResponse(answer=None, declined=True, reason="empty reply")
         return ElicitationResponse(answer=answer)
+
+
+#: The characters a terminal acts on rather than shows, other than a tab:
+#: the C0 and C1 controls and DEL (ESC begins the sequences that move the
+#: cursor, erase a line, set the window's title or write the clipboard), and
+#: the bidirectional controls, which reorder what is shown.
+_ACTED_ON = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _shown(text: str) -> str:
+    """Text of the model's, as the console shows it: each character a
+    terminal would act on written as its escape (``\\x1b``), so that a
+    question cannot move the cursor over the frame that says whose it is,
+    nor write a prompt of wfpy's of its own, nor reach the terminal's other
+    controls."""
+    return _ACTED_ON.sub(lambda m: m.group().encode("unicode_escape").decode("ascii"), text)
 
 
 def _read_line_with_timeout(timeout_ms: int) -> str | None:

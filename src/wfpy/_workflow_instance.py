@@ -115,8 +115,8 @@ def _nearest(start: Path, *markers: str) -> Path | None:
 
 def project_top(start: Path) -> Path | None:
     """The top of *start*'s project: the nearest folder at or above it with
-    a ``.git`` or a ``pyproject.toml``, as `wfpy run` finds it."""
-    return _nearest(start, ".git", "pyproject.toml")
+    a ``.git``, a ``pyproject.toml`` or a ``.wfpy``, as `wfpy run` finds it."""
+    return _nearest(start, ".git", "pyproject.toml", ".wfpy")
 
 
 def checkout_top(start: Path) -> Path | None:
