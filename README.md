@@ -125,10 +125,14 @@ A model loaded again costs its load each time: at the run's end, one line
 per host says how many loads again there were and their time, and what to
 set instead (more room, `residency = "run"` for a model, or firings ordered
 so that each model's come together). With one local model on a host none of
-this is said, and its load is checked as before. The same seed after a
-reload gives the same bytes on the same card, libraries and settings, where
-the card's memory keeps what is written to it (a card with ECC off and a
-fault does not: `tests/manual/check_real_model.py --only seed` shows it).
+this is said, and its load is checked as before. A reload hands the
+library the same seed and request again; whether that gives the same bytes
+is PyTorch's, the pipeline's and the card's, not wfpy's. On one machine
+(Quadro GV100, CUDA 12.6, PyTorch 2.14.1, diffusers 0.43) SDXL and Vega with
+VegaRT gave the same file for one seed in three hosts and in every call of
+one, where the card's memory kept what was written to it; a card with ECC off
+and a fault did not (`tests/manual/check_real_model.py --only seed` shows
+the symptom). The journal keeps each firing's file.
 
 On a Mac (MPS) each model's process says what the Metal driver holds for it,
 and each generation is measured, as on CUDA; each picture gives PyTorch's
@@ -399,7 +403,10 @@ wfpy run flow.py --acp-stuck-timeout-ms 600000 --acp-stuck-retries 6
 `wfpy connectors` prints the effective window and count in its `stuck` column.
 Set their product longer than the longest silent tool call the agent makes;
 the cost of a generous budget is only that a genuinely hung agent takes longer
-to notice.
+to notice. A table of these two keys alone, in your file, for a connector that
+only some projects declare, is that connector's limits where a project
+declares it, and elsewhere no connector: `wfpy connectors` says it in one
+line, and no run fails on it.
 
 An alternative worth preferring where it fits: keep the long-running work out
 of the agent entirely. A compile or a test run in a plain `@task` with

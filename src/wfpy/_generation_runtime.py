@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from wfpy.connectors import HUB_ID
+
 if TYPE_CHECKING:
     from wfpy import connectors
     from wfpy._model_host_client import HostSpec
@@ -117,8 +119,9 @@ OPTIONS: dict[str, OptionRule] = {
 #: weight turns its effect round), and one past 4 is more likely a mistyped
 #: number (40 for 0.4) than meant.
 LORA_WEIGHTS = (-4.0, 4.0)
-#: A hub id as ``options["loras"]`` takes one without a table: ``org/name``.
-_HUB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+#: A hub id as ``model=`` and ``options["loras"]`` take one without a
+#: table: ``org/name``.
+_HUB_ID = HUB_ID
 
 #: The arguments of a pipeline's call that the local transport sets itself,
 #: which ``options["extra"]`` may not set, each with what to use in its
@@ -1118,12 +1121,24 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
             "transport='http-media'"
         )
     if table is None:
+        folder = Path(name).expanduser()
         if name == "fake" or name.startswith("fake:"):
             table = connectors.ModelTable(name=name, engine="fake", model=name)
-        else:
-            folder = Path(name).expanduser()
-            model = str(folder.resolve()) if folder.is_dir() else name
+        elif folder.is_dir():
+            model = str(folder.resolve())
             table = connectors.ModelTable(name=name, engine="diffusers", model=model)
+        elif _HUB_ID.fullmatch(name):
+            table = connectors.ModelTable(name=name, engine="diffusers", model=name)
+        else:
+            # Any other name would be asked of the hub as a repository the
+            # person never wrote as one: a table's name written wrong, or a
+            # table that only grants (``connectors.model_grants``).
+            raise ValueError(
+                f"model {name!r} is no [models.*] table that defines a model (the run's "
+                f"connectors files define {', '.join(sorted(tables)) or 'none'}), not 'fake', "
+                "no folder on this machine, and no hub id (org/name)"
+                + _granted_only("models", name, connectors.model_grants(source))
+            )
     hosts = connectors.load_hosts(source)
     host = hosts.get(table.host)
     if host is None:
@@ -1138,6 +1153,20 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     else:
         residency, where = host.residency, host.residency_where
     return Resolved(model=table, host=_host_spec(host), residency=residency, residency_where=where)
+
+
+def _granted_only(kind: str, name: str, grants: list[connectors.Grant]) -> str:
+    """The clause of a refusal that names the table of ``name`` that only
+    grants or limits (empty where there is none)."""
+    for grant in grants:
+        if grant.name == name:
+            what = "model = or engine =" if kind == "models" else "model ="
+            return (
+                f"; [{kind}.{name}] of {grant.origin} {grant.gives()}, and with no {what} it "
+                f"defines no {kind[:-1]}: it counts only for a {kind[:-1]} of that name that "
+                "a table of the project defines"
+            )
+    return ""
 
 
 def _host_spec(host: connectors.HostTable) -> HostSpec:
@@ -1199,6 +1228,7 @@ def resolve_loras(options: dict[str, Any], source: Any) -> list[tuple[LoraTable,
                     f"options['loras'] names {name!r}, which is no [loras.*] table of the "
                     f"run's connectors files (they declare {known}), no folder or .safetensors "
                     "file on this machine, and no hub id (org/name)"
+                    + _granted_only("loras", name, connectors.lora_grants(source))
                 )
         found.append((table, float(weight)))
     return found
@@ -2211,8 +2241,13 @@ def lora_host(workspace: str, host: str | None = None) -> connectors.HostTable:
 
     hosts = connectors.load_hosts(workspace)
     if host is None:
+        # A server's model (engine = "http") runs on no host of wfpy's.
         named = sorted(
-            {t.host for t in connectors.load_models(workspace).values() if t.engine != "fake"}
+            {
+                t.host
+                for t in connectors.load_models(workspace).values()
+                if t.engine not in ("fake", "http")
+            }
         )
         if len(named) > 1:
             raise ValueError(
@@ -2289,11 +2324,24 @@ def pull_lora(
 
 def model_tables(workspace: str) -> dict[str, Any]:
     """The ``[models.*]``, ``[hosts.*]`` and ``[loras.*]`` tables a run from
-    ``workspace`` sees, each with the file that set it (``wfpy models list``)."""
+    ``workspace`` sees, each with the file that set it (``wfpy models list``),
+    and in ``grants`` the tables that define nothing here: a model's or a
+    LoRA's grants, a host's limits, for one of that name no table defines
+    (``connectors.Grant``)."""
     from wfpy import connectors
 
     models = connectors.load_models(workspace)
-    hosts = connectors.load_hosts(workspace)
+    grants = [
+        *connectors.model_grants(workspace),
+        *connectors.lora_grants(workspace),
+        *connectors.unused_hosts(workspace),
+    ]
+    unused = {grant.name for grant in grants if grant.kind == "hosts"}
+    hosts = {
+        name: table
+        for name, table in connectors.load_hosts(workspace).items()
+        if name not in unused
+    }
     loras = connectors.load_loras(workspace)
     return {
         "models": [
@@ -2337,5 +2385,8 @@ def model_tables(workspace: str) -> dict[str, Any]:
                 "file": t.origin,
             }
             for t in sorted(loras.values(), key=lambda t: t.name)
+        ],
+        "grants": [
+            {"kind": g.kind, "name": g.name, "keys": list(g.keys), "file": g.origin} for g in grants
         ],
     }

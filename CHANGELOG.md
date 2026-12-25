@@ -650,29 +650,67 @@ and Claude Code a turn as well.
     for the process (`torch.mps.driver_allocated_memory`, PyTorch's cache
     in it), and the tensors' (`current_allocated_memory`). A generation is
     measured (PyTorch keeps no peak on `mps`: the driver's figure is read at
-    each step's end and after the call), its figure counted in a load's
-    room under `memory_mb`, and one past `memory_mb` said, as on CUDA. Each
-    picture or video gives PyTorch's cache back after it: the Mac's round 6
-    saw an idle process of Vega hold about 12 GB (`footprint`) against
-    3,141 MB of weights. An empty process is counted by what the driver
-    holds for it, and ended for room as on CUDA. Tested on the stand-ins;
-    the Mac's figures and the time of the next picture are its round 7's.
+    each step's end and at the generation's end), its figure counted in a
+    load's room under `memory_mb`, and one past `memory_mb` said, as on
+    CUDA. Each picture or video gives PyTorch's cache back after it: the
+    Mac's round 6 saw an idle process of Vega hold about 12 GB
+    (`footprint`) against 3,141 MB of weights. An empty process is counted
+    by what the driver holds for it, and ended for room as on CUDA. A Mac's
+    process answers the host's `device` request with no figure, and gives
+    no cache back for it. Tested on the stand-ins, whose MPS allocator now
+    gives its cached blocks back past a low watermark, as PyTorch's
+    describes its own; the Mac's figures and the time of the next picture
+    are its round 7's.
+  - Under `memory_mb`, a model's process gives PyTorch's cache back after
+    every generation, within the budget too: the budget counts an idle
+    model as its weights and its context, and with a process for each model
+    each kept the cache of its last generation. Three models of Vega at
+    1024 by 1024 under `memory_mb = 20000` passed 29 GB of a GV100 (about
+    6 GB of cache each). Without `memory_mb` the cache stays for the next
+    generation, as before.
   - A load's `loadMs`, and its line's time, leave out the download of its
     files, which the download's own line says: a firing on the Mac that
     downloaded for 7.0 s said "loaded tiny in 8.5 s".
-  - The same seed gives the same bytes on the same card, libraries and
-    settings, where the card's memory keeps what is written to it. The
-    differences measured before (two processes of one seed, a model loaded
-    again, the first call after a LoRA's load, two models resident; SDXL
-    gave five files of six through the host) came from this machine's GPU
-    1, which runs with ECC off and has two regions of 64 bytes that read
-    zero: each load of SDXL put 64 zeros into one of its UNet's tensors.
-    With those regions held back, SDXL gave one file in three hosts and in
-    every call, and Vega with VegaRT one file in every host and call.
-    `tests/manual/check_real_model.py --only seed` makes one seed three times
-    in three hosts and three times in one host, and compares the files.
-    Nothing in wfpy changes for it; the setting asked for (PyTorch's
-    deterministic algorithms) did not make the files equal on that card.
+  - wfpy hands the library the same seed and request; whether they give
+    the same bytes is PyTorch's, the pipeline's and the card's, and the
+    documents now say so instead of promising it. The differences measured
+    before (two processes of one seed, a model loaded again, the first call
+    after a LoRA's load, two models resident; SDXL gave five files of six
+    through the host) came from one of this machine's cards, a card with
+    a memory fault, which runs with ECC off and has 128 bytes that read
+    zero: two places of 64 bytes, each
+    scattered over about 17 KB in two byte lanes (offsets ending in 3 and b)
+    that repeat. Each load of SDXL put 64 zeros into one of its UNet's
+    tensors. With those places held back, SDXL gave one file in three hosts
+    and in every call, and Vega with VegaRT one file in every host and call;
+    on the other card, a Quadro GV100 with ECC off whose memory probe is
+    clean, with nothing held back, one file of six, the same. That is one
+    machine and stack (GV100, CUDA 12.6, PyTorch 2.14.1, diffusers 0.43);
+    `mps`, the CPU, other pipelines, offload, video and other drivers were
+    not measured. `tests/manual/check_real_model.py --only seed` makes one
+    seed three times in three hosts and three times in one host, and
+    compares the files. Nothing in wfpy changes for it; the setting asked
+    for (PyTorch's deterministic algorithms) did not make the files equal
+    on that card.
+  - A table of grants and limits alone is no model: a `[models.*]` table
+    defines one by `model`, by `engine = "fake"` or `"http"`, or by a name
+    that is a hub id (`connectors.TABLE_KEYS` says which keys grant, which
+    limit and which define). The Mac's user file of `[models.vega]` and
+    `[models.vega32]`, each with `download = true` alone, made `vega32` a
+    model whose repository was its name: `wfpy models list --check` listed
+    it as not in the cache and exited 1, and a pull or a run would have
+    asked the hub for a repository `vega32`. Now such a table joins a
+    project's table of its name, and with none it is read by no run and said
+    by `wfpy models list` in one line (`grants` with `--json`). A model name
+    of no table, folder or hub id is refused before any host is asked of
+    it, as a LoRA's was. `[loras.*]` tables are read the same way; a
+    `[hosts.*]` table of limits alone for a host no model runs on is no
+    host; a user's `[models.*]` table with only `api_key_env` or `endpoint`
+    no longer fails every run that reads the tables; and a
+    `[connectors.*]` table of `stuck_timeout_ms` or `stuck_retries` alone,
+    for a connector no file declares, no longer fails every ACP run: it is
+    said by `wfpy connectors`, and a later file's table of that name takes
+    its limits.
 
 ### Changed
 - Two local models on CUDA whose weights fit together but not with the

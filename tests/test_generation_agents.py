@@ -2369,6 +2369,65 @@ def _tables(tmp_path: Path, user: str, workspace: str) -> tuple[Path, Path]:
     return user_file, ws_file
 
 
+def test_each_key_of_a_table_is_one_kind() -> None:
+    """What defines a thing, what grants or limits one defined elsewhere,
+    and what is the thing's own: each key of each kind of table is one of
+    them, so that a new key says which."""
+    from wfpy import connectors
+
+    kinds = connectors.TABLE_KEYS
+    every = {
+        "models": {*connectors._MODEL_KEYS, *connectors._HTTP_MODEL_KEYS},
+        "loras": set(connectors._LORA_KEYS),
+        "hosts": set(connectors._HOST_KEYS),
+        "connectors": {"command", "env", "http_api", "model", "mode"}
+        | {"stuck_timeout_ms", "stuck_retries"},
+    }
+    for kind, keys in every.items():
+        said = [key for part in kinds[kind].values() for key in part]
+        assert sorted(said) == sorted(keys), kind
+    assert kinds["models"]["grants"] == ("download", "token_env", "api_key_env", "endpoint")
+
+
+@pytest.mark.parametrize(
+    ("user", "workspace", "models", "grants"),
+    [
+        # Only grants and limits, from either file: no model.
+        ('[models.v]\ndownload = true\ntoken_env = "T"\n', "", [], ["v"]),
+        ("", '[models.v]\nhost = "gpu"\nresidency = "run"\ndtype = "float16"\n', [], ["v"]),
+        # A grant joined to the project's model of that name.
+        ("[models.v]\ndownload = true\n", '[models.v]\nmodel = "org/v"\n', ["v"], []),
+        # A name that is a hub id is the repository it names.
+        ('[models."org/v"]\ndownload = true\n', "", ["org/v"], []),
+        # An engine that loads no repository defines one.
+        ("", '[models.v]\nengine = "fake"\n', ["v"], []),
+        ("", '[models.v]\nengine = "http"\n', ["v"], []),
+    ],
+)
+def test_a_table_is_a_model_by_its_repository_or_its_engine(
+    tmp_path: Path, user: str, workspace: str, models: list[str], grants: list[str]
+) -> None:
+    from wfpy import connectors
+
+    user_file, ws_file = _tables(tmp_path, user, workspace)
+    assert sorted(connectors.load_models(user=user_file, workspace=ws_file)) == models
+    found = connectors.model_grants(user=user_file, workspace=ws_file)
+    assert [grant.name for grant in found] == grants
+
+
+@pytest.mark.parametrize("key", ['revision = "abc"', 'variant = "fp16"', 'engine = "diffusers"'])
+def test_a_table_that_says_what_is_loaded_and_not_which_model_is_refused(
+    tmp_path: Path, key: str
+) -> None:
+    from wfpy import connectors
+
+    user_file, ws_file = _tables(tmp_path, "", f"[models.vega]\n{key}\n")
+    with pytest.raises(ValueError) as err:
+        connectors.load_models(user=user_file, workspace=ws_file)
+    said = str(err.value)
+    assert said.startswith(f"{ws_file}: [models.vega] gives {key.split()[0]} and no model =")
+
+
 def test_the_workspace_overrides_the_user_file_key_by_key(tmp_path: Path) -> None:
     from wfpy import connectors
 
@@ -2405,6 +2464,12 @@ def test_the_workspace_overrides_the_user_file_key_by_key(tmp_path: Path) -> Non
         ('[models.m]\nengine = "fake"\n', '[models.m]\nfail_at = "save"\n', "ws.toml: [models.m]"),
         ('[models.m]\ndtype = "fp8"\n', "", "dtype must be one of"),
         ("models = 3\n", "", "`models` must be a table of tables"),
+        # A table that defines no model has its values checked as a model's.
+        ('[models.m]\nresidency = "always"\n', "", "user.toml: [models.m]: residency must be"),
+        ('[models.m]\napi_key_env = "a b"\n', "", "user.toml: [models.m]: api_key_env names"),
+        ('[models.m]\nendpoint = "ftp://h"\n', "", "endpoint 'ftp://h' is not an http://"),
+        ('[models.m]\ntoken_env = "a b"\n', "", "user.toml: [models.m]: token_env names"),
+        ("", "[models.m]\ndownload = true\n", "ws.toml: [models.m]: download = true is read"),
     ],
 )
 def test_a_table_written_wrong_names_its_file_and_key(

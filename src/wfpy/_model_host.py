@@ -1612,13 +1612,13 @@ class DiffusersEngine(Engine):
         unused = _negative_prompt_unused(pipe, request)
         if unused is not None:
             reply["negativePromptUnused"] = unused
-        if past is not None or peak.mps:
+        if past is not None or _gives_its_cache_back(model.host, peak):
             # PyTorch keeps what it reserved until it is given back, and each
             # later generation's peak would start from it: given back now,
             # with the outputs written, a later generation is said only if
-            # its own peak goes past the budget. On a Mac, where that memory
-            # is the machine's own, it is given back after every picture
-            # (``_Peak``).
+            # its own peak goes past the budget. Under memory_mb, and on a
+            # Mac, it is given back after every generation
+            # (``_gives_its_cache_back``).
             del result, pictures
             _free_memory(torch, model.device)
             if past is not None:
@@ -1730,8 +1730,6 @@ class DiffusersEngine(Engine):
                 failed: HostError | None = None
                 try:
                     result = pipe(**call)
-                    # The decode's peak, which no step's end reads.
-                    peak.sample()
                 except (Cancelled, HostError):
                     raise
                 except oom as exc:
@@ -1805,7 +1803,7 @@ class DiffusersEngine(Engine):
                 model.call_mb = max(model.call_mb or 0, added)
                 reply["peakMb"] = model.device_weights_mb + added
             past = _past_the_budget(model.host, torch, model.device, peak)
-            if past is not None or peak.mps:
+            if past is not None or _gives_its_cache_back(model.host, peak):
                 _free_memory(torch, model.device)
             if past is not None:
                 _held_after(past, torch, model.device)
@@ -2733,10 +2731,14 @@ class _Peak:
     for the model's figure (``call_mb``) and the budget's check. On CUDA, the
     caching allocator's peak statistics since the call began. On a Mac
     (``mps``), which keeps none, the Metal driver's allocation for the
-    process, read before the call, at each step's end and after the call:
-    PyTorch's MPS allocator keeps a block a tensor gave back for its next
-    tensor until its cache is emptied, so the reading after the call holds
-    the decode's peak. Elsewhere nothing is measured."""
+    process, read before the call, at each step's end and at the
+    generation's end: PyTorch's MPS allocator keeps a block a tensor gave
+    back for a later tensor until its cache is emptied, so the reading at
+    the end holds the decode's peak, and the reading at a step's end a
+    step's peak that the allocator gave back to the system before the end,
+    past its low watermark. A video's ports are each the same call, whose
+    blocks the next port takes from the cache: the reading at the end holds
+    every port's decode. Elsewhere nothing is measured."""
 
     def __init__(self, torch: Any, device: str) -> None:
         self.torch = torch
@@ -2786,6 +2788,20 @@ def _held_after(past: dict[str, Any], torch: Any, device: str) -> None:
         f"; it gave PyTorch's cache back after the generation, and holds {after:,} MB "
         f"of {_device_said(device)} now"
     )
+
+
+def _gives_its_cache_back(host: Any, peak: _Peak) -> bool:
+    """Whether a model's process gives PyTorch's cache back after each
+    generation, within the budget too. On a Mac (``mps``), whose memory is
+    the machine's own. Under ``memory_mb``, which counts each loaded model as
+    its weights and the largest generation once: each model has a process of
+    its own, and a cache each idle process kept would be room no count sees
+    (a host of ``memory_mb = 20000`` with three models of Vega at 1024 by 1024
+    went past 29 GB of a GV100 by nvidia-smi, each process keeping some 6 GB
+    of its last generation). On CUDA without it, the reading of the device
+    before a load has each process give its cache back (``device`` with
+    ``trim``), and the cache is the next generation's."""
+    return peak.mps or (peak.cuda and getattr(host, "memory_mb", None) is not None)
 
 
 def _past_the_budget(host: Any, torch: Any, device: str, peak: _Peak) -> dict[str, Any] | None:
@@ -4406,13 +4422,12 @@ class _WorkerHost:
         if torch is None:
             return {"freeMb": None}
         if device == "mps":
-            # What the process holds of the Mac's memory; the machine's free
-            # memory is no figure of PyTorch's, so the room is memory_mb's.
-            held, allocated = _process_memory(torch, device) or (0, 0)
+            # The machine's free memory is no figure of PyTorch's: the room
+            # is memory_mb's, counted from what each process said after its
+            # last load, generation or release (``_figures_of``), so no
+            # figure of the process is sent here.
             return {
                 "free": None,
-                "reserved": held,
-                "allocated": allocated,
                 "contextMb": 0,
                 "contextFrom": self.context_from,
                 "device": device,
@@ -4587,14 +4602,13 @@ def _worker_run(
         elif op == "fetchLoras":
             engine.fetch_loras(asked, Job(whost, request, asked))
         elif op == "device":
-            if message.get("trim") and whost.torch is not None:
+            if message.get("trim") and whost.torch is not None and whost.cuda.startswith("cuda"):
                 # PyTorch's cache, which a model's generation leaves: free
                 # for this process's next call, not for another process's
-                # load, which the host's room counts it as.
-                if whost.cuda == "mps":
-                    whost.torch.mps.empty_cache()
-                else:
-                    whost.torch.cuda.empty_cache()
+                # load, which the host's room counts it as. A Mac's process
+                # gives its cache back itself, after each generation and
+                # each release, and its reply gives no figure to read.
+                whost.torch.cuda.empty_cache()
             named = ""
             if message.get("create") and whost.torch is None:
                 torch, device = engine.room_device(whost)  # type: ignore[arg-type]
