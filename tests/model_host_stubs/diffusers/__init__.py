@@ -596,17 +596,20 @@ class DiffusionPipeline:
         self._num_timesteps = total
         callback = call.get("callback_on_step_end")
         stub.gate("step")
+        # Beside a build on another thread, a step reads its state.
+        grey = stub.reads_build_state(type(self).__name__)
         for index in range(total):
             time.sleep(stub.number("STEP_S", 0))
             stub.record("pipe.step", step=index + 1)
+            grey = stub.reads_build_state(type(self).__name__) or grey
             if callback is not None:
                 callback(self, index, 1000 - index, {"latents": None})
         self._decode(width, height, tiles)
         del working
-        images = [self._image(width, height, g) for g in generators]
+        images = [self._image(width, height, g, grey) for g in generators]
         return _Output(images)
 
-    def _image(self, width: int, height: int, generator: Any) -> Any:
+    def _image(self, width: int, height: int, generator: Any, grey: bool = False) -> Any:
         """An image of the seed's colour whose values spread, as a picture's
         do; black and of one colour where the numbers were not finite: a
         multistep scheduler given Karras sigmas over flow sigmas (as a real
@@ -617,6 +620,12 @@ class DiffusionPipeline:
         overflow = stub.setting("NONFINITE")
         if broken or (overflow and overflow in str(self._prompt)):
             return Image.new("RGB", (width, height), (0, 0, 0))
+        if grey:
+            # A call that read a build's state: grey, as LCM's scalings
+            # overflowed in float16 make it, and not of one colour.
+            image = Image.new("RGB", (width, height), (128, 128, 128))
+            image.spread = 40
+            return image
         # The adapters on move the green, by their weights: at a weight of 0
         # a picture is the one without them.
         moved = round(16 * sum(_lora_weights(self).values())) if hasattr(self, "unet") else 0
@@ -802,14 +811,16 @@ class AutoPipelineForText2Image:
     def from_pretrained(cls, pretrained_model_or_path: str, **kwargs: Any) -> DiffusionPipeline:
         stub.record("from_pretrained", path=str(pretrained_model_or_path), **kwargs)
         stub.noise("from_pretrained")
-        time.sleep(stub.number("LOAD_S", 0))
         with builtins.open(os.path.join(str(pretrained_model_or_path), "model_index.json")) as fp:
             index = json.load(fp)
         name = index.get("_class_name")
         pipeline = _TEXT2IMAGE.get(name)
         if pipeline is None:
             raise ValueError(f"AutoPipeline can't find a pipeline linked to {name} for None")
-        made = pipeline(str(pretrained_model_or_path), kwargs.get("torch_dtype"))
+        # Its modules built as diffusers builds them (``stub.building``).
+        with stub.building(str(pretrained_model_or_path)):
+            time.sleep(stub.number("LOAD_S", 0))
+            made = pipeline(str(pretrained_model_or_path), kwargs.get("torch_dtype"))
         scheduler = index.get("scheduler") or [None, None]
         if scheduler[1] in globals():
             path = os.path.join(str(pretrained_model_or_path), "scheduler", "scheduler_config.json")
@@ -1124,9 +1135,11 @@ class _VideoPipeline(DiffusionPipeline):
         self._num_timesteps = total
         callback = call.get("callback_on_step_end")
         stub.gate("step")
+        grey = stub.reads_build_state(type(self).__name__)
         for index in range(total):
             time.sleep(stub.number("STEP_S", 0))
             stub.record("pipe.step", step=index + 1)
+            grey = stub.reads_build_state(type(self).__name__) or grey
             if callback is not None:
                 callback(self, index, 1000 - index, {"latents": None})
             if fails in ("step", "step-value"):
@@ -1155,7 +1168,7 @@ class _VideoPipeline(DiffusionPipeline):
         made = []
         for index in range(frames):
             moved = 0 if still else index % 64
-            colour = (0, 0, 0) if black else (red, 128 + moved, 64)
+            colour = (0, 0, 0) if black else (128, 128, 128) if grey else (red, 128 + moved, 64)
             frame = Image.new("RGB", (width, height), colour)
             frame.spread = 0 if black else 40
             made.append(frame)
@@ -1473,10 +1486,11 @@ def _load(cls: Any, path: str, kwargs: dict[str, Any]) -> Any:
     names, as diffusers' ``from_pretrained`` of a pipeline's class does."""
     stub.record("from_pretrained", path=path, pipeline=cls.__name__, **kwargs)
     stub.noise("from_pretrained")
-    time.sleep(stub.number("LOAD_S", 0))
     with builtins.open(os.path.join(path, "model_index.json")) as fp:
         index = json.load(fp)
-    made = cls(path, kwargs.get("torch_dtype"))
+    with stub.building(path):
+        time.sleep(stub.number("LOAD_S", 0))
+        made = cls(path, kwargs.get("torch_dtype"))
     scheduler = index.get("scheduler") or [None, None]
     if scheduler[1] in globals():
         config = os.path.join(path, "scheduler", "scheduler_config.json")

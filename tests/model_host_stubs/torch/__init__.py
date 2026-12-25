@@ -51,6 +51,35 @@ def set_num_threads(count: int) -> None:
     stub.record("torch.set_num_threads", count=count)
 
 
+class Tensor:
+    """A tensor of one value repeated: enough for the first small operation
+    a model's process runs on its device once its context is made."""
+
+    def __init__(self, value: float, count: int, device: str) -> None:
+        self.value = value
+        self.count = count
+        self.device = device
+
+    def __mul__(self, other: float) -> Tensor:
+        return Tensor(self.value * other, self.count, self.device)
+
+    def sum(self) -> Tensor:
+        return Tensor(self.value * self.count, 1, self.device)
+
+    def item(self) -> float:
+        return self.value
+
+
+def ones(*size: int, device: str | None = None, dtype: dtype | None = None) -> Tensor:
+    count = 1
+    for n in size:
+        count *= int(n)
+    if str(device or "cpu").startswith("cuda"):
+        cuda._touch()
+    stub.record("torch.ones", device=str(device))
+    return Tensor(1.0, count, str(device or "cpu"))
+
+
 # As the real package: `torch.cuda`, `torch.mps` and `torch.backends` are
 # there once `torch` is. Last, since they import the names above.
 from torch import backends as backends  # noqa: E402

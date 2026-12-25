@@ -461,11 +461,78 @@ def drift() -> int:
         ('requires_backends(self, "sentencepiece")', "transformers.convert_slow_tokenizer"),
         ('requires_backends(self, "protobuf")', "transformers.convert_slow_tokenizer"),
         ("Falling back to TikToken extractor.", "transformers.tokenization_utils_tokenizers"),
+        # A build of modules sets state of the whole process, which the
+        # stand-ins' ``building`` keeps (one build at a time in a host):
+        # diffusers builds a model under accelerate's init_empty_weights by
+        # default, and peft a LoRA's layers under its own copy of it, each
+        # putting back the function it read at its start.
+        ("_LOW_CPU_MEM_USAGE_DEFAULT = True", "diffusers.models.modeling_utils"),
+        *(
+            (text, "diffusers.models.modeling_utils")
+            for text in (
+                "init_contexts.append(accelerate.init_empty_weights())",
+                "dtype_orig = cls._set_default_torch_dtype(torch_dtype)",
+            )
+        ),
+        *(
+            (text, module)
+            for module in ("accelerate.big_modeling", "peft.utils.integrations")
+            for text in (
+                "old_register_parameter = nn.Module.register_parameter",
+                "nn.Module.register_parameter = register_empty_parameter",
+                "nn.Module.register_parameter = old_register_parameter",
+            )
+        ),
+        (
+            "ctx = init_empty_weights if low_cpu_mem_usage else nullcontext",
+            "peft.tuners.tuners_utils",
+        ),
+        ("init_contexts = [local_torch_dtype(dtype, cls.__name__)", "transformers.modeling_utils"),
+        # A pipeline's call reads the default dtype a build on another
+        # thread set: LCM's scalings, from an integer timestep (the
+        # stand-ins' ``reads_build_state``, a grey picture with no error).
+        (
+            "scaled_timestep = timestep * self.config.timestep_scaling",
+            "diffusers.schedulers.scheduling_lcm",
+        ),
     ]
     for text, module_name in [*sources.items(), *copied]:
         checked += 1
         if text not in inspect.getsource(importlib.import_module(module_name)):
             differences.append(f"{module_name} no longer says {text!r}")
+    # torch's words for a module of meta tensors moved to a device, which
+    # the stand-ins' ``building`` raises for a build inside another's.
+    stub_spec = importlib.util.spec_from_file_location("wfpy_stub_helper", STUBS / "_wfpy_stub.py")
+    assert stub_spec is not None and stub_spec.loader is not None
+    helper = importlib.util.module_from_spec(stub_spec)
+    stub_spec.loader.exec_module(helper)
+    torch = importlib.import_module("torch")
+    checked += 1
+    try:
+        torch.nn.Linear(2, 2, device="meta").to("cpu")
+        said = "nothing"
+    except NotImplementedError as exc:
+        said = str(exc)
+    if said != helper.META_COPY:
+        differences.append(f"torch says {said!r} of a meta module moved, not the stand-ins' words")
+    # Under the default dtype a float16 build sets, LCM's scaling of its
+    # first timestep overflows: c_skip and c_out are 0 and the picture grey.
+    checked += 1
+    scheduler = importlib.import_module("diffusers").LCMScheduler()
+    found = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float16)
+    try:
+        c_skip, c_out = scheduler.get_scalings_for_boundary_condition_discrete(
+            torch.tensor(999)
+        )
+    finally:
+        torch.set_default_dtype(found)
+    if not (float(c_skip) == 0.0 and float(c_out) == 0.0):
+        differences.append(
+            "LCMScheduler's scalings no longer overflow under a float16 default dtype "
+            f"(c_skip {float(c_skip)}, c_out {float(c_out)}): the stand-ins' grey picture of a "
+            "call beside a build stands on it"
+        )
     versions = ", ".join(
         f"{name} {importlib.import_module(name).__version__}"
         for name in (

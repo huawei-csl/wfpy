@@ -553,9 +553,7 @@ and Claude Code a turn as well.
     time once it has run, the room, and whether they fit together. The run
     prints it in two lines, once per host; a host with one model of the run
     is not asked, and nothing is said. A model not in the cache is said as
-    such, one with an offload as counting no weights on the device, and one
-    whose every generation ran beside other work on the device as having no
-    figure yet.
+    such, and one with an offload as counting no weights on the device.
   - `residency`, a key of a `[hosts.*]` table (the default for its models)
     and of a `[models.*]` table (which wins): `auto` (the default) releases
     idle models, the least recently used first, when a load does not fit,
@@ -573,10 +571,9 @@ and Claude Code a turn as well.
     time. At the run's end, one line for each host a model was loaded again
     on gives the number of loads again, their time, and what can be set
     instead. A LoRA is loaded into it again at its next call that names it.
-  - A generation's figure is kept only when nothing else used the device
-    while it ran (a load, a release, another generation): the device's peak
-    is the process's. A model with an offload is not measured, and is never
-    released for room. On a Mac, a release gives PyTorch's MPS cache back
+  - A generation's figure is its model's own, in the model's own process
+    (below), whatever ran beside it. A model with an offload is not
+    measured, and is never released for room. On a Mac, a release gives PyTorch's MPS cache back
     (`torch.mps.empty_cache`).
   - An agent's `options["residency"]` is refused with a message that points
     at the tables.
@@ -588,6 +585,66 @@ and Claude Code a turn as well.
     served). A load's `load_timeout_s` counts its own loading only: each of
     its waits for room, one load can have two, is bounded by
     `wait_timeout_s`.
+
+- Generation agents, each local model in a process of its own
+  (docs/proposals/generation-agents.md, Each model in a process of its
+  own). The model host is now a supervisor that imports no engine, and each
+  model key runs in a process the host starts with the host's interpreter
+  (`_model_host.py --worker`), in the host's process group.
+  - Two models load at the same time, and a generation runs while another
+    model loads. In one process, diffusers' and torch's state for the whole
+    process made two builds at once fail ("Cannot copy out of meta tensor")
+    and made Vega's LCM pictures grey while SDXL loaded beside it.
+  - A model's process that dies (an out-of-memory error that kills it, a
+    driver fault, a signal) fails its own generation, with its pid and how
+    it ended; the host and its other models go on, and a generation that
+    waited for the model loads it again. A load cancelled inside the
+    library's build (a timeout, a Ctrl-C), a generation that does not stop
+    at its cancel, and a pipeline that raised end that model's process, not
+    the host: a load past `load_timeout_s` now says "the model's process was
+    stopped, and the host kept", and a pipeline that raised "its process was
+    ended, and all it held of the device with it".
+  - A release drops the model inside its process, which stays, empty and
+    warm, for the model's next load; a load that needs room ends empty
+    processes first, the least recently used first, and only then releases
+    idle models. The run says it in one line: "ended the process of <model>,
+    which held no model, to make room for <model> (<N> MB of the device: its
+    CUDA context and what PyTorch kept in it; idle <S> s)".
+  - The room counts each process's CUDA context (measured by NVML after a
+    first operation on the device; 366 MB on a GV100), and has each process
+    give PyTorch's cache back when a load first reads its room, when the
+    pool changes while it waits, and before it is let go. A load refused
+    for the contexts says their figures apart from the weights.
+  - The host watches a model's process while it works for it: a process
+    that dies while its load waits for room, or in its download, has its
+    load answered at once (nothing released for it, the download ended
+    with its partial files), and one that dies just after its load never
+    enters the pool. No call from the host to a process waits without a
+    bound: a release or an estimate that gets no answer within its bound
+    (`WORKER_RELEASE_S` 10 s, `WORKER_ESTIMATE_S` 60 s) kills the process,
+    as one that died, naming the bound; a look at a loaded model's LoRAs
+    past `WORKER_LOOK_S` (10 s) fails the load that asked and leaves the
+    process, whose model may be generating; a process that does not say what it holds of the device within
+    5 s is left out of the room's reading, once, and the load's reply
+    (`leftOut`) and the run say so.
+  - New fields: in a load's reply `pid`, `startMs`, `contextMb`,
+    `contextFrom`, `endedEmpty` and `leftOut`; in a release's reply `memoryNow` ("PyTorch
+    in the model's process holds <N> MB of <device> now", which a
+    `releasedAfter` and a `madeRoom` say too); in an estimate's reply
+    `contextMb`; in `overBudget`, `othersMb`; in `hello`, `cancelGraceS`. The
+    estimate's and a generation's `overlapped` are gone.
+  - What it costs and saves, on a GV100 (the proposal has the table): each
+    model's process starts in 4.6 to 5.1 s and takes about 700 MiB of RAM
+    and a CUDA context of 366 MiB. A firing of `residency = "firing"` after
+    the first takes 4.2 to 4.4 s, as before (the model loads again in its
+    warm process). The run's estimate of four models takes 14.6 s where one
+    process took 7.1 s, and keeps their four processes (3,274 MiB of RAM in all)
+    for their first loads, which then cost what a load again costs. SDXL
+    and Sana fired together passed 20 runs of 20 in 31 s each, where with
+    every model in one process 12 of 20 failed and the others took 37 s. `wfpy models list --check`
+    takes the same time. With `memory_mb`, each process's context counts
+    against it: SDXL and Sana need 15,990 MB together, where they needed
+    15,258.
 
 ### Changed
 - Two local models on CUDA whose weights fit together but not with the

@@ -329,6 +329,10 @@ def _project(
         "WFPY_STUB_LOG": str(tmp_path / "stub.jsonl"),
         "WFPY_STUB_REMOTE": str(tmp_path / "hub"),
         "HF_HOME": str(tmp_path / "hf"),
+        # One card for the host's model processes; their CUDA contexts are
+        # nothing unless a test gives them a size.
+        "WFPY_STUB_DEVICE": str(tmp_path / "device"),
+        "WFPY_MODEL_HOST_CONTEXT_MB": "0",
         **{key: str(value) for key, value in env.items()},
     }
     pairs = ", ".join(f"{key} = {json.dumps(value)}" for key, value in settings.items())
@@ -1406,10 +1410,12 @@ def test_the_free_memory_counts_what_the_host_holds_unused(
 ) -> None:
     """Without memory_mb, a load is checked against the device's free memory,
     and the memory the host's PyTorch holds and does not use, which the
-    device counts as used, is free to the host; the largest generation of a
-    loaded model is counted as with memory_mb, since it needs that room again
-    at its next firing. The model is kept for the run, so the load is refused
-    rather than made room for."""
+    device counts as used, is free to the host: each model's process gives
+    it back before the room is read, since another process's load cannot use
+    a process's cache. The largest generation of a loaded model is counted
+    as with memory_mb, since it needs that room again at its next firing.
+    The model is kept for the run, so the load is refused rather than made
+    room for."""
     folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "ab"}
     with _stub_host(
         tmp_path,
@@ -1422,15 +1428,15 @@ def test_the_free_memory_counts_what_the_host_holds_unused(
         request = _sized(tmp_path, folders["a"], 128)
         request["key"] = "a"
         host.request(request, timeout=60)
-        # The device has 3,100 - 502 - 400 MB free, the 400 MB the generation
-        # left in PyTorch's cache are the host's, the headroom 2,048: 550 MB,
-        # less the 400 MB a's next generation takes.
+        # The generation left 400 MB in PyTorch's cache, which a's process
+        # gives back: the device has 3,100 - 502 MB free, the headroom
+        # 2,048: 550 MB, less the 400 MB a's next generation takes.
         with pytest.raises(ModelHostError) as err:
             host.request(_load(folders["b"], key="b", name="b"), timeout=60)
     assert err.value.code == "no-memory"
     assert (
         "loading 'b' needs about 502 MB of weights, and 150 MB are free after the headroom: "
-        "2,198 MB free on the device, and 902 MB PyTorch in the host holds (its models' "
+        "2,598 MB free on the device, and 502 MB PyTorch in the host holds (its models' "
         "included), less headroom_mb = 2,048, less the 502 MB of weights loaded, and less the "
         "400 MB of the largest generation of a loaded model."
     ) in str(err.value)
@@ -1569,10 +1575,15 @@ def test_out_of_memory_is_said_with_what_is_loaded(
     if at == "generate":
         assert message.endswith(
             "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-            "next firing loads it again; PyTorch in the host holds 0 MB of cuda:0 now"
+            "next firing loads it again; its process was ended, and all it held of the device "
+            "with it"
         )
-    # The 900 MB of weights moved to the device are given back.
-    assert _events(tmp_path, "torch.cuda.empty_cache")[-1]["reserved_mb"] == 0
+        # The 900 MB of weights went back with the model's process.
+        (built,) = _events(tmp_path, "from_pretrained")
+        assert _gone_within([built["pid"]], 15)
+    else:
+        # The 900 MB of weights moved to the device are given back.
+        assert _events(tmp_path, "torch.cuda.empty_cache")[-1]["reserved_mb"] == 0
 
 
 @pytest.mark.parametrize("fails", ["oom", "error", "value"])
@@ -1617,7 +1628,8 @@ def test_a_pipeline_that_raised_is_released_and_loaded_again(
         assert "Loaded besides it: nothing." in message
     assert message.endswith(
         "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-        "next firing loads it again; PyTorch in the host holds 0 MB of cuda:0 now"
+        "next firing loads it again; its process was ended, and all it held of the device "
+        "with it"
     )
     # Held when the decode failed: the weights, the call's and the decode's.
     assert failed["allocated_mb"] == 900 + 640 + 640
@@ -1832,6 +1844,10 @@ def _stub_host(
         "WFPY_STUB_LOG": str(tmp_path / "stub.jsonl"),
         "WFPY_STUB_REMOTE": str(tmp_path / "hub"),
         "HF_HOME": str(tmp_path / "hf"),
+        # One card for the host's model processes; their CUDA contexts are
+        # nothing unless a test gives them a size.
+        "WFPY_STUB_DEVICE": str(tmp_path / "device"),
+        "WFPY_MODEL_HOST_CONTEXT_MB": "0",
         **{key: str(value) for key, value in env.items()},
     }
     REGISTRY.run_started()
@@ -2202,23 +2218,38 @@ def test_a_long_download_says_how_far_it_is(
 
 
 def _children(pid: int) -> list[int]:
-    """The children of ``pid``: from /proc on Linux, from ``ps`` elsewhere."""
+    """The children of ``pid``, from /proc on Linux, from ``ps`` elsewhere:
+    a wfpy's host, a host's downloads. A host's model processes (``--worker``
+    on their command line) are left out: they are not what these tests
+    follow."""
     found: list[int] = []
     if not _LINUX_PROC:
         listed = subprocess.run(
-            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=30
+            ["ps", "-A", "-ww", "-o", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=30,
         ).stdout
         return [
             int(child)
-            for child, parent in (line.split() for line in listed.splitlines() if line.strip())
-            if int(parent) == pid
+            for child, parent, *args in (
+                line.split() for line in listed.splitlines() if line.strip()
+            )
+            if int(parent) == pid and "--worker" not in args
         ]
     for task_dir in Path(f"/proc/{pid}/task").glob("*"):
         try:
             found += [int(p) for p in (task_dir / "children").read_text().split()]
         except OSError:
             pass
-    return found
+    return [child for child in found if not _is_a_model_process(child)]
+
+
+def _is_a_model_process(pid: int) -> bool:
+    try:
+        return b"--worker" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
 
 
 def _children_within(pid: int, seconds: float) -> list[int]:
@@ -2379,19 +2410,28 @@ from pathlib import Path as _Path
 
 
 def children_of(pid):
+    # A host's downloads: its model processes (--worker) left out.
     if not _Path("/proc/self/task").is_dir():
         listed = _subprocess.run(
-            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=30
+            ["ps", "-A", "-ww", "-o", "pid=,ppid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=30,
         ).stdout
-        pairs = [line.split() for line in listed.splitlines() if line.strip()]
-        return [int(child) for child, parent in pairs if int(parent) == pid]
+        rows = [line.split() for line in listed.splitlines() if line.strip()]
+        return [int(r[0]) for r in rows if int(r[1]) == pid and "--worker" not in r[2:]]
     found = []
     for task in _Path(f"/proc/{pid}/task").glob("*"):
         try:
             found += [int(p) for p in (task / "children").read_text().split()]
         except OSError:
             pass
-    return found
+    def model_process(child):
+        try:
+            return b"--worker" in _Path(f"/proc/{child}/cmdline").read_bytes().split(b"\\0")
+        except OSError:
+            return False
+    return [child for child in found if not model_process(child)]
 
 
 def exists(pid):
@@ -5347,7 +5387,8 @@ def test_a_video_pipeline_that_raised_is_released_and_loaded_again(
     assert str(err.value).startswith(f"CogVideoXPipeline raised {kind}: the stand-in's ")
     assert str(err.value).endswith(
         "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-        "next firing loads it again; PyTorch in the host holds 0 MB of cuda:0 now"
+        "next firing loads it again; its process was ended, and all it held of the device "
+        "with it"
     )
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert reply["outputs"][0]["frames"] == 9
@@ -5571,15 +5612,16 @@ def test_a_model_released_for_room_gives_its_memory_back_and_its_lora_comes_back
     with _stub_host(
         tmp_path, stub_python, {"memory_mb": 1000}, WFPY_STUB_WEIGHTS_MB=502, WFPY_STUB_CALL_MB=100
     ) as host:
-        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        a = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
         first = _lora_request(tmp_path, folders["a"], lora)
         first["key"] = "a"
         host.request(first, timeout=60)
         made = host.request(_load(folders["b"], key="b", name="b"), timeout=60)["madeRoom"]
         assert [m["name"] for m in made] == ["a"]
-        # a's weights and its LoRA's are given back to the device: what the
-        # host holds now is b's, and nothing of a's.
-        assert made[0]["memoryNow"] == "PyTorch in the host holds 0 MB of cuda:0 now"
+        # a's weights and its LoRA's are given back to the device: a's
+        # process stays, empty, and holds nothing of it.
+        assert made[0]["memoryNow"] == "PyTorch in the model's process holds 0 MB of cuda:0 now"
+        assert _alive(a["pid"])
         assert made[0]["weightsMb"] == 502 + LORA_MB
         reloaded = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
         again = _lora_request(tmp_path, folders["a"], lora)
@@ -5619,6 +5661,21 @@ def test_the_estimate_reads_the_weights_from_the_files_and_the_room_from_the_dev
     )
 
 
+def test_the_estimate_names_a_device_that_gives_no_figures(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """On a device with no memory figures (the CPU here, mps on a Mac) the
+    estimate has no room to read, and still names the device, which the
+    run's line says: "model host 'default' (mps), the run's local models"."""
+    folder = _pipeline(tmp_path / "models" / "a", unet_mb=500)
+    with _stub_host(tmp_path, stub_python, {"device": "cpu"}) as host:
+        reply = host.request(
+            {"op": "estimate", "models": [_load(folder, key="a", name="a")]}, timeout=60
+        )
+    assert reply["capacityMb"] is None and reply["fits"] is None
+    assert reply["device"] == "cpu"
+
+
 def _until(ready: Any, seconds: float = 30.0) -> bool:
     deadline = time.monotonic() + seconds
     while not ready() and time.monotonic() < deadline:
@@ -5633,13 +5690,13 @@ def _keyed(tmp_path: Path, folder: Path, key: str) -> dict[str, Any]:
     return request
 
 
-def test_a_generation_beside_a_load_is_not_the_models_figure(
+def test_a_generation_beside_a_load_gives_the_models_own_figure(
     tmp_path: Path, stub_python: str
 ) -> None:
-    """The device's peak during a generation holds what a load beside it put
-    on the device (PyTorch's allocator counts the process, not the call):
-    the host keeps no figure from such a generation, and the estimate says
-    the model has none yet. A generation alone on the device gives one."""
+    """PyTorch's allocator counts a process, not a call: the load of another
+    model beside a generation is in another process, so the generation's
+    peak is its own model's (its 502 MB of weights and its 100 MB), and the
+    estimate has it at once."""
     folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=500) for name in "ab"}
     gate = tmp_path / "gate"
     gate.mkdir()
@@ -5659,13 +5716,9 @@ def test_a_generation_beside_a_load_is_not_the_models_figure(
         (gate / "step.open").touch()
         beside = host.wait(generating, 60)
         host.forget(generating)
-        assert beside["overlapped"] is True and "peakMb" not in beside
         estimate = {"op": "estimate", "models": [_load(folders["a"], key="a", name="a")]}
         [a] = host.request(estimate, timeout=60)["models"]
-        assert (a["callMb"], a["overlapped"]) == (None, True)
-        alone = host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)
-        [a] = host.request(estimate, timeout=60)["models"]
-    assert "overlapped" not in alone and alone["peakMb"] == 602
+    assert "overlapped" not in beside and beside["peakMb"] == 602
     assert a["callMb"] == 100
 
 
@@ -5689,6 +5742,213 @@ def test_two_models_that_fit_stay_loaded_together_on_cuda_without_memory_mb(
         host.request(_keyed(tmp_path, folders["b"], "b"), timeout=60)
         kept = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
     assert "madeRoom" not in reply and kept["loadMs"] == 0
+
+
+def test_a_load_makes_room_for_its_process_before_its_cuda_context(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Each model runs in a process of its own, whose CUDA context takes the
+    device's memory too (400 MB here, as set). With less than a context free
+    (298 MB once a is loaded) and an idle model that may be released, the
+    room is made before the new process touches the device: a's process
+    ends, and b loads. A host that holds nothing on the device makes the
+    context first, since nothing could be released for it. The stand-in's
+    card refuses a context it has no room for, as CUDA does."""
+    folders = {name: _pipeline(tmp_path / "models" / name, unet_mb=2300) for name in "ab"}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"headroom_mb": 0},
+        WFPY_STUB_FREE_MB=3000,
+        WFPY_STUB_WEIGHTS_MB=2302,
+        WFPY_STUB_CONTEXT_MB=400,
+        WFPY_MODEL_HOST_CONTEXT_MB=400,
+    ) as host:
+        a = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        b = host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+    assert (a["contextMb"], a["contextFrom"]) == (400, "setting")
+    assert "madeRoom" not in a
+    assert [m["name"] for m in b["madeRoom"]] == ["a"]
+    assert b["contextMb"] == 400 and b["pid"] != a["pid"]
+
+
+# ── Each model in a process of its own ──────────────────────────────────
+
+
+def test_a_release_keeps_the_models_process_and_gives_its_weights_back(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A release drops the model inside its process, which stays, empty and
+    warm: the device has the weights back, the release says what the
+    process still holds, and the model's next load runs in that process."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_WEIGHTS_MB=502, WFPY_STUB_CALL_MB=100) as host:
+        loaded = host.request(_load(folder, key="m"), timeout=60)
+        host.request(_keyed(tmp_path, folder, "m"), timeout=60)
+        released = host.request({"op": "release", "key": "m"}, timeout=60)
+        # What the process holds of the stand-in's card: nothing.
+        held = int((tmp_path / "device" / str(loaded["pid"])).read_text())
+        again = host.request(_load(folder, key="m"), timeout=60)
+    assert released["released"] is True
+    assert released["memoryNow"] == "PyTorch in the model's process holds 0 MB of cuda:0 now"
+    assert held == 0
+    assert again["pid"] == loaded["pid"] and "startMs" not in again
+    assert again["reload"]["why"] == "by a release"
+    assert len(_events(tmp_path, "from_pretrained")) == 2
+
+
+def test_empty_processes_are_ended_for_room_first_and_only_when_it_is_needed(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """An empty model process holds its CUDA context (400 MB here) and what
+    PyTorch kept in it. A load that needs room ends empty processes first,
+    the least recently used first, and only then releases idle models, the
+    least recently used first; one that fits ends nothing. The card holds
+    3,000 MB, with no headroom."""
+    sizes = {"a": 1000, "b": 2000, "c": 2100, "d": 50}
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=mb) for k, mb in sizes.items()}
+
+    def load(key: str) -> dict[str, Any]:
+        return host.request(_load(folders[key], key=key, name=key), timeout=60)
+
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"headroom_mb": 0},
+        WFPY_STUB_FREE_MB=3000,
+        WFPY_STUB_CONTEXT_MB=400,
+        WFPY_MODEL_HOST_CONTEXT_MB=400,
+    ) as host:
+        a = load("a")
+        host.request({"op": "release", "key": "a"}, timeout=60)
+        # a's empty 400 MB, b's 2,002 and its 400: they fit, a's stays.
+        b = load("b")
+        assert "endedEmpty" not in b and _alive(a["pid"])
+        host.request({"op": "release", "key": "b"}, timeout=60)
+        # 400 + 400 + 2,102 + 400 does not fit: a, the older, is ended.
+        c = load("c")
+        assert [e["name"] for e in c["endedEmpty"]] == ["a"] and "madeRoom" not in c
+        assert _gone_within([a["pid"]], 15) and _alive(b["pid"])
+        # 400 + 2,502 of c, idle, and 452 of d do not fit: b's empty process
+        # is ended, and c, which could have gone, stays loaded.
+        d = load("d")
+        assert [e["name"] for e in d["endedEmpty"]] == ["b"] and "madeRoom" not in d
+        assert _gone_within([b["pid"]], 15) and _alive(d["pid"])
+        assert load("c")["loadMs"] == 0
+
+
+def test_a_load_has_the_room_another_models_cache_held(tmp_path: Path, stub_python: str) -> None:
+    """PyTorch keeps what a generation freed as its process's cache, free to
+    that process's next call only. The room counts it as room (what each
+    model's process holds), so before a load's room is read each process
+    gives its cache back, and the load gets it. Blocks of 1,000 MB: a's
+    502 MB of weights reserve 1,000, its generation 2,000, kept after it.
+    The card has 2,600 MB: b's 502 MB need a block of 1,000, which only a's
+    cache given back leaves."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"headroom_mb": 0},
+        WFPY_STUB_FREE_MB=2600,
+        WFPY_STUB_FULL_DEVICE=1,
+        WFPY_STUB_BLOCK_MB=1000,
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=600,
+    ) as host:
+        a = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)
+        held = int((tmp_path / "device" / str(a["pid"])).read_text()) // 2**20
+        b = host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+        # Both stay loaded: a gave its cache back, and kept its weights.
+        kept = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+    assert held == 2000
+    assert "madeRoom" not in b and "endedEmpty" not in b
+    assert kept["loadMs"] == 0
+    trims = [
+        (e["allocated_mb"], e["reserved_mb"])
+        for e in _events(tmp_path, "torch.cuda.empty_cache")
+        if e["pid"] == a["pid"]
+    ]
+    assert (502, 1000) in trims
+
+
+def test_out_of_memory_in_a_load_names_the_models_of_the_other_processes(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A load that runs out of the device's memory says what the host has
+    loaded: the models of the other processes, as the host told the load's."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 100000},
+        WFPY_STUB_FREE_MB=2000,
+        WFPY_STUB_FULL_DEVICE=1,
+        WFPY_STUB_WEIGHTS_MB=1500,
+    ) as host:
+        host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+    assert err.value.code == "out-of-memory"
+    assert "ran out of memory loading 'b'" in str(err.value)
+    assert "Loaded: a (" in str(err.value)
+
+
+def _build_gate(tmp_path: Path) -> Path:
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    return gate
+
+
+def _reached_by(gate: Path, point: str, count: int) -> list[int]:
+    """The pids that reached ``point``, once ``count`` have."""
+    reached = gate / f"{point}.reached"
+    assert _until(lambda: reached.exists() and len(reached.read_text().split()) >= count, 30), (
+        f"{point} reached by fewer than {count}"
+    )
+    return [int(pid) for pid in reached.read_text().split()]
+
+
+def test_two_models_build_at_once_each_in_its_own_process(tmp_path: Path, stub_python: str) -> None:
+    """diffusers builds a model's modules with nn.Module.register_parameter
+    replaced for the whole process: two builds in one process at once fail
+    ("Cannot copy out of meta tensor"). In a process each, two models build
+    at the same time, and both load."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
+    gate = _build_gate(tmp_path)
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_GATE=gate, WFPY_STUB_GATED="build") as host:
+        loads = [host.submit(_load(folders[k], key=k, name=k)) for k in "ab"]
+        pids = _reached_by(gate, "build", 2)
+        (gate / "build.open").touch()
+        replies = [host.wait(rid, 60) for rid in loads]
+    assert len(set(pids)) == 2 and set(pids) == {r["pid"] for r in replies}
+    assert not _events(tmp_path, "build.overlap")
+
+
+def test_a_generation_beside_a_build_gives_the_plain_picture(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A build sets state for its whole process (torch's default dtype among
+    it), which a pipeline's call on another thread reads: LCM's scalings so
+    read overflow in float16 and make a grey picture, with no error. A
+    generation of a while b builds, b in a process of its own, reads none."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
+    gate = _build_gate(tmp_path)
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_GATE=gate, WFPY_STUB_GATED="build") as host:
+        first = host.submit(_load(folders["a"], key="a", name="a"))
+        _reached_by(gate, "build", 1)
+        (gate / "build.open").touch()
+        host.wait(first, 60)
+        for done in ("build.open", "build.reached"):
+            (gate / done).unlink()
+        building = host.submit(_load(folders["b"], key="b", name="b"))
+        _reached_by(gate, "build", 1)
+        picture = host.request(_keyed(tmp_path, folders["a"], "a"), timeout=60)
+        (gate / "build.open").touch()
+        host.wait(building, 60)
+    assert picture["outputs"]
+    assert not _events(tmp_path, "pipe.read_build_state")
 
 
 def test_an_offloaded_model_is_not_measured_nor_released_for_room(
@@ -5733,10 +5993,197 @@ def test_a_release_on_mps_gives_pytorchs_cache_back(tmp_path: Path, stub_python:
         WFPY_STUB_MPS=1,
         WFPY_STUB_WEIGHTS_MB=502,
     ) as host:
-        host.request(_load(folder, residency="firing"), timeout=60)
+        loaded = host.request(_load(folder, residency="firing"), timeout=60)
         reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+        # The model's process stays, empty, for its next load.
+        kept = _alive(loaded["pid"])
     assert reply["releasedAfter"]["memoryNow"] == (
-        "PyTorch in the host holds 0 MB of the Mac's memory (mps) now"
+        "PyTorch in the model's process holds 0 MB of the Mac's memory (mps) now"
     )
+    assert kept
     [emptied] = _events(tmp_path, "torch.mps.empty_cache")
     assert (emptied["allocated_mb"], emptied["driver_mb"]) == (0, 0)
+
+
+# ── A worker that dies, or does not answer, while the host works for it ──
+
+
+def _model_process_of(host: ModelHost) -> list[int]:
+    """The model processes (``--worker``) of ``host``."""
+    assert host.pid is not None
+    found: list[int] = []
+    for task_dir in Path(f"/proc/{host.pid}/task").glob("*"):
+        with contextlib.suppress(OSError):
+            found += [int(p) for p in (task_dir / "children").read_text().split()]
+    return [pid for pid in found if _is_a_model_process(pid)]
+
+
+@pytest.mark.skipif(not _LINUX_PROC, reason="a host's children read from /proc")
+@_READS_OPEN_FILES
+@_SYSTEMS
+def test_a_download_whose_models_process_dies_ends_with_its_partial_files(
+    tmp_path: Path, host_python: str
+) -> None:
+    """The host watches the worker that asked for a download: its death ends
+    the download at once, by the download's own end (its partial files
+    removed), and answers the load."""
+    with _in_a_download(tmp_path, host_python) as (host, rid, download):
+        (worker,) = _model_process_of(host)
+        os.kill(worker, signal.SIGKILL)
+        assert host.wait_until(rid, lambda p: p.done, 10).done
+        with pytest.raises(ModelHostError) as err:
+            host.wait(rid, 1)
+        assert f"its process (pid {worker}) ended by signal 9 (SIGKILL) during its load" in str(
+            err.value
+        )
+        assert _gone_within(download, 10)
+        assert _incomplete(tmp_path, "org/vega") == []
+        assert _no_whole_weights(tmp_path, "org/vega")
+        assert host.running()
+
+
+def test_a_load_refused_for_the_cuda_contexts_names_them(tmp_path: Path, stub_python: str) -> None:
+    """Under memory_mb, each process's CUDA context counts: a load that fits
+    by its weights and not with the contexts is refused in figures that add
+    up to the refusal, the contexts named apart from the weights."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "ab"}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 1500},
+        WFPY_STUB_CONTEXT_MB=400,
+        WFPY_MODEL_HOST_CONTEXT_MB=400,
+    ) as host:
+        host.request(_load(folders["a"], key="a", name="a", residency="run"), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+    assert err.value.code == "no-memory"
+    assert (
+        "loading 'b' needs about 502 MB of weights and 400 MB for its process's CUDA context, "
+        "and 598 MB are left of memory_mb = 1,500 once the 502 MB of weights loaded and the "
+        "400 MB of the CUDA contexts of the models' processes are counted."
+    ) in str(err.value)
+
+
+def test_a_process_that_does_not_say_what_it_holds_is_left_out_of_the_room(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A worker that does not answer the device's reading within its bound
+    (a stopped one here) is left out of the room, once: the next reading
+    does not wait for it. The time is not the load's own, and the reply
+    names the process left out."""
+    from wfpy import _model_host as host_program
+
+    bound = host_program._DEVICE_READ_S
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=500) for k in "abcd"}
+    with _stub_host(
+        tmp_path, stub_python, {"headroom_mb": 0, "load_timeout_s": 90.0}, WFPY_STUB_FREE_MB=3000
+    ) as host:
+        a = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        os.kill(a["pid"], signal.SIGSTOP)
+        try:
+            began = time.monotonic()
+            b = host.request(_load(folders["b"], key="b", name="b"), timeout=60)
+            b_took = time.monotonic() - began
+            began = time.monotonic()
+            c = host.request(_load(folders["c"], key="c", name="c"), timeout=60)
+            c_took = time.monotonic() - began
+        finally:
+            os.kill(a["pid"], signal.SIGCONT)
+        # Continued, it sends lines again (a generation's), and the next
+        # reading asks it again.
+        host.request({**_generate(tmp_path, folders["a"], 2), "key": "a"}, timeout=60)
+        d = host.request(_load(folders["d"], key="d", name="d"), timeout=60)
+    assert "leftOut" not in d
+    left_out = [{"name": "a", "pid": a["pid"], "boundS": bound}]
+    assert b["leftOut"] == left_out and c["leftOut"] == left_out
+    # b waited for a once, and its load's time does not hold that wait.
+    assert b_took >= bound and b["loadMs"] < bound * 1000
+    # c did not wait for a again.
+    assert c_took < bound
+
+
+def test_a_wait_for_room_trims_a_generating_process_only_when_the_pool_changes(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A load that waits for room reads the device five times a second, and
+    has the holders give PyTorch's cache back when its wait begins, when the
+    pool changes, and before it is let go: not at each reading, which would
+    trim a generating model's cache at each of its steps."""
+    folders = {k: _pipeline(tmp_path / "models" / k, unet_mb=1000) for k in "ab"}
+    with _stub_host(
+        tmp_path,
+        stub_python,
+        {"headroom_mb": 0, "wait_timeout_s": 60.0},
+        WFPY_STUB_FREE_MB=2000,
+        WFPY_STUB_STEP_S=0.1,
+    ) as host:
+        a = host.request(_load(folders["a"], key="a", name="a"), timeout=60)
+        generating = host.submit({**_generate(tmp_path, folders["a"], 40), "key": "a"})
+        assert host.wait_for_event("step", 2, timeout=60)
+        rid = host.submit(_load(folders["b"], key="b", name="b"))
+        assert host.wait(generating, 60)["outputs"]
+        b = host.wait(rid, 60)
+    assert [made["name"] for made in b["madeRoom"]] == ["a"]
+    log = [e for e in _log(tmp_path) if e["pid"] == a["pid"]]
+    steps = [i for i, e in enumerate(log) if e["event"] == "pipe.step"]
+    assert len(steps) == 40
+    during = [e for e in log[steps[0] : steps[-1]] if e["event"] == "torch.cuda.empty_cache"]
+    # The wait's first reading, perhaps a change of the pool as the load
+    # came: not one at each of the twenty or so readings of the wait.
+    assert len(during) <= 3, during
+
+
+#: A wfpy with a host that holds a loaded model's process and an empty one
+#: (a release left it warm), which prints the three pids and waits.
+_A_LOADED_AND_AN_EMPTY_PROCESS = """
+import sys, time
+from wfpy._model_host_client import REGISTRY, HostSpec
+
+def load(key):
+    return {"op": "load", "key": key, "engine": "fake", "name": key, "model": key, "settings": {}}
+
+REGISTRY.run_started()
+host, _ = REGISTRY.host_for(HostSpec(name="two-processes", python=sys.argv[1]))
+a = host.request(load("a"), timeout=60)
+b = host.request(load("b"), timeout=60)
+host.request({"op": "release", "key": "b"}, timeout=60)
+print(host.pid, a["pid"], b["pid"], flush=True)
+time.sleep(600)
+"""
+
+
+@_SYSTEMS
+def test_wfpy_killed_outright_leaves_neither_a_loaded_nor_an_empty_process(
+    tmp_path: Path, host_python: str, on_system: str
+) -> None:
+    """No group kill comes when wfpy is killed outright: the host's own end
+    ends its processes, the empty one too. On macOS (``macos-on-linux``)
+    there is no PR_SET_PDEATHSIG to end them as well."""
+    script = tmp_path / "wfpy_run.py"
+    script.write_text(_A_LOADED_AND_AN_EMPTY_PROCESS)
+    # wfpy on this interpreter, which has it; the host on the stand-ins'.
+    proc = subprocess.Popen(
+        [sys.executable, str(script), host_python],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path, on_system),
+    )
+    pids: list[int] = []
+    try:
+        assert proc.stdout is not None
+        pids = [int(word) for word in proc.stdout.readline().split()]
+        assert len(pids) == 3
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(30)
+        assert _gone_within(pids, 15), [pid for pid in pids if _alive(pid)]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(30)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        for pid in pids:
+            if _alive(pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
