@@ -32,7 +32,9 @@ parameter.
 
 With a **single** declared output port, wfpy does `result.get(port_name)` on a returned
 dict. So this emits **nothing at all**, with no error, and the run reaches quiescence
-early:
+early. The run prints one line the first time each action of a node does it
+(`[wfpy][task] prepare.prepare returned a dict with no key 'Job', its only output port, so
+it emitted nothing (the dict's keys: 'kernel', 'name'). ...`), and nothing more:
 
 ```python
 @action(consumes={"Kernel": 1}, produces={"Job": 1})

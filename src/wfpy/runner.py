@@ -75,6 +75,7 @@ from wfpy.graph import (
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
+    warn_second_producers,
 )
 from wfpy.types import File, PortDescriptor, PortInstance, Resource, infer_resource_kind
 
@@ -470,6 +471,12 @@ class RuntimeActor:
         # Whether its last firing was replayed from another run's journal.
         self.replayed = False
 
+        # The actions of this actor that have returned a dict with no key of
+        # their only output port, said once a run each
+        # (`_action_runtime._say_dict_without_its_port`). Not checkpointed: a
+        # resumed run is another run, and says it again.
+        self.said_dicts_without_port: set[str] = set()
+
         # Conversation history used for UI/debug overlays; only stateful agents
         # feed it back into subsequent requests.
         self.chat_history: list[dict[str, str]] = []
@@ -771,7 +778,10 @@ def build_plan(
                 raise recorded.exc
             if recorded is not None:
                 continue
-            sub_graph = _build_workflow_graph(ra.meta)
+            # Built with the arguments the parent's call gave it
+            # (`core._nested_workflow_arguments`), for each instance its own.
+            args, kwargs = nested_workflow_arguments(ra.instance)
+            sub_graph = _build_workflow_graph(ra.meta, args, kwargs)
             sub_plan = build_plan(sub_graph, ra.meta)
             _inherit_plan_config(plan, sub_plan)
             ra.sub_plan = sub_plan
@@ -841,8 +851,26 @@ def _declared_port_sources(wf_def: WorkflowDef) -> dict[str, dict[str, Any]]:
     return sources
 
 
-def _build_workflow_graph(wf_def: WorkflowDef) -> WorkflowGraph:
-    """Execute a @workflow builder function to produce its WorkflowGraph."""
+def nested_workflow_arguments(instance: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """The ``(args, kwargs)`` a parent's call gave the nested workflow
+    ``instance``: none for a workflow that is not nested."""
+    arguments = getattr(instance, "_wfpy_workflow_arguments", None)
+    if arguments is None:
+        return (), {}
+    args, kwargs = arguments
+    return tuple(args), dict(kwargs)
+
+
+def _build_workflow_graph(
+    wf_def: WorkflowDef,
+    args: tuple[Any, ...] = (),
+    kwargs: dict[str, Any] | None = None,
+) -> WorkflowGraph:
+    """Execute a @workflow builder function to produce its WorkflowGraph.
+
+    ``args`` and ``kwargs`` are what the builder is called with: a nested
+    workflow's are its parent's call's (`nested_workflow_arguments`); a
+    workflow run on its own takes its defaults."""
     graph = WorkflowGraph(name=wf_def.name)
     graph.factory_name = wf_def.factory_name
     if wf_def.factory_name:
@@ -872,7 +900,7 @@ def _build_workflow_graph(wf_def: WorkflowDef) -> WorkflowGraph:
 
                 prev = sys_mod.getprofile()
                 sys_mod.setprofile(_trace)
-                builder_fn()
+                builder_fn(*args, **(kwargs or {}))
             finally:
                 try:
                     if sys_mod is not None:
@@ -897,6 +925,10 @@ def _build_workflow_graph(wf_def: WorkflowDef) -> WorkflowGraph:
                     from wfpy.graph import connect
 
                     connect(src_str, tgt_str)
+    # Once the nodes have their names: a mistake of wiring that changes
+    # nothing of the run is said, not left to the queue trace alone.
+    definition = wf_def.builder_fn or wf_def.cls
+    warn_second_producers(graph, getattr(definition, "__module__", None))
     return graph
 
 
@@ -1307,10 +1339,9 @@ def _seed_inputs(plan: FifoPlan, inputs: dict[str, Any]) -> None:
 
 
 def _report_leftover_tokens(plan: FifoPlan) -> None:
-    """Warn about tokens left in non-output queues."""
-    for q in plan.all_queues:
-        if q.size() > 0 and all(q not in qs for qs in plan.wf_output_queues.values()):
-            logger.warning("Leftover tokens in queue %s: %d item(s)", q.id, q.size())
+    """Warn about tokens left in non-output queues, a sub-workflow's too."""
+    for entry in _art_runtime.leftover_queues(plan):
+        logger.warning("Leftover tokens in queue %s: %d item(s)", entry["queueId"], entry["count"])
 
 
 # ═══════════════════════════════════════════════════════════════════════════

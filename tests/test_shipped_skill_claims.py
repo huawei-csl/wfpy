@@ -128,8 +128,15 @@ class TestWhatAnActionReturns:
 
         return run(wf, {"Kernel": "k"}, out_dir=tmp_path)["Out"]
 
-    def test_a_dict_without_the_port_emits_nothing_and_raises_nothing(self, tmp_path):
+    def test_a_dict_without_the_port_emits_nothing_and_raises_nothing(self, tmp_path, capsys):
         assert self.one_output(tmp_path, lambda k: {"kernel": k, "name": "x"}) is None
+        # It is said, in one line, and nothing more.
+        said = [line for line in capsys.readouterr().out.splitlines() if "no key" in line]
+        assert said == [
+            "[wfpy][task] prepare.prepare returned a dict with no key 'Job', its only output "
+            "port, so it emitted nothing (the dict's keys: 'kernel', 'name'). Return the "
+            "value itself, or {'Job': value}."
+        ]
 
     def test_the_three_shapes_that_emit(self, tmp_path):
         assert self.one_output(tmp_path / "a", JobSpec) == ["got:JobSpec(kernel='k')"]
@@ -762,9 +769,147 @@ class TestWiring:
             connect(b.Out, t.In)
             connect(t.Out, "Out")
 
-        result = run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="fan-in")
+        with pytest.warns(UserWarning) as warned:
+            result = run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="fan-in")
         assert result == {"Out": ["t:\"a:'x'\""]}
         assert leftovers(tmp_path, "fan-in") == [{"queueId": "b.Out-->t.In", "count": 1}]
+        # Said when the graph is built, at the second `connect()`.
+        [said] = [w for w in warned if "connected into this input port" in str(w.message)]
+        assert str(said.message).startswith(
+            "t.In: b.Out is connected into this input port after a.Out."
+        )
+        assert said.filename == __file__
+        assert "connect(b.Out, t.In)" in Path(__file__).read_text().splitlines()[said.lineno - 1]
+
+    def test_a_viewer_reads_every_producer(self, tmp_path):
+        from wfpy import viewer
+
+        @viewer
+        class Show:
+            class Ports:
+                In = Port[str](direction="in")
+
+        @workflow(inputs={"A": str, "B": str}, outputs={})
+        def wf() -> None:
+            a, b, show = Upper(tag="a"), Upper(tag="b"), Show()
+            connect("A", a.In)
+            connect("B", b.In)
+            connect(a.Out, show.In)
+            connect(b.Out, show.In)
+
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            run(wf, {"A": "x", "B": "y"}, out_dir=tmp_path, run_id="viewer")
+        assert leftovers(tmp_path, "viewer") == []
+
+    def test_a_sub_workflow_s_leftovers_are_named_by_its_path(self, tmp_path):
+        @task
+        class Two:
+            class Ports:
+                A = Port[str](direction="in")
+                B = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"A": 1, "B": 1}, produces={"Out": 1})
+            def both(self, a: str, b: str) -> str:
+                return a + b
+
+        @workflow(inputs={"X": str}, outputs={"Out": str})
+        def stuck() -> None:
+            copy, two = Upper(tag="c"), Two()
+            connect("X", copy.In)
+            connect(copy.Out, two.A)  # B is never fed
+            connect(two.Out, "Out")
+
+        @workflow(inputs={"X": str}, outputs={"Out": str})
+        def middle() -> None:
+            first, inner = Upper(tag="f"), stuck()
+            connect("X", first.In)
+            connect(first.Out, inner.X)
+            connect(inner.Out, "Out")
+
+        @workflow(inputs={"X": str}, outputs={"Out": str})
+        def top() -> None:
+            child = middle()
+            connect("X", child.X)
+            connect(child.Out, "Out")
+
+        assert run(top, {"X": "a"}, out_dir=tmp_path, run_id="nested") == {"Out": None}
+        assert leftovers(tmp_path, "nested") == [
+            {
+                "queueId": "child/inner:copy.Out-->two.A",
+                "count": 1,
+                "instancePath": ["child", "inner"],
+            }
+        ]
+        # The path is the one the journal names the instance's nodes by.
+        journal = (tmp_path / "nested" / "run.wf-journal.jsonl").read_text().splitlines()
+        assert "child/inner/copy" in {json.loads(line).get("actor") for line in journal}
+
+    def test_a_sub_workflow_fires_only_with_a_token_on_every_input(self, tmp_path):
+        @task
+        class Prompts:
+            _sent: int = 0
+
+            class Ports:
+                Out = Port[str](direction="out")
+
+            @action(consumes={}, produces={"Out": 1})
+            @guard(lambda self: self._sent < 4)
+            def emit(self) -> str:
+                self._sent += 1
+                return f"p{self._sent}"
+
+        @task
+        class Paint:
+            _batch: int = 0
+
+            class Ports:
+                Prompt = Port[str](direction="in")
+                Batch = Port[int](direction="in")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"Prompt": 1, "Batch": 1}, produces={"Out": 1})
+            def first(self, prompt: str, batch: int) -> str:
+                self._batch = batch
+                return f"{prompt}x{batch}"
+
+            @action(consumes={"Prompt": 1}, produces={"Out": 1})
+            @guard(lambda self, prompt: self._batch > 0)
+            def more(self, prompt: str) -> str:
+                return f"{prompt}x{self._batch}"
+
+        @workflow(inputs={"Prompt": str, "Batch": int}, outputs={"Out": str})
+        def painter() -> None:
+            p = Paint()
+            connect("Prompt", p.Prompt)
+            connect("Batch", p.Batch)
+            connect(p.Out, "Out")
+
+        @workflow(inputs={"Batch": int}, outputs={"Out": str})
+        def nested() -> None:
+            prompts, paint = Prompts(), painter()
+            connect(prompts.Out, paint.Prompt)
+            connect("Batch", paint.Batch)
+            connect(paint.Out, "Out")
+
+        @workflow(inputs={"Batch": int}, outputs={"Out": str})
+        def flat() -> None:
+            prompts, paint = Prompts(), Paint()
+            connect(prompts.Out, paint.Prompt)
+            connect("Batch", paint.Batch)
+            connect(paint.Out, "Out")
+
+        assert run(nested, {"Batch": 2}, out_dir=tmp_path, run_id="nested") == {"Out": ["p1x2"]}
+        assert leftovers(tmp_path, "nested") == [
+            {"queueId": "prompts.Out-->paint.Prompt", "count": 3}
+        ]
+        assert run(flat, {"Batch": 2}, out_dir=tmp_path, run_id="flat") == {
+            "Out": ["p1x2", "p2x2", "p3x2", "p4x2"]
+        }
+        assert leftovers(tmp_path, "flat") == []
 
     def test_a_run_in_which_nothing_fired_writes_no_queue_trace(self, tmp_path):
         @workflow(inputs={"In": str}, outputs={"Out": str})

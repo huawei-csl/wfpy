@@ -54,6 +54,30 @@ def _ordered_internal_actions(actor: Any) -> list[ActionDef]:
     return sorted(actions, key=_priority_key)
 
 
+def _say_dict_without_its_port(
+    actor: Any, action: str, port: str, result: dict[Any, Any], plan: Any
+) -> None:
+    """One line, the first time in a run an action of ``actor`` returns a
+    dict with no key of its only output port: wfpy reads such a dict as a
+    port map (``result.get(port)``), so nothing was emitted. What runs is
+    not changed; it is said."""
+    said: set[str] | None = getattr(actor, "said_dicts_without_port", None)
+    if said is None:
+        said = set()
+        actor.said_dicts_without_port = said
+    if action in said:
+        return
+    said.add(action)
+    name = "/".join([*getattr(plan, "overlay_path_prefix", []), actor.name])
+    keys = ", ".join(repr(key) for key in result) or "none"
+    print(
+        f"[wfpy][task] {name}.{action} returned a dict with no key {port!r}, its only "
+        f"output port, so it emitted nothing (the dict's keys: {keys}). Return the "
+        f"value itself, or {{{port!r}: value}}.",
+        flush=True,
+    )
+
+
 def _try_fire_action(
     actor: Any,
     adef: ActionDef,
@@ -269,6 +293,8 @@ def _try_fire_action(
             elif isinstance(result, dict) and len(produces) == 1:
                 # Single declared output may still be returned as {port_name: value}
                 port_name = next(iter(produces))
+                if port_name not in result:
+                    _say_dict_without_its_port(actor, adef.name, port_name, result, plan)
                 val = _normalize_internal_output(port_name, result.get(port_name))
                 if val is not None:
                     for q in actor.out_queues.get(port_name, []):

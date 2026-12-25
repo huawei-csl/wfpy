@@ -610,15 +610,7 @@ class QueueTraceCollector:
     def build(self, finished_at: str, plan: Any) -> dict[str, Any]:
         """Build the final queue trace JSON."""
 
-        leftovers: list[dict[str, Any]] = []
-        for q in plan.all_queues:
-            if q.size() > 0 and all(q not in queues for queues in plan.wf_output_queues.values()):
-                leftovers.append(
-                    {
-                        "queueId": q.id,
-                        "count": q.size(),
-                    }
-                )
+        leftovers = leftover_queues(plan)
 
         return {
             "version": 1,
@@ -640,6 +632,41 @@ class QueueTraceCollector:
             ],
             "leftovers": leftovers,
         }
+
+
+def leftover_queues(plan: Any, instance_path: list[str] | None = None) -> list[dict[str, Any]]:
+    """The queues that hold tokens, at any depth: the ``leftovers`` of the
+    queue trace.
+
+    A queue of the workflow run is ``{"queueId", "count"}``, as it always
+    was. A queue inside a sub-workflow is named by the path of the instance
+    it is in, as the firing journal names that instance's actors
+    (``child/inner``), then ``:`` and its id in that workflow
+    (``child/inner:copy.Out-->two.A``), and says the path as the steps do
+    (``instancePath``): two instances of one workflow have queues of the same
+    id, and a reader matching ids against the top-level graph's edges must
+    not find a nested one there. A workflow's output queues are left out at
+    every depth: their tokens were handed on.
+    """
+    path = instance_path or []
+    found: list[dict[str, Any]] = []
+    for q in plan.all_queues:
+        if q.size() <= 0 or any(q in queues for queues in plan.wf_output_queues.values()):
+            continue
+        if not path:
+            found.append({"queueId": q.id, "count": q.size()})
+        else:
+            found.append(
+                {
+                    "queueId": f"{'/'.join(path)}:{q.id}",
+                    "count": q.size(),
+                    "instancePath": list(path),
+                }
+            )
+    for actor in plan.actors:
+        if actor.kind == "workflow" and actor.sub_plan:
+            found.extend(leftover_queues(actor.sub_plan, [*path, actor.name]))
+    return found
 
 
 def _collect_queue_snapshot(

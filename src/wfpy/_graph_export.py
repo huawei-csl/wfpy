@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from wfpy import _source_text
@@ -211,6 +212,69 @@ def _factory_parameter_entries(
             parameter["value"] = repr(known.get("value"))
         if name in expressions:
             parameter["expression"] = expressions[name]
+        parameters.append(parameter)
+    return parameters, definition_params
+
+
+def _workflow_parameter_entries(
+    rec: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """A node of a nested function workflow whose ``def`` takes parameters
+    (``c = child(k=5)``): its parameters as a task's are said -- the value
+    its body was given (``value``), the call's text where the call writes it
+    (``expression``) -- and its definition's, the ``def``'s signature
+    (``defaultValue`` only where it declares one). None when it takes none."""
+    wf_def: WorkflowDef = rec.meta
+    fn = wf_def.builder_fn
+    if fn is None:
+        return None
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    params = [
+        p for p in signature.parameters.values() if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+    ]
+    if not params:
+        return None
+    from wfpy.runner import nested_workflow_arguments
+
+    args, kwargs = nested_workflow_arguments(rec.instance)
+    try:
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values: dict[str, Any] = dict(bound.arguments)
+    except TypeError:
+        values = {}
+    definition = getattr(rec.instance, "_wfpy_definition", None)
+    written: dict[str, dict[str, str]] = {}
+    found = _source_text.function_at(definition)
+    if found is not None:
+        text, node = found
+        written = {p["name"]: p for p in _source_text.signature_parameters(text, node)}
+    positional = [p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    expressions = _source_text.call_expressions(
+        _source_text.instantiation_call(getattr(rec.instance, "_wfpy_source", None), wf_def.name),
+        positional,
+    )
+    parameters: list[dict[str, Any]] = []
+    definition_params: list[dict[str, Any]] = []
+    for p in params:
+        declared = written.get(p.name, {})
+        type_name = declared.get("type") or (
+            "Any" if p.annotation is p.empty else _display_type(p.annotation)
+        )
+        definition_param: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}
+        if "defaultValue" in declared:
+            definition_param["defaultValue"] = declared["defaultValue"]
+        elif p.default is not p.empty:
+            definition_param["defaultValue"] = _source_text.python_literal(p.default)
+        definition_params.append(definition_param)
+        parameter: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}
+        if p.name in values:
+            parameter["value"] = repr(values[p.name])
+        if p.name in expressions:
+            parameter["expression"] = expressions[p.name]
         parameters.append(parameter)
     return parameters, definition_params
 
@@ -1001,7 +1065,9 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                         "arguments": [{"name": "run", "value": _wf_string_literal(run_path)}],
                     }
                 ]
-            factory_entries = _factory_parameter_entries(rec)
+            # Its own parameters where its `def` takes some, else a
+            # factory's: `factory(...)()` gives the factory's alone.
+            factory_entries = _workflow_parameter_entries(rec) or _factory_parameter_entries(rec)
             if factory_entries is not None:
                 meta["parameters"], meta["definitionParams"] = factory_entries
             for port_name, port_type in rec.meta.input_names.items():

@@ -437,6 +437,28 @@ def factory_positional_names(definition: dict[str, Any] | None) -> list[str] | N
     return names[1:] if method else names
 
 
+def function_at(
+    definition: dict[str, Any] | None,
+) -> tuple[str, ast.FunctionDef | ast.AsyncFunctionDef] | None:
+    """The function whose ``def`` (or one of its decorators) is at
+    ``definition`` ({file, line}), with its file's text: a function
+    workflow's own, whose parameters a nested call gives."""
+    if not definition:
+        return None
+    found = parsed(definition.get("file"))
+    line = definition.get("line")
+    if found is None or not isinstance(line, int):
+        return None
+    text, tree = found
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and line in (
+            node.lineno,
+            *(d.lineno for d in node.decorator_list),
+        ):
+            return text, node
+    return None
+
+
 def signature_parameters(
     text: str, fn: ast.FunctionDef | ast.AsyncFunctionDef, method: bool = False
 ) -> list[dict[str, str]]:

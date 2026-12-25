@@ -1750,6 +1750,63 @@ def workflow(
     return decorator
 
 
+def _nested_workflow_arguments(
+    wf_def: WorkflowDef, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """The arguments a parent's call gives a nested function workflow, as
+    ``(args, kwargs)``, its body called with them when the plan is built.
+
+    Refused here, when the parent's graph is built, in the words a task's
+    parameters are refused in: a call its body would refuse otherwise fails
+    later, inside wfpy, or not at all (an argument dropped on the way)."""
+    fn = wf_def.builder_fn
+    try:
+        signature = inspect.signature(fn) if fn is not None else None
+    except (TypeError, ValueError):
+        signature = None
+    if signature is None:
+        return tuple(args), dict(kwargs)
+    try:
+        signature.bind(*args, **kwargs)
+    except TypeError as exc:
+        params = signature.parameters
+        kinds = [p.kind for p in params.values()]
+        named = {
+            name
+            for name, p in params.items()
+            if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+        }
+        if inspect.Parameter.VAR_KEYWORD not in kinds:
+            unexpected = sorted(set(kwargs) - named)
+            if unexpected:
+                names = ", ".join(repr(name) for name in unexpected)
+                raise TypeError(f"{wf_def.name}() got unexpected parameter(s): {names}") from None
+        positional = [
+            p for p in params.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if inspect.Parameter.VAR_POSITIONAL not in kinds and len(args) > len(positional):
+            raise TypeError(
+                f"{wf_def.name}() takes {len(positional)} positional parameter(s) "
+                f"but {len(args)} were given"
+            ) from None
+        given = {p.name for p in positional[: len(args)]}
+        twice = sorted(given & set(kwargs))
+        if twice:
+            raise TypeError(
+                f"{wf_def.name}() got more than one value for parameter {twice[0]!r}"
+            ) from None
+        for name, p in params.items():
+            if (
+                p.default is p.empty
+                and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+                and name not in given
+                and name not in kwargs
+            ):
+                raise TypeError(f"{wf_def.name}() missing required parameter {name!r}") from None
+        raise TypeError(f"{wf_def.name}(): {exc}") from None
+    return tuple(args), dict(kwargs)
+
+
 def _process_workflow_function(
     fn: Any,
     inputs: dict[str, Any] | None,
@@ -1794,7 +1851,12 @@ def _process_workflow_function(
             )
 
         if graph is not None and nested:
+            # The child's body runs later, when the plan is built
+            # (`runner.build_plan`): what the caller wrote is kept on the
+            # instance for it, and checked now, as a task's are.
+            arguments = _nested_workflow_arguments(wf_def, args, kwargs)
             proxy = _make_workflow_proxy(wf_def)
+            proxy._wfpy_workflow_arguments = arguments
             if instance_path is not None:
                 from wfpy._workflow_instance import load_workflow_instance
 

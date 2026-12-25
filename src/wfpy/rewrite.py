@@ -41,6 +41,7 @@ from wfpy._drawable_source import (
 )
 from wfpy._source_bytes import SourceError, SourceFile, lenient_text, read_source
 from wfpy._source_repair import SourceFault
+from wfpy.graph import READS_EVERY_PRODUCER, second_producer_notice
 from wfpy._source_text import python_literal, writable_between
 from wfpy.types import ResourceNames, port_side_by_name, port_without_direction_notice, resource_names, type_text
 from wfpy.workflow_identity import (
@@ -1613,6 +1614,39 @@ def _put_in_place(file_path: str, data: bytes) -> None:
             except OSError:
                 pass
         raise
+
+
+def _second_producer_notices(node_id: str, edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The warnings of node ``node_id`` of a static graph for each producer
+    its edges connect into one of its input ports after another, in the
+    order the source writes them: the runtime's text
+    (`graph.second_producer_notice`), at the later `connect()`."""
+
+    def written(end: dict[str, Any]) -> str:
+        if end.get("kind") == "workflow":
+            return f'"{end.get("port", "")}"'
+        return f"{end.get('nodeId', '')}.{end.get('port', '')}"
+
+    first: dict[str, str] = {}
+    notices: list[dict[str, Any]] = []
+    for edge in edges:
+        target = edge.get("to") or {}
+        if target.get("kind") != "node" or target.get("nodeId") != node_id:
+            continue
+        port_name = str(target.get("port", ""))
+        producer = written(edge.get("from") or {})
+        earlier = first.setdefault(port_name, producer)
+        if earlier == producer:
+            continue
+        notice: dict[str, Any] = {
+            "severity": "warning",
+            "code": "second_producer",
+            "message": second_producer_notice(f"{node_id}.{port_name}", earlier, producer),
+        }
+        if isinstance(edge.get("location"), dict):
+            notice["location"] = dict(edge["location"])
+        notices.append(notice)
+    return notices
 
 
 def load_module(file_path: str) -> tuple[cst.Module, str, str]:
@@ -4378,6 +4412,13 @@ class RewriteEngine:
                 if "location" in entry:
                     notice["location"] = dict(entry["location"])
                 notices.append(notice)
+            # The runtime warns of a producer connected into an input port
+            # after another (`graph.warn_second_producers`) when the graph is
+            # built; nothing is run here, so the graph says it on the node, in
+            # the runtime's words and at the second `connect()`.
+            # Said only of a node whose kind is known: a viewer reads them all.
+            if defined[ref] is not None and defined[ref][0] not in READS_EVERY_PRODUCER:
+                notices.extend(_second_producer_notices(name, edges))
             node["ports"] = ports
             if notices:
                 # A warning is no fault of the graph: the node is not

@@ -6505,7 +6505,12 @@ class TestNestedWorkflows:
             outputs = run(parent, inputs={"Input": 3}, out_dir=str(tmp_path), verbose=True)
 
         assert outputs["Output"] == [3]
-        assert not any("Leftover tokens in queue" in r.message for r in caplog.records)
+        # The child's own quiescence, after each of its firings, says
+        # nothing; the run's end names the token it left, once, by the
+        # child's path.
+        assert [r.message for r in caplog.records if "Leftover tokens in queue" in r.message] == [
+            "Leftover tokens in queue nested:WF.In-->stalled.In: 1 item(s)"
+        ]
 
 
 class TestParallelSchedulerAsksAgain:

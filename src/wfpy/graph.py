@@ -65,6 +65,89 @@ def _definition_location(definition: Any) -> dict[str, Any]:
     return {"file": file, "line": start}
 
 
+# The kinds of node that read every producer connected into one input port:
+# a viewer takes every queue's tokens, a streamblocks node one from each.
+# Every other node reads the first producer's queue alone.
+READS_EVERY_PRODUCER = frozenset({"viewer", "streamblocks"})
+
+
+def second_producer_notice(port: str, first: str, second: str) -> str:
+    """What wfpy says of a second producer connected into one input port:
+    ``port`` the input (``t.In``), ``first`` the producer connected first
+    and ``second`` the other (``a.Out``, or a boundary input as ``"A"``).
+    The runtime's warning and the sidecar's are this one text."""
+    return (
+        f"{port}: {second} is connected into this input port after {first}. An input "
+        f"port reads one producer: the node reads {first} and never reads what "
+        f"{second} sends. Give the node an input port for each producer, or put a "
+        "node that merges them in front of it."
+    )
+
+
+def _endpoint_text(endpoint: Any) -> str:
+    """A connection's end as the ``connect()`` call writes it."""
+    if isinstance(endpoint, str):
+        return f'"{endpoint}"'
+    if isinstance(endpoint, ControlPortInstance):
+        return f"{endpoint.control_name}.{endpoint.port_name}"
+    if isinstance(endpoint, PortInstance):
+        name = getattr(endpoint.actor_instance, "_wfpy_instance_name", "") or "?"
+        descriptor = endpoint.port_descriptor
+        return f"{name}.{descriptor.attr_name or descriptor.name}"
+    return repr(endpoint)
+
+
+def warn_second_producers(graph: WorkflowGraph, module: str | None = None) -> None:
+    """Warn of each producer connected into an input port after another, at
+    the line of its ``connect()``. It changes nothing of the run: the node
+    reads the first, and the other's tokens stay in their queue (the queue
+    trace's ``leftovers``). Called once the builder has returned, when the
+    nodes have the names the workflow's locals give them.
+
+    ``module`` is the name of the module of the workflow's function, whose
+    registry counts the warning as one raised there would be."""
+    import sys
+    import warnings
+
+    kinds: dict[int, str] = {}
+    for record in graph.actors.values():
+        meta = record.meta
+        kinds[id(record.instance)] = meta.kind if isinstance(meta, TaskMeta) else "workflow"
+    first: dict[tuple[int, str], Any] = {}
+    for conn in graph.connections:
+        target = conn.to_port
+        if not isinstance(target, PortInstance):
+            continue
+        owner = target.actor_instance
+        if kinds.get(id(owner)) in READS_EVERY_PRODUCER:
+            continue
+        key = (id(owner), target.port_name)
+        earlier = first.setdefault(key, conn.from_port)
+        if earlier is conn.from_port or _endpoint_text(earlier) == _endpoint_text(conn.from_port):
+            continue
+        message = second_producer_notice(
+            _endpoint_text(target), _endpoint_text(earlier), _endpoint_text(conn.from_port)
+        )
+        where = conn.source or {}
+        file, line = where.get("file"), where.get("line")
+        if not isinstance(file, str) or not isinstance(line, int):
+            warnings.warn(message, UserWarning, stacklevel=2)
+            continue
+        module_globals = getattr(sys.modules.get(module or ""), "__dict__", None)
+        warnings.warn_explicit(
+            message,
+            UserWarning,
+            file,
+            line,
+            module=module,
+            registry=(
+                module_globals.setdefault("__warningregistry__", {})
+                if isinstance(module_globals, dict)
+                else None
+            ),
+        )
+
+
 @dataclasses.dataclass
 class Connection:
     """A single connection (edge) between two ports."""

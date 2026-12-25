@@ -647,6 +647,28 @@ and Claude Code a turn as well.
     15,258.
 
 ### Changed
+- A second producer connected into one input port is warned of when the
+  graph is built: a `UserWarning` at the line of the later `connect()`,
+  naming the port and both producers (`t.In: b.Out is connected into this
+  input port after a.Out. ...`). The sidecar's graph puts the same text on
+  the node (`metadata.diagnostics`, code `second_producer`), as it does the
+  warning of a port without a direction. The run is unchanged: the node
+  reads the producer connected first. A viewer, which reads every producer,
+  is not warned of, nor in the sidecar's graph a node whose class it does
+  not read.
+- An action with one output port that returns a dict with no key of that
+  port prints one line the first time each action of a node does it in a
+  run, naming the node (by its path in a sub-workflow), the action, the
+  port and the dict's keys. It still emits nothing.
+- `leftovers` in `run.wf-queues.json` lists the queues of sub-workflows too,
+  at any depth: `{"queueId": "child/inner:copy.Out-->two.A", "count": 1,
+  "instancePath": ["child", "inner"]}`, the path being the one the firing
+  journal names the instance's nodes by. An entry of the top-level graph is
+  as it was. `wfpy run --verbose` names them in its leftover lines too.
+- The `wfpy-graph-composition` skill says that a sub-workflow fires only
+  when every boundary input holds a token, and takes one from each: a
+  stream on one input beside one token on another is read once, and the
+  rest waits in the parent's queue.
 - Two local models on CUDA whose weights fit together but not with the
   largest generation of a loaded model now take turns, each released for
   the other's load, where before both stayed loaded.
@@ -899,6 +921,18 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A nested function workflow runs with the arguments its parent's call
+  gives it (`c = child(k=5)`, by keyword or by position), each instance with
+  its own, at any depth, in a run, a resumed run and a run replayed at a
+  step. Before, its body was called with no argument when the plan was
+  built, so it ran with its defaults and the call's arguments were dropped
+  without a word. A call the child's `def` does not take is refused when the
+  parent's graph is built, in the words a task's parameters are refused in
+  (`child() got unexpected parameter(s): 'z'`, `child() missing required
+  parameter 'k'`). `wfpy plan --format graph` says them on the node as it
+  says a task's (`parameters` with `value` and `expression`,
+  `definitionParams`), and `--hierarchy` elaborates each instance with its
+  own.
 - A Ctrl-C during `wfpy run` no longer leaves a run that never ends, a
   `RuntimeError: cannot release un-acquired lock` in place of the
   interrupt, or a lock of a queue or of the process held: it was raised
