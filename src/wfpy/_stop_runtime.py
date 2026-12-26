@@ -1042,7 +1042,12 @@ def hard_stop(control: RunControl) -> None:
             pass
     if writer is not None:
         alive = writer.is_alive()
-        if written:
+        # Read once, before the cut: a writer in its record's write at the
+        # deadline has that write given up by the cut and returns, its step
+        # counted, while the cut waits for the write to end; its record is
+        # not on disk all the same, and the line says so as the ledger does.
+        wrote = bool(written)
+        if wrote:
             control.steps = written[0]
         elif control.cut_writes is not None:
             # Past its bound, or ended by an error it said: the writes given
@@ -1051,7 +1056,7 @@ def hard_stop(control: RunControl) -> None:
                 control.steps = control.cut_writes()
             except Exception:  # noqa: BLE001 - the stop still ends
                 pass
-        if not written and alive:
+        if not wrote and alive and not (control.run_dir / "run.wf-run.json").is_file():
             _flush_stdout()  # what the run printed comes before, in a log of both
             say(
                 f"wfpy: the run's record and trace were not written within {STOP_WAITS_S} s "

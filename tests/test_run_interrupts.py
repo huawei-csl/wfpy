@@ -1536,6 +1536,73 @@ def test_a_stop_at_once_with_large_tokens_keeps_its_bound_and_its_line(
     assert "resume it from its journal" in said[-1] and "--at-step" not in said[-1], said
 
 
+_MAIN = "from wfpy.cli import main; main()"
+
+#: The stop's writer's record (``run.wf-run.json``) written half, then held
+#: until the stop at once, past its deadline, gives up on the writes into
+#: the run's folder; then written whole, which the cut refuses: the writer
+#: returns, its step counted, while the stop's cut waits for that write.
+_RECORD_AT_THE_DEADLINE = """
+import os, pathlib, threading, time
+import wfpy._run_artifacts as _art
+
+_write_text = pathlib.Path.write_text
+
+
+def _held(self, text, *args, **kwargs):
+    if self.name.startswith("run.wf-run.json") and self.name.endswith("tmp") and (
+        threading.current_thread().name == "wfpy-stop-record"
+    ):
+        _write_text(self, text[: len(text) // 2], *args, **kwargs)
+        pathlib.Path(os.environ["MARKS"], "record-held").touch()
+        deadline = time.monotonic() + 60
+        while str(self.parent) not in _art._CUT and time.monotonic() < deadline:
+            time.sleep(0.005)
+    return _write_text(self, text, *args, **kwargs)
+
+
+pathlib.Path.write_text = _held
+"""
+
+
+@pytestmark_posix
+def test_a_stop_at_once_whose_record_write_ends_at_the_cut_says_it_was_not_written(
+    tmp_path: Path,
+) -> None:
+    """The stop's writer in its record's write at the deadline: the cut
+    gives the write up and the writer returns, its step counted, while the
+    cut waits for it. The run ended with no record, the ledger's line saying
+    so (``recordWritten``), and no line on stderr, since the line was said
+    from the writer's return (CI, 3.10 and 3.12, 30 MB tokens). The line is
+    said from what the cut left: the record is not on disk."""
+    flow = tmp_path / "flow.py"
+    flow.write_text(_BIG_FLOW)
+    out = tmp_path / "out"
+    (tmp_path / "marks").mkdir()
+    proc = _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + _RECORD_AT_THE_DEADLINE + _MAIN,
+         "wfpy", "run", str(flow), "--workflow", "flow", "--out-dir", str(out), "--run-id", "r"],
+        {**_env(tmp_path), "BIG": "1000"},
+    )  # fmt: skip
+    _wait_for(tmp_path / "marks" / "holding", proc)
+    _interrupt(proc, "pid")
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    assert (tmp_path / "marks" / "record-held").exists(), stderr
+    run_dir = out / "r"
+    assert not (run_dir / "run.wf-run.json").exists()
+    files = sorted(str(f.relative_to(out)) for f in out.rglob("*") if f.is_file())
+    assert not [f for f in files if f.endswith("tmp") or ".live." in f], files
+    entry = _ledger_line(out, "r")
+    assert entry["recordWritten"] is False and entry["error"]["resumeBy"] == "journal", entry
+    said = _lines(stderr)
+    assert len(said) == 3 and "were not written within" in said[1], said
+    assert "resume it from its journal" in said[-1], said
+
+
 @pytestmark_posix
 @pytest.mark.parametrize("disk", ["fast", "slow"])
 def test_a_stop_at_once_with_a_firing_closing_ends_within_its_bound(
