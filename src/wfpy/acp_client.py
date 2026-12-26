@@ -444,6 +444,64 @@ def _turn_error(exc: Exception, model: Optional[str]) -> ACPTurnError:
     name = data.get("errorName") if isinstance(data, dict) else None
     return ACPTurnError(str(exc), model=model, error_name=str(name) if name else None)
 
+#: Seconds of each step of an agent's end: its stdin closed, then SIGTERM,
+#: then SIGKILL (`acp.transports.spawn_stdio_transport`'s own steps).
+_AGENT_END_S = 2.0
+
+
+@asynccontextmanager
+async def _spawn_agent_process(
+    client: Any, argv: list[str], *, env: Optional[dict[str, str]], limit: int
+) -> AsyncGenerator[tuple[Any, Any], None]:
+    """`acp.spawn_agent_process`, with the agent in a process group of its
+    own (`_child_group.GROUP`, set in the child before the agent's program
+    runs): the Ctrl-C a terminal sends to wfpy's group does not end the turn
+    that the first stop waits for. The library takes no such argument
+    (agent-client-protocol 1.0: `spawn_stdio_transport` passes only `stderr`,
+    `limit` and `shutdown_timeout` on), so the process is started here as it
+    starts it, with its environment, pipes and end."""
+    from acp.transports import default_environment
+
+    from wfpy import _child_group
+
+    merged = dict(default_environment())
+    if env:
+        merged.update(env)
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=merged,
+        limit=limit,
+        **_child_group.GROUP,
+    )
+    _child_group.hold(process.pid)
+    try:
+        connection = ClientSideConnection(client, process.stdin, process.stdout)
+        try:
+            yield connection, process
+        finally:
+            await connection.close()
+    finally:
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+                await asyncio.wait_for(process.stdin.wait_closed(), timeout=_AGENT_END_S)
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(process.wait(), timeout=_AGENT_END_S)
+        except asyncio.TimeoutError:
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=_AGENT_END_S)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+        _child_group.release(process.pid)
+
+
 class ACPClient:
     """
     Async client for communicating with opencode via ACP protocol.
@@ -486,11 +544,11 @@ class ACPClient:
         
         # Spawn agent process using the ACP library
         # Increase buffer limit to 10MB to handle large JSON-RPC messages
-        self._context_manager = acp.spawn_agent_process(
+        self._context_manager = _spawn_agent_process(
             self.client,
-            *self.agent_argv,
+            self.agent_argv,
             env=self.env,
-            transport_kwargs={"limit": 10 * 1024 * 1024}  # 10MB buffer
+            limit=10 * 1024 * 1024,  # 10MB buffer
         )
         
         # Enter the context manager

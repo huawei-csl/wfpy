@@ -52,6 +52,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wfpy import _generation_runtime as gen
+from wfpy._stdio_runtime import say
+from wfpy.connectors import SettingRefused
 
 if TYPE_CHECKING:
     from wfpy._http_media_client import Reply, Session
@@ -502,7 +504,9 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
     """The server an agent names (docs/proposals/generation-agents.md,
     Endpoint, key and model): a ``[models.*]`` table of ``engine = "http"``,
     else ``provider/model`` of a provider with a default endpoint, else the
-    model's name as written with ``endpoint=``."""
+    model's name as written with ``endpoint=``. What it refuses is a
+    ``SettingRefused``: wfpy's message to the person, which the firing's
+    error keeps (`invoke`), said by ``wfpy run`` in one line."""
     from wfpy import connectors
     from wfpy._agent_tools_runtime import _API_KEY_ENV
 
@@ -512,7 +516,7 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
     model = name
     if table is not None:
         if table.engine != "http":
-            raise ValueError(
+            raise connectors.SettingRefused(
                 f"model {name!r} is the [models.{name}] table of engine = {table.engine!r} "
                 f"({table.origin or 'default'}), which runs on transport='local': a table of "
                 "transport='http-media' says engine = \"http\""
@@ -533,7 +537,7 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
         )
     endpoint = (endpoint or default.get("endpoint") or "").rstrip("/")
     if not endpoint:
-        raise ValueError(
+        raise connectors.SettingRefused(
             f"model {name!r} names no server: give endpoint= on the decorator, a "
             f'[models.{name}] table with engine = "http" and its endpoint, or a provider '
             f"with a default endpoint ({_PROVIDERS_SAID})"
@@ -543,21 +547,21 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
         )
     fault = endpoint_fault(endpoint)
     if fault:
-        raise ValueError(f"the endpoint {said_endpoint(endpoint)!r} {fault}")
+        raise connectors.SettingRefused(f"the endpoint {said_endpoint(endpoint)!r} {fault}")
     api = str(
         options.get("api") or (table.api if table else None) or default.get("api") or DEFAULT_API
     )
     if api not in DIALECTS:
-        raise ValueError(f"api {api!r} is none of {', '.join(DIALECTS)}")
+        raise connectors.SettingRefused(f"api {api!r} is none of {', '.join(DIALECTS)}")
     key, key_env = "", None
     if table is not None and table.api_key_env:
         fault = None if providers_own else key_fault(table, endpoint_by, endpoint)
         if fault:
-            raise ValueError(fault)
+            raise connectors.SettingRefused(fault)
         key_env = table.api_key_env
         key = os.environ.get(key_env, "")
         if not key:
-            raise ValueError(
+            raise connectors.SettingRefused(
                 f"[models.{name}] reads its key from {key_env} (api_key_env, "
                 f"{table.origin}), which is not set"
             )
@@ -570,7 +574,9 @@ def resolve_server(spec: Any, options: dict[str, Any], plan_options: dict[str, A
                 break
         else:
             names = " or ".join(_API_KEY_ENV.get(provider, [f"{provider.upper()}_API_KEY"]))
-            raise ValueError(f"{default['endpoint']} needs a key, and {names} is not set")
+            raise connectors.SettingRefused(
+                f"{default['endpoint']} needs a key, and {names} is not set"
+            )
     return Server(
         endpoint=endpoint,
         api=api,
@@ -1260,7 +1266,7 @@ class _Said:
 
     def line(self, text: str) -> None:
         """A line of the run's output."""
-        print(self.text(text))
+        say(self.text(text))
 
 
 def invoke(
@@ -1456,6 +1462,14 @@ def _fire(
             message = str(exc)
         where = f"{instance}: model {str(spec.model)!r} on transport='http-media'"
         error_type: type[Exception] = ValueError if isinstance(exc, ValueError) else RuntimeError
+        if isinstance(exc, Failure) or from_client:
+            # wfpy's own message, whole in the run's line
+            # (`_validation_runtime.told_to_the_person`).
+            error_type = Failure
+        elif isinstance(exc, SettingRefused):
+            # The server the agent names, refused (`resolve_server`): wfpy's
+            # message to the person, about their files or the decorator.
+            error_type = SettingRefused
         debug_meta.update(requests=counts["requests"], fetches=counts["fetches"])
         error = error_type(f"{where}: {message}")
         if from_client and type(exc).__name__ == "Interrupted":

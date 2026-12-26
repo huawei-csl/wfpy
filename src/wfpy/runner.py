@@ -50,11 +50,15 @@ import wfpy._agent_staging_runtime as _staging_runtime
 import wfpy._checkpoint_runtime as _checkpoint_runtime
 import wfpy._journal_runtime as _journal_runtime
 import wfpy._model_host_client as _model_host_client
+import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
+from wfpy._stdio_runtime import say
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
 from wfpy._generation_runtime import prompt_template as generation_template
 from wfpy._generation_runtime import cancelled_by_an_interrupt as generation_cancelled
+from wfpy._elicitation_runtime import ElicitationCancelled
+from wfpy import _agent_firing_events
 from wfpy._node_names import function_of
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
@@ -303,37 +307,149 @@ def _log_put(queue: "Queue", value: Any) -> None:
         log.append((queue, value))
 
 
+def _held(queue: "Queue") -> bool:
+    """Whether a token put on *queue* now is held by the firing running on
+    this thread, its actor's output, until the firing ends."""
+    holds: frozenset[Queue] | None = getattr(_firing_log, "holds", None)
+    return holds is not None and queue in holds
+
+
 class _atomic_firing:
-    """Give a firing's inputs back when it fails.
+    """A firing happens whole or not at all.
+
+    It happened: its inputs consumed, its outputs queued. Or it did not: its
+    inputs back at the head of their queues, in order, no output of it left
+    in a queue, nothing journalled. There is no third state for a checkpoint
+    to save and a resume to repeat. A firing whose body returned has
+    happened, whatever its journal entry's write does: the journal is the
+    record of a firing, not part of what it did (an agent's reply is paid
+    for, and its conversation keeps the turn).
 
     Every actor kind takes its tokens before it runs -- an action after its
     guard, a tool or an agent on entry -- so a firing that raised had already
-    lost them, and nothing saved after the failure could bring them back. This
-    puts each one back at the head of its queue, in order, before the error
-    propagates: the run stops where the firing had not happened.
+    lost them; they are given back before the error propagates. Safe without
+    holding the queues for the whole firing: one actor never fires twice at
+    once, and every queue has one consumer, so nothing else takes from the
+    head meanwhile. A producer appending to the tail is unaffected.
 
-    Safe without holding the queues for the whole firing: one actor never
-    fires twice at once, and every queue has one consumer, so nothing else
-    takes from the head meanwhile. A producer appending to the tail is
-    unaffected.
+    The tokens it puts on its actor's output queues (*actor*'s, when given)
+    are held here, and queued only once the body has returned: what fails
+    before that (an output's copy, an overlay's write, the line printed at
+    the end) leaves no output where a worker downstream could have taken
+    it, and none in a checkpoint beside the inputs given back. The counters
+    the firing spent (its fire count, an agent's firings without input) are
+    put back with its inputs. What the action did beyond its tokens and
+    counters (its task's fields, a conversation, the shared context, files)
+    is not undone, as when an action raises.
+
+    Its journal entry is written by `journal`, after the body and before the
+    outputs are queued, so that an entry of a consumer always follows its
+    producer's. An entry that cannot be written (an interrupt included)
+    leaves the firing happened: its outputs are queued, its inputs and
+    counters stay spent, and the error is raised by `raise_unjournalled`
+    once the firing is closed.
+
+    How it ended is decided here, once, for the run's record and for its
+    tokens alike (*said*, the run's `_stop_runtime.Firing`): by `happened`
+    when the body returns, by the exit when it raises (*outcome_of* reads
+    the error). A firing the stop at once's look found running (`cut`,
+    settled by the look before its end) writes nothing at its end, however
+    it ends: no journal entry, no output queued, no input given back. Its
+    inputs stay taken, as the record says (`Firing.said`'s ``taken``), so
+    what the files of the stop say of the queues is what the look found,
+    whenever its end comes. The step it is not given is the scheduler's
+    reading of the same fact (`_record_actor_fire`).
     """
 
+    def __init__(
+        self,
+        actor: "RuntimeActor | None" = None,
+        said: "_stop_runtime.Firing | None" = None,
+        outcome_of: "Callable[[BaseException], str] | None" = None,
+    ) -> None:
+        self._actor = actor
+        self._said = said
+        self._outcome_of = outcome_of
+        # What the firing took and put, in order: the journal records both.
+        self.taken: list[tuple[Queue, Any]] = []
+        self.put: list[tuple[Queue, Any]] = []
+        self.unjournalled: BaseException | None = None
+        if said is not None:
+            # What the look says it had taken, if it cuts it.
+            said.tokens = self.taken
+
+    def happened(self) -> bool:
+        """The body returned: the firing ended, unless the stop at once's
+        look came first and cut it. Settles its end (`Firing.settle`, one
+        call into C) and says whether it happened: whether its journal entry
+        is written and its outputs queued."""
+        said = self._said
+        return said is None or said.settle(_stop_runtime.ENDED) == _stop_runtime.ENDED
+
+    def journal(self, write: Callable[[], Any]) -> None:
+        """Write the firing's journal entry with *write*, its body done: a
+        failure of the write is kept, to be raised once the firing has
+        happened (`raise_unjournalled`), never undoing it."""
+        try:
+            write()
+        except BaseException as exc:  # noqa: BLE001 - raised after the firing
+            self.unjournalled = exc
+
+    def raise_unjournalled(self) -> None:
+        """Raise the error of an entry that could not be written, if any:
+        the firing it comes after ended, and the error is the run's (a
+        stop's ``cause``), not the firing's (`_step_actor`)."""
+        error, self.unjournalled = self.unjournalled, None
+        if error is not None:
+            with contextlib.suppress(Exception):
+                error._wfpy_unjournalled = True  # type: ignore[attr-defined]
+            raise error
+
     def __enter__(self) -> "_atomic_firing":
-        self._outer = (getattr(_firing_log, "taken", None), getattr(_firing_log, "put", None))
-        _firing_log.taken = []
-        _firing_log.put = []
+        self._outer = (
+            getattr(_firing_log, "taken", None),
+            getattr(_firing_log, "put", None),
+            getattr(_firing_log, "holds", None),
+        )
+        actor = self._actor
+        holds: frozenset[Queue] | None = None
+        if actor is not None:
+            holds = frozenset(q for queues in actor.out_queues.values() for q in queues)
+            self._counters = (actor.fire_count, actor.agent_fire_budget)
+        _firing_log.taken = self.taken
+        _firing_log.put = self.put
+        _firing_log.holds = holds
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        # What the firing took and put, in order: the journal records both.
-        self.taken: list[tuple[Queue, Any]] = _firing_log.taken
-        self.put: list[tuple[Queue, Any]] = _firing_log.put
-        _firing_log.taken, _firing_log.put = self._outer
-        # A firing that succeeded keeps what it took, whatever fails after it.
+        holds = _firing_log.holds
+        _firing_log.taken, _firing_log.put, _firing_log.holds = self._outer
+        said = self._said
         if exc_type is None:
+            if not self.happened():
+                # Cut by the stop at once: nothing of its end is written.
+                return
+            # It happened: its outputs are queued now, in the order it put
+            # them, and it keeps what it took, whatever fails after this.
+            if holds:
+                for queue, value in self.put:
+                    if queue in holds:
+                        queue.publish(value)
             return
+        if said is not None:
+            outcome = (
+                self._outcome_of(exc) if self._outcome_of is not None else _stop_runtime.FAILED
+            )
+            said.settle(outcome, exc)
+            if said.cut:
+                # Cut by the stop at once: its inputs stay taken, none of
+                # its outputs is queued, whatever its end raised.
+                return
+        # It did not: its held outputs are dropped, its inputs given back.
         for queue, value in reversed(self.taken):
             queue.give_back(value)
+        if self._actor is not None:
+            self._actor.fire_count, self._actor.agent_fire_budget = self._counters
 
 
 class Queue:
@@ -369,9 +485,18 @@ class Queue:
         self._lock = threading.Lock()
 
     def enqueue(self, value: Any) -> None:
+        if _held(self):
+            # An output of the firing on this thread: queued when it ends.
+            _log_put(self, value)
+            return
         with self._lock:
             self.items.append(value)
         _log_put(self, value)
+
+    def publish(self, value: Any) -> None:
+        """Queue an output a firing held, once the firing has happened."""
+        with self._lock:
+            self.items.append(value)
 
     def dequeue(self) -> Any:
         with self._lock:
@@ -939,6 +1064,13 @@ def _build_workflow_graph(
                 graph.name_from_the_body(
                     locals_snapshot, function_of(getattr(builder_fn, "__code__", None))
                 )
+                # A node the body holds that belongs to no graph is said, from
+                # the same snapshot of the body's locals the names above are
+                # read from: the names are this graph's nodes, the warning
+                # is of nodes of no graph, so the two passes never meet.
+                from wfpy.graph import warn_held_without_a_graph
+
+                warn_held_without_a_graph(graph, locals_snapshot, builder_fn)
         elif wf_def.cls is not None:
             # Class-based: look for connections attribute or a build() method
             connections = getattr(wf_def.cls, "connections", None)
@@ -1069,7 +1201,12 @@ def _stream_workflow_outputs(plan: FifoPlan, out_dir: Path) -> bool:
                 tokens = queue.try_dequeue(1)
                 if tokens is None:
                     break
-                value = _streamed_output_path(plan, port_name, tokens[0], out_dir)
+                try:
+                    value = _streamed_output_path(plan, port_name, tokens[0], out_dir)
+                except BaseException:
+                    # Not passed on: the token stays the child's, for a resume.
+                    queue.give_back(tokens[0])
+                    raise
                 handler(port_name, value)
                 streamed = True
     return streamed
@@ -1149,6 +1286,8 @@ def execute_plan(
 
             def _record_actor_fire(actor: RuntimeActor) -> None:
                 nonlocal steps
+                if actor.__dict__.pop("_wf_cut", False):
+                    return  # cut by the stop at once: no step (`_step_actor`)
                 steps += 1
                 if plan.queue_trace:
                     plan.queue_trace.record_fire(plan, actor)
@@ -1176,7 +1315,15 @@ def execute_plan(
                         plan.overlay_writer.set_active_with_prefix(
                             actor, plan.overlay_path_prefix
                         )
-                    fired = _step_actor(actor, plan, wdir, verbose, active_scopes)
+                    try:
+                        fired = _step_actor(actor, plan, wdir, verbose, active_scopes)
+                    except BaseException:
+                        # Ended, by raising: what is running says it no more.
+                        if plan.overlay_writer:
+                            plan.overlay_writer.remove_active_with_prefix(
+                                actor, plan.overlay_path_prefix
+                            )
+                        raise
                     if fired:
                         if plan.overlay_writer:
                             plan.overlay_writer.remove_active_with_prefix(
@@ -1203,7 +1350,16 @@ def execute_plan(
                     plan.overlay_writer.set_active_with_prefix(
                         actor, plan.overlay_path_prefix
                     )
-                fired = _step_actor(actor, plan, wdir, verbose, set(active_scopes))
+                try:
+                    fired = _step_actor(actor, plan, wdir, verbose, set(active_scopes))
+                except BaseException:
+                    # Ended, by raising: the live file's `active` is what is
+                    # running, and the other firings may go on a while.
+                    if plan.overlay_writer:
+                        plan.overlay_writer.remove_active_with_prefix(
+                            actor, plan.overlay_path_prefix
+                        )
+                    raise
                 if fired:
                     with plan._parallel_lock:
                         if plan.overlay_writer:
@@ -1310,7 +1466,7 @@ def execute_plan(
     finally:
         if local_models is not None:
             for line in local_models.reload_lines():
-                print(f"[wfpy][agent] {line}")
+                say(f"[wfpy][agent] {line}")
 
     if verbose:
         logger.info("Quiescence reached after %d total steps.", steps)
@@ -1390,7 +1546,20 @@ def _step_actor(
     verbose: bool,
     active_scopes: set[str] | None = None,
 ) -> bool:
-    """Attempt to fire one action on the given actor. Returns True if fired."""
+    """Attempt to fire one action on the given actor. Returns True if fired.
+    The firing has its run's folder (`_run_folder`) on whatever thread it
+    runs: two runs at once in one process each see their own."""
+    with _run_folder.firing(plan.options.get(_run_folder.OPTION)):
+        return _step_actor_of_the_run(actor, plan, out_dir, verbose, active_scopes)
+
+
+def _step_actor_of_the_run(
+    actor: RuntimeActor,
+    plan: FifoPlan,
+    out_dir: Path,
+    verbose: bool,
+    active_scopes: set[str] | None = None,
+) -> bool:
     if active_scopes is not None and actor.scope_id not in active_scopes:
         return False
     if actor.kind.startswith("control-") and actor._control_running:
@@ -1409,7 +1578,11 @@ def _step_actor(
     journal = plan.journal
     actor.replayed = False
     if journal is not None and journal.replaying:
-        replayed = journal.replay_firing(plan, actor)
+        # A replayed firing is a firing: its outputs are queued after its
+        # entry, and it has happened whatever the entry's write does.
+        with _atomic_firing(actor) as replay:
+            replayed = journal.replay_firing(plan, actor, replay)
+        replay.raise_unjournalled()
         if replayed is not None:
             actor.replayed = replayed
             return replayed
@@ -1417,22 +1590,48 @@ def _step_actor(
     context_version = plan.context_version
     # What a Ctrl-C waits for, and names: the firings running now.
     stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
+    # Every leaf firing of every kind: how it ended goes in the run's record.
     running = (
-        stop.firing_started([*plan.overlay_path_prefix, actor.name], actor)
+        stop.firing_started([*plan.overlay_path_prefix, actor.name], actor, actor.fire_count)
         if stop is not None
         else None
     )
+    # The firing's record entry, which says how it ended once for every
+    # reader (`_settled`): an actor fires once at a time.
+    said = stop.firing(running) if stop is not None else None
+    actor.__dict__["_wf_firing"] = said
     try:
-        with _atomic_firing() as firing:
+        with _atomic_firing(actor, said, lambda exc: _how_it_ended(exc, plan, actor)) as firing:
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
+            # Its end, decided once (`_atomic_firing.happened`): a firing the
+            # stop at once cut writes no entry. Before its outputs are
+            # queued, so that a consumer's entry follows it; a write that
+            # fails is raised once the firing has happened.
+            if firing.happened() and fired and journal is not None:
+                firing.journal(
+                    lambda: journal.record(plan, actor, firing.taken, firing.put, context_version)
+                )
+        firing.raise_unjournalled()
     except BaseException as exc:
         _note_failed_firing(exc, plan, actor)
+        if stop is not None:
+            # As `_atomic_firing` settled it (`ended` for an entry whose
+            # write failed after the firing happened).
+            settled = said.outcome if said is not None else None
+            stop.firing_ended(running, settled or _how_it_ended(exc, plan, actor), exc)
+        if said is not None and not getattr(exc, "_wfpy_unjournalled", False):
+            # The record's cause is a firing that failed, never one stopped.
+            with contextlib.suppress(Exception):
+                exc._wfpy_outcome = said.outcome  # type: ignore[attr-defined]
         raise
     finally:
-        if stop is not None:
-            stop.firing_ended(running)
-    if fired and journal is not None:
-        journal.record(plan, actor, firing.taken, firing.put, context_version)
+        actor.__dict__.pop("_wf_firing", None)
+    if stop is not None:
+        stop.firing_ended(running)
+    # A firing the stop at once cut (`Firing.cut`, settled before its end)
+    # takes no step (`_record_actor_fire`), as it wrote no entry and queued
+    # nothing: what it gave came of the stop's kill (a child ended early).
+    actor.__dict__["_wf_cut"] = said is not None and said.cut
     return fired
 
 
@@ -1453,6 +1652,11 @@ def _note_failed_firing(exc: BaseException, plan: FifoPlan, actor: RuntimeActor)
         pass
 
 
+def _firings_said(firings: list[_stop_runtime.Firing]) -> list[dict[str, Any]]:
+    """Firings as the run's record says them (`_stop_runtime.Firing.said`)."""
+    return [firing.said() for firing in firings]
+
+
 def failed_instance_path(exc: BaseException) -> list[str] | None:
     """The instance path :func:`_note_failed_firing` put on *exc*, if any."""
     path = getattr(exc, "_wfpy_failed_path", None)
@@ -1471,7 +1675,7 @@ def _dispatch_step(
     elif actor.kind == "external":
         return _step_external(actor, out_dir, plan, verbose)
     elif actor.kind == "agent":
-        return _step_agent(actor, out_dir, plan, verbose)
+        return _agent_firing(actor, out_dir, plan, verbose)
     elif actor.kind == "workflow":
         return _step_workflow(actor, plan, out_dir, verbose)
     elif actor.kind == "viewer":
@@ -1496,6 +1700,72 @@ def _dispatch_step(
         raise ValueError(f"Unknown actor kind: {actor.kind}")
 
 
+def _a_generation(actor: RuntimeActor | None) -> bool:
+    """Whether *actor* is a generation agent (`GENERATION_TRANSPORTS`):
+    the only kind whose cancelled request is the stop's (a conversing
+    agent's error, whatever its type, is its own)."""
+    spec = getattr(getattr(actor, "meta", None), "agent_spec", None)
+    if spec is None:
+        return False
+    try:
+        return _normalize_agent_transport(spec) in GENERATION_TRANSPORTS
+    except Exception:  # noqa: BLE001 - not an agent the run could fire
+        return False
+
+
+def _how_it_ended(
+    exc: BaseException, plan: FifoPlan, actor: RuntimeActor | None = None
+) -> str:
+    """How a firing that raised *exc* ended, ``stopped`` or ``failed``: the
+    one rule of the run's events (`_agent_firing`) and of its record
+    (`_stop_runtime.StopRequest.firing_ended`, from `_step_actor`). Stopped:
+    an interrupt, or, once the run's stop is asked, a generation or a
+    question the stop cancelled."""
+    if isinstance(exc, KeyboardInterrupt):
+        return _stop_runtime.STOPPED
+    stop = plan.options.get("_wf_stop")
+    if _stop_runtime.in_force(stop) and (
+        (generation_cancelled(exc) and (actor is None or _a_generation(actor)))
+        or isinstance(exc, ElicitationCancelled)
+    ):
+        return _stop_runtime.STOPPED
+    if getattr(exc, "_wfpy_ended_by_sigint", False) and stop is not None and stop.arrived():
+        # A tool given the terminal, which the terminal's Ctrl-C ended with
+        # wfpy: the person stopped it (`_step_external_runtime`).
+        return _stop_runtime.STOPPED
+    return _stop_runtime.FAILED
+
+
+def _settled(
+    actor: RuntimeActor, exc: BaseException, plan: FifoPlan
+) -> tuple[str, BaseException | None]:
+    """How the firing of *actor* that raised *exc* ended, as the run's record
+    says it (`_stop_runtime.Firing.settle`, decided once), and the error to
+    say with it: none for a firing the stop at once cut, whose error is the
+    stop's own doing. The events' end and the run's line read this."""
+    outcome = _how_it_ended(exc, plan, actor)
+    said: _stop_runtime.Firing | None = actor.__dict__.get("_wf_firing")
+    if said is None:
+        return outcome, exc
+    return said.settle(outcome, exc), (None if said.cut else exc)
+
+
+def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: bool) -> bool:
+    """`_step_agent`, and the end of the firing it starts in the run's event
+    stream, with its outcome (`_agent_firing_events`)."""
+    try:
+        fired = _step_agent(actor, out_dir, plan, verbose)
+    except BaseException as exc:
+        events = actor.__dict__.pop("_wf_firing_events", None)
+        if events is not None:
+            events.end(*_settled(actor, exc, plan))
+        raise
+    events = actor.__dict__.pop("_wf_firing_events", None)
+    if events is not None:
+        events.end("ended")
+    return fired
+
+
 # ── Internal (dataflow) actors ───────────────────────────────────────────
 
 
@@ -1518,7 +1788,7 @@ def _step_internal(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: 
         if fired:
             actor.fire_count += 1
             duration_ms = int((time.perf_counter() - task_started) * 1000)
-            print(
+            say(
                 f"[wfpy][task] {actor.name} finished: duration={duration_ms}ms",
                 flush=True,
             )
@@ -1816,12 +2086,17 @@ def _step_agent(
     payload_text = json.dumps(payload, default=str)
 
     # ── Print agent start info (always, matching TS runtime) ─────────
+    if plan.event_stream is not None:
+        # The firing's start in the run's events; `_agent_firing` publishes its end.
+        actor.__dict__["_wf_firing_events"] = _agent_firing_events.begin(
+            plan.event_stream, "/".join([*plan.overlay_path_prefix, actor.name]), actor.fire_count
+        )
     output_names = ", ".join(meta.output_ports)
     # The provider is the HTTP transport's; the usage summary at the end of
     # the firing reads it for a cost that an OpenRouter reply did not carry.
     provider, _ = _resolve_provider_model(agent_spec)
     runs_through = _agent_cli_runtime._agent_start_summary(agent_spec, plan.options)
-    print(
+    say(
         f"[wfpy][agent] {actor.name} ({meta.name}) start: "
         f"{runs_through}, "
         f"timeout={agent_spec.timeout_ms}ms, outputs=[{output_names}]"
@@ -1834,7 +2109,7 @@ def _step_agent(
             if cli_transport == "http-media":
                 # The transport reads the file and sends it to the server.
                 trunc = f" ({fi_meta['mediaType']}, binary: read and sent to the server)"
-        print(f"[wfpy][agent] {actor.name}.{port_name_fi}: {size_str}{trunc}")
+        say(f"[wfpy][agent] {actor.name}.{port_name_fi}: {size_str}{trunc}")
 
     # Resolve prior history for stateful agents
     prior_history = actor.chat_history if agent_spec.stateful else None
@@ -2076,14 +2351,11 @@ def _step_agent(
 
     # Live event sink: when a run event stream is active, agents publish their message
     # deltas / tool calls to it (tagged with this instance) for read-only observers (IDE).
-    if plan.event_stream is not None:
-        def _publish_agent_event(
-            event: dict[str, Any],
-            _stream: Any = plan.event_stream,
-            _instance: str = actor.name,
-        ) -> None:
-            _stream.publish({"instance": _instance, **event})
-        agent_options["_wf_event_publish"] = _publish_agent_event
+    # Its start and its end are the firing's own, published once each
+    # (`_agent_firing_events`), whatever the transport publishes.
+    firing_events = actor.__dict__.get("_wf_firing_events")
+    if firing_events is not None:
+        agent_options["_wf_event_publish"] = firing_events.publish
 
     # Human-in-the-loop: when this agent may pause to ask the user, inject the
     # actor-scoped elicitation closure (mirrors _wf_event_publish above). It is
@@ -2095,6 +2367,7 @@ def _step_agent(
             plan.options,
             agent_name=actor.name,
             model=agent_spec.model or "",
+            run_id=str(plan.options.get("_wf_run_id") or ""),
             event_publish=agent_options.get("_wf_event_publish"),
         )
 
@@ -2138,7 +2411,7 @@ def _step_agent(
             if last_reply_end is not None:
                 debug_meta_local["replyEnd"] = last_reply_end
                 hint = _invoke_runtime.reply_end_hint(last_reply_end, transport_mode)
-                print(
+                say(
                     f"[wfpy][agent] {actor.name} ({meta.name}) warning: "
                     f"{_invoke_runtime.describe_reply_end(last_reply_end)}{hint}",
                     flush=True,
@@ -2217,24 +2490,23 @@ def _step_agent(
         if not isinstance(_err_usage, dict) and isinstance(response_debug_meta, dict):
             # A generation agent on an image server counts its own requests.
             _err_nr = response_debug_meta.get("requests", 0)
-        if (
-            is_generation
-            and _stop_runtime.in_force(plan.options.get("_wf_stop"))
-            and generation_cancelled(agent_error)
-        ):
-            # The person asked for the stop: the firing it cancelled did not fail.
-            print(
+        ended, said_error = _settled(actor, agent_error, plan)
+        if ended == _stop_runtime.STOPPED:
+            # The person asked for the stop: the firing it cancelled, or the
+            # stop at once cut, did not fail.
+            say(
                 f"[wfpy][agent] {actor.name} stopped on fire #{actor.fire_count} "
-                f"by the run's stop (Ctrl-C): {agent_error}"
+                "by the run's stop (Ctrl-C)"
+                + (f": {agent_error}" if said_error is not None else "")
             )
         else:
-            print(
+            say(
                 f"[wfpy][agent] {actor.name} FAILED on fire #{actor.fire_count} "
                 f"after {_err_nr} API request(s): {agent_error}"
             )
         raise agent_error
 
-    print(
+    say(
         f"[wfpy][agent] {actor.name} finished: reply_time={response_debug_meta.get('replyTimeMs', 0)}ms"
     )
 
@@ -2288,7 +2560,7 @@ def _step_agent(
             # Re-prompt the LLM to fix its output format
             if _repair_attempt < AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS:
                 repair_prompt = _build_agent_repair_prompt(response_text, meta.output_ports, exc)
-                print(
+                say(
                     f"[wfpy][agent] {actor.name} ({meta.name}) output parse failed"
                     f"{_reply_end_note()}, "
                     f"re-prompting (attempt {_repair_attempt + 1}/{AGENT_MAX_OUTPUT_REPAIR_ATTEMPTS})"
@@ -2535,7 +2807,7 @@ def _step_agent(
             if is_generation:
                 # Nothing to tell a model: the same payload, the next attempt,
                 # hence the next seed, and the new file validated in turn.
-                print(
+                say(
                     f"[wfpy][agent] {actor.name} ({meta.name}) output validation failed, "
                     f"generating again with a new seed (attempt {_val_attempt + 2} of "
                     f"{_max_val_attempts})"
@@ -2585,7 +2857,7 @@ def _step_agent(
                     f"Please fix the output and re-validate. "
                     f"This is attempt {_val_attempt + 1} of {_max_val_attempts}."
                 )
-                print(
+                say(
                     f"[wfpy][agent] {actor.name} ({meta.name}) output validation failed "
                     f"(safety net){_reply_end_note()}, sending fix message "
                     f"(attempt {_val_attempt + 1})"
@@ -2660,7 +2932,7 @@ def _step_agent(
                     val_errors,
                     meta.output_ports,
                 )
-                print(
+                say(
                     f"[wfpy][agent] {actor.name} ({meta.name}) output validation failed"
                     f"{_reply_end_note()}, re-prompting (attempt {_val_attempt + 1})"
                 )
@@ -2880,7 +3152,7 @@ def _step_agent(
             )
 
     agent_step_duration_ms = int((time.perf_counter() - agent_step_started) * 1000)
-    print(
+    say(
         f"[wfpy][agent] {actor.name} step finished: total_duration={agent_step_duration_ms}ms",
         flush=True,
     )
@@ -3050,6 +3322,8 @@ def _run_sub_plan(
     sub_plan.journal = parent_plan.journal
     sub_plan.overlay_path_prefix = [*parent_plan.overlay_path_prefix, actor.name]
     sub_plan.agent_context_writer = parent_plan.agent_context_writer
+    # Its agents' firings are said in the run's events, by their path.
+    sub_plan.event_stream = parent_plan.event_stream
     sub_plan.context_store = parent_plan.context_store
     sub_plan.context_journal = parent_plan.context_journal
     sub_plan.context_version = parent_plan.context_version
@@ -3059,13 +3333,17 @@ def _run_sub_plan(
     sub_plan.context_live_writer = parent_plan.context_live_writer
 
     def _forward_streamed_output(port_name: str, token: Any) -> None:
-        forwarded = False
-        for parent_q in actor.out_queues.get(port_name, []):
-            with parent_plan._parallel_lock:
+        # Queued on every queue of the port before any is recorded for the
+        # overlay: a record that fails leaves the token passed on whole,
+        # never on some queues of the port and back in the child as well.
+        parent_queues = actor.out_queues.get(port_name, [])
+        with parent_plan._parallel_lock:
+            for parent_q in parent_queues:
                 parent_q.enqueue(token)
+        for parent_q in parent_queues:
+            with parent_plan._parallel_lock:
                 _record_edge_token(parent_plan, parent_q, token)
-            forwarded = True
-        if forwarded:
+        if parent_queues:
             parent_plan.notify_scheduler(progress=True)
 
     previous_output_handler = sub_plan.workflow_output_handler
@@ -3113,13 +3391,19 @@ def _step_workflow_instance(
     """Fire a workflow instance: a source of the outputs its run recorded, once."""
     if actor.fire_count > 0:
         return False
-    for port_name, tokens in recorded.outputs.items():
-        for token in tokens:
-            for parent_q in actor.out_queues.get(port_name, []):
-                with parent_plan._parallel_lock:
+    # Queued and counted before any is recorded for the overlay: a record
+    # that fails leaves the firing done whole, not to be done again.
+    queued: list[tuple[Queue, Any]] = []
+    with parent_plan._parallel_lock:
+        for port_name, tokens in recorded.outputs.items():
+            for token in tokens:
+                for parent_q in actor.out_queues.get(port_name, []):
                     parent_q.enqueue(token)
-                    _record_edge_token(parent_plan, parent_q, token)
-    actor.fire_count += 1
+                    queued.append((parent_q, token))
+        actor.fire_count += 1
+    for parent_q, token in queued:
+        with parent_plan._parallel_lock:
+            _record_edge_token(parent_plan, parent_q, token)
     return True
 
 
@@ -3144,6 +3428,22 @@ def _step_viewer(actor: RuntimeActor, plan: FifoPlan, verbose: bool) -> bool:
 # ═══════════════════════════════════════════════════════════════════════════
 # High-level run() API
 # ═══════════════════════════════════════════════════════════════════════════
+
+
+def _drop_unstarted_run(run_out_dir: Path, journal: Any, wdir: Path | None = None) -> None:
+    """Remove what ``run()`` made for a run it then refused: its journal,
+    still empty, its work folder and its folder, each only if empty (a
+    ``--work-dir`` of the caller's is left)."""
+    if journal is not None:
+        journal.close()
+        path = run_out_dir / _journal_runtime.JOURNAL
+        with contextlib.suppress(OSError):
+            if path.stat().st_size == 0:
+                path.unlink()
+    for folder in (wdir if wdir == run_out_dir / "work" else None, run_out_dir):
+        if folder is not None:
+            with contextlib.suppress(OSError):
+                folder.rmdir()
 
 
 def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: int) -> Any:
@@ -3319,23 +3619,61 @@ def run(
         raise TypeError(
             f"{target!r} is not a @workflow-decorated function or class. Apply @workflow first."
         )
+    # A text value of an input declared a number, a bool, a list or a dict is
+    # read as `wfpy run -i` reads it, or refused, before anything is made.
+    inputs = _val_runtime.read_workflow_inputs(wf_def.name or "", wf_def.input_names, inputs)
+    if at_step is not None and not resume_from:
+        raise _val_runtime.refused(
+            ValueError("run(at_step=...) needs resume_from=: the run whose step it is")
+        )
+    if resume_from and inputs:
+        raise _val_runtime.refused(
+            ValueError(
+                "run(resume_from=...) takes no inputs: the run's inputs are already "
+                "in its checkpoint, consumed or still queued"
+            )
+        )
 
     started_at = datetime.now(timezone.utc)
-
-    # Resolve output directories
-    base_out_dir = Path(out_dir) if out_dir else Path("./wf-out")
-    base_out_dir = base_out_dir.resolve()
-    base_out_dir.mkdir(parents=True, exist_ok=True)
-
-    rid = _sanitize_run_id(run_id or _default_run_id())
-    run_out_dir = base_out_dir / rid
-    run_out_dir.mkdir(parents=True, exist_ok=True)
 
     # Build the graph by executing the workflow builder
     graph = _build_workflow_graph(wf_def)
 
     # Compile to a plan
     plan = build_plan(graph, wf_def)
+    # An input the workflow does not have is refused before anything is made.
+    if inputs:
+        _val_runtime.check_input_names(wf_def.name or "", plan.wf_input_queues, inputs)
+
+    # Set source_path on the plan for CWD resolution
+    if source_path:
+        plan.source_path = str(Path(source_path).resolve())
+    elif wf_def.builder_fn is not None:
+        # Try to get source from the builder function
+        try:
+            import inspect as _inspect
+
+            src = _inspect.getfile(wf_def.builder_fn)
+            plan.source_path = str(Path(src).resolve())
+        except (TypeError, OSError):
+            pass
+
+    # A local generation agent that names a model no table defines (or one
+    # that only a grant names) refuses the run here, before anything is made
+    # (no run folder, no record, no line in run-log.jsonl): not at its firing,
+    # after other agents. `connectors.Refusal` is a `SettingRefused`.
+    LocalModels.of_plan(plan, {"source_path": plan.source_path}).refuse_unknown()
+
+    # Resolve output directories
+    base_out_dir = Path(out_dir) if out_dir else Path("./wf-out")
+    base_out_dir = base_out_dir.resolve()
+    rid = _sanitize_run_id(run_id or _default_run_id())
+    run_out_dir = base_out_dir / rid
+    try:
+        base_out_dir.mkdir(parents=True, exist_ok=True)
+        run_out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise _val_runtime.refused(exc, f"the run's folder cannot be made: {exc}")
 
     # Shared context configuration
     mode = (context_mode or "scoped").strip().lower()
@@ -3418,29 +3756,12 @@ def run(
         if v is not None
     }
 
-    # Set source_path on the plan for CWD resolution
-    if source_path:
-        plan.source_path = str(Path(source_path).resolve())
-    elif wf_def.builder_fn is not None:
-        # Try to get source from the builder function
-        try:
-            import inspect as _inspect
-
-            src = _inspect.getfile(wf_def.builder_fn)
-            plan.source_path = str(Path(src).resolve())
-        except (TypeError, OSError):
-            pass
-
     # The agent runtime resolves a run's ACP connectors from the workflow file's
     # own location — the workspace's `.wfpy/connectors.toml` is the one at the
     # project root above it. It reads the path out of the options, so it has to
     # be in there; without it the workspace file is silently skipped and only
     # the discovered connectors and the user file apply.
     plan.options["source_path"] = plan.source_path
-    # A local generation agent that names a model no table defines (or one
-    # that only a grant names) refuses the run here, before anything fires
-    # and before the run's record: not at its firing, after other agents.
-    LocalModels.of_plan(plan).refuse_unknown()
 
     # One connection to the elicit socket serves the run. The handler that
     # holds it is cached in the options on first use, and a nested workflow
@@ -3454,10 +3775,15 @@ def run(
     # The requests this run has on model hosts: one for the run, which its
     # nested workflows share, and which only an interrupt of this run cancels.
     plan.options["_wf_generations"] = _model_host_client.Generations()
+    # The run's folder, which each of its firings has (`_run_folder`): its
+    # nested workflows' plans copy it.
+    plan.options[_run_folder.OPTION] = str(run_out_dir)
     # The Ctrl-C's this run has had (`_stop_runtime`): one for the run, which
     # its nested workflows share.
     stop = _stop_runtime.StopRequest()
     plan.options["_wf_stop"] = stop
+    # The run's id, for what is said outside the run (a question's message).
+    plan.options["_wf_run_id"] = rid
 
     # Load validator registry
     plan.validator_registry = load_validator_registry(
@@ -3475,12 +3801,22 @@ def run(
     has_external = any(a.kind == "external" for a in plan.actors)
 
     # Resolve workDir
-    if work_dir is not None:
-        wdir = Path(work_dir).resolve()
+    wdir = Path(work_dir).resolve() if work_dir is not None else run_out_dir / "work"
+    try:
         wdir.mkdir(parents=True, exist_ok=True)
-    else:
-        wdir = run_out_dir / "work"
-        wdir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _drop_unstarted_run(run_out_dir, None)
+        raise _val_runtime.refused(exc, f"the run's work folder cannot be made: {exc}")
+
+    # An input is a stream, which may stay empty: one given no value is said
+    # (at INFO, which `wfpy run` shows), not refused; a resume has its own.
+    if resume_from is None:
+        for name in plan.wf_input_queues:
+            if name not in (inputs or {}):
+                logger.info(
+                    "input %r of workflow %r is given no value: what it feeds gets no "
+                    "token from it", name, wf_def.name or ""
+                )
 
     # Restore chat histories from prior run if requested
     if resume_chat_from:
@@ -3503,29 +3839,43 @@ def run(
     # control nodes and its sub-plans, restored into the plan just built. Or,
     # at a step, replay the firings it had completed by then.
     resumed_from: str | None = None
+    # The checkpoint file a run resumed from a checkpoint started from,
+    # resolved: what a resume of it starts from again (`resume_by`).
+    resumed_from_checkpoint: str | None = None
     resume_extra: dict[str, Any] = {}
-    if at_step is not None and not resume_from:
-        raise ValueError("run(at_step=...) needs resume_from=: the run whose step it is")
+    record_inputs: dict[str, Any] | None = None
     if resume_from:
-        if inputs:
-            raise ValueError(
-                "run(resume_from=...) takes no inputs: the run's inputs are already "
-                "in its checkpoint, consumed or still queued"
-            )
+        # A run that cannot be resumed (no checkpoint, no such step, a graph
+        # changed) is refused, and the folder made for it removed.
+        try:
+            if at_step is not None:
+                inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
+            else:
+                checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
+                _checkpoint_runtime.restore_checkpoint(
+                    plan, wf_def.name or "", checkpoint_path, checkpoint
+                )
+        except (ValueError, OSError) as exc:
+            _drop_unstarted_run(run_out_dir, plan.journal, wdir)
+            raise _val_runtime.refused(exc)
         if at_step is not None:
-            inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
-            resumed_from = Path(resume_from).expanduser().resolve().name
-            if Path(resume_from).is_file():
-                resumed_from = Path(resume_from).expanduser().resolve().parent.name
+            resumed_run = Path(resume_from).expanduser().resolve()
+            if resumed_run.is_file():
+                resumed_run = resumed_run.parent
+            resumed_from = resumed_run.name
             resume_extra["resumedAtStep"] = at_step
+            # The run's folder, resolved: its journal and trace are what a
+            # resume at a step reads.
+            resume_extra["resumedFromRunFolder"] = str(resumed_run)
             logger.info("Resuming run %s at its step %d", resumed_from, at_step)
         else:
-            checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
-            _checkpoint_runtime.restore_checkpoint(
-                plan, wf_def.name or "", checkpoint_path, checkpoint
-            )
             resumed_from = str(checkpoint.get("runId") or checkpoint_path.parent.name)
+            resumed_from_checkpoint = str(checkpoint_path)
+            resume_extra["resumedFromCheckpoint"] = resumed_from_checkpoint
             logger.info("Resuming run %s from %s", resumed_from, checkpoint_path)
+            # The record says the inputs the run had: the stopped run's (none
+            # is given again, and none is seeded).
+            record_inputs = _checkpoint_runtime.recorded_inputs(checkpoint_path)
 
     if plan.journal is not None:
         plan.journal.header(
@@ -3535,13 +3885,15 @@ def run(
             # inputs to start it again from, so it cannot be resumed at a step.
             inputs=None if (resume_from and at_step is None) else inputs,
             resumed_from=resumed_from if at_step is None else None,
+            resumed_from_checkpoint=resumed_from_checkpoint,
         )
 
     if verbose:
         logger.info("Run %s  out=%s  work=%s", rid, run_out_dir, wdir or "(none)")
 
-    run_out_token = os.environ.get("WF_RUN_OUT_DIR")
-    os.environ["WF_RUN_OUT_DIR"] = str(run_out_dir)
+    # The process's variable, for the code that reads it: the run in flight
+    # started last (`_run_folder`). A firing has its own run's.
+    _run_folder.enter(str(run_out_dir))
 
     # ── Viewer & agent-context overlay writers ────────────────────────
     writers = _run_finalization._setup_run_writers(
@@ -3561,7 +3913,8 @@ def run(
         _run_finalization._persist_run_record(
             plan, rid, wf_def, run_out_dir, base_out_dir,
             started_at, finished_at_value, outputs_payload,
-            inputs=inputs, has_external=has_external, wdir=wdir, error=error,
+            inputs=inputs if record_inputs is None else record_inputs,
+            has_external=has_external, wdir=wdir, error=error,
             resumed_from=resumed_from,
             extra={
                 **resume_extra,
@@ -3601,15 +3954,30 @@ def run(
         # nested workflow it is in (an IDE goes there from the root). Without
         # one -- a failure outside any firing -- the last actor seen active.
         failed_path = failed_instance_path(exc)
+        a_stop = isinstance(exc, KeyboardInterrupt) or not checkpoint
         if failed_path:
             error_info["entityInstanceName"] = failed_path[-1]
             error_info["entityInstancePath"] = failed_path
-        elif last_active_entries:
+        elif last_active_entries and not a_stop:
             error_info["entityInstanceName"] = last_active_entries[-1].entity_instance_name
         cause = exc.__cause__ if isinstance(exc, KeyboardInterrupt) else None
+        if getattr(cause, "_wfpy_outcome", _stop_runtime.FAILED) != _stop_runtime.FAILED:
+            # A firing the stop cancelled or cut is no cause: the failure the
+            # stop met, if any, is the first firing that failed.
+            cause = None
+            failed = [f for f in stop.not_well if f.outcome == _stop_runtime.FAILED]
+            if failed:
+                error_info["cause"] = {
+                    "type": failed[0].error_type or "Exception",
+                    "message": failed[0].error or "",
+                    "entityInstancePath": list(failed[0].path),
+                }
+                error_info["entityInstanceName"] = failed[0].path[-1]
+                error_info["entityInstancePath"] = list(failed[0].path)
         if isinstance(cause, Exception):
             # A firing that failed while the stop waited for it: the run is
-            # stopped, and the failure kept beside the stop.
+            # stopped, and the failure kept beside the stop; its node is the
+            # error's node.
             error_info["cause"] = {
                 "type": type(cause).__name__,
                 "message": str(cause).strip() or type(cause).__name__,
@@ -3617,13 +3985,43 @@ def run(
             cause_path = failed_instance_path(cause)
             if cause_path:
                 error_info["cause"]["entityInstancePath"] = cause_path
+                error_info["entityInstanceName"] = cause_path[-1]
+                error_info["entityInstancePath"] = cause_path
+        if a_stop:
+            # A stop is at no node: the firings that were in flight when it
+            # was asked, as its line named them, each with how it ended.
+            error_info["firingsInFlight"] = _firings_said(stop.in_flight or [])
+        left = control.left if not checkpoint else None
         if not checkpoint:
             # Stopped at once: the firings in flight were not waited for.
             error_info["stoppedAtOnce"] = True
+            error_info["firingsLeftRunning"] = _firings_said(control.left)
+        # Every firing that failed or was stopped, of every node kind and
+        # every nested workflow: the ones that ended so, then (a stop at
+        # once) the ones left running, the same objects as the two lists
+        # above, read with no wait.
+        error_info["firingsFailedOrStopped"] = _firings_said(
+            stop.not_ended_well(left if left is not None else [])
+        )
         _run_finalization._write_error_overlay(
             plan, writers.overlay_base, overlay_writer, run_out_dir, error_info, finished_at_err,
         )
         _run_finalization._write_queue_trace(plan, run_out_dir, finished_at_err)
+        if not checkpoint:
+            # The step a resume starts at, read from the trace and the
+            # journal just as they are on disk (a firing that ended after the
+            # trace was built has a step in no file): the record's, the
+            # line's and the last a resume at a step takes.
+            control.resumable_at = _journal_runtime.resumable_step(run_out_dir)
+            # How it is resumed, the one fact its line reads too; a step
+            # only where a resume at a step is taken (a run resumed from a
+            # checkpoint has no inputs to start from).
+            control.resume_by = _journal_runtime.resume_by(
+                run_out_dir, control.resumable_at, resumed_from_checkpoint
+            )
+            if control.resume_by in _journal_runtime.AT_A_STEP:
+                error_info["resumableAtStep"] = control.resumable_at
+            error_info["resumeBy"] = control.resume_by
         _persist_run_record(finished_at_err, {}, error=error_info)
         if not checkpoint:
             return
@@ -3644,14 +4042,19 @@ def run(
 
     stream_ended = threading.Lock()
 
-    def _end_event_stream() -> None:
+    def _end_event_stream(status: str) -> None:
+        """``status``: how the run ended, ``done``, ``failed`` or ``stopped``."""
         if event_stream is None:
             return
         # Ended once, by the run's thread or by a stop at once; its live file
         # removed by both, since a stop at once ends the process meanwhile.
         if stream_ended.acquire(blocking=False):
             try:
-                event_stream.publish({"type": "run.finished"})
+                # A firing a stop at once left running ends with the stream.
+                _agent_firing_events.close_open(
+                    event_stream, "stopped" if status == "stopped" else "failed"
+                )
+                event_stream.publish({"type": "run.finished", "status": status})
                 event_stream.stop()
             except Exception:
                 pass
@@ -3665,25 +4068,29 @@ def run(
     def _write_stopped_at_once(record: bool) -> int:
         """A stop at once (`_stop_runtime.hard_stop`), on the watcher's
         thread: the record and the trace as they stand, unless the run's
-        thread has written its own; the live files gone. The count of the
-        trace's steps (the last a resume can start at)."""
+        thread has written its own; the live files gone. The last step a
+        resume can start at, as the files on disk say it (the record's
+        `resumableAtStep`), never the scheduler's count, which a firing that
+        ends meanwhile raises past the trace written."""
         try:
             if record:
+                # The firings that had ended at the look, whole in the files.
+                stop.wait_for_closing(_stop_runtime.CLOSING_WAIT_S)
                 _record_failure(KeyboardInterrupt(), checkpoint=False)
         finally:
             control.record_written = True
-            _end_event_stream()
+            _end_event_stream("stopped")
             _cleanup_live_files()
-        return len(plan.queue_trace.steps) if plan.queue_trace else 0
+        if record and control.resumable_at is not None:
+            return control.resumable_at
+        step = _journal_runtime.resumable_step(run_out_dir)
+        control.resume_by = _journal_runtime.resume_by(run_out_dir, step, resumed_from_checkpoint)
+        return step
 
     def _restore_run_out_dir() -> None:
-        # Only while it still names this run: the thread of a run stopped at
-        # once ends later, maybe under the next run of the process.
-        if os.environ.get("WF_RUN_OUT_DIR") == str(run_out_dir):
-            if run_out_token is None:
-                os.environ.pop("WF_RUN_OUT_DIR", None)
-            else:
-                os.environ["WF_RUN_OUT_DIR"] = run_out_token
+        # Once, whichever ends it: the thread of a run stopped at once ends
+        # later, maybe under the next run of the process.
+        _run_folder.leave(str(run_out_dir))
 
     def _not_started() -> None:
         """An interrupt, or a thread that could not start, before the run
@@ -3692,11 +4099,21 @@ def run(
             if plan.journal is not None:
                 plan.journal.close()
             _restore_run_out_dir()
-            _end_event_stream()
+            _end_event_stream("stopped" if _stop_runtime.in_force(stop) else "failed")
         finally:
             _cleanup_live_files()
 
+    def _cut_stopped_writes() -> int:
+        """Past RECORD_WRITE_S of a stop at once: the record's and trace's
+        writes given up, and the step a resume can start at."""
+        _art_runtime.cut_writes(run_out_dir)
+        step = _journal_runtime.resumable_step(run_out_dir)
+        control.resume_by = _journal_runtime.resume_by(run_out_dir, step, resumed_from_checkpoint)
+        return step
+
+    control.resumed_from_checkpoint = resumed_from_checkpoint
     control.write_stopped = _write_stopped_at_once
+    control.cut_writes = _cut_stopped_writes
     control.clean_live = _cleanup_live_files
     control.not_started = _not_started
 
@@ -3736,9 +4153,16 @@ def run(
             # succeeded gets it below, and its live files go after it there.
             # A stop at once removed them itself.
             if control.record_by_run or not control.hard_started:
-                if sys.exc_info()[0] is not None:
+                failure = sys.exc_info()[1]
+                if failure is not None:
                     _cleanup_live_files()
-                _end_event_stream()
+                _end_event_stream(
+                    "done"
+                    if failure is None
+                    else "stopped"
+                    if isinstance(failure, KeyboardInterrupt) or _stop_runtime.in_force(stop)
+                    else "failed"
+                )
 
         # Finalize run: write overlays, queue trace, agent/context artifacts
         if not control.claim_record(by_run=True):

@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -17,9 +18,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wfpy import _child_group, _run_folder
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import _actor_context_policy, _apply_context_patch
 from wfpy._run_artifacts import _record_edge_token
+from wfpy._stdio_runtime import say
 from wfpy._validation_runtime import run_port_validators
 from wfpy.core import TaskMeta
 
@@ -44,7 +47,9 @@ def _run_streaming(
     that inherited our stdio used to fail with "(no stderr)", hiding the one
     thing a person needs to see.
     """
-    proc = subprocess.Popen(
+    # Given the terminal (`inherit_stdio`): wfpy's group and stdin, the
+    # terminal's Ctrl-C its too (`_child_group.foreground_popen`).
+    proc = _child_group.foreground_popen(
         cmd,
         cwd=cwd,
         env=env,
@@ -59,9 +64,18 @@ def _run_streaming(
     err_tail: collections.deque[str] = collections.deque(maxlen=_TAIL_LINES)
 
     def pump(stream: Any, sink: Any, tail: collections.deque[str]) -> None:
+        # A sink that fails (its reader gone, under a library caller whose
+        # streams wfpy does not keep) is written no more, and the tool's
+        # pipe is still read to its end: a pump that stopped would leave the
+        # tool blocked on a full pipe, and the firing waiting for it.
+        writing = True
         for line in stream:
-            sink.write(line)
-            sink.flush()
+            if writing:
+                try:
+                    sink.write(line)
+                    sink.flush()
+                except (OSError, ValueError):
+                    writing = False
             tail.append(line)
         stream.close()
 
@@ -75,6 +89,30 @@ def _run_streaming(
     for thread in pumps:
         thread.join()
     return returncode, "".join(out_tail), "".join(err_tail)
+
+
+#: How long a tool given the terminal that ended by SIGINT waits for that
+#: SIGINT to be seen by wfpy: the terminal sends it to the whole group in
+#: one call, but wfpy sees it once its main thread has run the signal's C
+#: handler (`_stop_runtime.StopRequest.arrived`), which a loaded machine
+#: can delay past the tool's end by milliseconds; seconds wider.
+SIGINT_SEEN_S = 2.0
+
+
+def _ctrl_c_reached_wfpy(stop: Any) -> bool:
+    """Whether the SIGINT that ended a tool given the terminal reached wfpy
+    too (the terminal's Ctrl-C, to the group), within `SIGINT_SEEN_S`; a
+    SIGINT sent to the tool alone never does."""
+    from wfpy import _stop_runtime
+
+    if stop is None:
+        return False
+    deadline = time.monotonic() + SIGINT_SEEN_S
+    while not _stop_runtime.in_force(stop):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def _failure_output(stdout: str | None, stderr: str | None) -> str:
@@ -267,7 +305,7 @@ def _step_external(
         cwd = str(out_dir)
 
     # Merge environment: OS env ← workflow @config(env=) ← per-tool env
-    env: dict[str, str] = {**os.environ}
+    env: dict[str, str] = _run_folder.environ()
     if wf_env:
         env.update(wf_env)
     if tool_spec.env:
@@ -286,7 +324,8 @@ def _step_external(
             run_cmd, cwd=cwd, env=env, shell=tool_spec.shell
         )
     else:
-        proc = subprocess.run(
+        # No terminal: a session of its own, stdin /dev/null (`_child_group`).
+        proc = _child_group.run(
             run_cmd,
             cwd=cwd,
             env=env,
@@ -297,12 +336,33 @@ def _step_external(
         )
         returncode, stdout_text, stderr_text = proc.returncode, proc.stdout, proc.stderr
     duration_ms = int((time.perf_counter() - tool_started) * 1000)
-    print(
+    say(
         f"[wfpy][tool] {actor.name} finished: duration={duration_ms}ms, exit_code={returncode}",
         flush=True,
     )
     if returncode != 0:
         stderr = _failure_output(stdout_text, stderr_text)
+        # Given the terminal, the tool is in wfpy's group: the terminal's
+        # Ctrl-C reached it with wfpy, and the person stopped it; it did not
+        # fail (`runner._how_it_ended`).
+        stop = plan.options.get("_wf_stop")
+        by_ctrl_c = (
+            tool_spec.inherit_stdio
+            and returncode in (-signal.SIGINT, 128 + signal.SIGINT)
+            and _ctrl_c_reached_wfpy(stop)
+        )
+        error = RuntimeError(
+            f"External tool {cmd!r} (actor {actor.name!r}) exited with code "
+            f"{returncode}:\n{stderr}"
+        )
+        if by_ctrl_c:
+            error._wfpy_ended_by_sigint = True  # type: ignore[attr-defined]
+        # The call's result says how the firing ended, as the record does
+        # (`runner._settled`): stopped by the terminal's Ctrl-C, or cut by
+        # the stop at once, it did not fail.
+        from wfpy.runner import _settled
+
+        status = "stopped" if _settled(actor, error, plan)[0] == "stopped" else "failed"
         try:
             _apply_context_patch(
                 plan,
@@ -315,7 +375,7 @@ def _step_external(
                             "path": f"tools.calls.{actor.name}",
                             "value": {
                                 "phase": "result",
-                                "status": "failed",
+                                "status": status,
                                 "exitCode": returncode,
                                 "stderr": stderr,
                                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -327,10 +387,7 @@ def _step_external(
             )
         except Exception:
             pass
-        raise RuntimeError(
-            f"External tool {cmd!r} (actor {actor.name!r}) exited with code "
-            f"{returncode}:\n{stderr}"
-        )
+        raise error
 
     # ── Post-validation: validate File outputs after subprocess ───────
     # Before they are enqueued, as for an agent (`runner._step_agent`): an

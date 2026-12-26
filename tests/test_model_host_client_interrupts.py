@@ -553,6 +553,39 @@ class _LocalModels(_Case):
         return ""
 
 
+class _Question(_Case):
+    """A question's wait on the main thread (`_elicitation_runtime.QuestionStop`,
+    when ``execute_plan`` runs there without ``run()``): its pipe made, a
+    socket watched, the line of its cancel set, then closed. The cancel is
+    the stop's watcher's, on another thread: it must not find the guard
+    left held, nor write into a descriptor the close gave back."""
+
+    def setup(self) -> None:
+        import socket
+
+        from wfpy._elicitation_runtime import QuestionStop
+
+        self.stop = QuestionStop()
+        self.ours, self.theirs = socket.socketpair()
+
+    def run(self) -> None:
+        self.stop.wake_fd()
+        self.stop.watch(self.ours)
+        self.stop.say_when_cancelled(None)
+        self.stop.close()
+
+    def check(self) -> str:
+        try:
+            if not _in_thread(self.stop.cancel):
+                return "QuestionStop.cancel() is blocked: its guard was left held"
+            if not _in_thread(self.stop.close):
+                return "QuestionStop.close() is blocked: its guard was left held"
+            return ""
+        finally:
+            self.ours.close()
+            self.theirs.close()
+
+
 CASES: dict[str, Callable[[], _Case]] = {
     "wait_until": _WaitUntil,
     "wait_ended": _WaitEnded,
@@ -563,6 +596,7 @@ CASES: dict[str, Callable[[], _Case]] = {
     "load waiting for room": _WaitLoaded,
     "estimate": _Estimate,
     "local models": _LocalModels,
+    "question": _Question,
 }
 
 
@@ -573,7 +607,9 @@ def test_an_interrupt_at_any_point_of_a_wait_leaves_nothing_held(
 ) -> None:
     """Each pass raises the interrupt at the next point, until a pass ends
     with no interrupt: every point of the wait, once."""
-    if name in ("write", "write behind another", "close", "estimate") and os.name != "posix":
+    if name in ("write", "write behind another", "close", "estimate", "question") and (
+        os.name != "posix"
+    ):
         pytest.skip("a pipe and poll")
     # Short sleeps: each wait goes round its loop, and sleeps, in a pass.
     monkeypatch.setattr(client, "_INTERRUPT_POLL_S", 1e-6)

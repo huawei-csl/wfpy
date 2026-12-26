@@ -44,7 +44,70 @@ outputs. A Ctrl-C stops a run once its firings in flight have ended, with a
 checkpoint to resume it from; a second stops it at once. `run()` then raises
 `wfpy.RunStopped`, a `KeyboardInterrupt` that names the run's directory, and
 `wfpy run` prints the command that resumes the run and ends by SIGINT, as
-Python itself does after a Ctrl-C.
+Python itself does after a Ctrl-C. Run as printed, from any folder (the
+workflow file and every option that is a path are absolute, and every option
+with a value is one word, `--flag=value`), that command resumes the same
+run: its folder goes beside the stopped run's (`--out-dir`), the other
+options the run was given go with it, and the resumed run's record says the
+inputs the run had (`--resume-from` takes none).
+
+`wfpy run flow.py -i Name=value` gives a workflow input its value, read by
+the type the workflow declares for the input (`@workflow(inputs=...)`, or its
+`Ports`):
+
+| Declared | The text given |
+| --- | --- |
+| `str` | the text as typed, even when it names a file or looks like a number; a text that is one whole JSON string (`"hello world"`, as the IDE sends it) is that string |
+| `int` | ASCII digits, a sign before them (`١٢` and `1_000`, which Python's `int()` takes, are refused) |
+| `float` | a finite number in ASCII digits, with a decimal point or an exponent (`nan`, `inf` and `1e400` are refused) |
+| `bool` | `true`, `false`, `yes`, `no`, `on`, `off`, `1`, `0` |
+| `list`, `tuple`, `dict` | JSON, each item checked where the type names it (`list[str]` refuses `[1, 2]`) |
+| `Literal[...]` | one of its values; a `Literal` of strings takes one whole JSON string too (`"a"` for `Literal["a", "b"]`) |
+| `X \| None` | `null` is none, and so is the empty text unless `X` takes a `str` |
+| a union | read by its members: the first that reads it (the `str` of a union decodes one whole JSON string as a `str` does) |
+| `File`, a folder `File`, a `Resource` of kind `file` or `folder` | the path, made absolute, a leading `~` or `~user` read as a shell reads it (zsh leaves `-i X=~/a.png` as typed); one where nothing is is given too (a file the run is to make), and a line before the run says so. An empty text is refused |
+| `Path` | the path, a leading `~` read as a shell reads it, made absolute when it exists, the text otherwise |
+| a `Resource` of no kind | its locator: made absolute when it names what exists, the text otherwise, `~` untouched |
+| `Any`, `object` | as an input of no declared type: a number, JSON, the absolute path of a file or folder that exists (`~/a.png` too, when it exists), or the text |
+| a class of the workflow's own | a number, JSON, or the text; never a path |
+| no declared type | a number, JSON, the absolute path of a file or folder that exists (`~/a.png` too, when it exists), or the text |
+
+A text that is not of its type is refused before the run, with a message
+naming the input and the type. `run(workflow, inputs=...)` reads a text value
+given to a declared input the same way, but keeps a `str`'s quotes, a path as
+given and the text of an `Any` input: it is the caller's value.
+
+A task that makes a file writes it in its run's folder, which
+`wfpy.run_out_dir()` gives the firing that calls it (under `wfpy run`, `run()`
+and a resume alike; a resume has a folder of its own), and a `@tool`'s process
+finds in its own environment variable `WF_RUN_OUT_DIR`. Two runs at once in
+one process each see their own; the process's `WF_RUN_OUT_DIR`, which `run()`
+still sets for the code that reads it, names only the run started last. A file
+written under the run's `work` folder is handed to the next node as it is; any
+other is copied there, its suffix kept and its name wfpy's,
+`<node>__<port>__<firing>`.
+
+`wfpy run` refuses a command line no run can do with one line, `Error: ...`,
+exit status 1 and no traceback (with `--verbose`, the traceback too), and
+leaves no run's folder: an input the workflow does not have, a `--resume-from`
+that is no stopped run's, an `--at-step` past its journal or without
+`--resume-from`, inputs given to a resume, an `--out-dir` or `--work-dir` that
+cannot be made, a `--resume-chat-from` or `--resume-context-from` that is no
+file. An input given no value is said on stderr, and the run goes on: an
+input is a stream, which may stay empty. The first Ctrl-C ends a question an
+agent is putting to the person (`ask_user`, at the terminal or on
+`--elicit-socket`) at once, as it ends a generation.
+
+A project's root, where `.wfpy/connectors.toml` and `.wfpy/templates/` are
+read, is the nearest folder at or above the workflow file with a
+`pyproject.toml`, a `.git` or a `.wfpy` folder. A `.wfpy` makes no project of
+the home folder, of a folder above it (the file system's root among them) or
+of one that holds the user's configuration folder: the IDE writes
+`.wfpy/connectors.toml` in whatever folder it opened, and the home folder as
+a project would hold the user's own `~/.config/wfpy/connectors.toml`. `wfpy
+run` puts on the import path both the nearest folder with a `pyproject.toml`
+or a `.git` and the project's root, so a `.wfpy` below a repository's root
+keeps that root's packages importable.
 
 ## Dependencies
 
@@ -338,6 +401,25 @@ connector's command yet only copies the id too; the connectors file gives it:
 resume = "codex resume {sessionId}"
 ```
 
+### Follow a run's agents
+
+A run serves its events to a viewer such as the wfpy IDE: the output folder
+holds `run.wf-stream.live.json` while it runs, which names the address and the
+token of a stream of server-sent events. Each agent firing, of every transport
+and in a nested workflow too, is said there once at its start and once at its
+end. The `instance` field names the agent, by its path in a nested workflow
+(`inner/draw`).
+
+| Event | Fields beside `instance` |
+|---|---|
+| `agent.message.start` | `fire`, the firing's number. A firing that asks the agent again (a repair, an empty output, a validator's refusal) says each new turn's start, with `turn` |
+| `agent.message.end` | `fire`; `outcome`: `ended`, `failed` or `stopped` (by the run's stop, Ctrl-C); `error`: the first line of the error, when it failed or was stopped; `stopReason`: the turn's own when the firing ended, `error` when it failed, `cancelled` when it was stopped; `session`, as above |
+| `run.finished` | `status`: `done`, `failed` or `stopped` |
+
+The agent's text, its tool calls, a generation's progress and its questions
+come between a firing's start and its end. A firing that a second Ctrl-C
+leaves running is said `stopped` before `run.finished`.
+
 ### Configure connectors
 
 Two optional TOML files add connectors or override the discovered ones. Both
@@ -345,9 +427,10 @@ are read by `wfpy` and by the wfpy IDE:
 
 - `~/.config/wfpy/connectors.toml` (or `$XDG_CONFIG_HOME/wfpy/connectors.toml`)
   holds this machine's settings, such as paths and your model choices.
-- `.wfpy/connectors.toml`, at the project root (the directory with
-  `pyproject.toml` or `.git`), is checked in with the project and overrides
-  the user file.
+- `.wfpy/connectors.toml`, at the project root (the nearest directory with
+  `pyproject.toml`, `.git` or the `.wfpy` folder itself, a `.wfpy` only below
+  the home folder), is checked in with the project and overrides the user
+  file.
 
 ```toml
 [connectors.claude]

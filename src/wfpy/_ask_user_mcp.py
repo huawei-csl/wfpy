@@ -24,7 +24,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from wfpy._elicitation_runtime import ElicitationResponse
+from wfpy._elicitation_runtime import ElicitationCancelled, ElicitationResponse
 
 #: The version of the protocol this server answers `initialize` with when the
 #: client names none it understands.
@@ -172,7 +172,12 @@ class AskUserServer:
         self.calls.append({"question": question, "context": context, "choices": choices})
         if not question:
             return "The question is empty; ask one sentence."
-        resp = self.ask(question, context=str(context) if context else None, choices=choices)
+        try:
+            resp = self.ask(question, context=str(context) if context else None, choices=choices)
+        except ElicitationCancelled as exc:
+            # The run's stop ended the wait: the agent is told, and its turn
+            # ends as the stop waits for it.
+            return f"No answer will come: {exc}. End your turn now."
         return answer_text(resp)
 
 

@@ -15,7 +15,9 @@ from wfpy._context_runtime import (
     _apply_context_patch,
     _build_context_view,
 )
+from wfpy._dropped_values import say_of_a_guard, say_of_a_result
 from wfpy._run_artifacts import _record_edge_token
+from wfpy._stdio_runtime import say
 from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
 from wfpy.types import File, Resource
 
@@ -81,7 +83,7 @@ def _say_dict_without_its_port(
         if declared is not None and _holds_dicts(declared.port_type)
         else f"Return the value itself, or {{{port!r}: value}}"
     )
-    print(
+    say(
         f"[wfpy][task] {name}.{action} returned a dict with no key {port!r}, its only "
         f"output port, so it emitted nothing (the dict's keys: {keys}). {advice}.",
         flush=True,
@@ -148,6 +150,7 @@ def _try_fire_action(
                 exc_info=True,
             )
             return False, None
+        say_of_a_guard(actor, adef, guard_result, plan)
         if not guard_result:
             return False, None
 
@@ -176,7 +179,14 @@ def _try_fire_action(
         else:
             result = adef.fn(actor.instance, *flat_args)
     except Exception as e:
-        logger.error("Action %s.%s raised: %s", actor.name, adef.name, e)
+        # Said as the firing ended (`runner._settled`): a firing the stop at
+        # once cut, whose end is the stop's doing, did not fail.
+        from wfpy.runner import _settled
+
+        if _settled(actor, e, plan)[0] == "stopped":
+            logger.info("Action %s.%s stopped by the run's stop", actor.name, adef.name)
+        else:
+            logger.error("Action %s.%s raised: %s", actor.name, adef.name, e)
         raise
     finally:
         _active_wf_config.reset(_wf_token)
@@ -285,6 +295,9 @@ def _try_fire_action(
             if pd.direction in ("out",)
             or (pd.name or pd.attr_name).lower() in ("out", "output", "result", "report", "summary")
         }
+
+    # What of the result goes to no port is said, once an action of a node.
+    say_of_a_result(actor, adef, result, plan)
 
     # Enqueue outputs (fan-out to all connected queues)
     if result is not None:

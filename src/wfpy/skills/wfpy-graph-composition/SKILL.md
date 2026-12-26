@@ -53,8 +53,12 @@ each firing you want from it.
 graph of its own, so it cannot connect a node of its parent, however the node reaches it (an
 argument, a dataclass, a closure, a module global): `connect()` refuses it at its line and
 names the boundary port as the way across. Make every node inside a workflow's body, never
-at import. An `if_`'s branches and a `loop`'s body are part of the body around them and use
-its nodes freely.
+at import, and on the body's own thread: a node made on a thread the body starts (a
+`ThreadPoolExecutor`) belongs to no graph, and `connect()` refuses it. Give each call on
+such a helper a copy of the body's context of its own,
+`pool.submit(contextvars.copy_context().run, Node, ...)` (one copy cannot be entered by two
+threads at once); `asyncio.to_thread` copies it. An `if_`'s branches and a `loop`'s body
+are part of the body around them and use its nodes freely.
 
 A phase earns a sub-workflow when it has its own inputs and outputs and could be swapped
 out. A step that only transforms one token is a task. Nesting one task is noise; nesting a

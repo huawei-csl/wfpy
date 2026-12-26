@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from wfpy import _child_group
+
 logger = logging.getLogger("wfpy.lsp_client")
 
 
@@ -192,6 +194,7 @@ class _LspConnection:
                 self._proc.kill()
             except Exception:
                 pass
+        _child_group.ended(self._proc)
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +250,9 @@ def validate_file_with_lsp(
     logger.info("[lsp] starting: %s", " ".join(cmd))
 
     try:
-        proc = subprocess.Popen(
+        # In a group of its own, as every child a firing waits for: the
+        # Ctrl-C a terminal sends to wfpy's group does not end it.
+        proc = _child_group.popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

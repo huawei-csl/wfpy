@@ -10,7 +10,9 @@ defaults. The set a run sees is, in order of precedence:
    (``~/.config/wfpy/connectors.toml``), adding connectors or overriding the
    discovered ones;
 3. the WORKSPACE's file, ``.wfpy/connectors.toml`` at the project root (the
-   directory with a ``pyproject.toml`` or ``.git`` above the workflow file),
+   directory with a ``pyproject.toml``, a ``.git`` or a ``.wfpy`` folder
+   above the workflow file, a ``.wfpy`` only below the home folder:
+   ``marks_a_root``),
    overriding both, so a workflow checked into a repository names a
    connector without carrying a path.
 
@@ -71,6 +73,8 @@ if sys.version_info >= (3, 11):
 else:  # Python 3.10: the standard library has no tomllib
     import tomli as tomllib
 
+from wfpy._stdio_runtime import say
+
 #: The agents wfpy knows how to spawn without being told.
 KNOWN: dict[str, dict[str, Any]] = {
     "opencode": {"command": "opencode acp", "http_api": True},
@@ -127,6 +131,13 @@ class Connector:
         }
 
 
+class SettingRefused(ValueError):
+    """A connectors file's setting, or a name of one, that wfpy refuses: its
+    message is wfpy's to the person, naming the file and the key, and
+    ``wfpy run`` prints it without a traceback
+    (`_validation_runtime.told_to_the_person`)."""
+
+
 def user_file() -> Path:
     """The user's connectors file: under ``XDG_CONFIG_HOME`` when it is an
     absolute path, else under ``~/.config``. A relative one is ignored, as
@@ -138,22 +149,100 @@ def user_file() -> Path:
     return Path(base) / "wfpy" / "connectors.toml"
 
 
+def _the_users_own(folder: Path) -> bool:
+    """Whether *folder* is the home folder or above it (the file system's
+    root included), or holds the user's configuration folder
+    (``$XDG_CONFIG_HOME``, else ``~/.config``): a ``.wfpy`` there is the IDE's
+    file of a folder it opened, not a project's, and a project there would
+    hold the user's own connectors file."""
+    base = os.environ.get("XDG_CONFIG_HOME") or ""
+    own = [Path(base)] if os.path.isabs(base) else []
+    try:
+        own.append(Path.home())
+    except RuntimeError:  # no home folder to be found
+        pass
+    for path in own:
+        real = Path(os.path.realpath(path))
+        if folder == real or folder in real.parents:
+            return True
+    return False
+
+
+def holds_a_workspace(folder: Path) -> bool:
+    """Whether *folder*, resolved, is a project's root by its ``.wfpy``
+    folder alone: a folder ``.wfpy`` (a file of that name is none), in a
+    folder below the home folder that does not hold the user's
+    configuration folder (`_the_users_own`)."""
+    return (folder / ".wfpy").is_dir() and not _the_users_own(folder)
+
+
+def marks_a_root(folder: Path) -> bool:
+    """Whether *folder*, resolved, is a project's root: it holds a
+    ``pyproject.toml`` file, a ``.git`` (a folder, or a worktree's file), or
+    a ``.wfpy`` folder where that marks a project (`holds_a_workspace`).
+    Every reader of the project's root asks this, but the import path of
+    ``wfpy run``, which also keeps the ``pyproject.toml`` or ``.git`` root
+    above (`cli._module_search_paths`)."""
+    return (
+        (folder / "pyproject.toml").is_file()
+        or (folder / ".git").exists()
+        or holds_a_workspace(folder)
+    )
+
+
 def workspace_root(start: str | Path | None) -> Path | None:
-    """The project root above ``start``: the first directory up with a
-    ``pyproject.toml`` or a ``.git``, else None."""
+    """The project root above ``start``: the first directory up that
+    `marks_a_root`, else None."""
     if not start:
         return None
     current = Path(start).resolve()
     if current.is_file():
         current = current.parent
     for candidate in (current, *current.parents):
-        if (candidate / "pyproject.toml").is_file() or (candidate / ".git").exists():
+        if marks_a_root(candidate):
             return candidate
     return None
 
 
 def workspace_file(root: Path | None) -> Path | None:
     return (root / ".wfpy" / "connectors.toml") if root else None
+
+
+#: Whether the line of `_workspace_of` was said in this process.
+_SAID_UNREAD: list[bool] = []
+
+
+def _workspace_of(start: str | Path | None) -> Path | None:
+    """The connectors file of the project above ``start`` (`workspace_root`),
+    where a run and `wfpy models` look for it; and, the first time in the
+    process, one line on stderr when the walk up passed a ``.wfpy`` folder
+    whose ``connectors.toml`` is not read: one in the home folder, above
+    it, or holding the configuration folder (`_the_users_own`), which marks
+    no project."""
+    root = workspace_root(start)
+    if not _SAID_UNREAD and start:
+        current = Path(start).resolve()
+        if current.is_file():
+            current = current.parent
+        for candidate in (current, *current.parents):
+            if candidate == root:
+                break
+            unread = candidate / ".wfpy" / "connectors.toml"
+            if unread.is_file() and _the_users_own(candidate):
+                _SAID_UNREAD.append(True)
+                say(
+                    f"wfpy: {unread} is not read: a .wfpy in the home folder, above it, or "
+                    "holding the configuration folder marks no project (it is the wfpy "
+                    f"IDE's file of a folder it opened), and {candidate} is not to be made "
+                    f"one: this machine's settings ({user_file()}) would then be inside the "
+                    "project, where their download = true counts for nothing. Keep the "
+                    "project in a folder of its own below the home folder: its workflows, "
+                    "its .wfpy, and a pyproject.toml or a .git beside the .wfpy",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
+    return workspace_file(root)
 
 
 def files_read(start: str | Path | None) -> str:
@@ -166,9 +255,11 @@ def files_read(start: str | Path | None) -> str:
     return " and ".join(said)
 
 
-class Refusal(ValueError):
+class Refusal(SettingRefused):
     """What the connectors files cannot give a run that names it, found
-    before the run starts: ``wfpy run`` prints it in one line."""
+    before the run starts and before anything is made: ``wfpy run`` prints
+    it as wfpy's message to the person (`SettingRefused`), one line for
+    each agent, with no traceback."""
 
 
 def _available(argv: list[str]) -> bool:
@@ -179,7 +270,7 @@ def _from_table(name: str, table: dict[str, Any], source: str, base: Connector |
     command = table.get("command")
     argv = shlex.split(str(command)) if command else (list(base.argv) if base else [])
     if not argv:
-        raise ValueError(f"connector '{name}' in the {source} file names no command")
+        raise SettingRefused(f"connector '{name}' in the {source} file names no command")
     env = dict(base.env) if base else {}
     env.update({str(k): str(v) for k, v in (table.get("env") or {}).items()})
     return Connector(
@@ -209,12 +300,12 @@ def _positive_int(connector: str, source: str, key: str, value: Any) -> int | No
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(
+        raise SettingRefused(
             f"connector '{connector}' in the {source} file: {key} must be a positive "
             f"integer, not {value!r}"
         )
     if value <= 0:
-        raise ValueError(
+        raise SettingRefused(
             f"connector '{connector}' in the {source} file: {key} must be greater "
             f"than 0, not {value}"
         )
@@ -236,10 +327,10 @@ def _read_kind(path: Path | None, kind: str) -> dict[str, dict[str, Any]]:
         except tomllib.TOMLDecodeError as exc:
             # tomllib names the line, not the file: an agent that names no
             # connector reads the user's file too, and the error has to say which.
-            raise ValueError(f"{path}: {exc}") from exc
+            raise SettingRefused(f"{path}: {exc}") from exc
     tables = data.get(kind, {})
     if not isinstance(tables, dict) or not all(isinstance(v, dict) for v in tables.values()):
-        raise ValueError(f"{path}: `{kind}` must be a table of tables")
+        raise SettingRefused(f"{path}: `{kind}` must be a table of tables")
     return {str(k): dict(v) for k, v in tables.items()}
 
 
@@ -275,7 +366,7 @@ def _connectors(
     # The tables of limits alone not yet declared, with the files that set them.
     held: dict[str, tuple[dict[str, Any], list[Path]]] = {}
     user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     for source, path in (("user", user_path), ("workspace", ws_path)):
         for name, table in _read(path).items():
             earlier, files = held.pop(name, ({}, []))
@@ -300,7 +391,7 @@ def run_default(start: str | Path | None = None, *,
     ``DEFAULT_CONNECTOR`` by default, so with the table a plain ``wfpy run``
     resolves the same connector as a run from the IDE."""
     user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     if DEFAULT_CONNECTOR in _read(user_path) or DEFAULT_CONNECTOR in _read(ws_path):
         return DEFAULT_CONNECTOR
     return None
@@ -313,7 +404,7 @@ def resolve_connector(name: str, connectors: dict[str, Connector]) -> Connector:
         return connectors[name]
     except KeyError:
         known = ", ".join(sorted(connectors)) or "none"
-        raise ValueError(f"Unknown ACP connector '{name}'. Connectors: {known}. "
+        raise SettingRefused(f"Unknown ACP connector '{name}'. Connectors: {known}. "
                          f"Declare one in {user_file()} or the workspace's .wfpy/connectors.toml.") from None
 
 
@@ -524,6 +615,8 @@ _FAKE_KEYS: dict[str, Any] = {
     "fail": str,
     "fail_at": str,
     "crash_at_step": int,
+    # The model's own process (its worker) exits after that step; the host lives.
+    "exit_at_step": int,
     "ignore_cancel": bool,
     "stdout_noise": bool,
     # Points a test stops a fake model at until it opens them (``_gate``).
@@ -621,7 +714,7 @@ def _merged_tables(
     merged key by key, with the source that set it last and the file that
     set each key."""
     user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     merged: dict[str, _Merged] = {}
     for source, path in (("user", user_path), ("workspace", ws_path)):
         for name, table in _read_kind(path, kind).items():
@@ -653,21 +746,21 @@ class _Table:
         for key, value in self.table.items():
             expected = keys.get(key)
             if expected is None:
-                raise ValueError(
+                raise SettingRefused(
                     f"{self.where(key)} has no key {key!r}; its keys are {', '.join(sorted(keys))}"
                 )
             # A bool is an int in Python, and never a count or a time here.
             if (isinstance(value, bool) and expected is not bool) or not isinstance(
                 value, expected
             ):
-                raise ValueError(
+                raise SettingRefused(
                     f"{self.where(key)}: {key} must be {_type_name(expected)}, not {value!r}"
                 )
 
     def one_of(self, key: str, default: str, allowed: tuple[str, ...]) -> str:
         value = self.table.get(key, default)
         if value not in allowed:
-            raise ValueError(
+            raise SettingRefused(
                 f"{self.where(key)}: {key} must be one of {', '.join(allowed)}, not {value!r}"
             )
         return str(value)
@@ -675,13 +768,13 @@ class _Table:
     def positive(self, key: str, default: Any = None) -> Any:
         value = self.table.get(key, default)
         if value is not None and value <= 0:
-            raise ValueError(f"{self.where(key)}: {key} must be greater than 0, not {value}")
+            raise SettingRefused(f"{self.where(key)}: {key} must be greater than 0, not {value}")
         return value
 
     def not_negative(self, key: str, default: Any = None) -> Any:
         value = self.table.get(key, default)
         if value is not None and value < 0:
-            raise ValueError(f"{self.where(key)}: {key} must be 0 or more, not {value}")
+            raise SettingRefused(f"{self.where(key)}: {key} must be 0 or more, not {value}")
         return value
 
     def origin(self) -> str:
@@ -701,7 +794,7 @@ def load_hosts(
 ) -> dict[str, HostTable]:
     """Every ``[hosts.*]`` table a run starting at ``start`` sees."""
     found: dict[str, HostTable] = {}
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     for name, (table, source, files) in _merged_tables("hosts", start, user, workspace).items():
         read = _Table("hosts", name, table, files)
         read.check(_HOST_KEYS)
@@ -742,7 +835,7 @@ def _host_python(read: _Table, workspace_path: Path | None) -> str | None:
     if os.path.isabs(text) or ("/" not in text and os.sep not in text):
         return text
     if workspace_path is None:
-        raise ValueError(
+        raise SettingRefused(
             f"{read.where('python')}: python {value!r} is a relative path, which would depend "
             "on the folder wfpy runs in: give an absolute path, or a name on the PATH"
         )
@@ -823,7 +916,7 @@ def _grant(read: _Table, keys: dict[str, Any], what: str) -> Grant:
     parts = TABLE_KEYS[read.kind]
     own = [key for key in read.table if key not in parts["grants"] + parts["limits"]]
     if own:
-        raise ValueError(
+        raise SettingRefused(
             f"{read.where(own[0])} gives {', '.join(own)} and no {what}: a table that does "
             f"not say which {read.kind[:-1]} it is may only grant or limit one of that name "
             f"that another table defines ({', '.join(parts['grants'] + parts['limits'])})"
@@ -838,7 +931,7 @@ def _models(
     found: dict[str, ModelTable] = {}
     grants: list[Grant] = []
     user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     project = _project_of(ws_path)
     user_in_project = project is not None and _path_is_within(user_path, project)
     for name, (table, source, files) in _merged_tables("models", start, user, workspace).items():
@@ -871,7 +964,7 @@ def _models(
             continue
         for key in _NOT_FAKE_KEYS if engine == "fake" else ():
             if key in table:
-                raise ValueError(
+                raise SettingRefused(
                     f"{read.where(key)}: {key} is the diffusers engine's, and the fake engine "
                     "downloads nothing: remove it"
                 )
@@ -964,11 +1057,11 @@ def _server_keys(read: _Table) -> tuple[Any, Any]:
     if endpoint is not None:
         fault = endpoint_fault(endpoint)
         if fault:
-            raise ValueError(
+            raise SettingRefused(
                 f"{read.where('endpoint')}: endpoint {said_endpoint(endpoint)!r} {fault}"
             )
     if key_env is not None and not _VARIABLE.fullmatch(key_env):
-        raise ValueError(
+        raise SettingRefused(
             f"{read.where('api_key_env')}: api_key_env names the environment variable that "
             f"holds the server's key, not {key_env!r}"
         )
@@ -990,7 +1083,7 @@ def _check_download(read: _Table, user_path: Path, project: Path | None, what: s
         return
     pull = f"wfpy models pull {'--lora ' if read.kind == 'loras' else ''}{name}"
     if files.get("download") != user_path:
-        raise ValueError(
+        raise SettingRefused(
             f"{read.where('download')}: download = true is read from the user's connectors "
             f"file only ({user_path}), since a project may not allow itself a download. "
             f"Allow it on this machine with download = true in [{read.kind}.{name}] of the "
@@ -998,7 +1091,7 @@ def _check_download(read: _Table, user_path: Path, project: Path | None, what: s
             f"download the {what} first with {pull}"
         )
     if project is not None:
-        raise ValueError(
+        raise SettingRefused(
             f"{read.where('download')}: the user's connectors file is inside the project "
             f"at {project}, where a project's own file would allow it a download, and its "
             f"download = true does not count. Keep the user's file outside every project "
@@ -1011,7 +1104,7 @@ def _check_download(read: _Table, user_path: Path, project: Path | None, what: s
 def _token_env(read: _Table) -> str | None:
     token_env = read.table.get("token_env")
     if token_env is not None and not _VARIABLE.fullmatch(token_env):
-        raise ValueError(
+        raise SettingRefused(
             f"{read.where('token_env')}: token_env names the environment variable that "
             f"holds a Hugging Face token, not {token_env!r}"
         )
@@ -1044,7 +1137,7 @@ def _loras(
     found: dict[str, LoraTable] = {}
     grants: list[Grant] = []
     user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else workspace_file(workspace_root(start))
+    ws_path = workspace if workspace is not None else _workspace_of(start)
     project = _project_of(ws_path)
     user_in_project = project is not None and _path_is_within(user_path, project)
     for name, (table, source, files) in _merged_tables("loras", start, user, workspace).items():
@@ -1059,7 +1152,7 @@ def _loras(
                 or Path(weight_name).is_absolute()
                 or ".." in parts
             ):
-                raise ValueError(
+                raise SettingRefused(
                     f"{read.where('weight_name')}: weight_name names a .safetensors file inside "
                     f"the repository or folder, by a relative path, not {weight_name!r}: wfpy "
                     "reads no other kind of weights"

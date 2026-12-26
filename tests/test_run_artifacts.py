@@ -1,5 +1,7 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -120,3 +122,42 @@ def test_agent_context_writer_updates_for_nested_agent_history(tmp_path):
     assert payload["runId"] == "run-1"
     assert payload["agents"][0]["instanceName"] == "optimizer"
     assert payload["agents"][0]["chatHistory"][0]["content"] == "optimize this kernel"
+
+
+def test_a_write_that_outlives_its_cut_removes_its_own_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop at once gives up on the record's writes (`cut_writes`), which
+    removes the file of each write it finds for `CUT_WAIT_S` at most. A
+    write whose file appears after that (a slow disk) finds its folder cut
+    and removes its own file: nothing half written is left."""
+    import threading
+
+    from wfpy import _run_artifacts
+
+    monkeypatch.setattr(_run_artifacts, "CUT_WAIT_S", 0.05)
+    target = tmp_path / "run.wf-run.json"
+    entered = threading.Event()
+    release = threading.Event()
+    write_text = Path.write_text
+
+    def slow(self: Path, text: str, *args: Any, **kwargs: Any) -> int:
+        if self.name.endswith(".tmp"):
+            entered.set()
+            assert release.wait(30)
+        return write_text(self, text, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", slow)
+    writer = threading.Thread(
+        target=_run_artifacts._write_text_atomic, args=(target, '{"half": "written"}')
+    )
+    writer.start()
+    try:
+        assert entered.wait(30)
+        _run_artifacts.cut_writes(tmp_path)  # gives up after CUT_WAIT_S
+        assert not (tmp_path / "run.wf-run.json.tmp").exists()
+    finally:
+        release.set()
+        writer.join(30)
+        _run_artifacts._CUT.remove(str(tmp_path))
+    assert sorted(p.name for p in tmp_path.iterdir()) == []

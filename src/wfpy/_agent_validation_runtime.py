@@ -11,6 +11,7 @@ from pathlib import Path
 from types import UnionType
 from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin
 
+from wfpy import _child_group, _run_folder
 from wfpy.core import AgentOutputValidator, AgentSpec, LspServerConfig
 from wfpy.types import Resource
 
@@ -313,7 +314,7 @@ def _run_cmd_validator(
             " ".join(full_cmd),
         )
 
-    run_env: dict[str, str] = {**os.environ}
+    run_env: dict[str, str] = _run_folder.environ()
     if plan:
         plan_env = getattr(plan, "env", None)
         if isinstance(plan_env, dict):
@@ -327,8 +328,9 @@ def _run_cmd_validator(
         run_env.update(v.env)
 
     try:
-        result = subprocess.run(
+        result = _child_group.run(
             full_cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=v.timeout_ms / 1000,

@@ -2047,7 +2047,7 @@ class TestAgentTransport:
                 raise sp.TimeoutExpired(argv, 30)
             return sp.CompletedProcess(argv, 0, stdout=helps[argv[0]], stderr="")
 
-        monkeypatch.setattr(rt.subprocess, "run", _fake_run)
+        monkeypatch.setattr(rt._child_group, "run", _fake_run)
         monkeypatch.setattr(rt, "_VARIANT_FLAG_CACHE", {})
         env = {"PATH": "/wf/bin"}
         assert rt._opencode_run_takes_variant(("one",), env) is True
@@ -2538,7 +2538,7 @@ class TestAgentTransport:
             assert "--print" in cmd
             return _Proc()
 
-        monkeypatch.setattr("wfpy._agent_cli_runtime.subprocess.run", _fake_run)
+        monkeypatch.setattr("wfpy._child_group.run", _fake_run)
         spec = AgentSpec(prompt="x", transport="claude-cli")
         response, firing, err, debug = _invoke_agent_claude_cli(
             spec,
@@ -2565,7 +2565,7 @@ class TestAgentTransport:
             assert "codex" in cmd[0]
             return _Proc()
 
-        monkeypatch.setattr("wfpy._agent_cli_runtime.subprocess.run", _fake_run)
+        monkeypatch.setattr("wfpy._child_group.run", _fake_run)
         spec = AgentSpec(prompt="x", transport="codex-cli")
         response, firing, err, debug = _invoke_agent_codex_cli(
             spec,
@@ -2615,7 +2615,7 @@ class TestAgentTransport:
             seen.append(list(cmd))
             return _Proc()
 
-        monkeypatch.setattr("wfpy._agent_cli_runtime.subprocess.run", _fake_run)
+        monkeypatch.setattr("wfpy._child_group.run", _fake_run)
         _, _, err, _ = _invoke_agent_codex_cli(
             AgentSpec(prompt="x", transport="codex-cli"),
             payload_text='{"inputs": {}}',
@@ -4576,7 +4576,7 @@ class TestExternalStepShellCommand:
             captured["args"] = args[0]
             return types.SimpleNamespace(returncode=0, stderr="", stdout="")
 
-        monkeypatch.setattr("wfpy.runner.subprocess.run", fake_run)
+        monkeypatch.setattr("wfpy._child_group.run", fake_run)
 
         fired = _step_external(actor, tmp_path, plan, verbose=False)
         assert fired is True
@@ -4632,7 +4632,7 @@ class TestExternalStepContextRecords:
 
         monkeypatch.setattr("wfpy.runner.shutil.which", lambda cmd: cmd)
         monkeypatch.setattr(
-            "wfpy.runner.subprocess.run",
+            "wfpy._child_group.run",
             lambda *a, **k: types.SimpleNamespace(returncode=0, stderr="", stdout=""),
         )
 

@@ -119,7 +119,8 @@ def _setup_run_writers(
             event_stream = RunEventStream(run_id=rid)
             port = event_stream.start()
             stream_path = base_out_dir / "run.wf-stream.live.json"
-            stream_path.write_text(_runtime_json_dumps({
+            # Beside and renamed: an observer that sees the file reads it whole.
+            _write_text_atomic(stream_path, _runtime_json_dumps({
                 "version": 1,
                 "runId": rid,
                 "workflowName": wf_def.name or "",

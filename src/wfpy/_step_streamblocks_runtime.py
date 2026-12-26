@@ -25,7 +25,9 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from . import _child_group, _run_folder
 from ._run_artifacts import _record_edge_token
+from ._stdio_runtime import say
 from .core import TaskMeta
 from .types import Resource, infer_resource_kind
 
@@ -158,10 +160,11 @@ def _step_streamblocks_instance(
             argv.append("--keep-artifacts")
 
     if verbose:
-        print(f"[wfpy][streamblocks] {actor.name}: {' '.join(argv)}", flush=True)
+        say(f"[wfpy][streamblocks] {actor.name}: {' '.join(argv)}", flush=True)
 
-    proc = subprocess.run(
+    proc = _child_group.run(
         argv,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         cwd=str(getattr(plan, "source_dir", None) or Path.cwd()),
@@ -197,7 +200,7 @@ def _environment(plan: Any, annotation: dict[str, Any]) -> dict[str, str]:
     reach it: `@config(env={"CALPY_CLANG": ...})` was silently ignored, which is
     exactly the knob someone reaches for when the default clang is too old.
     """
-    env: dict[str, str] = {**os.environ}
+    env: dict[str, str] = _run_folder.environ()
     workflow_env = getattr(plan, "env", None)
     if workflow_env:
         env.update({str(k): str(v) for k, v in workflow_env.items()})

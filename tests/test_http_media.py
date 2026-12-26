@@ -1723,6 +1723,45 @@ def test_a_whole_run_with_its_debug_holds_the_key_nowhere(
             assert not path.is_file() or secret.encode() not in path.read_bytes(), path
 
 
+@pytest.mark.parametrize("verbose", [False, True], ids=["plain", "verbose"])
+def test_wfpy_run_ends_a_failed_request_with_its_message_and_no_traceback(
+    tmp_path: Path, stand_ins: Callable[..., StandIn], verbose: bool
+) -> None:
+    """A request the server ends (a 500) fails the firing with wfpy's own
+    message, which `wfpy run` prints as its last line, `Error: ...`, with
+    exit status 1 and no traceback but with ``--verbose``
+    (`_validation_runtime.told_to_the_person`)."""
+    stand_in = stand_ins("openai")
+    source = Path(_project(tmp_path, stand_in))
+    source.write_text(_A_FLOW)
+    stand_in.script = [_error(500, "server_error", "server_error")]
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            [str(Path(wfpy.__file__).resolve().parent.parent), os.environ.get("PYTHONPATH", "")]
+        ),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        KEY_ENV: KEY,
+    }
+    done = _cli(
+        "run",
+        str(source),
+        *(["--verbose"] if verbose else []),
+        "-i",
+        "Subject=a fox",
+        "-o",
+        str(tmp_path / "out"),
+        env=env,
+        cwd=source.parent,
+    )
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert len(stand_in.posts()) == 1
+    last = done.stderr.splitlines()[-1]
+    assert last.startswith("Error: d: model 'm' on transport='http-media': "), done.stderr
+    assert "500" in last, last
+    assert ("Traceback" in done.stderr) is verbose, done.stderr
+
+
 def test_a_key_is_left_out_in_each_form_and_before_a_cut() -> None:
     said = media._Said()
     key = 'sk/a+b"c d'
@@ -1986,14 +2025,17 @@ def test_an_endpoint_is_said_without_its_user_password_query_and_fragment(
 
 
 def test_every_text_leaves_the_module_through_its_said() -> None:
-    """The module prints in `_Said.line` only, writes no stream or log of
-    its own, and `invoke`, `check_served` and `start_summary` return only
-    what their `_Said` said: a new line or return cannot forget the key."""
+    """The module prints in `_Said.line` only (by `say`, wfpy's `print` of
+    its own lines), writes no stream or log of its own, and `invoke`,
+    `check_served` and `start_summary` return only what their `_Said` said:
+    a new line or return cannot forget the key."""
     tree = ast.parse(Path(media.__file__).read_text(encoding="utf-8"))
 
     def prints(node: ast.AST) -> int:
         return sum(
-            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "print"
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id in ("print", "say")
             for n in ast.walk(node)
         )
 
@@ -2209,6 +2251,60 @@ def test_a_user_table_that_only_grants_names_no_server(
     assert stand_in.gets() == []
 
 
+
+_NO_SERVER_FLOW = """
+from wfpy import File, Port, agent, connect, workflow
+
+
+@agent(prompt="{in.Subject}", transport="http-media", model="served")
+class Served:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+
+@workflow(inputs={"Subject": str}, outputs={"Image": File})
+def flow():
+    s = Served()
+    connect("Subject", s.Subject)
+    connect(s.Image, "Image")
+"""
+
+
+def test_a_run_of_a_server_table_that_only_grants_is_told_in_one_line(tmp_path: Path) -> None:
+    """An agent that names a server only a grant names (the user's
+    ``[models.served]`` with an endpoint and a key's variable, no
+    ``engine = "http"``) fails its firing with what `resolve_server`
+    refuses, a ``SettingRefused``: ``wfpy run`` says it as wfpy's message to
+    the person, ``Error: <it>`` and no traceback, as it says a refused
+    setting of the connectors file. Before, the firing's ``ValueError`` was
+    printed with wfpy's traceback."""
+    project = tmp_path / "project"
+    (project / ".wfpy").mkdir(parents=True)
+    (project / ".wfpy" / "connectors.toml").write_text("")
+    (project / "flow.py").write_text(_NO_SERVER_FLOW)
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.parent.mkdir(parents=True)
+    user.write_text('[models.served]\nendpoint = "http://127.0.0.1:9/v1"\napi_key_env = "K"\n')
+    env = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config")}
+    done = subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
+        + ["-i", "Subject=a fox", "--out-dir", "out"],
+        capture_output=True,
+        text=True,
+        cwd=project,
+        env=env,
+        timeout=120,
+    )
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    (said,) = [line for line in done.stderr.splitlines() if line.startswith("Error: ")]
+    assert said.startswith("Error: s: model 'served' on transport='http-media': model 'served' ")
+    assert said.endswith(
+        "it counts only for a model of that name that a table of the project defines"
+    )
+
+
 # ── A certificate, a cancel between attempts ────────────────────────────
 
 
@@ -2310,3 +2406,46 @@ def test_a_cancel_ends_the_wait_between_two_attempts(
     _, _, error, debug = result["reply"]
     assert "interrupted" in str(error) and debug["requests"] == 1
     assert len(stand_in.posts()) == 1
+
+
+@pytest.mark.parametrize("ending", ["made", "refused"])
+def test_a_firing_s_end_in_the_run_s_events_says_its_outcome_and_holds_no_key(
+    tmp_path: Path,
+    stand_ins: Callable[..., StandIn],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: Any,
+    ending: str,
+) -> None:
+    """The run's events (``agent.message.start`` and ``agent.message.end``,
+    `_agent_firing_events`) say an http-media firing once each, the end
+    with its outcome and the first line of its error: the error the
+    transport has said through its `_Said`, so a server that quotes the key
+    in its refusal has it left out there too."""
+    from wfpy._run_event_stream import RunEventStream
+
+    seen: list[dict[str, Any]] = []
+    publish = RunEventStream.publish
+
+    def recorded(self: RunEventStream, event: dict[str, Any]) -> None:
+        seen.append(dict(event))
+        publish(self, event)
+
+    monkeypatch.setattr(RunEventStream, "publish", recorded)
+    stand_in = stand_ins("openai")
+    source = _project(tmp_path, stand_in)
+    stand_in.script = [_echoing(400)] if ending == "refused" else []
+    if ending == "refused":
+        with pytest.raises(Exception):
+            _run(_flow(_agent()), tmp_path, source)
+    else:
+        _run(_flow(_agent()), tmp_path, source)
+    pair = [e for e in seen if e.get("type") in ("agent.message.start", "agent.message.end")]
+    assert [e["type"] for e in pair] == ["agent.message.start", "agent.message.end"], pair
+    end = pair[1]
+    if ending == "made":
+        assert (end["outcome"], end["stopReason"]) == ("ended", "end_turn")
+    else:
+        assert (end["outcome"], end["stopReason"]) == ("failed", "error")
+        assert "Bearer [key]" in end["error"]
+    printed = capfd.readouterr()
+    _no_key_in(tmp_path / "out", json.dumps(seen), printed.out, printed.err)

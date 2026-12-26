@@ -229,7 +229,13 @@ A resumed run:
 5. runs the scheduler from there.
 
 The resumed run is a **new run** with its own id and directory. Its record
-says `"resumedFrom": "<run id>"`, so a chain of resumes can be followed back.
+says `"resumedFrom": "<run id>"`, so a chain of resumes can be followed back,
+and `"resumedFromCheckpoint": "<the checkpoint file, resolved>"` (in its
+journal's header too), so that a reader of its files alone can resume it
+again from the same checkpoint: a run resumed from a checkpoint and stopped
+at once has no inputs to start again from, and its record's `resumeBy` says
+`resumedFromCheckpoint`. A run resumed at a step says the run's folder
+(`resumedFromRunFolder`).
 It takes no `--input`: the inputs were consumed into the checkpoint's queues.
 
 File tokens keep pointing into the earlier run's `work/` directory. That run

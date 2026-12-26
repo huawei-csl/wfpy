@@ -114,9 +114,12 @@ def _nearest(start: Path, *markers: str) -> Path | None:
 
 
 def project_top(start: Path) -> Path | None:
-    """The top of *start*'s project: the nearest folder at or above it with
-    a ``.git`` or a ``pyproject.toml``, as `wfpy run` finds it."""
-    return _nearest(start, ".git", "pyproject.toml")
+    """The top of *start*'s project: the nearest folder at or above it that
+    is a project's root (`connectors.marks_a_root`), as a run's connectors
+    are found."""
+    from wfpy.connectors import workspace_root
+
+    return workspace_root(start)
 
 
 def checkout_top(start: Path) -> Path | None:
@@ -351,10 +354,8 @@ def discover_workflow_instances(from_file: str | Path) -> list[dict[str, Any]]:
     which the resolution maps back), what to import (``nodeArgs.importFrom``),
     and ``root`` for a run under another root. Newest first.
     """
-    from wfpy.cli import _discover_project_root
-
     edited = Path(from_file).resolve()
-    project = _discover_project_root(edited.parent) or edited.parent
+    project = project_top(edited.parent) or edited.parent
     roots = run_roots(edited.parent)
     places: list[tuple[Path, Path | None, Path | None]] = [(project, None, None)]
     for root, top in roots:

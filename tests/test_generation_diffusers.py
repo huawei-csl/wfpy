@@ -6961,7 +6961,7 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     workspace = Path(source).parent / ".wfpy" / "connectors.toml"
     (line,) = str(err.value).splitlines()
     assert line.startswith(
-        f"agent 'never' (Illustrate): model 'vega32' is no [models.*] table that defines a model "
+        f"agent 'c/never' (Illustrate): model 'vega32' is no [models.*] table that defines a model "
         f"(the run's connectors files, {user} and {workspace}, define vega)"
     )
     assert f"[models.vega32] of {user} grants download" in line

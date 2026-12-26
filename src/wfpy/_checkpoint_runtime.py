@@ -630,3 +630,16 @@ def restore_checkpoint(
         ) from exc
     plan.context_version = context.get("version", plan.context_version)
     plan.context_commit_seq = context.get("commitSeq", plan.context_commit_seq)
+
+
+def recorded_inputs(checkpoint_path: Path) -> dict[str, Any] | None:
+    """The inputs of the run a checkpoint is of, as its record
+    (``run.wf-run.json`` beside it) says them: what the record of a run
+    resumed from it says too, since the resumed run carries on with them.
+    None when the record cannot be read."""
+    try:
+        record = json.loads((checkpoint_path.parent / "run.wf-run.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    inputs = record.get("inputs") if isinstance(record, dict) else None
+    return inputs if isinstance(inputs, dict) else None

@@ -1188,7 +1188,8 @@ each with the request's `id`:
 - `step`, with `step` and `steps`, after each step.
 
 wfpy publishes them on the run's event stream as agent events
-(`agent.generation.step` and so on). `loading` and `waiting` are also where
+(`agent.generation.step` and so on), a load's `waiting` for room included
+(`agent.generation.waiting`, as a generation's). `loading` and `waiting` are also where
 the two waits that `timeout_ms` does not count begin (see Timeouts and
 cancel). Tests wait on these events, or poll a state under a deadline. The
 sleeps left in them stand for a slow host: an interpreter that starts 2 to 30 s
@@ -2629,7 +2630,8 @@ says that this variable forbids the download.
     `load_ms` and `step_ms` (a negative time blocks, up to 600 s),
     `decode_ms` (the time after the last step, which a cancel does not end,
     as a pipeline's decode), `release_ms`, `fail` with `fail_at` (`load` or `generate`), `crash_at_step` (the host
-    exits with status 70 after that step), `ignore_cancel` (a step runs its
+    exits with status 70 after that step), `exit_at_step` (the model's own
+    process exits with status 71 after that step, and the host lives on), `ignore_cancel` (a step runs its
     whole time when cancelled, as a GPU step does, and the call ends at the
     step's end), `stdout_noise` (a line printed to standard output), and `gate` (a folder)
     with `gated` (some of `load`, `generate`, `release`, by commas): the model stops at
@@ -2899,8 +2901,12 @@ transport.
   trusted is not run.
 - **No download unless allowed** (see Downloads), and a workspace's file
   cannot allow one, nor a user's file inside the project: the run's project
-  root (the first folder up with a `pyproject.toml` or a `.git`), whether or
-  not it has a `.wfpy` folder, links resolved. Two cases are left. A user
+  root (the first folder up with a `pyproject.toml`, a `.git` or a `.wfpy`
+  folder), links resolved. A `.wfpy` alone makes no project of the home
+  folder, of a folder above it (the file system's root among them) or of one
+  that holds the user's configuration folder: the IDE writes
+  `.wfpy/connectors.toml` in whatever folder it opened, and opening the home
+  folder would otherwise refuse the user's own file for every run under it. Two cases are left. A user
   whose home folder is itself the project root of the run (a container, a
   CI job) is refused, since `~/.config/wfpy/connectors.toml` is then a file
   of the project, and told the two other ways: `wfpy run

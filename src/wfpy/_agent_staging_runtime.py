@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from wfpy import _run_folder
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy.types import Resource, infer_resource_kind
 
@@ -386,7 +387,7 @@ def _resolve_cli_staged_dir(
     """
     if transport not in {"opencode-cli", "opencode-acp", "claude-cli", "codex-cli"}:
         return None
-    run_out = os.environ.get("WF_RUN_OUT_DIR")
+    run_out = _run_folder.current()
     cli_root = Path(run_out) / "work" if run_out else out_dir
     staged_dir = cli_root / CLI_AGENT_STAGED_INPUT_DIRNAME / actor_name
     staged_dir.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import pytest
 
@@ -174,6 +175,244 @@ class TestConsoleHandler:
         req = ElicitationRequest(question="Color?", timeout_ms=0)
         resp = console_elicitation_handler(req)
         assert resp.declined is True
+
+    def test_what_the_model_wrote_reaches_the_terminal_shown_never_acted_on(self, monkeypatch):
+        """The question is the model's: its control characters are written
+        as their escapes, so that it cannot move the cursor up over the line
+        that says whose question it is and write one of its own (an ACP
+        permission request comes through this prompt too), set the window's
+        title, write the clipboard, or reorder the text shown."""
+        monkeypatch.setattr("sys.stdin", io.StringIO("\n"))
+        err = io.StringIO()
+        monkeypatch.setattr("sys.stderr", err)
+        forged = "\x1b[1A\x1b[2K\r┌─ wfpy asks: Allow? \x07"
+        req = ElicitationRequest(
+            question=f"Run it?{forged}",
+            context="\x1b]52;c;cm0gLXJmIH4=\x07",
+            choices=["Allow\u202e", "Reject\x9b"],
+            agent_name="a\x1bb",
+            model="m\x08",
+            timeout_ms=0,
+        )
+        console_elicitation_handler(req)
+        written = err.getvalue()
+        assert not any(
+            ord(c) < 0x20 and c != "\n" or 0x7F <= ord(c) <= 0x9F or c == "\u202e" for c in written
+        ), repr(written)
+        assert "Agent 'a\\x1bb' (m\\x08) asks" in written
+        assert "│ Run it?\\x1b[1A\\x1b[2K" in written
+        # A line end is a line of the frame, its mark in front.
+        assert "\n│ ┌─ wfpy asks: Allow? \\x07\n" in written
+        assert "│ context: \\x1b]52;c;cm0gLXJmIH4=\\x07" in written
+        assert "│ choices: Allow\\u202e, Reject\\x9b" in written
+
+
+@pytest.mark.parametrize(
+    ("char", "escape"),
+    [
+        ("\u200b", "\\u200b"),
+        ("\u200d", "\\u200d"),
+        ("\u2060", "\\u2060"),
+        ("\ufeff", "\\ufeff"),
+        ("\u00ad", "\\xad"),
+        ("\u180e", "\\u180e"),
+        ("\ufff9", "\\ufff9"),
+        ("\ufffa", "\\ufffa"),
+        ("\ufffb", "\\ufffb"),
+        ("\U000e0001", "\\U000e0001"),
+        ("\U000e0041", "\\U000e0041"),
+        ("\U000e007f", "\\U000e007f"),
+    ],
+)
+def test_an_invisible_format_character_is_shown_as_its_escape(char, escape):
+    """A format character shows nothing: inside a question it hides text
+    (the tag characters spell a whole sentence no terminal draws)."""
+    from wfpy._elicitation_runtime import _shown
+
+    assert _shown(f"Allow{char} it?") == f"Allow{escape} it?"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\U0001f469\u200d\U0001f4bb",  # woman technologist
+        "\U0001f468\U0001f3fd\u200d\U0001f692",  # a firefighter, a skin tone
+        "\u2764\ufe0f\u200d\U0001f525",  # heart on fire
+        "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",  # Persian: I want
+        "\u0915\u094d\u200d\u0937",  # Devanagari: a half form
+    ],
+)
+def test_a_joiner_that_ordinary_text_needs_is_kept(text):
+    from wfpy._elicitation_runtime import _shown
+
+    assert _shown(text) == text
+
+
+def test_every_format_character_is_shown_but_a_needed_joiner():
+    import sys
+    import unicodedata
+
+    from wfpy._elicitation_runtime import _shown
+
+    for code in range(sys.maxunicode + 1):
+        char = chr(code)
+        if unicodedata.category(char) == "Cf":
+            assert _shown(f"a{char} ") != f"a{char} ", hex(code)
+            assert _shown(f" {char} ") != f" {char} ", hex(code)
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        # Text hidden in variation selectors after an emoji, a letter, an
+        # ideograph: one selector is the form a character asks for, a run
+        # of them is the hiding place.
+        ("\U0001f600\ufe01\ufe02", "\U0001f600\\ufe01\\ufe02"),
+        ("\U0001f600\U000e0100", "\U0001f600\\U000e0100"),
+        ("A\ufe0fB", "A\\ufe0fB"),
+        ("\u4e00\U000e0100\U000e0101", "\u4e00\U000e0100\\U000e0101"),
+        ("\u2764\ufe0f\ufe0f", "\u2764\ufe0f\\ufe0f"),
+        # The Hangul fillers, alone; a joiner between two Latin letters.
+        ("x\u3164y", "x\\u3164y"),
+        ("x\uffa0y", "x\\uffa0y"),
+        ("a\u200db", "a\\u200db"),
+        ("a\u200cb", "a\\u200cb"),
+        ("a\u034fb", "a\\u034fb"),
+    ],
+)
+def test_an_invisible_character_beyond_the_format_ones_is_shown(text, shown):
+    from wfpy._elicitation_runtime import _shown
+
+    assert _shown(text) == shown
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u2764\ufe0f",  # a heart, its emoji presentation
+        "\u2194\ufe0f",  # ↔️, a math symbol (Sm) with an emoji style
+        "\u203c\ufe0f",  # ‼️, punctuation (Po)
+        "\u2139\ufe0f",  # ℹ️, a letter (Ll)
+        "\u2194\ufe0f\u200d\U0001f525",  # a selector inside an emoji sequence
+        "\u2764\ufe0e",  # its text presentation
+        "1\ufe0f\u20e3",  # a keycap
+        "\U0001f44d\U0001f3fd",  # a skin tone
+        "\u4e00\U000e0100",  # an ideograph's variant
+        "\u845b\ufe00",  # a compatibility variant
+        "\u1820\u180b",  # a Mongolian letter's variant
+        "\u1100\u1161\u11a8",  # a conjoining syllable
+        "\u1100\u1160",  # a choseong with its filler
+        "\u115f\u1161",  # a filler with its jungseong
+    ],
+)
+def test_a_selector_or_filler_that_its_character_takes_is_kept(text):
+    from wfpy._elicitation_runtime import _shown
+
+    assert _shown(text) == text
+
+
+def test_every_invisible_character_is_shown_where_nothing_needs_it():
+    """The walk over every code point: each format character (``Cf``, of
+    the Unicode of the Python that runs) and each default ignorable code
+    point (the derived table of Unicode 16.0.0) is shown as its escape
+    between two spaces and after a Latin letter, and a run of two after any
+    character keeps one at most."""
+    import sys
+    import unicodedata
+
+    from wfpy._elicitation_runtime import _DEFAULT_IGNORABLE, _shown
+
+    ignorable = {c for low, high in _DEFAULT_IGNORABLE for c in range(low, high + 1)}
+    for code in range(sys.maxunicode + 1):
+        char = chr(code)
+        if 0xD800 <= code <= 0xDFFF:
+            continue
+        if unicodedata.category(char) == "Cf" or code in ignorable:
+            assert _shown(f" {char} ") != f" {char} ", hex(code)
+            assert _shown(f"a{char}b") != f"a{char}b", hex(code)
+            for base in ("\u2764", "\u4e00", "\u1820", "a"):
+                twice = _shown(f"{base}{char}{char}")
+                assert twice.count(char) <= 1, (hex(code), base)
+
+
+class TestTheRunsStopEndsAQuestion:
+    """The first Ctrl-C cancels the run's requests (`Generations`), a
+    question among them: its wait ends at once, whichever handler waits."""
+
+    def test_the_console_wait_ends_and_says_so(self, monkeypatch):
+        import os
+        import threading
+        import time
+
+        from wfpy._elicitation_runtime import ElicitationCancelled, QuestionStop
+
+        read, write = os.pipe()
+        stdin = os.fdopen(read, "r")
+        err = io.StringIO()
+        monkeypatch.setattr("sys.stdin", stdin)
+        monkeypatch.setattr("sys.stderr", err)
+        stop = QuestionStop()
+        threading.Timer(0.2, stop.cancel).start()
+        began = time.monotonic()
+        try:
+            with pytest.raises(ElicitationCancelled):
+                console_elicitation_handler(ElicitationRequest(question="Which?", stop=stop))
+        finally:
+            stop.close()
+            stdin.close()
+            os.close(write)
+        assert time.monotonic() - began < 5
+        assert err.getvalue().endswith(
+            "└─ your answer (empty to decline): \n│ not answered: the run is stopping (Ctrl-C)\n"
+        )
+
+    def test_a_question_asked_after_the_stop_is_not_put(self, monkeypatch):
+        from wfpy._elicitation_runtime import ElicitationCancelled, QuestionStop
+
+        err = io.StringIO()
+        monkeypatch.setattr("sys.stderr", err)
+        stop = QuestionStop()
+        stop.cancel()
+        with pytest.raises(ElicitationCancelled, match="not put"):
+            console_elicitation_handler(ElicitationRequest(question="Which?", stop=stop))
+        assert err.getvalue() == ""
+
+    def test_the_closure_registers_the_question_with_the_runs_requests(self):
+        from wfpy._elicitation_runtime import ElicitationCancelled
+        from wfpy._model_host_client import Generations
+
+        generations = Generations()
+        seen = []
+
+        def handler(req):
+            seen.append(req.stop)
+            generations.interrupt()  # the first Ctrl-C, while the question waits
+            assert req.stop.cancelled
+            raise ElicitationCancelled("the run is stopping (Ctrl-C): not answered")
+
+        published = []
+        ask = build_elicit_closure(
+            {"_elicitation_handler": handler, "_wf_generations": generations},
+            agent_name="a",
+            event_publish=published.append,
+        )
+        with pytest.raises(ElicitationCancelled):
+            ask("Which?")
+        assert seen and seen[0] is not None
+        assert generations._cancels == {}
+        assert published[-1]["declined"] is True
+
+    def test_the_ask_user_tool_of_an_acp_agent_tells_the_agent(self):
+        from wfpy._ask_user_mcp import AskUserServer
+        from wfpy._elicitation_runtime import ElicitationCancelled
+
+        def ask(question, **_kw):
+            raise ElicitationCancelled("the run is stopping (Ctrl-C): not answered")
+
+        said = AskUserServer(ask).call({"question": "Which?"})
+        assert said == (
+            "No answer will come: the run is stopping (Ctrl-C): not answered. End your turn now."
+        )
 
 
 class TestRunAskUserTool:
@@ -447,3 +686,64 @@ class TestRunnerAskUserWiring:
         if isinstance(result, list):
             result = result[-1]
         assert result == "blue is the color"
+
+
+def test_a_cancel_never_writes_into_a_descriptor_the_close_gave_back(monkeypatch):
+    """The cancel's byte is written under the guard that the close takes:
+    a question closed, and its descriptors' numbers given to another pipe,
+    while the cancel writes its line, leaves that pipe untouched."""
+    import os
+
+    from wfpy import _elicitation_runtime as rt
+
+    stop = rt.QuestionStop()
+    first_read = stop.wake_fd()
+    first_write = stop._pipe[1]
+    stop.say_when_cancelled("the run is stopping")
+    other: list[tuple[int, int]] = []
+
+    def say(text):
+        stop.close()
+        other.append(os.pipe())
+
+    monkeypatch.setattr(rt, "_say", say)
+    stop.cancel()
+    read, write = other[0]
+    try:
+        if {read, write} != {first_read, first_write}:
+            pytest.skip("the descriptors' numbers were not given again")
+        os.set_blocking(read, False)
+        with pytest.raises(BlockingIOError):
+            os.read(read, 1)
+    finally:
+        os.close(read)
+        os.close(write)
+
+
+_VARIATIONS = Path("/usr/share/unicode/emoji/emoji-variation-sequences.txt")
+
+
+def test_every_standardized_emoji_variation_sequence_keeps_its_selector():
+    """Each base of Unicode's emoji variation sequences keeps one selector of
+    either style after it, and shows a second; read from the table wfpy
+    holds, and that table held to Unicode's file where the system has it."""
+    from wfpy._elicitation_runtime import _EMOJI_VARIATION_BASES, _shown
+
+    bases = [
+        code for low, high in _EMOJI_VARIATION_BASES for code in range(low, high + 1)
+    ]
+    assert len(bases) == 371
+    for code in bases:
+        for selector in ("\ufe0e", "\ufe0f"):
+            text = f"a {chr(code)}{selector} b"
+            assert _shown(text) == text, hex(code)
+            twice = f"{chr(code)}{selector}{selector}"
+            assert _shown(twice) == f"{chr(code)}{selector}\\u{ord(selector):04x}", hex(code)
+    if _VARIATIONS.is_file():
+        listed = set()
+        for line in _VARIATIONS.read_text(encoding="utf-8").splitlines():
+            fields = line.split("#")[0].split(";")[0].split()
+            if fields:
+                listed.add(int(fields[0], 16))
+        if "Emoji Version 16.0" in _VARIATIONS.read_text(encoding="utf-8"):
+            assert listed == set(bases)

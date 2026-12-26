@@ -47,6 +47,7 @@ import pytest
 
 import wfpy
 from wfpy import Port, action, connect, guard, loop, runner, task, workflow
+from wfpy import _journal_runtime as journal_runtime
 from wfpy import _stop_runtime as stop_runtime
 
 BOUND_S = 10.0
@@ -199,27 +200,34 @@ def _counted(where: tuple[types.CodeType, int]) -> bool:
     return code in _COUNTING or (code is _RUN_OFF and _GUARDED <= line < _FINALLY)
 
 
+_Place = tuple[types.CodeType, int]
+
+
 def _interrupts_at(
-    at: tuple[int, ...], call: Callable[[], Any]
-) -> tuple[list[tuple[types.CodeType, int]], BaseException | None, Any, int]:
+    at: tuple[int, ...], call: Callable[[], Any], aim: _Place | None = None
+) -> tuple[list[_Place], BaseException | None, Any, int, set[_Place]]:
     """Run ``call`` with a KeyboardInterrupt raised at each point of ``at``
     (counted among the points of the main thread's wait only) where CPython
     handles a pending signal: a frame's entry, the instruction after a call
     or a backward jump, the return of a function of C (as
-    ``tests/test_model_host_client_interrupts.py`` counts them). The names
-    of the functions they were raised in, what ``call`` raised or returned,
-    and the count of points."""
+    ``tests/test_model_host_client_interrupts.py`` counts them); or, given
+    ``aim``, at the first point of that place (its function and line). The
+    places they were raised in, what ``call`` raised or returned, the count
+    of points, and the places of every point of the pass."""
     points = 0
-    hit: list[tuple[types.CodeType, int]] = []
+    hit: list[_Place] = []
+    places: set[_Place] = set()
     own = sys._getframe()
 
     def fire(frame: types.FrameType) -> None:
         nonlocal points
         points += 1
-        if points in at:
-            # A request or a look at the level counts as where it was made.
-            place = frame.f_back if frame.f_code in _HELPERS and frame.f_back else frame
-            hit.append((place.f_code, _line_at(place.f_code, place.f_lasti)))
+        # A request or a look at the level counts as where it was made.
+        at_frame = frame.f_back if frame.f_code in _HELPERS and frame.f_back else frame
+        place = (at_frame.f_code, _line_at(at_frame.f_code, at_frame.f_lasti))
+        places.add(place)
+        if (points in at) if aim is None else (place == aim and not hit):
+            hit.append(place)
             raise _Injected()
 
     def profiler(frame: types.FrameType, event: str, arg: Any) -> None:
@@ -271,7 +279,7 @@ def _interrupts_at(
         sys.setprofile(None)
         if collecting:
             gc.enable()
-    return hit, raised, result, points
+    return hit, raised, result, points, places
 
 
 def _free(lock: Any) -> bool:
@@ -322,12 +330,16 @@ def _left_behind(plans: list[Any]) -> list[str]:
         if lock is not None and not _free(lock):
             wrong.append(f"{module.__name__}.{name} held")
     handler = signal.getsignal(signal.SIGINT)
+    # The wakeup descriptor the process had (none) is put back with it.
+    wakeup = signal.set_wakeup_fd(-1)
     if handler is not signal.default_int_handler:
         # An interrupt in the `finally` that puts it back leaves the run's
         # own, which acts as Python's once the wait is over.
         if not getattr(handler, "_wfpy_over", lambda: False)():
             wrong.append(f"SIGINT's handler is {handler!r}")
         signal.signal(signal.SIGINT, signal.default_int_handler)
+    elif wakeup != -1:
+        wrong.append(f"the wakeup descriptor is the run's ({wakeup}), not the process's")
     return wrong
 
 
@@ -390,8 +402,8 @@ def _every_point(second: bool, out: Path, stacks: Path) -> dict[str, int]:
     out_dir_before = os.environ.get("WF_RUN_OUT_DIR")
 
     def one(
-        at: tuple[int, ...],
-    ) -> tuple[list[tuple[types.CodeType, int]], BaseException | None, Any, int, list[str]]:
+        at: tuple[int, ...], aim: _Place | None = None
+    ) -> tuple[list[_Place], BaseException | None, Any, int, list[str], set[_Place]]:
         passes[0] += 1
         _RELEASE.clear()
         _STOPS.clear()
@@ -401,36 +413,47 @@ def _every_point(second: bool, out: Path, stacks: Path) -> dict[str, int]:
         timer = threading.Timer(0.01, _RELEASE.set)
         timer.start()
         try:
-            hit, raised, result, count = _interrupts_at(
-                at, lambda: runner.run(_held, out_dir=out, run_id=f"p{passes[0]}")
+            hit, raised, result, count, places = _interrupts_at(
+                at, lambda: runner.run(_held, out_dir=out, run_id=f"p{passes[0]}"), aim
             )
             timer.cancel()
             _RELEASE.set()
             wrong = _left_behind(_PLANS)
         finally:
             faulthandler.cancel_dump_traceback_later()
-        return hit, raised, result, count, wrong
+        return hit, raised, result, count, wrong, places
 
-    # The count of points of an uninterrupted pass: the fewest of three, as
-    # a pass the machine slows down waits longer, around more of the loop.
+    # The count of points of an uninterrupted pass (the fewest of three, as
+    # a pass the machine slows down waits longer, around more of the loop),
+    # and the places every one of them went through.
     counts = []
+    every: set[_Place] | None = None
     for _ in range(3):
-        hit, raised, result, count, wrong = one(())
+        hit, raised, result, count, wrong, places = one(())
         assert not hit and raised is None and result == {"Out": [2]}, raised
         assert wrong == [], wrong
         counts.append(count)
+        every = places if every is None else every & places
     points = min(counts)
-    assert points > 5
+    assert points > 5 and every
+    interrupted: set[_Place] = set()
 
-    def check(at: tuple[int, ...]) -> tuple[bool, bool, Any]:
+    def check(at: tuple[int, ...], aim: _Place | None = None) -> tuple[bool, bool, Any]:
         """One pass; whether its first interrupt was raised, whether it was
         counted, and where it was raised."""
-        hit, raised, _, _, wrong = one(at)
-        where = f"interrupt(s) at {at} of about {points}, raised in " + ", ".join(
+        hit, raised, result, count, wrong, _ = one(at, aim)
+        interrupted.update(hit[:1])
+        aimed = f" aimed at {aim[0].co_name}:{aim[1]}" if aim else ""
+        where = f"interrupt(s) at {at}{aimed} of about {points}, raised in " + ", ".join(
             f"{code.co_name}:{line}" for code, line in hit
         )
+        if aim is not None:
+            assert hit, (where, "a place every pass went through was not reached")
         if not hit:
-            assert raised is None, (where, raised)
+            # The pass ended before its point `at`: whole, and with fewer
+            # points than that (`at` past its last), not one the trace missed.
+            assert raised is None and result == {"Out": [2]} and wrong == [], (where, raised)
+            assert count < at[0], (where, count)
             return False, False, None
         assert isinstance(raised, KeyboardInterrupt), (where, raised)
         assert wrong == [], (where, wrong)
@@ -478,11 +501,32 @@ def _every_point(second: bool, out: Path, stacks: Path) -> dict[str, int]:
                 seconds += 1
                 if not check((n, n + m))[0]:
                     break
-    assert n > points * 0.5, (n, points)
+    # The sweep met every point of the pass that ended it (`check`). How many
+    # points a pass has moves with the machine's speed (they are the main
+    # thread's wait, around its loop until the run ends), so no count of
+    # them bounds the sweep: under load the passes before it had 96 points,
+    # and the sweep's, the load gone, 47 (a bound of half of the first
+    # count failed so, at 74 of 150). What the sweep is for is held instead:
+    # every place each uninterrupted pass went through was interrupted, and
+    # one the sweep's points missed (their places move with the timing) is
+    # interrupted by aiming at it.
+    assert n > 5, (n, points)
+    aimed = 0
+    for place in sorted(every - interrupted, key=lambda p: (p[0].co_name, p[1])):
+        aimed += 1
+        assert check((), place)[0], place
+    assert every <= interrupted, sorted(f"{c.co_name}:{line}" for c, line in every - interrupted)
     # The next run, uninterrupted, as ever.
-    _, raised, result, _, wrong = one(())
+    _, raised, result, _, wrong, _ = one(())
     assert raised is None and result == {"Out": [2]} and wrong == []
-    return {"points": points, "first": n, "second": seconds, "passes": passes[0]}
+    return {
+        "points": points,
+        "first": n,
+        "second": seconds,
+        "passes": passes[0],
+        "places": len(every),
+        "aimed": aimed,
+    }
 
 
 @pytest.mark.skipif(not _opcode_events_work(), reason="no opcode events from sys.settrace")
@@ -516,7 +560,9 @@ def test_an_interrupt_at_any_point_of_the_main_threads_wait(tmp_path: Path, seco
         raise AssertionError(f"no end in 600 s\n{stacks.read_text()}") from exc
     assert proc.returncode == 0, (proc.stderr[-4000:], stacks.read_text()[-6000:])
     result = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert result["first"] > result["points"] * 0.5, result
+    # Every place of the wait was interrupted (`_every_point`); how many
+    # points a pass had is the machine's, not the code's.
+    assert result["places"] > 5 and result["first"] > 5, result
 
 
 def test_a_run_off_the_main_thread_runs_on_its_callers_thread(tmp_path: Path) -> None:
@@ -653,13 +699,26 @@ _BOOT = (
 class _Child:
     """A child process, its stdout and stderr in files (read while it runs)."""
 
-    def __init__(self, tmp_path: Path, argv: list[str], env: dict[str, str]) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        argv: list[str],
+        env: dict[str, str],
+        stdin: int | None = None,
+        cwd: Path | None = None,
+    ) -> None:
         _Child.count += 1
         self.out = tmp_path / f"child-{_Child.count}.out"
         self.err = tmp_path / f"child-{_Child.count}.err"
         with self.out.open("w") as out, self.err.open("w") as err:
             self.proc = subprocess.Popen(
-                argv, stdout=out, stderr=err, env=env, start_new_session=True
+                argv,
+                stdin=stdin,
+                stdout=out,
+                stderr=err,
+                env=env,
+                start_new_session=True,
+                cwd=cwd,
             )
         self.pid = self.proc.pid
         _Child.started.append(self)
@@ -679,11 +738,19 @@ class _Child:
         return self.out.read_text(errors="replace")
 
 
-def _wfpy(tmp_path: Path, *args: str, env: dict[str, str] | None = None) -> _Child:
+def _wfpy(
+    tmp_path: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    stdin: int | None = None,
+    cwd: Path | None = None,
+) -> _Child:
     return _Child(
         tmp_path,
         [sys.executable, "-c", _BOOT + "from wfpy.cli import main; main()", "wfpy", *args],
         env or _env(tmp_path),
+        stdin,
+        cwd,
     )
 
 
@@ -841,7 +908,10 @@ class Spawn:
     @action(consumes={"In": 1}, produces={"Out": 1})
     def go(self, In: int) -> str:
         child = subprocess.Popen(["sleep", os.environ.get("SPAWN_S", "60")])
-        (MARKS / f"child-{In}").write_text(str(child.pid))
+        # Written whole under another name, then renamed: the test reads the
+        # mark as soon as it exists, and a file being written can be empty.
+        (MARKS / f".child-{In}.part").write_text(str(child.pid))
+        os.replace(MARKS / f".child-{In}.part", MARKS / f"child-{In}")
         child.wait()
         return f"{In} waited"
 
@@ -972,6 +1042,45 @@ def media():
     connect(s.Out, t.In)
     connect(t.Out, m.In)
     connect(m.Out, "Out")
+
+
+@task
+class Repeat:
+    """As many numbers as its input says."""
+
+    _left: int = 0
+    _n: int = 0
+
+    class Ports:
+        Times = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"Times": 1}, produces={})
+    def take(self, Times: int) -> None:
+        self._left = Times
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._left > 0)
+    def emit(self) -> int:
+        self._left -= 1
+        self._n += 1
+        return self._n
+
+
+@workflow(inputs={"Times": int}, outputs={"Out": str})
+def times():
+    r, w = Repeat(), Slow()
+    connect("Times", r.Times)
+    connect(r.Out, w.In)
+    connect(w.Out, "Out")
+
+
+@workflow(inputs={"Times": int}, outputs={"Out": str})
+def spawned():
+    r, p = Repeat(), Spawn()
+    connect("Times", r.Times)
+    connect(r.Out, p.In)
+    connect(p.Out, "Out")
 '''
 
 
@@ -1106,6 +1215,43 @@ def test_one_ctrl_c_in_a_loop_body_stops_between_two_of_its_firings(tmp_path: Pa
     assert _outputs(stdout) == _outputs(whole_out) != ""
 
 
+#: A main thread slow to run SIGINT's handler, as on a loaded machine: the
+#: request is counted half a second after the signal reached the process.
+_LATE_HANDLER = """
+import time
+from wfpy import _stop_runtime
+_request = _stop_runtime.StopRequest.request
+def _late(self):
+    time.sleep(0.5)
+    _request(self)
+_stop_runtime.StopRequest.request = _late
+"""
+
+
+@pytestmark_posix
+def test_a_ctrl_c_to_the_group_starts_no_firing_before_its_handler_runs(tmp_path: Path) -> None:
+    """A Ctrl-C to the group ends the firing's own child at once; on a
+    loaded machine the main thread ran SIGINT's handler later, and in
+    between the scheduler started the next firing, whose child (60 s) the
+    first stop then waited for: "still running after 30 s". The scheduler
+    sees the SIGINT the moment it reaches the process (`arrived`)."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    proc = _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + _LATE_HANDLER + "from wfpy.cli import main; main()", "wfpy"]
+        + ["run", str(source), "--workflow", "spawn", "--out-dir", str(out), "--run-id", "r"],
+        _env(tmp_path),
+    )
+    _wait_for(tmp_path / "marks" / "child-1", proc)
+    _interrupt(proc, "group")
+    code, _, stderr, took = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    assert not (tmp_path / "marks" / "child-2").exists(), "a firing started after the Ctrl-C"
+    assert took < 15, took
+    assert "stopped; resume it" in _lines(stderr)[-1], stderr
+
+
 @pytestmark_posix
 @pytest.mark.parametrize("how", ["pid", "group", "with-a-host"])
 def test_a_second_ctrl_c_ends_the_process_and_what_it_started(tmp_path: Path, how: str) -> None:
@@ -1161,7 +1307,7 @@ def test_a_second_ctrl_c_ends_the_process_and_what_it_started(tmp_path: Path, ho
     error = _record(run_dir)["error"]
     assert error["message"] == "KeyboardInterrupt" and error["stoppedAtOnce"] is True
     assert not list(out.glob("*.live.json")) and not list(run_dir.glob("*.live.json"))
-    assert re.search(r"--at-step (\d+)$", said[1]), said
+    assert re.search(r"--at-step=(\d+)$", said[1]), said
     env = {**_env(tmp_path), "SPAWN_S": "0.1"}
     resumed = _as_printed(tmp_path, said[1], env=env)
     code, stdout, stderr, _ = _ended(resumed, 60)
@@ -1180,6 +1326,1139 @@ def test_a_second_ctrl_c_ends_the_process_and_what_it_started(tmp_path: Path, ho
     )
     _, whole_out, _, _ = _ended(whole, 60)
     assert _outputs(stdout) == _outputs(whole_out) != ""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("stops", ["once", "at-once"])
+def test_the_resume_line_keeps_the_runs_folder_and_options_and_its_record_the_inputs(
+    tmp_path: Path, stops: str
+) -> None:
+    """The line a stopped run prints resumes the same run: run as printed in
+    the folder the run was started in, the resumed run's folder is beside
+    the stopped one's (not in that folder's ./wf-out), the options the run
+    was given go with it, its inputs and id do not, and the resumed run's
+    record says the inputs the run had. After one Ctrl-C (a checkpoint) and
+    after two (at a step)."""
+    source = _project(tmp_path)
+    out = tmp_path / "out dir"
+    workflow = "times" if stops == "once" else "spawned"
+    proc = _wfpy(
+        tmp_path, "run", str(source), "--workflow", workflow, "-i", "Times=2",
+        "--out-dir", str(out), "--run-id", "r", "--validate", "warn", "--keep-intermediates",
+    )  # fmt: skip
+    _wait_for(tmp_path / "marks" / ("slow-1" if stops == "once" else "child-1"), proc)
+    _interrupt(proc, "pid")
+    if stops == "at-once":
+        _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+        _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    line = _lines(stderr)[-1]
+    assert ("--at-step" in line) == (stops == "at-once"), line
+    words = shlex.split(line.split(": ", 2)[-1])
+    assert f"--out-dir={out}" in words, words
+    assert "--validate=warn" in words, words
+    assert "--keep-intermediates" in words, words
+    assert not any(w.startswith(("-i", "--input", "--run-id")) for w in words), words
+    stopped = _record(out / "r")
+    assert stopped["inputs"] == {"Times": 2}
+
+    env = {**_env(tmp_path), "SLOW_S": "0.05", "SPAWN_S": "0.1"}
+    resumed = _as_printed(tmp_path, line, env=env)
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    assert not (tmp_path / "wf-out").exists()
+    (again,) = [p for p in out.iterdir() if p.is_dir() and p.name != "r"]
+    record = _record(again)
+    assert record["resumedFrom" if stops == "once" else "resumedAtStep"]
+    assert record["inputs"] == stopped["inputs"]
+    assert _outputs(stdout) != ""
+
+
+_LATE_STEP = """
+import os, time
+from pathlib import Path
+from wfpy import Port, action, connect, guard, task, workflow
+
+MARKS = Path(os.environ["MARKS"])
+
+
+def wait_for(name):
+    deadline = time.monotonic() + 60
+    while not (MARKS / name).exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+@task
+class Steps:
+    _n: int = 0
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._n < 3)
+    def go(self):
+        self._n += 1
+        (MARKS / f"steps-{self._n}{os.environ['HOLD']}").touch()
+        return self._n
+
+
+@task
+class Holds:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
+    def go(self):
+        self._done = True
+        (MARKS / f"holding{os.environ['HOLD']}").touch()
+        wait_for(f"go{os.environ['HOLD']}")
+        if os.environ.get("RAISES"):
+            raise RuntimeError("its end raised")
+        return 7
+
+
+@workflow(outputs={"A": int, "B": int}, max_workers=2)
+def flow():
+    steps = Steps()
+    holds = Holds()
+    connect(steps.Out, "A")
+    connect(holds.Out, "B")
+"""
+
+#: The orders a stop at once meets, forced: ``late``, the held firing let go
+#: after the first stop and ended before the second, its step taken by the
+#: scheduler only once the stop at once has written the trace, which waits
+#: until it is (in memory, in no file); ``cut``, the held firing let go
+#: once the stop at once has written the trace, and ended before the
+#: process (a firing the stop cut, which returns, or raises, all the
+#: same); ``half``, the held firing's journal line written half and the
+#: writer held there (as a process killed in its write leaves it), and the
+#: last step of `steps` taken once that line's number is counted, so that
+#: the trace has a step whose firings the journal does not hold whole.
+_STOP_ORDERS = """
+import os, pathlib, threading, time
+import wfpy._journal_runtime as _journal
+import wfpy._run_artifacts as _artifacts
+import wfpy._run_finalization as _fin
+import wfpy._stop_runtime as _stop
+
+_MARKS = pathlib.Path(os.environ["MARKS"])
+_HOLD = os.environ["HOLD"]
+_ORDER = os.environ.get("ORDER", "")
+
+
+def _until(test):
+    deadline = time.monotonic() + 30
+    while not test() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return test()
+
+
+_write_trace = _fin._write_queue_trace
+
+
+def _trace_then_a_late_step(plan, run_out_dir, finished_at, **kwargs):
+    _write_trace(plan, run_out_dir, finished_at, **kwargs)
+    if threading.current_thread().name != "wfpy-stop-record":
+        return
+    if _ORDER == "late":
+        written = len(plan.queue_trace.steps)
+        (_MARKS / ("trace-written" + _HOLD)).touch()
+        if _until(lambda: len(plan.queue_trace.steps) > written):
+            (_MARKS / ("late-step" + _HOLD)).touch()
+    elif _ORDER == "cut":
+        (_MARKS / ("go" + _HOLD)).touch()
+        if _until((_MARKS / ("ended-holds" + _HOLD)).exists):
+            (_MARKS / ("cut-ended" + _HOLD)).touch()
+
+
+_fin._write_queue_trace = _trace_then_a_late_step
+
+_journal_write = _journal.Journal._write
+
+
+def _half_written(self, line):
+    if _ORDER == "half" and line.get("actor") == "holds":
+        text = __import__("json").dumps(line) + "\\n"
+        self._file.write(text[: len(text) // 2])
+        self._file.flush()
+        (_MARKS / ("half" + _HOLD)).touch()
+        time.sleep(120)
+    return _journal_write(self, line)
+
+
+_journal.Journal._write = _half_written
+
+_record_fire = _artifacts.QueueTraceCollector.record_fire
+
+
+def _step_after_the_half_line(self, plan, actor):
+    if _ORDER == "half" and actor.name == "steps" and actor.fire_count == 3:
+        (_MARKS / ("go" + _HOLD)).touch()
+        _until((_MARKS / ("half" + _HOLD)).exists)
+    if _ORDER == "late" and actor.name == "holds":
+        _until((_MARKS / ("trace-written" + _HOLD)).exists)
+    return _record_fire(self, plan, actor)
+
+
+_artifacts.QueueTraceCollector.record_fire = _step_after_the_half_line
+
+_request = _stop.StopRequest.request
+
+
+def _request_marked(self):
+    _request(self)
+    (_MARKS / f"request-{self.level}{_HOLD}").touch()
+
+
+_stop.StopRequest.request = _request_marked
+_firing_ended = _stop.StopRequest.firing_ended
+
+
+def _ended_marked(self, token, *args, **kwargs):
+    firing = self.firings.get(token)
+    _firing_ended(self, token, *args, **kwargs)
+    if firing is not None:
+        (_MARKS / ("ended-" + firing.path[-1] + _HOLD)).touch()
+
+
+_stop.StopRequest.firing_ended = _ended_marked
+"""
+
+
+def _stop_at_once_in_order(
+    tmp_path: Path, argv: list[str], hold: str, order: str
+) -> tuple[str, Path]:
+    """`wfpy run` of `_LATE_STEP` with *argv*, stopped at once in *order*:
+    its last line, and its run's folder."""
+    env = {**_env(tmp_path), "HOLD": hold, "ORDER": order.split(", ")[0]}
+    if order == "cut, raising":
+        env["RAISES"] = "1"
+    order = env["ORDER"]
+    proc = _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + _STOP_ORDERS + "from wfpy.cli import main; main()", "wfpy"]
+        + argv,
+        env,
+    )
+    marks = tmp_path / "marks"
+    if order == "half":
+        _wait_for(marks / f"half{hold}", proc)
+    else:
+        _wait_for(marks / f"holding{hold}", proc)
+        if hold == "-1":  # a resumed run replays the steps, its marks untouched
+            _wait_for(marks / f"steps-3{hold}", proc)
+    _interrupt(proc, "pid")
+    if order != "half":
+        _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+        if order == "late":
+            # The held firing ends before the stop at once: not cut by it.
+            (marks / f"go{hold}").touch()
+            _wait_for(marks / f"ended-holds{hold}", proc)
+    else:
+        # Its journal line held half written, the held firing has ended for
+        # the stop, which names nothing in flight and says no line: the
+        # first request is waited for by its mark (two SIGINTs that come
+        # before the handler runs are one).
+        _wait_for(marks / f"request-1{hold}", proc)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    if order == "late":
+        # The order was met: a step was taken after the trace was written.
+        assert (marks / f"late-step{hold}").exists(), stderr
+    if order == "cut":
+        # The order was met: the firing the stop cut ended before the process,
+        # and its end, raising or not, is said as no failure.
+        assert (marks / f"cut-ended{hold}").exists(), stderr
+        assert "Action holds.go raised" not in stderr, stderr
+    line = _lines(stderr)[-1]
+    run_dir = Path(shlex.split(line.split(": ", 2)[-1])[-2].split("=", 1)[1])
+    return line, run_dir
+
+
+def _the_step_is_on_disk(line: str, run_dir: Path) -> int:
+    """The step the line names is the record's, and one the trace and the
+    journal on disk hold whole."""
+    match = re.search(r"--at-step=(\d+)$", line)
+    assert match, line
+    step = int(match.group(1))
+    assert _record(run_dir)["error"]["resumableAtStep"] == step
+    assert _record(run_dir)["error"]["resumeBy"] == "step"
+    steps = json.loads((run_dir / "run.wf-queues.json").read_text())["steps"]
+    _, entries = journal_runtime.load_journal(run_dir)
+    assert 1 <= step <= len(steps), (step, len(steps))
+    assert steps[step - 1]["journalSeq"] <= entries[-1]["seq"]
+    return step
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("order", ["late", "cut", "cut, raising", "half"])
+def test_a_stop_at_once_names_a_step_its_files_hold(tmp_path: Path, order: str) -> None:
+    """The line of a stop at once named the scheduler's count of steps, read
+    after the trace was written: a firing that ended meanwhile (its child
+    ended by the stop) had a step in no file, and the line, run as printed,
+    was refused (`has no step 4; its steps are 1 to 3`, both Python 3.12
+    jobs of CI). The line and the record now name the last step the trace
+    and the journal on disk hold whole, so a step whose firing's journal
+    line was cut is not named either. Each run is resumed by its line as
+    printed; the resumed run is stopped at once again the same way and
+    resumed again by its own line; the outputs are a whole run's."""
+    source = tmp_path / "late.py"
+    source.write_text(_LATE_STEP)
+    (tmp_path / "marks").mkdir()
+    out = tmp_path / "out"
+    line, run_dir = _stop_at_once_in_order(
+        tmp_path, ["run", str(source), "--out-dir", str(out), "--run-id", "r"], "-1", order
+    )
+    assert run_dir == out / "r"
+    step = _the_step_is_on_disk(line, run_dir)
+    _, entries = journal_runtime.load_journal(run_dir)
+    left = _record(run_dir)["error"]["firingsLeftRunning"]
+    if order.startswith("cut"):
+        # `holds`, running at the stop at once, was cut by it: stopped in
+        # the record, and neither journalled nor a step, though it returned
+        # after (a resume would replay as its result what came of the stop).
+        assert [(f["instance"], f["outcome"]) for f in left] == [("holds", "stopped")]
+        assert not [e for e in entries if e["actor"] == "holds"], entries
+    if order == "late":
+        # `holds` ended before the stop at once: journalled, not left
+        # running; its step, taken after the trace was written, is in no
+        # file, and the line names the trace's last.
+        assert left == []
+        assert [e["actor"] for e in entries].count("holds") == 1, entries
+        assert step == 3
+    if order == "half":
+        # The cut line is on disk, and is no step: the last step of `steps`
+        # counts it, so the step named is the one before.
+        assert not (run_dir / journal_runtime.JOURNAL).read_text().endswith("\n")
+        assert step == 2
+    # Resumed as printed, and stopped at once again in the same order: its
+    # line reads the same fact of its own files.
+    words = shlex.split(line.split(": ", 2)[-1])
+    line, again = _stop_at_once_in_order(tmp_path, words[1:], "-2", order)
+    assert again.parent == out and again != run_dir
+    _the_step_is_on_disk(line, again)
+    (tmp_path / "marks" / "go-3").touch()
+    resumed = _as_printed(tmp_path, line, env={**_env(tmp_path), "HOLD": "-3"})
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    whole = _wfpy(
+        tmp_path, "run", str(source), "--out-dir", str(out), "--run-id", "whole",
+        env={**_env(tmp_path), "HOLD": "-3"},
+    )  # fmt: skip
+    _, whole_out, _, _ = _ended(whole, 60)
+    assert _outputs(stdout) == _outputs(whole_out) != ""
+
+
+_CUT_FLOW = """
+import os, time
+from pathlib import Path
+from wfpy import Port, action, connect, task, workflow
+
+MARKS = Path(os.environ["MARKS"])
+RUN = os.environ["RUN"]
+
+
+def wait_for(name):
+    deadline = time.monotonic() + 60
+    while not (MARKS / name).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+@task
+class Ask:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: str) -> str:
+        return In + "?"
+
+
+@task
+class Holds:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: str) -> str:
+        (MARKS / f"holding-{RUN}").touch()
+        wait_for(f"go-{RUN}")
+        if os.environ.get("RAISES"):
+            raise RuntimeError("its end raised")
+        (MARKS / f"returned-{RUN}").touch()
+        return In + "!"
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def chain():
+    a, b, c = Ask(), Holds(), Ask()
+    connect("Text", a.In)
+    connect(a.Out, b.In)
+    connect(b.Out, c.In)
+    connect(c.Out, "Out")
+"""
+
+#: The ends a firing running at a stop at once meets, forced: ``never``,
+#: held until the process ends; ``raises`` and ``returns``, let go after
+#: the stop's look and ended before its trace is written (the trace's
+#: write waits for its end), raising or returning its output; ``closing``,
+#: ended before the look (its body returned, its end settled), its output
+#: queued only once the look has been made.
+_CUT_ORDERS = """
+import os, pathlib, threading, time
+import wfpy._run_finalization as _fin
+import wfpy._stop_runtime as _stop
+import wfpy.runner as _runner
+
+_MARKS = pathlib.Path(os.environ["MARKS"])
+_RUN = os.environ["RUN"]
+_ORDER = os.environ.get("ORDER", "")
+
+
+def _until(test):
+    deadline = time.monotonic() + 30
+    while not test() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return test()
+
+
+_write_trace = _fin._write_queue_trace
+
+
+def _trace_after_the_end(plan, run_out_dir, finished_at, **kwargs):
+    if threading.current_thread().name == "wfpy-stop-record" and _ORDER in ("raises", "returns"):
+        (_MARKS / ("go-" + _RUN)).touch()
+        if _until((_MARKS / ("ended-b-" + _RUN)).exists):
+            (_MARKS / ("ended-before-the-trace-" + _RUN)).touch()
+    return _write_trace(plan, run_out_dir, finished_at, **kwargs)
+
+
+_fin._write_queue_trace = _trace_after_the_end
+
+_cut_at_once = _stop.StopRequest.cut_at_once
+
+
+def _looked(self):
+    left = _cut_at_once(self)
+    (_MARKS / ("looked-" + _RUN)).touch()
+    return left
+
+
+_stop.StopRequest.cut_at_once = _looked
+
+_publish = _runner.Queue.publish
+
+
+def _published_after_the_look(self, value):
+    if _ORDER == "closing" and self.from_actor == "b":
+        if _until((_MARKS / ("looked-" + _RUN)).exists):
+            (_MARKS / ("published-after-the-look-" + _RUN)).touch()
+    return _publish(self, value)
+
+
+_runner.Queue.publish = _published_after_the_look
+
+_firing_ended = _stop.StopRequest.firing_ended
+
+
+def _ended_marked(self, token, *args, **kwargs):
+    firing = self.firings.get(token)
+    _firing_ended(self, token, *args, **kwargs)
+    if firing is not None:
+        (_MARKS / ("ended-" + firing.path[-1] + "-" + _RUN)).touch()
+
+
+_stop.StopRequest.firing_ended = _ended_marked
+"""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("order", ["never", "raises", "returns", "closing"])
+def test_the_queues_of_a_stop_at_once_are_what_its_look_found(tmp_path: Path, order: str) -> None:
+    """What the files of a stop at once say of the queues is what its look
+    found, whenever the end of a firing it cut comes: none, a raise (its
+    input was given back to its queue), a return (its output was queued).
+    The input the cut firing had taken is said as taken by it, in its entry
+    of the record (`taken`), and on no queue; it has no journal line and no
+    step. A firing that had ended at the look, its output queued only after
+    the look, is in the files whole (its output in the leftovers, its
+    entry in the journal). Each run, resumed by its line as printed, gives
+    a whole run's output, once."""
+    source = tmp_path / "chain.py"
+    source.write_text(_CUT_FLOW)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    out = tmp_path / "out"
+    env = {**_env(tmp_path), "RUN": "r", "ORDER": order}
+    if order == "raises":
+        env["RAISES"] = "1"
+    argv = ["run", str(source), "--out-dir", str(out), "--run-id", "r", "--input", "Text=x"]
+    proc = _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + _CUT_ORDERS + "from wfpy.cli import main; main()", "wfpy"]
+        + argv,
+        env,
+    )
+    _wait_for(marks / "holding-r", proc)
+    _interrupt(proc, "pid")
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    if order == "closing":
+        # Its body returns before the stop at once: not cut by it.
+        (marks / "go-r").touch()
+        _wait_for(marks / "returned-r", proc)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    run_dir = out / "r"
+    error = _record(run_dir)["error"]
+    trace = json.loads((run_dir / "run.wf-queues.json").read_text())
+    _, entries = journal_runtime.load_journal(run_dir)
+    journalled = [e["actor"] for e in entries]
+    if order == "closing":
+        assert (marks / "published-after-the-look-r").exists(), stderr
+        assert error["firingsLeftRunning"] == []
+        assert trace["leftovers"] == [{"queueId": "b.Out-->c.In", "count": 1}], trace
+        assert journalled == ["a", "b"], entries
+        assert error["resumableAtStep"] in (1, 2), error
+    else:
+        if order != "never":
+            # The order was met: its end came after the look, before the trace.
+            assert (marks / "ended-before-the-trace-r").exists(), stderr
+        assert "Action b.go raised" not in stderr, stderr
+        (left,) = error["firingsLeftRunning"]
+        assert left["instance"] == "b" and left["outcome"] == "stopped", left
+        assert left["taken"] == [{"queueId": "a.Out-->b.In", "count": 1}], left
+        assert "error" not in left
+        assert trace["leftovers"] == [], trace
+        assert journalled == ["a"], entries
+        assert error["resumableAtStep"] == 1, error
+    # Resumed by its line, as printed: a whole run's output, once.
+    line = _lines(stderr)[-1]
+    (marks / "go-resumed").touch()
+    resumed = _as_printed(tmp_path, line, env={**_env(tmp_path), "RUN": "resumed"})
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == "Out: x?!?", stdout
+
+
+_TOOL_FLOW = """
+import os
+from wfpy import File, Port, connect, tool, workflow
+
+MARKS = os.environ["MARKS"]
+
+
+@tool(cmd="sh", args=["-c", f": > {MARKS}/tool-started; sleep 30; echo {{in.In}} > {{out.Out}}"])
+class Waits:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[File](direction="out", ext=".txt")
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": File(ext=".txt")})
+def flow():
+    w = Waits()
+    connect("Text", w.In)
+    connect(w.Out, "Out")
+"""
+
+#: The tool's writes to the shared context, logged as they are made; the
+#: trace of the stop at once written once the tool's firing has ended (the
+#: stop's kill of the tool, side by side with the writer, ends it).
+_TOOL_CONTEXT = """
+import json, os, pathlib, threading, time
+import wfpy._run_finalization as _fin
+import wfpy._step_external_runtime as _ext
+import wfpy._stop_runtime as _stop
+
+_MARKS = pathlib.Path(os.environ["MARKS"])
+_apply = _ext._apply_context_patch
+
+
+def _logged(plan, actor, policy, patch, **kwargs):
+    with open(_MARKS / "context.jsonl", "a") as said:
+        for op in patch.get("ops", []):
+            said.write(json.dumps(op.get("value"), default=str) + "\\n")
+    return _apply(plan, actor, policy, patch, **kwargs)
+
+
+_ext._apply_context_patch = _logged
+_write_trace = _fin._write_queue_trace
+
+
+def _after_the_tool(plan, run_out_dir, finished_at, **kwargs):
+    if threading.current_thread().name == "wfpy-stop-record":
+        deadline = time.monotonic() + 30
+        while not (_MARKS / "ended-w").exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+    return _write_trace(plan, run_out_dir, finished_at, **kwargs)
+
+
+_fin._write_queue_trace = _after_the_tool
+_firing_ended = _stop.StopRequest.firing_ended
+
+
+def _ended_marked(self, token, *args, **kwargs):
+    firing = self.firings.get(token)
+    _firing_ended(self, token, *args, **kwargs)
+    if firing is not None:
+        (_MARKS / ("ended-" + firing.path[-1])).touch()
+
+
+_stop.StopRequest.firing_ended = _ended_marked
+"""
+
+
+@pytestmark_posix
+def test_a_tool_the_stop_at_once_cut_says_its_call_stopped(tmp_path: Path) -> None:
+    """A tool node with no terminal, running at a stop at once: the stop's
+    kill ends its child, and its call's result in the shared context
+    (`tools.calls.<name>`) says `stopped`, as the record does, not
+    `failed` with the exit code the kill gave it."""
+    source = tmp_path / "tool.py"
+    source.write_text(_TOOL_FLOW)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    argv = ["run", str(source), "--out-dir", str(tmp_path / "out"), "--run-id", "r"]
+    proc = _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + _TOOL_CONTEXT + "from wfpy.cli import main; main()", "wfpy"]
+        + [*argv, "--input", "Text=x"],
+        _env(tmp_path),
+    )
+    _wait_for(marks / "tool-started", proc)
+    _interrupt(proc, "pid")
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    assert (marks / "ended-w").exists(), stderr
+    (left,) = _record(tmp_path / "out" / "r")["error"]["firingsLeftRunning"]
+    assert (left["instance"], left["outcome"]) == ("w", "stopped"), left
+    said = [json.loads(line) for line in (marks / "context.jsonl").read_text().splitlines()]
+    assert [call["phase"] for call in said] == ["request", "result"], said
+    assert said[-1]["status"] == "stopped", said
+
+
+#: A disk that does not keep up with the end of a run: the trace's and the
+#: record's files are written half, then the rest after SLOW_WRITE_S.
+_SLOW_DISK = """
+import os, pathlib, time
+_write_text = pathlib.Path.write_text
+def _slow(self, text, *args, **kwargs):
+    if self.name in ("run.wf-queues.json.tmp", "run.wf-run.json.tmp"):
+        _write_text(self, text[: len(text) // 2], *args, **kwargs)
+        pathlib.Path(os.environ["MARKS"], "writing-" + self.name).touch()
+        time.sleep(float(os.environ["SLOW_WRITE_S"]))
+    return _write_text(self, text, *args, **kwargs)
+pathlib.Path.write_text = _slow
+"""
+
+
+@pytestmark_posix
+def test_a_stop_at_once_past_the_records_bound_leaves_nothing_half_written(
+    tmp_path: Path,
+) -> None:
+    """Past RECORD_WRITE_S of a stop at once the process ended in the middle
+    of the trace's write: `run.wf-queues.json.tmp` was left half written, and
+    the line said the run could not be resumed at a step, which its journal
+    can. The writes are given up, their files removed, and the line resumes
+    the run from its start."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    env = {**_env(tmp_path), "SPAWN_S": "1", "SLOW_WRITE_S": "30"}
+    proc = _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + _SLOW_DISK + "from wfpy.cli import main; main()", "wfpy"]
+        + ["run", str(source), "--workflow", "spawned", "-i", "Times=2", "--out-dir", str(out)]
+        + ["--run-id", "r"],
+        env,
+    )
+    _wait_for(tmp_path / "marks" / "child-1", proc)
+    _interrupt(proc, "pid")
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    _interrupt(proc, "pid")
+    code, _, stderr, took = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    assert (tmp_path / "marks" / "writing-run.wf-queues.json.tmp").exists()
+    assert took < 20, took
+    left = sorted(p.name for p in (out / "r").iterdir() if p.name.endswith(".tmp"))
+    assert left == [], left
+    said = _lines(stderr)
+    assert said[-2] == (
+        f"wfpy: the run's record and trace were not written within "
+        f"{stop_runtime.RECORD_WRITE_S} s (RECORD_WRITE_S of a stop at once: a slow disk, "
+        "or a trace too large to write in it): what was not written is left out, nothing "
+        "half written is kept, and the run's journal holds every firing that ended"
+    ), said
+    assert said[-1].startswith(
+        "wfpy: run r stopped at once, without a checkpoint; resume it from its start: wfpy run "
+    ), said
+    assert "--at-step=0" in shlex.split(said[-1])
+    resumed = _as_printed(tmp_path, said[-1], env={**_env(tmp_path), "SPAWN_S": "0.1"})
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) != ""
+
+
+@pytestmark_posix
+def test_a_resumed_run_stopped_at_once_prints_a_line_that_resumes_it(tmp_path: Path) -> None:
+    """A run resumed from a checkpoint cannot be resumed at a step (its
+    journal has no inputs to start again from): stopped at once, the line it
+    prints resumes from the checkpoint it started from, and runs as printed."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    proc = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "spawned", "-i", "Times=3",
+        "--out-dir", str(out), "--run-id", "r", env={**_env(tmp_path), "SPAWN_S": "1"},
+    )  # fmt: skip
+    _wait_for(tmp_path / "marks" / "child-1", proc)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT, stderr
+    first = _lines(stderr)[-1]
+    assert "--at-step" not in first, first
+
+    resumed = _as_printed(tmp_path, first)
+    _wait_for(tmp_path / "marks" / "child-2", resumed)
+    _interrupt(resumed, "pid")
+    _until(lambda: "Ctrl-C again" in resumed.stderr(), resumed, "the line of the first stop", 30)
+    _interrupt(resumed, "pid")
+    code, _, stderr, _ = _ended(resumed, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    line = _lines(stderr)[-1]
+    words = shlex.split(line.split(": ", 2)[-1])
+    assert not any(w.startswith("--at-step") for w in words), line
+    # The checkpoint it was resumed from, as its record says it.
+    assert f"--resume-from={(out / 'r' / 'run.wf-checkpoint.json').resolve()}" in words, line
+
+    again = _as_printed(tmp_path, line, env={**_env(tmp_path), "SPAWN_S": "0.1"})
+    code, stdout, stderr, _ = _ended(again, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) != ""
+
+
+def _stop_at_once(child: _Child, mark: Path) -> tuple[str, list[str]]:
+    """Two Ctrl-C's once *mark* exists: the child's stderr and the line it
+    ended with, after it ended by SIGINT with no traceback."""
+    _wait_for(mark, child)
+    _interrupt(child, "pid")
+    _until(lambda: "Ctrl-C again" in child.stderr(), child, "the line of the first stop", 30)
+    _interrupt(child, "pid")
+    code, _, stderr, _ = _ended(child, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    return stderr, _lines(stderr)
+
+
+def _only_run(out: Path, but: set[str]) -> Path:
+    """The one run folder of *out* not named in *but*."""
+    (run_dir,) = [p for p in out.iterdir() if p.is_dir() and p.name not in but]
+    return run_dir
+
+
+def _resume_by_the_record(
+    tmp_path: Path, source: Path, run_dir: Path, run_id: str, cwd: Path | None = None
+) -> list[str]:
+    """The arguments of a resume of *run_dir*'s run built from its record
+    alone (what a reader of its files has: no line read), and checked
+    against what the record says of its resume."""
+    record = _record(run_dir)
+    error = record["error"]
+    resume_by = error["resumeBy"]
+    args = ["run", str(source), "--workflow", "spawned", "--out-dir", str(run_dir.parent)]
+    args += ["--run-id", run_id]
+    if resume_by == "resumedFromCheckpoint":
+        args += ["--resume-from", record["resumedFromCheckpoint"]]
+    elif resume_by == "step":
+        args += ["--resume-from", str(run_dir), "--at-step", str(error["resumableAtStep"])]
+    elif resume_by == "start":
+        args += ["--resume-from", str(run_dir), "--at-step", "0"]
+    else:
+        raise AssertionError(f"no resume: {record}")
+    return args
+
+
+#: The outputs of a whole run of `spawned` with ``Times=3``.
+_SPAWNED_WHOLE = "Out: ['1 waited', '2 waited', '3 waited']"
+
+
+def _first_stopped(tmp_path: Path, source: Path, out: Path) -> tuple[Path, str]:
+    """Run ``a`` of `spawned`, stopped by one Ctrl-C at its first child:
+    its folder, holding its checkpoint, and the line it ended with."""
+    first = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "spawned", "-i", "Times=3",
+        "--out-dir", str(out), "--run-id", "a", env={**_env(tmp_path), "SPAWN_S": "1"},
+    )  # fmt: skip
+    _wait_for(tmp_path / "marks" / "child-1", first)
+    _interrupt(first, "pid")
+    code, _, stderr, _ = _ended(first, 30)
+    assert code == -signal.SIGINT, stderr
+    assert (out / "a" / "run.wf-checkpoint.json").is_file()
+    return out / "a", _lines(stderr)[-1]
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("when", ["before-its-first-step", "after-a-step"])
+@pytest.mark.parametrize("given", ["folder", "file", "relative", "symlink", "outside"])
+def test_a_resumed_run_stopped_at_once_says_its_resume_in_its_record(
+    tmp_path: Path, when: str, given: str
+) -> None:
+    """A run resumed from a checkpoint and stopped at once says in its record
+    the checkpoint it was resumed from (resolved: ``resumedFromCheckpoint``)
+    and how it is resumed (``resumeBy``): its line is built from the same
+    facts and says the same; a resume built from the record alone, from
+    another working folder, gives a whole run's outputs. The checkpoint is
+    given as the run's folder, the file, a relative path, a path through a
+    symlink (gone before the resume), or a file outside the output folder."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    a, _ = _first_stopped(tmp_path, source, out)
+    checkpoint = a / "run.wf-checkpoint.json"
+    cwd = tmp_path / "here"
+    cwd.mkdir()
+    if given == "folder":
+        resume_from = str(a)
+    elif given == "file":
+        resume_from = str(checkpoint)
+    elif given == "relative":
+        resume_from = os.path.relpath(checkpoint, cwd)
+    elif given == "symlink":
+        (tmp_path / "link").symlink_to(a, target_is_directory=True)
+        resume_from = str(tmp_path / "link")
+    else:
+        elsewhere = tmp_path / "kept"
+        elsewhere.mkdir()
+        shutil.copy(checkpoint, elsewhere / "saved.json")
+        shutil.copy(a / "run.wf-run.json", elsewhere / "run.wf-run.json")
+        checkpoint = elsewhere / "saved.json"
+        resume_from = str(checkpoint)
+    expected = str(checkpoint.resolve())
+
+    b = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "spawned", "--out-dir", str(out),
+        "--run-id", "b", "--resume-from", resume_from,
+        env={**_env(tmp_path), "SPAWN_S": "1"}, cwd=cwd,
+    )  # fmt: skip
+    mark = "child-2" if when == "before-its-first-step" else "child-3"
+    _, said = _stop_at_once(b, tmp_path / "marks" / mark)
+    record = _record(out / "b")
+    assert record["resumedFrom"] == "a"
+    assert record["resumedFromCheckpoint"] == expected
+    assert "resumedFromRunFolder" not in record
+    header = json.loads((out / "b" / "run.wf-journal.jsonl").read_text().splitlines()[0])
+    assert header["header"]["resumedFromCheckpoint"] == expected
+    error = record["error"]
+    assert error["stoppedAtOnce"] is True
+    assert error["resumeBy"] == "resumedFromCheckpoint"
+    # No step to resume at is said: it has no inputs to start from.
+    assert "resumableAtStep" not in error, error
+    # Its spawning firings (`Repeat` may emit its last number in it, on a
+    # slow machine): none ended, or one.
+    _, entries = journal_runtime.load_journal(out / "b")
+    spawned = [e for e in entries if e["actor"] == "p"]
+    if when == "before-its-first-step":
+        assert spawned == [], entries
+    else:
+        assert len(spawned) >= 1, entries
+    words = shlex.split(said[-1].split(": ", 2)[-1])
+    assert f"--resume-from={expected}" in words, said[-1]
+    assert not any(w.startswith("--at-step") for w in words), said[-1]
+
+    if given == "symlink":
+        (tmp_path / "link").unlink()
+    elsewhere_cwd = tmp_path / "elsewhere"
+    elsewhere_cwd.mkdir()
+    again = _wfpy(
+        tmp_path, *_resume_by_the_record(tmp_path, source, out / "b", "c"),
+        env={**_env(tmp_path), "SPAWN_S": "0.1"}, cwd=elsewhere_cwd,
+    )  # fmt: skip
+    code, stdout, stderr, _ = _ended(again, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == _SPAWNED_WHOLE, stdout
+
+
+@pytestmark_posix
+def test_a_resumed_run_of_a_resumed_run_stopped_at_once_resumes_from_the_first(
+    tmp_path: Path,
+) -> None:
+    """B, resumed from A's checkpoint and stopped at once, prints a line that
+    resumes from that checkpoint; C, run from that line and stopped at once
+    again, says the same checkpoint in its record and its line, and a
+    resume built from C's record gives a whole run's outputs. A stop at
+    once of a run resumed at a step (D) says its run's folder, and is
+    resumed at a step."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    a, first_line = _first_stopped(tmp_path, source, out)
+    expected = str((a / "run.wf-checkpoint.json").resolve())
+    b = _as_printed(tmp_path, first_line, env={**_env(tmp_path), "SPAWN_S": "1"})
+    _, said = _stop_at_once(b, tmp_path / "marks" / "child-2")
+    b_dir = _only_run(out, {"a"})
+    assert _record(b_dir)["resumedFromCheckpoint"] == expected
+
+    (tmp_path / "marks" / "child-2").unlink()
+    c = _as_printed(tmp_path, said[-1], env={**_env(tmp_path), "SPAWN_S": "1"})
+    _, said = _stop_at_once(c, tmp_path / "marks" / "child-2")
+    c_dir = _only_run(out, {"a", b_dir.name})
+    record = _record(c_dir)
+    assert record["resumedFrom"] == "a"
+    assert record["resumedFromCheckpoint"] == expected
+    assert record["error"]["resumeBy"] == "resumedFromCheckpoint"
+    assert f"--resume-from={expected}" in shlex.split(said[-1].split(": ", 2)[-1]), said[-1]
+
+    d = _wfpy(
+        tmp_path, *_resume_by_the_record(tmp_path, source, c_dir, "d"),
+        env={**_env(tmp_path), "SPAWN_S": "0.1"},
+    )  # fmt: skip
+    code, stdout, stderr, _ = _ended(d, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == _SPAWNED_WHOLE, stdout
+
+    # A run resumed at a step of a run of its own inputs: its record names
+    # that run's folder, and its stop at once resumes at its own step.
+    whole = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "spawned", "-i", "Times=3",
+        "--out-dir", str(out), "--run-id", "w", env={**_env(tmp_path), "SPAWN_S": "0.1"},
+    )  # fmt: skip
+    assert _ended(whole, 60)[0] == 0
+    for name in ("child-2", "child-3"):
+        (tmp_path / "marks" / name).unlink(missing_ok=True)
+    e = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "spawned", "--out-dir", str(out),
+        "--run-id", "e", "--resume-from", str(out / "w"), "--at-step", "2",
+        env={**_env(tmp_path), "SPAWN_S": "1"},
+    )  # fmt: skip
+    _, said = _stop_at_once(e, tmp_path / "marks" / "child-3")
+    record = _record(out / "e")
+    assert record["resumedFromRunFolder"] == str((out / "w").resolve())
+    assert "resumedFromCheckpoint" not in record
+    assert record["error"]["resumeBy"] in ("step", "start"), record["error"]
+    assert "--at-step" in said[-1] or "--at-step=" in said[-1], said[-1]
+    f = _wfpy(
+        tmp_path, *_resume_by_the_record(tmp_path, source, out / "e", "f"),
+        env={**_env(tmp_path), "SPAWN_S": "0.1"},
+    )  # fmt: skip
+    code, stdout, stderr, _ = _ended(f, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == _SPAWNED_WHOLE, stdout
+
+
+_ASKS = """
+import os
+from pathlib import Path
+
+import wfpy.runner as _runner
+from wfpy import Port, agent, connect, workflow
+from wfpy._agent_tools_runtime import AgentToolCall
+from wfpy._invoke_runtime import _run_ask_user_tool
+
+MARKS = Path(os.environ["MARKS"])
+MARKS.mkdir(parents=True, exist_ok=True)
+
+
+def _stand_in(spec, payload, verbose, **kwargs):
+    # An agent whose model calls ask_user at once: the tool call goes where
+    # a real agent's goes (`_invoke_runtime._run_ask_user_tool`), and what it
+    # raises ends the firing as the agent's tool loop ends it.
+    (MARKS / "asking").touch()
+    try:
+        call = AgentToolCall(id="c1", name="ask_user", arguments={"question": "Which colour?"})
+        result = _run_ask_user_tool(call, kwargs.get("plan_options") or {})
+    except Exception as exc:
+        return "", [], exc, {}
+    return f"the answer: {result.stdout}", [], None, {}
+
+
+_runner._invoke_agent = _stand_in
+
+
+@agent(prompt="ask", transport="mock", ask_user=True)
+class Asks:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def asks():
+    a = Asks()
+    connect("In", a.In)
+    connect(a.Out, "Out")
+"""
+
+
+#: `_ASKS`, and beside the question a task that fails once let go.
+_ASKS_AND_FAILS = (
+    _ASKS.split("@workflow")[0]
+    + """
+import time
+from wfpy import action, task
+
+
+@task
+class Fails:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self):
+        if self._done:
+            return None
+        self._done = True
+        (MARKS / "fails.began").touch()
+        deadline = time.monotonic() + 60
+        while not (MARKS / "fails.go").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        raise RuntimeError("the failing firing")
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str, "F": int}, max_workers=2)
+def asks():
+    a = Asks()
+    f = Fails()
+    connect("In", a.In)
+    connect(a.Out, "Out")
+    connect(f.Out, "F")
+"""
+)
+
+
+@pytestmark_posix
+def test_the_cause_of_a_stop_is_a_firing_that_failed_not_one_it_stopped(
+    tmp_path: Path,
+) -> None:
+    """The first Ctrl-C cancels the question at once, and its firing, which
+    ends first, is the exception the scheduler raises the stop from; the
+    task beside it fails while the stop waits. The record's cause was the
+    cancelled question, a firing it says `stopped`; it is the task that
+    failed, its node the error's."""
+    source = tmp_path / "asks.py"
+    source.write_text(_ASKS_AND_FAILS)
+    argv = ["run", str(source), "-i", "In=x", "--out-dir", str(tmp_path / "out")]
+    proc = _wfpy(tmp_path, *argv, "--run-id", "r", "--interactive", stdin=subprocess.PIPE)
+    marks = tmp_path / "marks"
+    try:
+        _wait_for(marks / "asking", proc)
+        _wait_for(marks / "fails.began", proc)
+        _until(lambda: "your answer" in proc.stderr(), proc, "the prompt", 30)
+        _interrupt(proc, "pid")
+        _until(lambda: "a stopped on fire #0" in proc.stdout(), proc, "the question's end", 30)
+        (marks / "fails.go").touch()
+        code, stdout, stderr, _ = _ended(proc, 30)
+    finally:
+        (marks / "fails.go").touch()
+        if proc.proc.stdin is not None:
+            proc.proc.stdin.close()
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    error = _record(tmp_path / "out" / "r")["error"]
+    assert error["cause"] == {
+        "type": "RuntimeError",
+        "message": "the failing firing",
+        "entityInstancePath": ["f"],
+    }, error
+    assert error["entityInstancePath"] == ["f"]
+    outcomes = sorted((f["instance"], f["outcome"]) for f in error["firingsFailedOrStopped"])
+    assert outcomes == [("a", "stopped"), ("f", "failed")]
+
+
+class _Silent:
+    """A listener on the elicit socket that takes the question and never
+    answers it."""
+
+    def __init__(self, path: Path) -> None:
+        import socket
+
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(str(path))
+        self.server.listen(1)
+        self.taken: list[Any] = []
+        threading.Thread(target=self._take, daemon=True).start()
+
+    def _take(self) -> None:
+        try:
+            conn, _ = self.server.accept()
+        except OSError:
+            return
+        self.taken.append(conn)
+
+    def close(self) -> None:
+        for conn in self.taken:
+            conn.close()
+        self.server.close()
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("where", ["console", "socket"])
+def test_a_first_ctrl_c_ends_an_agents_question_at_once(tmp_path: Path, where: str) -> None:
+    """A question an agent put to the person (``ask_user``) waits up to
+    ``--elicit-timeout-ms`` for the answer: the first Ctrl-C ends that wait
+    at once, the firing is stopped as the run's stop (not failed), and the
+    run stops with its checkpoint, the question asked again on its resume."""
+    source = tmp_path / "asks.py"
+    source.write_text(_ASKS)
+    argv = ["run", str(source), "-i", "In=x", "--out-dir", str(tmp_path / "out"), "--run-id", "r"]
+    silent = None
+    if where == "console":
+        argv += ["--interactive"]
+    else:
+        sock = tmp_path / "e.sock"
+        silent = _Silent(sock)
+        argv += ["--elicit-socket", str(sock)]
+    proc = _wfpy(tmp_path, *argv, stdin=subprocess.PIPE)
+    try:
+        _wait_for(tmp_path / "marks" / "asking", proc)
+        if where == "console":
+            _until(lambda: "your answer" in proc.stderr(), proc, "the prompt", 30)
+        else:
+            _until(lambda: bool(silent and silent.taken), proc, "the question", 30)
+            time.sleep(0.2)  # the question is written, and its reply awaited
+        _interrupt(proc, "pid")
+        code, stdout, stderr, took = _ended(proc, 30)
+    finally:
+        if proc.proc.stdin is not None:
+            proc.proc.stdin.close()
+        if silent is not None:
+            silent.close()
+    assert code == -signal.SIGINT, stderr
+    assert took < 10, (took, stderr)
+    assert "Traceback" not in stderr, stderr
+    assert "a stopped on fire #0 by the run's stop (Ctrl-C)" in stdout, stdout
+    assert "FAILED" not in stdout, stdout
+    assert (tmp_path / "out" / "r" / "run.wf-checkpoint.json").is_file()
+    if where == "console":
+        # The prompt's line is ended, and says the question went unanswered,
+        # before the stop's own line.
+        said = stderr.split("└─ your answer (empty to decline): ", 1)[1].splitlines()
+        assert said[:3] == [
+            "",
+            "│ not answered: the run is stopping (Ctrl-C)",
+            "wfpy: stopping: waiting for a (an agent on mock) to end; press Ctrl-C again to "
+            "stop at once",
+        ], stderr
+    line = _lines(stderr)[-1]
+    assert line.startswith("wfpy: run r stopped; resume it: "), stderr
+    if where == "console":
+        # Resumed as printed, the question is asked again, and answered.
+        words = shlex.split(line.split(": ", 2)[-1])
+        resumed = _wfpy(tmp_path, *words[1:], stdin=subprocess.PIPE)
+        assert resumed.proc.stdin is not None
+        _until(lambda: "your answer" in resumed.stderr(), resumed, "the prompt again", 30)
+        resumed.proc.stdin.write(b"blue\n")
+        resumed.proc.stdin.close()
+        code, stdout, stderr, _ = _ended(resumed, 30)
+        assert code == 0, stderr
+        assert "the answer: blue" in stdout, stdout
 
 
 @pytestmark_posix
@@ -1507,6 +2786,12 @@ def test_an_http_media_request_is_cancelled_by_the_first_ctrl_c(tmp_path: Path) 
         )
         assert "the request was cancelled (a server may still finish, and bill, it)" in firing[0]
         assert (out / "r" / "run.wf-checkpoint.json").is_file()
+        # The firing the stop cancelled is no cause of the stop: it did not fail.
+        error = _record(out / "r")["error"]
+        assert "cause" not in error, error
+        assert [(f["instance"], f["outcome"]) for f in error["firingsFailedOrStopped"]] == [
+            ("m", "stopped")
+        ]
         deadline = time.monotonic() + 5
         while "client gone" not in _HeldImages.seen and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -1877,6 +3162,53 @@ def test_with_no_table_a_stop_at_once_says_nothing_was_ended(
     )
 
 
+@pytest.mark.parametrize("disk", ["slow", "quick"])
+def test_a_stop_at_once_waits_for_the_record_beside_the_processes_end_and_for_a_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], disk: str
+) -> None:
+    """The record and the trace are written on a thread of their own, side
+    by side with the end of the processes: a disk that does not keep up
+    neither keeps wfpy's processes running nor holds the stop past
+    RECORD_WRITE_S, which its line names; the writes are then given up
+    (`cut_writes`, which says the step a resume starts at). A record written
+    in time gives the count of steps."""
+    release = threading.Event()
+    seen: list[str] = []
+
+    def write(claimed: bool) -> int:
+        seen.append("writing")
+        if disk == "slow":
+            release.wait(10)
+        seen.append("written")
+        return 7
+
+    control = stop_runtime.RunControl(stop_runtime.StopRequest(), tmp_path / "r", None)
+    control.write_stopped = write
+    control.cut_writes = lambda: seen.append("cut") or 3
+    control.owns_process = True
+    monkeypatch.setattr(stop_runtime, "end_the_processes", lambda: seen.append("ended"))
+    started = time.monotonic()
+    try:
+        stop_runtime.hard_stop(control)
+        took = time.monotonic() - started
+    finally:
+        release.set()
+    err = capsys.readouterr().err
+    if disk == "slow":
+        assert seen[:2] == ["writing", "ended"] or seen[:2] == ["ended", "writing"], seen
+        assert took < stop_runtime.RECORD_WRITE_S + 1.0, took
+        assert control.steps == 3 and seen.count("cut") == 1, seen
+        assert err == (
+            f"wfpy: the run's record and trace were not written within "
+            f"{stop_runtime.RECORD_WRITE_S} s (RECORD_WRITE_S of a stop at once: a slow disk, "
+            "or a trace too large to write in it): what was not written is left out, nothing "
+            "half written is kept, and the run's journal holds every firing that ended\n"
+        )
+    else:
+        assert sorted(seen) == ["ended", "writing", "written"]
+        assert control.steps == 7 and err == ""
+
+
 # ── The storm ────────────────────────────────────────────────────────────
 
 
@@ -1901,3 +3233,412 @@ def test_a_storm_of_sigints_leaves_nothing_held(tmp_path: Path, shape: str) -> N
     assert code == 0, (stdout, stderr[-3000:])
     result = _last_json(stdout)
     assert result["bad"] == {}, result
+
+
+@pytestmark_posix
+def test_a_question_on_the_socket_names_its_run(tmp_path: Path) -> None:
+    """The question's message on the elicit socket carries the run's id
+    (it carried ``""``)."""
+    source = tmp_path / "asks.py"
+    source.write_text(_ASKS)
+    sock = tmp_path / "e.sock"
+    silent = _Silent(sock)
+    argv = ["run", str(source), "-i", "In=x", "--out-dir", str(tmp_path / "out")]
+    proc = _wfpy(tmp_path, *argv, "--run-id", "r", "--elicit-socket", str(sock))
+    try:
+        _until(lambda: bool(silent.taken), proc, "the question", 30)
+        conn = silent.taken[0]
+        conn.settimeout(30)
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        message = json.loads(data.decode().splitlines()[0])
+        _interrupt(proc, "pid")
+        _ended(proc, 30)
+    finally:
+        silent.close()
+    assert message["type"] == "question", message
+    assert message["run_id"] == "r", message
+
+
+@pytestmark_posix
+def test_the_lines_of_a_stopped_run_are_in_order_in_one_log(tmp_path: Path) -> None:
+    """With stdout and stderr in one file (``2>&1``), the agent's ``start``
+    line (stdout, a block that is not a terminal's) came after the run's
+    ``stopped`` line (stderr, written at once): each line of the stop is
+    now written after what stdout holds."""
+    source = tmp_path / "asks.py"
+    source.write_text(_ASKS)
+    log = tmp_path / "both.log"
+    argv = ["run", str(source), "-i", "In=x", "--out-dir", str(tmp_path / "out")]
+    env = {**_env(tmp_path), "MARKS": str(tmp_path / "marks")}
+    # As a shell's `2>&1` into a file runs it: stdout a block.
+    env.pop("PYTHONUNBUFFERED", None)
+    with log.open("w") as both:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _BOOT + "from wfpy.cli import main; main()", "wfpy"]
+            + [*argv, "--run-id", "r", "--interactive"],
+            stdin=subprocess.PIPE,
+            stdout=both,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    try:
+        deadline = time.monotonic() + 30
+        while "your answer" not in log.read_text(errors="replace"):
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+        os.kill(proc.pid, signal.SIGINT)
+        proc.wait(30)
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    text = log.read_text(errors="replace")
+    places = [
+        text.find("[wfpy][agent] a (Asks) start: "),
+        text.find("└─ your answer"),
+        text.find("wfpy: run r stopped; resume it: "),
+    ]
+    assert -1 not in places and places == sorted(places), text
+
+
+_EARLY_AND_HELD = """
+import os, time
+from pathlib import Path
+from wfpy import Port, action, connect, task, workflow
+
+MARKS = Path(os.environ["MARKS"])
+
+
+def wait_for(name):
+    deadline = time.monotonic() + 60
+    while not (MARKS / name).exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+@task
+class Early:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self):
+        if self._done:
+            return None
+        self._done = True
+        print("the early firing's line")  # stdout: a block, not a terminal's
+        return 1
+
+
+@task
+class Holds:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self):
+        if self._done:
+            return None
+        self._done = True
+        # Printed once the early firing's end has flushed stdout (its
+        # `finished` line): nothing flushes it again before the stop's line.
+        wait_for("may-print")
+        print("the held firing began")
+        (MARKS / "began").touch()
+        wait_for("said")
+        print("the held firing goes on")
+        (MARKS / "printed").touch()
+        wait_for("go")
+        if (MARKS / "fail").exists():
+            # Raised: no line of a firing's end flushes what it printed.
+            raise RuntimeError("the held firing fails")
+        return 1
+
+
+@workflow(outputs={"A": int, "B": int}, max_workers=2)
+def flow():
+    early = Early()
+    holds = Holds()
+    connect(early.Out, "A")
+    connect(holds.Out, "B")
+"""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("stops", ["once", "once, the held firing failing", "twice"])
+def test_each_line_of_a_stop_comes_after_what_the_run_printed_before_it(
+    tmp_path: Path, stops: str
+) -> None:
+    """In one log of both streams (``2>&1`` into a file: stdout a block),
+    each line of a stop on stderr comes after what stdout held when it was
+    written: a firing that ended printed a line, another printed one and is
+    held; the first Ctrl-C's waiting line comes after both, the held firing
+    prints a line after it, and the run's last line (stopped, or stopped at
+    once at the second Ctrl-C) comes after that. Held by the flush of stdout
+    before the waiting line (`_stop_runtime._say_waiting`) and before the
+    last line (`cli._interrupted`): without either, a line of stdout comes
+    after the stop's. A firing that ends well flushes stdout itself (its
+    ``finished`` line), so the last line's flush shows where the held one
+    fails, or is cut by a stop at once."""
+    source = tmp_path / "early.py"
+    source.write_text(_EARLY_AND_HELD)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    log = tmp_path / "both.log"
+    env = {**_env(tmp_path), "MARKS": str(marks)}
+    env.pop("PYTHONUNBUFFERED", None)
+    argv = ["run", str(source), "--out-dir", str(tmp_path / "out"), "--run-id", "r"]
+    with log.open("w") as both:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _BOOT + "from wfpy.cli import main; main()", "wfpy", *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=both,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+
+    def until(what: Any) -> None:
+        deadline = time.monotonic() + 60
+        while not what():
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.02)
+
+    try:
+        until(lambda: "[wfpy][task] early finished" in log.read_text(errors="replace"))
+        (marks / "may-print").touch()
+        until((marks / "began").exists)
+        os.kill(proc.pid, signal.SIGINT)
+        until(lambda: "wfpy: stopping: waiting for " in log.read_text(errors="replace"))
+        (marks / "said").touch()
+        until((marks / "printed").exists)
+        if stops == "twice":
+            os.kill(proc.pid, signal.SIGINT)
+        else:
+            if stops != "once":
+                (marks / "fail").touch()
+            (marks / "go").touch()
+        proc.wait(60)
+    finally:
+        for name in ("may-print", "said", "go"):
+            (marks / name).touch()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    text = log.read_text(errors="replace")
+    last = "wfpy: run r stopped at once" if stops == "twice" else "wfpy: run r stopped; resume it: "
+    places = [
+        text.find("the early firing's line"),
+        text.find("the held firing began"),
+        text.find("wfpy: stopping: waiting for holds"),
+        text.find("the held firing goes on"),
+        text.find(last),
+    ]
+    assert -1 not in places and places == sorted(places), text
+
+
+class _Block:
+    """stdout as it is in a file (a block): what is written reaches the one
+    log only when flushed."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.log, self.held = log, []
+
+    def write(self, text: str) -> int:
+        self.held.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        if self.held:
+            self.log.append("".join(self.held))
+            self.held = []
+
+
+class _AtOnce:
+    """stderr: each write reaches the one log at once."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+
+    def write(self, text: str) -> int:
+        self.log.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "line", ["waiting", "record past its bound", "record not written", "processes not listed"]
+)
+def test_a_line_of_the_stop_comes_after_what_stdout_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    """Every line the stop writes on stderr flushes stdout first, so that in
+    a log of both streams it comes after what the run printed before it:
+    the first stop's waiting line, and the stop at once's lines of a record
+    not written within RECORD_WRITE_S, of a record whose write raised, and
+    of processes that could not be listed. Before, the last three were
+    written ahead of what stdout held."""
+    log: list[str] = []
+    monkeypatch.setattr(sys, "stdout", _Block(log))
+    monkeypatch.setattr(sys, "stderr", _AtOnce(log))
+    print("what the run printed")  # held in stdout's block
+    control = stop_runtime.RunControl(stop_runtime.StopRequest(), tmp_path / "r", None)
+    release = threading.Event()
+    if line == "waiting":
+        stop = control.stop
+        stop.firing_started(["holds"], types.SimpleNamespace(kind="internal"), 0)
+        stop_runtime._say_waiting(list(stop.firings.values()))
+        said = "wfpy: stopping: waiting for holds"
+    elif line == "processes not listed":
+        monkeypatch.setattr(stop_runtime, "_proc_table", lambda: None)
+        monkeypatch.setattr(stop_runtime, "_ps_table", lambda: None)
+        stop_runtime.end_the_processes()
+        said = "wfpy: the processes this run started could not be listed"
+    else:
+        monkeypatch.setattr(stop_runtime, "RECORD_WRITE_S", 0.2)
+
+        def write(claimed: bool) -> int:
+            if line == "record not written":
+                raise OSError("the disk is gone")
+            release.wait(10)
+            return 0
+
+        control.write_stopped = write
+        try:
+            stop_runtime.hard_stop(control)
+        finally:
+            release.set()
+        said = (
+            "wfpy: the run's record was not written: the disk is gone"
+            if line == "record not written"
+            else "wfpy: the run's record and trace were not written within"
+        )
+    places = [
+        next(i for i, text in enumerate(log) if "what the run printed" in text),
+        next(i for i, text in enumerate(log) if text.startswith(said)),
+    ]
+    assert places == sorted(places), log
+
+
+def test_the_first_stop_names_a_generation_its_cancel_ends_at_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first stop's line was read after the stop cancelled the run's
+    generations: an ``http-media`` request, which the cancel ends at once,
+    had left the firings (and the run could be done) by then, and the line
+    was not said, while the record named the firing in ``firingsInFlight``
+    (seen once in 49 passes of the request's test under load). The line now
+    names what the stop's look, taken before the cancel, found in flight,
+    and is said after the cancel (a question's cancel ends its prompt's line
+    first). Here the cancel ends the firing and the run before it returns."""
+    stop = stop_runtime.StopRequest()
+    spec = types.SimpleNamespace(transport="http-media")
+    actor = types.SimpleNamespace(kind="agent", meta=types.SimpleNamespace(agent_spec=spec))
+    token = stop.firing_started(["m"], actor, 0)
+    control = stop_runtime.RunControl(stop, tmp_path / "r", None)
+
+    def cancel() -> None:
+        stop.firing_ended(token, stop_runtime.STOPPED)
+        control.done = True
+
+    control.generations = types.SimpleNamespace(interrupt=cancel)
+    stop.request()
+    watcher = threading.Thread(target=stop_runtime._watch, args=(control,), daemon=True)
+    watcher.start()
+    watcher.join(10)
+    assert not watcher.is_alive()
+    assert capsys.readouterr().err == (
+        "wfpy: stopping: waiting for m (a generation, cancelled) to end; "
+        "press Ctrl-C again to stop at once\n"
+    )
+    assert [firing.instance for firing in stop.in_flight or []] == ["m"]
+
+
+_HOLDS = """
+import os, sys, time
+from pathlib import Path
+from wfpy import Port, action, connect, task, workflow
+
+MARKS = Path(os.environ["MARKS"])
+
+
+@task
+class Holds:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self):
+        if self._done:
+            return None
+        self._done = True
+        print("the action began")  # stdout: a block when it is not a terminal
+        (MARKS / "began").write_text("1")
+        deadline = time.monotonic() + 30
+        while not (MARKS / "go").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return 1
+
+
+@workflow(outputs={"Out": int})
+def flow():
+    h = Holds()
+    connect(h.Out, "Out")
+"""
+
+
+def test_the_stop_s_waiting_line_comes_after_what_the_run_printed(tmp_path: Path) -> None:
+    """The first Ctrl-C's line naming the firings in flight (stderr, at
+    once) is written after what stdout holds, so that a log of both streams
+    has a firing's own lines before the stop that waits for it."""
+    source = tmp_path / "holds.py"
+    source.write_text(_HOLDS)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    log = tmp_path / "both.log"
+    env = {**_env(tmp_path), "MARKS": str(marks)}
+    env.pop("PYTHONUNBUFFERED", None)
+    argv = ["run", str(source), "--out-dir", str(tmp_path / "out"), "--run-id", "r"]
+    with log.open("w") as both:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _BOOT + "from wfpy.cli import main; main()", "wfpy", *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=both,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    try:
+        deadline = time.monotonic() + 30
+        while not (marks / "began").exists():
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.02)
+        os.kill(proc.pid, signal.SIGINT)
+        while "wfpy: stopping: waiting for " not in log.read_text(errors="replace"):
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.02)
+        (marks / "go").write_text("1")
+        proc.wait(30)
+    finally:
+        (marks / "go").write_text("1")
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    text = log.read_text(errors="replace")
+    places = [text.find("the action began"), text.find("wfpy: stopping: waiting for ")]
+    assert -1 not in places and places == sorted(places), text
