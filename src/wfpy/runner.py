@@ -1116,6 +1116,9 @@ def _is_actor_maybe_ready(actor: RuntimeActor) -> bool:
     if actor.pending is not None:
         return True
 
+    if actor.kind == "external":
+        return _ext_runtime._external_ready(actor)
+
     # Agent with remaining fireable-without-input budget
     if actor.kind == "agent" and actor.agent_fire_budget is not None and actor.agent_fire_budget > 0:
         return True

@@ -310,6 +310,7 @@ class ToolSpec:
     env: dict[str, str] = dataclasses.field(default_factory=dict)
     shell: bool = False
     inherit_stdio: bool = True
+    fireable_without_input: int = 1
 
 
 @dataclasses.dataclass
@@ -915,10 +916,12 @@ def tool(
     shell: bool = False,
     inherit_stdio: bool = False,
     timeout: int | None = None,
+    fireable_without_input: int | None = None,
 ) -> Any:
     """Decorator for external-tool tasks (class) or subprocess-backed callables (function).
 
-    On a **class**: marks it as an external-tool task (same as before).
+    On a **class**: marks it as an external-tool task. With no input port
+    it fires once per run, or ``fireable_without_input`` times if given.
 
     On a **function**: replaces the body with a subprocess invocation.
     The function's kwargs are substituted into ``{name}`` placeholders
@@ -954,6 +957,8 @@ def tool(
         """Create a subprocess-invoking wrapper for a @tool-decorated function."""
         import inspect
 
+        if fireable_without_input is not None:
+            raise TypeError("fireable_without_input requires a @tool class without input ports")
         sig = inspect.signature(fn)
 
         @functools.wraps(fn)
@@ -1015,6 +1020,22 @@ def tool(
         """Mark a class as an external-tool task."""
         klass = _task(klass)
         meta: TaskMeta = klass._wfpy_meta  # type: ignore[attr-defined]
+        # _task also collects an undecorated method named action.
+        if any(
+            hasattr(member, "_wfpy_action") or hasattr(member, "_wfpy_guard")
+            for base in klass.__mro__
+            for member in vars(base).values()
+        ):
+            raise TypeError(f"{klass.__name__}: use @task for @action or @guard on a tool")
+        if fireable_without_input is not None:
+            if meta.input_ports:
+                raise TypeError(
+                    f"{klass.__name__}: fireable_without_input requires a tool with no input port"
+                )
+            if type(fireable_without_input) is not int or fireable_without_input < 1:
+                raise TypeError(
+                    f"{klass.__name__}: fireable_without_input must be a positive integer"
+                )
         meta.kind = "external"
         meta.tool_spec = ToolSpec(
             cmd=cmd,
@@ -1023,6 +1044,7 @@ def tool(
             env=_env,
             shell=shell,
             inherit_stdio=inherit_stdio,
+            fireable_without_input=fireable_without_input or 1,
         )
         return klass
 
