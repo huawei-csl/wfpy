@@ -24,6 +24,8 @@ import sys
 import warnings
 from typing import Any
 
+from wfpy._stdio_runtime import say
+
 #: The names that make a port an output when its declaration does not say
 #: (`types._OUTPUT_PORT_NAMES`, `core._collect_actions`).
 _OUTPUT_NAMES = ("out", "output", "result", "report", "summary")
@@ -299,7 +301,7 @@ def _say_once(actor: Any, plan: Any, action: str, kind: str, text: str) -> None:
         return
     said.add((kind, action))
     name = "/".join([*getattr(plan, "overlay_path_prefix", []), actor.name])
-    print(f"[wfpy][task] {name}.{action} {text}", flush=True)
+    say(f"[wfpy][task] {name}.{action} {text}", flush=True)
 
 
 def _inferred(adef: Any) -> bool:

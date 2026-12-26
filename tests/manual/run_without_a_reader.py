@@ -22,8 +22,8 @@ For each run: how the process ended (``SIGINT``, ``0``, another status, or
 ``hung`` past 60 s), whether the run's record, trace and checkpoint were
 written, the error its record names, and whether the output came out
 exactly once: from the record of a finished run, otherwise from a resume
-with a reader (``--resume-from``, and ``--at-step`` with the count of its
-trace's steps for a run stopped at once, which has no checkpoint). Ends
+with a reader (``--resume-from``, and ``--at-step`` with the record's
+``resumableAtStep`` for a run stopped at once, which has no checkpoint). Ends
 with two tables: how the runs ended, and their outputs. Exit 0 always:
 read them.
 """
@@ -218,8 +218,8 @@ def _read(path: Path) -> Any:
 
 
 def _trace_steps(run_dir: Path) -> int:
-    """The steps of the run's trace: the last a resume can start at, as
-    the line of a run stopped at once names it."""
+    """The steps of the run's trace, for a record that names no
+    `resumableAtStep` (one written before wfpy said it)."""
     trace = _read(run_dir / "run.wf-queues.json") or {}
     return len(trace.get("steps") or [])
 
@@ -235,7 +235,9 @@ def _outputs_once(run_dir: Path, source: Path, workflow: str, expected: list[str
     argv = ["run", str(source), "--workflow", workflow, "--out-dir", str(run_dir.parent)]
     argv += ["--run-id", run_dir.name + "-resumed", "--resume-from", str(run_dir)]
     if not (run_dir / "run.wf-checkpoint.json").is_file():
-        steps = _trace_steps(run_dir)
+        # The step the record names (the last the trace and the journal on
+        # disk hold whole); the trace's count where a record has none.
+        steps = record["error"].get("resumableAtStep", _trace_steps(run_dir))
         if not steps:
             return "nothing to resume"
         argv += ["--at-step", str(steps)]

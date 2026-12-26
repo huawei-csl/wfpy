@@ -1120,6 +1120,42 @@ and Claude Code a turn as well.
 - A conversing agent whose error was of a generation's cancel type was
   said `stopped` in the record while its line said `FAILED`; only a
   generation agent's cancelled request is the stop's, in both.
+- What the files of a stop at once said of the queues depended on when a
+  firing it cut ended: one that raised after the stop's look gave its input
+  back to its queue, and one that returned queued its output, both in the
+  trace's `leftovers` if they came before the trace was written. A firing's
+  end is now decided once, where its tokens are (`_atomic_firing`): a firing
+  the look cut writes nothing at its end, no output, no input given back,
+  no journal line, no step, and its entry in the record says the tokens it
+  had taken (`taken`, `[{queueId, count}]` as the leftovers name a queue).
+  A firing that had ended at the look, its output not yet queued, is waited
+  for (`CLOSING_WAIT_S`, within `RECORD_WRITE_S`), so the files hold it
+  whole. A resume at `resumableAtStep` gives a whole run's outputs, none
+  twice.
+- A firing whose body returned and whose journal entry could not be written
+  was listed `failed` in the record (`firingsFailedOrStopped`), though it
+  happened (its output queued, its input consumed); it is not listed, and
+  the write's error is the run's error at the firing's node (a stop's
+  `cause`).
+- Lines of a run printed with `print` (a dict returned with no key of its
+  port, a dropped value, an input path with nothing there, a model left out
+  of the room or an empty worker ended for it, a `.wfpy` not read, the stop
+  at once's lines of a record not written) are written by `say`, so a
+  library caller whose stream is closed loses the line, not the firing or
+  the stop. A stop of `wfpy run`, first or at once, with stdout, stderr or
+  both closed, writes its record, trace and (first stop) checkpoint as with
+  a reader, ends by SIGINT, and resumes by its record.
+- A run resumed from a checkpoint and stopped at once printed a line that
+  resumes from that checkpoint again, built from the command's own
+  `--resume-from`, while its files named the checkpoint's run by its id
+  only: a reader of the files could not resume it, and offered a resume at
+  a step that wfpy refuses. The record of a run resumed from a checkpoint
+  now says the checkpoint file, resolved (`resumedFromCheckpoint`, in the
+  journal's header too), a run resumed at a step the run's folder
+  (`resumedFromRunFolder`), and the record of a stop at once says how the
+  run is resumed (`error.resumeBy`: `step`, `start`, `resumedFromCheckpoint`,
+  `checkpoint` or `none`; `resumableAtStep` only where a resume at a step
+  is taken); the line is built from the same facts.
 - A firing that raised stayed in the live file's `active`
   (`run.wf-viewer.live.json`) until the run ended, so a reader saw a
   failed node running while the other firings, or a stop, went on. A

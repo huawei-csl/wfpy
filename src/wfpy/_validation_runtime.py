@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wfpy._stdio_runtime import say
 from wfpy.types import PortDescriptor
 
 logger = logging.getLogger("wfpy")
@@ -422,7 +423,7 @@ def _say_a_path_with_nothing_there(name: str, value: Any, declared: Any) -> None
     if os.path.exists(value):
         return
     what = " or ".join(sorted(kinds))
-    print(
+    say(
         f"wfpy: input {name!r} names {value}, where there is no {what}; the run is given "
         "that path",
         file=sys.stderr,

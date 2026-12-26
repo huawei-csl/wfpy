@@ -348,14 +348,43 @@ class _atomic_firing:
     leaves the firing happened: its outputs are queued, its inputs and
     counters stay spent, and the error is raised by `raise_unjournalled`
     once the firing is closed.
+
+    How it ended is decided here, once, for the run's record and for its
+    tokens alike (*said*, the run's `_stop_runtime.Firing`): by `happened`
+    when the body returns, by the exit when it raises (*outcome_of* reads
+    the error). A firing the stop at once's look found running (`cut`,
+    settled by the look before its end) writes nothing at its end, however
+    it ends: no journal entry, no output queued, no input given back. Its
+    inputs stay taken, as the record says (`Firing.said`'s ``taken``), so
+    what the files of the stop say of the queues is what the look found,
+    whenever its end comes. The step it is not given is the scheduler's
+    reading of the same fact (`_record_actor_fire`).
     """
 
-    def __init__(self, actor: "RuntimeActor | None" = None) -> None:
+    def __init__(
+        self,
+        actor: "RuntimeActor | None" = None,
+        said: "_stop_runtime.Firing | None" = None,
+        outcome_of: "Callable[[BaseException], str] | None" = None,
+    ) -> None:
         self._actor = actor
+        self._said = said
+        self._outcome_of = outcome_of
         # What the firing took and put, in order: the journal records both.
         self.taken: list[tuple[Queue, Any]] = []
         self.put: list[tuple[Queue, Any]] = []
         self.unjournalled: BaseException | None = None
+        if said is not None:
+            # What the look says it had taken, if it cuts it.
+            said.tokens = self.taken
+
+    def happened(self) -> bool:
+        """The body returned: the firing ended, unless the stop at once's
+        look came first and cut it. Settles its end (`Firing.settle`, one
+        call into C) and says whether it happened: whether its journal entry
+        is written and its outputs queued."""
+        said = self._said
+        return said is None or said.settle(_stop_runtime.ENDED) == _stop_runtime.ENDED
 
     def journal(self, write: Callable[[], Any]) -> None:
         """Write the firing's journal entry with *write*, its body done: a
@@ -367,9 +396,13 @@ class _atomic_firing:
             self.unjournalled = exc
 
     def raise_unjournalled(self) -> None:
-        """Raise the error of an entry that could not be written, if any."""
+        """Raise the error of an entry that could not be written, if any:
+        the firing it comes after ended, and the error is the run's (a
+        stop's ``cause``), not the firing's (`_step_actor`)."""
         error, self.unjournalled = self.unjournalled, None
         if error is not None:
+            with contextlib.suppress(Exception):
+                error._wfpy_unjournalled = True  # type: ignore[attr-defined]
             raise error
 
     def __enter__(self) -> "_atomic_firing":
@@ -391,7 +424,11 @@ class _atomic_firing:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         holds = _firing_log.holds
         _firing_log.taken, _firing_log.put, _firing_log.holds = self._outer
+        said = self._said
         if exc_type is None:
+            if not self.happened():
+                # Cut by the stop at once: nothing of its end is written.
+                return
             # It happened: its outputs are queued now, in the order it put
             # them, and it keeps what it took, whatever fails after this.
             if holds:
@@ -399,6 +436,15 @@ class _atomic_firing:
                     if queue in holds:
                         queue.publish(value)
             return
+        if said is not None:
+            outcome = (
+                self._outcome_of(exc) if self._outcome_of is not None else _stop_runtime.FAILED
+            )
+            said.settle(outcome, exc)
+            if said.cut:
+                # Cut by the stop at once: its inputs stay taken, none of
+                # its outputs is queued, whatever its end raised.
+                return
         # It did not: its held outputs are dropped, its inputs given back.
         for queue, value in reversed(self.taken):
             queue.give_back(value)
@@ -1555,12 +1601,13 @@ def _step_actor_of_the_run(
     said = stop.firing(running) if stop is not None else None
     actor.__dict__["_wf_firing"] = said
     try:
-        with _atomic_firing(actor) as firing:
+        with _atomic_firing(actor, said, lambda exc: _how_it_ended(exc, plan, actor)) as firing:
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
-            # Before its outputs are queued, so that a consumer's entry
-            # follows it; a write that fails is raised once the firing has
-            # happened, as it was raised before the journal moved in here.
-            if fired and journal is not None:
+            # Its end, decided once (`_atomic_firing.happened`): a firing the
+            # stop at once cut writes no entry. Before its outputs are
+            # queued, so that a consumer's entry follows it; a write that
+            # fails is raised once the firing has happened.
+            if firing.happened() and fired and journal is not None:
                 firing.journal(
                     lambda: journal.record(plan, actor, firing.taken, firing.put, context_version)
                 )
@@ -1568,8 +1615,11 @@ def _step_actor_of_the_run(
     except BaseException as exc:
         _note_failed_firing(exc, plan, actor)
         if stop is not None:
-            stop.firing_ended(running, _how_it_ended(exc, plan, actor), exc)
-        if said is not None:
+            # As `_atomic_firing` settled it (`ended` for an entry whose
+            # write failed after the firing happened).
+            settled = said.outcome if said is not None else None
+            stop.firing_ended(running, settled or _how_it_ended(exc, plan, actor), exc)
+        if said is not None and not getattr(exc, "_wfpy_unjournalled", False):
             # The record's cause is a firing that failed, never one stopped.
             with contextlib.suppress(Exception):
                 exc._wfpy_outcome = said.outcome  # type: ignore[attr-defined]
@@ -1579,11 +1629,9 @@ def _step_actor_of_the_run(
     if stop is not None:
         stop.firing_ended(running)
     # A firing the stop at once cut (`Firing.cut`, settled before its end)
-    # has no step (`_record_actor_fire`): what it gave came of the stop's
-    # kill (a child ended early), and a resume replaying it would take that
-    # as the firing's result.
-    cut = said is not None and said.cut
-    actor.__dict__["_wf_cut"] = cut
+    # takes no step (`_record_actor_fire`), as it wrote no entry and queued
+    # nothing: what it gave came of the stop's kill (a child ended early).
+    actor.__dict__["_wf_cut"] = said is not None and said.cut
     return fired
 
 
@@ -3791,6 +3839,9 @@ def run(
     # control nodes and its sub-plans, restored into the plan just built. Or,
     # at a step, replay the firings it had completed by then.
     resumed_from: str | None = None
+    # The checkpoint file a run resumed from a checkpoint started from,
+    # resolved: what a resume of it starts from again (`resume_by`).
+    resumed_from_checkpoint: str | None = None
     resume_extra: dict[str, Any] = {}
     record_inputs: dict[str, Any] | None = None
     if resume_from:
@@ -3808,13 +3859,19 @@ def run(
             _drop_unstarted_run(run_out_dir, plan.journal, wdir)
             raise _val_runtime.refused(exc)
         if at_step is not None:
-            resumed_from = Path(resume_from).expanduser().resolve().name
-            if Path(resume_from).is_file():
-                resumed_from = Path(resume_from).expanduser().resolve().parent.name
+            resumed_run = Path(resume_from).expanduser().resolve()
+            if resumed_run.is_file():
+                resumed_run = resumed_run.parent
+            resumed_from = resumed_run.name
             resume_extra["resumedAtStep"] = at_step
+            # The run's folder, resolved: its journal and trace are what a
+            # resume at a step reads.
+            resume_extra["resumedFromRunFolder"] = str(resumed_run)
             logger.info("Resuming run %s at its step %d", resumed_from, at_step)
         else:
             resumed_from = str(checkpoint.get("runId") or checkpoint_path.parent.name)
+            resumed_from_checkpoint = str(checkpoint_path)
+            resume_extra["resumedFromCheckpoint"] = resumed_from_checkpoint
             logger.info("Resuming run %s from %s", resumed_from, checkpoint_path)
             # The record says the inputs the run had: the stopped run's (none
             # is given again, and none is seeded).
@@ -3828,6 +3885,7 @@ def run(
             # inputs to start it again from, so it cannot be resumed at a step.
             inputs=None if (resume_from and at_step is None) else inputs,
             resumed_from=resumed_from if at_step is None else None,
+            resumed_from_checkpoint=resumed_from_checkpoint,
         )
 
     if verbose:
@@ -3955,7 +4013,15 @@ def run(
             # trace was built has a step in no file): the record's, the
             # line's and the last a resume at a step takes.
             control.resumable_at = _journal_runtime.resumable_step(run_out_dir)
-            error_info["resumableAtStep"] = control.resumable_at
+            # How it is resumed, the one fact its line reads too; a step
+            # only where a resume at a step is taken (a run resumed from a
+            # checkpoint has no inputs to start from).
+            control.resume_by = _journal_runtime.resume_by(
+                run_out_dir, control.resumable_at, resumed_from_checkpoint
+            )
+            if control.resume_by in _journal_runtime.AT_A_STEP:
+                error_info["resumableAtStep"] = control.resumable_at
+            error_info["resumeBy"] = control.resume_by
         _persist_run_record(finished_at_err, {}, error=error_info)
         if not checkpoint:
             return
@@ -4008,6 +4074,8 @@ def run(
         ends meanwhile raises past the trace written."""
         try:
             if record:
+                # The firings that had ended at the look, whole in the files.
+                stop.wait_for_closing(_stop_runtime.CLOSING_WAIT_S)
                 _record_failure(KeyboardInterrupt(), checkpoint=False)
         finally:
             control.record_written = True
@@ -4015,7 +4083,9 @@ def run(
             _cleanup_live_files()
         if record and control.resumable_at is not None:
             return control.resumable_at
-        return _journal_runtime.resumable_step(run_out_dir)
+        step = _journal_runtime.resumable_step(run_out_dir)
+        control.resume_by = _journal_runtime.resume_by(run_out_dir, step, resumed_from_checkpoint)
+        return step
 
     def _restore_run_out_dir() -> None:
         # Once, whichever ends it: the thread of a run stopped at once ends
@@ -4037,8 +4107,11 @@ def run(
         """Past RECORD_WRITE_S of a stop at once: the record's and trace's
         writes given up, and the step a resume can start at."""
         _art_runtime.cut_writes(run_out_dir)
-        return _journal_runtime.resumable_step(run_out_dir)
+        step = _journal_runtime.resumable_step(run_out_dir)
+        control.resume_by = _journal_runtime.resume_by(run_out_dir, step, resumed_from_checkpoint)
+        return step
 
+    control.resumed_from_checkpoint = resumed_from_checkpoint
     control.write_stopped = _write_stopped_at_once
     control.cut_writes = _cut_stopped_writes
     control.clean_live = _cleanup_live_files

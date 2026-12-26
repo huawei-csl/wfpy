@@ -85,6 +85,7 @@ class Journal:
         graph: str,
         inputs: dict[str, Any] | None,
         resumed_from: str | None = None,
+        resumed_from_checkpoint: str | None = None,
     ) -> None:
         from wfpy._checkpoint_runtime import wfpy_version
 
@@ -96,6 +97,10 @@ class Journal:
         }
         if resumed_from is not None:
             head["resumedFrom"] = resumed_from
+            if resumed_from_checkpoint is not None:
+                # The checkpoint file it started from, resolved: a resume of
+                # this run starts from it again (no inputs, no step).
+                head["resumedFromCheckpoint"] = resumed_from_checkpoint
         else:
             try:
                 head["inputs"] = encode(inputs or {}, "inputs")
@@ -292,6 +297,44 @@ def journalled_steps(steps: list[dict[str, Any]], entries: list[dict[str, Any]])
             break
         count += 1
     return count
+
+
+def has_inputs(run_dir: Path) -> bool:
+    """Whether *run_dir*'s journal holds the inputs its run started from, so
+    that the run can be resumed at its step 0 (``--at-step 0``)."""
+    try:
+        with open(run_dir / JOURNAL, encoding="utf-8") as journal:
+            first = journal.readline()
+        return "inputs" in json.loads(first).get("header", {})
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+#: How a run stopped at once is resumed, as its record's ``resumeBy`` and
+#: its line say it (`resume_by`).
+RESUME_BY = ("checkpoint", "resumedFromCheckpoint", "step", "start", "none")
+#: The ways whose run a resume at a step takes, which the record gives
+#: ``resumableAtStep`` (its own checkpoint's too: its journal has its inputs).
+AT_A_STEP = ("checkpoint", "step", "start")
+
+
+def resume_by(run_dir: Path, step: int, resumed_from_checkpoint: str | None) -> str:
+    """How the run of *run_dir*, stopped at once, is resumed, from its files
+    and the checkpoint it was itself resumed from: from its own checkpoint
+    (one written: the run's thread ended first), from that checkpoint again
+    (no inputs to start from, so no step), at *step*, from its start (step
+    0, its journal holding its inputs), or not at all."""
+    from wfpy._checkpoint_runtime import CHECKPOINT
+
+    if (run_dir / CHECKPOINT).is_file():
+        return "checkpoint"
+    if resumed_from_checkpoint is not None:
+        return "resumedFromCheckpoint"
+    if step:
+        return "step"
+    if has_inputs(run_dir):
+        return "start"
+    return "none"
 
 
 def resumable_step(run_dir: Path) -> int:

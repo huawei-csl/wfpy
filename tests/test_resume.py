@@ -197,6 +197,14 @@ def test_a_failed_run_resumes_without_repeating_what_it_did(tmp_path: Path) -> N
     assert broken.calls == {"count": 3, "pass": 3, "double": 3}
     record = json.loads((second / "run.wf-run.json").read_text())
     assert record["resumedFrom"] == "first"
+    # The checkpoint it was resumed from, as a path a resume of it takes
+    # (`run(resume_from=...)` given the run's folder), in the record and in
+    # the journal's header.
+    checkpoint = str((tmp_path / "wf-out" / "first" / "run.wf-checkpoint.json").resolve())
+    assert record["resumedFromCheckpoint"] == checkpoint
+    assert "resumedFromRunFolder" not in record
+    header = json.loads((second / "run.wf-journal.jsonl").read_text().splitlines()[0])["header"]
+    assert header["resumedFromCheckpoint"] == checkpoint
 
 
 def test_an_agent_with_no_input_port_does_not_fire_again_on_resume(
@@ -607,6 +615,9 @@ def test_the_cli_resumes_a_failed_run(tmp_path: Path) -> None:
 
     record = json.loads((out / "second" / "run.wf-run.json").read_text())
     assert record["resumedFrom"] == "first"
+    assert record["resumedFromCheckpoint"] == str(
+        (out / "first" / "run.wf-checkpoint.json").resolve()
+    )
     assert record["outputs"]["Out"] == [2, 4, 6]
     assert (tmp_path / "fired.log").read_text().count("count") == 3
 

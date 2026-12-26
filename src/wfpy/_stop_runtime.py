@@ -73,6 +73,11 @@ RECORD_WAIT_S = 0.8
 #: How long a stop at once waits for the record and the trace it writes
 #: itself, beside the end of the processes, before it goes on without them.
 RECORD_WRITE_S = 1.0
+#: How long the record writer of a stop at once waits, within
+#: RECORD_WRITE_S, for the firings that had ended at its look to have
+#: written their end (`StopRequest.wait_for_closing`): a journal line and
+#: the queueing of their outputs.
+CLOSING_WAIT_S = 0.5
 
 #: Set by ``wfpy run`` around its ``run()`` (``the_process_is_the_run``):
 #: the process is the run, and a stop at once may end what it started. A
@@ -135,6 +140,13 @@ class Firing:
     _end: dict[str, tuple[str, str | None, str | None, bool]] = dataclasses.field(
         default_factory=dict
     )
+    #: The tokens it has taken so far, ``(queue, value)`` in order (the
+    #: runner's `_atomic_firing.taken`, the same list); None for a firing
+    #: that takes none through it.
+    tokens: list[tuple[Any, Any]] | None = None
+    #: What it had taken when the stop at once cut it, ``{queueId, count}``
+    #: as the trace's ``leftovers`` name a queue: its, not a queue's.
+    taken: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
     def settle(self, outcome: str, error: BaseException | None = None) -> str:
         """How the firing ended, decided once: the first to say it (the
@@ -187,7 +199,25 @@ class Firing:
         }
         if self.error is not None:
             entry["error"] = self.error
+        if self.taken:
+            entry["taken"] = [dict(queue) for queue in self.taken]
         return entry
+
+    def note_taken(self) -> None:
+        """What it has taken now, kept as `taken`: read by the look that
+        cuts it, after which it takes no more (an action takes its tokens
+        before its body, a tool or an agent on entry)."""
+        counted: dict[str, dict[str, Any]] = {}
+        nested = list(self.path[:-1])
+        for queue, _value in list(self.tokens or ()):
+            qid = str(getattr(queue, "id", queue))
+            key = f"{'/'.join(nested)}:{qid}" if nested else qid
+            entry = counted.setdefault(
+                key,
+                {"queueId": key, "count": 0, **({"instancePath": nested} if nested else {})},
+            )
+            entry["count"] += 1
+        self.taken = list(counted.values())
 
 
 class StopRequest:
@@ -211,6 +241,9 @@ class StopRequest:
         #: watcher's look, which its line names): the run's record says
         #: them (``firingsInFlight``). None before a stop.
         self.in_flight: list[Firing] | None = None
+        #: The firings that had ended at the stop at once's look and were
+        #: still writing their end (`cut_at_once`, `wait_for_closing`).
+        self.closing: list[tuple[object, Firing]] = []
         #: The read end of the pipe that ``signal.set_wakeup_fd`` writes a
         #: SIGINT's number to the moment it reaches the process, before the
         #: main thread runs its handler (`arrived`); None without one.
@@ -298,11 +331,29 @@ class StopRequest:
         stop). After this, the kill of the run's processes cannot make one
         of them `failed`."""
         cut = (STOPPED, None, None, True)
-        return [
-            firing
-            for firing in self.firings.copy().values()
-            if firing._end.setdefault("end", cut) is cut
-        ]
+        left: list[Firing] = []
+        closing: list[tuple[object, Firing]] = []
+        for token, firing in self.firings.copy().items():
+            if firing._end.setdefault("end", cut) is cut:
+                firing.note_taken()
+                left.append(firing)
+            else:
+                closing.append((token, firing))
+        # Ended before the look, and not yet out of `firings`: their outputs
+        # and entries are being written (`wait_for_closing`).
+        self.closing = closing
+        return left
+
+    def wait_for_closing(self, bound_s: float) -> None:
+        """Wait, *bound_s* at most, for the firings that had ended at the
+        stop at once's look to have written their end (their entry, their
+        outputs), so that the files of the stop hold each whole: what the
+        look found. A firing it cut writes nothing (`cut_at_once`)."""
+        deadline = time.monotonic() + bound_s
+        while any(token in self.firings for token, _firing in self.closing):
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.005)
 
     def not_ended_well(self, running: list[Firing] | None = None) -> list[Firing]:
         """Every firing of the run that failed or was stopped: those that
@@ -334,6 +385,8 @@ class RunStopped(KeyboardInterrupt):
         steps: int = 0,
         left_running: list[str] | None = None,
         outputs: dict[str, Any] | None = None,
+        resume_by: str | None = None,
+        resumed_from_checkpoint: str | None = None,
     ) -> None:
         left = list(left_running or [])
         if at_once:
@@ -351,6 +404,11 @@ class RunStopped(KeyboardInterrupt):
         self.steps = steps
         self.left_running = left
         self.outputs = outputs
+        #: How a run stopped at once is resumed, as its record's
+        #: ``resumeBy`` says (`_journal_runtime.resume_by`), and the
+        #: checkpoint it was itself resumed from (``resumedFromCheckpoint``).
+        self.resume_by = resume_by
+        self.resumed_from_checkpoint = resumed_from_checkpoint
 
 
 class RunControl:
@@ -403,6 +461,10 @@ class RunControl:
         #: The step a stop at once's record names (``resumableAtStep``), set
         #: where the record is written; None before.
         self.resumable_at: int | None = None
+        #: How the run stopped at once is resumed (`_journal_runtime.resume_by`),
+        #: read with its step; the checkpoint the run was resumed from.
+        self.resume_by: str | None = None
+        self.resumed_from_checkpoint: str | None = None
         #: Set by run(): removes the live files again at the end of a stop
         #: at once (a firing still running may have been writing one).
         self.clean_live: Callable[[], None] | None = None
@@ -664,6 +726,8 @@ def outcome(control: RunControl) -> Any:
             at_once=True,
             steps=control.steps,
             left_running=control.left_running,
+            resume_by=control.resume_by,
+            resumed_from_checkpoint=control.resumed_from_checkpoint,
         )
     error = control.error
     control.error = None
@@ -818,7 +882,7 @@ def hard_stop(control: RunControl) -> None:
                 except Exception:  # noqa: BLE001 - the stop still ends
                     pass
             _flush_stdout()  # what the run printed comes before, in a log of both
-            print(
+            say(
                 f"wfpy: the run's record and trace were not written within {RECORD_WRITE_S} s "
                 "(RECORD_WRITE_S of a stop at once: a slow disk, or a trace too large to "
                 "write in it): what was not written is left out, nothing half written is "
@@ -848,7 +912,7 @@ def _start_writing(
             written.append(write(claimed))
         except Exception as exc:  # noqa: BLE001 - the processes still end
             _flush_stdout()  # what the run printed comes before, in a log of both
-            print(f"wfpy: the run's record was not written: {exc}", file=sys.stderr, flush=True)
+            say(f"wfpy: the run's record was not written: {exc}", file=sys.stderr, flush=True)
 
     writer = threading.Thread(target=_write, name="wfpy-stop-record", daemon=True)
     try:

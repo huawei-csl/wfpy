@@ -125,6 +125,9 @@ def test_resuming_at_each_step_replays_what_came_before(
         record = json.loads((out / f"at{step}" / "run.wf-run.json").read_text())
         assert record["resumedFrom"] == "first"
         assert record["resumedAtStep"] == step
+        # The run's folder it was resumed at a step of, never a checkpoint.
+        assert record["resumedFromRunFolder"] == str((out / "first").resolve())
+        assert "resumedFromCheckpoint" not in record
         assert "replayStopped" not in record
 
 

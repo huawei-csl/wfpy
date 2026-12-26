@@ -17,6 +17,7 @@ from wfpy._context_runtime import (
 )
 from wfpy._dropped_values import say_of_a_guard, say_of_a_result
 from wfpy._run_artifacts import _record_edge_token
+from wfpy._stdio_runtime import say
 from wfpy.core import ActionDef, _active_wf_config, _WorkflowEnvConfig
 from wfpy.types import File, Resource
 
@@ -82,7 +83,7 @@ def _say_dict_without_its_port(
         if declared is not None and _holds_dicts(declared.port_type)
         else f"Return the value itself, or {{{port!r}: value}}"
     )
-    print(
+    say(
         f"[wfpy][task] {name}.{action} returned a dict with no key {port!r}, its only "
         f"output port, so it emitted nothing (the dict's keys: {keys}). {advice}.",
         flush=True,

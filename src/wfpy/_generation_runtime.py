@@ -1766,9 +1766,9 @@ def invoke_generation(
 
         def on_loaded(loaded: dict[str, Any]) -> None:
             for out in loaded.get("leftOut") or []:
-                print(f"[wfpy][agent] {instance}: {_left_out(out, name)}")
+                say(f"[wfpy][agent] {instance}: {_left_out(out, name)}")
             for ended in loaded.get("endedEmpty") or []:
-                print(f"[wfpy][agent] {instance}: {_ended_empty(ended, name)}")
+                say(f"[wfpy][agent] {instance}: {_ended_empty(ended, name)}")
             for made in loaded.get("madeRoom") or []:
                 say(f"[wfpy][agent] {instance}: {_made_room(made, name)}")
             load_ms = int(loaded.get("loadMs") or 0)

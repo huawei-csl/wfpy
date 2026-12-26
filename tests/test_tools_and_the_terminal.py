@@ -168,6 +168,17 @@ def _tool_flow(tmp_path: Path, cmd: str, *, inherit: bool, timeout: int = 10) ->
     (tmp_path / "flow.py").write_text(text, encoding="utf-8")
 
 
+def _tool_call_said(tmp_path: Path, name: str) -> dict[str, Any]:
+    """The last record of tool *name*'s call in the shared context, as the
+    run's checkpoint keeps it (`tools.calls.<name>`, the tool's own write)."""
+    from wfpy._checkpoint_runtime import decode
+
+    saved = json.loads((tmp_path / "out" / "r" / "run.wf-checkpoint.json").read_text())
+    calls = decode(saved["context"]["store"])["tools"]["calls"][name]
+    assert [call["phase"] for call in calls] == ["request", "result"], calls
+    return dict(calls[-1])
+
+
 def _run_record(tmp_path: Path) -> dict[str, Any]:
     (record,) = (tmp_path / "out").glob("*/run.wf-run.json")
     loaded: dict[str, Any] = json.loads(record.read_text(encoding="utf-8"))
@@ -294,6 +305,14 @@ def test_a_tool_node_the_terminal_s_ctrl_c_ended_was_stopped(tmp_path: Path) -> 
     # The tool may end on the SIGINT before the stop's look: then the stop
     # found nothing in flight, and its line and the record say none.
     assert [(f["instance"], f["outcome"]) for f in error["firingsInFlight"]] in ([], listed)
+    # The call's result in the shared context says the same end.
+    assert _tool_call_said(tmp_path, "waits")["status"] == "stopped"
+    # Stopped by the first stop: its input is given back, for a resume.
+    from wfpy._checkpoint_runtime import decode
+
+    saved = json.loads((tmp_path / "out" / "r" / "run.wf-checkpoint.json").read_text())
+    queues = {q["id"]: [decode(t) for t in q["tokens"]] for q in saved["plan"]["queues"]}
+    assert queues["WF.Text-->waits.In"] == ["x"], queues
 
 
 @pytest.mark.parametrize("seen", ["after the tool's end", "never"])
@@ -327,6 +346,8 @@ def test_a_tool_node_ended_by_sigint_was_stopped_only_by_a_ctrl_c_wfpy_had(
         assert error["message"] == "KeyboardInterrupt"
         assert "cause" not in error, error
         assert listed == [("waits", "stopped")], error
+    # The call's result in the shared context says the same end.
+    assert _tool_call_said(tmp_path, "waits")["status"] == listed[0][1]
 
 
 # ── Each kind of child, its terminal ─────────────────────────────────────────

@@ -271,6 +271,11 @@ def test_a_journal_entry_that_cannot_be_written_leaves_the_firing_done(
     assert checkpoint["plan"]["actors"]["a"]["fireCount"] == 1
     assert outputs == {"Out": ["x!?"]}
     assert FIRED == ["x"]
+    # The record says the same: the run failed at the firing's node, by the
+    # write's error, and no firing of it failed (it ended).
+    error = checkpoint["failed"]
+    assert "the journal" in error["message"] and error["entityInstancePath"] == ["a"]
+    assert error["firingsFailedOrStopped"] == [], error
 
 
 @agent(prompt="answer {in.In}", transport="mock", mock_outputs={"Out": "said"}, stateful=True)

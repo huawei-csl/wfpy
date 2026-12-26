@@ -73,6 +73,8 @@ if sys.version_info >= (3, 11):
 else:  # Python 3.10: the standard library has no tomllib
     import tomli as tomllib
 
+from wfpy._stdio_runtime import say
+
 #: The agents wfpy knows how to spawn without being told.
 KNOWN: dict[str, dict[str, Any]] = {
     "opencode": {"command": "opencode acp", "http_api": True},
@@ -228,7 +230,7 @@ def _workspace_of(start: str | Path | None) -> Path | None:
             unread = candidate / ".wfpy" / "connectors.toml"
             if unread.is_file() and _the_users_own(candidate):
                 _SAID_UNREAD.append(True)
-                print(
+                say(
                     f"wfpy: {unread} is not read: a .wfpy in the home folder, above it, or "
                     "holding the configuration folder marks no project (it is the wfpy "
                     f"IDE's file of a folder it opened), and {candidate} is not to be made "
