@@ -855,41 +855,10 @@ def cmd_models(args: argparse.Namespace) -> None:
     """`wfpy models list|pull`: the generation models and their hosts."""
     import json as _json
 
-    from wfpy._generation_runtime import model_tables, pull_lora, pull_model
+    from wfpy._generation_runtime import model_tables
 
     if args.models_command == "pull":
-        try:
-            if args.host and not args.lora and not _is_lora(args.name, args.workspace):
-                print(
-                    "Error: --host goes with a LoRA: a model is pulled into the cache of the "
-                    "host its [models.*] table names",
-                    file=sys.stderr,
-                )
-                sys.exit(2)
-            if args.lora or _is_lora(args.name, args.workspace):
-                reply = pull_lora(
-                    args.name, workspace=args.workspace, revision=args.revision, host=args.host
-                )
-            else:
-                reply = pull_model(args.name, workspace=args.workspace, revision=args.revision)
-        except KeyboardInterrupt:
-            print(
-                "interrupted: the download was stopped. The files it completed stay in the "
-                "cache, and a later pull fetches the rest",
-                file=sys.stderr,
-            )
-            _end_as_python_does(again_at_once=False)
-        except (ValueError, RuntimeError, TimeoutError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            sys.exit(1)
-        if reply.get("engine") == "fake":
-            print(f"{args.name}: the fake engine downloads nothing")
-            return
-        what = "pulled" if reply.get("downloaded") else "in the cache already"
-        print(
-            f"{args.name}: {what}: {reply.get('files')} files, "
-            f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
-        )
+        _models_pull(args)
         return
 
     try:
@@ -934,6 +903,8 @@ def cmd_models(args: argparse.Namespace) -> None:
         if "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        if isinstance(row.get("unfinished"), dict):
+            print(f"{'':<47} {_unfinished_said(row['name'], row['unfinished'])}")
         print(f"{'':<47} {row['file']}")
     print(f"\n{'host':<16} {'device':<10} python / file")
     for row in tables["hosts"]:
@@ -969,6 +940,144 @@ def cmd_models(args: argparse.Namespace) -> None:
         print(grant.said())
     if status:
         sys.exit(status)
+
+
+class _PullJson:
+    """The lines of ``wfpy models pull --json-lines``: one JSON object a
+    line on stdout, nothing else there (``docs/model-downloads.md``)."""
+
+    VERSION = 1
+
+    def __init__(self, name: str, kind: str) -> None:
+        self.name = name
+        self.kind = kind
+        self.host: str | None = None
+        self.last: dict[str, Any] = {}
+        self.downloaded: dict[str, Any] | None = None
+
+    def line(self, event: str, **fields: Any) -> None:
+        said = {"v": self.VERSION, "event": event, "name": self.name, "kind": self.kind}
+        print(json.dumps({**said, **fields}), flush=True)
+
+    def event(self, event: dict[str, Any]) -> None:
+        kind = event.get("event")
+        fields = {k: v for k, v in event.items() if k not in ("id", "event", "lora")}
+        if kind == "downloading" and event.get("cache") is not None:
+            self.line(
+                "start",
+                host=self.host,
+                cache=event.get("cache"),
+                model=event.get("model"),
+                revision=event.get("revision"),
+            )
+        elif kind == "downloading":
+            self.last = fields
+            self.line("progress", **fields)
+        elif kind == "downloaded":
+            self.last = fields
+            self.downloaded = fields
+
+    def done(self, reply: dict[str, Any]) -> None:
+        fields: dict[str, Any] = {
+            "downloaded": bool(reply.get("downloaded")),
+            "path": reply.get("path"),
+            "files": reply.get("files"),
+            "bytes": reply.get("bytes"),
+        }
+        if self.downloaded is not None:
+            fields["seconds"] = self.downloaded.get("seconds")
+            fields["bytesPerSecond"] = self.downloaded.get("bytesPerSecond")
+        self.line("end", outcome="done", **fields)
+
+    def stopped(self) -> None:
+        kept = ("filesDone", "filesTotal", "bytesDone", "bytesTotal")
+        self.line("end", outcome="stopped", **{k: self.last.get(k) for k in kept})
+
+    def failed(self, code: str, message: str) -> None:
+        self.line("end", outcome="failed", code=code, message=message)
+
+
+def _models_pull(args: argparse.Namespace) -> None:
+    """``wfpy models pull``: the lines a person reads, or with
+    ``--json-lines`` the lines of JSON a program reads."""
+    from wfpy._generation_runtime import pull_lora, pull_model
+    from wfpy._stdio_runtime import end_status_line
+
+    lora = bool(args.lora) or _is_lora(args.name, args.workspace)
+    lines = _PullJson(args.name, "lora" if lora else "model") if args.json_lines else None
+    progress = lines.event if lines is not None else None
+
+    def failed(code: str, message: str, status: int) -> NoReturn:
+        end_status_line()
+        if lines is not None:
+            lines.failed(code, message)
+        else:
+            print(f"Error: {message}", file=sys.stderr)
+        sys.exit(status)
+
+    try:
+        if args.host and not lora:
+            failed(
+                "refused",
+                "--host goes with a LoRA: a model is pulled into the cache of the "
+                "host its [models.*] table names",
+                2,
+            )
+        if lora:
+            if lines is not None:
+                from wfpy._generation_runtime import lora_host
+
+                lines.host = lora_host(args.workspace, args.host).name
+            reply = pull_lora(
+                args.name,
+                workspace=args.workspace,
+                revision=args.revision,
+                host=args.host,
+                progress=progress,
+            )
+        else:
+            if lines is not None:
+                lines.host = _model_host_name(args.name, args.workspace)
+            reply = pull_model(
+                args.name, workspace=args.workspace, revision=args.revision, progress=progress
+            )
+    except KeyboardInterrupt:
+        end_status_line()
+        if lines is not None:
+            lines.stopped()
+        else:
+            print(
+                "interrupted: the download was stopped. The files it completed stay in the "
+                "cache, and a later pull fetches the rest",
+                file=sys.stderr,
+            )
+        _end_as_python_does(again_at_once=False)
+    except (ValueError, RuntimeError, TimeoutError) as exc:
+        code = getattr(exc, "code", None)
+        failed(str(code) if code else "refused", str(exc), 1)
+    if lines is not None:
+        lines.done(reply)
+        return
+    if reply.get("engine") == "fake":
+        print(f"{args.name}: the fake engine downloads nothing")
+        return
+    what = "pulled" if reply.get("downloaded") else "in the cache already"
+    print(
+        f"{args.name}: {what}: {reply.get('files')} files, "
+        f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
+    )
+
+
+def _model_host_name(name: str, workspace: str) -> str | None:
+    """The host a model's table names, for the ``start`` line; None where
+    the name is no table (a hub id: the default host)."""
+    from wfpy import connectors
+
+    try:
+        table = connectors.load_models(workspace).get(name)
+    except ValueError:
+        return None
+    return table.host if table is not None else "default"
 
 
 def _is_lora(name: str, workspace: str) -> bool:
@@ -1041,7 +1150,26 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
         return said("unchecked", str(exc))
     if reply.get("cached"):
         return said("ready", "", True)
-    return said("not-cached", str(reply.get("reason") or ""), False)
+    checked = said("not-cached", str(reply.get("reason") or ""), False)
+    if isinstance(reply.get("unfinished"), dict):
+        # A download of wfpy's began and did not finish: what the cache holds
+        # of what it wanted (docs/model-downloads.md).
+        checked["unfinished"] = reply["unfinished"]
+    return checked
+
+
+def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
+    """A download that did not finish, as `wfpy models list --check` says it."""
+    from wfpy._generation_runtime import _size
+
+    sizes = f"{_size(unfinished.get('bytesHave'))} of {_size(unfinished.get('bytesTotal'))}"
+    if unfinished.get("sizesUnknown"):
+        sizes += f", {unfinished['sizesUnknown']} files of a size the hub did not give"
+    return (
+        f"the download begun at {unfinished.get('startedAt')} did not finish: "
+        f"{unfinished.get('filesHave')} of {unfinished.get('filesTotal')} files, {sizes}; "
+        f"`wfpy models pull {name}` fetches the rest"
+    )
 
 
 def _lora_on_disk(path: Path, weight_name: Any) -> tuple[str, str]:
@@ -1677,6 +1805,12 @@ def main() -> None:
     models_pull.add_argument("--revision", default=None, help="The revision (default: the table's)")
     models_pull.add_argument(
         "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    models_pull.add_argument(
+        "--json-lines",
+        action="store_true",
+        help="Say the download as lines of JSON on stdout (start, progress, end), for a program "
+        "(docs/model-downloads.md)",
     )
     models_pull.set_defaults(func=cmd_models)
 

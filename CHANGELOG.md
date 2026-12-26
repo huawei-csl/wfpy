@@ -13,6 +13,24 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- A model's download says how far it is. Before its first byte it asks the
+  hub what it will fetch (huggingface_hub's `dry_run`): the files, their
+  size, those in the cache already. `wfpy models pull` and a run then say
+  the bytes done of the total, the percentage, the files, the speed over
+  the last 10 s and the time left (on a terminal one line rewritten in
+  place, elsewhere a line every 10 s), and at the end the size, the time
+  and the mean speed; where the hub gives no size, no total is made up.
+  The host's `downloading` and `downloaded` events, and a run's
+  `agent.generation.downloading`, carry the same facts, and
+  `wfpy models pull --json-lines` gives them to a program as lines of JSON
+  (`start`, `progress`, an `end` that is `done`, `stopped` or `failed`).
+  The contract is `docs/model-downloads.md`.
+- `wfpy models list --check` says a model whose download by wfpy did not
+  finish (a Ctrl-C, a window closed, a process killed): what the cache
+  holds of what it needs, read from the cache, and that `wfpy models pull`
+  fetches the rest (`unfinished` in its JSON). The download notes itself in
+  the model's folder of the Hugging Face cache (`wfpy-pull.json`), which
+  wfpy removes once the model is whole.
 - `wfpy.run_out_dir()`: the folder of the run whose firing calls it, where
   a task writes the files it makes. Two runs at once in one process each
   see their own, in a nested workflow and a resume too; the process's

@@ -14,6 +14,10 @@ around it:
   that cannot be written is lost, never the firing it was written in. It is
   all a library caller of `run()` gets: wfpy does not replace the streams of
   a process that is not its own.
+- `status_line`, a line of wfpy's rewritten in place on a terminal (a
+  download's progress), which the next write of anyone through `say` or a
+  kept stream ends first with a newline, so no other line is written over
+  it.
 - `keep_the_streams`, for `wfpy run` alone (the process is the run): the
   first write that finds its reader gone points the stream's descriptor at
   the null device, so that this write and every later one succeed, a task's
@@ -25,7 +29,9 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import sys
+import threading
 from typing import Any
 
 #: The errors of a write that say its reader is gone: a pipe or a socket
@@ -52,10 +58,62 @@ def say(
     Whatever the stream says (a reader gone, a full disk, a stream closed by
     the program), the run goes on: a line of wfpy's never fails a firing or
     the end of a run."""
+    end_status_line()
     try:
         print(*values, sep=sep, end=end, file=file, flush=flush)
     except (OSError, ValueError):
         pass
+
+
+#: The stream a status line is open on, if one is (``status_line``).
+_status_on: Any = None
+_status_lock = threading.Lock()
+
+
+def _raw(stream: Any) -> Any:
+    return stream._stream if isinstance(stream, _Kept) else stream
+
+
+def status_line(text: str) -> bool:
+    """Write *text* on stdout as a line rewritten in place, replacing the
+    one this wrote before, where stdout is a terminal; False elsewhere, and
+    the caller says its lines as lines. The text is cut to the terminal's
+    width: a line that wraps is not rewritten whole by a carriage return."""
+    global _status_on
+    stream = sys.stdout
+    try:
+        if stream is None or not stream.isatty():
+            return False
+    except (AttributeError, OSError, ValueError):
+        return False
+    width = shutil.get_terminal_size((80, 24)).columns
+    if len(text) >= width:
+        text = text[: max(1, width - 2)] + "…"
+    raw = _raw(stream)
+    with _status_lock:
+        try:
+            raw.write("\r" + text + "\x1b[K")
+            raw.flush()
+        except (OSError, ValueError):
+            return True
+        _status_on = raw
+    return True
+
+
+def end_status_line() -> None:
+    """End an open status line with a newline, so that what is written next
+    starts on a line of its own; nothing when none is open."""
+    global _status_on
+    if _status_on is None:
+        return
+    with _status_lock:
+        stream, _status_on = _status_on, None
+        if stream is not None:
+            try:
+                stream.write("\n")
+                stream.flush()
+            except (OSError, ValueError):
+                pass
 
 
 def _to_the_null_device(fd: int) -> None:
@@ -98,6 +156,8 @@ class _Kept:
             return None
 
     def write(self, text: str) -> int:
+        if text:
+            end_status_line()
         written = self._kept(self._stream.write, text)
         return len(text) if written is None else int(written)
 
