@@ -1092,6 +1092,13 @@ and Claude Code a turn as well.
   was not said (once in 49 passes of the request's test under load), while
   the record named the firing in `firingsInFlight`. The line names what
   the stop's look, taken before the cancel, found in flight.
+- The line of a stop at once named the scheduler's count of steps, read
+  after the trace was written: a firing that ended meanwhile (its child
+  ended by the stop) had a step in no file, and the line, run as printed,
+  was refused (`has no step 4; its steps are 1 to 3`). The line, the
+  record's new `error.resumableAtStep` and the refusal's "its steps are 1
+  to N" now read one fact, the last step the trace and the journal on disk
+  hold whole: a step whose firing's journal line was cut short is not one.
 - A firing that raised stayed in the live file's `active`
   (`run.wf-viewer.live.json`) until the run ended, so a reader saw a
   failed node running while the other firings, or a stop, went on. A

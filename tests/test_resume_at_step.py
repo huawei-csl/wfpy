@@ -407,3 +407,44 @@ def flow():
     assert record["resumedAtStep"] == 2
     # Three in the first run; in the second only the third firing ran.
     assert (tmp_path / "fired.log").read_text().count("count") == 4
+
+
+def test_a_step_is_resumable_only_where_the_journal_holds_it_whole(tmp_path: Path) -> None:
+    """A stop at once can leave the trace with a step whose firing has no
+    whole line in the journal (its line cut by the process's end, or never
+    written): the steps a resume can start at end before it, the refusal
+    says those, and a resume at the last of them gives the run's outputs."""
+    from wfpy._journal_runtime import JOURNAL, load_journal, resumable_step
+
+    calls = Calls()
+    flow = _pipeline(calls)
+    out = tmp_path / "wf-out"
+    run(flow, out_dir=str(out), run_id="first", max_workers=1)
+    run_dir = out / "first"
+    steps = _trace(run_dir)
+    assert resumable_step(run_dir) == len(steps)
+    journal = run_dir / JOURNAL
+    lines = journal.read_text().splitlines()
+    whole = len(lines) - 2  # the header, then every firing but the last
+    # The last firing's line cut short, as a process killed in its write leaves it.
+    journal.write_text("\n".join(lines[:-1]) + "\n" + lines[-1][: len(lines[-1]) // 2])
+    _, entries = load_journal(run_dir)
+    assert [entry["seq"] for entry in entries] == list(range(1, whole + 1))
+    held = sum(1 for step in steps if step["journalSeq"] <= whole)
+    assert 0 < held < len(steps)
+    assert resumable_step(run_dir) == held
+    with pytest.raises(ValueError) as refused:
+        run(flow, out_dir=str(out), resume_from=str(run_dir), at_step=held + 1)
+    assert str(refused.value) == f"{run_dir} has no step {held + 1}; its steps are 1 to {held}"
+    assert run(flow, out_dir=str(out), resume_from=str(run_dir), at_step=held)["Out"] == [
+        2, 4, 6, 8,
+    ]  # fmt: skip
+    # No firing held whole: no step, and the refusal says the run's start.
+    journal.write_text(lines[0] + "\n" + lines[1][:5])
+    assert resumable_step(run_dir) == 0
+    with pytest.raises(ValueError) as refused:
+        run(flow, out_dir=str(out), resume_from=str(run_dir), at_step=1)
+    assert str(refused.value) == (
+        f"{run_dir} has no step 1: its journal holds no step whole; it can be resumed "
+        "from its start, at step 0"
+    )

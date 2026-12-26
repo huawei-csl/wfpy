@@ -3782,6 +3782,13 @@ def run(
             plan, writers.overlay_base, overlay_writer, run_out_dir, error_info, finished_at_err,
         )
         _run_finalization._write_queue_trace(plan, run_out_dir, finished_at_err)
+        if not checkpoint:
+            # The step a resume starts at, read from the trace and the
+            # journal just as they are on disk (a firing that ended after the
+            # trace was built has a step in no file): the record's, the
+            # line's and the last a resume at a step takes.
+            control.resumable_at = _journal_runtime.resumable_step(run_out_dir)
+            error_info["resumableAtStep"] = control.resumable_at
         _persist_run_record(finished_at_err, {}, error=error_info)
         if not checkpoint:
             return
@@ -3828,8 +3835,10 @@ def run(
     def _write_stopped_at_once(record: bool) -> int:
         """A stop at once (`_stop_runtime.hard_stop`), on the watcher's
         thread: the record and the trace as they stand, unless the run's
-        thread has written its own; the live files gone. The count of the
-        trace's steps (the last a resume can start at)."""
+        thread has written its own; the live files gone. The last step a
+        resume can start at, as the files on disk say it (the record's
+        `resumableAtStep`), never the scheduler's count, which a firing that
+        ends meanwhile raises past the trace written."""
         try:
             if record:
                 _record_failure(KeyboardInterrupt(), checkpoint=False)
@@ -3837,7 +3846,9 @@ def run(
             control.record_written = True
             _end_event_stream("stopped")
             _cleanup_live_files()
-        return len(plan.queue_trace.steps) if plan.queue_trace else 0
+        if record and control.resumable_at is not None:
+            return control.resumable_at
+        return _journal_runtime.resumable_step(run_out_dir)
 
     def _restore_run_out_dir() -> None:
         # Once, whichever ends it: the thread of a run stopped at once ends
@@ -3859,8 +3870,7 @@ def run(
         """Past RECORD_WRITE_S of a stop at once: the record's and trace's
         writes given up, and the step a resume can start at."""
         _art_runtime.cut_writes(run_out_dir)
-        trace = run_out_dir / "run.wf-queues.json"
-        return len(plan.queue_trace.steps) if plan.queue_trace and trace.is_file() else 0
+        return _journal_runtime.resumable_step(run_out_dir)
 
     control.write_stopped = _write_stopped_at_once
     control.cut_writes = _cut_stopped_writes

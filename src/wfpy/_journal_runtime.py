@@ -262,6 +262,44 @@ def load_journal(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return header, entries
 
 
+def _whole_seq(entries: list[dict[str, Any]]) -> int:
+    """The last firing the journal holds whole: its entries are written in
+    order, one line each, so a line cut short by a process ended in its
+    write is the last, which `load_journal` drops with what follows."""
+    return int(entries[-1].get("seq", 0)) if entries else 0
+
+
+def journalled_steps(steps: list[dict[str, Any]], entries: list[dict[str, Any]]) -> int:
+    """How many of the trace's *steps*, from the first, a resume can start
+    at: each up to the first whose firings (``journalSeq``) the journal's
+    *entries* do not hold whole. A step is taken once its firing is
+    journalled, but its count of firings is read beside the others' writes,
+    and the trace and the journal are written apart: a stop at once can
+    find a step whose firing is in no whole line."""
+    held = _whole_seq(entries)
+    count = 0
+    for step in steps:
+        seq = step.get("journalSeq")
+        if seq is None or int(seq) > held:
+            break
+        count += 1
+    return count
+
+
+def resumable_step(run_dir: Path) -> int:
+    """The last step of *run_dir* a resume can start at, read from its files
+    on disk as they are now (`journalled_steps` of its trace and its
+    journal): the step a stop at once's line and record name, and the last
+    `entries_at_step` takes. 0 when there is none."""
+    try:
+        trace = json.loads((run_dir / "run.wf-queues.json").read_text(encoding="utf-8"))
+        _, entries = load_journal(run_dir)
+    except (OSError, ValueError):
+        return 0
+    steps = trace.get("steps") if isinstance(trace, dict) else None
+    return journalled_steps(steps or [], entries)
+
+
 def entries_at_step(
     run_dir: Path, step: int, entries: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -283,13 +321,19 @@ def entries_at_step(
     if not trace_path.is_file():
         raise FileNotFoundError(f"no run.wf-queues.json in {run_dir}: the run kept no queue trace")
     steps = json.loads(trace_path.read_text(encoding="utf-8")).get("steps") or []
-    if not 1 <= step <= len(steps):
-        raise ValueError(f"{run_dir} has no step {step}; its steps are 1 to {len(steps)}")
-    if any("journalSeq" not in entry for entry in steps[:step]):
+    if 1 <= step <= len(steps) and any("journalSeq" not in entry for entry in steps[:step]):
         raise ValueError(
             f"{run_dir}'s trace carries no journal positions: the run was made by a wfpy "
             "that did not keep a journal"
         )
+    held = journalled_steps(steps, entries)
+    if not 1 <= step <= held:
+        if held == 0:
+            raise ValueError(
+                f"{run_dir} has no step {step}: its journal holds no step whole; it can be "
+                "resumed from its start, at step 0"
+            )
+        raise ValueError(f"{run_dir} has no step {step}; its steps are 1 to {held}")
 
     traced = {entry["actorInstanceName"] for entry in steps}
     upto: dict[str, int] = {}

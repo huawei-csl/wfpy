@@ -47,6 +47,7 @@ import pytest
 
 import wfpy
 from wfpy import Port, action, connect, guard, loop, runner, task, workflow
+from wfpy import _journal_runtime as journal_runtime
 from wfpy import _stop_runtime as stop_runtime
 
 BOUND_S = 10.0
@@ -1356,6 +1357,235 @@ def test_the_resume_line_keeps_the_runs_folder_and_options_and_its_record_the_in
     assert record["resumedFrom" if stops == "once" else "resumedAtStep"]
     assert record["inputs"] == stopped["inputs"]
     assert _outputs(stdout) != ""
+
+
+_LATE_STEP = """
+import os, time
+from pathlib import Path
+from wfpy import Port, action, connect, guard, task, workflow
+
+MARKS = Path(os.environ["MARKS"])
+
+
+def wait_for(name):
+    deadline = time.monotonic() + 60
+    while not (MARKS / name).exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+@task
+class Steps:
+    _n: int = 0
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._n < 3)
+    def go(self):
+        self._n += 1
+        (MARKS / f"steps-{self._n}{os.environ['HOLD']}").touch()
+        return self._n
+
+
+@task
+class Holds:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: not self._done)
+    def go(self):
+        self._done = True
+        (MARKS / f"holding{os.environ['HOLD']}").touch()
+        wait_for(f"go{os.environ['HOLD']}")
+        return 7
+
+
+@workflow(outputs={"A": int, "B": int}, max_workers=2)
+def flow():
+    steps = Steps()
+    holds = Holds()
+    connect(steps.Out, "A")
+    connect(holds.Out, "B")
+"""
+
+#: The orders a stop at once meets, forced: ``late``, the held firing let go
+#: once the stop at once has written the trace, and the trace's write
+#: waiting until the scheduler has taken that firing's step (in memory, in
+#: no file); ``half``, the held firing's journal line written half and the
+#: writer held there (as a process killed in its write leaves it), and the
+#: last step of `steps` taken once that line's number is counted, so that
+#: the trace has a step whose firings the journal does not hold whole.
+_STOP_ORDERS = """
+import os, pathlib, threading, time
+import wfpy._journal_runtime as _journal
+import wfpy._run_artifacts as _artifacts
+import wfpy._run_finalization as _fin
+import wfpy._stop_runtime as _stop
+
+_MARKS = pathlib.Path(os.environ["MARKS"])
+_HOLD = os.environ["HOLD"]
+_ORDER = os.environ.get("ORDER", "")
+
+
+def _until(test):
+    deadline = time.monotonic() + 30
+    while not test() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return test()
+
+
+_write_trace = _fin._write_queue_trace
+
+
+def _trace_then_a_late_step(plan, run_out_dir, finished_at, **kwargs):
+    _write_trace(plan, run_out_dir, finished_at, **kwargs)
+    if _ORDER == "late" and threading.current_thread().name == "wfpy-stop-record":
+        written = len(plan.queue_trace.steps)
+        (_MARKS / ("go" + _HOLD)).touch()
+        if _until(lambda: len(plan.queue_trace.steps) > written):
+            (_MARKS / ("late-step" + _HOLD)).touch()
+
+
+_fin._write_queue_trace = _trace_then_a_late_step
+
+_journal_write = _journal.Journal._write
+
+
+def _half_written(self, line):
+    if _ORDER == "half" and line.get("actor") == "holds":
+        text = __import__("json").dumps(line) + "\\n"
+        self._file.write(text[: len(text) // 2])
+        self._file.flush()
+        (_MARKS / ("half" + _HOLD)).touch()
+        time.sleep(120)
+    return _journal_write(self, line)
+
+
+_journal.Journal._write = _half_written
+
+_record_fire = _artifacts.QueueTraceCollector.record_fire
+
+
+def _step_after_the_half_line(self, plan, actor):
+    if _ORDER == "half" and actor.name == "steps" and actor.fire_count == 3:
+        (_MARKS / ("go" + _HOLD)).touch()
+        _until((_MARKS / ("half" + _HOLD)).exists)
+    return _record_fire(self, plan, actor)
+
+
+_artifacts.QueueTraceCollector.record_fire = _step_after_the_half_line
+
+_request = _stop.StopRequest.request
+
+
+def _request_marked(self):
+    _request(self)
+    (_MARKS / f"request-{self.level}{_HOLD}").touch()
+
+
+_stop.StopRequest.request = _request_marked
+"""
+
+
+def _stop_at_once_in_order(
+    tmp_path: Path, argv: list[str], hold: str, order: str
+) -> tuple[str, Path]:
+    """`wfpy run` of `_LATE_STEP` with *argv*, stopped at once in *order*:
+    its last line, and its run's folder."""
+    env = {**_env(tmp_path), "HOLD": hold, "ORDER": order}
+    proc = _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + _STOP_ORDERS + "from wfpy.cli import main; main()", "wfpy"]
+        + argv,
+        env,
+    )
+    marks = tmp_path / "marks"
+    if order == "half":
+        _wait_for(marks / f"half{hold}", proc)
+    else:
+        _wait_for(marks / f"holding{hold}", proc)
+        if hold == "-1":  # a resumed run replays the steps, its marks untouched
+            _wait_for(marks / f"steps-3{hold}", proc)
+    _interrupt(proc, "pid")
+    if order == "late":
+        _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    else:
+        # Its journal line held half written, the held firing has ended for
+        # the stop, which names nothing in flight and says no line: the
+        # first request is waited for by its mark (two SIGINTs that come
+        # before the handler runs are one).
+        _wait_for(marks / f"request-1{hold}", proc)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    if order == "late":
+        # The order was met: a step was taken after the trace was written.
+        assert (marks / f"late-step{hold}").exists(), stderr
+    line = _lines(stderr)[-1]
+    run_dir = Path(shlex.split(line.split(": ", 2)[-1])[-2].split("=", 1)[1])
+    return line, run_dir
+
+
+def _the_step_is_on_disk(line: str, run_dir: Path) -> int:
+    """The step the line names is the record's, and one the trace and the
+    journal on disk hold whole."""
+    match = re.search(r"--at-step=(\d+)$", line)
+    assert match, line
+    step = int(match.group(1))
+    assert _record(run_dir)["error"]["resumableAtStep"] == step
+    steps = json.loads((run_dir / "run.wf-queues.json").read_text())["steps"]
+    _, entries = journal_runtime.load_journal(run_dir)
+    assert 1 <= step <= len(steps), (step, len(steps))
+    assert steps[step - 1]["journalSeq"] <= entries[-1]["seq"]
+    return step
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("order", ["late", "half"])
+def test_a_stop_at_once_names_a_step_its_files_hold(tmp_path: Path, order: str) -> None:
+    """The line of a stop at once named the scheduler's count of steps, read
+    after the trace was written: a firing that ended meanwhile (its child
+    ended by the stop) had a step in no file, and the line, run as printed,
+    was refused (`has no step 4; its steps are 1 to 3`, both Python 3.12
+    jobs of CI). The line and the record now name the last step the trace
+    and the journal on disk hold whole, so a step whose firing's journal
+    line was cut is not named either. Each run is resumed by its line as
+    printed; the resumed run is stopped at once again the same way and
+    resumed again by its own line; the outputs are a whole run's."""
+    source = tmp_path / "late.py"
+    source.write_text(_LATE_STEP)
+    (tmp_path / "marks").mkdir()
+    out = tmp_path / "out"
+    line, run_dir = _stop_at_once_in_order(
+        tmp_path, ["run", str(source), "--out-dir", str(out), "--run-id", "r"], "-1", order
+    )
+    assert run_dir == out / "r"
+    step = _the_step_is_on_disk(line, run_dir)
+    if order == "half":
+        # The cut line is on disk, and is no step: the last step of `steps`
+        # counts it, so the step named is the one before.
+        assert not (run_dir / journal_runtime.JOURNAL).read_text().endswith("\n")
+        assert step == 2
+    # Resumed as printed, and stopped at once again in the same order: its
+    # line reads the same fact of its own files.
+    words = shlex.split(line.split(": ", 2)[-1])
+    line, again = _stop_at_once_in_order(tmp_path, words[1:], "-2", order)
+    assert again.parent == out and again != run_dir
+    _the_step_is_on_disk(line, again)
+    (tmp_path / "marks" / "go-3").touch()
+    resumed = _as_printed(tmp_path, line, env={**_env(tmp_path), "HOLD": "-3"})
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    whole = _wfpy(
+        tmp_path, "run", str(source), "--out-dir", str(out), "--run-id", "whole",
+        env={**_env(tmp_path), "HOLD": "-3"},
+    )  # fmt: skip
+    _, whole_out, _, _ = _ended(whole, 60)
+    assert _outputs(stdout) == _outputs(whole_out) != ""
 
 
 #: A disk that does not keep up with the end of a run: the trace's and the

@@ -335,13 +335,18 @@ class RunControl:
         self._watch_waker = threading.Lock()
         #: Set by run(): writes the record and trace of a run stopped at once
         #: (when given True: the run's thread has not taken them), ends its
-        #: live files, and returns the count of its trace's steps.
+        #: live files, and returns the last step a resume can start at, as
+        #: the files on disk say it (`_journal_runtime.resumable_step`).
         self.write_stopped: Callable[[bool], int] | None = None
         #: Set by run(): gives up on the record's and trace's writes past
         #: ``RECORD_WRITE_S`` (nothing half written left), and returns the
-        #: step a resume can start at: the trace's last when it is on disk
-        #: whole, else 0, the run's start (its journal holds its inputs).
+        #: step a resume can start at, as the files left on disk say it
+        #: (`_journal_runtime.resumable_step`): 0, the run's start (its
+        #: journal holds its inputs), when the trace is not on disk.
         self.cut_writes: Callable[[], int] | None = None
+        #: The step a stop at once's record names (``resumableAtStep``), set
+        #: where the record is written; None before.
+        self.resumable_at: int | None = None
         #: Set by run(): removes the live files again at the end of a stop
         #: at once (a firing still running may have been writing one).
         self.clean_live: Callable[[], None] | None = None
