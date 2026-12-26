@@ -3437,6 +3437,10 @@ def run(
     # be in there; without it the workspace file is silently skipped and only
     # the discovered connectors and the user file apply.
     plan.options["source_path"] = plan.source_path
+    # A local generation agent that names a model no table defines (or one
+    # that only a grant names) refuses the run here, before anything fires
+    # and before the run's record: not at its firing, after other agents.
+    LocalModels.of_plan(plan).refuse_unknown()
 
     # One connection to the elicit socket serves the run. The handler that
     # holds it is cached in the options on first use, and a nested workflow

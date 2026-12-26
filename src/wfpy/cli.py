@@ -441,10 +441,19 @@ def cmd_run(args: argparse.Namespace) -> None:
         if candidate.is_file():
             agent_tool_registry = str(candidate)
 
+    from wfpy.connectors import Refusal
+
     try:
         # The process is this run: a stop at once ends what it started.
         with the_process_is_the_run():
             outputs = _run_from_cli(run, target, inputs, agent_tool_registry, args)
+    except Refusal as exc:
+        # Before anything ran: one line, as wfpy models says a fault of the
+        # connectors files, and the traceback with --verbose.
+        if args.verbose:
+            traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     except RunStopped as exc:
         if exc.finished and exc.outputs is not None:
             _print_outputs(exc.outputs)
@@ -666,6 +675,7 @@ def cmd_connectors(args: argparse.Namespace) -> None:
     from wfpy.connectors import (
         DEFAULT_STUCK_RETRIES,
         DEFAULT_STUCK_TIMEOUT_MS,
+        connector_limits,
         describe_all,
         load_connectors,
         user_file,
@@ -675,10 +685,14 @@ def cmd_connectors(args: argparse.Namespace) -> None:
 
     root = workspace_root(args.workspace)
     rows = describe_all(load_connectors(args.workspace))
+    # Tables of limits alone, for a connector no file declares.
+    limits = connector_limits(args.workspace)
     if args.json:
         print(_json.dumps({"user_file": str(user_file()),
                            "workspace_file": str(workspace_file(root)) if root else None,
-                           "connectors": rows}, indent=1))
+                           "connectors": rows,
+                           "limits": [{"kind": g.kind, "name": g.name, "keys": list(g.keys),
+                                       "file": g.origin} for g in limits]}, indent=1))
         return
     print(f"{'name':<10} {'available':<10} {'source':<11} {'model':<10} {'mode':<12} "
           f"{'stuck':<12} command")
@@ -689,6 +703,8 @@ def cmd_connectors(args: argparse.Namespace) -> None:
         stuck = f"{secs}s x{r['stuck_retries'] or DEFAULT_STUCK_RETRIES}"
         print(f"{r['name']:<10} {'yes' if r['available'] else 'no':<10} {r['source']:<11} "
               f"{r['model'] or '-':<10} {r['mode'] or '-':<12} {stuck:<12} {r['command']}")
+    for grant in limits:
+        print(grant.said())
     print(f"user file: {user_file()}" + (f"  workspace file: {workspace_file(root)}" if root else ""))
 
 
@@ -797,6 +813,17 @@ def cmd_models(args: argparse.Namespace) -> None:
             said = (_FOUND_SAID if local else _CHECK_SAID)[row["state"]]
             print(f"{'':<26} {said}" + (f": {row['reason']}" if row["reason"] else ""))
         print(f"{'':<26} {row['file']}")
+    # A table that defines nothing here: one line each, so that a grant left
+    # behind is seen; it is not checked, and leaves the status alone.
+    from wfpy.connectors import Grant
+
+    if tables["grants"]:
+        print()
+    for row in tables["grants"]:
+        grant = Grant(
+            row["kind"], row["name"], tuple(row["keys"]), row["file"], tuple(row.get("off", ()))
+        )
+        print(grant.said())
     if status:
         sys.exit(status)
 

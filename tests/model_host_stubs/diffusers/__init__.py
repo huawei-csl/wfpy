@@ -14,7 +14,12 @@ incomplete. ``WFPY_STUB_DOWNLOAD_S`` is the time each file takes, and
 On a CUDA device a pipeline holds ``WFPY_STUB_WEIGHTS_MB`` once moved there,
 and a call ``WFPY_STUB_CALL_MB`` and its decode ``WFPY_STUB_DECODE_MB`` for
 each image of 64 by 64 pixels it makes, which the allocator of ``torch.cuda``
-counts. The pipelines refuse what the real ones refuse, the way they do: a
+counts; on a Mac's MPS device, ``torch.mps``'s. ``WFPY_STUB_STEP_MB`` for
+each such image is what a step takes while it runs, in
+``WFPY_STUB_STEP_BLOCKS`` blocks (1 by default), given back to the
+allocator before the step's callback, as a step's activations are; none by
+default. The pipelines refuse what
+the real ones refuse, the way they do: a
 strength that leaves no step fails image to image inside PyTorch and
 inpainting with a ValueError, a size that is not a multiple of 8 fails text
 to image and inpainting in their check of the arguments, before any step,
@@ -600,6 +605,7 @@ class DiffusionPipeline:
         grey = stub.reads_build_state(type(self).__name__)
         for index in range(total):
             time.sleep(stub.number("STEP_S", 0))
+            self._step(tiles)
             stub.record("pipe.step", step=index + 1)
             grey = stub.reads_build_state(type(self).__name__) or grey
             if callback is not None:
@@ -634,9 +640,28 @@ class DiffusionPipeline:
         image.spread = 40
         return image
 
+    def _step(self, tiles: float) -> None:
+        """A step's activations: ``WFPY_STUB_STEP_MB`` for each tile, in
+        ``WFPY_STUB_STEP_BLOCKS`` blocks, taken and given back within the
+        step."""
+        blocks = max(1, int(stub.number("STEP_BLOCKS", 1)))
+        mb = stub.number("STEP_MB", 0) * tiles
+        if mb:
+            taken = [self._held(mb / blocks) for _ in range(blocks)]
+            del taken
+
     def _held(self, mb: float) -> Any:
-        on_device = str(self._device or "").startswith("cuda")
-        return torch.cuda._Memory(mb) if on_device and mb else None
+        """``mb`` MiB the call takes on its device while it runs: on CUDA, or
+        on a Mac's MPS device, whose allocator keeps it in its cache once
+        the call is done, as the real one does."""
+        device = str(self._device or "")
+        if not mb:
+            return None
+        if device.startswith("cuda"):
+            return torch.cuda._Memory(mb)
+        if device == "mps":
+            return torch.mps._Memory(mb)
+        return None
 
     def _decode(self, width: int, height: int, tiles: float) -> None:
         """SDXL's decode: the VAE upcast to float32 for it when it is in
@@ -1138,6 +1163,7 @@ class _VideoPipeline(DiffusionPipeline):
         grey = stub.reads_build_state(type(self).__name__)
         for index in range(total):
             time.sleep(stub.number("STEP_S", 0))
+            self._step(tiles * latent / 8)
             stub.record("pipe.step", step=index + 1)
             grey = stub.reads_build_state(type(self).__name__) or grey
             if callback is not None:
