@@ -1156,6 +1156,45 @@ and Claude Code a turn as well.
   run is resumed (`error.resumeBy`: `step`, `start`, `resumedFromCheckpoint`,
   `checkpoint` or `none`; `resumableAtStep` only where a resume at a step
   is taken); the line is built from the same facts.
+- A stop at once whose record was given up (past `RECORD_WRITE_S`) still
+  had its line in the ledger (`run-log.jsonl`), as a run whose folder holds
+  a record, or none at all if the process ended first. The line is now
+  appended exactly once, by the record's writer or by the stop that gave
+  its write up, and says `recordWritten: false` and how the run is
+  resumed, as the printed line does.
+- A stop at once that came while the run's own thread wrote a first stop's
+  files left a checkpoint cut in the middle (it was written in place), or
+  a record's or trace's `.tmp`, and no record; the ledger had no line for
+  the run, or one naming a checkpoint the folder did not hold whole. The
+  checkpoint is now written beside and renamed, as the record and trace
+  are, and, past `RECORD_WAIT_S`, the stop gives up on the run's writes
+  (none lands after, the file each was writing is removed) and writes its
+  own record and trace, with the ledger's one line: every file of the
+  folder whole, and the printed line and the ledger's line each resume
+  the run.
+- `run(resume_from=...)` of a checkpoint cut short, not JSON, or JSON of
+  another kind raised the JSON reader's bare error naming no file (or an
+  `AttributeError`). It is refused in wfpy's words, naming the file
+  (`wfpy run` prints it as `Error: ...`), and no folder is made.
+- An agent firing at a stop at once's look whose body had returned and
+  whose end was not yet settled was `ended` in the run's events and
+  `stopped` in the record: the events' end was published before the end
+  was settled. It is published once settled, and the stream's end closes
+  a firing still open as its end was settled (`ended` for one still
+  closing, as the record says it).
+- Only a stop at once's record said how its run is resumed; a first stop's
+  line named a checkpoint even when none could be written. Every record of
+  a run that did not finish now says `error.resumeBy` (the checkpoint is
+  written before the record), the stop's line is built from it, and a
+  checkpoint that could not be written is said in one line, not a
+  traceback.
+- A firing still writing its end past `CLOSING_WAIT_S` of a stop at once
+  is listed in the record (`firingsStillClosing`, with what it had taken).
+  A nested workflow's output moved to its parent after the stop's look, or
+  in the middle of it, was in the trace on either queue or on none: once
+  the look is made nothing is moved, a move under way is waited for (one
+  past the bound is said, `outputsStillForwarding`), and a nested
+  workflow's output queue holding a token is a leftover of the trace.
 - A firing that raised stayed in the live file's `active`
   (`run.wf-viewer.live.json`) until the run ended, so a reader saw a
   failed node running while the other firings, or a stop, went on. A

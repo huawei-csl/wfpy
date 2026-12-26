@@ -177,8 +177,25 @@ def _persist_run_record(
     error: dict[str, Any] | None = None,
     resumed_from: str | None = None,
     extra: dict[str, Any] | None = None,
+    ledger: "Ledger | None" = None,
+    writer: str = "run",
 ) -> None:
-    """Write run.wf-run.json and append to run-log.jsonl."""
+    """Write run.wf-run.json and append to run-log.jsonl.
+
+    *ledger*, given for a run a stop at once may end: the ledger's line is
+    left in it before the record is written (as *writer*'s: ``run``, the
+    run's thread, or ``stop``, a stop at once's own), and appended once
+    (`Ledger.once`): by this writer when its record is written or could
+    not be (``recordWritten: false``); never by a writer whose write a stop
+    at once gave up on (`_run_artifacts.cut_writes`), whose line the stop
+    appends, as the run's folder then stands."""
+    log_entry = ledger_entry(
+        plan, rid, wf_def, run_out_dir, started_at, finished_at, outputs,
+        inputs=inputs, has_external=has_external, error=error,
+        resumed_from=resumed_from, extra=extra,
+    )  # fmt: skip
+    if ledger is not None:
+        ledger.entries[writer] = dict(log_entry)
     run_record = {
         "runId": rid,
         "workflowName": wf_def.name,
@@ -231,11 +248,66 @@ def _persist_run_record(
     run_record.update(extra or {})
 
     run_record_path = run_out_dir / "run.wf-run.json"
+    written: bool | None
     try:
-        _write_text_atomic(run_record_path, _runtime_json_dumps(run_record))
+        written = _write_text_atomic(run_record_path, _runtime_json_dumps(run_record))
     except OSError:
-        pass
+        written = None  # could not be written (a full disk): said below
+    if ledger is not None:
+        if written is False:
+            return  # given up by a stop at once: the line is the stop's
+        if written:
+            ledger.written_by = writer
+        if not ledger.once(writer):
+            return  # the stop at once appended it
+    if not written:
+        # The ledger says the run happened, and that its folder has no record.
+        log_entry["recordWritten"] = False
+    append_ledger_line(base_out_dir, log_entry)
 
+
+class Ledger:
+    """A run's line of the ledger, appended once (`once`), true about the
+    run's folder as it stands at the end: by the record's writer once its
+    record is written, or could not be; by a stop at once that gave up on
+    the writes into the folder (`_run_artifacts.cut_writes`), as the folder
+    then stands, the record's writer's line where its record is whole."""
+
+    def __init__(self) -> None:
+        #: Each writer's line (``run``, ``stop``), left before its record.
+        self.entries: dict[str, dict[str, Any]] = {}
+        #: The writer whose record is on disk.
+        self.written_by: str | None = None
+        self._by: dict[str, object] = {}
+
+    def once(self, who: str) -> bool:
+        """Whether *who* (``run``, ``stop``, or ``cut``: the stop that gave
+        up on the writes) appends the line now: the first to ask (one call
+        into C)."""
+        token = object()
+        return self._by.setdefault("by", token) is token
+
+    @property
+    def appended(self) -> bool:
+        return "by" in self._by
+
+
+def ledger_entry(
+    plan: Any,
+    rid: str,
+    wf_def: Any,
+    run_out_dir: Path,
+    started_at: datetime,
+    finished_at: datetime,
+    outputs: dict[str, Any],
+    *,
+    inputs: dict[str, Any] | None = None,
+    has_external: bool = False,
+    error: dict[str, Any] | None = None,
+    resumed_from: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The run's line of the ledger (``run-log.jsonl``)."""
     log_entry = {
         "runId": rid,
         "workflowName": wf_def.name,
@@ -253,7 +325,11 @@ def _persist_run_record(
     if resumed_from is not None:
         log_entry["resumedFrom"] = resumed_from
     log_entry.update(extra or {})
+    return log_entry
 
+
+def append_ledger_line(base_out_dir: Path, log_entry: dict[str, Any]) -> None:
+    """Append *log_entry* to the ledger, ``run-log.jsonl`` of the output root."""
     run_log_path = base_out_dir / "run-log.jsonl"
     try:
         with open(run_log_path, "a") as f:

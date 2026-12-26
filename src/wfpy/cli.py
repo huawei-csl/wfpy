@@ -671,44 +671,41 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
     if getattr(args, "workflow", None):
         command.append(_option_word("--workflow", args.workflow))
     command += [_option_word("--out-dir", run_dir.parent.resolve()), *_resume_options(args)]
-    if exc.at_once:
-        from wfpy import _journal_runtime
+    from wfpy import _journal_runtime
 
-        # How it is resumed, as its record's `resumeBy` says it: one fact,
-        # read by the run where it wrote the record, so that the line and
-        # the record agree, and a reader of the files alone can do as the
-        # line says (`_journal_runtime.resume_by`).
-        resume_by = exc.resume_by or _journal_runtime.resume_by(
-            run_dir, exc.steps, exc.resumed_from_checkpoint
+    # How it is resumed, as its record's `resumeBy` says it: one fact, read
+    # by the run where it wrote the record, so that the line and the record
+    # agree, and a reader of the files alone can do as the line says
+    # (`_journal_runtime.resume_by`).
+    resume_by = exc.resume_by or _journal_runtime.resume_by(
+        run_dir, exc.steps, exc.resumed_from_checkpoint
+    )
+    if resume_by == "checkpoint":
+        command.append(_option_word("--resume-from", run_dir.resolve()))
+        return f"wfpy: run {run_dir.name} stopped; resume it: {shlex.join(command)}"
+    stopped = (
+        f"wfpy: run {run_dir.name} stopped at once, without a checkpoint"
+        if exc.at_once
+        else f"wfpy: run {run_dir.name} stopped, without a checkpoint a resume takes"
+    )
+    if resume_by == "resumedFromCheckpoint" and exc.resumed_from_checkpoint:
+        # A run resumed from a checkpoint has no inputs to start again from,
+        # so no step to resume at: the checkpoint it started from (the
+        # record's `resumedFromCheckpoint`) is still there.
+        command.append(_option_word("--resume-from", exc.resumed_from_checkpoint))
+        return (
+            f"{stopped}; it was resumed from a checkpoint and cannot be resumed at a step; "
+            f"resume from that checkpoint again: {shlex.join(command)}"
         )
-        if resume_by == "resumedFromCheckpoint" and exc.resumed_from_checkpoint:
-            # A run resumed from a checkpoint has no inputs to start again
-            # from, so no step to resume at: the checkpoint it started from
-            # (the record's `resumedFromCheckpoint`) is still there.
-            command.append(_option_word("--resume-from", exc.resumed_from_checkpoint))
-            return (
-                f"wfpy: run {run_dir.name} stopped at once, without a checkpoint; it was "
-                "resumed from a checkpoint and cannot be resumed at a step; resume from that "
-                f"checkpoint again: {shlex.join(command)}"
-            )
-        if resume_by in ("step", "start"):
-            command.append(_option_word("--resume-from", run_dir.resolve()))
-            command.append(_option_word("--at-step", exc.steps if resume_by == "step" else 0))
-            if resume_by == "step":
-                return (
-                    f"wfpy: run {run_dir.name} stopped at once, without a checkpoint; resume "
-                    f"it at its last step: {shlex.join(command)}"
-                )
-            # No step written (none ended, or its trace was not): the run
-            # starts again from its inputs, which its journal holds.
-            return (
-                f"wfpy: run {run_dir.name} stopped at once, without a checkpoint; resume it "
-                f"from its start: {shlex.join(command)}"
-            )
-        if resume_by != "checkpoint":
-            return f"wfpy: run {run_dir.name} stopped at once, without a checkpoint: {run_dir}"
-    command.append(_option_word("--resume-from", run_dir.resolve()))
-    return f"wfpy: run {run_dir.name} stopped; resume it: {shlex.join(command)}"
+    if resume_by in _journal_runtime.AT_A_STEP:
+        command.append(_option_word("--resume-from", run_dir.resolve()))
+        command.append(_option_word("--at-step", exc.steps if resume_by == "step" else 0))
+        if resume_by == "step":
+            return f"{stopped}; resume it at its last step: {shlex.join(command)}"
+        # No step written (none ended, or its trace was not): the run starts
+        # again from its inputs, which its journal holds.
+        return f"{stopped}; resume it from its start: {shlex.join(command)}"
+    return f"{stopped}: {run_dir}"
 
 
 def _run_from_cli(

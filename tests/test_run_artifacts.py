@@ -161,3 +161,57 @@ def test_a_write_that_outlives_its_cut_removes_its_own_file(
         writer.join(30)
         _run_artifacts._CUT.remove(str(tmp_path))
     assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
+def test_a_cut_that_spares_the_stop_lets_its_write_land_and_no_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop at once that gives up on the run's thread's writes and writes
+    the record itself (`cut_writes(..., spare=)`): the run's write, held in
+    the middle, never lands and leaves no file, the stop's lands whole
+    beside it (a file of its own name, which the run's write never
+    removes), and a later cut without the spare gives the stop's up too."""
+    import threading
+
+    from wfpy import _run_artifacts
+
+    monkeypatch.setattr(_run_artifacts, "CUT_WAIT_S", 0.05)
+    target = tmp_path / "run.wf-run.json"
+    entered = threading.Event()
+    release = threading.Event()
+    write_text = Path.write_text
+
+    def slow(self: Path, text: str, *args: Any, **kwargs: Any) -> int:
+        if self.name == "run.wf-run.json.tmp":
+            write_text(self, text[: len(text) // 2], *args, **kwargs)
+            entered.set()
+            assert release.wait(30)
+        return write_text(self, text, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", slow)
+    landed: list[bool] = []
+    runs = threading.Thread(
+        target=lambda: landed.append(
+            _run_artifacts._write_text_atomic(target, '{"by": "the run"}')
+        )
+    )
+    runs.start()
+    try:
+        assert entered.wait(30)
+        _run_artifacts.cut_writes(tmp_path, spare=threading.get_ident())
+        assert _run_artifacts.writes_given_up(tmp_path)
+        assert _run_artifacts._write_text_atomic(target, '{"by": "the stop"}') is True
+        release.set()
+        runs.join(30)
+        assert landed == [False]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["run.wf-run.json"]
+        assert json.loads(target.read_text()) == {"by": "the stop"}
+        _run_artifacts.cut_writes(tmp_path)
+        assert _run_artifacts._write_text_atomic(target, '{"by": "late"}') is False
+        assert json.loads(target.read_text()) == {"by": "the stop"}
+    finally:
+        release.set()
+        runs.join(30)
+        while str(tmp_path) in _run_artifacts._CUT:
+            _run_artifacts._CUT.remove(str(tmp_path))
+        _run_artifacts._SPARED.pop(str(tmp_path), None)

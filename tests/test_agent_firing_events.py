@@ -385,6 +385,111 @@ def test_a_firing_a_stop_at_once_leaves_running_is_ended_once(
     assert len([e for e in events if e.get("type") == "agent.message.end"]) == 1
 
 
+@pytest.mark.parametrize(
+    "hold", ["before-its-end-is-settled", "at-its-events-end", "at-its-journal", "at-its-publish"]
+)
+def test_a_firing_at_a_stop_at_once_says_in_the_events_what_the_record_says(
+    tmp_path: Path,
+    events: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    hold: str,
+) -> None:
+    """An agent firing at a stop at once's look ends once in the events, as
+    the record says it ended: its body returned and its end not yet settled
+    (the look cuts it: ``stopped``), and its end settled and its own end
+    still to come (``ended``, still closing in the record), held before its
+    events' end, its journal line or its output's queueing. The events said
+    ``ended`` before the end was settled, so a firing the look then cut was
+    ``ended`` in the events and ``stopped`` in the record; and the stream's
+    end said ``stopped`` of every firing whose own end had not come, a
+    closing one included."""
+    from wfpy import _journal_runtime, _stop_runtime, runner
+
+    made: list[Any] = []
+    first_init = _stop_runtime.StopRequest.__init__
+
+    def recorded(self: Any) -> None:
+        first_init(self)
+        made.append(self)
+
+    monkeypatch.setattr(_stop_runtime.StopRequest, "__init__", recorded)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def held() -> None:
+        holding.set()
+        release.wait(60)
+
+    if hold == "before-its-end-is-settled":
+        dispatch = runner._dispatch_step
+
+        def returned_then_held(actor: Any, *args: Any) -> bool:
+            fired: bool = dispatch(actor, *args)
+            held()
+            return fired
+
+        monkeypatch.setattr(runner, "_dispatch_step", returned_then_held)
+    elif hold == "at-its-events-end":
+        end_events = runner._end_agent_events
+
+        def held_before_the_end(actor: Any, said: Any) -> None:
+            held()
+            end_events(actor, said)
+
+        monkeypatch.setattr(runner, "_end_agent_events", held_before_the_end)
+    elif hold == "at-its-journal":
+        record = _journal_runtime.Journal.record
+
+        def journal_held(self: Any, plan: Any, actor: Any, *args: Any, **kwargs: Any) -> Any:
+            held()
+            return record(self, plan, actor, *args, **kwargs)
+
+        monkeypatch.setattr(_journal_runtime.Journal, "record", journal_held)
+    else:
+        publish = runner.Queue.publish
+
+        def publish_held(self: Any, value: Any) -> Any:
+            if self.from_actor == "a":
+                held()
+            return publish(self, value)
+
+        monkeypatch.setattr(runner.Queue, "publish", publish_held)
+
+    def stop_twice() -> None:
+        if holding.wait(60):
+            made[-1].request()
+            time.sleep(0.3)
+            made[-1].request()
+
+    @agent(prompt="x", transport="mock", mock_outputs={"Out": "said"})
+    class A:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+    threading.Thread(target=stop_twice, daemon=True).start()
+    try:
+        failure = _ran(_flow(A), tmp_path)
+        assert isinstance(failure, wfpy.RunStopped) and failure.at_once, repr(failure)
+        error = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())["error"]
+        if hold == "before-its-end-is-settled":
+            (said,) = error["firingsLeftRunning"]
+            assert said["outcome"] == "stopped", said
+        else:
+            assert error["firingsLeftRunning"] == [], error
+            (said,) = error["firingsStillClosing"]
+            assert said["outcome"] == "ended", said
+        end = _one_firing(events)
+        assert end["outcome"] == said["outcome"], (end, said)
+        assert end.get("error") == said.get("error"), (end, said)
+        assert _finished(events)["status"] == "stopped"
+    finally:
+        release.set()
+    # The firing's own end, when its thread gets there, is not said again.
+    time.sleep(1.0)
+    assert len([e for e in events if e.get("type") == "agent.message.end"]) == 1
+
+
 # --- the stream itself ------------------------------------------------------------
 
 

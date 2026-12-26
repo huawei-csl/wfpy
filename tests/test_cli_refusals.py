@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 import wfpy
+import wfpy._validation_runtime as _val_runtime
 from wfpy import Port, action, connect, run, task, workflow
 
 _FLOW = """
@@ -58,7 +59,22 @@ def project(tmp_path: Path) -> Path:
     done = _wfpy(tmp_path, "run", "flow.py", "-i", "In=x", "--out-dir", "out", "--run-id", "ok")
     assert done.returncode == 0, done.stderr
     (tmp_path / "a-file").write_text("")
+    for folder, text in _NOT_CHECKPOINTS.items():
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "run.wf-checkpoint.json").write_text(text)
     return tmp_path
+
+
+#: A run's folder whose checkpoint is not one whole: cut short, not JSON,
+#: JSON of another kind.
+_NOT_CHECKPOINTS = {
+    "cut": '{\n  "version": 1,\n  "runId": "r",\n  "workflowName": "fl',
+    "not-json": "not a checkpoint\n",
+    "other-json": '{"runs": []}\n',
+}
+_NOT_WHOLE = (
+    "; a run writes its checkpoint whole or not at all, so this file was cut or changed after"
+)
 
 
 def _folders(out: Path) -> list[str]:
@@ -79,6 +95,22 @@ _CASES = {
         ["--resume-from", "{tmp}/nowhere"],
         "Error: no run.wf-checkpoint.json at {tmp}/nowhere: only a run that failed or "
         "was stopped leaves one",
+    ),
+    "a checkpoint cut short": (
+        ["--resume-from", "{tmp}/cut"],
+        "Error: {tmp}/cut/run.wf-checkpoint.json is not a whole checkpoint: it does not read "
+        "as JSON (Unterminated string starting at: line 4 column 19)" + _NOT_WHOLE,
+    ),
+    "a checkpoint that is not JSON": (
+        ["--resume-from", "{tmp}/not-json/run.wf-checkpoint.json"],
+        "Error: {tmp}/not-json/run.wf-checkpoint.json is not a whole checkpoint: it does not "
+        "read as JSON (Expecting value: line 1 column 1)" + _NOT_WHOLE,
+    ),
+    "a checkpoint that is JSON of another kind": (
+        ["--resume-from", "{tmp}/other-json"],
+        "Error: {tmp}/other-json/run.wf-checkpoint.json is not a whole checkpoint: it is "
+        "JSON, but without 'version', 'workflowName', 'graph', 'resumable', 'plan', "
+        "'context'" + _NOT_WHOLE,
     ),
     "a step past the run's journal": (
         ["--resume-from", "{tmp}/out/ok", "--at-step", "99"],
@@ -188,6 +220,41 @@ def test_run_refuses_an_input_it_does_not_have_before_it_makes_a_folder(tmp_path
 def test_run_refuses_a_resume_with_no_checkpoint_and_leaves_no_folder(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="only a run that failed"):
         run(_flow, out_dir=tmp_path / "out", resume_from=tmp_path)
+    assert _folders(tmp_path / "out") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "why"),
+    [
+        ('{"version": 1, "plan": {"act', "it does not read as JSON (Unterminated string"),
+        ("\u00ff not json", "it does not read as JSON (Expecting value: line 1 column 1)"),
+        (b"\xff\xfe{}", "it is not UTF-8 text (byte 0)"),
+        ("[1, 2]", "it is JSON, but a list, not an object"),
+        ('{"version": 1, "workflowName": "_flow", "graph": "g", "resumable": true, '
+         '"plan": [], "context": {}}', "it is JSON, but without 'plan' as an object"),
+    ],
+    ids=["cut", "not-json", "not-utf-8", "a-list", "plan-not-an-object"],
+)  # fmt: skip
+def test_run_refuses_a_checkpoint_that_is_not_whole_and_leaves_no_folder(
+    tmp_path: Path, text: str | bytes, why: str
+) -> None:
+    """A checkpoint cut short (a disk that filled, a copy that stopped) was
+    refused with the JSON reader's bare error, naming no file, and JSON of
+    another kind with an ``AttributeError``'s traceback. Each is refused in
+    wfpy's words, naming the file, and no folder is made for the run."""
+    stopped = tmp_path / "stopped"
+    stopped.mkdir()
+    checkpoint = stopped / "run.wf-checkpoint.json"
+    if isinstance(text, bytes):
+        checkpoint.write_bytes(text)
+    else:
+        checkpoint.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError) as refused:
+        run(_flow, out_dir=tmp_path / "out", resume_from=stopped)
+    said = str(refused.value)
+    assert said.startswith(f"{checkpoint.resolve()} is not a whole checkpoint: {why}"), said
+    assert said.endswith(_NOT_WHOLE), said
+    assert _val_runtime.refusal(refused.value) == said
     assert _folders(tmp_path / "out") == []
 
 

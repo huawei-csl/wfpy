@@ -1194,21 +1194,38 @@ def _stream_workflow_outputs(plan: FifoPlan, out_dir: Path) -> bool:
     if handler is None:
         return False
 
+    # Once the stop at once has looked, nothing is moved: what its files say
+    # of the queues is what the look found (`StopRequest.moving`).
+    stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
+    path = list(plan.overlay_path_prefix)
     streamed = False
     for port_name, queues in plan.wf_output_queues.items():
         for queue in queues:
             while True:
-                tokens = queue.try_dequeue(1)
-                if tokens is None:
-                    break
+                move = object()
+                if stop is not None:
+                    stop.moving[id(move)] = {
+                        "queueId": f"{'/'.join(path)}:{queue.id}" if path else queue.id,
+                        **({"instancePath": path} if path else {}),
+                    }
+                    if stop.looked:
+                        stop.moving.pop(id(move), None)
+                        return streamed
                 try:
-                    value = _streamed_output_path(plan, port_name, tokens[0], out_dir)
-                except BaseException:
-                    # Not passed on: the token stays the child's, for a resume.
-                    queue.give_back(tokens[0])
-                    raise
-                handler(port_name, value)
-                streamed = True
+                    tokens = queue.try_dequeue(1)
+                    if tokens is None:
+                        break
+                    try:
+                        value = _streamed_output_path(plan, port_name, tokens[0], out_dir)
+                    except BaseException:
+                        # Not passed on: the token stays the child's, for a resume.
+                        queue.give_back(tokens[0])
+                        raise
+                    handler(port_name, value)
+                    streamed = True
+                finally:
+                    if stop is not None:
+                        stop.moving.pop(id(move), None)
     return streamed
 
 
@@ -1607,7 +1624,9 @@ def _step_actor_of_the_run(
             # stop at once cut writes no entry. Before its outputs are
             # queued, so that a consumer's entry follows it; a write that
             # fails is raised once the firing has happened.
-            if firing.happened() and fired and journal is not None:
+            happened = firing.happened()
+            _end_agent_events(actor, said)
+            if happened and fired and journal is not None:
                 firing.journal(
                     lambda: journal.record(plan, actor, firing.taken, firing.put, context_version)
                 )
@@ -1626,6 +1645,11 @@ def _step_actor_of_the_run(
         raise
     finally:
         actor.__dict__.pop("_wf_firing", None)
+        # An agent firing whose events were not ended on its way (a raise
+        # after its body returned): as its end was settled.
+        leftover = actor.__dict__.pop("_wf_firing_events", None)
+        if leftover is not None:
+            leftover.end((said.outcome if said is not None else None) or "failed")
     if stop is not None:
         stop.firing_ended(running)
     # A firing the stop at once cut (`Firing.cut`, settled before its end)
@@ -1760,10 +1784,23 @@ def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: b
         if events is not None:
             events.end(*_settled(actor, exc, plan))
         raise
+    if actor.__dict__.get("_wf_firing") is None:
+        # No record entry to settle (`execute_plan` without a stop): ended.
+        events = actor.__dict__.pop("_wf_firing_events", None)
+        if events is not None:
+            events.end("ended")
+    # Otherwise its end is published by `_step_actor` once settled
+    # (`_end_agent_events`): a stop at once's look may still cut it.
+    return fired
+
+
+def _end_agent_events(actor: RuntimeActor, said: _stop_runtime.Firing | None) -> None:
+    """The run's events' end of an agent firing whose body returned, as its
+    end was settled (`_atomic_firing.happened`): ``ended``, or ``stopped``
+    where the stop at once's look came first and cut it."""
     events = actor.__dict__.pop("_wf_firing_events", None)
     if events is not None:
-        events.end("ended")
-    return fired
+        events.end((said.outcome if said is not None else None) or "ended")
 
 
 # ── Internal (dataflow) actors ───────────────────────────────────────────
@@ -2089,7 +2126,10 @@ def _step_agent(
     if plan.event_stream is not None:
         # The firing's start in the run's events; `_agent_firing` publishes its end.
         actor.__dict__["_wf_firing_events"] = _agent_firing_events.begin(
-            plan.event_stream, "/".join([*plan.overlay_path_prefix, actor.name]), actor.fire_count
+            plan.event_stream,
+            "/".join([*plan.overlay_path_prefix, actor.name]),
+            actor.fire_count,
+            actor.__dict__.get("_wf_firing"),
         )
     output_names = ", ".join(meta.output_ports)
     # The provider is the HTTP transport's; the usage summary at the end of
@@ -3904,11 +3944,16 @@ def run(
     context_live_writer = writers.context_live_writer
     event_stream = writers.event_stream
 
+    # The run's line of the ledger, appended once: by the record's writer,
+    # or by a stop at once that gave up on it (`_cut_stopped_writes`).
+    ledger = _run_finalization.Ledger()
+
     def _persist_run_record(
         finished_at_value: datetime,
         outputs_payload: dict[str, Any],
         *,
         error: dict[str, Any] | None = None,
+        writer: str = "run",
     ) -> None:
         _run_finalization._persist_run_record(
             plan, rid, wf_def, run_out_dir, base_out_dir,
@@ -3924,6 +3969,8 @@ def run(
                     else {}
                 ),
             },
+            ledger=ledger,
+            writer=writer,
         )
 
     def _cleanup_live_files() -> None:
@@ -3996,6 +4043,15 @@ def run(
             # Stopped at once: the firings in flight were not waited for.
             error_info["stoppedAtOnce"] = True
             error_info["firingsLeftRunning"] = _firings_said(control.left)
+            if stop.still_closing:
+                # Ended at the look, still writing their end past
+                # CLOSING_WAIT_S: their journal line, their outputs and their
+                # step may each be in the files or not (`wait_for_closing`).
+                error_info["firingsStillClosing"] = _firings_said(stop.still_closing)
+            if stop.still_moving:
+                # A nested workflow's output taken from the child's queue and
+                # not yet on its parent's: on no queue of the trace.
+                error_info["outputsStillForwarding"] = list(stop.still_moving)
         # Every firing that failed or was stopped, of every node kind and
         # every nested workflow: the ones that ended so, then (a stop at
         # once) the ones left running, the same objects as the two lists
@@ -4007,38 +4063,48 @@ def run(
             plan, writers.overlay_base, overlay_writer, run_out_dir, error_info, finished_at_err,
         )
         _run_finalization._write_queue_trace(plan, run_out_dir, finished_at_err)
-        if not checkpoint:
-            # The step a resume starts at, read from the trace and the
-            # journal just as they are on disk (a firing that ended after the
-            # trace was built has a step in no file): the record's, the
-            # line's and the last a resume at a step takes.
-            control.resumable_at = _journal_runtime.resumable_step(run_out_dir)
-            # How it is resumed, the one fact its line reads too; a step
-            # only where a resume at a step is taken (a run resumed from a
-            # checkpoint has no inputs to start from).
-            control.resume_by = _journal_runtime.resume_by(
-                run_out_dir, control.resumable_at, resumed_from_checkpoint
-            )
-            if control.resume_by in _journal_runtime.AT_A_STEP:
-                error_info["resumableAtStep"] = control.resumable_at
-            error_info["resumeBy"] = control.resume_by
-        _persist_run_record(finished_at_err, {}, error=error_info)
-        if not checkpoint:
-            return
-        # Every firing still in flight has finished (the executor waited for
-        # them), and the one that failed gave its tokens back: the plan is a
-        # state between two firings, and a resume starts from it.
-        try:
-            _checkpoint_runtime.write_checkpoint(
-                plan,
-                run_out_dir,
-                workflow_name=wf_def.name or "",
-                source_path=plan.source_path,
-                run_id=rid,
-                error=error_info,
-            )
-        except Exception:
-            logger.warning("Could not write the run's checkpoint", exc_info=True)
+        if checkpoint:
+            # Every firing still in flight has finished (the executor waited
+            # for them), and the one that failed gave its tokens back: the
+            # plan is a state between two firings, and a resume starts from
+            # it. Written before the record, which says how the run is
+            # resumed: from it, where it is written and resumable.
+            try:
+                _checkpoint_runtime.write_checkpoint(
+                    plan,
+                    run_out_dir,
+                    workflow_name=wf_def.name or "",
+                    source_path=plan.source_path,
+                    run_id=rid,
+                    error=error_info,
+                )
+            except Exception as exc:
+                # Said, not raised: the record says how the run is resumed
+                # without it (`resumeBy`), and the line too.
+                logger.warning("Could not write the run's checkpoint: %s", exc)
+                logger.debug("The checkpoint's write", exc_info=True)
+            if _art_runtime.writes_given_up(run_out_dir):
+                # A stop at once came during these writes and gave them up
+                # (`_write_stopped_at_once`): the record, its line and how
+                # the run is resumed are the stop's.
+                return
+        # The step a resume starts at, read from the trace and the journal
+        # just as they are on disk (a firing that ended after the trace was
+        # built has a step in no file): the record's, the line's and the
+        # last a resume at a step takes.
+        control.resumable_at = _journal_runtime.resumable_step(run_out_dir)
+        # How it is resumed, the one fact its line reads too, on every
+        # record of a run that did not finish; a step only where a resume
+        # at a step is taken.
+        control.resume_by = _journal_runtime.resume_by(
+            run_out_dir, control.resumable_at, resumed_from_checkpoint
+        )
+        if control.resume_by in _journal_runtime.AT_A_STEP:
+            error_info["resumableAtStep"] = control.resumable_at
+        error_info["resumeBy"] = control.resume_by
+        _persist_run_record(
+            finished_at_err, {}, error=error_info, writer="run" if checkpoint else "stop"
+        )
 
     stream_ended = threading.Lock()
 
@@ -4071,9 +4137,22 @@ def run(
         thread has written its own; the live files gone. The last step a
         resume can start at, as the files on disk say it (the record's
         `resumableAtStep`), never the scheduler's count, which a firing that
-        ends meanwhile raises past the trace written."""
+        ends meanwhile raises past the trace written.
+
+        When the run's thread holds the record and has not written it (past
+        RECORD_WAIT_S: in its trace's, checkpoint's or record's write), its
+        writes are given up (`_run_artifacts.cut_writes`, sparing this
+        thread's): none of them lands from then on, the file each was
+        writing is removed, and the stop writes its own record and trace,
+        as when it holds the record, and the ledger's line with them;
+        unless the run's record stood whole already, whose line stands."""
+        runs_writing = not record and not control.record_written
+        took_over = False
         try:
-            if record:
+            if runs_writing:
+                _art_runtime.cut_writes(run_out_dir, spare=threading.get_ident())
+                took_over = not ledger.appended and not (run_out_dir / "run.wf-run.json").is_file()
+            if record or took_over:
                 # The firings that had ended at the look, whole in the files.
                 stop.wait_for_closing(_stop_runtime.CLOSING_WAIT_S)
                 _record_failure(KeyboardInterrupt(), checkpoint=False)
@@ -4081,8 +4160,11 @@ def run(
             control.record_written = True
             _end_event_stream("stopped")
             _cleanup_live_files()
-        if record and control.resumable_at is not None:
+        if (record or took_over) and control.resumable_at is not None:
             return control.resumable_at
+        if runs_writing:
+            # The run's record stood whole: its line, if not yet appended.
+            return _cut_stopped_writes()
         step = _journal_runtime.resumable_step(run_out_dir)
         control.resume_by = _journal_runtime.resume_by(run_out_dir, step, resumed_from_checkpoint)
         return step
@@ -4104,12 +4186,45 @@ def run(
             _cleanup_live_files()
 
     def _cut_stopped_writes() -> int:
-        """Past RECORD_WRITE_S of a stop at once: the record's and trace's
-        writes given up, and the step a resume can start at."""
+        """Past RECORD_WRITE_S of a stop at once's writer: the writes into
+        the run's folder given up, every writer's, and the step a resume can
+        start at. The ledger's line appended here unless a writer did: the
+        run happened, its folder holds a record or says it has none
+        (``recordWritten``), and how it is resumed, as the line printed."""
         _art_runtime.cut_writes(run_out_dir)
         step = _journal_runtime.resumable_step(run_out_dir)
         control.resume_by = _journal_runtime.resume_by(run_out_dir, step, resumed_from_checkpoint)
+        if ledger.once("cut"):
+            _append_stopped_ledger_line(step, control.resume_by)
         return step
+
+    def _append_stopped_ledger_line(step: int, resume_by: str) -> None:
+        written_by = ledger.written_by
+        if written_by is not None and (run_out_dir / "run.wf-run.json").is_file():
+            # Its record stands, written whole before the writes were cut.
+            _run_finalization.append_ledger_line(base_out_dir, ledger.entries[written_by])
+            return
+        made = ledger.entries.get("stop") or ledger.entries.get("run")
+        if made is not None:
+            # A writer's line, its record given up: what the files hold.
+            entry = dict(made)
+            error = dict(entry.get("error") or {})
+        else:
+            error = {"message": "KeyboardInterrupt"}
+            entry = _run_finalization.ledger_entry(
+                plan, rid, wf_def, run_out_dir, started_at, datetime.now(timezone.utc), {},
+                inputs=inputs if record_inputs is None else record_inputs,
+                has_external=has_external, resumed_from=resumed_from, extra=resume_extra,
+            )  # fmt: skip
+        error["stoppedAtOnce"] = True
+        # How it is resumed, as the line printed says it.
+        error.pop("resumableAtStep", None)
+        if resume_by in _journal_runtime.AT_A_STEP:
+            error["resumableAtStep"] = step
+        error["resumeBy"] = resume_by
+        entry["error"] = error
+        entry["recordWritten"] = False
+        _run_finalization.append_ledger_line(base_out_dir, entry)
 
     control.resumed_from_checkpoint = resumed_from_checkpoint
     control.write_stopped = _write_stopped_at_once
