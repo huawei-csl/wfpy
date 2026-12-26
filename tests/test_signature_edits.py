@@ -516,7 +516,10 @@ def test_a_class_whose_init_is_made_elsewhere_is_refused(tmp_path: Path) -> None
     )
     path = tmp_path / "defs.py"
     path.write_text(text, encoding="utf-8")
-    for entity, maker in (("Cfg", "dataclass"), ("Sub", "Cfg")):
+    for entity, said in (
+        ("Cfg", "Cfg is made by its decorator @dataclass, which writes its __init__"),
+        ("Sub", "it takes Cfg's, which an __init__ written here would hide. Edit Cfg's"),
+    ):
         reply = _handle_request(
             {
                 "file": str(path),
@@ -526,7 +529,7 @@ def test_a_class_whose_init_is_made_elsewhere_is_refused(tmp_path: Path) -> None
         )
         assert reply.status == "error"
         assert (reply.diagnostic or {})["code"] == "init_made_elsewhere"
-        assert f"{maker}'s to make" in (reply.message or "")
+        assert said in (reply.message or "")
         assert path.read_text(encoding="utf-8") == text
 
 

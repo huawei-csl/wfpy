@@ -539,14 +539,10 @@ def _document(
     controls: dict[str, Any] = {}
     # The instances a name is bound to, in the order of the source.
     bound: dict[str, list[_Bound]] = {}
-    actors: list[tuple[tuple[int, int], int, _Bound, ActorRecord]] = []
+    actors: list[tuple[int, _Bound, ActorRecord]] = []
     declared: dict[int, tuple[str, dict[str, Any] | None, dict[str, str]]] = {}
-    first: dict[str, int] = {}
-    last: dict[str, int] = {}
-    for position, node in enumerate(payload_nodes):
-        first.setdefault(str(node.get("id", "")), position)
-        last[str(node.get("id", ""))] = position
-    made: dict[str, int] = {}
+    # Where each node and control construct is made in the body.
+    made_at: dict[tuple[str, str], int] = {}
 
     for position, node in enumerate(payload_nodes):
         name = str(node.get("id", ""))
@@ -587,6 +583,7 @@ def _document(
                     scopes[f"{written_in}/{inside}"] = record.scopes[branch]
             controls[name] = record
             doc_ids[position] = record.node_id
+            made_at[("control", record.node_id)] = position
             continue
         ref = str(node.get("ref", ""))
         found = declared_as(index, file_path, ref)
@@ -601,17 +598,9 @@ def _document(
             if statement is not None:
                 defined_at = {"file": str(definition.file), "line": statement.lineno}
         class_name = ref.split("(")[0].split(".")[-1] or ref
-        count = made.get(class_name, 0)
-        made[class_name] = count + 1
+        # The sidecar named the node as a run names it (`_node_names`), or
+        # withheld its name and said why (`nameWithheld`).
         key = name
-        if node.get("unnamed"):
-            # Made in a `connect()`: the sidecar gave it the runtime's name.
-            pass
-        elif last[name] != position:
-            # The name is bound again further down, and the runtime names a
-            # node by the name it has at the end. This one keeps the name it
-            # was made with (`graph.WorkflowGraph.register_actor`).
-            key = f"{class_name.lower()}_{count}" if count else class_name.lower()
         instance = _Instance(class_name, key)
         line = (node.get("location") or {}).get("line")
         binding = _Bound(
@@ -623,11 +612,10 @@ def _document(
         actor = ActorRecord(
             instance_name=key, instance=instance, meta=_Meta(runtime_kind), scope_id=scope
         )
-        # `graph.actors` in the runtime's order: a node that kept the name it
-        # was made with stays where it was made, a named one is where its
-        # name was first bound.
-        order = (0, position) if key != name or node.get("unnamed") else (1, first[name])
-        actors.append((order, position, binding, actor))
+        # `graph.actors` in the runtime's order: the order the body makes
+        # the nodes, whatever they are named (`rename_actor_instance` keeps
+        # a renamed node's place).
+        actors.append((position, binding, actor))
         declared_directions = {
             str(entry["attr"]): str(entry["declared"])
             for entry in (declared_ports(index, file_path, ref) if ref else None) or []
@@ -637,7 +625,7 @@ def _document(
         doc_ids[position] = f"node:{scope}:{key}"
 
     taken: set[str] = set()
-    for _order, position, binding, actor in sorted(actors, key=lambda entry: entry[0]):
+    for position, binding, actor in actors:
         key = actor.instance_name
         while key in taken:  # two nodes cannot share a name in one graph
             key += "_"
@@ -647,7 +635,10 @@ def _document(
             doc_ids[position] = f"node:{actor.scope_id}:{key}"
         taken.add(key)
         graph.actors[key] = actor
-        graph._creation_order.append(("actor", key))
+        made_at[("actor", key)] = position
+    # Nodes and control constructs in the body's order, as the runtime's
+    # `_creation_order` has them (the export lists them so).
+    graph._creation_order = sorted(made_at, key=lambda entry: made_at[entry])
     # A control construct is named as the body binds it, as the runtime
     # names it once the body has returned (`WorkflowGraph.rename_control_node`):
     # the last one bound to a name.
@@ -714,8 +705,16 @@ def _document(
             meta["source"] = place
         if defined_at:
             meta["referencedSource"] = defined_at
-        # What the static reading flagged: a class of a file that does not parse.
+        # What the static reading flagged: a class of a file that does not parse,
+        # a name it does not know (`nameWithheld`).
         flags = node.get("metadata")
+        if isinstance(flags, dict) and flags.get("nameWithheld"):
+            meta["nameWithheld"] = flags["nameWithheld"]
+            meta["diagnostics"] = [
+                d
+                for d in flags.get("diagnostics") or []
+                if isinstance(d, dict) and d.get("code") == "name_withheld"
+            ]
         if isinstance(flags, dict) and flags.get("isErrored"):
             meta["isErrored"] = True
             meta["errorMessage"] = f"SyntaxError: {flags.get('errorMessage', '')}"

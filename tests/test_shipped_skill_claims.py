@@ -1476,6 +1476,35 @@ class TestStagesThatAPlanCounts:
         assert most[0] == 1
 
 
+class TestTheNodesOfTheGraph:
+    def test_listed_as_made_and_named_by_the_statement_that_makes_them(self, tmp_path):
+        @workflow(inputs={"In": str}, outputs={"A": str, "B": str, "C": str})
+        def wf() -> None:
+            last = None
+            painter = Upper(tag="p")
+            q = painter
+            head = Upper(tag="h")
+            last = head
+            head = Upper(tag="n")
+            connect("In", q.In)
+            connect(painter.Out, last.In)
+            connect(last.Out, head.In)
+            connect(q.Out, "A")
+            connect(last.Out, "B")
+            connect(head.Out, "C")
+            del last  # the node is the second's still: its name is `last` no more
+
+        nodes = export_graph_json(_build_workflow_graph(wf._wfpy_workflow))["graph"]["nodes"]
+        assert [n["label"] for n in nodes if n["kind"] not in ("wf-input", "wf-output")] == [
+            "painter",
+            "upper_1",
+            "head",
+        ]
+        run(wf, {"In": "x"}, out_dir=tmp_path, run_id="names")
+        trace = json.loads((tmp_path / "names" / "run.wf-queues.json").read_text())
+        assert {s["actorInstanceName"] for s in trace["steps"]} == {"painter", "upper_1", "head"}
+
+
 # ── wfpy-agent-nodes, on the mock transport ────────────────────────────────
 
 

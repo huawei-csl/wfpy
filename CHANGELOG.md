@@ -1322,10 +1322,12 @@ and Claude Code a turn as well.
   gives now says, for a run of another wfpy (or of one before 1.5.0, which
   recorded none), that this wfpy's graph of the same source can differ
   (two ports connected twice are joined once; a node made without a name,
-  and an `if_` or a `loop`, are named otherwise) and to run the workflow
-  again from its start, instead of blaming the wiring. A checkpoint or a
-  journal of a run before 1.5.0 is refused so whenever its graph had a pair
-  joined twice, a node made without a name, or a named `if_` or `loop`.
+  a node bound to a second name, and an `if_` or a `loop`, are named
+  otherwise) and to run the workflow again from its start, instead of
+  blaming the wiring. A checkpoint or a journal of a run before 1.5.0 is
+  refused so whenever its graph had a pair joined twice, a node made
+  without a name, a node bound to a second name, or a named `if_` or
+  `loop`.
 - The sidecar's `exportWorkflowGraph` draws a workflow written as a class:
   its `Ports`, each with its `ext`, and the `connections` it writes as name
   pairs. Before, it was refused (`Workflow function not found`).
@@ -1357,15 +1359,77 @@ and Claude Code a turn as well.
   `self.<old>` are renamed with it; a new field (which has no default) is
   written with a warning for each node of the file that does not give it
   (`parameter_not_given`).
+- An accepted `updateDefinitionParameter` never changes what a use of the
+  callable does. The edit reads every use of the callable's name in the
+  file, and of each class that takes its `__init__` or its fields from it:
+  the calls of a subclass, its `super().__init__(...)` and
+  `Base.__init__(self, ...)`, and the calls of each name bound to it (`h = g
+  = f`, in any scope) are bound as the callable's own; where the file uses
+  it in a way the edit cannot read (passed as a value,
+  `functools.partial(f, ...)`, kept in a list or an object, a decorator,
+  `cls(...)` in a classmethod), an edit that could change a caller (a
+  rename, a parameter without a default, one a positional argument could
+  reach) is refused with that use's line (`call_unread`), and one that
+  cannot (a keyword-only parameter with a default, a default, a type) is
+  written. A rename renames each binding of the old name in the body (an
+  import's name, written `as <new>` where it had none; a `match` capture; a
+  function inside that declares it `nonlocal`), and is refused with the
+  line where the body binds it by a `def` or a `class`, by `import
+  pkg.sub`, or reads names by their text (`locals()`, `eval`). An
+  `__init__` is no longer written into a class whose instances a
+  `__new__`, a metaclass or a `NamedTuple` makes (`init_made_elsewhere`, in
+  words that name what to edit; a `@workflow` class is said to take no
+  parameters), and a call refused for a class given its first `__init__` is
+  named at its own line. A call that spreads too many arguments to be read
+  is `call_unread`, as the code was documented, not `call_binding_changed`.
+  Before, renaming `Base.b` was written and `Sub(1, b=2)` then raised;
+  adding a required `x` to `Base` broke a subclass's `super().__init__`;
+  renaming a task's field broke a subclass's nodes; `partial(f, b=2)`,
+  `h = g = f`, `ns.f(...)`, `fs[0](...)` and `cls(...)` raised at the run
+  after an accepted rename; a nested `import os as a` was renamed while its
+  reads were not; a `nonlocal` read of the parameter was refused as a fault
+  of the signature; and a name another scope binds (`def apply(f): f(1,
+  b=2)`) was read as a call of `f`.
 - The static readings follow what the run follows: a workflow called by a
   module-level alias of it (`alias = child`) is a node of `child`, with its
   ports (before, a node of no kind with none); a node a helper function
   returns (`e = helper(8)`, `return child(n)`) is drawn, named `e` (before,
   not drawn); and a name bound to another's node (`q = p`) is that node,
   its connections drawn and its wiring warned of (before, both edges on
-  `q` were left out). The run names a node bound to two names by the first
-  the body writes (`p`; `h`, not a later loop variable `x`), as it names an
-  `if_` or a `loop`; before, by the last.
+  `q` were left out).
+- A node, an `if_` and a `loop` are named by one rule, the same in the run
+  and in every reading of the graph (`wfpy plan --format graph`, the
+  sidecar's graph, the drawing of a file that does not import, the
+  `--best-effort` drawing of a workflow whose build raised): the name
+  the statement that makes it binds it to (`p = Up()`, `p: Up = Up()`,
+  `(p := Up())`, `a = b = Up()` gives `a`, `e = helper(8)` where the helper
+  returns the node it makes). A later second name never renames it (`q =
+  p`, a loop variable, a tuple). Where that name no longer holds the node
+  when the body returns (`p = Up(); q = p; p = Up()` gives `q` and `p`), or
+  the statement binds no single name (a loop's list, a comprehension, a
+  call's argument, a tuple), the node takes, of the names that still hold
+  it, the one bound first in the body's text, and with none the name it
+  was made with; a name the body writes wins over a name a node was made
+  with, which is numbered on (`up_2`). Before, the run took the order of
+  the builder's locals, which put a name a closure captures last and
+  counted a name written earlier for something else (`last = None; p =
+  Up(); last = p` was `last`); the sidecar's graph gave two nodes of one
+  name, each edge on both, for a name bound again; and a node made in a
+  `:=` or in a `for`'s list was not drawn. A static reading that does not
+  follow the flow that names a node (a name bound or deleted inside an
+  `if`, a loop's body, a `try` or a `match`) withholds its name and says why on the node
+  (`nameWithheld`, code `name_withheld`), and draws no edge through that
+  name.
+- `wfpy plan --format graph`, `--hierarchy` and the drawing of a file that
+  does not import list a workflow's nodes as the sidecar's graph does: its
+  own inputs, then its outputs, each by name, then its nodes and its `if_`
+  and `loop` constructs in the order the body makes them, whatever they are
+  named. Before, a node renamed to the name the body binds it to (every
+  named node but one whose local is its class's name in lower case, and a
+  nested workflow's node) moved to the end of the list, and every `if_` and
+  `loop` came before every node. The order a run fires its nodes in, and
+  its checkpoint, journal and queue trace, were already the body's and are
+  unchanged.
 - A nested workflow's node says the `*args` and `**kwargs` its body ran
   with, read only, in `meta.variadicParameters` (`name`, `"variadic":
   "positional"` / `"keyword"`, `type`, `value`), not in `parameters` or

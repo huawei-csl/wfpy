@@ -8,7 +8,8 @@ from wfpy._static_plan import static_graph_document
 from wfpy._source_bytes import lenient_text
 from wfpy.graph import ActorRecord
 from wfpy.graph import export_graph_json
-from wfpy.graph import WorkflowGraph, node_definition
+from wfpy._node_names import BodyNames
+from wfpy.graph import WorkflowGraph
 
 
 @dataclass
@@ -175,7 +176,7 @@ def _build_from_real_module(
                     continue
                 endpoints = _connect_endpoints(stmt)
                 before = len(errors)
-                _exec_stmt(stmt, ns, file_path, errors)
+                _exec_stmt(stmt, ns, file_path, errors, graph)
                 if endpoints is not None and len(errors) > before:
                     failed_connects.append({
                         "from": endpoints[0],
@@ -192,16 +193,15 @@ def _build_from_real_module(
             except Exception:
                 pass
 
-    # Rename auto-registered actors to their bound variable names, mirroring the
-    # normal builder's locals-snapshot rename pass.
-    for name, val in list(ns.items()):
-        if not name or name.startswith("_"):
-            continue
-        try:
-            if node_definition(val) is not None:
-                graph.rename_actor_instance(val, name)
-        except Exception:
-            continue
+    # Each node and control construct named as a run names it
+    # (`_node_names`): the name its making statement binds it to, else the
+    # first bound of the body's names that hold it at the end. The body's
+    # names only: the module's globals in `ns` are none of its locals.
+    body = BodyNames(target_fn)
+    graph.name_from_the_body(
+        {name: ns[name] for name in body.first if name in ns and name not in body.not_local},
+        body,
+    )
 
     return graph, failed_connects
 
@@ -220,8 +220,11 @@ def _exec_stmt(
     ns: dict[str, Any],
     file_path: str,
     errors: list[PartialError],
+    graph: WorkflowGraph | None = None,
 ) -> None:
-    """Execute a single workflow statement, recording any failure as located."""
+    """Execute a single workflow statement, recording any failure as located.
+    With `graph`, the statement's code is the graph's builder code while it
+    runs, so that a node it makes records where (`ActorRecord.made_at`)."""
     try:
         code = compile(
             ast.Module(body=[stmt], type_ignores=[]),
@@ -234,6 +237,8 @@ def _exec_stmt(
         ))
         return
 
+    if graph is not None:
+        graph.builder_code = code
     try:
         exec(code, ns, ns)
     except Exception as ex:
