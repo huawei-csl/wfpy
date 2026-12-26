@@ -381,7 +381,15 @@ def resume_by(run_dir: Path, step: int, resumed_from_checkpoint: str | None) -> 
         return "resumedFromCheckpoint"
     if not has_inputs(run_dir):
         return "none"
-    return "step" if step else "start"
+    if step:
+        return "step"
+    # No step whole: at step 0, which a resume takes past every firing its
+    # journal holds whole (`entries_at_step`), or, with none, its start.
+    try:
+        _, entries = load_journal(run_dir)
+    except (OSError, ValueError):
+        return "start"
+    return "step" if entries else "start"
 
 
 def _resumable_checkpoint(run_dir: Path) -> bool:
@@ -413,38 +421,74 @@ def resumable_step(run_dir: Path) -> int:
 def entries_at_step(
     run_dir: Path, step: int, entries: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """The firings of *entries* that the run had completed by its step *step*.
+    """The firings of *entries* that a resume at step *step* replays.
 
-    Chosen per actor, not by one cut-off. With parallel workers another
-    actor's firing can be journalled between a firing's own journal entry and
-    its step in the trace, so "everything journalled by step N" holds a firing
-    the trace puts after N. So an actor the trace shows replays its entries up
-    to its own last step at or before N; an actor inside a nested workflow
-    follows that workflow's steps (its path starts with the workflow's name).
-    An actor the trace never shows fires only inside an if or a loop, whose
-    firings run with nothing else in flight, so the cut-off of step N itself is
-    exact for it.
+    At the last step the files hold whole (`journalled_steps`: the record's
+    ``resumableAtStep``), every firing the journal holds whole: a firing
+    that ended and whose line is whole has happened, whatever its depth,
+    and is not fired again. A step is taken for a top-level firing at its
+    end, and a composite's (a nested workflow's, an ``if_``'s, a
+    ``loop``'s) is one step at the end of its firing, none for the firings
+    inside it: past the last step are the firings inside a composite whose
+    own firing has no step (a stop at once cut a firing in it), and those
+    whose step the trace does not hold (`past_the_step`). On a run that
+    finished, nothing is past its last step.
+
+    At an earlier step, the firings it had completed, chosen per actor, not
+    by one cut-off. With parallel workers another actor's firing can be
+    journalled between a firing's own journal entry and its step in the
+    trace, so "everything journalled by step N" holds a firing the trace
+    puts after N. So an actor the trace shows replays its entries up to its
+    own last step at or before N; an actor inside a nested workflow follows
+    that workflow's steps (its path starts with the workflow's name). An
+    actor the trace never shows fires only inside an if or a loop, whose
+    firings run with nothing else in flight, so the cut-off of step N itself
+    is exact for it. Step 0 is the run's start, unless no step is whole.
     """
-    if step == 0:
-        return []
-    trace_path = run_dir / "run.wf-queues.json"
-    if not trace_path.is_file():
-        raise FileNotFoundError(f"no run.wf-queues.json in {run_dir}: the run kept no queue trace")
-    steps = json.loads(trace_path.read_text(encoding="utf-8")).get("steps") or []
+    steps = _steps_of(run_dir, step)
     if 1 <= step <= len(steps) and any("journalSeq" not in entry for entry in steps[:step]):
         raise ValueError(
             f"{run_dir}'s trace carries no journal positions: the run was made by a wfpy "
             "that did not keep a journal"
         )
     held = journalled_steps(steps, entries)
+    if step == held:
+        return list(entries)
+    if step == 0:
+        return []
     if not 1 <= step <= held:
         if held == 0:
             raise ValueError(
                 f"{run_dir} has no step {step}: its journal holds no step whole; it can be "
-                "resumed from its start, at step 0"
+                + (
+                    f"resumed at step 0, which replays the {len(entries)} firing(s) it holds whole"
+                    if entries
+                    else "resumed from its start, at step 0"
+                )
             )
         raise ValueError(f"{run_dir} has no step {step}; its steps are 1 to {held}")
+    return _held_at(steps, step, entries)
 
+
+def _steps_of(run_dir: Path, step: int) -> list[dict[str, Any]]:
+    """The trace's steps; none when there is no trace and *step* is 0 (a
+    run with no step written writes no trace)."""
+    trace_path = run_dir / "run.wf-queues.json"
+    if not trace_path.is_file():
+        if step == 0:
+            return []
+        raise FileNotFoundError(f"no run.wf-queues.json in {run_dir}: the run kept no queue trace")
+    steps = json.loads(trace_path.read_text(encoding="utf-8")).get("steps") or []
+    return list(steps)
+
+
+def _held_at(
+    steps: list[dict[str, Any]], step: int, entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The firings of *entries* the trace's steps up to *step* hold, per
+    actor (`entries_at_step`); none at step 0."""
+    if step == 0:
+        return []
     traced = {entry["actorInstanceName"] for entry in steps}
     upto: dict[str, int] = {}
     for entry in steps[:step]:
@@ -457,3 +501,44 @@ def entries_at_step(
         return int(entry["seq"]) <= limit
 
     return [entry for entry in entries if due(entry)]
+
+
+def past_the_step(
+    run_dir: Path, step: int, entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The firings of *entries* past step *step* that a resume there replays
+    all the same: at the last step the files hold whole, each firing whole
+    in the journal that no step up to it holds (a firing inside a composite
+    whose own firing has no step, one whose step the trace does not hold);
+    none at any other step, and none for a run that finished."""
+    steps = _steps_of(run_dir, step)
+    if step != journalled_steps(steps, entries):
+        return []
+    held = {int(entry["seq"]) for entry in _held_at(steps, step, entries)}
+    return [entry for entry in entries if int(entry["seq"]) not in held]
+
+
+def past_the_step_said(run_dir: Path, step: int) -> list[dict[str, Any]]:
+    """`past_the_step` of *run_dir*'s files as they are on disk, each firing
+    as the record's lists say one (``instance``, ``entityInstanceName``,
+    ``entityInstancePath``, ``fire``, ``outcome``), with its journal line's
+    ``journalSeq``: the record's ``firingsEndedPastTheStep``."""
+    try:
+        _, entries = load_journal(run_dir)
+        past = past_the_step(run_dir, step, entries)
+    except (OSError, ValueError):
+        return []
+    said = []
+    for entry in past:
+        path = str(entry["actor"]).split("/")
+        said.append(
+            {
+                "instance": str(entry["actor"]),
+                "entityInstanceName": path[-1],
+                "entityInstancePath": path,
+                "fire": int(entry.get("fireCount", 1)) - 1,
+                "outcome": "ended",
+                "journalSeq": int(entry["seq"]),
+            }
+        )
+    return said

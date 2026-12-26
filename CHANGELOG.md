@@ -759,6 +759,23 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- A run stopped at once inside a nested workflow, an `if_` branch or a
+  `loop` body, then resumed at its record's step, fired again every firing
+  that had ended inside it: a composite is one step at the end of its own
+  firing, and the cut one had none. A resume at the last step the files
+  hold whole now replays every firing the journal holds whole, at any
+  depth, so only the firing the stop cut runs again (a nested workflow of
+  five agent turns stopped in the fifth loses the fifth, not the five), and
+  the record names them in `error.firingsEndedPastTheStep` (`instance`,
+  `entityInstanceName`, `entityInstancePath`, `fire`, `outcome`,
+  `journalSeq`). Where no step is whole and the journal holds a firing, that
+  step is 0, `resumeBy` is `step` and the line says "resume it past the
+  firings its journal holds"; `resumeBy` is `start` only for a journal that
+  holds none. A finished run's steps and `--at-step` are unchanged.
+- The record of a run that did not finish says the outputs it had given in
+  `outputs` (the tokens on its output queues, a `File` as its path in
+  `work/`), where it said `{}`; the trace's `leftovers` leave those queues
+  out, so a reader of the files found an output given only in the journal.
 - A second producer connected into one input port is warned of when the
   graph is built: a `UserWarning` at the line of the later `connect()`,
   naming the port and both producers (`t.In: b.Out is connected into this
@@ -1059,6 +1076,15 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A run stopped at once while a nested workflow's `File` output was copied
+  into its parent's folder left the copy's hidden `.part` in `work/`: the
+  look that cuts the firing now removes its copies, and from then on none
+  is made or renamed (the copy writes through the file it opened), so the
+  process may end at any point after it.
+- A stop at once counted its wait for the firings closing at its look
+  (`CLOSING_WAIT_S`) in `RECORD_WRITE_S`, the bound of its record's and
+  trace's writes: a wait and a write each within its bound could have the
+  writes given up. The bound is now the writes' own time.
 - A program that handles a signal through its own wakeup descriptor
   (asyncio's `loop.add_signal_handler`, Twisted, a Qt program's socket)
   lost that signal during `run()`: the run pointed `signal.set_wakeup_fd`

@@ -123,6 +123,66 @@ def error_line(error: BaseException) -> str:
     return text.splitlines()[0]
 
 
+class Copies:
+    """The files a firing copies into a parent's folder (a nested workflow's
+    `File` output, `runner._streamed_output_path`), each written through a
+    hidden part beside its name and renamed once whole.
+
+    A firing the stop at once cuts writes nothing at its end, and under
+    ``wfpy run`` its process ends before that end: the look that cuts it
+    removes its copies (`remove`, from `cut_at_once`), and from then on the
+    firing makes no name. A part is created (`open`) and renamed (`place`)
+    under the guard, each after a check of the cut, and written through the
+    file `open` returned, never by its name: a copy still being written once
+    its part is removed writes into a file no folder holds, so the process
+    may end at any point after the look and leave none of them."""
+
+    def __init__(self, firing: Firing | None = None) -> None:
+        self._firing = firing
+        # Taken by the firing's thread and the stop at once's: re-entrant,
+        # so that a firing on the main thread (`execute_plan` without
+        # `run()`, which has no stop at once) cannot be left holding it.
+        self._guard = threading.RLock()
+        self.paths: list[str] = []
+
+    def _cut(self) -> bool:
+        return self._firing is not None and self._firing.cut
+
+    def open(self, part: str) -> Any:
+        """The part's file, opened for writing, or None when the firing is
+        cut: nothing is made."""
+        with self._guard:
+            if self._cut():
+                return None
+            self.paths.append(part)
+            return open(part, "wb")  # noqa: SIM115 - closed by the caller
+
+    def place(self, part: str, name: str) -> bool:
+        """Rename the whole *part* to *name*, unless the firing is cut: the
+        part is removed then. Whether *name* was made."""
+        with self._guard:
+            if self._cut():
+                _unlink(part)
+                return False
+            self.paths.append(name)
+            os.replace(part, name)
+            return True
+
+    def remove(self) -> None:
+        """Every file of its copies, made or in part, gone: the firing did
+        not happen, or was cut."""
+        with self._guard:
+            for path in self.paths:
+                _unlink(path)
+
+
+def _unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 @dataclasses.dataclass(eq=False)
 class Firing:
     """One firing of a run, as the run's record says it: its instance path
@@ -147,6 +207,10 @@ class Firing:
     #: What it had taken when the stop at once cut it, ``{queueId, count}``
     #: as the trace's ``leftovers`` name a queue: its, not a queue's.
     taken: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    #: The files it copies into a parent's folder (the runner's
+    #: `_atomic_firing.copied`, the same object): removed by the look that
+    #: cuts it (`cut_at_once`). None for a firing that copies none.
+    copies: Copies | None = None
 
     def settle(self, outcome: str, error: BaseException | None = None) -> str:
         """How the firing ended, decided once: the first to say it (the
@@ -339,6 +403,10 @@ class StopRequest:
         for token, firing in self.firings.copy().items():
             if firing._end.setdefault("end", cut) is cut:
                 firing.note_taken()
+                if firing.copies is not None:
+                    # Its copies into a parent's folder: none is queued, and
+                    # the process may end before its own end removes them.
+                    firing.copies.remove()
                 left.append(firing)
             else:
                 closing.append((token, firing))
@@ -462,6 +530,10 @@ class RunControl:
         #: (when given True: the run's thread has not taken them), ends its
         #: live files, and returns the last step a resume can start at, as
         #: the files on disk say it (`_journal_runtime.resumable_step`).
+        #: When the stop at once's writer began its writes (`time.monotonic`),
+        #: its wait for the firings closing at the look done: RECORD_WRITE_S
+        #: counts from there (`_join_the_write`). None before.
+        self.writing_from: float | None = None
         self.write_stopped: Callable[[bool], int] | None = None
         #: Set by run(): gives up on the record's and trace's writes past
         #: ``RECORD_WRITE_S`` (nothing half written left), and returns the
@@ -886,11 +958,11 @@ def hard_stop(control: RunControl) -> None:
     # nor holds the stop past its bound.
     written: list[int] = []
     writer = _start_writing(control, claimed, written)
-    deadline = time.monotonic() + RECORD_WRITE_S
+    started = time.monotonic()
     if control.owns_process:
         end_the_processes()
     if writer is not None:
-        writer.join(max(0.0, deadline - time.monotonic()))
+        _join_the_write(writer, control, started)
         alive = writer.is_alive()
         if written:
             control.steps = written[0]
@@ -916,6 +988,22 @@ def hard_stop(control: RunControl) -> None:
             control.clean_live()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _join_the_write(writer: threading.Thread, control: RunControl, started: float) -> None:
+    """Wait for the stop at once's *writer*, started at *started*:
+    RECORD_WRITE_S of its writes' own time, counted from the end of its wait
+    for the firings that were closing at the look (`control.writing_from`;
+    CLOSING_WAIT_S at most, the write's bound only once it is over), never
+    the time that wait or the end of the processes took."""
+    while writer.is_alive():
+        began = control.writing_from
+        if began is None:
+            began = started + CLOSING_WAIT_S  # the longest its wait can be
+        left = began + RECORD_WRITE_S - time.monotonic()
+        if left <= 0:
+            return
+        writer.join(min(left, POLL_S))
 
 
 def _start_writing(

@@ -326,6 +326,22 @@ between a firing's entry and its step):
 Each trace step carries `journalSeq`, the journal's length when it was
 recorded, and `replayed: true` when the firing was replayed.
 
+The last step the trace and the journal on disk hold whole (the record's
+`resumableAtStep`) covers every firing the journal holds whole. A step is
+taken at the end of a top-level firing, and a composite (a nested workflow,
+an `if_`, a `loop`) is one step at the end of its own firing, none for the
+firings inside it: a stop at once that cuts a firing inside a composite
+leaves the firings that ended in it in the journal, whole, and in no step.
+They have happened, at any depth, and a resume at that step replays them,
+so only the cut firing runs again; the record names them in
+`error.firingsEndedPastTheStep` (each `instance`, `entityInstanceName`,
+`entityInstancePath`, `fire`, `outcome: "ended"`, `journalSeq`). Where no
+step is whole and the journal holds a firing (a stop inside the run's first
+composite, or a trace given up), that step is 0: `resumeBy` is `step`, and
+the line says "resume it past the firings its journal holds". A run that
+finished has nothing past its last step: its steps and `--at-step` are as
+they were.
+
 ### When the run goes another way
 
 A replayed firing checks that the tokens it takes are the ones the original
