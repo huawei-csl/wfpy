@@ -710,11 +710,13 @@ def _document(
         flags = node.get("metadata")
         if isinstance(flags, dict) and flags.get("nameWithheld"):
             meta["nameWithheld"] = flags["nameWithheld"]
-            meta["diagnostics"] = [
-                d
-                for d in flags.get("diagnostics") or []
-                if isinstance(d, dict) and d.get("code") == "name_withheld"
-            ]
+        said = [
+            d
+            for d in (flags.get("diagnostics") or [] if isinstance(flags, dict) else [])
+            if isinstance(d, dict) and d.get("code") in ("name_withheld", "block_not_read")
+        ]
+        if said:
+            meta["diagnostics"] = [*(meta.get("diagnostics") or []), *said]
         if isinstance(flags, dict) and flags.get("isErrored"):
             meta["isErrored"] = True
             meta["errorMessage"] = f"SyntaxError: {flags.get('errorMessage', '')}"
@@ -754,6 +756,19 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
     for error in payload.get("errors") or []:
         location = error.get("location") if isinstance(error, dict) else None
         if not isinstance(location, dict):
+            continue
+        if error.get("code") == "block_not_read":
+            # A warning of the reading, not a fault: said as the sidecar says it.
+            errors.append(
+                {
+                    "message": str(error.get("message", "")),
+                    "file": str(location.get("file", "")),
+                    "line": location.get("line"),
+                    "column": location.get("column"),
+                    "severity": "warning",
+                    "code": "block_not_read",
+                }
+            )
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
         if place in seen:

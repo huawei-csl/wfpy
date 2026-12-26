@@ -1111,6 +1111,18 @@ and Claude Code a turn as well.
   `if`, a loop's body, a `try` or a `match`) withholds its name and says why on the node
   (`nameWithheld`, code `name_withheld`), and draws no edge through that
   name.
+- A block of a workflow's body the static readings do not read (the body of
+  a `for`, a `while`, an `if`, a `try`, a `match`, a `with` on one line, a
+  `def` or a `class` written in the body) says so where it writes anything
+  of the graph (a `connect()`, an `if_()`, a `loop()`, a node made): the
+  sidecar's graph has a warning in its `errors` (code `block_not_read`, at
+  the block's line: "The connections written in the `for` at line 20 are
+  not read without running the file: this drawing may lack them."), which
+  does not make it `partial`, and each node the block uses carries the same
+  code; the document of a file that does not import (`wfpy plan --format
+  graph --best-effort`) says both. Nothing is drawn for such a block, and a
+  block that writes nothing of the graph says nothing. Before, a connection
+  written inside a `for` was missing from the drawing without a word.
 - `wfpy plan --format graph`, `--hierarchy` and the drawing of a file that
   does not import list a workflow's nodes as the sidecar's graph does: its
   own inputs, then its outputs, each by name, then its nodes and its `if_`

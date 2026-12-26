@@ -186,12 +186,38 @@ one bound first in the body's text; with none, the name the runtime made it
 with (`up`, `up_1`, ... by class; a name the body writes wins, and such a node
 is numbered on). A global or a nonlocal is no name of the body's. A name bound
 or deleted inside an `if`, a loop's body, a `try` or a `match` is one this
-reading does not follow (a name only read there is not): a node whose name depends on one has its name withheld (it is
-called by the name it was made with, and its `metadata.nameWithheld` and a
-diagnostic of code `name_withheld` say which name and where), and an edge
-written through such a name ends on that name, on no node. A node made in the
-`connect()` itself (`connect(Src().Out, p.In)`) or in a `for`'s list (`for x
-in [Up()]:`, whose body is not read) is a node of the graph.
+reading does not follow (a name only read there is not): a node whose name
+depends on one has its name withheld (it is called by the name it was made
+with, and its `metadata.nameWithheld` and a diagnostic of code `name_withheld`
+say which name and where), and an edge written through such a name ends on
+that name, on no node. A node made in the `connect()` itself
+(`connect(Src().Out, p.In)`) or in a `for`'s list (`for x in [Up()]:`, whose
+body is not read) is a node of the graph.
+
+The body is read without running it, so some of its blocks are not read: the
+body of a `for` (its list and its target are), a `while`, an `if`, a `try`, a
+`match`, a `with` written on one line, and a `def` or a `class` written in the
+body. A `with` of an `if_` or a `loop` is read, and so is a helper function of
+the same file a statement calls (its own blocks the same way). Where a block
+that is not read writes anything of the graph (a `connect()`, an `if_()`, a
+`loop()`, or a call that makes a node: of a class or a function with wfpy's
+`@task`, `@agent`, `@tool`, `@viewer`, `@streamblocks` or `@workflow`, of a
+class derived from one, of a function of the project that writes the graph
+itself, or of a name a module outside the project and the standard library
+binds), the graph says so: one warning in its `errors` (`"severity":
+"warning"`, code `block_not_read`, at the block's line: "The connections
+written in the `for` at line 20 are not read without running the file: this
+drawing may lack them."), which does not make the graph `partial`, and the
+same code in `metadata.diagnostics` of each node the block uses by a name
+that holds it there. Nothing is drawn for such a block: no node, no edge. A
+block that writes nothing of the graph says nothing. The runtime's graph,
+which runs the body, has none of these. The document of a file that does not
+import (`wfpy plan --format graph --best-effort`) says the same, in its
+`errors` and in the nodes' `meta.diagnostics`.
+
+The codes of a graph's warnings: `port_without_direction`, `second_producer`,
+`duplicate_connection`, `name_withheld`, `block_not_read`. The code of its
+errors: `syntax_error`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
