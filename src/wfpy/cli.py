@@ -677,9 +677,7 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
     # by the run where it wrote the record, so that the line and the record
     # agree, and a reader of the files alone can do as the line says
     # (`_journal_runtime.resume_by`).
-    resume_by = exc.resume_by or _journal_runtime.resume_by(
-        run_dir, exc.steps, exc.resumed_from_checkpoint
-    )
+    resume_by = exc.resume_by or _journal_runtime.resume_by(run_dir, exc.resumed_from_checkpoint)
     if resume_by == "checkpoint":
         command.append(_option_word("--resume-from", run_dir.resolve()))
         return f"wfpy: run {run_dir.name} stopped; resume it: {shlex.join(command)}"
@@ -688,30 +686,24 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
         if exc.at_once
         else f"wfpy: run {run_dir.name} stopped, without a checkpoint a resume takes"
     )
+    if resume_by == "journal":
+        # Continued from its journal, every firing that ended kept as done
+        # (`runner._continue_from_journal`); `--at-step` runs it again
+        # from a step instead, which the record's `resumableAtStep` names.
+        command.append(_option_word("--resume-from", run_dir.resolve()))
+        return (
+            f"{stopped}; resume it from its journal, every firing that ended kept: "
+            f"{shlex.join(command)}"
+        )
     if resume_by == "resumedFromCheckpoint" and exc.resumed_from_checkpoint:
-        # A run resumed from a checkpoint has no inputs to start again from,
-        # so no step to resume at: the checkpoint it started from (the
+        # A run resumed from a checkpoint whose journal is not there to
+        # read (no queue trace): the checkpoint it started from (the
         # record's `resumedFromCheckpoint`) is still there.
         command.append(_option_word("--resume-from", exc.resumed_from_checkpoint))
         return (
-            f"{stopped}; it was resumed from a checkpoint and cannot be resumed at a step; "
+            f"{stopped}; it was resumed from a checkpoint and kept no journal; "
             f"resume from that checkpoint again: {shlex.join(command)}"
         )
-    if resume_by in _journal_runtime.AT_A_STEP:
-        command.append(_option_word("--resume-from", run_dir.resolve()))
-        command.append(_option_word("--at-step", exc.steps if resume_by == "step" else 0))
-        if resume_by == "step" and exc.steps:
-            return f"{stopped}; resume it at its last step: {shlex.join(command)}"
-        if resume_by == "step":
-            # No step whole, and firings its journal holds whole: step 0
-            # replays them (`_journal_runtime.entries_at_step`).
-            return (
-                f"{stopped}; resume it past the firings its journal holds: "
-                f"{shlex.join(command)}"
-            )
-        # No step written (none ended, or its trace was not): the run starts
-        # again from its inputs, which its journal holds.
-        return f"{stopped}; resume it from its start: {shlex.join(command)}"
     return f"{stopped}: {run_dir}"
 
 
@@ -1577,18 +1569,21 @@ def main() -> None:
     run_parser.add_argument(
         "--resume-from",
         default=None,
-        help="Carry on a run that failed or was stopped: its run directory, or "
-        "its run.wf-checkpoint.json. Takes no --input: the run carries on with its "
-        "own, and its record says them. The resumed run's folder goes in --out-dir: "
-        "the line a stopped run prints names the stopped run's.",
+        help="Continue a run that failed or was stopped: its run directory, or "
+        "its run.wf-checkpoint.json. Every firing that ended is kept: from its "
+        "checkpoint, or, where it has none (a stop at once), from its journal. "
+        "Takes no --input: the run carries on with its own, and its record says "
+        "them. The resumed run's folder goes in --out-dir: the line a stopped run "
+        "prints names the stopped run's.",
     )
     run_parser.add_argument(
         "--at-step",
         type=int,
         default=None,
-        help="With --resume-from: carry on from this step of that run's queue trace "
-        "(the step the IDE's stepper shows) instead of from where it stopped. "
-        "The firings up to it are replayed, not run.",
+        help="With --resume-from: run that run again from this step of its queue "
+        "trace (the step the IDE's stepper shows) instead of continuing it. The "
+        "firings its first steps hold are replayed, not run; every other runs, "
+        "with the code as it is now. 0 is the run's start.",
     )
     run_parser.add_argument(
         "--allow-model-download",

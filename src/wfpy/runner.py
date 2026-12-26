@@ -3699,16 +3699,15 @@ def _drop_unstarted_run(run_out_dir: Path, journal: Any, wdir: Path | None = Non
                 folder.rmdir()
 
 
-def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: int) -> Any:
-    """Load the firings *source*'s run had completed by *step* for replay.
-
-    Returns the inputs that run started from: this one starts from them too.
-    """
+def _run_folder_of(source: Path) -> Path:
     run_dir = source.expanduser().resolve()
-    if run_dir.is_file():
-        run_dir = run_dir.parent
-    if step < 0:
-        raise ValueError(f"at_step must be 0 or more, not {step}")
+    return run_dir.parent if run_dir.is_file() else run_dir
+
+
+def _journal_of(
+    plan: FifoPlan, workflow_name: str, run_dir: Path
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """*run_dir*'s journal, checked to be a run of this workflow and graph."""
     header, entries = _journal_runtime.load_journal(run_dir)
     if header.get("workflowName") != workflow_name:
         raise ValueError(
@@ -3720,6 +3719,21 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
                 run_dir, header.get("wfpyVersion"), header.get("graphScheme")
             )
         )
+    if plan.journal is None:
+        raise ValueError("a resume from a run's journal needs the queue trace (queue_trace=True)")
+    return header, entries
+
+
+def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: int) -> Any:
+    """Load the firings *source*'s run had completed by *step* for replay: a
+    run again at that step (`_journal_runtime.entries_at_step`).
+
+    Returns the inputs that run started from: this one starts from them too.
+    """
+    run_dir = _run_folder_of(source)
+    if step < 0:
+        raise ValueError(f"at_step must be 0 or more, not {step}")
+    header, entries = _journal_of(plan, workflow_name, run_dir)
     if "inputs" not in header:
         reason = header.get("inputsNotSaved") or (
             f"it was itself resumed from {header.get('resumedFrom')!r}; resume at a step "
@@ -3728,10 +3742,47 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
             else "its inputs were not recorded"
         )
         raise ValueError(f"{run_dir} cannot be resumed at a step: {reason}")
-    if plan.journal is None:
-        raise ValueError("run(at_step=...) needs the queue trace (queue_trace=True)")
+    assert plan.journal is not None
     plan.journal.load_replay(_journal_runtime.entries_at_step(run_dir, step, entries))
     return _checkpoint_runtime.decode(header["inputs"]) or None
+
+
+def _continued_from_journal(source: Path) -> bool:
+    """Whether ``resume_from=`` *source*, with no step, continues its run
+    from its journal rather than from its checkpoint: a run folder with no
+    checkpoint a resume takes, whose journal can be continued, and whose
+    record, if it has one, is not of a run that finished."""
+    run_dir = source.expanduser().resolve()
+    if not run_dir.is_dir() or _journal_runtime.resume_by(run_dir, None) != "journal":
+        return False
+    try:
+        record = json.loads((run_dir / "run.wf-run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True  # no record whole: killed, or a stop at once gave it up
+    return not isinstance(record, dict) or "error" in record
+
+
+def _continue_from_journal(
+    plan: FifoPlan, workflow_name: str, run_dir: Path
+) -> tuple[Any, tuple[Path, dict[str, Any]] | None]:
+    """Load *run_dir*'s journal to continue its run (`_journal_runtime
+    .continuation`): every firing whose line is whole replayed as done.
+    Returns the inputs this run starts from, the run's own; or, for a run
+    that was itself resumed from a checkpoint, none, and that checkpoint,
+    restored into *plan* first."""
+    header, entries = _journal_of(plan, workflow_name, run_dir)
+    started_from = None
+    if "inputs" in header:
+        inputs = _checkpoint_runtime.decode(header["inputs"]) or None
+    else:
+        checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(
+            header["resumedFromCheckpoint"]
+        )
+        _checkpoint_runtime.restore_checkpoint(plan, workflow_name, checkpoint_path, checkpoint)
+        inputs, started_from = None, (checkpoint_path, checkpoint)
+    assert plan.journal is not None
+    plan.journal.load_replay(_journal_runtime.continuation(run_dir, entries))
+    return inputs, started_from
 
 
 def run(
@@ -3846,14 +3897,16 @@ def run(
         context_summarize: Shared context summarization mode (on/off or bool).
         resume_context_from: Path to prior run.wf-context.json for shared context restore.
         resume_from: A run that failed or was stopped (its directory, or its
-            ``run.wf-checkpoint.json``). The plan is built from the current
-            source, the run's state is restored into it, and the run carries on
-            from where it stopped; takes no *inputs*.
-        at_step: With *resume_from*: carry on from this step of that run's queue
-            trace (the step the IDE's stepper shows), rather than from where
-            it stopped. The run starts again from that run's inputs, and the
-            firings the run had completed by the step are replayed from its
-            journal instead of run.
+            ``run.wf-checkpoint.json``), continued: the plan is built from the
+            current source, and every firing that ended is kept, from the
+            run's checkpoint, or, for a run folder with none (a stop at
+            once), from its journal (`_continue_from_journal`); takes no
+            *inputs*.
+        at_step: With *resume_from*: run that run again from this step of its
+            queue trace (the step the IDE's stepper shows), rather than
+            continue it. The run starts again from that run's inputs; the
+            firings the trace's steps up to it hold are replayed from its
+            journal, and every other runs. 0 is the start.
         context_seed: Optional initial context seed object.
         allow_model_download: Let this run download a generation agent's model
             that is not in its host's cache (``wfpy run
@@ -4108,32 +4161,43 @@ def run(
     if resume_from:
         # A run that cannot be resumed (no checkpoint, no such step, a graph
         # changed) is refused, and the folder made for it removed.
+        continued = at_step is None and _continued_from_journal(Path(resume_from))
+        started_from: tuple[Path, dict[str, Any]] | None = None
         try:
             if at_step is not None:
                 inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
+            elif continued:
+                inputs, started_from = _continue_from_journal(
+                    plan, wf_def.name or "", _run_folder_of(Path(resume_from))
+                )
             else:
                 checkpoint_path, checkpoint = _checkpoint_runtime.load_checkpoint(resume_from)
                 _checkpoint_runtime.restore_checkpoint(
                     plan, wf_def.name or "", checkpoint_path, checkpoint
                 )
+                started_from = (checkpoint_path, checkpoint)
         except (ValueError, OSError) as exc:
             _drop_unstarted_run(run_out_dir, plan.journal, wdir)
             raise _val_runtime.refused(exc)
-        if at_step is not None:
-            resumed_run = Path(resume_from).expanduser().resolve()
-            if resumed_run.is_file():
-                resumed_run = resumed_run.parent
+        resumed_run = _run_folder_of(Path(resume_from))
+        if at_step is not None or continued:
             resumed_from = resumed_run.name
-            resume_extra["resumedAtStep"] = at_step
             # The run's folder, resolved: its journal and trace are what a
-            # resume at a step reads.
+            # resume at a step or a continuation from its journal reads.
             resume_extra["resumedFromRunFolder"] = str(resumed_run)
+        if at_step is not None:
+            resume_extra["resumedAtStep"] = at_step
             logger.info("Resuming run %s at its step %d", resumed_from, at_step)
-        else:
-            resumed_from = str(checkpoint.get("runId") or checkpoint_path.parent.name)
+        if continued:
+            resume_extra["resumedFromJournal"] = str(resumed_run / _journal_runtime.JOURNAL)
+            logger.info("Continuing run %s from its journal", resumed_from)
+        if started_from is not None:
+            checkpoint_path, checkpoint = started_from
+            if not continued:
+                resumed_from = str(checkpoint.get("runId") or checkpoint_path.parent.name)
+                logger.info("Resuming run %s from %s", resumed_from, checkpoint_path)
             resumed_from_checkpoint = str(checkpoint_path)
             resume_extra["resumedFromCheckpoint"] = resumed_from_checkpoint
-            logger.info("Resuming run %s from %s", resumed_from, checkpoint_path)
             # The record says the inputs the run had: the stopped run's (none
             # is given again, and none is seeded).
             record_inputs = _checkpoint_runtime.recorded_inputs(checkpoint_path)
@@ -4143,9 +4207,11 @@ def run(
             workflow_name=wf_def.name or "",
             graph=_checkpoint_runtime.graph_fingerprint(plan),
             # A run resumed from a checkpoint starts mid-way: there are no
-            # inputs to start it again from, so it cannot be resumed at a step.
-            inputs=None if (resume_from and at_step is None) else inputs,
-            resumed_from=resumed_from if at_step is None else None,
+            # inputs to start it again from, so it cannot be resumed at a
+            # step; it names that checkpoint, which its continuation starts
+            # from again (`_continue_from_journal`).
+            inputs=None if resumed_from_checkpoint is not None else inputs,
+            resumed_from=resumed_from if resumed_from_checkpoint is not None else None,
             resumed_from_checkpoint=resumed_from_checkpoint,
         )
 
@@ -4313,14 +4379,12 @@ def run(
         # How it is resumed, the one fact its line reads too, on every
         # record of a run that did not finish; a step only where a resume
         # at a step is taken.
-        control.resume_by = _journal_runtime.resume_by(
-            run_out_dir, control.resumable_at, resumed_from_checkpoint
-        )
-        if control.resume_by in _journal_runtime.AT_A_STEP:
+        control.resume_by = _journal_runtime.resume_by(run_out_dir, resumed_from_checkpoint)
+        if _journal_runtime.said_at_a_step(run_out_dir, control.resume_by):
             error_info["resumableAtStep"] = control.resumable_at
             # The firings that ended past that step, whole in the journal (in
-            # a composite whose own firing has no step): a resume there
-            # replays them, and the IDE shows them as having run.
+            # a composite whose own firing has no step): the continuation
+            # keeps them, a run again at that step fires them again.
             past = _journal_runtime.past_the_step_said(run_out_dir, control.resumable_at)
             if past:
                 error_info["firingsEndedPastTheStep"] = past
@@ -4355,7 +4419,7 @@ def run(
 
     control = _stop_runtime.RunControl(stop, run_out_dir, plan.options.get("_wf_generations"))
 
-    def _write_stopped_at_once(record: bool) -> int:
+    def _write_stopped_at_once(record: bool, deadline: float) -> int:
         """A stop at once (`_stop_runtime.hard_stop`), on the watcher's
         thread: the record and the trace as they stand, unless the run's
         thread has written its own; the live files gone. The last step a
@@ -4363,6 +4427,7 @@ def run(
         `resumableAtStep`), never the scheduler's count, which a firing that
         ends meanwhile raises past the trace written.
 
+        Its waits end by *deadline*, the stop's (`RunControl.stop_deadline`).
         When the run's thread holds the record and has not written it (past
         RECORD_WAIT_S: in its trace's, checkpoint's or record's write), its
         writes are given up (`_run_artifacts.cut_writes`, sparing this
@@ -4372,29 +4437,32 @@ def run(
         unless the run's record stood whole already, whose line stands."""
         runs_writing = not record and not control.record_written
         took_over = False
-        try:
-            if runs_writing:
-                _art_runtime.cut_writes(run_out_dir, spare=threading.get_ident())
-                took_over = not ledger.appended and not (run_out_dir / "run.wf-run.json").is_file()
-            if record or took_over:
-                # The firings that had ended at the look, whole in the files;
-                # RECORD_WRITE_S counts the writes from the end of this wait.
-                stop.wait_for_closing(_stop_runtime.CLOSING_WAIT_S)
-                control.writing_from = time.monotonic()
-                _record_failure(KeyboardInterrupt(), checkpoint=False)
-            else:
-                control.writing_from = time.monotonic()
-        finally:
-            control.record_written = True
-            _end_event_stream("stopped")
-            _cleanup_live_files()
+        # Its encodings end once its writes are given up (past the deadline):
+        # they would only take the interpreter's lock from the stop's end.
+        with _art_runtime.given_up_when(lambda: _art_runtime.given_up_for(run_out_dir)):
+            try:
+                if runs_writing:
+                    _art_runtime.cut_writes(run_out_dir, spare=threading.get_ident())
+                    record_file = run_out_dir / "run.wf-run.json"
+                    took_over = not ledger.appended and not record_file.is_file()
+                if record or took_over:
+                    # The firings that had ended at the look, whole in the files;
+                    # the writes have what is left of the stop's waits.
+                    stop.wait_for_closing(
+                        min(_stop_runtime.CLOSING_WAIT_S, max(0.0, deadline - time.monotonic()))
+                    )
+                    _record_failure(KeyboardInterrupt(), checkpoint=False)
+            finally:
+                control.record_written = True
+                _end_event_stream("stopped")
+                _cleanup_live_files()
         if (record or took_over) and control.resumable_at is not None:
             return control.resumable_at
         if runs_writing:
             # The run's record stood whole: its line, if not yet appended.
             return _cut_stopped_writes()
         step = _journal_runtime.resumable_step(run_out_dir)
-        control.resume_by = _journal_runtime.resume_by(run_out_dir, step, resumed_from_checkpoint)
+        control.resume_by = _journal_runtime.resume_by(run_out_dir, resumed_from_checkpoint)
         return step
 
     def _restore_run_out_dir() -> None:
@@ -4414,14 +4482,14 @@ def run(
             _cleanup_live_files()
 
     def _cut_stopped_writes() -> int:
-        """Past RECORD_WRITE_S of a stop at once's writer: the writes into
+        """Past the deadline of a stop at once's writer: the writes into
         the run's folder given up, every writer's, and the step a resume can
         start at. The ledger's line appended here unless a writer did: the
         run happened, its folder holds a record or says it has none
         (``recordWritten``), and how it is resumed, as the line printed."""
         _art_runtime.cut_writes(run_out_dir)
         step = _journal_runtime.resumable_step(run_out_dir)
-        control.resume_by = _journal_runtime.resume_by(run_out_dir, step, resumed_from_checkpoint)
+        control.resume_by = _journal_runtime.resume_by(run_out_dir, resumed_from_checkpoint)
         if ledger.once("cut"):
             _append_stopped_ledger_line(step, control.resume_by)
         return step
@@ -4448,8 +4516,12 @@ def run(
         error["stoppedAtOnce"] = True
         # How it is resumed, as the line printed says it.
         error.pop("resumableAtStep", None)
-        if resume_by in _journal_runtime.AT_A_STEP:
+        error.pop("firingsEndedPastTheStep", None)
+        if _journal_runtime.said_at_a_step(run_out_dir, resume_by):
             error["resumableAtStep"] = step
+            past = _journal_runtime.past_the_step_said(run_out_dir, step)
+            if past:
+                error["firingsEndedPastTheStep"] = past
         error["resumeBy"] = resume_by
         entry["error"] = error
         entry["recordWritten"] = False

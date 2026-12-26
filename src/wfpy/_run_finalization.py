@@ -307,7 +307,14 @@ def ledger_entry(
     resumed_from: str | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The run's line of the ledger (``run-log.jsonl``)."""
+    """The run's line of the ledger (``run-log.jsonl``): the run's entry in
+    the list of runs, which says which run it was, where its folder is, when
+    it ran and how it ended (an IDE's history reads its id, workflow, source,
+    times and error). The values it gave are its record's (``outputs`` of
+    ``run.wf-run.json``): the line says how many tokens each output port
+    gave (``outputTokens``), the same for a run that finished and one that
+    did not, so that no size of output costs a stop at once, which appends
+    it within its bound, its line."""
     log_entry = {
         "runId": rid,
         "workflowName": wf_def.name,
@@ -317,7 +324,7 @@ def ledger_entry(
         "finishedAt": finished_at.isoformat(),
         "outDir": str(run_out_dir),
         "inputs": {k: _serialize_value(v) for k, v in (inputs or {}).items()},
-        "outputs": {k: _serialize_value(v) for k, v in outputs.items()},
+        "outputTokens": {k: _token_count(v) for k, v in outputs.items()},
         "hasExternal": has_external,
     }
     if error is not None:
@@ -326,6 +333,11 @@ def ledger_entry(
         log_entry["resumedFrom"] = resumed_from
     log_entry.update(extra or {})
     return log_entry
+
+
+def _token_count(value: Any) -> int:
+    """How many tokens an output port gave: its list's length."""
+    return len(value) if isinstance(value, list) else 1
 
 
 def append_ledger_line(base_out_dir: Path, log_entry: dict[str, Any]) -> None:
@@ -373,7 +385,16 @@ def _write_queue_trace(
     if plan.queue_trace and plan.queue_trace.steps:
         trace_json = plan.queue_trace.build(finished_at.isoformat(), plan)
         qt_path = run_out_dir / "run.wf-queues.json"
-        _write_text_atomic(qt_path, _runtime_json_dumps(trace_json))
+        steps = list(trace_json.get("steps") or [])
+        from wfpy._journal_runtime import note_trace
+
+        # What a resume reads of its steps kept beside the file it placed, so
+        # that a stop at once reads them without parsing the trace's values.
+        _write_text_atomic(
+            qt_path,
+            _runtime_json_dumps(trace_json),
+            on_replaced=lambda st: note_trace(qt_path, st, steps),
+        )
         if verbose:
             logger.info("Queue trace: %d steps → %s", len(plan.queue_trace.steps), qt_path)
 

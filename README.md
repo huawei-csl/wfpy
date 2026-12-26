@@ -49,7 +49,11 @@ workflow file and every option that is a path are absolute, and every option
 with a value is one word, `--flag=value`), that command resumes the same
 run: its folder goes beside the stopped run's (`--out-dir`), the other
 options the run was given go with it, and the resumed run's record says the
-inputs the run had (`--resume-from` takes none).
+inputs the run had (`--resume-from` takes none). It keeps every firing that
+ended: from the checkpoint, or, after a stop at once, from the run's journal.
+`--at-step=N` beside it runs the run again instead, its first N steps
+replayed and every other firing run with the code as it is now
+(`--at-step=0` is its start).
 
 `wfpy run flow.py -i Name=value` gives a workflow input its value, read by
 the type the workflow declares for the input (`@workflow(inputs=...)`, or its

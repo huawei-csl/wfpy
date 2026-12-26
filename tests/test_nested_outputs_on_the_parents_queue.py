@@ -771,3 +771,58 @@ def test_a_feed_that_fails_names_its_nested_workflow(
     checkpoint = json.loads((tmp_path / "r" / "run.wf-checkpoint.json").read_text())
     (queue,) = [q for q in checkpoint["plan"]["queues"] if q["id"] == "n.Out-->f.In"]
     assert len(queue["tokens"]) == 3  # the one the feed took given back
+
+
+@pytest.mark.parametrize("held", ["open", "replace"])
+def test_the_looks_removal_never_waits_behind_a_copys_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    """A copy's `open` of its part and `os.replace` of it to its name ran
+    under the guard the stop at once's look takes to remove the firing's
+    copies: on a disk that hangs, the look waited behind them, and the
+    stop's writes were lost. Only the check of the cut and the note of a
+    path are under it now: the look removes at once, and the copy, once its
+    call returns, finds the cut and removes what it made."""
+    import os
+    import time
+
+    from wfpy import _stop_runtime as stop_runtime
+
+    firing = stop_runtime.Firing(("k", "w"), 0, None)
+    copies = stop_runtime.Copies(firing)
+    part, name = str(tmp_path / ".f.part"), str(tmp_path / "f.txt")
+    entered, release = threading.Event(), threading.Event()
+    if held == "open":
+        real_open = open
+
+        def hanging_open(path: str, mode: str) -> object:
+            entered.set()
+            release.wait(10)
+            return real_open(path, mode)
+
+        monkeypatch.setattr(stop_runtime, "open", hanging_open, raising=False)
+        work = lambda: copies.open(part)  # noqa: E731
+    else:
+        Path(part).write_bytes(b"whole")
+        real_replace = os.replace
+
+        def hanging_replace(src: str, dst: str) -> None:
+            entered.set()
+            release.wait(10)
+            real_replace(src, dst)
+
+        monkeypatch.setattr(stop_runtime.os, "replace", hanging_replace)
+        work = lambda: copies.place(part, name)  # noqa: E731
+    got: list[object] = []
+    copier = threading.Thread(target=lambda: got.append(work()), daemon=True)
+    copier.start()
+    assert entered.wait(10)
+    started = time.monotonic()
+    # The look: the firing cut, its copies removed.
+    firing._end.setdefault("end", (stop_runtime.STOPPED, None, None, True))
+    copies.remove()
+    assert time.monotonic() - started < 0.5
+    release.set()
+    copier.join(10)
+    assert got == [None if held == "open" else False], got
+    assert sorted(p.name for p in tmp_path.iterdir()) == [], list(tmp_path.iterdir())

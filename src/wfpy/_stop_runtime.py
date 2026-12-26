@@ -25,8 +25,9 @@ watcher says, in one line, which firings the run waits for.
 
 The second request stops it at once (``hard_stop``): the run's generations
 are cancelled, and the record and the trace are written as they stand (no
-checkpoint: the plan is not between two firings), waited for
-``RECORD_WRITE_S`` at most, side by side with what follows. Under ``wfpy
+checkpoint: the plan is not between two firings), side by side with what
+follows; every wait of the stop ends within ``STOP_WAITS_S`` of the second
+request, and the main thread's own bound is ``END_S`` past it. Under ``wfpy
 run``, where the process is the run (``the_process_is_the_run``), the model
 hosts are killed through their own path (which removes a download's partial
 files) and, side by side with them, every other process wfpy started that is
@@ -62,21 +63,36 @@ from wfpy._stdio_runtime import say
 #: The longest the main thread sleeps between two looks at the run: the
 #: time a request takes to be seen when the signal woke another thread.
 POLL_S = 0.05
-#: How long the main thread gives a stop at once before it returns anyway.
-HARD_STOP_S = 1.8
+#: One deadline the waits of a stop at once share, from the second request
+#: (`RunControl.stop_deadline`): its wait for a record the run's thread is
+#: writing, its wait for the firings closing at its look, its writes, and
+#: the end of the processes, each cut at it. What it then does without a
+#: wait (the writes given up, the ledger's line, the live files, its line)
+#: has ``END_S``: the main thread returns ``STOP_WAITS_S + END_S`` after the
+#: second request (`waited`), and the process ends.
+STOP_WAITS_S = 1.5
+#: What a stop at once has past ``STOP_WAITS_S`` for what follows its waits.
+END_S = 0.5
+#: How much longer the main thread waits for what follows the waits once it
+#: has begun (`RunControl.ending`): no wait, but work a run's threads can
+#: slow, when they keep the interpreter's lock busy (a firing making large
+#: values), past ``END_S``; the ledger's line and the live files are what
+#: it does first.
+LATE_S = 1.0
+
+#: The interpreter's switch interval during a stop at once under ``wfpy
+#: run``, whose process ends after it (`hard_stop`).
+STOP_SWITCH_S = 0.0005
 #: How long the processes wfpy started have between the SIGTERM and the
-#: SIGKILL of a stop at once.
+#: SIGKILL of a stop at once, within its deadline.
 TERM_WAIT_S = 0.5
-#: How long a stop at once waits for a record the run's own thread is
-#: writing already.
-RECORD_WAIT_S = 0.8
-#: How long a stop at once waits for the record and the trace it writes
-#: itself, beside the end of the processes, before it goes on without them.
-RECORD_WRITE_S = 1.0
-#: How long the record writer of a stop at once waits, within
-#: RECORD_WRITE_S, for the firings that had ended at its look to have
-#: written their end (`StopRequest.wait_for_closing`): a journal line and
-#: the queueing of their outputs.
+#: How long a stop at once waits, within its deadline, for a record the
+#: run's own thread is writing already.
+RECORD_WAIT_S = 0.5
+#: How long the record writer of a stop at once waits, within its
+#: deadline, for the firings that had ended at its look to have written
+#: their end (`StopRequest.wait_for_closing`): a journal line and the
+#: queueing of their outputs. Its writes have the rest.
 CLOSING_WAIT_S = 0.5
 
 #: Set by ``wfpy run`` around its ``run()`` (``the_process_is_the_run``):
@@ -131,49 +147,74 @@ class Copies:
     A firing the stop at once cuts writes nothing at its end, and under
     ``wfpy run`` its process ends before that end: the look that cuts it
     removes its copies (`remove`, from `cut_at_once`), and from then on the
-    firing makes no name. A part is created (`open`) and renamed (`place`)
-    under the guard, each after a check of the cut, and written through the
-    file `open` returned, never by its name: a copy still being written once
-    its part is removed writes into a file no folder holds, so the process
-    may end at any point after the look and leave none of them."""
+    firing makes no name. Under the guard are only the check of the cut and
+    the note of a path, never a call into the file system, so that the
+    stop's look never waits behind a disk that hangs: a part is noted, then
+    created (`open`), a name noted, then renamed to (`place`), and the cut
+    checked again after each, the file removed by the firing itself where
+    the look came in between. A part is written through the file `open`
+    returned, never by its name: a copy still being written once its part
+    is removed writes into a file no folder holds. What the process can
+    leave, ended between a rename and the check after it, is a name made
+    after the look, with the firing's thread between two instructions."""
 
     def __init__(self, firing: Firing | None = None) -> None:
         self._firing = firing
-        # Taken by the firing's thread and the stop at once's: re-entrant,
-        # so that a firing on the main thread (`execute_plan` without
-        # `run()`, which has no stop at once) cannot be left holding it.
+        # Taken by the firing's thread and the stop at once's, around no
+        # call that can block: re-entrant, so that a firing on the main
+        # thread (`execute_plan` without `run()`, which has no stop at
+        # once) cannot be left holding it.
         self._guard = threading.RLock()
         self.paths: list[str] = []
 
     def _cut(self) -> bool:
         return self._firing is not None and self._firing.cut
 
-    def open(self, part: str) -> Any:
-        """The part's file, opened for writing, or None when the firing is
-        cut: nothing is made."""
+    def _noted(self, path: str) -> bool:
+        """*path* noted for `remove`, unless the firing is cut."""
         with self._guard:
             if self._cut():
-                return None
-            self.paths.append(part)
-            return open(part, "wb")  # noqa: SIM115 - closed by the caller
+                return False
+            self.paths.append(path)
+            return True
+
+    def open(self, part: str) -> Any:
+        """The part's file, opened for writing, or None when the firing is
+        cut: nothing is left."""
+        if not self._noted(part):
+            return None
+        out = open(part, "wb")  # noqa: SIM115 - closed by the caller
+        if self._cut():  # the look came while it was made
+            out.close()
+            _unlink(part)
+            return None
+        return out
 
     def place(self, part: str, name: str) -> bool:
         """Rename the whole *part* to *name*, unless the firing is cut: the
-        part is removed then. Whether *name* was made."""
-        with self._guard:
-            if self._cut():
-                _unlink(part)
-                return False
-            self.paths.append(name)
+        part is removed then, and a name the rename made after the look.
+        Whether *name* was made."""
+        if not self._noted(name):
+            _unlink(part)
+            return False
+        try:
             os.replace(part, name)
-            return True
+        except OSError:
+            if self._cut():  # the look removed the part first
+                return False
+            raise
+        if self._cut():  # the look came while it was renamed
+            _unlink(name)
+            return False
+        return True
 
     def remove(self) -> None:
         """Every file of its copies, made or in part, gone: the firing did
         not happen, or was cut."""
         with self._guard:
-            for path in self.paths:
-                _unlink(path)
+            paths = list(self.paths)
+        for path in paths:
+            _unlink(path)
 
 
 def _unlink(path: str) -> None:
@@ -506,6 +547,8 @@ class RunControl:
         self.hard_started = False
         self.hard_done = False
         self.hard_since: float | None = None
+        #: The stop at once is past its waits, doing what follows them.
+        self.ending = False
         self.steps = 0
         #: The firings a stop at once left running, by their paths.
         self.left_running: list[str] = []
@@ -530,13 +573,9 @@ class RunControl:
         #: (when given True: the run's thread has not taken them), ends its
         #: live files, and returns the last step a resume can start at, as
         #: the files on disk say it (`_journal_runtime.resumable_step`).
-        #: When the stop at once's writer began its writes (`time.monotonic`),
-        #: its wait for the firings closing at the look done: RECORD_WRITE_S
-        #: counts from there (`_join_the_write`). None before.
-        self.writing_from: float | None = None
-        self.write_stopped: Callable[[bool], int] | None = None
+        self.write_stopped: Callable[[bool, float], int] | None = None
         #: Set by run(): gives up on the record's and trace's writes past
-        #: ``RECORD_WRITE_S`` (nothing half written left), and returns the
+        #: the stop's deadline (nothing half written left), and returns the
         #: step a resume can start at, as the files left on disk say it
         #: (`_journal_runtime.resumable_step`): 0, the run's start (its
         #: journal holds its inputs), when the trace is not on disk.
@@ -554,6 +593,15 @@ class RunControl:
         #: Set by run(): undoes what the run's setup did (its live files,
         #: ``WF_RUN_OUT_DIR``) when an interrupt came before it began.
         self.not_started: Callable[[], None] | None = None
+
+    def stop_deadline(self) -> float:
+        """When every wait of a stop at once has ended: ``STOP_WAITS_S``
+        from the second request, as the main thread first saw it, or as
+        the stop does, whichever looks first (``hard_since``): the main
+        thread returns ``END_S`` after it."""
+        if self.hard_since is None:
+            self.hard_since = time.monotonic()
+        return self.hard_since + STOP_WAITS_S
 
     def claim_record(self, *, by_run: bool) -> bool:
         """Whether the caller writes the run's record: one side only does."""
@@ -780,9 +828,10 @@ def _run_body(body: Callable[[], Any], control: RunControl, context: contextvars
 
 def waited(control: RunControl) -> bool:
     """The main thread's wait, until the run's thread and the watcher have
-    ended, or a stop at once is done (or past ``HARD_STOP_S``): whether it
-    has. Reads plain attributes, sleeps on its own waker, takes no other
-    lock."""
+    ended, or a stop at once is done (or past ``STOP_WAITS_S + END_S``,
+    whose waits end by ``STOP_WAITS_S``; ``LATE_S`` more where it is doing
+    what follows them): whether it has. Reads plain attributes, sleeps on
+    its own waker, takes no other lock."""
     while True:
         if control.hard_started or control.stop.level >= 2:
             # Bounded from the first look, whether or not the watcher has
@@ -791,7 +840,8 @@ def waited(control: RunControl) -> bool:
                 control.hard_since = time.monotonic()
             if control.hard_started and control.hard_done:
                 return True
-            if time.monotonic() - control.hard_since > HARD_STOP_S:
+            past = time.monotonic() - control.hard_since - STOP_WAITS_S - END_S
+            if past > 0 and not (control.ending and past < LATE_S):
                 return True
             if not control.hard_started and control.done and control.watcher_done:
                 return True
@@ -932,37 +982,65 @@ def _say_waiting(firings: list[Firing]) -> None:
 
 def hard_stop(control: RunControl) -> None:
     """The second Ctrl-C: cancel the run's generations, write the record and
-    the trace as they stand (on a thread of their own, ``RECORD_WRITE_S`` at
-    most); under ``wfpy run`` (``control.owns_process``), side by side with
-    that write, end the model hosts and wfpy's other descendants. Every
-    step bounded; a step that fails does not stop the next."""
+    the trace as they stand, on a thread of their own; under ``wfpy run``
+    (``control.owns_process``), side by side with that write, end the model
+    hosts and wfpy's other descendants. Every wait ends by one deadline
+    (`RunControl.stop_deadline`), and what follows has ``END_S`` before the
+    main thread returns: the writes given up past it, the ledger's line,
+    the live files gone, and the line that says so. A step that fails does
+    not stop the next."""
+    deadline = control.stop_deadline()
+    if control.owns_process:
+        # The process ends after this stop: a short switch interval, so that
+        # the stop's many short waits (a file opened, written, removed) are
+        # not each made as long as the default interval (5 ms) by the run's
+        # threads still busy (a large token written or made).
+        sys.setswitchinterval(STOP_SWITCH_S)
     left = control.stop.cut_at_once()
     control.left_running = [f"{f.instance} ({describe(f.actor)})" for f in left]
     control.left = left
     if control.stop.in_flight is None:  # both requests seen at one look
         control.stop.in_flight = list(left)
     claimed = control.claim_record(by_run=False)
-    if not claimed:
-        # The run's thread is writing it: give it a moment.
-        deadline = time.monotonic() + RECORD_WAIT_S
-        while not control.record_written and time.monotonic() < deadline:
-            time.sleep(0.01)
     if control.generations is not None:
         try:
             control.generations.interrupt()
         except Exception:  # noqa: BLE001
             pass
     # The record and the trace are written on a thread of their own, side by
-    # side with the end of the processes, and waited for RECORD_WRITE_S at
-    # most: a disk that does not keep up neither keeps the processes running
-    # nor holds the stop past its bound.
+    # side with the end of the processes, and waited for until the deadline:
+    # a disk that does not keep up neither keeps the processes running nor
+    # holds the stop past its bound.
     written: list[int] = []
-    writer = _start_writing(control, claimed, written)
-    started = time.monotonic()
+    writer = _start_writing(control, claimed, written, deadline)
+    ender = None
     if control.owns_process:
-        end_the_processes()
+        # On a thread of its own too: its reads of the process table are
+        # many short waits, each of which a thread of the run that keeps the
+        # interpreter's lock busy (a large token written or made) can make
+        # last up to the interpreter's switch interval, so that the table of
+        # a machine of many processes takes seconds. Past the deadline the
+        # process ends all the same, and what it started ends with it (the
+        # warden, the host's watch).
+        ender = threading.Thread(
+            target=end_the_processes, args=(deadline,), name="wfpy-stop-end", daemon=True
+        )
+        try:
+            ender.start()
+        except RuntimeError:  # "can't start new thread"
+            ender = None
+            end_the_processes(deadline)
+    for waited_for in (writer, ender):
+        while waited_for is not None and waited_for.is_alive() and time.monotonic() < deadline:
+            waited_for.join(min(POLL_S, max(0.0, deadline - time.monotonic())))
+    control.ending = True
+    if control.clean_live is not None:
+        # First: a few removals, which nothing that follows needs.
+        try:
+            control.clean_live()
+        except Exception:  # noqa: BLE001
+            pass
     if writer is not None:
-        _join_the_write(writer, control, started)
         alive = writer.is_alive()
         if written:
             control.steps = written[0]
@@ -976,50 +1054,40 @@ def hard_stop(control: RunControl) -> None:
         if not written and alive:
             _flush_stdout()  # what the run printed comes before, in a log of both
             say(
-                f"wfpy: the run's record and trace were not written within {RECORD_WRITE_S} s "
-                "(RECORD_WRITE_S of a stop at once: a slow disk, or a trace too large to "
+                f"wfpy: the run's record and trace were not written within {STOP_WAITS_S} s "
+                "(STOP_WAITS_S of a stop at once: a slow disk, or a trace too large to "
                 "write in it): what was not written is left out, nothing half written is "
                 "kept, and the run's journal holds every firing that ended",
                 file=sys.stderr,
                 flush=True,
             )
-    if control.clean_live is not None:
-        try:
-            control.clean_live()
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def _join_the_write(writer: threading.Thread, control: RunControl, started: float) -> None:
-    """Wait for the stop at once's *writer*, started at *started*:
-    RECORD_WRITE_S of its writes' own time, counted from the end of its wait
-    for the firings that were closing at the look (`control.writing_from`;
-    CLOSING_WAIT_S at most, the write's bound only once it is over), never
-    the time that wait or the end of the processes took."""
-    while writer.is_alive():
-        began = control.writing_from
-        if began is None:
-            began = started + CLOSING_WAIT_S  # the longest its wait can be
-        left = began + RECORD_WRITE_S - time.monotonic()
-        if left <= 0:
-            return
-        writer.join(min(left, POLL_S))
 
 
 def _start_writing(
-    control: RunControl, claimed: bool, written: list[int]
+    control: RunControl, claimed: bool, written: list[int], deadline: float
 ) -> threading.Thread | None:
-    """``control.write_stopped(claimed)`` on a thread of its own, its count
-    of steps appended to ``written`` when it returns; written here, at once,
-    when no thread can be started. None when there is nothing to write."""
+    """``control.write_stopped(claimed, deadline)`` on a thread of its own,
+    after, where the run's thread holds the record, a wait of
+    ``RECORD_WAIT_S`` at most for it to write it; its count of steps
+    appended to ``written`` when it returns; written here, at once, when no
+    thread can be started. None when there is nothing to write."""
     write = control.write_stopped
     if write is None:
         return None
 
     def _write() -> None:
         try:
-            written.append(write(claimed))
+            if not claimed:
+                # The run's thread is writing it: give it a moment.
+                until = min(time.monotonic() + RECORD_WAIT_S, deadline)
+                while not control.record_written and time.monotonic() < until:
+                    time.sleep(0.01)
+            written.append(write(claimed, deadline))
         except Exception as exc:  # noqa: BLE001 - the processes still end
+            from wfpy._run_artifacts import WritesGivenUp
+
+            if isinstance(exc, WritesGivenUp):
+                return  # past the deadline: `hard_stop` says the writes given up
             _flush_stdout()  # what the run printed comes before, in a log of both
             say(f"wfpy: the run's record was not written: {exc}", file=sys.stderr, flush=True)
 
@@ -1032,12 +1100,13 @@ def _start_writing(
     return writer
 
 
-def end_the_processes() -> None:
+def end_the_processes(deadline: float) -> None:
     """What ``wfpy run`` started, when the process is the run: each model
     host killed through its own path, on a thread of its own (it removes
     a download's partial files, and may wait for the host's end), and side
     by side with them every other descendant of this process, the hosts'
-    own trees left to the hosts' path."""
+    own trees left to the hosts' path; waited for until *deadline* (a
+    process the SIGTERM leaves gets its SIGKILL by then)."""
     hosts: list[Any] = []
     try:
         from wfpy import _model_host_client
@@ -1053,14 +1122,14 @@ def end_the_processes() -> None:
     ]
     for killer in killers:
         killer.start()
-    if end_descendants(spare=spared) is None:
+    term_wait_s = min(TERM_WAIT_S, max(0.0, deadline - time.monotonic() - 0.1))
+    if end_descendants(term_wait_s, spare=spared) is None:
         _flush_stdout()  # what the run printed comes before, in a log of both
         say(
             "wfpy: the processes this run started could not be listed: none of them was ended",
             file=sys.stderr,
             flush=True,
         )
-    deadline = time.monotonic() + HARD_STOP_S
     for killer in killers:
         killer.join(max(0.0, deadline - time.monotonic()))
 
