@@ -14,6 +14,7 @@ import ast
 import json
 import subprocess
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -105,10 +106,12 @@ def _written(tmp_path: Path, good: str = "", bad: str = "", name: str = "wf.py")
 
 
 def _shape(document: dict[str, Any]) -> tuple[Any, Any, Any]:
-    """The nodes with their ports, the edges and the scopes, by their ids."""
+    """The nodes with their ports, the edges and the scopes, by their ids;
+    the nodes, and each scope's, in their order (an `OrderedDict` is equal
+    only to one of the same order): the body's."""
     graph = document["graph"]
-    nodes = {
-        node["id"]: (
+    nodes = OrderedDict(
+        (node["id"], (
             node["kind"],
             node["label"],
             node.get("type"),
@@ -117,9 +120,9 @@ def _shape(document: dict[str, Any]) -> tuple[Any, Any, Any]:
                 (p["id"], p["name"], p["direction"], p["type"], p.get("ext"), p["role"])
                 for p in node["ports"]
             ),
-        )
+        ))
         for node in graph["nodes"]
-    }
+    )
     edges = {
         edge["id"]: (edge["from"], edge["to"], edge["scope"], edge["fromNode"], edge["toNode"])
         for edge in graph["edges"]
@@ -130,7 +133,7 @@ def _shape(document: dict[str, Any]) -> tuple[Any, Any, Any]:
             scope["parent"],
             scope["controlNodeId"],
             scope["children"],
-            sorted(scope["nodes"]),
+            list(scope["nodes"]),
             sorted(scope["edges"]),
         )
         for scope in graph["subgraphs"]
@@ -171,7 +174,7 @@ def test_a_misspelt_name_in_a_class_is_an_error_on_the_nodes_of_that_class(
     # The document of the file as it was before the fault, by every id.
     assert _shape(document)[1:] == _shape(good)[1:]
     nodes, good_nodes = _shape(document)[0], _shape(good)[0]
-    assert set(nodes) == set(good_nodes)
+    assert list(nodes) == list(good_nodes)
     # `Add.B` is not read as a port any more; the connection to it names it.
     assert {port[1] for port in nodes["node:scope:root:add"][4]} == {"A", "B", "Out"}
     assert {name: nodes[name] for name in nodes if not name.endswith(":add")} == {
@@ -880,7 +883,8 @@ def test_the_static_document_of_an_example_is_the_runtime_s(example: Path) -> No
         runtime_nodes, runtime_edges, runtime_scopes = _shape(runtime)
         assert edges == runtime_edges
         assert scopes == runtime_scopes
-        assert set(nodes) == set(runtime_nodes)
+        # In the same order: the body's, inputs and outputs first.
+        assert list(nodes) == list(runtime_nodes)
         for node_id, node in nodes.items():
             if node[2] in conditional:
                 # The ports are the same on both sides of the condition.

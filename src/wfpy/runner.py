@@ -55,6 +55,7 @@ from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
 from wfpy._generation_runtime import prompt_template as generation_template
 from wfpy._generation_runtime import cancelled_by_an_interrupt as generation_cancelled
+from wfpy._node_names import function_of
 import wfpy._step_external_runtime as _ext_runtime
 from wfpy._step_streamblocks_runtime import _step_streamblocks_instance
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
@@ -76,7 +77,6 @@ from wfpy.graph import (
     ControlPortInstance,
     ScopeRecord,
     WorkflowGraph,
-    node_definition,
     warn_wiring_mistakes,
 )
 from wfpy.types import File, PortDescriptor, PortInstance, Resource, infer_resource_kind
@@ -932,27 +932,13 @@ def _build_workflow_graph(
                     pass
                 _active_wf_builder_depth.reset(depth_token)
             if locals_snapshot:
-                # A node bound to two names (`q = p`, a loop's `for x in
-                # (a, h)`) is named by the first the body writes (locals
-                # are in the order of the code), as a control construct is
-                # below and as the static reading draws it.
-                named: set[int] = set()
-                for name, val in locals_snapshot.items():
-                    if not name or name.startswith("_"):
-                        continue
-                    try:
-                        if node_definition(val) is not None and id(val) not in named:
-                            named.add(id(val))
-                            graph.rename_actor_instance(val, name)
-                        # `l = loop(...)`: what the body calls the construct.
-                        record = getattr(val, "_record", None)
-                        if isinstance(record, ControlNodeRecord) and (
-                            record.node_id not in graph.control_local_names
-                        ):
-                            graph.control_local_names[record.node_id] = name
-                            graph.rename_control_node(record.node_id, name)
-                    except Exception:
-                        continue
+                # Each node and control construct named as the body binds it
+                # (`_node_names`: the name its making statement binds it
+                # to, else the first bound of those that hold it), where it
+                # was made in the list.
+                graph.name_from_the_body(
+                    locals_snapshot, function_of(getattr(builder_fn, "__code__", None))
+                )
         elif wf_def.cls is not None:
             # Class-based: look for connections attribute or a build() method
             connections = getattr(wf_def.cls, "connections", None)

@@ -184,6 +184,13 @@ shows with no edges. The workflow's own boundary ports are listed too, as `wf-in
 `wf-output`; leave them out of the count. Counting `"kind"` occurrences in the raw text
 does **not** give a node count; parse `graph.nodes`.
 
+The nodes come after those ports in the order the body makes them, `if_` and `loop`
+included. A node is named by the name the statement that makes it binds it to
+(`painter = Painter()`), never by a later second name (`q = painter`, a loop variable);
+if that name is bound again before the body returns, the node takes the first-written
+name that still holds it, and a node with none keeps its class's name (`painter_1`). The
+run's records, the journal and the leftovers use the same names.
+
 ## When a run does nothing
 
 Quiescence with no error means some port never received a token. `run.wf-queues.json` in

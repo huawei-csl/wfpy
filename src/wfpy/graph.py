@@ -9,6 +9,7 @@ import inspect
 import weakref
 
 from wfpy import _graph_context
+from wfpy._node_names import BodyNames, frame_position, numbered_on
 from wfpy.core import TaskMeta, WorkflowDef
 from wfpy.types import PortInstance
 
@@ -256,6 +257,10 @@ class ActorRecord:
     instance: Any  # the @task/@tool/@agent decorated object
     meta: Any  # TaskMeta from the instance
     scope_id: str = "scope:root"
+    # Where the workflow's body was when the node was made: the line, and
+    # from 3.11 the column (`_node_names.frame_position`); the rule of its
+    # name reads the statement there (`WorkflowGraph.name_from_the_body`).
+    made_at: tuple[int, int | None] | None = None
 
 
 @dataclasses.dataclass
@@ -279,6 +284,7 @@ class ControlNodeRecord:
     condition: Any | None = None
     iterable: Any | None = None
     scopes: dict[str, str] = dataclasses.field(default_factory=dict)
+    made_at: tuple[int, int | None] | None = None
 
 
 class WorkflowGraph:
@@ -395,9 +401,107 @@ class WorkflowGraph:
             condition=condition,
             iterable=iterable,
         )
+        record.made_at = self._body_position()
         self.control_nodes[node_id] = record
         self._creation_order.append(("control", node_id))
         return record
+
+    def _body_position(self) -> tuple[int, int | None] | None:
+        """Where the workflow's body is now (`ActorRecord.made_at`): the
+        frame of its builder, of a helper's call where a helper made the
+        node; ``None`` outside a builder."""
+        if self.builder_code is None:
+            return None
+        frame = inspect.currentframe()
+        try:
+            while frame is not None:
+                if frame.f_code is self.builder_code:
+                    return frame_position(frame)
+                frame = frame.f_back
+            return None
+        finally:
+            del frame
+
+    def name_from_the_body(self, held: dict[str, Any], body: BodyNames | None) -> None:
+        """Name each node and control construct as the body does
+        (`_node_names`), from ``held``, the builder's locals at its return,
+        and ``body``, the rule's reading of its text (``None`` where the text
+        is not there: the first of the locals that holds it is taken). Every
+        node keeps its place."""
+        holders: dict[int, list[str]] = {}
+        for name, value in held.items():
+            if not name or name.startswith("_"):
+                continue
+            try:
+                if node_definition(value) is not None:
+                    holders.setdefault(id(value), []).append(name)
+                    continue
+                record = getattr(value, "_record", None)
+            except Exception:
+                continue
+            if isinstance(record, ControlNodeRecord):
+                holders.setdefault(id(record), []).append(name)
+        chosen: dict[tuple[str, str], str] = {}
+        for kind, ident in self._creation_order:
+            made: ActorRecord | ControlNodeRecord | None = (
+                self.actors.get(ident) if kind == "actor" else self.control_nodes.get(ident)
+            )
+            if made is None:
+                continue
+            names = holders.get(
+                id(made.instance) if isinstance(made, ActorRecord) else id(made), []
+            )
+            picked = (
+                (names[0] if names else None) if body is None else body.chosen(made.made_at, names)
+            )
+            if picked:
+                chosen[(kind, ident)] = picked
+        # A name the body writes wins: a node left with the name it was
+        # made with, which another node now takes, is numbered on.
+        taken = set(chosen.values())
+        final: dict[tuple[str, str], str] = {}
+        for kind, ident in self._creation_order:
+            if (kind, ident) in chosen:
+                final[(kind, ident)] = chosen[(kind, ident)]
+                continue
+            if kind == "actor" and ident in self.actors:
+                rec = self.actors[ident]
+                type_name, counters = _type_name(rec.instance), self._name_counters
+            elif kind == "control" and ident in self.control_nodes:
+                record = self.control_nodes[ident]
+                ident_name, type_name, counters = record.name, record.kind, self._control_counters
+                final[(kind, ident)] = numbered_on(ident_name, type_name, counters, taken)
+                taken.add(final[(kind, ident)])
+                continue
+            else:
+                continue
+            final[(kind, ident)] = numbered_on(ident, type_name, counters, taken)
+            taken.add(final[(kind, ident)])
+        table: list[tuple[str, ActorRecord]] = []
+        order: list[tuple[str, str]] = []
+        for kind, ident in self._creation_order:
+            name = final.get((kind, ident), ident)
+            if kind == "actor" and ident in self.actors:
+                rec = self.actors[ident]
+                rec.instance_name = name
+                try:
+                    rec.instance._wfpy_instance_name = name
+                except Exception:
+                    pass
+                table.append((name, rec))
+                order.append((kind, name))
+            else:
+                if ident in self.control_nodes:
+                    self.control_nodes[ident].name = name
+                    if (kind, ident) in chosen:
+                        self.control_local_names[ident] = name
+                order.append((kind, ident))
+        # Any node made outside the order (none is) keeps its name and place.
+        listed = {id(rec) for _name, rec in table}
+        table += [(name, rec) for name, rec in self.actors.items() if id(rec) not in listed]
+        self.actors.clear()
+        self.actors.update(table)
+        self._creation_order = order
 
     # ── Actor registration ───────────────────────────────────────────────
 
@@ -417,13 +521,7 @@ class WorkflowGraph:
             except Exception:
                 pass
 
-        # An unnamed node is named from its definition: a task's class, a
-        # sub-workflow's workflow (its instance's class is wfpy's proxy).
-        type_name = (
-            str(wf_def.name)
-            if meta is None and wf_def is not None and getattr(wf_def, "name", None)
-            else type(instance).__name__
-        )
+        type_name = _type_name(instance)
         if explicit_name:
             name = explicit_name
         else:
@@ -466,6 +564,8 @@ class WorkflowGraph:
                     instance._wfpy_definition = _definition_location(definition)
                 except Exception:
                     instance._wfpy_definition = None
+        if name in self.actors:
+            self.actors[name].made_at = self._body_position()
         self._creation_order.append(("actor", name))
         return name
 
@@ -481,13 +581,19 @@ class WorkflowGraph:
                 break
         if old_name is None or old_name == new_name:
             return
-        rec = self.actors.pop(old_name)
+        rec = self.actors[old_name]
         rec.instance_name = new_name
         try:
             rec.instance._wfpy_instance_name = new_name
         except Exception:
             pass
-        self.actors[new_name] = rec
+        # The node keeps its place: the table is in the order the body made
+        # the nodes, which every reading of the graph lists them in.
+        table = [
+            (new_name if name == old_name else name, held) for name, held in self.actors.items()
+        ]
+        self.actors.clear()
+        self.actors.update(table)
         updated_order: list[tuple[str, str]] = []
         for kind, name in self._creation_order:
             if kind == "actor" and name == old_name:
@@ -667,6 +773,15 @@ class _GraphOwner:
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _GraphOwner:
         return self
+
+
+def _type_name(instance: Any) -> str:
+    """What a node the body binds to no name is named from: a task's class,
+    a sub-workflow's workflow (its instance's class is wfpy's proxy)."""
+    definition = node_definition(instance)
+    if isinstance(definition, WorkflowDef) and getattr(definition, "name", None):
+        return str(definition.name)
+    return type(instance).__name__
 
 
 def node_definition(value: Any) -> TaskMeta | WorkflowDef | None:

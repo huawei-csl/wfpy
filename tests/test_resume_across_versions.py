@@ -116,9 +116,9 @@ def test_a_run_of_another_wfpy_is_told_so(
         f"connections). The run was made by {made_by}, and this is wfpy {wfpy.__version__}, "
         "whose graph of the same source can differ: wfpy 1.5.0 joins two ports connected "
         "twice once, and names a node made without a name (in a comprehension, in a "
-        "connect()) from its definition, a node bound to two names by the first the body "
-        "writes, and an if_ or a loop by the name the body binds it "
-        "to. If the source did not change, run the workflow "
+        "connect()) from its definition, and a node, an if_ or a loop by the name the "
+        "statement that makes it binds it to, which a later second name does not change. "
+        "If the source did not change, run the workflow "
         "again from its start: a resume, at a step too, takes the graph the run had. If it "
         "did, an action's code can change before a resume; its wiring cannot."
     )

@@ -980,11 +980,15 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             }
         )
 
+    # The nodes and the `if_` and `loop` constructs, each listed after the
+    # workflow's own inputs and outputs in the order the body made them
+    # (`_creation_order`, which the plan follows too), whatever it is named.
+    made_nodes: dict[tuple[str, str], dict[str, Any]] = {}
+
     # Control nodes
     for record in graph.control_nodes.values():
         if record.kind == "if":
-            node_scope_map[record.node_id] = record.parent_scope_id
-            nodes.append(
+            made_nodes["control", record.node_id] = (
                 {
                     "id": record.node_id,
                     "kind": "if",
@@ -1014,8 +1018,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 }
             )
         elif record.kind == "loop":
-            node_scope_map[record.node_id] = record.parent_scope_id
-            nodes.append(
+            made_nodes["control", record.node_id] = (
                 {
                     "id": record.node_id,
                     "kind": "loop",
@@ -1134,7 +1137,6 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                     }
                 )
 
-        node_scope_map[node_id] = rec.scope_id
         node_entry = {
             "id": node_id,
             "kind": getattr(rec.meta, "kind", "workflow"),
@@ -1153,7 +1155,14 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
         definition = getattr(rec.instance, "_wfpy_definition", None)
         if definition:
             meta["referencedSource"] = definition
-        nodes.append(node_entry)
+        made_nodes["actor", name] = node_entry
+
+    made_order = [tuple(entry) for entry in getattr(graph, "_creation_order", ())]
+    listed = dict.fromkeys(entry for entry in made_order if entry in made_nodes)
+    listed.update(dict.fromkeys(made_nodes))
+    for entry in listed:
+        nodes.append(made_nodes[entry])
+        node_scope_map[str(made_nodes[entry]["id"])] = str(made_nodes[entry]["scope"])
 
     # Scopes
     for scope in graph.scopes.values():

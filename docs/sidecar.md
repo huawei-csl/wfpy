@@ -58,8 +58,10 @@ The graph is read from the source and nothing is run, so it is there for a
 file that does not import. It is one a reader can draw:
 
 - `nodes` lists the workflow's own inputs and outputs first (inputs by name,
-  then outputs by name), then the instances in the order written. An instance
-  is a call assigned to a name: `a = A()`, or each of `a, b = A(), B()`.
+  then outputs by name), then the instances, `if_` and `loop` constructs
+  included, in the order written. An instance is a call assigned to a name:
+  `a = A()`, or each of `a, b = A(), B()`. `wfpy plan --format graph` and the
+  drawing of a file that does not import list them in the same order.
 - Every node has `ports`. An instance's are those its class declares in
   `class Ports:` (a nested workflow's `inputs` and `outputs`, a `loop` or
   `if_`'s own), followed through the project's imports, then any port a
@@ -166,13 +168,30 @@ viewer, which reads every producer), and a
 the node the connection goes into, or on its producer when it goes into an
 output of the workflow). The second of two such `connect()` calls is one edge
 with the first, here and at run time: the graph has one edge for the pair.
-Only what the source shows is said: nothing is said of an edge on a name the
-body binds to two nodes (in `then` and `else_`, or bound again), or of a
-`connect()` inside a helper function; the runtime warns of the last. A name
-bound to another's node (`q = p`) is that node, named by the first name, as
-the run names it, and its connections and warnings are the node's. A node made in the `connect()`
-itself (`connect(Src().Out, p.In)`) is a node of the graph, named as the
-runtime names it (`src`, `src_1`, ...).
+Only what the source shows is said: nothing is said of a `connect()` inside
+a helper function, which the runtime warns of.
+
+The body is read in the order it runs, and a name stands, at each statement,
+for the node it holds there: `q = p` makes `q` stand for `p`'s node, and a
+name bound again (`p = Up()` once more, in `then` and in `else_`) for the new
+one, so that each `connect()` is on the node it names when it runs. Each node
+is named as the run names it, by one rule: the name the statement that makes
+it binds it to (`p = Up()`, `p: Up = Up()`, `(p := Up())`, `a = b = Up()`
+gives `a`, `e = helper(8)` where the helper returns the node it makes, or a
+name it binds that node to), never a later second name (`q = p`, a loop
+variable, a tuple). Where that name no longer holds the node at the end of the
+body, or the statement binds no single name (a `for`'s list, a call's
+argument, a tuple), the node takes, of the names that hold it at the end, the
+one bound first in the body's text; with none, the name the runtime made it
+with (`up`, `up_1`, ... by class; a name the body writes wins, and such a node
+is numbered on). A global or a nonlocal is no name of the body's. A name bound
+or deleted inside an `if`, a loop's body, a `try` or a `match` is one this
+reading does not follow (a name only read there is not): a node whose name depends on one has its name withheld (it is
+called by the name it was made with, and its `metadata.nameWithheld` and a
+diagnostic of code `name_withheld` say which name and where), and an edge
+written through such a name ends on that name, on no node. A node made in the
+`connect()` itself (`connect(Src().Out, p.In)`) or in a `for`'s list (`for x
+in [Up()]:`, whose body is not read) is a node of the graph.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
@@ -195,15 +214,41 @@ and its uses in the body are renamed with it; a new one goes where no call
 binds otherwise (keyword-only, last, where the signature has `*args` or a
 bare `*`; else the last positional-or-keyword parameter; one without a
 default after a bare `*` written for it where a positional parameter has a
-default). It is refused, nothing written, with one of these codes:
+default). The edit accounts for every use of the callable's name in the
+file, and of each class of the file that takes its `__init__` or its fields
+from it: a use is either a call it binds (through the names bound to it, `g =
+f` and `h = g = f` in any scope, the spreads it reads, the calls of a
+subclass that takes the `__init__`, a subclass's `super().__init__(...)` and
+`Base.__init__(self, ...)`), or a use it cannot read (the name passed as a
+value, `functools.partial(f, ...)`, kept in a list or an object, a decorator,
+`cls(...)` in a classmethod). A read of an attribute (`f.__name__`, `C.make`),
+an annotation and an `isinstance` call nothing. With a use it cannot read, an
+edit that could change a caller (a rename, a parameter without a default, one
+a positional argument could reach, a default taken away) is refused with that
+use's line; one that cannot (a keyword-only parameter with a default, a
+default, a type) is written. A name a scope binds otherwise (a parameter `f`
+of another function) is no use. A rename renames each binding of the old name
+in the body with its reads (an assignment, a loop's, a `with`'s, an
+`except`'s, a `:=`, a `match` capture, an import's name, written `as <new>`
+where it had none; a function inside that declares it `nonlocal`), and is
+refused where the body binds it by a `def` or a `class` (whose `__name__`
+would change), by `import pkg.sub`, or reads names by their text
+(`locals()`, `vars()`, `eval`, `exec`). An `__init__` is written into a class
+that has none only where nothing else makes its instances: not where a
+decorator (a dataclass's, attrs', wfpy's `@workflow`, whose class takes no
+parameters), a base (a class's, a `NamedTuple`'s), a metaclass or a
+`__new__` does. It is refused, nothing written, with one of these codes:
 `duplicate_parameter`, `parameter_order` (a positional parameter without a
 default after one with), `variadic_default`, `parameter_name_taken` (the
-body uses the new name), `call_binding_changed` (a call of the file would
-give an argument to another parameter, or no longer bind: `details.call`
-and `details.line` name it), `init_made_elsewhere` (a plain class whose
-`__init__` a base or a decorator makes), `invalid_signature`. A task's
-field is renamed the same way (its methods' `self.<old>` too) and refused
-where a node of the file gives the old name; a new field is written with a
+body uses the new name, or binds the old one in a way the rename cannot
+keep), `call_binding_changed` (a call of the file would give an argument to
+another parameter, or no longer bind: `details.call` and `details.line` name
+it), `call_unread` (a use the edit cannot read, or a call that spreads too
+many arguments to be read: `details.call` and `details.line`),
+`init_made_elsewhere`, `invalid_signature`. A task's field is renamed the
+same way (its methods' `self.<old>` too), in its class and in each subclass's
+nodes, and refused where a node of the file gives the old name or a use of
+the class is one the edit cannot read; a new field is written with a
 `parameter_not_given` warning for each node of the file that does not give
 it. Calls in other files are not read.
 
