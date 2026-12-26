@@ -31,7 +31,7 @@ import threading
 import time
 import types
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -314,6 +314,16 @@ def _held(queue: "Queue") -> bool:
     return holds is not None and queue in holds
 
 
+def _final_queues(queue: "Queue") -> Iterator["Queue"]:
+    """The queues a token put on *queue* lands on: *queue* itself, or, for
+    a nested workflow's output edge (`_Outlet`), its parent's queues."""
+    if isinstance(queue, _Outlet):
+        for target in queue.targets:
+            yield from _final_queues(target)
+    else:
+        yield queue
+
+
 class _atomic_firing:
     """A firing happens whole or not at all.
 
@@ -366,13 +376,29 @@ class _atomic_firing:
         actor: "RuntimeActor | None" = None,
         said: "_stop_runtime.Firing | None" = None,
         outcome_of: "Callable[[BaseException], str] | None" = None,
+        *,
+        holds: "Iterable[Queue] | None" = None,
+        failing: "list[BaseException] | None" = None,
     ) -> None:
         self._actor = actor
+        # The run's failing errors (`run()`'s ``_wf_failing``), shared by its
+        # plans: an entry that could not be written fails the run, and is
+        # put there before the outputs are queued, so that no scheduler of
+        # the run starts a firing on them meanwhile.
+        self._failing = failing
         self._said = said
         self._outcome_of = outcome_of
+        # The queues it holds its tokens for, when not its actor's outputs
+        # (a nested workflow's feed holds its child's input queues).
+        self._holds = holds
         # What the firing took and put, in order: the journal records both.
         self.taken: list[tuple[Queue, Any]] = []
         self.put: list[tuple[Queue, Any]] = []
+        # The files it copied into a parent's folder (a nested workflow's
+        # output, `_Outlet`), removed if it does not happen; the plans whose
+        # queues it put tokens on, woken once they are queued.
+        self.copied: list[str] = []
+        self.wakes: list[FifoPlan] = []
         self.unjournalled: BaseException | None = None
         if said is not None:
             # What the look says it had taken, if it cuts it.
@@ -410,32 +436,57 @@ class _atomic_firing:
             getattr(_firing_log, "taken", None),
             getattr(_firing_log, "put", None),
             getattr(_firing_log, "holds", None),
+            getattr(_firing_log, "copied", None),
+            getattr(_firing_log, "wakes", None),
         )
         actor = self._actor
         holds: frozenset[Queue] | None = None
+        if self._holds is not None:
+            holds = frozenset(q for queue in self._holds for q in _final_queues(queue))
+        elif actor is not None:
+            # A nested workflow's output edge is its parent's queues.
+            holds = frozenset(
+                q for queues in actor.out_queues.values() for queue in queues
+                for q in _final_queues(queue)
+            )  # fmt: skip
         if actor is not None:
-            holds = frozenset(q for queues in actor.out_queues.values() for q in queues)
             self._counters = (actor.fire_count, actor.agent_fire_budget)
         _firing_log.taken = self.taken
         _firing_log.put = self.put
         _firing_log.holds = holds
+        _firing_log.copied = self.copied
+        _firing_log.wakes = self.wakes
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         holds = _firing_log.holds
-        _firing_log.taken, _firing_log.put, _firing_log.holds = self._outer
+        (
+            _firing_log.taken,
+            _firing_log.put,
+            _firing_log.holds,
+            _firing_log.copied,
+            _firing_log.wakes,
+        ) = self._outer
         said = self._said
         if exc_type is None:
             if not self.happened():
                 # Cut by the stop at once: nothing of its end is written.
+                self._remove_copies()
                 return
             # It happened: its outputs are queued now, in the order it put
             # them, and it keeps what it took, whatever fails after this.
+            if self.unjournalled is not None and self._failing is not None:
+                self._failing.append(self.unjournalled)
             if holds:
                 for queue, value in self.put:
                     if queue in holds:
                         queue.publish(value)
+            # A parent's scheduler, whose queue a nested workflow's output
+            # reached, looks again.
+            for plan in self.wakes:
+                plan.notify_scheduler(progress=True)
             return
+        self._remove_copies()
         if said is not None:
             outcome = (
                 self._outcome_of(exc) if self._outcome_of is not None else _stop_runtime.FAILED
@@ -450,6 +501,12 @@ class _atomic_firing:
             queue.give_back(value)
         if self._actor is not None:
             self._actor.fire_count, self._actor.agent_fire_budget = self._counters
+
+    def _remove_copies(self) -> None:
+        """The files copied for outputs that are not queued: gone with them."""
+        for path in self.copied:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
 
 
 class Queue:
@@ -536,6 +593,74 @@ class Queue:
 
     def __repr__(self) -> str:
         return f"Queue({self.id!r}, len={self.size()})"
+
+
+class _Outlet(Queue):
+    """A nested workflow's output edge (``b.Out-->WF.Out`` in the child):
+    not a queue of its own, but where its producer puts a token on the
+    parent's queues for that output (``i.Out-->c.In``, one a consumer),
+    which the producer's firing holds and queues at its end as any output
+    (`_atomic_firing`): where the token is follows from that firing's
+    settled end, and nothing moves it between two queues after.
+
+    A put records the token on the child's edge for the viewer, copies a
+    file into the folder of the parent's run (`_streamed_output_path`,
+    inside the firing, so the copy fails or happens with it), and puts the
+    copy on each of the parent's queues, recorded on each there. Built by
+    `_join_nested_outputs`; a child in a child puts through two."""
+
+    __slots__ = ("sub_plan", "port_name", "targets", "target_plan")
+    #: It records itself on the viewer's edges, child's and parent's:
+    #: a producer's own record after its put is none (`_record_edge_token`).
+    records_itself = True
+
+    def __init__(
+        self, edge: Queue, sub_plan: "FifoPlan", port_name: str, targets: list[Queue],
+        target_plan: "FifoPlan",
+    ) -> None:  # fmt: skip
+        super().__init__(
+            edge.id, edge.from_actor, edge.from_port, edge.to_actor, edge.to_port,
+            edge.overlay_ast_path,
+        )  # fmt: skip
+        self.sub_plan = sub_plan
+        self.port_name = port_name
+        self.targets = targets
+        self.target_plan = target_plan
+
+    def enqueue(self, value: Any) -> None:
+        _art_runtime._record_edge(self.sub_plan, self, value)
+        copied = getattr(_firing_log, "copied", None)
+        handed = _streamed_output_path(self.sub_plan, self.port_name, value, copied)
+        for target in self.targets:
+            target.enqueue(handed)
+            if not isinstance(target, _Outlet):
+                _art_runtime._record_edge(self.target_plan, target, handed)
+        if any(not isinstance(target, _Outlet) for target in self.targets):
+            self.landed()
+
+    def landed(self) -> None:
+        """A token was put on the parent's queues: its scheduler looks again
+        once the firing has queued it, or now, outside a firing."""
+        wakes: list[FifoPlan] | None = getattr(_firing_log, "wakes", None)
+        if wakes is not None:
+            wakes.append(self.target_plan)
+        else:
+            self.target_plan.notify_scheduler(progress=True)
+
+    def publish(self, value: Any) -> None:  # pragma: no cover - never held
+        raise RuntimeError(f"{self.id}: an output edge of a nested workflow holds no token")
+
+    def dequeue(self) -> Any:  # pragma: no cover - nothing reads an output edge
+        raise RuntimeError(f"{self.id}: an output edge of a nested workflow holds no token")
+
+    def try_dequeue(self, n: int = 1) -> list[Any] | None:
+        return None
+
+    def size(self) -> int:
+        return 0
+
+    def __repr__(self) -> str:
+        return f"_Outlet({self.id!r} -> {[t.id for t in self.targets]!r})"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -717,8 +842,15 @@ class FifoPlan:
         self._scheduler_condition = threading.Condition()
         self._scheduler_wake_seq = 0
         self._scheduler_progress_seq = 0
-        self.workflow_output_handler: Callable[[str, Any], None] | None = None
+        # A nested workflow's plan: the folder its file outputs are copied
+        # to for its parent, and how many of each port its firing has
+        # copied (`_streamed_output_path`, through its `_Outlet`s).
+        self.streamed_out_dir: str = ""
+        # Its output ports' edges (`_Outlet`), in the order the child's
+        # edges had them: part of its graph (`_checkpoint_runtime._graph_shape`).
+        self.outlets: list[_Outlet] = []
         self._streamed_output_counts: dict[str, int] = {}
+        self._streamed_output_lock = threading.Lock()
 
         # Shared context primitives
         self.context_store: dict[str, Any] = {}
@@ -931,8 +1063,48 @@ def build_plan(
             sub_plan = build_plan(sub_graph, ra.meta)
             _inherit_plan_config(plan, sub_plan)
             ra.sub_plan = sub_plan
+            _join_nested_outputs(plan, ra, sub_plan)
 
     return plan
+
+
+def _join_nested_outputs(plan: FifoPlan, actor: RuntimeActor, sub_plan: FifoPlan) -> None:
+    """A nested workflow's output port has no queue of its own: each edge
+    into it (``b.Out-->WF.Out`` in the child) becomes an `_Outlet` onto the
+    parent's queues of that port (``i.Out-->c.In``, one a consumer; none
+    for an output nothing reads), in every list a producer of the child,
+    or of a child of it, puts on. The child's queue is gone from its plan:
+    the trace, the journal and the checkpoint name the parent's queue."""
+    for port_name, edges in sub_plan.wf_output_queues.items():
+        for edge in edges:
+            targets = list(actor.out_queues.get(port_name, []))
+            outlet = _Outlet(edge, sub_plan, port_name, targets, plan)
+            sub_plan.outlets.append(outlet)
+            _retarget(sub_plan, edge, outlet)
+            if edge in sub_plan.all_queues:
+                sub_plan.all_queues.remove(edge)
+        sub_plan.wf_output_queues[port_name] = []
+
+
+def _retarget(plan: FifoPlan, old: Queue, new: Queue) -> None:
+    """Put *new* in place of *old* wherever a producer of *plan*, or of a
+    plan nested in it, puts a token (an actor's output, the workflow's
+    input passed straight to its output, an outlet's targets)."""
+
+    def swap(queues: list[Queue]) -> None:
+        for index, queue in enumerate(queues):
+            if queue is old:
+                queues[index] = new
+            elif isinstance(queue, _Outlet):
+                swap(queue.targets)
+
+    for queues in plan.wf_input_queues.values():
+        swap(queues)
+    for actor in plan.actors:
+        for queues in actor.out_queues.values():
+            swap(queues)
+        if actor.sub_plan is not None:
+            _retarget(actor.sub_plan, old, new)
 
 
 def _inherit_plan_config(parent: FifoPlan, child: FifoPlan) -> None:
@@ -1159,8 +1331,13 @@ def _collect_ready_actors(
     return ready
 
 
-def _streamed_output_path(plan: FifoPlan, port_name: str, value: Any, out_dir: Path) -> Any:
-    """Materialize one streamed workflow output token when it is file-like."""
+def _streamed_output_path(
+    plan: FifoPlan, port_name: str, value: Any, copied: list[str] | None = None
+) -> Any:
+    """A nested workflow's output token as its parent gets it: a file copied
+    into the folder of the run (the plan's `streamed_out_dir`), named for
+    the instance, its firing and the token's index; any other value as it
+    is. *copied*, the firing's list of the files it copied."""
 
     port_desc = plan.wf_output_ports.get(port_name)
     if isinstance(value, Resource):
@@ -1177,56 +1354,26 @@ def _streamed_output_path(plan: FifoPlan, port_name: str, value: Any, out_dir: P
 
     ext = port_desc.ext if port_desc and port_desc.ext else ""
     stem = _plan_outputs_runtime._output_stem(plan, port_name)
-    index = plan._streamed_output_counts.get(port_name, 0)
-    plan._streamed_output_counts[port_name] = index + 1
+    # Producers of one output fire in parallel: each token its own index.
+    with plan._streamed_output_lock:
+        index = plan._streamed_output_counts.get(port_name, 0)
+        plan._streamed_output_counts[port_name] = index + 1
+    out_dir = Path(plan.streamed_out_dir or ".")
     if index == 0:
         dst = out_dir / f"{stem}{ext}"
     else:
         dst = out_dir / f"{stem}__{index}{ext}"
-    _copy_file_safe(locator, str(dst))
+    # Made beside its name and renamed: the name a token carries is a whole
+    # file or none, whenever the process ends. Both go with a firing that
+    # does not happen (`_atomic_firing`); a part left by a process ended in
+    # the middle is a hidden `.part` no token names.
+    part = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.part")
+    if copied is not None:
+        copied.extend((str(part), str(dst)))
+    _copy_file_safe(locator, str(part))
+    if os.path.exists(part):
+        os.replace(part, dst)
     return str(dst)
-
-
-def _stream_workflow_outputs(plan: FifoPlan, out_dir: Path) -> bool:
-    """Drain workflow-level outputs to a parent handler as soon as tokens appear."""
-
-    handler = plan.workflow_output_handler
-    if handler is None:
-        return False
-
-    # Once the stop at once has looked, nothing is moved: what its files say
-    # of the queues is what the look found (`StopRequest.moving`).
-    stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
-    path = list(plan.overlay_path_prefix)
-    streamed = False
-    for port_name, queues in plan.wf_output_queues.items():
-        for queue in queues:
-            while True:
-                move = object()
-                if stop is not None:
-                    stop.moving[id(move)] = {
-                        "queueId": f"{'/'.join(path)}:{queue.id}" if path else queue.id,
-                        **({"instancePath": path} if path else {}),
-                    }
-                    if stop.looked:
-                        stop.moving.pop(id(move), None)
-                        return streamed
-                try:
-                    tokens = queue.try_dequeue(1)
-                    if tokens is None:
-                        break
-                    try:
-                        value = _streamed_output_path(plan, port_name, tokens[0], out_dir)
-                    except BaseException:
-                        # Not passed on: the token stays the child's, for a resume.
-                        queue.give_back(tokens[0])
-                        raise
-                    handler(port_name, value)
-                    streamed = True
-                finally:
-                    if stop is not None:
-                        stop.moving.pop(id(move), None)
-    return streamed
 
 
 # ── Scheduler — FIFO round-robin (sequential) / dataflow-parallel ───────────
@@ -1401,7 +1548,9 @@ def execute_plan(
 
             def _submit_ready_actors() -> bool:
                 submitted = False
-                if _stop_runtime.in_force(stop):
+                if _stop_runtime.in_force(stop) or plan.options.get("_wf_failing"):
+                    # Stopping, or failing: a firing ended whose entry could
+                    # not be written, its error not yet out of its worker.
                     return False
                 for actor in _collect_ready_actors(plan, active_scopes):
                     if len(in_flight) >= worker_limit:
@@ -1434,13 +1583,9 @@ def execute_plan(
                         # from now, it would never see the token that made.
                         blocked_until_progress[actor] = asked
 
-                streamed = _stream_workflow_outputs(plan, out_dir)
-
                 control_fired = False
                 if not in_flight:
                     control_fired = _run_control_phase()
-                    if control_fired:
-                        streamed = _stream_workflow_outputs(plan, out_dir) or streamed
 
                 submitted = _submit_ready_actors()
 
@@ -1449,7 +1594,7 @@ def execute_plan(
                         # Every firing in flight has ended: the plan is
                         # between two firings, and the run stops here.
                         raise KeyboardInterrupt
-                    if not control_fired and not submitted and not streamed:
+                    if not control_fired and not submitted:
                         # Firings still waiting to be replayed can never come
                         # due now: the run has gone another way. Carry on live.
                         journal = plan.journal
@@ -1597,7 +1742,7 @@ def _step_actor_of_the_run(
     if journal is not None and journal.replaying:
         # A replayed firing is a firing: its outputs are queued after its
         # entry, and it has happened whatever the entry's write does.
-        with _atomic_firing(actor) as replay:
+        with _atomic_firing(actor, failing=plan.options.get("_wf_failing")) as replay:
             replayed = journal.replay_firing(plan, actor, replay)
         replay.raise_unjournalled()
         if replayed is not None:
@@ -1618,7 +1763,12 @@ def _step_actor_of_the_run(
     said = stop.firing(running) if stop is not None else None
     actor.__dict__["_wf_firing"] = said
     try:
-        with _atomic_firing(actor, said, lambda exc: _how_it_ended(exc, plan, actor)) as firing:
+        with _atomic_firing(
+            actor,
+            said,
+            lambda exc: _how_it_ended(exc, plan, actor),
+            failing=plan.options.get("_wf_failing"),
+        ) as firing:
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
             # Its end, decided once (`_atomic_firing.happened`): a firing the
             # stop at once cut writes no entry. Before its outputs are
@@ -3236,23 +3386,89 @@ def _step_workflow(
     if not actor.in_queues and actor.fire_count > 0 and actor.pending is None:
         return False
 
+    # Its outputs are copied beside its siblings', by the firings that put
+    # them on its parent's queues: name them for this instance and firing,
+    # as a tool's outputs are, counted from this firing on.
+    sub_plan.output_name_prefix = f"{actor.name}__"
+    sub_plan.output_name_suffix = f"__{actor.fire_count}"
+    sub_plan.streamed_out_dir = str(out_dir)
+    sub_plan._streamed_output_counts = {}
+
     # Resuming a firing a failure interrupted: its tokens are already in the
     # sub-plan, which carries on from where it stopped.
     if actor.pending is None:
-        if not _feed_sub_plan(actor, sub_plan):
+        if not _sub_plan_can_be_fed(actor):
             return False
+        if actor.in_queues:
+            # One token of each input port, moved into the child's queues
+            # by a firing of its own: taken and put whole, or not at all
+            # (`_composite_part`), as any firing's are.
+            with _composite_part(actor, parent_plan, _child_inputs(sub_plan)) as feed:
+                _feed_sub_plan(actor, sub_plan)
+            if feed.cut:
+                actor.__dict__["_wf_cut"] = True
+                return True
         actor.pending = {"subPlan": True}
 
     return _run_sub_plan(actor, sub_plan, parent_plan, out_dir, verbose)
 
 
-def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan) -> bool:
-    """Move one token per input port into the sub-plan, if each has one."""
+def _child_inputs(sub_plan: FifoPlan) -> list[Queue]:
+    return [q for queues in sub_plan.wf_input_queues.values() for q in queues]
+
+
+class _Part:
+    """How a part of a composite firing ended: ``cut`` by the stop at once's look."""
+
+    cut = False
+
+
+@contextlib.contextmanager
+def _composite_part(actor: RuntimeActor, plan: FifoPlan, holds: list[Queue]) -> Iterator[_Part]:
+    """The part of a nested workflow's firing that moves tokens across its
+    boundary (its feed; a workflow instance's outputs), as a firing of the
+    run: registered with the stop (`StopRequest.firing_started`), its
+    tokens taken and put whole or not at all (`_atomic_firing`, holding
+    *holds*), so that a stop at once's look finds the tokens on the queue
+    they came from, on the queues they go to, or said taken by the part it
+    cut (its record entry's ``taken``), never on none and unsaid."""
+    part = _Part()
+    stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
+    running = (
+        stop.firing_started([*plan.overlay_path_prefix, actor.name], actor, actor.fire_count)
+        if stop is not None
+        else None
+    )
+    said = stop.firing(running) if stop is not None else None
+    try:
+        with _atomic_firing(
+            None, said, lambda exc: _how_it_ended(exc, plan, actor), holds=holds
+        ) as firing:
+            yield part
+            firing.happened()
+    except BaseException as exc:
+        # The run's error names the nested workflow whose part failed.
+        _note_failed_firing(exc, plan, actor)
+        if stop is not None:
+            settled = said.outcome if said is not None else None
+            stop.firing_ended(running, settled or _how_it_ended(exc, plan, actor), exc)
+        raise
+    part.cut = said is not None and said.cut
+    if stop is not None:
+        stop.firing_ended(running)
+
+
+def _sub_plan_can_be_fed(actor: RuntimeActor) -> bool:
+    """Whether each input port of the nested workflow has a token."""
     for port_name in actor.in_queues:
         queues = actor.in_queues[port_name]
         if not queues or queues[0].size() < 1:
             return False
+    return True
 
+
+def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan) -> None:
+    """Move one token per input port into the sub-plan (each has one)."""
     for port_name in actor.in_queues:
         q = actor.in_queues[port_name][0]
         token = q.dequeue()
@@ -3270,7 +3486,6 @@ def _feed_sub_plan(actor: RuntimeActor, sub_plan: FifoPlan) -> bool:
         for sq in sub_queues:
             sq.enqueue(token)
             _record_edge_token(sub_plan, sq, token)
-    return True
 
 
 def _nested_options(parent_options: dict[str, Any]) -> dict[str, Any]:
@@ -3353,11 +3568,6 @@ def _run_sub_plan(
     # validator its ports declare, in silence.
     sub_plan.validator_registry = _nested_validator_registry(actor, parent_plan)
 
-    # Its outputs are copied beside its siblings': name them for this
-    # instance and firing, as a tool's outputs are.
-    sub_plan.output_name_prefix = f"{actor.name}__"
-    sub_plan.output_name_suffix = f"__{actor.fire_count}"
-
     sub_plan.overlay_writer = parent_plan.overlay_writer
     sub_plan.journal = parent_plan.journal
     sub_plan.overlay_path_prefix = [*parent_plan.overlay_path_prefix, actor.name]
@@ -3372,51 +3582,16 @@ def _run_sub_plan(
     sub_plan.context_config = parent_plan.context_config
     sub_plan.context_live_writer = parent_plan.context_live_writer
 
-    def _forward_streamed_output(port_name: str, token: Any) -> None:
-        # Queued on every queue of the port before any is recorded for the
-        # overlay: a record that fails leaves the token passed on whole,
-        # never on some queues of the port and back in the child as well.
-        parent_queues = actor.out_queues.get(port_name, [])
-        with parent_plan._parallel_lock:
-            for parent_q in parent_queues:
-                parent_q.enqueue(token)
-        for parent_q in parent_queues:
-            with parent_plan._parallel_lock:
-                _record_edge_token(parent_plan, parent_q, token)
-        if parent_queues:
-            parent_plan.notify_scheduler(progress=True)
-
-    previous_output_handler = sub_plan.workflow_output_handler
-    previous_streamed_counts = sub_plan._streamed_output_counts
-    sub_plan.workflow_output_handler = _forward_streamed_output
-    sub_plan._streamed_output_counts = {}
-
-    # Execute the sub-plan recursively. Workflow output tokens are forwarded to
-    # the parent as soon as they reach child workflow output queues.
-    try:
-        sub_outputs = execute_plan(
-            sub_plan,
-            max_workers=parent_plan.max_workers,
-            out_dir=out_dir,
-            work_dir=sub_work_dir,
-            verbose=verbose,
-            report_leftovers=False,
-        )
-    finally:
-        sub_plan.workflow_output_handler = previous_output_handler
-        sub_plan._streamed_output_counts = previous_streamed_counts
-
-    # Forward any fallback returned outputs. In the streaming path these are
-    # usually empty because child workflow output queues have already drained.
-    for port_name, value in sub_outputs.items():
-        if value is None:
-            continue
-        tokens = value if isinstance(value, list) else [value]
-        for token in tokens:
-            for parent_q in actor.out_queues.get(port_name, []):
-                with parent_plan._parallel_lock:
-                    parent_q.enqueue(token)
-                    _record_edge_token(parent_plan, parent_q, token)
+    # Its outputs are on its parent's queues already: each producer's firing
+    # put them there (`_Outlet`).
+    execute_plan(
+        sub_plan,
+        max_workers=parent_plan.max_workers,
+        out_dir=out_dir,
+        work_dir=sub_work_dir,
+        verbose=verbose,
+        report_leftovers=False,
+    )
 
     actor.pending = None
     actor.fire_count += 1
@@ -3428,22 +3603,28 @@ def _step_workflow_instance(
     parent_plan: FifoPlan,
     recorded: Any,
 ) -> bool:
-    """Fire a workflow instance: a source of the outputs its run recorded, once."""
+    """Fire a workflow instance: a source of the outputs its run recorded,
+    once, put on the parent's queues by a firing of its own, whole or not
+    at all (`_composite_part`), as a live nested workflow's producers put
+    theirs."""
     if actor.fire_count > 0:
         return False
-    # Queued and counted before any is recorded for the overlay: a record
-    # that fails leaves the firing done whole, not to be done again.
+    holds = [q for queues in actor.out_queues.values() for q in queues]
     queued: list[tuple[Queue, Any]] = []
-    with parent_plan._parallel_lock:
+    with _composite_part(actor, parent_plan, holds) as part:
         for port_name, tokens in recorded.outputs.items():
             for token in tokens:
                 for parent_q in actor.out_queues.get(port_name, []):
                     parent_q.enqueue(token)
                     queued.append((parent_q, token))
-        actor.fire_count += 1
+    if part.cut:
+        actor.__dict__["_wf_cut"] = True
+        return True
+    # Counted before any is recorded for the overlay: a record that fails
+    # leaves the firing done whole, not to be done again.
+    actor.fire_count += 1
     for parent_q, token in queued:
-        with parent_plan._parallel_lock:
-            _record_edge_token(parent_plan, parent_q, token)
+        _record_edge_token(parent_plan, parent_q, token)
     return True
 
 
@@ -3502,7 +3683,11 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
             f"{run_dir} is a run of {header.get('workflowName')!r}, not {workflow_name!r}"
         )
     if header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan):
-        raise ValueError(_checkpoint_runtime.graph_changed(run_dir, header.get("wfpyVersion")))
+        raise ValueError(
+            _checkpoint_runtime.graph_changed(
+                run_dir, header.get("wfpyVersion"), header.get("graphScheme")
+            )
+        )
     if "inputs" not in header:
         reason = header.get("inputsNotSaved") or (
             f"it was itself resumed from {header.get('resumedFrom')!r}; resume at a step "
@@ -3822,6 +4007,10 @@ def run(
     # its nested workflows share.
     stop = _stop_runtime.StopRequest()
     plan.options["_wf_stop"] = stop
+    # The errors that fail the run before their firing's worker returns (an
+    # entry that could not be written, `_atomic_firing`): one for the run,
+    # which its nested workflows share; no firing starts once one is there.
+    plan.options["_wf_failing"] = []
     # The run's id, for what is said outside the run (a question's message).
     plan.options["_wf_run_id"] = rid
 
@@ -4048,10 +4237,6 @@ def run(
                 # CLOSING_WAIT_S: their journal line, their outputs and their
                 # step may each be in the files or not (`wait_for_closing`).
                 error_info["firingsStillClosing"] = _firings_said(stop.still_closing)
-            if stop.still_moving:
-                # A nested workflow's output taken from the child's queue and
-                # not yet on its parent's: on no queue of the trace.
-                error_info["outputsStillForwarding"] = list(stop.still_moving)
         # Every firing that failed or was stopped, of every node kind and
         # every nested workflow: the ones that ended so, then (a stop at
         # once) the ones left running, the same objects as the two lists

@@ -247,20 +247,6 @@ class StopRequest:
         #: says them (``firingsStillClosing``), each with what it had taken.
         self.closing: list[tuple[object, Firing]] = []
         self.still_closing: list[Firing] = []
-        #: Whether the stop at once has looked (`cut_at_once`): from then on
-        #: no token is moved between two queues by the scheduler (a nested
-        #: workflow's output passed to its parent, `moving`).
-        self.looked = False
-        #: The moves of a token from a nested workflow's output queue to its
-        #: parent's under way, by a token of each: ``{queueId, instancePath}``
-        #: of the child's queue. Each registers before it reads `looked`,
-        #: and the look reads them after it set it: a move the look did not
-        #: see sees `looked`, and moves nothing.
-        self.moving: dict[int, dict[str, Any]] = {}
-        #: The moves under way at the look, and those still under way past
-        #: `CLOSING_WAIT_S` (the record's ``outputsStillForwarding``).
-        self.closing_moves: list[tuple[int, dict[str, Any]]] = []
-        self.still_moving: list[dict[str, Any]] = []
         #: The read end of the pipe that ``signal.set_wakeup_fd`` writes a
         #: SIGINT's number to the moment it reaches the process, before the
         #: main thread runs its handler (`arrived`); None without one.
@@ -348,9 +334,6 @@ class StopRequest:
         stop). After this, the kill of the run's processes cannot make one
         of them `failed`."""
         cut = (STOPPED, None, None, True)
-        # Before the moves are read: a move that registers after this sees
-        # it (`moving`).
-        self.looked = True
         left: list[Firing] = []
         closing: list[tuple[object, Firing]] = []
         for token, firing in self.firings.copy().items():
@@ -360,10 +343,8 @@ class StopRequest:
             else:
                 closing.append((token, firing))
         # Ended before the look, and not yet out of `firings`: their outputs
-        # and entries are being written (`wait_for_closing`); and the moves
-        # under way, which end theirs.
+        # and entries are being written (`wait_for_closing`).
         self.closing = closing
-        self.closing_moves = list(self.moving.copy().items())
         return left
 
     def wait_for_closing(self, bound_s: float) -> None:
@@ -372,9 +353,7 @@ class StopRequest:
         outputs), so that the files of the stop hold each whole: what the
         look found. A firing it cut writes nothing (`cut_at_once`)."""
         deadline = time.monotonic() + bound_s
-        while any(token in self.firings for token, _firing in self.closing) or any(
-            token in self.moving for token, _move in self.closing_moves
-        ):
+        while any(token in self.firings for token, _firing in self.closing):
             if time.monotonic() >= deadline:
                 # Past the bound: what the files may hold of each only in
                 # part, said in the record.
@@ -382,9 +361,6 @@ class StopRequest:
                 for firing in still:
                     firing.note_taken()
                 self.still_closing = still
-                self.still_moving = [
-                    move for token, move in self.closing_moves if token in self.moving
-                ]
                 return
             time.sleep(0.005)
 

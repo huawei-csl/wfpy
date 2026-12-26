@@ -182,7 +182,17 @@ def _materialize_edge_token(plan: Any, q: Any, value: Any) -> Any:
 
 
 def _record_edge_token(plan: Any, q: Any, value: Any) -> None:
-    """Update the last-token map for a queue (used by viewer overlay)."""
+    """Update the last-token map for a queue (used by viewer overlay). A
+    nested workflow's output edge records itself, on its own edge and its
+    parent's, as it is put on (`runner._Outlet`)."""
+
+    if getattr(q, "records_itself", False):
+        return
+    _record_edge(plan, q, value)
+
+
+def _record_edge(plan: Any, q: Any, value: Any) -> None:
+    """The last token of the edge *q* is in *plan*, for the viewer."""
 
     token_value = _materialize_edge_token(plan, q, value)
     plan.edge_last_token_by_queue_id[q.id] = token_value
@@ -729,17 +739,14 @@ def leftover_queues(plan: Any, instance_path: list[str] | None = None) -> list[d
     (``child/inner:copy.Out-->two.A``), and says the path as the steps do
     (``instancePath``): two instances of one workflow have queues of the same
     id, and a reader matching ids against the top-level graph's edges must
-    not find a nested one there. The run's own output queues are left out:
-    their tokens are its outputs. A nested workflow's are not: a token there
-    was not handed on to its parent (a stop at once moves none once it has
-    looked, `_stream_workflow_outputs`).
+    not find a nested one there. The run's output queues are left out:
+    their tokens are its outputs. A nested workflow's output port has no
+    queue (`runner._Outlet`): its tokens are on its parent's queues.
     """
     path = instance_path or []
     found: list[dict[str, Any]] = []
     for q in plan.all_queues:
-        if q.size() <= 0:
-            continue
-        if not path and any(q in queues for queues in plan.wf_output_queues.values()):
+        if q.size() <= 0 or any(q in queues for queues in plan.wf_output_queues.values()):
             continue
         if not path:
             found.append({"queueId": q.id, "count": q.size()})

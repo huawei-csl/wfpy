@@ -4,8 +4,9 @@ A run's checkpoint and its journal record the wfpy that made it
 (`wfpyVersion`). Where the graph of the source is not the run's, a run of
 the same wfpy has had its wiring changed; a run of another wfpy may have the
 same source, read by that wfpy into another graph (1.5.0 joins two ports
-connected twice once, and names a node made without a name from its
-definition). Before, both were told that their wiring changed.
+connected twice once, names a node made without a name from its definition,
+and gives a nested workflow's output port no queue of its own). Before,
+both were told that their wiring changed.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import pytest
 
 import wfpy
 from wfpy import Port, action, connect, run, task, workflow
+from wfpy._checkpoint_runtime import GRAPH_SCHEME, graph_fingerprint
+from wfpy.runner import _build_workflow_graph, build_plan
 
 
 class _Broken:
@@ -66,16 +69,25 @@ def _failed_run(tmp_path: Path) -> Path:
     return tmp_path / "first"
 
 
-def _as_made_by(run_dir: Path, version: str | None) -> None:
+def _as_made_by(
+    run_dir: Path,
+    version: str | None,
+    graph: str = "the graph another wfpy read",
+    scheme: int | None = None,
+) -> None:
     """The run as another wfpy would have written it: its version (none
-    before 1.5.0), and a graph that wfpy read from the same source."""
+    before 1.5.0), its graph's scheme (none before `GRAPH_SCHEME` 2), and a
+    graph that wfpy read from the same source."""
 
     def changed(record: dict[str, Any]) -> dict[str, Any]:
         record = dict(record)
         record.pop("wfpyVersion", None)
+        record.pop("graphScheme", None)
         if version is not None:
             record["wfpyVersion"] = version
-        record["graph"] = "the graph another wfpy read"
+        if scheme is not None:
+            record["graphScheme"] = scheme
+        record["graph"] = graph
         return record
 
     checkpoint = run_dir / "run.wf-checkpoint.json"
@@ -118,7 +130,8 @@ def test_a_run_of_another_wfpy_is_told_so(
         "whose graph of the same source can differ: wfpy 1.5.0 joins two ports connected "
         "twice once, and names a node made without a name (in a comprehension, in a "
         "connect()) from its definition, and a node, an if_ or a loop by the name the "
-        "statement that makes it binds it to, which a later second name does not change. "
+        "statement that makes it binds it to, which a later second name does not change, "
+        "and gives a nested workflow's output port no queue of its own. "
         "If the source did not change, run the workflow "
         "again from its start: a resume, at a step too, takes the graph the run had. If it "
         "did, an action's code can change before a resume; its wiring cannot."
@@ -127,10 +140,80 @@ def test_a_run_of_another_wfpy_is_told_so(
 
 def test_a_run_of_this_wfpy_whose_wiring_changed_is_told_so(tmp_path: Path) -> None:
     run_dir = _failed_run(tmp_path)
-    _as_made_by(run_dir, wfpy.__version__)
+    _as_made_by(run_dir, wfpy.__version__, scheme=GRAPH_SCHEME)
     with pytest.raises(ValueError) as refused:
         run(flow, out_dir=str(tmp_path), resume_from=str(run_dir))
     assert str(refused.value).endswith(
         "the workflow's graph changed since the run (its actors, their kinds or its "
         "connections). An action's code can change before a resume; its wiring cannot."
     )
+
+
+@workflow(inputs={"In": int}, outputs={"Out": int})
+def child() -> None:
+    g = Gate()
+    connect("In", g.In)
+    connect(g.Out, "Out")
+
+
+@workflow(outputs={"Out": int})
+def nested() -> None:
+    c, ch = Count(), child()
+    connect(c.Out, ch.In)
+    connect(ch.Out, "Out")
+
+
+#: The graph a wfpy before the nested output's own queue was removed (the
+#: main branch at dfe51d0, which wrote the checkpoint and the journal this
+#: one reads) recorded for `nested`: its child had the queue
+#: ``g.Out-->WF.Out``. Read from a run of that wfpy.
+_EARLIER_GRAPH = "sha256:f9ed896cc83a4812d273a7055ffc1dfe4ba246ebff1eada605503e566a45cfef"
+
+
+def _fingerprint() -> str:
+    wf_def = nested._wfpy_workflow  # type: ignore[attr-defined]
+    return graph_fingerprint(build_plan(_build_workflow_graph(wf_def), wf_def))
+
+
+@pytest.mark.parametrize(
+    "version", [None, "same"], ids=["released-before-1.5.0", "a-build-of-1.5.0"]
+)
+@pytest.mark.parametrize("at_step", [None, 1], ids=["checkpoint", "at-step"])
+def test_a_run_whose_nested_output_had_a_queue_is_refused(
+    tmp_path: Path, version: str | None, at_step: int | None
+) -> None:
+    """A run of a wfpy whose nested workflow's output port had a queue of its
+    own, its checkpoint or its journal, is refused, in `graph_changed`'s
+    words for a graph of another wfpy: no migration. A released wfpy before
+    1.5.0 recorded no version; a build of 1.5.0 before the change records
+    the version that runs and no `graphScheme`, and is told it was another
+    build, never that its wiring changed."""
+    assert _fingerprint() != _EARLIER_GRAPH
+    _Broken.on = True
+    with pytest.raises(ValueError, match="gate is broken"):
+        run(nested, out_dir=str(tmp_path), run_id="first", max_workers=1)
+    run_dir = tmp_path / "first"
+    _as_made_by(run_dir, None if version is None else wfpy.__version__, _EARLIER_GRAPH)
+    _Broken.on = False
+    try:
+        with pytest.raises(ValueError) as refused:
+            run(nested, out_dir=str(tmp_path), resume_from=str(run_dir), at_step=at_step)
+    finally:
+        _Broken.on = True
+    said = str(refused.value)
+    where = run_dir / "run.wf-checkpoint.json" if at_step is None else run_dir
+    made_by = (
+        "a wfpy before 1.5.0" if version is None else f"another build of wfpy {wfpy.__version__}"
+    )
+    assert said.startswith(
+        f"{where}: the workflow's graph is not the run's (its actors, their kinds or its "
+        f"connections). The run was made by {made_by}, and this is wfpy {wfpy.__version__}, "
+    ), said
+    assert "no queue of its own" in said and "changed since the run" not in said, said
+
+
+def test_a_run_records_the_scheme_of_its_graph(tmp_path: Path) -> None:
+    run_dir = _failed_run(tmp_path)
+    checkpoint = json.loads((run_dir / "run.wf-checkpoint.json").read_text())
+    head = json.loads((run_dir / "run.wf-journal.jsonl").read_text().splitlines()[0])["header"]
+    assert checkpoint["graphScheme"] == head["graphScheme"] == GRAPH_SCHEME == 2

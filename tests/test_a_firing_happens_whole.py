@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -323,6 +324,30 @@ def test_an_agents_turn_whose_entry_fails_is_not_asked_again(
     assert calls == ["call"]
 
 
+def test_no_firing_starts_on_the_output_of_a_firing_whose_entry_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The order the reviewer of pull request 153 met once, forced: a firing
+    whose entry could not be written has queued its output, and its error
+    reaches the scheduler only when its worker has returned, which a loaded
+    machine delays past the scheduler's next look (0.1 s at most). No
+    firing starts on that output meanwhile: the run is failing from the
+    moment the write failed (``_wf_failing``), so the checkpoint holds the
+    output on its queue and no consumer's entry comes without its
+    producer's."""
+    real = runner._atomic_firing.raise_unjournalled
+
+    def late(self: Any) -> None:
+        if self.unjournalled is not None:
+            time.sleep(0.5)
+        real(self)
+
+    monkeypatch.setattr(runner._atomic_firing, "raise_unjournalled", late)
+    test_an_agents_turn_whose_entry_fails_is_not_asked_again(tmp_path, monkeypatch)
+    lines = (tmp_path / "wf-out" / "first" / "run.wf-journal.jsonl").read_text().splitlines()
+    assert [json.loads(line).get("actor") for line in lines[1:]] == []
+
+
 def test_a_firings_entry_comes_before_its_outputs_are_queued(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -414,18 +439,20 @@ def test_a_replayed_firing_whose_entry_fails_is_done(
     assert FIRED == ["x"]
 
 
-def test_a_nested_output_that_cannot_be_passed_on_stays_in_the_child(
+def test_a_nested_output_that_cannot_be_passed_on_fails_its_firing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A nested workflow passes its outputs on as they come: one whose
-    passing fails stays in the child's output queue, not lost."""
+    """A nested workflow's output port has no queue: the producer's firing
+    puts its token on the parent's queue, so one whose passing on fails
+    (the copy into the run's folder, here) fails that firing, its input
+    given back in the child and nothing on the parent's queue, not lost."""
     real = runner._streamed_output_path
     broken = {"on": True}
 
-    def passed(plan: Any, port_name: str, value: Any, out_dir: Path) -> Any:
+    def passed(plan: Any, port_name: str, value: Any, copied: Any = None) -> Any:
         if broken["on"]:
             raise Broken("passing it on")
-        return real(plan, port_name, value, out_dir)
+        return real(plan, port_name, value, copied)
 
     monkeypatch.setattr(runner, "_streamed_output_path", passed)
     checkpoint, outputs = _fail_then_resume(
@@ -433,7 +460,7 @@ def test_a_nested_output_that_cannot_be_passed_on_stays_in_the_child(
     )
 
     child = checkpoint["plan"]["actors"]["c"]["subPlan"]
-    assert _queues(child)["a.Out-->WF.Out"] == ["x!"]
+    assert _queues(child) == {"WF.Text-->a.In": ["x"]}
     assert _queues(checkpoint["plan"])["c.Out-->b.In"] == []
     assert outputs == {"Out": ["x!?"]}
 

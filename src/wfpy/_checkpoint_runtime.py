@@ -287,7 +287,12 @@ def graph_fingerprint(plan: Any) -> str:
 
 
 def _graph_shape(plan: Any) -> dict[str, Any]:
-    return {
+    """Every edge the source writes: the plan's queues, and a nested
+    workflow's output edges (`runner._Outlet`, which are no queue), each
+    with the queues it puts on, so that a child whose output port another
+    node feeds is another graph. A plan with no such edge says none, as
+    before them."""
+    shape: dict[str, Any] = {
         "actors": [
             [a.name, a.kind, type(a.instance).__name__]
             + ([_graph_shape(a.sub_plan)] if a.sub_plan is not None else [])
@@ -295,6 +300,10 @@ def _graph_shape(plan: Any) -> dict[str, Any]:
         ],
         "queues": [q.id for q in plan.all_queues],
     }
+    outlets = getattr(plan, "outlets", None)
+    if outlets:
+        shape["outlets"] = [[o.id, [t.id for t in o.targets]] for o in outlets]
+    return shape
 
 
 def _instance_state(actor: Any) -> dict[str, Any]:
@@ -525,6 +534,7 @@ def write_checkpoint(
     checkpoint: dict[str, Any] = {
         "version": VERSION,
         "wfpyVersion": wfpy_version(),
+        "graphScheme": GRAPH_SCHEME,
         "runId": run_id,
         "workflowName": workflow_name,
         "sourcePath": source_path,
@@ -557,13 +567,22 @@ def wfpy_version() -> str:
     return str(__version__)
 
 
-def graph_changed(where: Path, recorded: Any) -> str:
+#: How wfpy reads a source into the graph its fingerprint hashes, recorded
+#: beside the version (`graphScheme` of the checkpoint and the journal's
+#: header), so that a run of a build of the same version that read it
+#: otherwise is told so. 2: a nested workflow's output port has no queue of
+#: its own (`runner._Outlet`). A run that records none was made before it.
+GRAPH_SCHEME = 2
+
+
+def graph_changed(where: Path, recorded: Any, scheme: Any = None) -> str:
     """Why a run cannot be resumed when its graph is not the one the plan
     has: the person's wiring, or, for a run of another wfpy (``recorded``,
-    the run's `wfpyVersion`, absent before 1.5.0), wfpy's own reading of
+    the run's `wfpyVersion`, absent before 1.5.0; ``scheme``, its
+    `graphScheme`, absent before `GRAPH_SCHEME` 2), wfpy's own reading of
     the same source."""
     now = wfpy_version()
-    if recorded == now:
+    if recorded == now and scheme == GRAPH_SCHEME:
         return (
             f"{where}: the workflow's graph changed since the run (its actors, their kinds "
             "or its connections). An action's code can change before a resume; its wiring "
@@ -573,15 +592,21 @@ def graph_changed(where: Path, recorded: Any) -> str:
         f"{where}: the workflow's graph is not the run's (its actors, their kinds or its "
         "connections)."
     )
-    made_by = (
-        f"wfpy {recorded}" if isinstance(recorded, str) and recorded else "a wfpy before 1.5.0"
-    )
+    if not (isinstance(recorded, str) and recorded):
+        made_by = "a wfpy before 1.5.0"
+    elif recorded == now:
+        # The same version, another reading of the source: a build between
+        # two releases (an install that follows a checkout).
+        made_by = f"another build of wfpy {recorded}"
+    else:
+        made_by = f"wfpy {recorded}"
     return (
         f"{said} The run was made by {made_by}, and this is wfpy {now}, whose graph of the "
         "same source can differ: wfpy 1.5.0 joins two ports connected twice once, and "
         "names a node made without a name (in a comprehension, in a connect()) from its "
         "definition, and a node, an if_ or a loop by the name the statement that makes it "
-        "binds it to, which a later second name does not change. If the source "
+        "binds it to, which a later second name does not change, and gives a nested "
+        "workflow's output port no queue of its own. If the source "
         "did not change, run the workflow again from its start: a resume, at a step too, "
         "takes the graph the run had. If it did, an "
         "action's code can change before a resume; its wiring cannot."
@@ -653,7 +678,11 @@ def restore_checkpoint(
         reasons = "; ".join(checkpoint.get("notResumable") or ["no reason recorded"])
         raise ValueError(f"{checkpoint_path} cannot be resumed: {reasons}")
     if checkpoint.get("graph") != graph_fingerprint(plan):
-        raise ValueError(graph_changed(checkpoint_path, checkpoint.get("wfpyVersion")))
+        raise ValueError(
+            graph_changed(
+                checkpoint_path, checkpoint.get("wfpyVersion"), checkpoint.get("graphScheme")
+            )
+        )
     context = checkpoint.get("context") or {}
     try:
         restore(plan, checkpoint["plan"])
