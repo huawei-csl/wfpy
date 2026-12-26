@@ -395,14 +395,16 @@ class _atomic_firing:
         self.taken: list[tuple[Queue, Any]] = []
         self.put: list[tuple[Queue, Any]] = []
         # The files it copied into a parent's folder (a nested workflow's
-        # output, `_Outlet`), removed if it does not happen; the plans whose
-        # queues it put tokens on, woken once they are queued.
-        self.copied: list[str] = []
+        # output, `_Outlet`), removed if it does not happen, or by the look
+        # of a stop at once that cuts it; the plans whose queues it put
+        # tokens on, woken once they are queued.
+        self.copied = _stop_runtime.Copies(said)
         self.wakes: list[FifoPlan] = []
         self.unjournalled: BaseException | None = None
         if said is not None:
-            # What the look says it had taken, if it cuts it.
+            # What the look says it had taken, and removes, if it cuts it.
             said.tokens = self.taken
+            said.copies = self.copied
 
     def happened(self) -> bool:
         """The body returned: the firing ended, unless the stop at once's
@@ -504,9 +506,7 @@ class _atomic_firing:
 
     def _remove_copies(self) -> None:
         """The files copied for outputs that are not queued: gone with them."""
-        for path in self.copied:
-            with contextlib.suppress(OSError):
-                os.unlink(path)
+        self.copied.remove()
 
 
 class Queue:
@@ -1331,13 +1331,20 @@ def _collect_ready_actors(
     return ready
 
 
+def _copy_into(src: str, out: Any) -> None:
+    """Copy the bytes of the file *src* into *out*, a file opened for
+    writing."""
+    with open(src, "rb") as source:
+        shutil.copyfileobj(source, out)
+
+
 def _streamed_output_path(
-    plan: FifoPlan, port_name: str, value: Any, copied: list[str] | None = None
+    plan: FifoPlan, port_name: str, value: Any, copied: "_stop_runtime.Copies | None" = None
 ) -> Any:
     """A nested workflow's output token as its parent gets it: a file copied
     into the folder of the run (the plan's `streamed_out_dir`), named for
     the instance, its firing and the token's index; any other value as it
-    is. *copied*, the firing's list of the files it copied."""
+    is. *copied*, the firing's copies (`_stop_runtime.Copies`)."""
 
     port_desc = plan.wf_output_ports.get(port_name)
     if isinstance(value, Resource):
@@ -1363,16 +1370,26 @@ def _streamed_output_path(
         dst = out_dir / f"{stem}{ext}"
     else:
         dst = out_dir / f"{stem}__{index}{ext}"
+    if not os.path.isfile(locator):
+        logger.warning("Cannot materialize output — source missing: %s", locator)
+        return str(dst)
     # Made beside its name and renamed: the name a token carries is a whole
     # file or none, whenever the process ends. Both go with a firing that
-    # does not happen (`_atomic_firing`); a part left by a process ended in
-    # the middle is a hidden `.part` no token names.
-    part = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.part")
-    if copied is not None:
-        copied.extend((str(part), str(dst)))
-    _copy_file_safe(locator, str(part))
-    if os.path.exists(part):
-        os.replace(part, dst)
+    # does not happen (`_atomic_firing`) and with one a stop at once cuts
+    # (`_stop_runtime.Copies`, written through the file it opened: a part
+    # the look removed is in no folder); a part is left only by a process
+    # killed outright in the copy, a hidden `.part` no token names.
+    part = str(dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.part"))
+    copies = copied if copied is not None else _stop_runtime.Copies()
+    os.makedirs(out_dir, exist_ok=True)
+    out = copies.open(part)
+    if out is None:  # cut: none of its outputs is queued
+        return str(dst)
+    with out:
+        _copy_into(locator, out)
+    with contextlib.suppress(OSError):
+        shutil.copystat(locator, part)
+    copies.place(part, str(dst))
     return str(dst)
 
 
@@ -3651,6 +3668,21 @@ def _step_viewer(actor: RuntimeActor, plan: FifoPlan, verbose: bool) -> bool:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _given_outputs(plan: FifoPlan) -> dict[str, list[Any]]:
+    """The outputs a run that did not finish had given: the tokens on its
+    output queues, each port that holds one, as the files stand (a stop at
+    once's, what its look found: a firing it cut queues nothing). A `File`
+    is its path in the run's `work/`, not copied out as a finished run's
+    are. The trace's ``leftovers`` leave these queues out: their tokens are
+    the run's outputs, said in the record."""
+    given: dict[str, list[Any]] = {}
+    for port_name, queues in plan.wf_output_queues.items():
+        values = [value for queue in queues for value in queue.peek(queue.size())]
+        if values:
+            given[port_name] = values
+    return given
+
+
 def _drop_unstarted_run(run_out_dir: Path, journal: Any, wdir: Path | None = None) -> None:
     """Remove what ``run()`` made for a run it then refused: its journal,
     still empty, its work folder and its folder, each only if empty (a
@@ -4286,10 +4318,17 @@ def run(
         )
         if control.resume_by in _journal_runtime.AT_A_STEP:
             error_info["resumableAtStep"] = control.resumable_at
+            # The firings that ended past that step, whole in the journal (in
+            # a composite whose own firing has no step): a resume there
+            # replays them, and the IDE shows them as having run.
+            past = _journal_runtime.past_the_step_said(run_out_dir, control.resumable_at)
+            if past:
+                error_info["firingsEndedPastTheStep"] = past
         error_info["resumeBy"] = control.resume_by
         _persist_run_record(
-            finished_at_err, {}, error=error_info, writer="run" if checkpoint else "stop"
-        )
+            finished_at_err, _given_outputs(plan), error=error_info,
+            writer="run" if checkpoint else "stop",
+        )  # fmt: skip
 
     stream_ended = threading.Lock()
 
@@ -4338,9 +4377,13 @@ def run(
                 _art_runtime.cut_writes(run_out_dir, spare=threading.get_ident())
                 took_over = not ledger.appended and not (run_out_dir / "run.wf-run.json").is_file()
             if record or took_over:
-                # The firings that had ended at the look, whole in the files.
+                # The firings that had ended at the look, whole in the files;
+                # RECORD_WRITE_S counts the writes from the end of this wait.
                 stop.wait_for_closing(_stop_runtime.CLOSING_WAIT_S)
+                control.writing_from = time.monotonic()
                 _record_failure(KeyboardInterrupt(), checkpoint=False)
+            else:
+                control.writing_from = time.monotonic()
         finally:
             control.record_written = True
             _end_event_stream("stopped")
@@ -4397,7 +4440,8 @@ def run(
         else:
             error = {"message": "KeyboardInterrupt"}
             entry = _run_finalization.ledger_entry(
-                plan, rid, wf_def, run_out_dir, started_at, datetime.now(timezone.utc), {},
+                plan, rid, wf_def, run_out_dir, started_at, datetime.now(timezone.utc),
+                _given_outputs(plan),
                 inputs=inputs if record_inputs is None else record_inputs,
                 has_external=has_external, resumed_from=resumed_from, extra=resume_extra,
             )  # fmt: skip

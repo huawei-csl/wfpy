@@ -700,8 +700,15 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
     if resume_by in _journal_runtime.AT_A_STEP:
         command.append(_option_word("--resume-from", run_dir.resolve()))
         command.append(_option_word("--at-step", exc.steps if resume_by == "step" else 0))
-        if resume_by == "step":
+        if resume_by == "step" and exc.steps:
             return f"{stopped}; resume it at its last step: {shlex.join(command)}"
+        if resume_by == "step":
+            # No step whole, and firings its journal holds whole: step 0
+            # replays them (`_journal_runtime.entries_at_step`).
+            return (
+                f"{stopped}; resume it past the firings its journal holds: "
+                f"{shlex.join(command)}"
+            )
         # No step written (none ended, or its trace was not): the run starts
         # again from its inputs, which its journal holds.
         return f"{stopped}; resume it from its start: {shlex.join(command)}"
