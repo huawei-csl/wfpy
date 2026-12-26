@@ -194,7 +194,9 @@ def test_a_node_whose_class_is_not_read_is_not_said_to_be_wrong(tmp_path: Path) 
         "from elsewhere import Unknown\n",
     ).replace('Up(tag="t")', "Unknown()")
     nodes = {n["id"]: n for n in _graph(_file(tmp_path, text))["nodes"]}
-    assert "metadata" not in nodes["t"]
+    # It says only that its type is not read (`type_not_read`).
+    said = (nodes["t"].get("metadata") or {}).get("diagnostics") or []
+    assert [d["code"] for d in said] == ["type_not_read"]
 
 
 # --- a dict with no key of the only output port ----------------------------

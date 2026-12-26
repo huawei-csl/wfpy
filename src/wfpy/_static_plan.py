@@ -46,6 +46,8 @@ _RUNTIME_KIND = {
 # What the runtime says of a node of that kind beside the kind.
 _KIND_FLAGS = {"viewer": "viewer", "source": "external", "streamblocks": "external"}
 _SCOPE_KINDS = {"then": "if-then", "else": "if-else", "body": "loop-body"}
+# The codes of a node's diagnostics the static reading gives, copied into its meta.
+_NODE_CODES = ("name_withheld", "block_not_read", "type_not_read")
 
 
 class _Shown:
@@ -713,7 +715,7 @@ def _document(
         said = [
             d
             for d in (flags.get("diagnostics") or [] if isinstance(flags, dict) else [])
-            if isinstance(d, dict) and d.get("code") in ("name_withheld", "block_not_read")
+            if isinstance(d, dict) and d.get("code") in _NODE_CODES
         ]
         if said:
             meta["diagnostics"] = [*(meta.get("diagnostics") or []), *said]
