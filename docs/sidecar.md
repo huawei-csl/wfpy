@@ -58,12 +58,18 @@ The graph is read from the source and nothing is run, so it is there for a
 file that does not import. It is one a reader can draw:
 
 - `nodes` lists the workflow's own inputs and outputs first (inputs by name,
-  then outputs by name), then the instances in the order written. An instance
-  is a call assigned to a name: `a = A()`, or each of `a, b = A(), B()`.
+  then outputs by name), then the instances, `if_` and `loop` constructs
+  included, in the order written. An instance is a call assigned to a name:
+  `a = A()`, or each of `a, b = A(), B()`. `wfpy plan --format graph` and the
+  drawing of a file that does not import list them in the same order.
 - Every node has `ports`. An instance's are those its class declares in
   `class Ports:` (a nested workflow's `inputs` and `outputs`, a `loop` or
   `if_`'s own), followed through the project's imports, then any port a
-  connection names that the declaration does not have.
+  connection names that the declaration does not have. A port that declares
+  an extension, by `ext=` or by its type (`Port[File(ext=".png")]`), says it
+  as `ext` beside its `type` (`"type": "File", "ext": ".png"`), as the
+  runtime's graph does; one written by a name (`ext=PNG`) is not followed,
+  and a port of none has no `ext`.
 - The `id` of a port is the `portId` an edge ends on, so each end of each edge
   is a port of a node of the graph. One case needs the side of the edge to
   tell: a workflow with an input and an output of one name has the port
@@ -71,6 +77,11 @@ file that does not import. It is one a reader can draw:
   input's and the `to` end the output's.
 - A name the workflow assigns is a local of it and no port of the workflow:
   `src = a.Out` then `connect(src, b.In)` adds no input `src`.
+- Only the statements of the builder's own body are read (with a `with`
+  scope's and those of a helper function of the same file it calls), never a
+  Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
+  written inside one is not in the graph, though a run makes it. Write the
+  branches and loops of the graph with `if_()` and `loop()`, which are drawn.
 
 ```json
 {
@@ -147,6 +158,163 @@ the direction is stated.
 A direction written by a name (`direction=OUT`) is stated, and this reading
 does not follow the name: the port is drawn by its name, no warning is given
 for it, and no connection is refused for it.
+
+Two wiring mistakes the runtime warns of when the graph is built are said on
+the node too, in the runtime's words and at the later `connect()`: a producer
+connected into an input port after another (code `second_producer`, on the
+node of the input, an `if_`'s `cond` and a `loop`'s `iter` included; not for a
+viewer, which reads every producer), and a
+`connect()` of two ports already connected (code `duplicate_connection`, on
+the node the connection goes into, or on its producer when it goes into an
+output of the workflow). The second of two such `connect()` calls is one edge
+with the first, here and at run time: the graph has one edge for the pair.
+Only what the source shows is said: nothing is said of a `connect()` inside
+a helper function, which the runtime warns of.
+
+The body is read in the order it runs, and a name stands, at each statement,
+for the node it holds there: `q = p` makes `q` stand for `p`'s node, and a
+name bound again (`p = Up()` once more, in `then` and in `else_`) for the new
+one, so that each `connect()` is on the node it names when it runs. Each node
+is named as the run names it, by one rule: the name the statement that makes
+it binds it to (`p = Up()`, `p: Up = Up()`, `(p := Up())`, `a = b = Up()`
+gives `a`, `e = helper(8)` where the helper returns the node it makes, or a
+name it binds that node to), never a later second name (`q = p`, a loop
+variable, a tuple). Where that name no longer holds the node at the end of the
+body, or the statement binds no single name (a `for`'s list, a call's
+argument, a tuple), the node takes, of the names that hold it at the end, the
+one bound first in the body's text; with none, the name the runtime made it
+with (`up`, `up_1`, ... by class; a name the body writes wins, and such a node
+is numbered on). A global or a nonlocal is no name of the body's. A name bound
+or deleted inside an `if`, a loop's body, a `try` or a `match` is one this
+reading does not follow (a name only read there is not): a node whose name
+depends on one has its name withheld (it is called by the name it was made
+with, and its `metadata.nameWithheld` and a diagnostic of code `name_withheld`
+say which name and where), and an edge written through such a name ends on
+that name, on no node. A node made in the `connect()` itself
+(`connect(Src().Out, p.In)`) or in a `for`'s list (`for x in [Up()]:`, whose
+body is not read) is a node of the graph.
+
+The body is read without running it, so some of its blocks are not read: the
+body of a `for` (its list and its target are), a `while`, an `if`, a `try`, a
+`match`, a `with` written on one line, and a `def` or a `class` written in the
+body. A `with` of an `if_` or a `loop` is read, and so is a helper function of
+the same file a statement calls (its own blocks the same way). Where a block
+that is not read writes anything of the graph (a `connect()`, an `if_()`, a
+`loop()`, or a call that may make a node, as below), the graph says so: one warning in its `errors` (`"severity":
+"warning"`, code `block_not_read`, at the block's line: "The connections
+written in the `for` at line 20 are not read without running the file: this
+drawing may lack them."), which does not make the graph `partial`, and the
+same code in `metadata.diagnostics` of each node the block uses by a name
+that holds it there. Nothing is drawn for such a block: no node, no edge. A
+block that writes nothing of the graph says nothing. The runtime's graph,
+which runs the body, has none of these. The document of a file that does not
+import (`wfpy plan --format graph --best-effort`) says the same, in its
+`errors` and in the nodes' `meta.diagnostics`.
+
+A call of the body is a node of this reading only where it can make one,
+read without importing anything, from what its name is bound to
+(`_unread_blocks.Reader.makes_node`, the reader of the blocks above, so that
+what a block's warning counts as a node is what is drawn outside a block).
+It makes one: a class or a function with wfpy's `@task`, `@agent`, `@tool`,
+`@viewer`, `@streamblocks`, `@workflow`, `@source` or `@context`, a class
+derived from one, a function of the project that writes the graph itself (a
+helper, a factory), a workflow called by its name or an alias, the call of
+what a factory returns (`factory(...)()`) where the factory makes a node's
+type. It makes none,
+and is no node: a builtin (`len`, `dict`, `open`), a name of the standard
+library (a function, a class such as `Path`, a module's attribute such as
+`os.getcwd`), wfpy's own names that are no node's type (`Port[str](...)`), a
+method of a value (`home.join(...)`, `Path("x").with_suffix(".y")`), a class
+or a function of the project that is no node's type and writes nothing of the
+graph (a dataclass, a plain class, `plain(2)`). Such a name is no node
+anywhere: no edge is drawn through it, no name is withheld for it, it is not
+among the names the edit ops know, and an edit that names it (`connect`,
+`checkConnection`, `updateNodeParameter`, `deleteNode`, `renameNode`,
+`moveNode`, `wrapInIf`, `wrapInLoop`) is refused with `unknown node: n`. Where
+it is not known (a name a module outside the project and the standard library
+binds, a name of the body called by itself, a module's name bound to anything
+but a definition, a method of a node's type, which may be a factory), the call
+is drawn as a node, since withheld it would drop its connections, of kind
+`task` with the ports its connections name, and says so: a diagnostic of code
+`type_not_read` in its `metadata.diagnostics` (in the document of a file that
+does not import, its `meta.diagnostics`) names the name and why it is not
+read. No type is guessed. These are read in the text the engine holds, and a
+file of the project with a syntax fault in its repaired text, as the ports of
+its classes are; in `errors`, a file's `syntax_error`s come before the
+warnings.
+
+The codes of a graph's warnings: `port_without_direction`, `second_producer`,
+`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`.
+The code of its errors: `syntax_error`.
+
+A nested workflow's node says the `*args` and `**kwargs` its body ran with in
+`meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
+`type`, `value`, `expression`), read only: they are not in `parameters` or
+`definitionParams`, whose every name an editor offers to set. `expression`
+is the call's own text of the arguments each takes, in their order (`2, 3`;
+`z=9`; `""` for none); it is left out where the source does not say which
+arguments those are (`child(*xs)`, `**kw` for `**extra`) and for a node a
+helper's call makes. The static export says the same entries in the node's
+`metadata.variadicParameters`, without `value`, which only a run knows.
+`updateNodeParameter` and `createNode` refuse to write one of them by its
+name, with code `variadic_parameter` and a message an editor can show:
+`rest=(4, 5)` written in the call is no value of `*rest` but one more keyword
+for `**extra`.
+
+`updateDefinitionParameter` edits a signature as Python reads it: a
+parameter that exists is changed where it is, whatever its kind
+(positional-only, positional-or-keyword, `*args`, keyword-only, `**kwargs`),
+and its uses in the body are renamed with it; a new one goes where no call
+binds otherwise (keyword-only, last, where the signature has `*args` or a
+bare `*`; else the last positional-or-keyword parameter; one without a
+default after a bare `*` written for it where a positional parameter has a
+default). The edit accounts for every use of the callable's name in the
+file, and of each class of the file that takes its `__init__` or its fields
+from it: a use is either a call it binds (through the names bound to it, `g =
+f` and `h = g = f` in any scope, the spreads it reads, the calls of a
+subclass that takes the `__init__`, a subclass's `super().__init__(...)` and
+`Base.__init__(self, ...)`), or a use it cannot read (the name passed as a
+value, `functools.partial(f, ...)`, kept in a list or an object, a decorator,
+`cls(...)` in a classmethod). A read of an attribute (`f.__name__`, `C.make`),
+an annotation and an `isinstance` call nothing. With a use it cannot read, an
+edit that could change a caller (a rename, a parameter without a default, one
+a positional argument could reach, a default taken away) is refused with that
+use's line; one that cannot (a keyword-only parameter with a default, a
+default, a type) is written. A name a scope binds otherwise (a parameter `f`
+of another function) is no use. A rename renames each binding of the old name
+in the body with its reads (an assignment, a loop's, a `with`'s, an
+`except`'s, a `:=`, a `match` capture, an import's name, written `as <new>`
+where it had none; a function inside that declares it `nonlocal`), and is
+refused where the body binds it by a `def` or a `class` (whose `__name__`
+would change), by `import pkg.sub`, or reads names by their text
+(`locals()`, `vars()`, `eval`, `exec`). An `__init__` is written into a class
+that has none only where nothing else makes its instances: not where a
+decorator (a dataclass's, attrs', wfpy's `@workflow`, whose class takes no
+parameters), a base (a class's, a `NamedTuple`'s), a metaclass or a
+`__new__` does. It is refused, nothing written, with one of these codes:
+`duplicate_parameter`, `parameter_order` (a positional parameter without a
+default after one with), `variadic_default`, `parameter_name_taken` (the
+body uses the new name, or binds the old one in a way the rename cannot
+keep), `call_binding_changed` (a call of the file would give an argument to
+another parameter, or no longer bind: `details.call` and `details.line` name
+it), `call_unread` (a use the edit cannot read, or a call that spreads too
+many arguments to be read: `details.call` and `details.line`),
+`init_made_elsewhere`, `invalid_signature`. A task's field is renamed the
+same way (its methods' `self.<old>` too), in its class and in each subclass's
+nodes, and refused where a node of the file gives the old name or a use of
+the class is one the edit cannot read; a new field is written with a
+`parameter_not_given` warning for each node of the file that does not give
+it. Calls in other files are not read.
+
+A workflow written as a class (`@workflow class W`) is drawn from its `Ports`
+and the `connections` it writes as a list of name pairs.
+
+`connect` and `checkConnection` refuse a connection the workflow already
+writes, with code `duplicate_connection`, the line of that `connect()` in
+`details.line`, and a message an editor can show (`a.Out is already connected
+to b.In at line 20. One connection joins two ports: wfpy would keep the first
+and ignore a second.`). Where a node's name is bound more than once, only the
+block the new `connect()` goes in is read for it.
 
 #### A file that does not parse
 

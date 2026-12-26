@@ -46,6 +46,8 @@ _RUNTIME_KIND = {
 # What the runtime says of a node of that kind beside the kind.
 _KIND_FLAGS = {"viewer": "viewer", "source": "external", "streamblocks": "external"}
 _SCOPE_KINDS = {"then": "if-then", "else": "if-else", "body": "loop-body"}
+# The codes of a node's diagnostics the static reading gives, copied into its meta.
+_NODE_CODES = ("name_withheld", "block_not_read", "type_not_read")
 
 
 class _Shown:
@@ -110,11 +112,18 @@ def static_graph_document(
     index.use_text(file_path, source_text)
     if workflow_name is None and tree is not None:
         workflow_name = _default_workflow(tree, index, file_path)
-    try:
-        engine = RewriteEngine(file_path, module, source_text, faults)
-        payload = engine.export_workflow_graph(workflow=workflow_name, include_nested=False)
-    except RewriteError:
-        return None
+    written_as_class = (
+        _class_workflow(tree, workflow_name) if tree is not None and workflow_name else None
+    )
+    if written_as_class is not None:
+        # A workflow written as a class: the sidecar's export reads functions.
+        payload = _class_workflow_payload(written_as_class, source_text, index, file_path)
+    else:
+        try:
+            engine = RewriteEngine(file_path, module, source_text, faults)
+            payload = engine.export_workflow_graph(workflow=workflow_name, include_nested=False)
+        except RewriteError:
+            return None
 
     document, doc_ids = _document(payload, index, file_path)
 
@@ -133,6 +142,89 @@ def static_graph_document(
             owner = owner_of(tree, int(raised["line"]))
             _flag(document, payload, doc_ids, owner, str(raised["message"]))
     return document
+
+
+# ── A workflow written as a class ───────────────────────────────────────
+
+
+def _class_workflow(tree: ast.Module, name: str) -> ast.ClassDef | None:
+    """The top-level `@workflow` class `name` of the file, if it is one."""
+    for statement in tree.body:
+        if (
+            isinstance(statement, ast.ClassDef)
+            and statement.name == name
+            and any(_decorator_name(d) == "workflow" for d in statement.decorator_list)
+        ):
+            return statement
+    return None
+
+
+def _class_workflow_payload(
+    node: ast.ClassDef, text: str, index: ProjectIndex, file_path: str
+) -> dict[str, Any]:
+    """The static reading of a workflow written as a class, in the sidecar's
+    shape: its boundary ports (`inputs=`/`outputs=` of its decorator, else
+    its `Ports`, each on the side the runtime takes it for) and the
+    `connections` its body writes as a literal list of name pairs, which the
+    runtime connects as the workflow's own ports (`runner._build_workflow_graph`)."""
+    from wfpy._project_index import workflow_ports
+
+    declared = workflow_ports(text, Path(file_path), cast(Any, node))
+    if not declared:
+        declared = declared_ports(index, file_path, node.name) or []
+    nodes: list[dict[str, Any]] = []
+    for direction, kind in (("in", "wf-input"), ("out", "wf-output")):
+        for port in sorted(
+            (p for p in declared if p.get("direction") == direction),
+            key=lambda p: str(p.get("name")),
+        ):
+            name = str(port.get("name"))
+            entry: dict[str, Any] = {
+                "id": f"wf:{name}",
+                "name": name,
+                "direction": "out" if kind == "wf-input" else "in",
+                "type": port.get("type", "any"),
+                "role": "data",
+            }
+            if isinstance(port.get("ext"), str) and port["ext"]:
+                entry["ext"] = port["ext"]
+            if port.get("line"):
+                entry["location"] = {"file": file_path, "line": port["line"]}
+            node_id = f"{'wf:input' if kind == 'wf-input' else 'wf:output'}:{name}"
+            nodes.append(
+                {
+                    "id": node_id,
+                    "kind": kind,
+                    "label": name,
+                    "scope": "scope:root",
+                    "ports": [entry],
+                }
+            )
+    edges: list[dict[str, Any]] = []
+    for statement in node.body:
+        if not (
+            isinstance(statement, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "connections" for t in statement.targets)
+            and isinstance(statement.value, (ast.List, ast.Tuple))
+        ):
+            continue
+        for pair in statement.value.elts:
+            ends = pair.elts if isinstance(pair, (ast.Tuple, ast.List)) else []
+            names = [
+                e.value for e in ends if isinstance(e, ast.Constant) and isinstance(e.value, str)
+            ]
+            if len(ends) != 2 or len(names) != 2:
+                continue
+            edges.append(
+                {
+                    "id": f"e{len(edges) + 1}",
+                    "from": {"kind": "workflow", "port": names[0], "portId": f"wf:{names[0]}"},
+                    "to": {"kind": "workflow", "port": names[1], "portId": f"wf:{names[1]}"},
+                    "scope": "scope:root",
+                    "location": {"file": file_path, "line": statement.lineno},
+                }
+            )
+    return {"workflow": node.name, "nodes": nodes, "edges": edges}
 
 
 # ── From the static reading to the runtime's document ──────────────────
@@ -449,14 +541,10 @@ def _document(
     controls: dict[str, Any] = {}
     # The instances a name is bound to, in the order of the source.
     bound: dict[str, list[_Bound]] = {}
-    actors: list[tuple[tuple[int, int], int, _Bound, ActorRecord]] = []
+    actors: list[tuple[int, _Bound, ActorRecord]] = []
     declared: dict[int, tuple[str, dict[str, Any] | None, dict[str, str]]] = {}
-    first: dict[str, int] = {}
-    last: dict[str, int] = {}
-    for position, node in enumerate(payload_nodes):
-        first.setdefault(str(node.get("id", "")), position)
-        last[str(node.get("id", ""))] = position
-    made: dict[str, int] = {}
+    # Where each node and control construct is made in the body.
+    made_at: dict[tuple[str, str], int] = {}
 
     for position, node in enumerate(payload_nodes):
         name = str(node.get("id", ""))
@@ -467,6 +555,8 @@ def _document(
             port = ports[0] if ports else {}
             names = graph.input_names if kind == "wf-input" else graph.output_names
             names[label] = _Shown(str(port.get("type", "any")))
+            if isinstance(port.get("ext"), str) and port["ext"]:
+                graph.port_exts[label] = port["ext"]
             place = _place(port.get("location"), file_path)
             if place:
                 graph.port_sources.setdefault(label, place)
@@ -495,6 +585,7 @@ def _document(
                     scopes[f"{written_in}/{inside}"] = record.scopes[branch]
             controls[name] = record
             doc_ids[position] = record.node_id
+            made_at[("control", record.node_id)] = position
             continue
         ref = str(node.get("ref", ""))
         found = declared_as(index, file_path, ref)
@@ -509,14 +600,9 @@ def _document(
             if statement is not None:
                 defined_at = {"file": str(definition.file), "line": statement.lineno}
         class_name = ref.split("(")[0].split(".")[-1] or ref
-        count = made.get(class_name, 0)
-        made[class_name] = count + 1
+        # The sidecar named the node as a run names it (`_node_names`), or
+        # withheld its name and said why (`nameWithheld`).
         key = name
-        if last[name] != position:
-            # The name is bound again further down, and the runtime names a
-            # node by the name it has at the end. This one keeps the name it
-            # was made with (`graph.WorkflowGraph.register_actor`).
-            key = f"{class_name.lower()}_{count}" if count else class_name.lower()
         instance = _Instance(class_name, key)
         line = (node.get("location") or {}).get("line")
         binding = _Bound(
@@ -528,11 +614,10 @@ def _document(
         actor = ActorRecord(
             instance_name=key, instance=instance, meta=_Meta(runtime_kind), scope_id=scope
         )
-        # `graph.actors` in the runtime's order: a node that kept the name it
-        # was made with stays where it was made, a named one is where its
-        # name was first bound.
-        order = (0, position) if key != name else (1, first[name])
-        actors.append((order, position, binding, actor))
+        # `graph.actors` in the runtime's order: the order the body makes
+        # the nodes, whatever they are named (`rename_actor_instance` keeps
+        # a renamed node's place).
+        actors.append((position, binding, actor))
         declared_directions = {
             str(entry["attr"]): str(entry["declared"])
             for entry in (declared_ports(index, file_path, ref) if ref else None) or []
@@ -542,7 +627,7 @@ def _document(
         doc_ids[position] = f"node:{scope}:{key}"
 
     taken: set[str] = set()
-    for _order, position, binding, actor in sorted(actors, key=lambda entry: entry[0]):
+    for position, binding, actor in actors:
         key = actor.instance_name
         while key in taken:  # two nodes cannot share a name in one graph
             key += "_"
@@ -552,7 +637,16 @@ def _document(
             doc_ids[position] = f"node:{actor.scope_id}:{key}"
         taken.add(key)
         graph.actors[key] = actor
-        graph._creation_order.append(("actor", key))
+        made_at[("actor", key)] = position
+    # Nodes and control constructs in the body's order, as the runtime's
+    # `_creation_order` has them (the export lists them so).
+    graph._creation_order = sorted(made_at, key=lambda entry: made_at[entry])
+    # A control construct is named as the body binds it, as the runtime
+    # names it once the body has returned (`WorkflowGraph.rename_control_node`):
+    # the last one bound to a name.
+    for name, record in controls.items():
+        if name.isidentifier():
+            graph.rename_control_node(record.node_id, name)
 
     for edge in payload.get("edges", []):
         ends: list[Any] = []
@@ -571,7 +665,8 @@ def _document(
                 ends.append(_Port(binding.instance, binding.port_names.get(port, port)))
         if len(ends) != 2:
             continue  # an end on a name the workflow does not bind
-        graph.connections.append(
+        # A pair of ports joined twice is one edge, as in the runtime's graph.
+        graph.add_connection(
             Connection(
                 from_port=cast(Any, ends[0]),
                 to_port=cast(Any, ends[1]),
@@ -603,13 +698,27 @@ def _document(
             meta["agent"] = read["agent"]
             if isinstance(read.get("definitionAnnotations"), list):
                 meta["definitionAnnotations"] = read["definitionAnnotations"]
+        if isinstance(read, dict) and isinstance(read.get("variadicParameters"), list):
+            # A workflow's `*rest` and `**extra`, with the call's text of
+            # what each takes; the value is a run's.
+            meta["variadicParameters"] = read["variadicParameters"]
         place = _place(node.get("location"), file_path)
         if place:
             meta["source"] = place
         if defined_at:
             meta["referencedSource"] = defined_at
-        # What the static reading flagged: a class of a file that does not parse.
+        # What the static reading flagged: a class of a file that does not parse,
+        # a name it does not know (`nameWithheld`).
         flags = node.get("metadata")
+        if isinstance(flags, dict) and flags.get("nameWithheld"):
+            meta["nameWithheld"] = flags["nameWithheld"]
+        said = [
+            d
+            for d in (flags.get("diagnostics") or [] if isinstance(flags, dict) else [])
+            if isinstance(d, dict) and d.get("code") in _NODE_CODES
+        ]
+        if said:
+            meta["diagnostics"] = [*(meta.get("diagnostics") or []), *said]
         if isinstance(flags, dict) and flags.get("isErrored"):
             meta["isErrored"] = True
             meta["errorMessage"] = f"SyntaxError: {flags.get('errorMessage', '')}"
@@ -649,6 +758,19 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
     for error in payload.get("errors") or []:
         location = error.get("location") if isinstance(error, dict) else None
         if not isinstance(location, dict):
+            continue
+        if error.get("code") == "block_not_read":
+            # A warning of the reading, not a fault: said as the sidecar says it.
+            errors.append(
+                {
+                    "message": str(error.get("message", "")),
+                    "file": str(location.get("file", "")),
+                    "line": location.get("line"),
+                    "column": location.get("column"),
+                    "severity": "warning",
+                    "code": "block_not_read",
+                }
+            )
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
         if place in seen:
@@ -692,6 +814,7 @@ def _port(
         "name": name,
         "direction": directions.get(attr) or port.get("direction", "in"),
         "type": port.get("type", "any"),
+        **({"ext": port["ext"]} if isinstance(port.get("ext"), str) and port["ext"] else {}),
         "role": port.get("role", "data"),
     }
     place = _place(port.get("location"), file_path)

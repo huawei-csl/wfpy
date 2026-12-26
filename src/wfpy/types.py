@@ -230,10 +230,25 @@ def type_text(source: str, names: ResourceNames | None = None) -> str:
     compared by their types. `names` are the file's names for the types
     (`resource_names`); without them a type goes by wfpy's own name. Any
     other type is its source text, and so is one that cannot be made."""
+    made = _made_resource(source, names)
+    return source if made is None else made.as_type()
+
+
+def type_ext(source: str, names: ResourceNames | None = None) -> str | None:
+    """The extension of a port type written as `source`, read as `type_text`
+    reads it (`File(ext=".png")`, `Resource('.md')`); None for a type that
+    is not a resource of literal arguments, or one of no extension."""
+    made = _made_resource(source, names)
+    return made.ext if made is not None and made.ext else None
+
+
+def _made_resource(source: str, names: ResourceNames | None) -> Resource | None:
+    """The value a resource type written as `source` makes, when its
+    arguments are literals; None otherwise."""
     try:
         expression = ast.parse(source.strip(), mode="eval").body
         if not isinstance(expression, ast.Call):
-            return source
+            return None
         func = expression.func
         made: type[Resource] | None = None
         if isinstance(func, ast.Name):
@@ -243,14 +258,14 @@ def type_text(source: str, names: ResourceNames | None = None) -> str:
             known = base in ("wfpy", "wfpy.types") if names is None else base in names.modules
             made = _resource_types().get(func.attr) if known else None
         if made is None or any(keyword.arg is None for keyword in expression.keywords):
-            return source
+            return None
         args = [ast.literal_eval(arg) for arg in expression.args]
         kwargs = {
             str(keyword.arg): ast.literal_eval(keyword.value) for keyword in expression.keywords
         }
-        return made(*args, **kwargs).as_type()
+        return made(*args, **kwargs)
     except Exception:
-        return source
+        return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -360,13 +375,18 @@ class PortFactory:
         ext: str = "",
         validate: list[str] | None = None,
     ) -> PortDescriptor:
-        return PortDescriptor(
+        descriptor = PortDescriptor(
             name=name,
             port_type=self._type,
             direction=direction,
-            ext=ext,
+            ext=ext or _type_ext(self._type),
             validate=validate or [],
         )
+        if ext and _type_ext(self._type) and ext != _type_ext(self._type):
+            # Two extensions for one port: refused when the class is made
+            # (`extract_ports`), where the port has its name.
+            descriptor._ext_conflict = (ext, _type_ext(self._type))
+        return descriptor
 
     # Allow ``Port[int]()`` with no args — __set_name__ fills in the name.
     # Also allow bare ``Port[int]`` without calling (no parens).
@@ -375,9 +395,16 @@ class PortFactory:
             name=attr_name,
             port_type=self._type,
             direction="inout",
-            ext="",
+            ext=_type_ext(self._type),
             validate=[],
         )
+
+
+def _type_ext(port_type: Any) -> str:
+    """The extension a port's type gives it (``File(ext=".md")``), or ``""``.
+    A port's extension is its declaration's, by ``ext=`` or by its type."""
+    ext = port_type.ext if isinstance(port_type, Resource) else ""
+    return ext if isinstance(ext, str) else ""
 
 
 class Port(metaclass=_PortMeta):
@@ -416,6 +443,10 @@ class PortDescriptor:
     # share its declaration and however often their ports are read.
     _direction_warned: bool = dataclasses.field(
         default=False, init=False, repr=False, compare=False
+    )
+    # `ext=` and the type's extension, when the two differ (`PortFactory`).
+    _ext_conflict: tuple[str, str] | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
     )
 
     def __set_name__(self, owner: type, name: str) -> None:
@@ -534,6 +565,13 @@ def extract_ports(
             # class that writes it, so that a `Ports` that inherits it does
             # not come to hold it itself (its place in the order would move).
             setattr(written_in.get(attr_name, ports_cls), attr_name, desc)
+    for attr_name, desc in result.items():
+        if desc._ext_conflict is not None:
+            given, typed = desc._ext_conflict
+            raise TypeError(
+                f"{cls.__name__}.Ports.{attr_name}: two extensions, ext={given!r} and the "
+                f"type's {typed!r}. A port has one: give it by ext= or by the type, not both."
+            )
     for attr_name, desc in result.items():
         if desc.direction in ("in", "out") or desc._direction_warned:
             continue

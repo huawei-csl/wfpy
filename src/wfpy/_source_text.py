@@ -319,6 +319,69 @@ def call_expressions(
     return expressions
 
 
+def signature_from_ast(arguments: ast.arguments) -> inspect.Signature:
+    """The signature a ``def`` writes, read and not run: each parameter's
+    kind and whether it has a default (the default itself is not read)."""
+    P = inspect.Parameter
+    marker = object()
+    found: list[inspect.Parameter] = []
+    positional = [*arguments.posonlyargs, *arguments.args]
+    defaults = [None] * (len(positional) - len(arguments.defaults)) + list(arguments.defaults)
+    for arg, default in zip(positional, defaults):
+        kind = P.POSITIONAL_ONLY if arg in arguments.posonlyargs else P.POSITIONAL_OR_KEYWORD
+        found.append(P(arg.arg, kind, default=P.empty if default is None else marker))
+    if arguments.vararg is not None:
+        found.append(P(arguments.vararg.arg, P.VAR_POSITIONAL))
+    for arg, kw_default in zip(arguments.kwonlyargs, arguments.kw_defaults):
+        found.append(P(arg.arg, P.KEYWORD_ONLY, default=P.empty if kw_default is None else marker))
+    if arguments.kwarg is not None:
+        found.append(P(arguments.kwarg.arg, P.VAR_KEYWORD))
+    return inspect.Signature(found, __validate_parameters__=False)
+
+
+def variadic_expressions(
+    signature: inspect.Signature, found: tuple[str, ast.Call] | None
+) -> dict[str, str]:
+    """The source text of the arguments the call gives a ``*args`` and a
+    ``**kwargs`` of `signature`, by the parameter's name: each argument as
+    the call writes it, in its order, joined by ``", "`` (``"2, 3"``,
+    ``"z=9"``; ``""`` where it gives none). A spread is written as itself
+    where every element of it goes to ``*args`` (``"2, *xs"``); where one
+    may fill a named parameter instead (``child(*xs)``), and for
+    ``**kwargs`` wherever the call spreads a mapping (``**kw``), what it
+    gives is not known from the source and the name is left out."""
+    if found is None:
+        return {}
+    text, call = found
+    P = inspect.Parameter
+    params = list(signature.parameters.values())
+    named = [p for p in params if p.kind in (P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD)]
+    by_keyword = {p.name for p in params if p.kind in (P.POSITIONAL_OR_KEYWORD, P.KEYWORD_ONLY)}
+    expressions: dict[str, str] = {}
+    for param in params:
+        texts: list[str | None] = []
+        if param.kind is P.VAR_POSITIONAL:
+            if any(isinstance(arg, ast.Starred) for arg in call.args[: len(named)]):
+                continue
+            texts = [
+                segment(text, arg) if isinstance(arg, ast.Starred) else _argument_text(text, arg)
+                for arg in call.args[len(named):]
+            ]
+        elif param.kind is P.VAR_KEYWORD:
+            if any(keyword.arg is None for keyword in call.keywords):
+                continue
+            texts = [
+                segment(text, keyword)
+                for keyword in call.keywords
+                if keyword.arg not in by_keyword
+            ]
+        else:
+            continue
+        if all(written is not None for written in texts):
+            expressions[param.name] = ", ".join(str(written) for written in texts)
+    return expressions
+
+
 def _argument_text(text: str, node: ast.expr) -> str | None:
     """An argument's text as the file has it, its later lines at the
     file's columns (the edit that writes it back reads them so). With its
@@ -435,6 +498,28 @@ def factory_positional_names(definition: dict[str, Any] | None) -> list[str] | N
     _text, fn, method = found
     names = [arg.arg for arg in [*fn.args.posonlyargs, *fn.args.args]]
     return names[1:] if method else names
+
+
+def function_at(
+    definition: dict[str, Any] | None,
+) -> tuple[str, ast.FunctionDef | ast.AsyncFunctionDef] | None:
+    """The function whose ``def`` (or one of its decorators) is at
+    ``definition`` ({file, line}), with its file's text: a function
+    workflow's own, whose parameters a nested call gives."""
+    if not definition:
+        return None
+    found = parsed(definition.get("file"))
+    line = definition.get("line")
+    if found is None or not isinstance(line, int):
+        return None
+    text, tree = found
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and line in (
+            node.lineno,
+            *(d.lineno for d in node.decorator_list),
+        ):
+            return text, node
+    return None
 
 
 def signature_parameters(

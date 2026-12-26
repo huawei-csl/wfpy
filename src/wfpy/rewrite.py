@@ -41,8 +41,21 @@ from wfpy._drawable_source import (
 )
 from wfpy._source_bytes import SourceError, SourceFile, lenient_text, read_source
 from wfpy._source_repair import SourceFault
+from wfpy.graph import (
+    READS_EVERY_PRODUCER,
+    duplicate_connection_notice,
+    duplicate_connection_refusal,
+    second_producer_notice,
+)
 from wfpy._source_text import python_literal, writable_between
-from wfpy.types import ResourceNames, port_side_by_name, port_without_direction_notice, resource_names, type_text
+from wfpy.types import (
+    ResourceNames,
+    port_side_by_name,
+    port_without_direction_notice,
+    resource_names,
+    type_ext,
+    type_text,
+)
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
     format_dynamic_workflow_identity_error,
@@ -1478,6 +1491,129 @@ def _parse_port_value(
     return {"direction": direction, "type": port_type}
 
 
+def _names_bound(node: cst.CSTNode) -> list[str]:
+    """The names a small statement binds, or unbinds (`del`, `global`):
+    its targets at any depth of a tuple, each `:=`, an import's names."""
+    names: list[str] = []
+
+    def targets(target: cst.BaseExpression) -> None:
+        if isinstance(target, cst.Name):
+            names.append(target.value)
+        elif isinstance(target, (cst.Tuple, cst.List)):
+            for element in target.elements:
+                targets(element.value)
+        elif isinstance(target, cst.StarredElement):
+            targets(target.value)
+
+    if isinstance(node, cst.Assign):
+        for assigned in node.targets:
+            targets(assigned.target)
+    elif isinstance(node, (cst.AnnAssign, cst.AugAssign)):
+        targets(node.target)
+    elif isinstance(node, cst.Del):
+        targets(node.target)
+    elif isinstance(node, (cst.Global, cst.Nonlocal)):
+        names += [item.name.value for item in node.names]
+    elif isinstance(node, (cst.Import, cst.ImportFrom)) and not isinstance(
+        node.names, cst.ImportStar
+    ):
+        for alias in node.names:
+            if alias.asname is not None and isinstance(alias.asname.name, cst.Name):
+                names.append(alias.asname.name.value)
+            else:
+                names.append(_expr_to_code(alias.name).split(".")[0])
+
+    class _Walrus(cst.CSTVisitor):
+        def visit_NamedExpr(self, expr: cst.NamedExpr) -> None:
+            if isinstance(expr.target, cst.Name):
+                names.append(expr.target.value)
+
+    node.visit(_Walrus())
+    return names
+
+
+class _Flow:
+    """The names of a workflow's body as the static reading goes through it,
+    statement after statement: the node each name holds there (by the node's
+    key, until the nodes are named), every name that has held each node, and
+    the loops whose target the reading followed. A helper's body has a flow
+    of its own, whose names not its own are its caller's."""
+
+    def __init__(self, parent: _Flow | None = None) -> None:
+        self.env: dict[str, int] = {}
+        self.ever: dict[int, set[str]] = {}
+        self.parent = parent
+        self._own: set[str] = set()
+        self._count: list[int] = parent._count if parent is not None else [0]
+        self.followed_loops: set[int] = parent.followed_loops if parent is not None else set()
+        # Every node of the reading by its key, and the warnings of the blocks
+        # it does not read (`_unread_blocks`): one of each for the workflow.
+        self.made: dict[int, dict[str, Any]] = parent.made if parent is not None else {}
+        self.unread: list[dict[str, Any]] = parent.unread if parent is not None else []
+        # The names bound to a call known to make no node (`n = len(x)`): an
+        # end of a connection through one is no node's.
+        self.no_node: set[str] = parent.no_node if parent is not None else set()
+        # Where the workflow's body was when a helper's node was made: the
+        # helper's call (the run reads the body's frame, `_node_names`).
+        self.call_site: tuple[int, int | None] | None = parent.call_site if parent else None
+
+    def new_key(self) -> int:
+        self._count[0] += 1
+        return self._count[0]
+
+    def helper(self, call_site: tuple[int, int | None] | None) -> _Flow:
+        flow = _Flow(self)
+        if flow.call_site is None:
+            flow.call_site = call_site
+        return flow
+
+    def bind(self, name: str, key: int) -> None:
+        self.env[name] = key
+        self.no_node.discard(name)
+        self._own.add(name)
+        self.ever.setdefault(key, set()).add(name)
+
+    def unbind(self, name: str) -> None:
+        self.env.pop(name, None)
+        self._own.add(name)
+
+    def lookup(self, name: str) -> int | None:
+        if name in self.env:
+            return self.env[name]
+        if name in self._own or self.parent is None:
+            return None
+        return self.parent.lookup(name)
+
+    def rebinds(self, simple: cst.CSTNode) -> None:
+        """A statement's names bound again: to the node another name holds
+        (`q = p`, `a, b = p, q`, `q: Up = p`), or to none known here."""
+        held: list[tuple[str, int]] = []
+
+        def pairs(target: cst.BaseExpression, value: cst.BaseExpression) -> None:
+            if isinstance(target, cst.Name) and isinstance(value, cst.Name):
+                key = self.lookup(value.value)
+                if key is not None:
+                    held.append((target.value, key))
+            elif isinstance(target, (cst.Tuple, cst.List)) and isinstance(
+                value, (cst.Tuple, cst.List)
+            ):
+                if len(target.elements) == len(value.elements) and all(
+                    isinstance(e, cst.Element) for e in (*target.elements, *value.elements)
+                ):
+                    for name, item in zip(target.elements, value.elements):
+                        pairs(name.value, item.value)
+
+        if isinstance(simple, cst.Assign):
+            for assigned in simple.targets:
+                pairs(assigned.target, simple.value)
+        elif isinstance(simple, cst.AnnAssign) and simple.value is not None:
+            pairs(simple.target, simple.value)
+        for name in _names_bound(simple):
+            self.unbind(name)
+        for name, key in held:
+            self.bind(name, key)
+
+
 def _assigned_calls(
     simple: cst.BaseSmallStatement,
 ) -> Iterator[tuple[cst.BaseExpression | None, cst.Call, cst.CSTNode]]:
@@ -1485,11 +1621,16 @@ def _assigned_calls(
     the node its place in the source is read from: `a = A()` is one, and
     `a, b = A(), B()` is one for each name. A target of several names bound to
     one call (`a = b = A()`) comes with no target: it is no node."""
+    if isinstance(simple, cst.AnnAssign):
+        if isinstance(simple.value, cst.Call):
+            yield simple.target, simple.value, simple
+        return
     if not isinstance(simple, cst.Assign):
         return
     if isinstance(simple.value, cst.Call):
-        target = simple.targets[0].target if len(simple.targets) == 1 else None
-        yield target, simple.value, simple
+        # `a = b = A()`: one node, which the first name stands for here
+        # (`_Flow.rebinds` gives it to the others).
+        yield simple.targets[0].target, simple.value, simple
         return
     if len(simple.targets) != 1:
         return
@@ -1613,6 +1754,109 @@ def _put_in_place(file_path: str, data: bytes) -> None:
             except OSError:
                 pass
         raise
+
+
+def _bound_more_than_once(nodes: list[dict[str, Any]]) -> set[str]:
+    """The names the body binds to more than one node (in two scopes, or
+    bound again in one): an edge that names one of them is not known to end
+    on either node, so nothing is said of it."""
+    seen: dict[str, int] = {}
+    for node in nodes:
+        name = str(node.get("id", ""))
+        seen[name] = seen.get(name, 0) + 1
+    return {name for name, count in seen.items() if count > 1}
+
+
+def _named_unknown(nodes: list[dict[str, Any]]) -> set[str]:
+    """The nodes whose name the static reading withholds (`nameWithheld`):
+    which edges end on them is not known either."""
+    return {
+        str(node.get("id", ""))
+        for node in nodes
+        if isinstance(node.get("metadata"), dict) and node["metadata"].get("nameWithheld")
+    }
+
+
+def _touches(edge: dict[str, Any], names: set[str]) -> bool:
+    return any(
+        isinstance(edge.get(side), dict)
+        and edge[side].get("kind") == "node"
+        and edge[side].get("nodeId") in names
+        for side in ("from", "to")
+    )
+
+
+def _wiring_notices(
+    node_id: str,
+    edges: list[dict[str, Any]],
+    *,
+    second_producers: bool,
+    unknown: set[str] = frozenset(),  # type: ignore[assignment]
+) -> list[dict[str, Any]]:
+    """The warnings of node ``node_id`` of a static graph, in the order the
+    source writes its edges, in the runtime's words
+    (`graph.warn_wiring_mistakes`), each at the later `connect()`: a
+    `connect()` of two ports already joined, on the node it goes into (on its
+    producer when it goes into a boundary output), and, with
+    ``second_producers``, each producer connected into one of its input
+    ports after another.
+
+    Only what the source shows is said. An edge on a name bound to more than
+    one node (``unknown``) is left out, as a node the runtime knows by an
+    alias (``q = p``) is another name here and a `connect()` inside a helper
+    is read with the helper's parameters: the runtime warns of those, this
+    reading withholds them."""
+
+    def written(end: dict[str, Any]) -> str:
+        if end.get("kind") == "workflow":
+            return f'"{end.get("port", "")}"'
+        return f"{end.get('nodeId', '')}.{end.get('port', '')}"
+
+    def placed(notice: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(edge.get("location"), dict):
+            notice["location"] = dict(edge["location"])
+        return notice
+
+    joined: dict[tuple[str, str], dict[str, Any]] = {}
+    first: dict[str, str] = {}
+    notices: list[dict[str, Any]] = []
+    if node_id in unknown:
+        return []
+    for edge in edges:
+        if _touches(edge, unknown):
+            continue
+        source, target = edge.get("from") or {}, edge.get("to") or {}
+        pair = (written(source), written(target))
+        on_this = (target.get("kind") == "node" and target.get("nodeId") == node_id) or (
+            target.get("kind") != "node"
+            and source.get("kind") == "node"
+            and source.get("nodeId") == node_id
+        )
+        earlier_edge = joined.setdefault(pair, edge)
+        if earlier_edge is not edge:
+            if on_this:
+                line = (earlier_edge.get("location") or {}).get("line")
+                message = duplicate_connection_notice(
+                    pair[1], pair[0], line if isinstance(line, int) else None
+                )
+                notices.append(
+                    placed(
+                        {"severity": "warning", "code": "duplicate_connection", "message": message},
+                        edge,
+                    )
+                )
+            continue
+        if not second_producers or target.get("kind") != "node" or target.get("nodeId") != node_id:
+            continue
+        port_name = str(target.get("port", ""))
+        earlier = first.setdefault(port_name, pair[0])
+        if earlier == pair[0]:
+            continue
+        message = second_producer_notice(f"{node_id}.{port_name}", earlier, pair[0])
+        notices.append(
+            placed({"severity": "warning", "code": "second_producer", "message": message}, edge)
+        )
+    return notices
 
 
 def load_module(file_path: str) -> tuple[cst.Module, str, str]:
@@ -2734,6 +2978,382 @@ class RewriteEngine:
 
         return helper_fn, self._build_call_bindings(helper_fn, call)
 
+    def _made_by(self, node: dict[str, Any], call: cst.Call, *, read: bool = True) -> None:
+        """Keep the call that made `node` (a node of the static export) for
+        what the export reads of it later (`_variadic_entries`); `read`
+        False where its text is not the workflow's (a helper's call)."""
+        calls: dict[int, tuple[dict[str, Any], cst.Call, bool]] = self.__dict__.setdefault(
+            "_node_calls", {}
+        )
+        calls[id(node)] = (node, call, read)
+
+    def _call_of(self, node: dict[str, Any]) -> tuple[cst.Call, bool] | None:
+        kept = self.__dict__.get("_node_calls", {}).get(id(node))
+        return (kept[1], kept[2]) if kept is not None and kept[0] is node else None
+
+    @staticmethod
+    def _returned_name(helper: cst.FunctionDef) -> str | None:
+        """The name a helper ends by returning (`return inner`), if it does."""
+        body = helper.body.body if isinstance(helper.body, cst.IndentedBlock) else []
+        last = body[-1] if body else None
+        if isinstance(last, cst.SimpleStatementLine) and len(last.body) == 1:
+            ret = last.body[0]
+            if isinstance(ret, cst.Return) and isinstance(ret.value, cst.Name):
+                return ret.value.value
+        return None
+
+    @staticmethod
+    def _returned_call(helper: cst.FunctionDef) -> cst.Call | None:
+        """The call a helper ends in (`return child(n)`), if it does."""
+        body = helper.body.body if isinstance(helper.body, cst.IndentedBlock) else []
+        last = body[-1] if body else None
+        if isinstance(last, cst.SimpleStatementLine) and len(last.body) == 1:
+            ret = last.body[0]
+            if isinstance(ret, cst.Return) and isinstance(ret.value, cst.Call):
+                return ret.value
+        return None
+
+    def _variadic_entries(
+        self, index: Any, defined: Any, ref: str, node: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """A workflow node's `*rest` and `**extra`, as the runtime's export
+        says them (`_graph_export._workflow_parameter_entries`) less the
+        value, which only a run knows: the call's text of the arguments
+        each takes (`_source_text.variadic_expressions`)."""
+        import ast
+
+        from wfpy._source_text import signature_from_ast, variadic_expressions
+
+        kept = self._call_of(node)
+        if kept is None or defined is None or defined[0] != "workflow" or "(" in ref:
+            return []
+        call, read = kept
+        made = index.definition_node(defined[1])
+        if not isinstance(made, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return []
+        signature = signature_from_ast(made.args)
+        # The call's text as the file has it, its later lines at the file's
+        # columns (`code_for_node` would write them at the block's own
+        # indentation): the runtime's reading of the file gives the same.
+        place = self._positions_of(call)
+        if place is None:
+            return []
+        lines = self.module.code.splitlines(keepends=True)
+        if place.end.line > len(lines):
+            return []
+        first, last = place.start.line - 1, place.end.line - 1
+        if first == last:
+            written = lines[first][place.start.column : place.end.column]
+        else:
+            written = (
+                lines[first][place.start.column :]
+                + "".join(lines[first + 1 : last])
+                + lines[last][: place.end.column]
+            )
+        try:
+            parsed = ast.parse(written, mode="eval").body
+        except SyntaxError:
+            return []
+        if not isinstance(parsed, ast.Call):
+            return []
+        spread = variadic_expressions(signature, (written, parsed)) if read else {}
+        entries: list[dict[str, Any]] = []
+        for p in signature.parameters.values():
+            if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+                continue
+            positional = p.kind is p.VAR_POSITIONAL
+            entry: dict[str, Any] = {
+                "name": p.name,
+                "variadic": "positional" if positional else "keyword",
+                "type": "tuple" if positional else "dict",
+            }
+            if p.name in spread:
+                entry["expression"] = spread[p.name]
+            entries.append(entry)
+        return entries
+
+    def _made_name(self, callee: str) -> str:
+        """The name the runtime gives the next node made by ``callee`` when
+        the body binds it to no name (`graph.register_actor`): its class's
+        name in lower case, numbered by the nodes of that class made before
+        it in the workflow's build. Counted for every node the export reads,
+        in the order of the source (`_made_counts`, set by the export)."""
+        kind = callee.rsplit(".", 1)[-1].split("(")[0].strip()
+        counts: dict[str, int] = self.__dict__.setdefault("_made_counts", {})
+        seen = counts.get(kind, 0)
+        counts[kind] = seen + 1
+        return f"{kind.lower()}_{seen}" if seen else kind.lower()
+
+    def _read_loop_header(
+        self,
+        stmt: cst.For,
+        flow: _Flow,
+        nodes: list[dict[str, Any]],
+        bindings: dict[str, str] | None,
+        scope: str,
+        loc: Callable[[cst.CSTNode], dict[str, Any] | None],
+        made: Callable[[dict[str, Any], str, cst.CSTNode, str], None],
+    ) -> None:
+        """A `for` of the body: the nodes a list or tuple it goes through
+        makes (`for x in [Up()]:`), and its target, which holds the last
+        item after it (the body is not read: its names are the flow's that
+        `_node_names` says the reading does not follow). A target over
+        anything else stands for no node known here."""
+        assigned = cst.Assign(targets=[cst.AssignTarget(stmt.target)], value=cst.Name("_"))
+        for name in _names_bound(assigned):
+            flow.unbind(name)
+        items = stmt.iter
+        if not isinstance(items, (cst.List, cst.Tuple)) or not items.elements:
+            return
+        if not all(isinstance(element, cst.Element) for element in items.elements):
+            return
+        last: int | None = None
+        for element in items.elements:
+            value = element.value
+            if isinstance(value, cst.Call):
+                callee = self._resolve_expr_code(value.func, bindings)
+                if callee in ("connect",):
+                    last = None
+                    continue
+                makes, why = self._call_makes_node(callee)
+                if makes is False:
+                    last = None
+                    continue
+                name = self._made_name(callee)
+                at = loc(value)
+                node: dict[str, Any] = {
+                    "id": name,
+                    "ref": callee,
+                    "kind": "task",
+                    "args": [
+                        self._resolve_expr_code(a.value, bindings)
+                        for a in value.args
+                        if a.keyword is None
+                    ],
+                    "kwargs": {
+                        _expr_to_code(a.keyword): self._resolve_expr_code(a.value, bindings)
+                        for a in value.args
+                        if a.keyword is not None
+                    },
+                    "scope": scope,
+                    **({"location": at} if at else {}),
+                }
+                made(node, callee, value, name)
+                self._say_type_not_read(node, why)
+                self._made_by(node, value)
+                nodes.append(node)
+                last = node["_key"]
+            elif isinstance(value, cst.Name):
+                last = flow.lookup(value.value)
+            else:
+                last = None
+        positions = self._source_positions()
+        place = positions.get(stmt) if positions else None
+        if last is not None and isinstance(stmt.target, cst.Name) and place is not None:
+            flow.bind(stmt.target.value, last)
+            flow.followed_loops.add(place.start.line)
+
+    def _note_unread_block(
+        self, stmt: cst.CSTNode, flow: _Flow, place: tuple[int, int | None] | None
+    ) -> None:
+        """Say a block of the body this reading does not read, where it
+        writes anything of the graph (`_unread_blocks`): on the graph, at the
+        block's line, and on each node the block uses by a name that holds
+        it there. Nothing is drawn for it."""
+        from wfpy._unread_blocks import CODE, block_kind, graph_entry, node_message
+
+        kind = block_kind(stmt)
+        if kind is None or place is None:
+            return
+        writes, names = self._unread_reader().block(stmt)
+        if not writes:
+            return
+        line = place[0]
+        entry = graph_entry(self.file_path, kind, line, writes)
+        if not any(e.get("message") == entry["message"] for e in flow.unread):
+            flow.unread.append(entry)
+        message = node_message(kind, line, writes)
+        for name in names:
+            key = flow.lookup(name)
+            node = flow.made.get(key) if key is not None else None
+            if node is None:
+                continue
+            said = node.setdefault("metadata", {}).setdefault("diagnostics", [])
+            if not any(d.get("message") == message for d in said):
+                said.append({"severity": "warning", "code": CODE, "message": message})
+
+    def _unread_reader(self) -> Any:
+        """The reader of what a call writes of the graph, for the module as
+        the engine holds it (a caller may have given it, not loaded it from
+        disk), a file of the project with a syntax fault read repaired, as
+        the ports of its classes are (`_static_export_ports`)."""
+        from wfpy._project_index import ProjectIndex
+        from wfpy._unread_blocks import Reader
+
+        cached = self.__dict__.get("_reader_of_calls")
+        if cached is not None and cached[0] is self.module:
+            return cached[1]
+        index = ProjectIndex.for_file(self.file_path)
+        index.repair_unparsed = True
+        index.use_text(self.file_path, self.module.code)
+        reader = Reader(self.file_path, index)
+        self.__dict__["_reader_of_calls"] = (self.module, reader)
+        return reader
+
+    def _call_makes_node(self, callee: str) -> tuple[bool | None, str | None]:
+        """Whether a call of ``callee`` (its text as the body resolves it)
+        makes a node, by the reader of the unread blocks (`_unread_blocks`),
+        so that a block's warning and the drawing count the same calls:
+        True, False, or None where it is not known, with the reason."""
+        try:
+            expr = cst.parse_expression(callee)
+        except cst.ParserSyntaxError:
+            return None, (
+                f"`{callee}` is not a name this reading follows: whether this is a node is not "
+                "known here."
+            )
+        made, why = self._unread_reader().makes_node(expr)
+        return made, why
+
+    @staticmethod
+    def _say_type_not_read(node: dict[str, Any], why: str | None) -> None:
+        """A node drawn for a call whose type is not read (`type_not_read`)."""
+        from wfpy._unread_blocks import TYPE_NOT_READ
+
+        if why is None:
+            return
+        said = node.setdefault("metadata", {}).setdefault("diagnostics", [])
+        if not any(d.get("code") == TYPE_NOT_READ for d in said):
+            said.append({"severity": "warning", "code": TYPE_NOT_READ, "message": why})
+
+    def _body_names(self, fn: cst.FunctionDef | None) -> Any:
+        """`_node_names`' reading of workflow function ``fn``, from the
+        engine's text; ``None`` where that text is not Python's to parse."""
+        from wfpy._node_names import _cached
+
+        positions = self._source_positions()
+        if fn is None or not positions or positions.get(fn.name) is None:
+            return None
+        cached = getattr(self, "_ast_cache", None)
+        if cached is None or cached[0] is not self.module:
+            try:
+                tree: ast.Module | None = _ast_parse(self.module.code)
+            except (SyntaxError, ValueError):
+                tree = None
+            cached = (self.module, tree)
+            self._ast_cache = cached
+        if cached[1] is None:
+            return None
+        line = positions[fn.name].start.line
+        for node in ast.walk(cached[1]):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == fn.name.value
+                and node.lineno == line
+            ):
+                return _cached(node)
+        return None
+
+    def _name_nodes(
+        self,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        instance_to_type: dict[str, str],
+        flow: _Flow,
+        fn: cst.FunctionDef | None,
+    ) -> None:
+        """Name each node of a body read whole as the run names it
+        (`_node_names`), from the names that hold it at the body's end;
+        where the reading does not follow the flow that names it (a name
+        bound in an `if`, a loop's body, a `try`, a `match`), its name is
+        withheld: the node is called by the name it was made with, and says
+        why (`nameWithheld`)."""
+        from wfpy._node_names import numbered_on
+
+        facts = self._body_names(fn)
+        holders: dict[int, list[str]] = {}
+        not_local = facts.not_local if facts is not None else set()
+        for bound, held_key in flow.env.items():
+            # A name of the body's own: a global or a nonlocal is no local
+            # of the builder's, which the run reads.
+            if not bound.startswith("_") and bound not in not_local:
+                holders.setdefault(held_key, []).append(bound)
+        unfollowed: set[str] = facts.unfollowed(flow.followed_loops) if facts is not None else set()
+        deleted_in_flow: set[str] = set(facts.flow_deletes) if facts is not None else set()
+        # An `if_` or a `loop` is made with its kind's name (`if`, `if_1`).
+        control_counts: dict[str, int] = {}
+        for node in nodes:
+            kind = {"if_": "if", "loop": "loop"}.get(str(node.get("_type", "")))
+            if kind is not None and str(node.get("ref", "")).rsplit(".", 1)[-1] in ("if_", "loop"):
+                seen = control_counts.get(kind, 0)
+                control_counts[kind] = seen + 1
+                node["_made"] = f"{kind}_{seen}" if seen else kind
+                node["_type"] = kind
+        chosen: dict[int, str] = {}
+        withheld: dict[int, str] = {}
+        for node in nodes:
+            key = node.get("_key")
+            if key is None:
+                continue
+            names = holders.get(key, [])
+            at = node.get("_at")
+            if facts is not None:
+                name = facts.chosen(at, names)
+                by_making = facts.by_the_making_name(at, names)
+            else:
+                name = names[0] if names else None
+                by_making = name is not None
+            uncertain = sorted(flow.ever.get(key, set()) & (unfollowed | deleted_in_flow))
+            if name is not None and name in unfollowed | deleted_in_flow:
+                withheld[key] = name
+            elif not by_making and uncertain:
+                withheld[key] = uncertain[0]
+            elif name is not None:
+                chosen[key] = name
+        taken = set(chosen.values())
+        counters = dict(self.__dict__.get("_made_counts") or {})
+        counters.update(control_counts)
+        final: dict[int, str] = {}
+        for node in nodes:
+            key = node.get("_key")
+            if key is None:
+                continue
+            if key in chosen:
+                final[key] = chosen[key]
+            else:
+                final[key] = numbered_on(str(node["_made"]), str(node["_type"]), counters, taken)
+                taken.add(final[key])
+            node["id"] = final[key]
+            instance_to_type[final[key]] = str(node.get("ref", ""))
+            if key in withheld:
+                line = facts.flow_line(withheld[key]) if facts is not None else None
+                done = "deleted" if withheld[key] not in unfollowed else "bound"
+                reason = (
+                    f"`{withheld[key]}` is {done}"
+                    + (f" at line {line}" if line else "")
+                    + " inside an `if`, a loop's body, a `try` or a `match`, which this reading"
+                    " does not follow: the name a run gives this node is not known here."
+                )
+                noted = node.setdefault("metadata", {})
+                noted["nameWithheld"] = reason
+                noted.setdefault("diagnostics", []).append(
+                    {"severity": "warning", "code": "name_withheld", "message": reason}
+                )
+            for private in ("_key", "_made", "_type", "_at"):
+                node.pop(private, None)
+        for edge in edges:
+            for side in ("from", "to"):
+                end = edge.get(side)
+                if isinstance(end, dict) and "_key" in end:
+                    key, via = end.pop("_key"), str(end.pop("_via", ""))
+                    if via and via in unfollowed:
+                        # The node the name stands for there is the flow's
+                        # to say: the end is on the name, on no node.
+                        end["ref"] = ""
+                        continue
+                    end["nodeId"] = final.get(key, "")
+                    end["ref"] = instance_to_type.get(end["nodeId"], "")
+
     def _collect_static_graph_items(
         self,
         body: cst.IndentedBlock,
@@ -2742,11 +3362,60 @@ class RewriteEngine:
         visited_helpers: set[str] | None = None,
         positions: Any | None = None,
         scope: str = "scope:root",
+        flow: _Flow | None = None,
+        workflow_fn: cst.FunctionDef | None = None,
+        _top: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+        """The nodes, the edges and each node's type of a workflow's body,
+        read in the order it runs: each name stands, at each statement, for
+        the node it holds there (`_Flow`), and each node is named, once the
+        body is read, as the run names it (`_node_names`, `_name_nodes`)."""
         nodes: list[dict[str, Any]] = []
         edges: list[dict[str, Any]] = []
         instance_to_type: dict[str, str] = {}
         active_helpers = set(visited_helpers or set())
+        top = flow is None
+        if flow is None:
+            flow = _Flow()
+            if positions is None:
+                positions = self._source_positions()
+            # The runtime's numbering of the nodes a body makes with no name
+            # starts again for each workflow's graph (`_made_name`).
+            saved_counts = self.__dict__.get("_made_counts")
+            self._made_counts: dict[str, int] = {}
+            # What the blocks the reading does not read write of the graph,
+            # for the export to say (`export_workflow_graph`).
+            self.__dict__["_unread_blocks"] = flow.unread
+            try:
+                return self._collect_static_graph_items(
+                    body,
+                    bindings=bindings,
+                    visited_helpers=visited_helpers,
+                    positions=positions,
+                    scope=scope,
+                    flow=flow,
+                    workflow_fn=workflow_fn,
+                    _top=True,
+                )
+            finally:
+                self._made_counts = saved_counts if saved_counts is not None else {}
+        top = _top
+        current = flow
+
+        def _place(node: cst.CSTNode) -> tuple[int, int | None] | None:
+            if not positions:
+                return None
+            cr = positions.get(node)
+            return None if cr is None else (cr.start.line, cr.start.column)
+
+        def _made(node: dict[str, Any], callee: str, at: cst.CSTNode, made: str) -> None:
+            # A node of the body: its key until it is named, the name it was
+            # made with, the type that name is counted by, where it was made.
+            node["_key"] = current.new_key()
+            node["_made"] = made
+            node["_type"] = callee.rsplit(".", 1)[-1].split("(")[0].strip()
+            node["_at"] = current.call_site or _place(at)
+            current.made[node["_key"]] = node
 
         def _loc(node: cst.CSTNode) -> dict[str, Any] | None:
             # Best-effort source location from libcst PositionProvider metadata.
@@ -2761,6 +3430,12 @@ class RewriteEngine:
             # Recurse into wfpy control-flow scopes (`with ctrl.then:` / `.else_:` /
             # `with loop:`), tagging the nodes/edges inside with the nested scope id.
             if isinstance(stmt, cst.With) and isinstance(stmt.body, cst.IndentedBlock):
+                for item in stmt.items:
+                    if item.asname is not None:
+                        for name in _names_bound(cst.Assign(
+                            targets=[cst.AssignTarget(item.asname.name)], value=cst.Name("_")
+                        )):
+                            flow.unbind(name)
                 child_scope = _with_scope_id(stmt, scope)
                 nested_nodes, nested_edges, nested_instances = self._collect_static_graph_items(
                     stmt.body,
@@ -2768,34 +3443,118 @@ class RewriteEngine:
                     visited_helpers=active_helpers,
                     positions=positions,
                     scope=child_scope,
+                    flow=flow,
                 )
                 nodes.extend(nested_nodes)
                 edges.extend(nested_edges)
                 instance_to_type.update(nested_instances)
                 continue
+            if isinstance(stmt, cst.For):
+                # `for x in [Up(), p]:`: the nodes its list makes, and the
+                # last one, which `x` holds after it. Its body is not read.
+                self._read_loop_header(stmt, flow, nodes, bindings, scope, _loc, _made)
+                self._note_unread_block(stmt, flow, _place(stmt))
+                continue
             if not isinstance(stmt, cst.SimpleStatementLine):
+                self._note_unread_block(stmt, flow, _place(stmt))
                 continue
             for simple in stmt.body:
+                # A name bound again stands for what it is bound to now: a
+                # node another name holds (`q = p`, `a, b = p, q`), or none.
+                flow.rebinds(simple)
                 for target, call, written_at in _assigned_calls(simple):
                     helper_call = self._get_same_file_helper_call(call)
                     if helper_call is not None:
                         helper_fn, helper_bindings = helper_call
                         helper_name = helper_fn.name.value
                         if helper_name not in active_helpers and isinstance(helper_fn.body, cst.IndentedBlock):
+                            inner = flow.helper(_place(call))
                             nested_nodes, nested_edges, nested_instances = self._collect_static_graph_items(
                                 helper_fn.body,
                                 bindings=helper_bindings,
                                 visited_helpers={*active_helpers, helper_name},
                                 positions=positions,
                                 scope=scope,
+                                flow=inner,
                             )
                             nodes.extend(nested_nodes)
                             edges.extend(nested_edges)
                             instance_to_type.update(nested_instances)
+                            # `e = helper()` of a helper that ends in `return
+                            # inner`, a node it made: that node.
+                            returned_name = self._returned_name(helper_fn)
+                            if isinstance(target, cst.Name) and returned_name is not None:
+                                held = inner.env.get(returned_name)
+                                if held is not None:
+                                    flow.bind(target.value, held)
+                            # `e = helper(8)` of a helper that ends in `return
+                            # child(n, ...)`: the node it returns, named as the
+                            # body binds it, as a run names it.
+                            returned = self._returned_call(helper_fn)
+                            makes, why = (
+                                self._call_makes_node(
+                                    self._resolve_expr_code(returned.func, helper_bindings)
+                                )
+                                if returned is not None
+                                else (None, None)
+                            )
+                            if (
+                                isinstance(target, cst.Name)
+                                and returned is not None
+                                and makes is not False
+                            ):
+                                callee = self._resolve_expr_code(returned.func, helper_bindings)
+                                made_name = self._made_name(callee)
+                                loc = _loc(returned)
+                                node: dict[str, Any] = {
+                                    "id": target.value,
+                                    "ref": callee,
+                                    "kind": "task",
+                                    "args": [
+                                        self._resolve_expr_code(arg.value, helper_bindings)
+                                        for arg in returned.args if arg.keyword is None
+                                    ],
+                                    "kwargs": {
+                                        _expr_to_code(arg.keyword): self._resolve_expr_code(
+                                            arg.value, helper_bindings
+                                        )
+                                        for arg in returned.args if arg.keyword is not None
+                                    },
+                                    "scope": scope,
+                                    **({"location": loc} if loc else {}),
+                                }
+                                # Made while the body ran `e = helper(8)`.
+                                _made(node, callee, call, made_name)
+                                self._say_type_not_read(node, why)
+                                node["_at"] = current.call_site or _place(call)
+                                flow.bind(target.value, node["_key"])
+                                # Written in the helper, not in the workflow: the
+                                # call's text is the helper's (the runtime's says
+                                # none either).
+                                self._made_by(node, returned, read=False)
+                                nodes.append(node)
+                            if (
+                                isinstance(target, cst.Name)
+                                and flow.lookup(target.value) is None
+                                and self._call_makes_node(
+                                    self._resolve_expr_code(call.func, bindings)
+                                )[0]
+                                is False
+                            ):
+                                # `k = plain(2)`, a helper that writes nothing.
+                                flow.no_node.add(target.value)
                         continue
 
                     if isinstance(target, cst.Name):
                         callee = self._resolve_expr_code(call.func, bindings)
+                        makes, why = self._call_makes_node(callee)
+                        if makes is False:
+                            # A builtin, the standard library, a value's
+                            # method, a class or function of the project that
+                            # is no node's type: no node, as in a run.
+                            flow.no_node.add(target.value)
+                            continue
+                        made_name = self._made_name(callee)
                         loc = _loc(written_at)
                         node = {
                             "id": target.value,
@@ -2809,7 +3568,14 @@ class RewriteEngine:
                             "scope": scope,
                             **({"location": loc} if loc else {}),
                         }
-                        instance_to_type[target.value] = callee
+                        _made(node, callee, call, made_name)
+                        self._say_type_not_read(node, why)
+                        flow.bind(target.value, node["_key"])
+                        if isinstance(simple, cst.Assign) and simple.value is call:
+                            for assigned in simple.targets[1:]:
+                                if isinstance(assigned.target, cst.Name):
+                                    flow.bind(assigned.target.value, node["_key"])
+                        self._made_by(node, call)
                         nodes.append(node)
 
                 if isinstance(simple, cst.Expr) and isinstance(simple.value, cst.Call):
@@ -2824,6 +3590,7 @@ class RewriteEngine:
                                 visited_helpers={*active_helpers, helper_name},
                                 positions=positions,
                                 scope=scope,
+                                flow=flow.helper(_place(simple.value)),
                             )
                             nodes.extend(nested_nodes)
                             edges.extend(nested_edges)
@@ -2833,12 +3600,95 @@ class RewriteEngine:
                     call = simple.value
                     if self._resolve_expr_code(call.func, bindings) != "connect" or len(call.args) != 2:
                         continue
-                    left = self._resolve_expr_code(call.args[0].value, bindings)
-                    right = self._resolve_expr_code(call.args[1].value, bindings)
+                    # A node made in the `connect()` itself (`Src(value=2).Out`)
+                    # has the name the runtime gives it (`graph.register_actor`).
+                    written_ends: list[str | tuple[int, str, str]] = []
+                    for arg in call.args[:2]:
+                        made_at = arg.value
+                        # `(q := Up()).In`: a node made and bound in the end.
+                        walrus = (
+                            made_at.value.value
+                            if isinstance(made_at, cst.Attribute)
+                            and isinstance(made_at.value, cst.NamedExpr)
+                            and isinstance(made_at.value.target, cst.Name)
+                            and isinstance(made_at.value.value, cst.Call)
+                            else None
+                        )
+                        made_call = walrus
+                        if (
+                            made_call is None
+                            and isinstance(made_at, cst.Attribute)
+                            and isinstance(made_at.value, cst.Call)
+                        ):
+                            made_call = made_at.value
+                        makes, why = (
+                            self._call_makes_node(self._resolve_expr_code(made_call.func, bindings))
+                            if made_call is not None
+                            else (None, None)
+                        )
+                        if made_call is not None and makes is False:
+                            # `len(x).Out`: no node, so no connection either.
+                            written_ends.append("")
+                        elif isinstance(made_at, cst.Attribute) and made_call is not None:
+                            made = made_call
+                            callee = self._resolve_expr_code(made.func, bindings)
+                            name = self._made_name(callee)
+                            loc = _loc(made)
+                            nodes.append(
+                                {
+                                    "id": name,
+                                    "ref": callee,
+                                    "kind": "task",
+                                    "args": [
+                                        self._resolve_expr_code(a.value, bindings)
+                                        for a in made.args
+                                        if a.keyword is None
+                                    ],
+                                    "kwargs": {
+                                        _expr_to_code(a.keyword): self._resolve_expr_code(
+                                            a.value, bindings
+                                        )
+                                        for a in made.args
+                                        if a.keyword is not None
+                                    },
+                                    "scope": scope,
+                                    **({} if walrus is not None else {"unnamed": True}),
+                                    **({"location": loc} if loc else {}),
+                                }
+                            )
+                            _made(nodes[-1], callee, made, name)
+                            self._say_type_not_read(nodes[-1], why)
+                            if walrus is not None:
+                                assert isinstance(made_at.value, cst.NamedExpr)
+                                assert isinstance(made_at.value.target, cst.Name)
+                                flow.bind(made_at.value.target.value, nodes[-1]["_key"])
+                            self._made_by(nodes[-1], made)
+                            written_ends.append((nodes[-1]["_key"], made_at.attr.value, ""))
+                        else:
+                            end = self._resolve_expr_code(made_at, bindings)
+                            head, dot, rest = end.partition(".")
+                            key = flow.lookup(head) if dot else None
+                            if key is None and dot and head in flow.no_node:
+                                # `where.Out` of `where = Path(...)`: no node's.
+                                written_ends.append("")
+                            else:
+                                written_ends.append((key, rest, head) if key is not None else end)
+                    left, right = written_ends
                     if not left or not right:
                         continue
 
-                    def parse_endpoint(expr: str) -> dict[str, Any]:
+                    def parse_endpoint(expr: str | tuple[int, str, str]) -> dict[str, Any]:
+                        if isinstance(expr, tuple):
+                            # A node of the body, named once the body is read
+                            # (by the name written, `_via`, unless the flow
+                            # that binds that name is one not followed).
+                            return {
+                                "kind": "node",
+                                "nodeId": expr[2],
+                                "port": expr[1],
+                                "_key": expr[0],
+                                "_via": expr[2],
+                            }
                         if "." in expr:
                             node_id, port = expr.split(".", 1)
                             return {
@@ -2864,6 +3714,8 @@ class RewriteEngine:
                         **({"location": edge_loc} if edge_loc else {}),
                     })
 
+        if top:
+            self._name_nodes(nodes, edges, instance_to_type, flow, workflow_fn)
         return nodes, edges, instance_to_type
 
     def _matches_scope_with(self, stmt: cst.With, scope_control: str, scope_branch: str | None) -> bool:
@@ -3068,6 +3920,8 @@ class RewriteEngine:
         block_indent = self._indent_of(target_body[min(at, len(target_body) - 1)]) if target_body else ""
         args: list[cst.Arg] = []
         written: set[str] = set()
+        for key in (*(params or {}), *(expressions or {})):
+            self._refuse_variadic(type_name, str(key), name)
         for key, value in (params or {}).items():
             if not str(key).isidentifier() or keyword.iskeyword(str(key)):
                 raise RewriteError(message=f"Invalid parameter name: {key}", diagnostic={"code": "invalid_parameter_name"})
@@ -3546,6 +4400,57 @@ class RewriteEngine:
                     and positional_names[index] == parameter:
                 return index
         return None
+
+    def _variadic_parameters(self, name: str) -> dict[str, str]:
+        """The `*args` and `**kwargs` of what `name` is, by their names:
+        ``positional`` or ``keyword``. None for a class or a name the
+        project does not define."""
+        import ast
+
+        from wfpy._project_index import resolve_type
+
+        try:
+            _index, _definition, node = resolve_type(self.file_path, name)
+        except RewriteError:
+            return {}
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return {}
+        found: dict[str, str] = {}
+        if node.args.vararg is not None:
+            found[node.args.vararg.arg] = "positional"
+        if node.args.kwarg is not None:
+            found[node.args.kwarg.arg] = "keyword"
+        return found
+
+    def _refuse_variadic(self, callee: str | None, parameter: str, entity: str) -> None:
+        """Refuse to write `parameter` by its name where it is `*parameter`
+        or `**parameter` of `callee`: `rest=(4, 5)` in a call is no value of
+        `*rest` but one more keyword, which `**extra` takes without a word,
+        or the call refuses."""
+        if not callee:
+            return
+        kind = self._variadic_parameters(callee).get(parameter)
+        if kind is None:
+            return
+        star = "*" if kind == "positional" else "**"
+        takes = (
+            "the positional arguments the named parameters leave"
+            if kind == "positional"
+            else "the keyword arguments no named parameter takes"
+        )
+        raise RewriteError(
+            message=(
+                f"'{parameter}' of {entity} is {star}{parameter} of {callee}(...): it takes "
+                f"{takes}, and is given no value by its name. Write those arguments in the "
+                f"call itself, in the source."
+            ),
+            diagnostic={
+                "code": "variadic_parameter",
+                "entity": entity,
+                "parameter": parameter,
+                "variadic": kind,
+            },
+        )
 
     def _callee_parameters(self, name: str) -> tuple[str | None, list[str] | None]:
         """What `name` is (`task`, `workflow`, `factory`, or a plain
@@ -4043,19 +4948,19 @@ class RewriteEngine:
 
     def list_instance_names(self, *, workflow: str | None = None) -> list[str]:
         fn, body = self._get_workflow_body(workflow)
-        nodes, _edges, _instance_to_type = self._collect_static_graph_items(body)
+        nodes, _edges, _instance_to_type = self._collect_static_graph_items(body, workflow_fn=fn)
         return sorted({str(node.get("id", "")) for node in nodes if str(node.get("id", ""))})
 
     def instance_types(self, *, workflow: str | None = None) -> dict[str, str]:
         """Map each instance (node) name → its component type name in the workflow."""
         fn, body = self._get_workflow_body(workflow)
-        _nodes, _edges, instance_to_type = self._collect_static_graph_items(body)
+        _nodes, _edges, instance_to_type = self._collect_static_graph_items(body, workflow_fn=fn)
         return dict(instance_to_type)
 
     def instance_scopes(self, *, workflow: str | None = None) -> dict[str, str]:
         """Map each instance (node) name → its control-flow scope id in the workflow."""
         fn, body = self._get_workflow_body(workflow)
-        nodes, _edges, _instances = self._collect_static_graph_items(body)
+        nodes, _edges, _instances = self._collect_static_graph_items(body, workflow_fn=fn)
         return {str(n["id"]): str(n.get("scope", "scope:root")) for n in nodes if n.get("id")}
 
     def port_metadata(self, type_name: str, port_name: str) -> dict[str, str] | None:
@@ -4104,17 +5009,41 @@ class RewriteEngine:
         include_nested: bool = True,
         _visited_workflows: set[str] | None = None,
     ) -> dict[str, Any]:
+        written_as_class = self._class_workflow_graph(workflow)
+        if written_as_class is not None:
+            return written_as_class
         fn, body, parents = self._find_workflow_def(workflow)
         workflow_name = fn.name.value
-        nodes, edges, instance_to_type = self._collect_static_graph_items(
-            body, positions=self._source_positions()
-        )
+        # The runtime's numbering of the nodes a body leaves unnamed starts
+        # again for each workflow's graph (`_made_name`).
+        saved_counts = self.__dict__.get("_made_counts")
+        self._made_counts = {}
+        try:
+            nodes, edges, instance_to_type = self._collect_static_graph_items(
+                body, positions=self._source_positions(), workflow_fn=fn
+            )
+            unread: list[dict[str, Any]] = list(self.__dict__.get("_unread_blocks") or [])
+        finally:
+            self._made_counts = saved_counts if saved_counts is not None else {}
         # Additively attach canonical, stable element ids (contract v2) without
         # touching the existing fields the diagram server / tests rely on.
         _augment_graph_ids(nodes, edges)
         # What a drawing needs and the nodes and edges alone do not say: the
         # ports an edge ends on, and the workflow's own inputs and outputs.
         elsewhere = self._add_static_ports(fn, nodes, edges)
+        # A pair of ports connected twice is one edge, as at run time
+        # (`graph.WorkflowGraph.add_connection`): no two edges of one
+        # `edgeId`. The later `connect()` is said on the node above.
+        kept: list[dict[str, Any]] = []
+        pairs: set[str] = set()
+        unknown = _bound_more_than_once(nodes) | _named_unknown(nodes)
+        for edge in edges:
+            if "edgeId" in edge and not _touches(edge, unknown):
+                if edge["edgeId"] in pairs:
+                    continue
+                pairs.add(edge["edgeId"])
+            kept.append(edge)
+        edges[:] = kept
         visited = set(_visited_workflows or set())
         visited.add(workflow_name)
 
@@ -4127,6 +5056,10 @@ class RewriteEngine:
         if elsewhere:
             graph["partial"] = True
             graph["errors"] = elsewhere
+        if unread:
+            # A warning, no fault: the graph is not `partial` for it. It is
+            # in `errors`, the one list of the graph an editor shows.
+            graph.setdefault("errors", []).extend(unread)
         if parents:
             factory_fn = parents[-1]
             helper_parameters = self._helper_default_parameters(factory_fn)
@@ -4180,6 +5113,32 @@ class RewriteEngine:
                 graph["children"] = children
 
         return graph
+
+    def _class_workflow_graph(self, workflow: str | None) -> dict[str, Any] | None:
+        """The graph of a workflow written as a class (`@workflow class W`):
+        its `Ports` and the `connections` it writes as a list of name pairs,
+        read as `_static_plan` reads it for a file that does not import, with
+        the ids every graph has. None when `workflow` names no such class."""
+        import ast
+
+        from wfpy._project_index import ProjectIndex
+        from wfpy._static_plan import _class_workflow, _class_workflow_payload
+
+        if not workflow:
+            return None
+        try:
+            tree = ast.parse(self.module.code)
+        except (SyntaxError, ValueError):
+            return None
+        node = _class_workflow(tree, workflow)
+        if node is None:
+            return None
+        index = ProjectIndex.for_file(self.file_path)
+        index.use_text(self.file_path, self.module.code)
+        payload = _class_workflow_payload(node, self.module.code, index, self.file_path)
+        _augment_graph_ids(payload["nodes"], payload["edges"])
+        payload["file"] = self.file_path
+        return payload
 
     def _names_the_workflow_binds(
         self, fn: cst.FunctionDef, tree: ast.Module | None = None
@@ -4318,9 +5277,24 @@ class RewriteEngine:
         here = str(Path(self.file_path).resolve())
 
         def port(
-            port_id: str, name: str, direction: str, kind: str, role: str = "data"
+            port_id: str,
+            name: str,
+            direction: str,
+            kind: str,
+            role: str = "data",
+            ext: object = None,
         ) -> dict[str, Any]:
-            return {"id": port_id, "name": name, "direction": direction, "type": kind, "role": role}
+            # `ext` as the runtime's export says it (`_graph_export._ext_field`):
+            # the extension the port declares, as written; none for one
+            # written by a name (`ext=PNG`), which is not followed.
+            return {
+                "id": port_id,
+                "name": name,
+                "direction": direction,
+                "type": kind,
+                **({"ext": ext} if isinstance(ext, str) and ext else {}),
+                "role": role,
+            }
 
         declared_by_ref: dict[str, list[dict[str, object]]] = {}
         said_by_ref: dict[str, Any] = {}
@@ -4333,6 +5307,8 @@ class RewriteEngine:
         # one of its names and place, and its other lines are read.
         held_tree = index.tree(Path(self.file_path).resolve())
         the_workflows = self._names_the_workflow_binds(fn, held_tree)
+        unknown = _bound_more_than_once(nodes) | _named_unknown(nodes)
+        last_of = {str(node.get("id", "")): node for node in nodes}
         for node in nodes:
             name, ref = str(node.get("id", "")), str(node.get("ref", ""))
             if ref not in declared_by_ref:
@@ -4351,6 +5327,7 @@ class RewriteEngine:
                     str(declared["direction"]),
                     str(declared["type"]),
                     str(declared["role"]),
+                    declared.get("ext"),
                 )
                 if declared.get("file") and declared.get("line"):
                     # This file goes by the path the graph's other places
@@ -4378,6 +5355,22 @@ class RewriteEngine:
                 if "location" in entry:
                     notice["location"] = dict(entry["location"])
                 notices.append(notice)
+            # The runtime warns of a producer connected into an input port
+            # after another, and of two ports joined twice
+            # (`graph.warn_wiring_mistakes`), when the graph is built; nothing
+            # is run here, so the graph says it on the node, in the runtime's
+            # words and at the later `connect()`. A second producer only of a
+            # node whose kind is known: a viewer reads them all.
+            control_node = any(entry.get("control") for entry in declared_by_ref[ref])
+            notices.extend(
+                _wiring_notices(
+                    name,
+                    edges,
+                    second_producers=control_node
+                    or (defined[ref] is not None and defined[ref][0] not in READS_EVERY_PRODUCER),
+                    unknown=unknown,
+                )
+            )
             node["ports"] = ports
             if notices:
                 # A warning is no fault of the graph: the node is not
@@ -4387,6 +5380,14 @@ class RewriteEngine:
                     noted = {}
                     node["metadata"] = noted
                 noted.setdefault("diagnostics", []).extend(notices)
+            variadics = self._variadic_entries(index, defined[ref], ref, node)
+            if variadics:
+                # Read only: `*rest` and `**extra` are given no value by name.
+                noted = node.get("metadata")
+                if not isinstance(noted, dict):
+                    noted = {}
+                    node["metadata"] = noted
+                noted["variadicParameters"] = variadics
             if defined[ref] is not None and defined[ref][0] == "agent":
                 definition = defined[ref][1]
                 # This file is read from the text the engine holds, which is
@@ -4431,10 +5432,14 @@ class RewriteEngine:
             control = str(known[0].get("control", "")) if known else ""
             if control:
                 # `graph.WorkflowGraph.register_control_node`: the first of a
-                # kind is the kind, the next ones are numbered from 1.
+                # kind is the kind, the next ones are numbered from 1; then
+                # named as the body binds it (`rename_control_node`), the last
+                # one bound to its name.
                 seen = controls.get(control, 0)
                 controls[control] = seen + 1
                 node["label"] = f"{control}_{seen}" if seen else control
+                if name.isidentifier() and last_of.get(name) is node and not node.get("unnamed"):
+                    node["label"] = name
 
         elsewhere: list[dict[str, Any]] = []
         faulty: dict[Path, dict[str, list[Any]]] = {}
@@ -4493,14 +5498,20 @@ class RewriteEngine:
                 local_names.update(part.value for part in parts if isinstance(part, cst.Name))
 
         def boundary_node(
-            kind: str, name: str, type_name: str = "any", written_at: cst.CSTNode | None = None
+            kind: str,
+            name: str,
+            type_name: str = "any",
+            written_at: cst.CSTNode | None = None,
+            ext: str | None = None,
         ) -> None:
             node_id = f"{'wf:input' if kind == 'wf-input' else 'wf:output'}:{name}"
             if node_id in boundary:
                 return
             # A workflow's own port is the other way round inside it: an input
             # is where tokens come out of.
-            entry = port(f"wf:{name}", name, "out" if kind == "wf-input" else "in", type_name)
+            entry = port(
+                f"wf:{name}", name, "out" if kind == "wf-input" else "in", type_name, ext=ext
+            )
             node: dict[str, Any] = {
                 "id": node_id,
                 "kind": kind,
@@ -4528,7 +5539,13 @@ class RewriteEngine:
                     if key is not None:
                         type_source = _expr_to_code(element.value).strip()
                         declared_type = type_text(type_source, self._resource_names()) or "any"
-                        boundary_node(kind, key, declared_type, element)
+                        boundary_node(
+                            kind,
+                            key,
+                            declared_type,
+                            element,
+                            type_ext(type_source, self._resource_names()),
+                        )
 
         for edge in edges:
             for side, direction, kind in (("from", "out", "wf-input"), ("to", "in", "wf-output")):
@@ -5073,6 +6090,15 @@ class RewriteEngine:
             from_expr = self._port_expr_from_spec(from_port)
         if to_expr is None:
             to_expr = self._port_expr_from_spec(to_port)
+        joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
+        if joined_at is not None:
+            raise RewriteError(
+                message=duplicate_connection_refusal(from_expr, to_expr, joined_at),
+                diagnostic={
+                    "code": "duplicate_connection",
+                    "details": {"source": from_expr, "target": to_expr, "line": joined_at},
+                },
+            )
         call = cst.Call(
             func=cst.Name("connect"),
             args=[
@@ -5085,8 +6111,86 @@ class RewriteEngine:
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
 
+    def connection_written(
+        self,
+        fn: cst.FunctionDef,
+        block: cst.IndentedBlock,
+        from_expr: str,
+        to_expr: str,
+    ) -> int | None:
+        """The line of a `connect()` of workflow `fn` that already joins
+        `from_expr` to `to_expr`, or None. A `connect()` anywhere in the
+        workflow joins the same two ports when each node it names is bound
+        once in the workflow; a name bound more than once (in two branches,
+        or again further down) may be another node in another place, so only
+        a `connect()` of `block`, where the new one goes, is taken then. The
+        runtime would keep the first and warn of the second
+        (`graph.duplicate_connection_notice`)."""
+        positions = self._source_positions()
+        bound: dict[str, int] = {}
+
+        class _Bindings(cst.CSTVisitor):
+            def visit_AssignTarget(self, node: cst.AssignTarget) -> None:
+                if isinstance(node.target, cst.Name):
+                    bound[node.target.value] = bound.get(node.target.value, 0) + 1
+
+            def visit_AnnAssign(self, node: cst.AnnAssign) -> None:
+                if isinstance(node.target, cst.Name) and node.value is not None:
+                    bound[node.target.value] = bound.get(node.target.value, 0) + 1
+
+            def visit_For(self, node: cst.For) -> None:
+                if isinstance(node.target, cst.Name):
+                    bound[node.target.value] = bound.get(node.target.value, 0) + 2
+
+            def visit_NamedExpr(self, node: cst.NamedExpr) -> None:
+                if isinstance(node.target, cst.Name):
+                    bound[node.target.value] = bound.get(node.target.value, 0) + 1
+
+        fn.body.visit(_Bindings())
+
+        def _node(expr: str) -> str | None:
+            head = expr.strip().split(".", 1)
+            return head[0].strip() if len(head) == 2 else None
+
+        names = [n for n in (_node(from_expr), _node(to_expr)) if n is not None]
+        if any("(" in n or "[" in n for n in names):
+            return None  # a node made in the call is a new node each time
+        everywhere = all(bound.get(n, 0) == 1 for n in names)
+        found: list[cst.Call] = []
+
+        class _Connects(cst.CSTVisitor):
+            def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
+                return False  # a helper's body is not this workflow's text
+
+            def visit_ClassDef(self, node: cst.ClassDef) -> bool:
+                return False
+
+            def visit_Call(self, node: cst.Call) -> None:
+                args = [a for a in node.args if a.keyword is None]
+                if (
+                    isinstance(node.func, cst.Name)
+                    and node.func.value == "connect"
+                    and len(args) == 2
+                    and len(node.args) == 2
+                    and _same_endpoint(args[0].value, from_expr)
+                    and _same_endpoint(args[1].value, to_expr)
+                ):
+                    found.append(node)
+
+        if everywhere:
+            fn.body.visit(_Connects())
+        else:
+            for statement in block.body:
+                if isinstance(statement, cst.SimpleStatementLine):
+                    statement.visit(_Connects())
+        if not found:
+            return None
+        where = positions.get(found[0]) if positions is not None else None
+        return int(where.start.line) if where is not None else 0
+
     def delete_node(self, *, workflow: str | None = None, name: str) -> None:
         fn, _ = self._get_workflow_body(workflow)
+        self._refuse_no_node(fn, name, workflow)
 
         class _RemoveNode(_WorkflowBodyTransformer):
             def __init__(self, fn_node: cst.FunctionDef, node_name: str) -> None:
@@ -5267,12 +6371,19 @@ class RewriteEngine:
             )
         value = _parse_user_expression(newValue, f"the value of {entity}.{parameterName}")
         fn, body = self._get_workflow_body(workflow)
+        self._refuse_no_node(fn, entity, workflow)
         made = self._instance_assign(fn, entity)
         if made is not None:
             value = _rebased(value, self._indent_of(made))
         self._refuse_unbound(
             value, fn, f"the value of {entity}.{parameterName}", self._line_of(made) if made is not None else None
         )
+        if made is not None and isinstance(made.value, cst.Call):
+            maker = made.value
+            if isinstance(maker.func, cst.Call) and not maker.args:
+                maker = maker.func  # `factory(...)()`: the factory's parameters.
+            if isinstance(maker.func, cst.Name):
+                self._refuse_variadic(maker.func.value, str(parameterName), entity)
         positional = self._refuse_unwritable_argument(made, entity, parameterName)
 
         class _UpdateParam(_WorkflowBodyTransformer):
@@ -6018,22 +7129,169 @@ class RewriteEngine:
             self._update_init_parameter(target, parameterName, param)
             return
         if isinstance(target, cst.FunctionDef):
-            params = list(target.params.params)
-            for idx, existing in enumerate(params):
-                if existing.name.value == parameterName:
-                    params[idx] = existing.with_changes(
-                        name=param.name, annotation=param.annotation, default=param.default,
-                        equal=param.equal,
-                    )
-                    break
-            else:
-                params.append(param.with_changes(comma=cst.MaybeSentinel.DEFAULT))
-            self._replace_node(target, target.with_changes(params=target.params.with_changes(params=params)))
+            # A parameter of any kind, `*rest` and `**extra` too, is
+            # changed where it is; a new one goes where no call of the file
+            # binds otherwise (`_signature_edit`).
+            edited = self._edited_signature(
+                target, entityType, parameterName, param, callees={entityType}, skip_first=False
+            )
+            self._replace_checked(target, edited)
             return
         raise RewriteError(
             message=f"Definition parameter update failed: {entityType}.{parameterName}",
             diagnostic={"code": "definition_not_found", "entityType": entityType},
         )
+
+    def _call_words(self, call: cst.CSTNode) -> tuple[str, int | None]:
+        text = " ".join(self.module.code_for_node(call).split())
+        return (text if len(text) <= 120 else text[:117] + "..."), self._line_of(call)
+
+    def _edited_signature(
+        self,
+        fn: cst.FunctionDef,
+        owner: str,
+        parameter_name: str,
+        param: cst.Param,
+        *,
+        callees: set[str],
+        skip_first: bool,
+        super_calls_in: list[cst.ClassDef] | None = None,
+        cls_calls_in: list[cst.ClassDef] | None = None,
+    ) -> cst.FunctionDef:
+        """`fn` with its parameter `parameter_name` changed, or a new one
+        added, as `_signature_edit` places it; its body's uses renamed with
+        it. Refused where Python would refuse the signature, where a call of
+        the file would bind otherwise, and, for an edit that could change a
+        caller, where the file uses the callable in a way the edit does not
+        read (`_signature_edit.uses_of`: passed as a value, a `partial`, a
+        `cls(...)`; code `call_unread`)."""
+        from wfpy._signature_edit import (
+            SignatureRefusal,
+            binding_change,
+            call_arguments,
+            changes_a_caller,
+            edited_parameters,
+            renamed_in_body,
+            signature_of,
+            uses_of,
+        )
+
+        try:
+            params, renamed = edited_parameters(
+                fn.params, parameter_name, param, owner, skip_first=skip_first
+            )
+            try:
+                before = signature_of(fn.params, skip_first=skip_first)
+            except ValueError:
+                before = None
+            after = signature_of(params, skip_first=skip_first)
+            uses = uses_of(
+                self.module,
+                callees,
+                super_calls_in=super_calls_in or [],
+                cls_calls_in=cls_calls_in or [],
+            )
+            read: dict[tuple[Any, ...], str | None] = {}
+            # Read, and refused at, in the file's order.
+            uses.calls.sort(key=lambda use: self._line_of(use[0]) or 0)
+            uses.unread.sort(key=lambda use: self._line_of(use[0]) or 0)
+            for call, self_first in uses.calls:
+                if before is None:
+                    break
+                arguments = call_arguments(call, self.module)
+                if self_first:
+                    # `Base.__init__(self, ...)`: its first argument is `self`.
+                    if not arguments or arguments[0].kind != "pos":
+                        uses.unread.append((call, "a call whose `self` is not read"))
+                        continue
+                    arguments = arguments[1:]
+                # One reading for calls of the same arguments: a spread is read
+                # for every length and key it could have, which costs.
+                key = tuple(arguments)
+                if key not in read:
+                    read[key] = binding_change(before, after, renamed, arguments)
+                change = read[key]
+                if change is None:
+                    continue
+                text, line = self._call_words(call)
+                if change.startswith("it spreads too many"):
+                    raise SignatureRefusal(
+                        f"{text} at line {line} spreads too many arguments (*, **) for this "
+                        f"edit to read which parameter each goes to. Edit {owner}'s parameters "
+                        f"by hand there, or write the call's arguments out.",
+                        {
+                            "code": "call_unread",
+                            "entityType": owner,
+                            "parameter": param.name.value,
+                            "call": text,
+                            **({"line": line} if line else {}),
+                        },
+                    )
+                advice = (
+                    f" Give '{param.name.value}' a default."
+                    if "no longer bind" in change and param.default is None
+                    else ""
+                )
+                raise SignatureRefusal(
+                    f"{text} at line {line} would bind otherwise with this edit: {change}. "
+                    f"An edit of {owner}'s parameters keeps what each call of the file "
+                    f"binds.{advice}",
+                    {
+                        "code": "call_binding_changed",
+                        "entityType": owner,
+                        "parameter": param.name.value,
+                        "call": text,
+                        **({"line": line} if line else {}),
+                    },
+                )
+            if uses.unread and before is not None and changes_a_caller(before, after):
+                node, how = uses.unread[0]
+                text, line = self._call_words(node)
+                raise SignatureRefusal(
+                    f"{text} at line {line} uses {owner} in a way this edit cannot read "
+                    f"({how}): an edit that could change what a caller binds (a rename, a "
+                    f"parameter without a default, one a positional argument could reach) "
+                    f"would change what it does without a word. Change that use first, or "
+                    f"make an edit that changes no caller: a keyword-only parameter with a "
+                    f"default, a default, a type.",
+                    {
+                        "code": "call_unread",
+                        "entityType": owner,
+                        "parameter": param.name.value,
+                        "call": text,
+                        **({"line": line} if line else {}),
+                    },
+                )
+            edited = fn
+            if renamed:
+                edited = renamed_in_body(
+                    self.module, fn, parameter_name, renamed[parameter_name], owner
+                )
+        except SignatureRefusal as refusal:
+            raise RewriteError(
+                message=refusal.message, diagnostic={**refusal.diagnostic, "file": self.file_path}
+            ) from None
+        return edited.with_changes(params=params)
+
+    def _replace_checked(self, target: cst.CSTNode, replacement: cst.CSTNode) -> None:
+        """`_replace_node`, refused where the module compiled before and
+        would not after: an edit never leaves a file Python cannot read."""
+        before = self.module
+        self._replace_node(target, replacement)
+        try:
+            compile(self.module.code, self.file_path, "exec", dont_inherit=True)
+        except SyntaxError as error:
+            try:
+                compile(before.code, self.file_path, "exec", dont_inherit=True)
+            except SyntaxError:
+                return
+            self.module = before
+            raise RewriteError(
+                message=f"the edit would leave {Path(self.file_path).name} without Python's "
+                f"reading: {error.msg} (line {error.lineno})",
+                diagnostic={"code": "invalid_signature", "file": self.file_path,
+                            **({"line": error.lineno} if error.lineno else {})},
+            ) from None
 
     @staticmethod
     def _is_task_class(cls: cst.ClassDef) -> bool:
@@ -6080,6 +7338,78 @@ class RewriteEngine:
              if (f := field_of(stmt)) is not None and isinstance(f.target, cst.Name) and f.target.value == parameter_name),
             None,
         )
+        taken = next(
+            (i for i, stmt in enumerate(body)
+             if i != existing and (f := field_of(stmt)) is not None
+             and isinstance(f.target, cst.Name) and f.target.value == name),
+            None,
+        )
+        if taken is not None:
+            raise RewriteError(
+                message=(
+                    f"'{name}' is a field of {cls.name.value} already: a class has each field once."
+                ),
+                diagnostic={"code": "duplicate_parameter", "entityType": cls.name.value,
+                            "parameter": name, "file": self.file_path},
+            )
+        # A node of the class is made by its fields' names (`T(k=1)`): a
+        # rename is refused where one of the file gives the old name, and a
+        # new parameter, which has no default, is said for each that does
+        # not give it.
+        from wfpy._signature_edit import uses_of
+
+        uses = uses_of(self.module, {cls.name.value, *self._all_subclasses_of(cls.name.value)})
+        nodes = [call for call, self_first in uses.calls if not self_first]
+        if existing is not None and name != parameter_name and uses.unread:
+            use, how = uses.unread[0]
+            text, at_line = self._call_words(use)
+            raise RewriteError(
+                message=(
+                    f"{text} at line {at_line} uses {cls.name.value} in a way this edit cannot "
+                    f"read ({how}): renaming '{parameter_name}' would change what it does "
+                    f"without a word. Change that use first."
+                ),
+                diagnostic={"code": "call_unread", "entityType": cls.name.value,
+                            "parameter": name, "call": text, "file": self.file_path,
+                            **({"line": at_line} if at_line else {})},
+            )
+        if existing is not None and name != parameter_name:
+            for call in nodes:
+                if any(
+                    arg.keyword is not None and arg.keyword.value == parameter_name
+                    for arg in call.args
+                ):
+                    text, at_line = self._call_words(call)
+                    raise RewriteError(
+                        message=(
+                            f"{text} at line {at_line} gives '{parameter_name}', which the "
+                            f"edit names '{name}': the node would not be made. Rename it in the "
+                            f"calls too, or "
+                            f"add '{name}' and take '{parameter_name}' away after."
+                        ),
+                        diagnostic={"code": "call_binding_changed", "entityType": cls.name.value,
+                                    "parameter": name, "call": text, "file": self.file_path,
+                                    **({"line": at_line} if at_line else {})},
+                    )
+        elif existing is None:
+            for call in nodes:
+                if any(arg.star == "**" or (arg.keyword is not None and arg.keyword.value == name)
+                       for arg in call.args):
+                    continue
+                text, at_line = self._call_words(call)
+                self.warnings.append({
+                    "code": "parameter_not_given",
+                    "message": (
+                        f"{text} at line {at_line} does not give '{name}', a parameter of "
+                        f"{cls.name.value} now: the node is not made until it does."
+                    ),
+                    "entityType": cls.name.value,
+                    "parameter": name,
+                    "call": text,
+                    **({"line": at_line} if at_line else {}),
+                })
+        if existing is not None and name != parameter_name:
+            body = self._renamed_self_attributes(cls, body, parameter_name, name)
         if existing is not None:
             stmt = body[existing]
             assert isinstance(stmt, cst.SimpleStatementLine)
@@ -6105,32 +7435,215 @@ class RewriteEngine:
         if param.annotation is None and "Any" not in self._module_level_names():
             self._set_module(self._ensure_any_import(self.module))
 
+    def _renamed_self_attributes(
+        self, cls: cst.ClassDef, body: list[cst.BaseStatement], old: str, new: str
+    ) -> list[cst.BaseStatement]:
+        """`body` (of `cls`) with each `self.<old>` of its methods named
+        `self.<new>`, `self` being each method's first parameter. Refused
+        where a method reads `self.<new>` already."""
+        renamed: list[cst.BaseStatement] = []
+        for stmt in body:
+            if not isinstance(stmt, cst.FunctionDef):
+                renamed.append(stmt)
+                continue
+            first = [*stmt.params.posonly_params, *stmt.params.params]
+            if not first or any(_decorator_name(dec) == "staticmethod" for dec in stmt.decorators):
+                renamed.append(stmt)
+                continue
+            me = first[0].name.value
+            clash: list[cst.Attribute] = []
+
+            class _Rename(cst.CSTTransformer):
+                def leave_Attribute(
+                    self, original: cst.Attribute, updated: cst.Attribute
+                ) -> cst.Attribute:
+                    if isinstance(original.value, cst.Name) and original.value.value == me:
+                        if original.attr.value == new:
+                            clash.append(original)
+                        elif original.attr.value == old:
+                            return updated.with_changes(attr=cst.Name(new))
+                    return updated
+
+            done = stmt.visit(_Rename())
+            if clash:
+                line = self._line_of(clash[0])
+                raise RewriteError(
+                    message=(
+                        f"{cls.name.value}.{stmt.name.value} reads {me}.{new} already "
+                        f"(line {line}): a field of that name would be another value there. "
+                        f"Choose another name."
+                    ),
+                    diagnostic={"code": "parameter_name_taken", "entityType": cls.name.value,
+                                "parameter": new, "file": self.file_path,
+                                **({"line": line} if line else {})},
+                )
+            assert isinstance(done, cst.FunctionDef)
+            renamed.append(done)
+        return renamed
+
     def _update_init_parameter(self, cls: cst.ClassDef, parameter_name: str, param: cst.Param) -> None:
-        """A plain class (no wfpy decorator) takes its parameters in `__init__`."""
+        """A plain class (no wfpy decorator) takes its parameters in `__init__`,
+        edited as a function's signature is (`_edited_signature`), its `self`
+        left first: its calls, the calls of each class of the file that takes
+        its `__init__` from it, and the `super().__init__(...)` of each that
+        writes its own, are read. A class with no `__init__` of its own is
+        given one only where nothing else makes its instances
+        (`_init_made_elsewhere`)."""
+        owner = cls.name.value
         body: list[cst.BaseStatement] = [stmt for stmt in cls.body.body if isinstance(stmt, cst.BaseStatement)]
         init_idx = next(
             (i for i, stmt in enumerate(body) if isinstance(stmt, cst.FunctionDef) and stmt.name.value == "__init__"),
             None,
         )
         if init_idx is None:
-            body.append(cst.FunctionDef(
+            made_elsewhere = self._init_made_elsewhere(cls)
+            if made_elsewhere is not None:
+                raise RewriteError(
+                    message=made_elsewhere,
+                    diagnostic={"code": "init_made_elsewhere", "entityType": owner,
+                                "parameter": param.name.value, "file": self.file_path},
+                )
+            # Edited before it is put in the class: the calls are read, and
+            # their lines said, in the file as it is.
+            init_fn = cst.FunctionDef(
                 name=cst.Name("__init__"),
-                params=cst.Parameters(params=[cst.Param(name=cst.Name("self")), param.with_changes(comma=cst.MaybeSentinel.DEFAULT)]),
+                params=cst.Parameters(params=[cst.Param(name=cst.Name("self"))]),
                 body=cst.IndentedBlock(body=[cst.SimpleStatementLine([cst.Pass()])]),
-            ))
-            body = self._strip_placeholder_pass(body)
+            )
         else:
-            init_fn = body[init_idx]
-            assert isinstance(init_fn, cst.FunctionDef)
-            params = list(init_fn.params.params)
-            for idx, existing in enumerate(params):
-                if existing.name.value == parameter_name:
-                    params[idx] = param.with_changes(comma=existing.comma)
-                    break
-            else:
-                params.append(param.with_changes(comma=cst.MaybeSentinel.DEFAULT))
-            body[init_idx] = init_fn.with_changes(params=init_fn.params.with_changes(params=params))
-        self._replace_node(cls, cls.with_changes(body=cls.body.with_changes(body=body)))
+            found = body[init_idx]
+            assert isinstance(found, cst.FunctionDef)
+            init_fn = found
+        inheriting, own_init = self._subclasses_of(owner)
+        edited = self._edited_signature(
+            init_fn,
+            owner,
+            parameter_name,
+            param,
+            callees={owner, *(sub.name.value for sub in inheriting)},
+            skip_first=True,
+            super_calls_in=own_init,
+            cls_calls_in=[cls, *inheriting],
+        )
+        if init_idx is None:
+            # The calls bound to `object()`'s signature before: none.
+            body.append(edited)
+            body = self._strip_placeholder_pass(body)
+            self._replace_checked(cls, cls.with_changes(body=cls.body.with_changes(body=body)))
+        else:
+            self._replace_checked(init_fn, edited)
+
+    def _init_made_elsewhere(self, cls: cst.ClassDef) -> str | None:
+        """Why an `__init__` written into `cls`, which has none, would not be
+        what makes its instances (in words that name what to edit), or None:
+        a decorator (a dataclass's, attrs', wfpy's), a base (a class's, a
+        `NamedTuple`'s), a metaclass whose `__call__` makes them, a
+        `__new__` that takes the arguments."""
+        owner = cls.name.value
+        for dec in cls.decorators:
+            text = self.module.code_for_node(dec.decorator)
+            if _decorator_name(dec) == "workflow":
+                return (
+                    f"{owner} is a workflow written as a class: it takes no parameters (wfpy "
+                    f"reads its Ports and connections, not its fields or an __init__). Write it "
+                    f"as a function workflow, `def {owner}(...)`, to give it parameters."
+                )
+            return (
+                f"{owner} is made by its decorator @{text}, which writes its __init__: one "
+                f"written here would hide it. Change the class's fields, which @{text} reads, "
+                f"or write its __init__ in the source by hand."
+            )
+        bases = [self.module.code_for_node(arg.value) for arg in cls.bases]
+        bases = [text for text in bases if text != "object"]
+        if bases:
+            base = bases[0]
+            if base.rsplit(".", 1)[-1] in ("NamedTuple", "TypedDict"):
+                return (
+                    f"{owner} is a {base.rsplit('.', 1)[-1]}: its fields make its __init__, "
+                    f"which one written here would hide. Add or change a field of {owner} "
+                    f"(`name: type = default`) instead."
+                )
+            if self._class_def(base) is not None:
+                return (
+                    f"{owner} has no __init__ of its own: it takes {base}'s, which an __init__ "
+                    f"written here would hide. Edit {base}'s parameters, or write {owner}'s "
+                    f"__init__ in the source by hand."
+                )
+            return (
+                f"{owner} has no __init__ of its own: it takes {base}'s, which an __init__ "
+                f"written here would hide. Write {owner}'s __init__ in the source by hand."
+            )
+        for keyword_arg in cls.keywords:
+            if keyword_arg.keyword is not None and keyword_arg.keyword.value == "metaclass":
+                meta = self.module.code_for_node(keyword_arg.value)
+                return (
+                    f"{owner}'s instances are made by its metaclass {meta} (its __call__), "
+                    f"which an __init__ written here may not be called as. Write {owner}'s "
+                    f"__init__ in the source by hand."
+                )
+        if any(
+            isinstance(stmt, cst.FunctionDef) and stmt.name.value == "__new__"
+            for stmt in cls.body.body
+        ):
+            return (
+                f"{owner} takes its arguments in __new__: an __init__ written here would be "
+                f"given the same arguments and bind them otherwise. Edit {owner}.__new__'s "
+                f"parameters by hand, or write an __init__ that takes what __new__ does."
+            )
+        return None
+
+    def _subclasses_of(self, owner: str) -> tuple[list[cst.ClassDef], list[cst.ClassDef]]:
+        """The classes of the file that derive from class `owner` (by its
+        name, at any depth): those that take its `__init__` (none of their
+        own on the way), and those that write their own over one of them
+        or over `owner` itself, whose `super().__init__(...)` calls it."""
+        classes: list[cst.ClassDef] = []
+
+        class _Classes(cst.CSTVisitor):
+            def visit_ClassDef(self, node: cst.ClassDef) -> None:
+                classes.append(node)
+
+        self.module.visit(_Classes())
+
+        def has_init(c: cst.ClassDef) -> bool:
+            return any(
+                isinstance(stmt, cst.FunctionDef) and stmt.name.value == "__init__"
+                for stmt in c.body.body
+            )
+
+        inheriting: list[cst.ClassDef] = []
+        own: list[cst.ClassDef] = []
+        reaching = {owner}
+        grew = True
+        while grew:
+            grew = False
+            for c in classes:
+                if c in inheriting or c in own or c.name.value == owner:
+                    continue
+                named = {arg.value.value for arg in c.bases if isinstance(arg.value, cst.Name)}
+                if named & reaching:
+                    if has_init(c):
+                        own.append(c)
+                    else:
+                        inheriting.append(c)
+                        reaching.add(c.name.value)
+                        grew = True
+        return inheriting, own
+
+    def _all_subclasses_of(self, owner: str) -> list[str]:
+        """The names of the classes of the file that derive from `owner`,
+        at any remove (a task's fields are each subclass's too)."""
+        inheriting, own = self._subclasses_of(owner)
+        names = {c.name.value for c in (*inheriting, *own)}
+        found = set(names)
+        while names:
+            more: set[str] = set()
+            for name in names:
+                sub_inheriting, sub_own = self._subclasses_of(name)
+                more |= {c.name.value for c in (*sub_inheriting, *sub_own)} - found
+            found |= more
+            names = more
+        return sorted(found)
 
     # ── A class's own ports: `class Ports:` of a task ────────────────────
 
@@ -7248,6 +8761,65 @@ class RewriteEngine:
         if changed:
             self._replace_node(fn, self._with_workflow_decorator(fn, call.with_changes(args=args)))
 
+    def _refuse_no_node(self, fn: cst.FunctionDef, name: str, workflow: str | None) -> None:
+        """Refuse an edit that names what the body binds only to calls known
+        to make no node (`len(...)`, `Path(...)`, a plain class): no reading
+        draws it, so it is an unknown node, in the words `connect` says."""
+        calls: list[cst.Call] = []
+        other = False
+
+        class _Bound(cst.CSTVisitor):
+            def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
+                return node is fn
+
+            def visit_ClassDef(self, node: cst.ClassDef) -> bool:
+                return False
+
+            def _value(self, target: cst.BaseExpression, value: cst.BaseExpression | None) -> None:
+                nonlocal other
+                if not (isinstance(target, cst.Name) and target.value == name):
+                    if name in _target_names(target):
+                        other = True
+                    return
+                if isinstance(value, cst.Call):
+                    calls.append(value)
+                else:
+                    other = True
+
+            def visit_Assign(self, node: cst.Assign) -> None:
+                for target in node.targets:
+                    self._value(target.target, node.value)
+
+            def visit_AnnAssign(self, node: cst.AnnAssign) -> None:
+                self._value(node.target, node.value)
+
+            def visit_NamedExpr(self, node: cst.NamedExpr) -> None:
+                self._value(node.target, node.value)
+
+            def visit_AugAssign(self, node: cst.AugAssign) -> None:
+                self._value(node.target, None)
+
+            def visit_For(self, node: cst.For) -> None:
+                self._value(node.target, None)
+
+        fn.visit(_Bound())
+        if other or not calls:
+            return
+        if any(
+            self._call_makes_node(self._resolve_expr_code(call.func, {}))[0] is not False
+            for call in calls
+        ):
+            return
+        known = (
+            self.list_instance_names(workflow=workflow) if workflow else self.list_instance_names()
+        )
+        if name in known:
+            return
+        raise RewriteError(
+            message=f"unknown node: {name}",
+            diagnostic={"code": "node_not_found", "name": name},
+        )
+
     def _body_assigns(self, fn: cst.FunctionDef, name: str) -> bool:
         """Whether workflow `fn`'s body binds `name` (`name = ...`): an instance."""
         found = False
@@ -7267,6 +8839,7 @@ class RewriteEngine:
     def rename_node(self, *, workflow: str | None = None, old: str, new: str, usedIn: Any = None) -> None:
         self._ensure_identifier(new)
         fn, _ = self._get_workflow_body(workflow)
+        self._refuse_no_node(fn, old, workflow)
         if not self._body_assigns(fn, old) and self._is_workflow_port(fn, old):
             # The diagram draws a workflow's own port as a node of its own,
             # and renames it as one. The workflows that use this one
@@ -7690,6 +9263,7 @@ class RewriteEngine:
 
     def move_node(self, *, workflow: str | None = None, name: str, target_control: str, target_scope: str) -> None:
         source_fn, _ = self._get_workflow_body(workflow)
+        self._refuse_no_node(source_fn, name, workflow)
 
         class _ExtractAssign(_WorkflowBodyTransformer):
             def __init__(self) -> None:
@@ -7728,6 +9302,8 @@ class RewriteEngine:
         if not node_names:
             raise RewriteError(message="node_names is required")
         fn, body = self._get_workflow_body(workflow)
+        for name in node_names:
+            self._refuse_no_node(fn, str(name), workflow)
         extracted: list[cst.BaseStatement] = []
         new_body: list[cst.BaseStatement] = []
         for stmt in body.body:

@@ -35,6 +35,27 @@ its own copy came out `writer__Report__0.md`, while the boundary re-export of th
 came out `flow__Report__0`, with no extension, because the boundary output was declared as
 a bare `File`. Declared `File(ext=".md")`, it came out `flow__Report__0.md`.
 
+**A sub-workflow fires only when every connected boundary input holds a token, and takes
+one from each.** One firing is one token per connected input in, and the child run until
+nothing in it can fire; nothing else crosses the boundary in, but its outputs stream out as
+its nodes make them, before the child is done (a consumer in the parent fires on them while
+the child still runs). An input the parent leaves unconnected is not waited for: a child with
+the inputs `A` and `B`, fed three tokens on `A` alone, fires three times. So a stream on one
+input beside a single token on another is read once. Measured: a sub-workflow with the inputs `Prompt`
+(a stream of four) and `Batch` (one token) fired once and gave one picture; the other three
+prompts stayed in the parent's queue, under `leftovers` as
+`{"queueId": "prompts.Out-->paint.Prompt", "count": 3}`. The same `Paint` node put in the
+parent's graph gave four. A node that gathers a stream with a token it keeps stays in the
+graph of the node that sends the stream: give a sub-workflow one token on every input for
+each firing you want from it.
+
+**A node belongs to the graph of the body that makes it.** A sub-workflow's body builds a
+graph of its own, so it cannot connect a node of its parent, however the node reaches it (an
+argument, a dataclass, a closure, a module global): `connect()` refuses it at its line and
+names the boundary port as the way across. Make every node inside a workflow's body, never
+at import. An `if_`'s branches and a `loop`'s body are part of the body around them and use
+its nodes freely.
+
 A phase earns a sub-workflow when it has its own inputs and outputs and could be swapped
 out. A step that only transforms one token is a task. Nesting one task is noise; nesting a
 four-actor measurement phase that two top-level workflows share is the point.
@@ -56,10 +77,14 @@ lists its workers, and its own queue trace shows their firings.
 ## Input ports do not fan in
 
 An output port broadcasts to every consumer. An input port reads **one** producer. Two
-`connect()` calls into the same input port raise nothing: the node reads the producer
+`connect()` calls into the same input port raise no error: the node reads the producer
 connected first, and the other producer's tokens are never read. They show under
 `leftovers` in `run.wf-queues.json`, as `{"queueId": "b.Out-->t.In", "count": 1}`. This is
-the single most common wiring mistake.
+the single most common wiring mistake. wfpy says it when the graph is built, as a
+`UserWarning` at the second `connect()` line (`t.In: b.Out is connected into this input
+port after a.Out. ...`); the run still goes on as written. A `@viewer` is the exception:
+it reads every producer. The same `connect(a.Out, t.In)` written twice is one connection,
+warned of at the second line (`t.In: a.Out is connected into this port a second time; ...`).
 
 So a loop head needs **two input ports on one actor**, and a schedule that says in which
 order they are read:
@@ -159,12 +184,21 @@ shows with no edges. The workflow's own boundary ports are listed too, as `wf-in
 `wf-output`; leave them out of the count. Counting `"kind"` occurrences in the raw text
 does **not** give a node count; parse `graph.nodes`.
 
+The nodes come after those ports in the order the body makes them, `if_` and `loop`
+included. A node is named by the name the statement that makes it binds it to
+(`painter = Painter()`), never by a later second name (`q = painter`, a loop variable);
+if that name is bound again before the body returns, the node takes the first-written
+name that still holds it, and a node with none keeps its class's name (`painter_1`). The
+run's records, the journal and the leftovers use the same names.
+
 ## When a run does nothing
 
 Quiescence with no error means some port never received a token. `run.wf-queues.json` in
 the run directory has one step per firing, each with every queue's size, so a producer
 that emitted nothing is immediately visible, and `leftovers` names the queues that still
-held tokens at the end: a node waiting on its other inputs, or a queue nothing reads. If
-the file is not there at all, no node fired. Work backwards from the first empty queue to
+held tokens at the end: a node waiting on its other inputs, or a queue nothing reads. A
+queue inside a sub-workflow is there too, named by the path of the instance it is in, as
+the firing journal names that instance's nodes: `child/inner:copy.Out-->two.A`, with
+`"instancePath": ["child", "inner"]`. If the file is not there at all, no node fired. Work backwards from the first empty queue to
 the action that should have filled it, and check it against the action-return rules in
 `wfpy-actor-authoring`.

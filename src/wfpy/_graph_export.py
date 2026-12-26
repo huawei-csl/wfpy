@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from wfpy import _source_text
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
-from wfpy.core import TaskMeta, WorkflowDef
+from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
 from wfpy.types import Resource, infer_resource_kind
 
 
@@ -32,6 +33,13 @@ def _display_type(tp: Any) -> str:
         return s
     except Exception:
         return "Any"
+
+
+def _ext_field(ext: Any) -> dict[str, str]:
+    """A port's ``ext``, the extension it declares (``.png``), as a field of
+    its own beside ``type``; none when it declares none. The ``type`` stays
+    the type (``File``)."""
+    return {"ext": ext} if isinstance(ext, str) and ext else {}
 
 
 def _upsert_definition_annotation(
@@ -213,6 +221,92 @@ def _factory_parameter_entries(
             parameter["expression"] = expressions[name]
         parameters.append(parameter)
     return parameters, definition_params
+
+
+def _workflow_parameter_entries(
+    rec: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """A node of a nested function workflow whose ``def`` takes parameters
+    (``c = child(k=5)``): its named parameters as a task's are said -- the value
+    its body was given (``value``), the call's text where the call writes it
+    (``expression``) -- and its definition's, the ``def``'s signature
+    (``defaultValue`` only where it declares one); third, its ``*args`` and
+    ``**kwargs`` with what the body ran with, which no name sets. None when
+    it takes none."""
+    wf_def: WorkflowDef = rec.meta
+    fn = wf_def.builder_fn
+    if fn is None:
+        return None
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    params = list(signature.parameters.values())
+    if not params:
+        return None
+    from wfpy.runner import nested_workflow_arguments
+
+    args, kwargs = nested_workflow_arguments(rec.instance)
+    try:
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values: dict[str, Any] = dict(bound.arguments)
+    except TypeError:
+        values = {}
+    definition = getattr(rec.instance, "_wfpy_definition", None)
+    written: dict[str, dict[str, str]] = {}
+    found = _source_text.function_at(definition)
+    if found is not None:
+        text, node = found
+        written = {p["name"]: p for p in _source_text.signature_parameters(text, node)}
+    positional = [p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    call = _source_text.instantiation_call(getattr(rec.instance, "_wfpy_source", None), wf_def.name)
+    expressions = _source_text.call_expressions(call, positional)
+    # `*rest` and `**extra` as the call writes them (`2, 3`, `z=9`), where
+    # the source says which arguments they take.
+    spread = _source_text.variadic_expressions(signature, call)
+    parameters: list[dict[str, Any]] = []
+    definition_params: list[dict[str, Any]] = []
+    variadics: list[dict[str, Any]] = []
+    for p in params:
+        declared = written.get(p.name, {})
+        type_name = declared.get("type") or (
+            "Any" if p.annotation is p.empty else _display_type(p.annotation)
+        )
+        # `*rest` and `**extra` take what the named parameters leave: the
+        # body runs with them, so the node says them, as the tuple and the
+        # dict they are (`variadic` says which).
+        variadic: str | None = None
+        if p.kind is p.VAR_POSITIONAL:
+            variadic = "positional"
+        elif p.kind is p.VAR_KEYWORD:
+            variadic = "keyword"
+        if variadic is not None:
+            type_name = "tuple" if variadic == "positional" else "dict"
+        if variadic is not None:
+            # Not a parameter given by its name: no `parameters` or
+            # `definitionParams` entry, whose every name an editor offers to
+            # set (`updateNodeParameter`, which refuses it).
+            said: dict[str, Any] = {"name": p.name, "variadic": variadic, "type": type_name}
+            if p.name in values:
+                said["value"] = repr(values[p.name])
+            if p.name in spread:
+                said["expression"] = spread[p.name]
+            variadics.append(said)
+            continue
+        definition_param: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}
+        if "defaultValue" in declared:
+            definition_param["defaultValue"] = declared["defaultValue"]
+        elif p.default is not p.empty:
+            definition_param["defaultValue"] = _source_text.python_literal(p.default)
+        definition_params.append(definition_param)
+        parameter: dict[str, Any] = {"name": p.name, "kind": "value", "type": type_name}
+        if p.name in values:
+            parameter["value"] = repr(values[p.name])
+        if p.name in expressions:
+            parameter["expression"] = expressions[p.name]
+        parameters.append(parameter)
+    return parameters, definition_params, variadics
 
 
 def _build_task_meta(
@@ -408,6 +502,7 @@ def _build_task_meta(
                 "name": port_name,
                 "direction": pd.direction,
                 "type": _display_type(pd.port_type),
+                **_ext_field(pd.ext),
                 "role": "data",
                 "source": {
                     "file": pd.source_file,
@@ -850,6 +945,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             # the `@workflow(inputs=, outputs=)` type, shown as a task port's
             # is; a port only connected by name has none
             "type": _display_type(declared[name]) if name in declared else "any",
+            **_ext_field(getattr(graph, "port_exts", {}).get(name)),
             "role": "data",
         }
         source = graph.port_sources.get(name)
@@ -884,11 +980,15 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             }
         )
 
+    # The nodes and the `if_` and `loop` constructs, each listed after the
+    # workflow's own inputs and outputs in the order the body made them
+    # (`_creation_order`, which the plan follows too), whatever it is named.
+    made_nodes: dict[tuple[str, str], dict[str, Any]] = {}
+
     # Control nodes
     for record in graph.control_nodes.values():
         if record.kind == "if":
-            node_scope_map[record.node_id] = record.parent_scope_id
-            nodes.append(
+            made_nodes["control", record.node_id] = (
                 {
                     "id": record.node_id,
                     "kind": "if",
@@ -918,8 +1018,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 }
             )
         elif record.kind == "loop":
-            node_scope_map[record.node_id] = record.parent_scope_id
-            nodes.append(
+            made_nodes["control", record.node_id] = (
                 {
                     "id": record.node_id,
                     "kind": "loop",
@@ -1001,9 +1100,20 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                         "arguments": [{"name": "run", "value": _wf_string_literal(run_path)}],
                     }
                 ]
-            factory_entries = _factory_parameter_entries(rec)
+            # Its own parameters where its `def` takes some, else a
+            # factory's: `factory(...)()` gives the factory's alone.
+            own = _workflow_parameter_entries(rec)
+            if own is not None:
+                meta["parameters"], meta["definitionParams"], variadics = own
+                if variadics:
+                    # `*rest` and `**extra`, read only: what the body ran with.
+                    meta["variadicParameters"] = variadics
+            factory_entries = (
+                (own[0], own[1]) if own is not None else _factory_parameter_entries(rec)
+            )
             if factory_entries is not None:
                 meta["parameters"], meta["definitionParams"] = factory_entries
+            exts = declared_port_exts(rec.meta)
             for port_name, port_type in rec.meta.input_names.items():
                 ports.append(
                     {
@@ -1011,6 +1121,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                         "name": port_name,
                         "direction": "in",
                         "type": _display_type(port_type),
+                        **_ext_field(exts.get(port_name)),
                         "role": "data",
                     }
                 )
@@ -1021,11 +1132,11 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                         "name": port_name,
                         "direction": "out",
                         "type": _display_type(port_type),
+                        **_ext_field(exts.get(port_name)),
                         "role": "data",
                     }
                 )
 
-        node_scope_map[node_id] = rec.scope_id
         node_entry = {
             "id": node_id,
             "kind": getattr(rec.meta, "kind", "workflow"),
@@ -1044,7 +1155,14 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
         definition = getattr(rec.instance, "_wfpy_definition", None)
         if definition:
             meta["referencedSource"] = definition
-        nodes.append(node_entry)
+        made_nodes["actor", name] = node_entry
+
+    made_order = [tuple(entry) for entry in getattr(graph, "_creation_order", ())]
+    listed = dict.fromkeys(entry for entry in made_order if entry in made_nodes)
+    listed.update(dict.fromkeys(made_nodes))
+    for entry in listed:
+        nodes.append(made_nodes[entry])
+        node_scope_map[str(made_nodes[entry]["id"])] = str(made_nodes[entry]["scope"])
 
     # Scopes
     for scope in graph.scopes.values():

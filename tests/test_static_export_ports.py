@@ -309,8 +309,9 @@ def outer() -> None:
         ("out", "out", "any"),
     ]
     assert {port["role"] for port in stream["ports"]} == {"control"}
-    # It is shown by the name the runtime gives it; an op still goes by `id`.
-    assert stream["label"] == "loop"
+    # It is shown by the name the runtime gives it, the one the body binds
+    # it to (`WorkflowGraph.rename_control_node`); an op still goes by `id`.
+    assert stream["label"] == "stream"
     assert "label" not in _node(graph, "child")
     assert _loose_ends(graph) == []
     # The child's own graph is one a reader can draw too.
@@ -513,7 +514,6 @@ def test_a_node_written_in_a_tuple_assignment_is_a_node(tmp_path: Path) -> None:
         "author, *rest = Author(), Reader(limit=3), Reader(limit=4)",
         "author, reader = make_pair()",
         "author, reader = [Author(), Reader(limit=3)][::-1]",
-        "author = reader = Author()",
         "pair = Author(), Reader(limit=3)",
     ],
 )
@@ -527,6 +527,21 @@ def test_an_assignment_that_does_not_say_which_call_a_name_takes_is_no_node(
 
     assert "author" not in [node["id"] for node in graph["nodes"]]
     assert "reader" not in [node["id"] for node in graph["nodes"]]
+
+
+def test_a_call_bound_to_two_names_at_once_is_one_node_named_by_the_first(
+    tmp_path: Path,
+) -> None:
+    # `author = reader = Author()`: the statement that makes the node binds
+    # it to `author` first, which is the name a run gives it too.
+    source = TUPLES.replace(
+        "author, reader = Author(), Reader(limit=3)", "author = reader = Author()"
+    ).replace('    connect(reader.Answer, "Answer")\n', "")
+    graph = _engine(tmp_path, source).export_workflow_graph(workflow="flow")
+
+    assert [node["id"] for node in graph["nodes"] if node["id"] in ("author", "reader")] == [
+        "author"
+    ]
 
 
 def test_a_connection_to_a_node_of_a_tuple_assignment_is_checked_and_written(

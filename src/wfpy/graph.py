@@ -6,8 +6,10 @@ import dataclasses
 from typing import Any
 
 import inspect
+import weakref
 
 from wfpy import _graph_context
+from wfpy._node_names import BodyNames, frame_position, numbered_on
 from wfpy.core import TaskMeta, WorkflowDef
 from wfpy.types import PortInstance
 
@@ -49,11 +51,25 @@ def _definition_location(definition: Any) -> dict[str, Any]:
     definition is its first decorator: the IDE resolves "go to source" from
     the line it is given, and on ``@viewer(...)`` that resolves to wfpy's
     ``viewer`` rather than the class it decorates.
+
+    Before Python 3.13 ``inspect`` finds a class by parsing its whole file,
+    at each call: called for every node a workflow makes, that took a
+    builder in a long file seconds before its first firing. There a class
+    is read from the parse of its file that ``types.extract_ports`` keeps
+    (`types._class_in_file`, the statement ``inspect`` finds), made once
+    for each version of the file. From 3.13 a class records its line.
     """
     import ast
+    import sys
     import textwrap
 
     file = inspect.getsourcefile(definition) or ""
+    if sys.version_info < (3, 13) and isinstance(definition, type) and file:
+        from wfpy.types import _class_in_file
+
+        found = _class_in_file(definition, file)
+        if found is not None:
+            return {"file": file, "line": found.lineno}
     lines, start = inspect.getsourcelines(definition)
     try:
         tree = ast.parse(textwrap.dedent("".join(lines)))
@@ -65,6 +81,148 @@ def _definition_location(definition: Any) -> dict[str, Any]:
     return {"file": file, "line": start}
 
 
+# The kinds of node that read every producer connected into one input port:
+# a viewer takes every queue's tokens, a streamblocks node one from each.
+# Every other node reads the first producer's queue alone.
+READS_EVERY_PRODUCER = frozenset({"viewer", "streamblocks"})
+
+
+def second_producer_notice(port: str, first: str, second: str) -> str:
+    """What wfpy says of a second producer connected into one input port:
+    ``port`` the input (``t.In``), ``first`` the producer connected first
+    and ``second`` the other (``a.Out``, or a boundary input as ``"A"``).
+    The runtime's warning and the sidecar's are this one text."""
+    return (
+        f"{port}: {second} is connected into this input port after {first}. An input "
+        f"port reads one producer: the node reads {first} and never reads what "
+        f"{second} sends. Give the node an input port for each producer, or put a "
+        "node that merges them in front of it."
+    )
+
+
+def duplicate_connection_notice(port: str, producer: str, first_line: int | None) -> str:
+    """What wfpy says of a ``connect()`` of two ports already joined:
+    ``port`` the end it goes into (``t.In``, or a boundary output as
+    ``"Out"``), ``producer`` its source, ``first_line`` the line of the
+    ``connect()`` that joined them first. The runtime's warning and the
+    sidecar's are this one text."""
+    first = f" at line {first_line}" if first_line is not None else ""
+    return (
+        f"{port}: {producer} is connected into this port a second time; it was "
+        f"connected{first} already. One connection joins two ports: wfpy keeps the "
+        "first and ignores this one. Remove one of the two."
+    )
+
+
+def duplicate_connection_refusal(source: str, target: str, line: int) -> str:
+    """Why the sidecar's ``connect`` does not write a ``connect()`` of two
+    ports the workflow already joins, in words an editor can show."""
+    at = f" at line {line}" if line else ""
+    return (
+        f"{source} is already connected to {target}{at}. One connection joins two "
+        "ports: wfpy would keep the first and ignore a second."
+    )
+
+
+def _endpoint_key(endpoint: Any) -> tuple[Any, ...]:
+    """What makes two ends of a connection the same port."""
+    if isinstance(endpoint, str):
+        return ("workflow", endpoint)
+    if isinstance(endpoint, ControlPortInstance):
+        return ("control", endpoint.control_node_id, endpoint.port_name)
+    owner = getattr(endpoint, "actor_instance", None)
+    if owner is not None:
+        return ("port", id(owner), endpoint.port_name)
+    return ("other", id(endpoint))
+
+
+def _endpoint_text(endpoint: Any, control_names: dict[str, str] | None = None) -> str:
+    """A connection's end as the ``connect()`` call writes it: a control
+    construct by the name the body binds it to (``control_names``, by node
+    id), else by its label (``loop``, ``loop_1``)."""
+    if isinstance(endpoint, str):
+        return f'"{endpoint}"'
+    if isinstance(endpoint, ControlPortInstance):
+        name = (control_names or {}).get(endpoint.control_node_id) or endpoint.control_name
+        return f"{name}.{endpoint.port_name}"
+    if isinstance(endpoint, PortInstance):
+        name = getattr(endpoint.actor_instance, "_wfpy_instance_name", "") or "?"
+        descriptor = endpoint.port_descriptor
+        return f"{name}.{descriptor.attr_name or descriptor.name}"
+    return repr(endpoint)
+
+
+def warn_wiring_mistakes(graph: WorkflowGraph, module: str | None = None) -> None:
+    """Warn of each producer connected into an input port after another, and
+    of each ``connect()`` of two ports already joined, at the line of the
+    later ``connect()``. Neither changes the run: a node reads the first
+    producer, and the other's tokens stay in their queue (the queue trace's
+    ``leftovers``); a pair joined twice is one edge (`add_connection`).
+    Called once the builder has returned, when the nodes have the names the
+    workflow's locals give them.
+
+    ``module`` is the name of the module of the workflow's function, whose
+    registry counts the warning as one raised there would be."""
+    import sys
+    import warnings
+
+    def warn(message: str, where: dict[str, Any] | None) -> None:
+        file, line = (where or {}).get("file"), (where or {}).get("line")
+        if not isinstance(file, str) or not isinstance(line, int):
+            warnings.warn(message, UserWarning, stacklevel=3)
+            return
+        module_globals = getattr(sys.modules.get(module or ""), "__dict__", None)
+        warnings.warn_explicit(
+            message,
+            UserWarning,
+            file,
+            line,
+            module=module,
+            registry=(
+                module_globals.setdefault("__warningregistry__", {})
+                if isinstance(module_globals, dict)
+                else None
+            ),
+        )
+
+    def names(endpoint: Any) -> str:
+        return _endpoint_text(endpoint, graph.control_local_names)
+
+    for first_conn, again in graph.duplicate_connections:
+        first_line = (first_conn.called_at or first_conn.source or {}).get("line")
+        message = duplicate_connection_notice(
+            names(again.to_port),
+            names(again.from_port),
+            first_line if isinstance(first_line, int) else None,
+        )
+        warn(message, again.called_at or again.source)
+
+    kinds: dict[int, str] = {}
+    for record in graph.actors.values():
+        meta = record.meta
+        kinds[id(record.instance)] = meta.kind if isinstance(meta, TaskMeta) else "workflow"
+    first: dict[tuple[Any, ...], Any] = {}
+    for conn in graph.connections:
+        target = conn.to_port
+        # A node's input port, or a control construct's (an `if_`'s `cond`,
+        # a `loop`'s `iter`), which reads its first producer too.
+        if isinstance(target, PortInstance):
+            if kinds.get(id(target.actor_instance)) in READS_EVERY_PRODUCER:
+                continue
+        elif not isinstance(target, ControlPortInstance):
+            continue
+        key = _endpoint_key(target)
+        earlier = first.setdefault(key, conn.from_port)
+        # By what the ends are, never by their text: two nodes may be
+        # written alike (one name bound twice).
+        if _endpoint_key(earlier) == _endpoint_key(conn.from_port):
+            continue
+        message = second_producer_notice(
+            names(target), names(earlier), names(conn.from_port)
+        )
+        warn(message, conn.called_at or conn.source)
+
+
 @dataclasses.dataclass
 class Connection:
     """A single connection (edge) between two ports."""
@@ -73,6 +231,10 @@ class Connection:
     to_port: PortInstance | ControlPortInstance | str  # str = workflow-level output port name
     scope_id: str = "scope:root"
     source: dict[str, Any] | None = None
+    # For a `connect()` written in a helper the workflow's body calls, the
+    # line of that call in the body, which the warnings name
+    # (`warn_wiring_mistakes`): the helper's own line is the same for each call.
+    called_at: dict[str, Any] | None = None
 
 
 @dataclasses.dataclass
@@ -95,6 +257,10 @@ class ActorRecord:
     instance: Any  # the @task/@tool/@agent decorated object
     meta: Any  # TaskMeta from the instance
     scope_id: str = "scope:root"
+    # Where the workflow's body was when the node was made: the line, and
+    # from 3.11 the column (`_node_names.frame_position`); the rule of its
+    # name reads the statement there (`WorkflowGraph.name_from_the_body`).
+    made_at: tuple[int, int | None] | None = None
 
 
 @dataclasses.dataclass
@@ -118,6 +284,7 @@ class ControlNodeRecord:
     condition: Any | None = None
     iterable: Any | None = None
     scopes: dict[str, str] = dataclasses.field(default_factory=dict)
+    made_at: tuple[int, int | None] | None = None
 
 
 class WorkflowGraph:
@@ -139,8 +306,21 @@ class WorkflowGraph:
         self.input_names: dict[str, Any] = {}
         self.output_names: dict[str, Any] = {}
         self.port_sources: dict[str, dict[str, Any]] = {}
+        # The code of the workflow's builder, whose frame names the line of a
+        # helper's call (`Connection.called_at`); None for a class workflow.
+        self.builder_code: Any = None
+        # The name the workflow's body binds each control construct to
+        # (`l = loop(...)`), by its node id: what a warning calls it.
+        self.control_local_names: dict[str, str] = {}
+        # The extension of each boundary port that declares one
+        # (`core.declared_port_exts`), said as the port's `ext` in the export.
+        self.port_exts: dict[str, str] = {}
         self.actors: dict[str, ActorRecord] = {}
         self.connections: list[Connection] = []
+        # Each `connect()` of two ports already joined, with the connection
+        # that joined them first (`add_connection`): said once the builder
+        # has returned (`warn_wiring_mistakes`), and never a second edge.
+        self.duplicate_connections: list[tuple[Connection, Connection]] = []
         self.scopes: dict[str, ScopeRecord] = {}
         self.control_nodes: dict[str, ControlNodeRecord] = {}
         self._creation_order: list[tuple[str, str]] = []
@@ -188,6 +368,18 @@ class WorkflowGraph:
         )
         return scope_id
 
+    def rename_control_node(self, node_id: str, new_name: str) -> None:
+        """Name control construct ``node_id`` as the body binds it
+        (``l2 = loop(...)``), as a node is named by its local: in the
+        warnings, the leftovers, the queue ids and the run's records alike.
+        Kept as made where another node or construct has the name."""
+        record = self.control_nodes.get(node_id)
+        if record is None or not new_name or record.name == new_name:
+            return
+        if new_name in self.actors or any(r.name == new_name for r in self.control_nodes.values()):
+            return
+        record.name = new_name
+
     def register_control_node(
         self,
         kind: str,
@@ -209,18 +401,127 @@ class WorkflowGraph:
             condition=condition,
             iterable=iterable,
         )
+        record.made_at = self._body_position()
         self.control_nodes[node_id] = record
         self._creation_order.append(("control", node_id))
         return record
 
+    def _body_position(self) -> tuple[int, int | None] | None:
+        """Where the workflow's body is now (`ActorRecord.made_at`): the
+        frame of its builder, of a helper's call where a helper made the
+        node; ``None`` outside a builder."""
+        if self.builder_code is None:
+            return None
+        frame = inspect.currentframe()
+        try:
+            while frame is not None:
+                if frame.f_code is self.builder_code:
+                    return frame_position(frame)
+                frame = frame.f_back
+            return None
+        finally:
+            del frame
+
+    def name_from_the_body(self, held: dict[str, Any], body: BodyNames | None) -> None:
+        """Name each node and control construct as the body does
+        (`_node_names`), from ``held``, the builder's locals at its return,
+        and ``body``, the rule's reading of its text (``None`` where the text
+        is not there: the first of the locals that holds it is taken). Every
+        node keeps its place."""
+        holders: dict[int, list[str]] = {}
+        for name, value in held.items():
+            if not name or name.startswith("_"):
+                continue
+            try:
+                if node_definition(value) is not None:
+                    holders.setdefault(id(value), []).append(name)
+                    continue
+                record = getattr(value, "_record", None)
+            except Exception:
+                continue
+            if isinstance(record, ControlNodeRecord):
+                holders.setdefault(id(record), []).append(name)
+        chosen: dict[tuple[str, str], str] = {}
+        for kind, ident in self._creation_order:
+            made: ActorRecord | ControlNodeRecord | None = (
+                self.actors.get(ident) if kind == "actor" else self.control_nodes.get(ident)
+            )
+            if made is None:
+                continue
+            names = holders.get(
+                id(made.instance) if isinstance(made, ActorRecord) else id(made), []
+            )
+            picked = (
+                (names[0] if names else None) if body is None else body.chosen(made.made_at, names)
+            )
+            if picked:
+                chosen[(kind, ident)] = picked
+        # A name the body writes wins: a node left with the name it was
+        # made with, which another node now takes, is numbered on.
+        taken = set(chosen.values())
+        final: dict[tuple[str, str], str] = {}
+        for kind, ident in self._creation_order:
+            if (kind, ident) in chosen:
+                final[(kind, ident)] = chosen[(kind, ident)]
+                continue
+            if kind == "actor" and ident in self.actors:
+                rec = self.actors[ident]
+                type_name, counters = _type_name(rec.instance), self._name_counters
+            elif kind == "control" and ident in self.control_nodes:
+                record = self.control_nodes[ident]
+                ident_name, type_name, counters = record.name, record.kind, self._control_counters
+                final[(kind, ident)] = numbered_on(ident_name, type_name, counters, taken)
+                taken.add(final[(kind, ident)])
+                continue
+            else:
+                continue
+            final[(kind, ident)] = numbered_on(ident, type_name, counters, taken)
+            taken.add(final[(kind, ident)])
+        table: list[tuple[str, ActorRecord]] = []
+        order: list[tuple[str, str]] = []
+        for kind, ident in self._creation_order:
+            name = final.get((kind, ident), ident)
+            if kind == "actor" and ident in self.actors:
+                rec = self.actors[ident]
+                rec.instance_name = name
+                try:
+                    rec.instance._wfpy_instance_name = name
+                except Exception:
+                    pass
+                table.append((name, rec))
+                order.append((kind, name))
+            else:
+                if ident in self.control_nodes:
+                    self.control_nodes[ident].name = name
+                    if (kind, ident) in chosen:
+                        self.control_local_names[ident] = name
+                order.append((kind, ident))
+        # Any node made outside the order (none is) keeps its name and place.
+        listed = {id(rec) for _name, rec in table}
+        table += [(name, rec) for name, rec in self.actors.items() if id(rec) not in listed]
+        self.actors.clear()
+        self.actors.update(table)
+        self._creation_order = order
+
     # ── Actor registration ───────────────────────────────────────────────
 
     def register_actor(self, instance: Any, explicit_name: str = "") -> str:
-        """Register an actor instance and return its assigned name."""
-        meta = getattr(instance, "_wfpy_meta", None)
-        wf_def = getattr(instance, "_wfpy_workflow", None)
+        """Register an actor instance and return its assigned name. A node
+        belongs to one graph, the one it is registered in first: the graph
+        being built when it was made (`_GraphOwner`)."""
+        owner = _owner_of(instance)
+        if owner is not None and owner.graph() is not self:
+            raise TypeError(_foreign_node_message(instance, owner, self, None, None))
+        definition_of = node_definition(instance)
+        meta = definition_of if isinstance(definition_of, TaskMeta) else None
+        wf_def = definition_of if isinstance(definition_of, WorkflowDef) else None
+        if owner is None:
+            try:
+                instance._wfpy_graph = _GraphOwner(self)
+            except Exception:
+                pass
 
-        type_name = type(instance).__name__
+        type_name = _type_name(instance)
         if explicit_name:
             name = explicit_name
         else:
@@ -263,6 +564,8 @@ class WorkflowGraph:
                     instance._wfpy_definition = _definition_location(definition)
                 except Exception:
                     instance._wfpy_definition = None
+        if name in self.actors:
+            self.actors[name].made_at = self._body_position()
         self._creation_order.append(("actor", name))
         return name
 
@@ -278,13 +581,19 @@ class WorkflowGraph:
                 break
         if old_name is None or old_name == new_name:
             return
-        rec = self.actors.pop(old_name)
+        rec = self.actors[old_name]
         rec.instance_name = new_name
         try:
             rec.instance._wfpy_instance_name = new_name
         except Exception:
             pass
-        self.actors[new_name] = rec
+        # The node keeps its place: the table is in the order the body made
+        # the nodes, which every reading of the graph lists them in.
+        table = [
+            (new_name if name == old_name else name, held) for name, held in self.actors.items()
+        ]
+        self.actors.clear()
+        self.actors.update(table)
         updated_order: list[tuple[str, str]] = []
         for kind, name in self._creation_order:
             if kind == "actor" and name == old_name:
@@ -312,6 +621,28 @@ class WorkflowGraph:
         for role, endpoint in (("source", source), ("target", target)):
             if not isinstance(endpoint, (PortInstance, ControlPortInstance, str)):
                 raise TypeError(_endpoint_error(role, endpoint, caller_frame))
+        # A connection joins ports of the graph being built: the graph of the
+        # workflow whose body runs, an `if_`'s or a `loop`'s body included
+        # (a scope of that graph, not a graph of its own).
+        for endpoint in (source, target):
+            if isinstance(endpoint, PortInstance):
+                inst = endpoint.actor_instance
+                owner = _owner_of(inst)
+                if owner is None or owner.graph() is not self:
+                    raise TypeError(
+                        _foreign_node_message(
+                            inst, owner, self, endpoint.port_name, caller_frame
+                        )
+                    )
+            elif isinstance(endpoint, ControlPortInstance):
+                if endpoint.control_node_id not in self.control_nodes:
+                    raise TypeError(
+                        f"{_written_at(caller_frame)}{endpoint.control_name}."
+                        f"{endpoint.port_name} is a port of a control construct of "
+                        f"another workflow's graph, not of {self.name or 'this workflow'}'s, "
+                        "which this connect() builds. An if_ or a loop belongs to the body "
+                        "that makes it: make it in this workflow's body."
+                    )
 
         # Auto-register actors that haven't been registered yet
         frame = inspect.currentframe()
@@ -332,6 +663,7 @@ class WorkflowGraph:
             del frame
 
         source_meta: dict[str, Any] | None = None
+        called_at: dict[str, Any] | None = None
         frame = None
         try:
             frame = inspect.currentframe()
@@ -345,6 +677,13 @@ class WorkflowGraph:
                 info = inspect.getframeinfo(where)
                 if info.filename and info.lineno:
                     source_meta = {"file": info.filename, "line": info.lineno}
+            body = where
+            while body is not None and self.builder_code is not None:
+                if body.f_code is self.builder_code:
+                    if body is not where:
+                        called_at = {"file": body.f_code.co_filename, "line": body.f_lineno}
+                    break
+                body = body.f_back
         except Exception:
             source_meta = None
         finally:
@@ -354,14 +693,28 @@ class WorkflowGraph:
             except Exception:
                 pass
 
-        self.connections.append(
+        self.add_connection(
             Connection(
                 from_port=source,
                 to_port=target,
                 scope_id=self.current_scope_id,
                 source=source_meta,
+                called_at=called_at,
             )
         )
+
+    def add_connection(self, connection: Connection) -> None:
+        """Add ``connection`` to the graph, unless its two ports are joined
+        already. An edge is its pair of ports (its queue's id, its edge id,
+        the journal's and the checkpoint's keys are made of them): a second
+        `connect()` of the same pair is the same edge said twice, kept as
+        one, and recorded to be said (`warn_wiring_mistakes`)."""
+        key = (_endpoint_key(connection.from_port), _endpoint_key(connection.to_port))
+        for existing in self.connections:
+            if (_endpoint_key(existing.from_port), _endpoint_key(existing.to_port)) == key:
+                self.duplicate_connections.append((existing, connection))
+                return
+        self.connections.append(connection)
 
     # ── Context manager ──────────────────────────────────────────────────
 
@@ -404,11 +757,105 @@ def _local_name(inst: Any, frame: Any | None) -> str:
     return ""
 
 
+class _GraphOwner:
+    """The graph a node belongs to (`WorkflowGraph.register_actor`): held
+    weakly, with its workflow's name for a message once it is gone. Copied
+    as itself: a copy of a node is still a node of that graph."""
+
+    __slots__ = ("graph", "name")
+
+    def __init__(self, graph: WorkflowGraph) -> None:
+        self.graph = weakref.ref(graph)
+        self.name = graph.name
+
+    def __copy__(self) -> _GraphOwner:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _GraphOwner:
+        return self
+
+
+def _type_name(instance: Any) -> str:
+    """What a node the body binds to no name is named from: a task's class,
+    a sub-workflow's workflow (its instance's class is wfpy's proxy)."""
+    definition = node_definition(instance)
+    if isinstance(definition, WorkflowDef) and getattr(definition, "name", None):
+        return str(definition.name)
+    return type(instance).__name__
+
+
+def node_definition(value: Any) -> TaskMeta | WorkflowDef | None:
+    """What ``value`` is a node of: its task's ``TaskMeta``, or the
+    ``WorkflowDef`` of the sub-workflow it is an instance of; ``None`` when
+    it is no node. Read from its type, never from the instance, whose
+    ``__getattr__`` may answer any name (a ``MagicMock``)."""
+    if isinstance(value, type):
+        return None
+    kind = type(value)
+    meta = getattr(kind, "_wfpy_meta", None)
+    if isinstance(meta, TaskMeta):
+        return meta
+    workflow_def = getattr(kind, "_wfpy_workflow", None)
+    if isinstance(workflow_def, WorkflowDef) and getattr(kind, "_wfpy_proxy", False):
+        return workflow_def
+    return None
+
+
+def _owner_of(instance: Any) -> _GraphOwner | None:
+    """The graph ``instance`` belongs to, read from the instance's own
+    attributes only (not its ``__getattr__``)."""
+    try:
+        owner = vars(instance).get("_wfpy_graph")
+    except TypeError:
+        return None
+    return owner if isinstance(owner, _GraphOwner) else None
+
+
+def _written_at(frame: Any | None) -> str:
+    try:
+        info = inspect.getframeinfo(frame) if frame is not None else None
+    except Exception:
+        info = None
+    return f"connect() at {info.filename}:{info.lineno}: " if info else ""
+
+
+def _foreign_node_message(
+    inst: Any, owner: _GraphOwner | None, graph: WorkflowGraph, port: str | None, frame: Any
+) -> str:
+    """Why a node of another graph (or of none) is refused in ``graph``."""
+    definition = node_definition(inst)
+    kind = (
+        definition.name
+        if isinstance(definition, WorkflowDef)
+        else type(inst).__name__
+    )
+    name = getattr(inst, "_wfpy_instance_name", "") if definition is not None else ""
+    node = f"{name or kind}.{port}" if port else (name or kind)
+    here = graph.name or "this workflow"
+    if owner is None:
+        return (
+            f"{_written_at(frame)}{node} is a port of a {kind} node made outside any "
+            f"workflow's body (at import, or in a function called outside one), so it "
+            f"belongs to no graph. A node belongs to the graph of the workflow body that "
+            f"makes it: make it in the body of {here}."
+        )
+    built = "" if owner.graph() is not None else ", built before"
+    return (
+        f"{_written_at(frame)}{node} is a port of a node of {owner.name}'s graph{built}, "
+        f"not of {here}'s, which this connect() builds. A node belongs to the graph of "
+        f"the workflow body that made it, and a sub-workflow's graph is its own. To take "
+        f"a value across, give {here} an input port (@workflow(inputs={{...}})) and, in "
+        f"{owner.name}, connect the node's port to it: c = {here}(); "
+        f"connect({name or kind}.Out, c.In)."
+    )
+
+
 def _endpoint_error(role: str, endpoint: Any, caller: Any | None) -> str:
     """What to write instead of an endpoint that is not a port: a node's own
     ports on that side when it is a node, the usual slip (``connect(a, b)``)."""
-    meta = getattr(endpoint, "_wfpy_meta", None)
-    wf_def = getattr(endpoint, "_wfpy_workflow", None)
+    definition = node_definition(endpoint)
+    meta = definition if isinstance(definition, TaskMeta) else None
+    wf_def = definition if isinstance(definition, WorkflowDef) else None
     if meta is not None:
         ports = getattr(meta, "output_ports" if role == "source" else "input_ports", None)
     elif wf_def is not None:
@@ -459,12 +906,24 @@ def connect(
     _graph_context._current_graph.connect(source, target, caller_frame=caller)
 
 
+def _in_its_graph(graph: WorkflowGraph) -> None:
+    """Refuse a `with` of an if_'s branch or a loop's body made by another
+    workflow's body: its nodes would go into that graph."""
+    if _graph_context._current_graph is not graph:
+        raise TypeError(
+            f"this if_ or loop was made in {graph.name or 'another workflow'}'s body, not in "
+            "the body being built. An if_ or a loop belongs to the body that makes it: "
+            "make it in this workflow's body."
+        )
+
+
 class _IfScope:
     def __init__(self, graph: WorkflowGraph, scope_id: str) -> None:
         self._graph = graph
         self._scope_id = scope_id
 
     def __enter__(self) -> _IfScope:
+        _in_its_graph(self._graph)
         self._graph.push_scope(self._scope_id)
         return self
 
@@ -533,6 +992,7 @@ class _LoopContext:
         )
 
     def __enter__(self) -> _LoopContext:
+        _in_its_graph(self._graph)
         self._graph.push_scope(self._body_scope)
         return self
 

@@ -347,6 +347,31 @@ def _validate_connection(
     return None, validation
 
 
+def _connection_written(
+    engine: RewriteEngine, workflow: str | None, args: dict[str, Any], src_expr: str, dst_expr: str
+) -> tuple[str, str, dict[str, Any]] | None:
+    """The refusal of a connection the workflow already writes, as `connect`
+    gives it (`RewriteEngine.connection_written`), for the dry run; None when
+    there is none or the workflow cannot be read."""
+    from wfpy.graph import duplicate_connection_refusal
+
+    try:
+        fn, body = engine._get_workflow_body(workflow)
+        block = engine._find_scope_block(
+            body, args.get("scope_control"), args.get("scope_branch")
+        )
+    except RewriteError:
+        return None
+    line = engine.connection_written(fn, block, src_expr, dst_expr)
+    if line is None:
+        return None
+    return (
+        "duplicate_connection",
+        duplicate_connection_refusal(src_expr, dst_expr, line),
+        {"source": src_expr, "target": dst_expr, "line": line},
+    )
+
+
 def _edge_endpoint_expr(endpoint: Any) -> str | None:
     """Map a graph edge endpoint dict (`{kind, nodeId, port, ...}`) to the
     `node.port` expression `_validate_connection` consumes. Returns None for
@@ -460,6 +485,8 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
         )
 
     err, validation = _validate_connection(engine, wf, src_expr, dst_expr)
+    if err is None:
+        err = _connection_written(engine, wf, args, src_expr, dst_expr)
     if err:
         code, message, details = err
         return SidecarResponse(

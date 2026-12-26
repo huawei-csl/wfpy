@@ -221,7 +221,10 @@ def mark_faults(
     if not faults:
         return
     graph["partial"] = True
-    graph.setdefault("errors", []).extend(fault_errors(faults, file_path))
+    # After the errors the graph has, before its warnings (`block_not_read`).
+    errors = graph.setdefault("errors", [])
+    at = next((i for i, e in enumerate(errors) if e.get("severity") == "warning"), len(errors))
+    errors[at:at] = fault_errors(faults, file_path)
     classes: dict[str, SourceFault] = {}
     if source_text is not None:
         try:
