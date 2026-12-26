@@ -532,6 +532,13 @@ def _build_task_meta(
                 "value": "true" if rec.meta.tool_spec.inherit_stdio else "false",
             }
         )
+        if rec.meta.tool_spec.fireable_without_input != 1:
+            tool_args.append(
+                {
+                    "name": "fireableWithoutInput",
+                    "value": str(rec.meta.tool_spec.fireable_without_input),
+                }
+            )
         _upsert_definition_annotation(meta, "tool", tool_args)
     if rec.meta.agent_spec:
         _build_agent_meta(meta, rec)

@@ -244,6 +244,13 @@ that handles three items, such an agent still fires once. An agent that has to
 answer each item takes it on an input port. On an agent that has input ports,
 the same count is how many times it may fire with nothing on them.
 
+A `@tool` class with no input port also fires once per run. Set
+`@tool(cmd=..., fireable_without_input=N)` to run it N times, with N a positive
+integer. A resumed run keeps the count of completed firings. A tool with
+input ports waits for a token on each one. For a source that should keep
+firing while a guard holds, use a `@task` with `@action(consumes={})` and
+`@guard`. A tool runs its command and rejects actions and guards.
+
 ## Beyond the core model
 
 The tasks, guards, schedules, and priorities above are the dataflow core. wfpy

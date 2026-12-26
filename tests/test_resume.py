@@ -32,6 +32,7 @@ from wfpy import (
     loop,
     run,
     task,
+    tool,
     workflow,
 )
 from wfpy._checkpoint_runtime import NotResumable, decode, encode
@@ -205,6 +206,42 @@ def test_a_failed_run_resumes_without_repeating_what_it_did(tmp_path: Path) -> N
     assert "resumedFromRunFolder" not in record
     header = json.loads((second / "run.wf-journal.jsonl").read_text().splitlines()[0])["header"]
     assert header["resumedFromCheckpoint"] == checkpoint
+
+
+def test_a_tool_with_no_input_port_does_not_fire_again_on_resume(tmp_path: Path) -> None:
+    broken = Broken()
+    calls = tmp_path / "calls"
+    script = (
+        "import sys; from pathlib import Path; "
+        "Path(sys.argv[1]).touch(exist_ok=False); Path(sys.argv[2]).write_text('tick')"
+    )
+
+    @tool(cmd=sys.executable, args=["-c", script, str(calls), "{out.Out}"])
+    class Make:
+        class Ports:
+            Out = Port[File](direction="out", ext=".txt")
+
+    @task
+    class Read:
+        class Ports:
+            In = Port[File](direction="in", ext=".txt")
+            Out = Port[str](direction="out")
+
+        @action(consumes={"In": 1}, produces={"Out": 1})
+        def go(self, path: str) -> str:
+            if broken.on:
+                raise ValueError("broken on 2")
+            return Path(path).read_text()
+
+    @workflow(outputs={"Out": str})
+    def wf():
+        make = Make()
+        read = Read()
+        connect(make.Out, read.In)
+        connect(read.Out, "Out")
+
+    outputs, _ = _fail_then_resume(wf, tmp_path, broken)
+    assert outputs["Out"] == ["tick"]
 
 
 def test_an_agent_with_no_input_port_does_not_fire_again_on_resume(

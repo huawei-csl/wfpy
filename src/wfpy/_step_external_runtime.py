@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wfpy import _child_group, _run_folder
 from wfpy._agent_validation_runtime import _is_resource_type
@@ -25,6 +25,9 @@ from wfpy._run_artifacts import _record_edge_token
 from wfpy._stdio_runtime import say
 from wfpy._validation_runtime import run_port_validators
 from wfpy.core import TaskMeta
+
+if TYPE_CHECKING:
+    from wfpy.runner import RuntimeActor
 
 logger = logging.getLogger("wfpy")
 
@@ -165,6 +168,21 @@ def _substitute_tool_placeholders(
     return _PLACEHOLDER_RE.sub(replacer, template)
 
 
+def _external_ready(actor: RuntimeActor) -> bool:
+    meta: TaskMeta = actor.meta
+    if not meta.input_ports:
+        # The firing count is already checkpointed and rolled back on failure.
+        spec = meta.tool_spec
+        return spec is not None and actor.fire_count < spec.fireable_without_input
+
+    # Check all input ports have ≥ 1 token
+    for port_name in meta.input_ports:
+        queues = actor.in_queues.get(port_name, [])
+        if not queues or queues[0].size() < 1:
+            return False
+    return True
+
+
 def _step_external(
     actor: Any,
     out_dir: Path,
@@ -174,7 +192,7 @@ def _step_external(
     """Fire an external tool actor if all input ports have tokens."""
     meta: TaskMeta = actor.meta
     tool_spec = meta.tool_spec
-    if tool_spec is None:
+    if tool_spec is None or not _external_ready(actor):
         return False
 
     search_paths = plan.search_paths
@@ -182,12 +200,6 @@ def _step_external(
     source_path = plan.source_path
 
     policy = _actor_context_policy(actor)
-
-    # Check all input ports have ≥ 1 token
-    for port_name in meta.input_ports:
-        queues = actor.in_queues.get(port_name, [])
-        if not queues or queues[0].size() < 1:
-            return False
 
     # Dequeue one token per input port
     input_values: dict[str, Any] = {}
