@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+import wfpy._checkpoint_runtime as checkpoint_runtime
 from wfpy import (
     File,
     Port,
@@ -175,6 +176,59 @@ def _fail_then_resume(wf: Any, tmp_path: Path, broken: Broken) -> tuple[dict[str
     broken.on = False  # the fix
     outputs = run(wf, out_dir=str(out), run_id="second", resume_from=str(first))
     return outputs, out / "second"
+
+
+@pytest.mark.parametrize("left", ["checkpoint", "journal", "nothing"])
+def test_a_failed_runs_record_says_how_it_is_resumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: str
+) -> None:
+    """Every record of a run that did not finish says how it is resumed
+    (``error.resumeBy``, `_journal_runtime.resume_by`): from its checkpoint;
+    at a step, where no checkpoint could be written and its journal holds
+    its inputs (with ``resumableAtStep``); or not at all, with neither. A
+    resume built from the record alone gives a whole run's outputs; the
+    record of the run that finished says no resume."""
+    broken = Broken()
+    Count, Pass, Double = _make_actors(broken)
+
+    @workflow(outputs={"Out": int})
+    def wf():
+        c = Count()
+        p = Pass()
+        d = Double()
+        connect(c.Out, p.In)
+        connect(p.Out, d.In)
+        connect(d.Out, "Out")
+
+    out = tmp_path / "wf-out"
+    if left != "checkpoint":
+
+        def _disk_full(*args: Any, **kwargs: Any) -> None:
+            raise OSError("no space left on device")
+
+        monkeypatch.setattr(checkpoint_runtime, "write_checkpoint", _disk_full)
+    with pytest.raises(ValueError, match="broken on 2"):
+        run(wf, out_dir=str(out), run_id="first", queue_trace=left != "nothing")
+    monkeypatch.undo()
+    error = json.loads((out / "first" / "run.wf-run.json").read_text())["error"]
+    if left == "checkpoint":
+        assert error["resumeBy"] == "checkpoint", error
+        assert "resumableAtStep" not in error
+    elif left == "journal":
+        assert error["resumeBy"] == "step", error
+        assert error["resumableAtStep"] >= 1, error
+    else:
+        assert error["resumeBy"] == "none", error
+        assert "resumableAtStep" not in error
+        return
+
+    broken.on = False  # the fix
+    at_step = error["resumableAtStep"] if error["resumeBy"] == "step" else None
+    outputs = run(
+        wf, out_dir=str(out), run_id="second", resume_from=str(out / "first"), at_step=at_step
+    )
+    assert outputs["Out"] == [2, 4, 6]
+    assert "error" not in json.loads((out / "second" / "run.wf-run.json").read_text())
 
 
 def test_a_failed_run_resumes_without_repeating_what_it_did(tmp_path: Path) -> None:

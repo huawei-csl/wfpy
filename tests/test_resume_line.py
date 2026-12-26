@@ -82,7 +82,10 @@ def test_every_option_with_a_value_is_read_again_as_it_was_given(
             continue
         argv.append(f"{action.option_strings[-1]}={_a_value(action)}")
     given = _parsed(argv, monkeypatch)
-    words = _line(given, run_dir, at_once=stop == "at-once", steps=4)
+    # As its record says it is resumed (`resumeBy`): at its step, or from
+    # its checkpoint.
+    resume_by = "step" if stop == "at-once" else "checkpoint"
+    words = _line(given, run_dir, at_once=stop == "at-once", steps=4, resume_by=resume_by)
     assert words[:2] == ["wfpy", "run"]
     again = _parsed(words[1:], monkeypatch)
     for action in options:
@@ -108,7 +111,7 @@ def test_the_file_and_each_path_are_absolute(
     for dest in _PATHS:
         flag = "--" + dest.replace("_", "-")
         argv.append(f"{flag}=rel/{dest}")
-    words = _line(_parsed(argv, monkeypatch), run_dir)
+    words = _line(_parsed(argv, monkeypatch), run_dir, resume_by="checkpoint")
     again = _parsed(words[1:], monkeypatch)
     assert again.file == str(tmp_path / "flows" / "flow.py")
     assert again.workflow == "w"

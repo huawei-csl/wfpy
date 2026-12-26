@@ -1712,7 +1712,10 @@ def chain():
 #: the stop's look and ended before its trace is written (the trace's
 #: write waits for its end), raising or returning its output; ``closing``,
 #: ended before the look (its body returned, its end settled), its output
-#: queued only once the look has been made.
+#: queued only once the look has been made; ``held-at-journal``,
+#: ``held-at-publish`` and ``held-at-step``, ended before the look and
+#: held, until the process ends, before its journal line, before its
+#: output is queued, and before its step is recorded (past CLOSING_WAIT_S).
 _CUT_ORDERS = """
 import os, pathlib, threading, time
 import wfpy._run_finalization as _fin
@@ -1758,7 +1761,14 @@ _stop.StopRequest.cut_at_once = _looked
 _publish = _runner.Queue.publish
 
 
+def _held():
+    (_MARKS / ("holding-its-end-" + _RUN)).touch()
+    time.sleep(60)
+
+
 def _published_after_the_look(self, value):
+    if _ORDER == "held-at-publish" and self.from_actor == "b":
+        _held()
     if _ORDER == "closing" and self.from_actor == "b":
         if _until((_MARKS / ("looked-" + _RUN)).exists):
             (_MARKS / ("published-after-the-look-" + _RUN)).touch()
@@ -1766,6 +1776,31 @@ def _published_after_the_look(self, value):
 
 
 _runner.Queue.publish = _published_after_the_look
+
+import wfpy._journal_runtime as _journal
+import wfpy._run_artifacts as _artifacts
+
+_journal_record = _journal.Journal.record
+
+
+def _journal_held(self, plan, actor, *args, **kwargs):
+    if _ORDER == "held-at-journal" and actor.name == "b":
+        _held()
+    return _journal_record(self, plan, actor, *args, **kwargs)
+
+
+_journal.Journal.record = _journal_held
+
+_record_fire = _artifacts.QueueTraceCollector.record_fire
+
+
+def _step_held(self, plan, actor, *args, **kwargs):
+    if _ORDER == "held-at-step" and actor.name == "b":
+        _held()
+    return _record_fire(self, plan, actor, *args, **kwargs)
+
+
+_artifacts.QueueTraceCollector.record_fire = _step_held
 
 _firing_ended = _stop.StopRequest.firing_ended
 
@@ -1782,7 +1817,10 @@ _stop.StopRequest.firing_ended = _ended_marked
 
 
 @pytestmark_posix
-@pytest.mark.parametrize("order", ["never", "raises", "returns", "closing"])
+@pytest.mark.parametrize(
+    "order",
+    ["never", "raises", "returns", "closing", "held-at-journal", "held-at-publish", "held-at-step"],
+)
 def test_the_queues_of_a_stop_at_once_are_what_its_look_found(tmp_path: Path, order: str) -> None:
     """What the files of a stop at once say of the queues is what its look
     found, whenever the end of a firing it cut comes: none, a raise (its
@@ -1791,8 +1829,13 @@ def test_the_queues_of_a_stop_at_once_are_what_its_look_found(tmp_path: Path, or
     of the record (`taken`), and on no queue; it has no journal line and no
     step. A firing that had ended at the look, its output queued only after
     the look, is in the files whole (its output in the leftovers, its
-    entry in the journal). Each run, resumed by its line as printed, gives
-    a whole run's output, once."""
+    entry in the journal). One whose end is held past CLOSING_WAIT_S may be
+    in the files in part: no journal line (held before it), a journal line
+    and its output on no queue (held before its output is queued); the
+    record lists it in ``firingsStillClosing``, with what it had taken. One
+    held after its output was queued and before its step is in the files
+    whole but for its step, which the trace's steps end before. Each run,
+    resumed by its line as printed, gives a whole run's output, once."""
     source = tmp_path / "chain.py"
     source.write_text(_CUT_FLOW)
     marks = tmp_path / "marks"
@@ -1815,6 +1858,10 @@ def test_the_queues_of_a_stop_at_once_are_what_its_look_found(tmp_path: Path, or
         # Its body returns before the stop at once: not cut by it.
         (marks / "go-r").touch()
         _wait_for(marks / "returned-r", proc)
+    elif order.startswith("held"):
+        # Its end settled (`ended`) and held there.
+        (marks / "go-r").touch()
+        _wait_for(marks / "holding-its-end-r", proc)
     _interrupt(proc, "pid")
     code, _, stderr, _ = _ended(proc, 30)
     assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
@@ -1829,6 +1876,22 @@ def test_the_queues_of_a_stop_at_once_are_what_its_look_found(tmp_path: Path, or
         assert trace["leftovers"] == [{"queueId": "b.Out-->c.In", "count": 1}], trace
         assert journalled == ["a", "b"], entries
         assert error["resumableAtStep"] in (1, 2), error
+    elif order.startswith("held"):
+        assert error["firingsLeftRunning"] == []
+        steps = [step["actorInstanceName"] for step in trace["steps"]]
+        assert steps == ["a"], trace["steps"]
+        assert error["resumableAtStep"] == 1, error
+        if order == "held-at-step":
+            # Out of the firings, its output queued: whole but for its step.
+            assert "firingsStillClosing" not in error, error
+            assert trace["leftovers"] == [{"queueId": "b.Out-->c.In", "count": 1}], trace
+            assert journalled == ["a", "b"], entries
+        else:
+            (closing,) = error["firingsStillClosing"]
+            assert closing["instance"] == "b" and closing["outcome"] == "ended", closing
+            assert closing["taken"] == [{"queueId": "a.Out-->b.In", "count": 1}], closing
+            assert trace["leftovers"] == [], trace
+            assert journalled == (["a"] if order == "held-at-journal" else ["a", "b"]), entries
     else:
         if order != "never":
             # The order was met: its end came after the look, before the trace.
@@ -1848,6 +1911,165 @@ def test_the_queues_of_a_stop_at_once_are_what_its_look_found(tmp_path: Path, or
     code, stdout, stderr, _ = _ended(resumed, 60)
     assert code == 0, stderr
     assert _outputs(stdout) == "Out: x?!?", stdout
+
+
+#: `_CUT_FLOW`'s tasks, ``b`` inside a nested workflow, and beside it a
+#: firing (``h``) that holds the run until the stop at once.
+_NESTED_FLOW = (
+    _CUT_FLOW.split("@workflow")[0]
+    + """
+@task
+class Stays:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: str) -> str:
+        (MARKS / f"staying-{RUN}").touch()
+        wait_for(f"release-{RUN}")
+        return In + "."
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def inner():
+    b = Holds()
+    connect("In", b.In)
+    connect(b.Out, "Out")
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str, "Side": str}, max_workers=3)
+def nested():
+    a, i, c, h = Ask(), inner(), Ask(), Stays()
+    connect("Text", a.In)
+    connect(a.Out, i.In)
+    connect(i.Out, c.In)
+    connect(c.Out, "Out")
+    connect("Text", h.In)
+    connect(h.Out, "Side")
+"""
+)
+
+#: The move of the nested workflow's output to its parent's queue, forced
+#: against the stop at once's look: ``before`` it (done, then the look);
+#: ``after`` it (begun once the look is made); ``during`` it (taken from
+#: the child's queue before the look, passed on after it); ``past`` the
+#: bound (taken before the look, held until the process ends).
+_MOVES = """
+import os, pathlib, time
+import wfpy._stop_runtime as _stop
+import wfpy.runner as _runner
+
+_MARKS = pathlib.Path(os.environ["MARKS"])
+_MOVE = os.environ["MOVE"]
+
+
+def _until(test, bound=30):
+    deadline = time.monotonic() + bound
+    while not test() and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+
+_cut_at_once = _stop.StopRequest.cut_at_once
+
+
+def _looked(self):
+    left = _cut_at_once(self)
+    (_MARKS / "looked").touch()
+    return left
+
+
+_stop.StopRequest.cut_at_once = _looked
+_stream = _runner._stream_workflow_outputs
+
+
+def _streamed(plan, out_dir):
+    child = plan.workflow_output_handler is not None
+    ready = child and any(q.size() for qs in plan.wf_output_queues.values() for q in qs)
+    if ready and _MOVE == "after":
+        (_MARKS / "moving").touch()
+        _until((_MARKS / "looked").exists)
+    moved = _stream(plan, out_dir)
+    if ready and moved:
+        (_MARKS / "moved").touch()
+    return moved
+
+
+_runner._stream_workflow_outputs = _streamed
+_path = _runner._streamed_output_path
+
+
+def _held_mid_way(plan, port_name, value, out_dir):
+    if _MOVE in ("during", "past"):
+        (_MARKS / "moving").touch()
+        _until((_MARKS / "looked").exists)
+        if _MOVE == "past":
+            time.sleep(60)
+    return _path(plan, port_name, value, out_dir)
+
+
+_runner._streamed_output_path = _held_mid_way
+"""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("move", ["before", "after", "during", "past"])
+def test_a_nested_workflows_output_is_where_the_look_found_it(tmp_path: Path, move: str) -> None:
+    """The output of a nested workflow's firing that ended before a stop at
+    once is moved to its parent's queue by the scheduler, not by the
+    firing: once the look is made, nothing is moved (``after``: on the
+    child's queue in the trace), a move under way at the look is waited for
+    (``during``: on the parent's, as ``before``), and one still under way
+    past CLOSING_WAIT_S is said in the record (``outputsStillForwarding``),
+    the token on no queue of the trace. A resume at the record's step gives
+    a whole run's outputs, once."""
+    source = tmp_path / "nested.py"
+    source.write_text(_NESTED_FLOW)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    out = tmp_path / "out"
+    env = {**_env(tmp_path), "RUN": "r", "MOVE": move}
+    argv = ["run", str(source), "--workflow", "nested", "--out-dir", str(out), "--run-id", "r"]
+    argv += ["--input", "Text=x"]
+    boot = _BOOT + _MOVES + "from wfpy.cli import main; main()"
+    proc = _Child(tmp_path, [sys.executable, "-c", boot, "wfpy", *argv], env)
+    _wait_for(marks / "holding-r", proc)
+    _wait_for(marks / "staying-r", proc)
+    _interrupt(proc, "pid")
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    (marks / "go-r").touch()
+    _wait_for(marks / ("moved" if move == "before" else "moving"), proc)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    run_dir = out / "r"
+    error = _record(run_dir)["error"]
+    trace = json.loads((run_dir / "run.wf-queues.json").read_text())
+    (left,) = error["firingsLeftRunning"]
+    assert left["instance"] == "h", left
+    on_the_parents = [{"queueId": "i.Out-->c.In", "count": 1}]
+    on_the_childs = [{"queueId": "i:b.Out-->WF.Out", "count": 1, "instancePath": ["i"]}]
+    if move in ("before", "during"):
+        assert trace["leftovers"] == on_the_parents, trace
+    elif move == "after":
+        assert trace["leftovers"] == on_the_childs, trace
+    else:
+        assert trace["leftovers"] == [], trace
+        assert error["outputsStillForwarding"] == [
+            {"queueId": "i:b.Out-->WF.Out", "instancePath": ["i"]}
+        ], error
+    assert "outputsStillForwarding" not in error or move == "past", error
+
+    (marks / "go-resumed").touch()
+    (marks / "release-resumed").touch()
+    resumed = _wfpy(
+        tmp_path, "run", str(source), "--workflow", "nested", "--out-dir", str(out),
+        "--run-id", "again", "--resume-from", str(run_dir),
+        "--at-step", str(error["resumableAtStep"]), env={**_env(tmp_path), "RUN": "resumed"},
+    )  # fmt: skip
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == "Out: x?!?\n  Side: x.", stdout
 
 
 _TOOL_FLOW = """
@@ -2004,10 +2226,193 @@ def test_a_stop_at_once_past_the_records_bound_leaves_nothing_half_written(
         "wfpy: run r stopped at once, without a checkpoint; resume it from its start: wfpy run "
     ), said
     assert "--at-step=0" in shlex.split(said[-1])
+    # The ledger has the run, says its folder has no record, and how it is
+    # resumed, as the line does: the stop's own line, its writer held before
+    # its record.
+    entry = _ledger_line(out, "r")
+    assert entry["recordWritten"] is False, entry
+    assert entry["error"]["stoppedAtOnce"] is True
+    assert entry["error"]["resumeBy"] == "start", entry
+    assert entry["error"]["resumableAtStep"] == 0, entry
     resumed = _as_printed(tmp_path, said[-1], env={**_env(tmp_path), "SPAWN_S": "0.1"})
     code, stdout, stderr, _ = _ended(resumed, 60)
     assert code == 0, stderr
-    assert _outputs(stdout) != ""
+    assert _outputs(stdout) == "Out: ['1 waited', '2 waited']", stdout
+
+
+def _ledger_line(out: Path, run_id: str) -> dict[str, Any]:
+    """The one line of *run_id* in the ledger (``run-log.jsonl``) of *out*."""
+    lines = [json.loads(line) for line in (out / "run-log.jsonl").read_text().splitlines()]
+    (entry,) = [line for line in lines if line["runId"] == run_id]
+    return entry
+
+
+#: The record's write of a stop at once held past RECORD_WRITE_S: let go
+#: once the stop has given up on it (``writer-first``, the stop's claim of
+#: the ledger's line waiting for the writer's), or held until the process
+#: ends (``stop-first``).
+_RECORD_HELD = """
+import os, pathlib, time
+import wfpy._run_artifacts as _art
+import wfpy._run_finalization as _fin
+
+_MARKS = pathlib.Path(os.environ["MARKS"])
+_LEDGER = os.environ["LEDGER"]
+
+
+def _until(test, bound):
+    deadline = time.monotonic() + bound
+    while not test() and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+
+_write = _fin._write_text_atomic
+
+
+def _held_record(path, text):
+    if path.name == "run.wf-run.json":
+        (_MARKS / "record-held").touch()
+        _until(lambda: str(path.parent) in _art._CUT, 30)
+        if _LEDGER == "stop-first":
+            time.sleep(60)
+    return _write(path, text)
+
+
+_fin._write_text_atomic = _held_record
+_claim = _fin.Ledger.claim
+
+
+def _claim_after_the_writer(self, who):
+    if _LEDGER == "writer-first" and who is not self:
+        _until((_MARKS / "ledger-appended").exists, 10)
+    return _claim(self, who)
+
+
+_fin.Ledger.claim = _claim_after_the_writer
+_append = _fin.append_ledger_line
+
+
+def _appended(base, entry):
+    _append(base, entry)
+    (_MARKS / "ledger-appended").touch()
+
+
+_fin.append_ledger_line = _appended
+"""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("ledger", ["writer-first", "stop-first"])
+def test_a_stop_at_once_whose_record_was_given_up_says_so_in_the_ledger(
+    tmp_path: Path, ledger: str
+) -> None:
+    """A stop at once that gave up on its record (past RECORD_WRITE_S) left
+    the run in the ledger (``run-log.jsonl``) as a run whose folder has its
+    record. The ledger's line is appended once, by the record's writer or
+    by the stop, whichever comes first; it says the record was not written
+    (``recordWritten``) and how the run is resumed, as the line printed
+    says it; a resume built from the ledger's line alone gives a whole
+    run's output."""
+    source = tmp_path / "chain.py"
+    source.write_text(_CUT_FLOW)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    out = tmp_path / "out"
+    env = {**_env(tmp_path), "RUN": "r", "ORDER": "never", "LEDGER": ledger}
+    argv = ["run", str(source), "--out-dir", str(out), "--run-id", "r", "--input", "Text=x"]
+    boot = _BOOT + _CUT_ORDERS + _RECORD_HELD + "from wfpy.cli import main; main()"
+    proc = _Child(tmp_path, [sys.executable, "-c", boot, "wfpy", *argv], env)
+    _wait_for(marks / "holding-r", proc)
+    _interrupt(proc, "pid")
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    assert (marks / "record-held").exists(), stderr
+    assert not (out / "r" / "run.wf-run.json").exists()
+    entry = _ledger_line(out, "r")
+    assert entry["recordWritten"] is False, entry
+    error = entry["error"]
+    # The writer's line, as the record would have said the stop.
+    assert [f["instance"] for f in error["firingsLeftRunning"]] == ["b"], error
+    assert error["resumeBy"] == "step", error
+    line = _lines(stderr)[-1]
+    assert f"--at-step={error['resumableAtStep']}" in shlex.split(line), line
+
+    (marks / "go-resumed").touch()
+    resumed = _wfpy(
+        tmp_path, "run", str(source), "--out-dir", str(out), "--run-id", "again",
+        "--resume-from", entry["outDir"], "--at-step", str(error["resumableAtStep"]),
+        env={**_env(tmp_path), "RUN": "resumed"},
+    )  # fmt: skip
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == "Out: x?!?", stdout
+    assert "recordWritten" not in _ledger_line(out, "again")
+
+
+#: The checkpoint of a run that did not finish not written (a full disk).
+_NO_CHECKPOINT = """
+import wfpy._checkpoint_runtime as _checkpoint
+
+
+def _disk_full(*args, **kwargs):
+    raise OSError("no space left on device")
+
+
+_checkpoint.write_checkpoint = _disk_full
+"""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("checkpoint", ["written", "not-written"])
+def test_a_first_stop_says_how_it_is_resumed(tmp_path: Path, checkpoint: str) -> None:
+    """The record of a first stop says how the run is resumed
+    (``error.resumeBy``), and the line wfpy prints is built from it: from its
+    checkpoint, or, where none could be written, at its last step (the line
+    named a checkpoint that was not there). Resumed from the record alone,
+    and by the line as printed, the run gives a whole run's outputs."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    boot = _BOOT + (_NO_CHECKPOINT if checkpoint == "not-written" else "")
+    proc = _Child(
+        tmp_path,
+        [sys.executable, "-c", boot + "from wfpy.cli import main; main()", "wfpy"]
+        + ["run", str(source), "--workflow", "spawned", "-i", "Times=3", "--out-dir", str(out)]
+        + ["--run-id", "a"],
+        {**_env(tmp_path), "SPAWN_S": "1"},
+    )
+    _wait_for(tmp_path / "marks" / "child-1", proc)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    error = _record(out / "a")["error"]
+    line = _lines(stderr)[-1]
+    words = shlex.split(line.split(": ", 2)[-1])
+    if checkpoint == "written":
+        assert error["resumeBy"] == "checkpoint", error
+        assert "resumableAtStep" not in error
+        assert line.startswith("wfpy: run a stopped; resume it: wfpy run "), line
+        assert f"--resume-from={(out / 'a').resolve()}" in words, line
+    else:
+        assert not (out / "a" / "run.wf-checkpoint.json").exists()
+        assert error["resumeBy"] == "step", error
+        assert line.startswith(
+            "wfpy: run a stopped, without a checkpoint a resume takes; resume it at its last "
+            "step: wfpy run "
+        ), line
+        assert f"--at-step={error['resumableAtStep']}" in words, line
+    by_record = _wfpy(
+        tmp_path, *_resume_by_the_record(tmp_path, source, out / "a", "b"),
+        env={**_env(tmp_path), "SPAWN_S": "0.1"},
+    )  # fmt: skip
+    code, stdout, stderr, _ = _ended(by_record, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == _SPAWNED_WHOLE, stdout
+    by_line = _as_printed(tmp_path, line, env={**_env(tmp_path), "SPAWN_S": "0.1"})
+    code, stdout, stderr, _ = _ended(by_line, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == _SPAWNED_WHOLE, stdout
 
 
 @pytestmark_posix
@@ -2076,7 +2481,9 @@ def _resume_by_the_record(
     resume_by = error["resumeBy"]
     args = ["run", str(source), "--workflow", "spawned", "--out-dir", str(run_dir.parent)]
     args += ["--run-id", run_id]
-    if resume_by == "resumedFromCheckpoint":
+    if resume_by == "checkpoint":
+        args += ["--resume-from", str(run_dir)]
+    elif resume_by == "resumedFromCheckpoint":
         args += ["--resume-from", record["resumedFromCheckpoint"]]
     elif resume_by == "step":
         args += ["--resume-from", str(run_dir), "--at-step", str(error["resumableAtStep"])]

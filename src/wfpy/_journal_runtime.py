@@ -310,31 +310,40 @@ def has_inputs(run_dir: Path) -> bool:
         return False
 
 
-#: How a run stopped at once is resumed, as its record's ``resumeBy`` and
-#: its line say it (`resume_by`).
+#: How a run that did not finish is resumed, as its record's
+#: ``error.resumeBy`` and its line say it (`resume_by`).
 RESUME_BY = ("checkpoint", "resumedFromCheckpoint", "step", "start", "none")
-#: The ways whose run a resume at a step takes, which the record gives
-#: ``resumableAtStep`` (its own checkpoint's too: its journal has its inputs).
-AT_A_STEP = ("checkpoint", "step", "start")
+#: The ways that resume at a step: the record gives their
+#: ``resumableAtStep``, and only theirs.
+AT_A_STEP = ("step", "start")
 
 
 def resume_by(run_dir: Path, step: int, resumed_from_checkpoint: str | None) -> str:
-    """How the run of *run_dir*, stopped at once, is resumed, from its files
-    and the checkpoint it was itself resumed from: from its own checkpoint
-    (one written: the run's thread ended first), from that checkpoint again
-    (no inputs to start from, so no step), at *step*, from its start (step
-    0, its journal holding its inputs), or not at all."""
-    from wfpy._checkpoint_runtime import CHECKPOINT
-
-    if (run_dir / CHECKPOINT).is_file():
+    """How the run of *run_dir*, which did not finish (it failed, or was
+    stopped), is resumed, from its files and the checkpoint it was itself
+    resumed from: from its own checkpoint (written, and resumable), from
+    that checkpoint again (no inputs to start from, so no step), at *step*,
+    from its start (step 0), the two last only where its journal holds its
+    inputs; or not at all."""
+    if _resumable_checkpoint(run_dir):
         return "checkpoint"
     if resumed_from_checkpoint is not None:
         return "resumedFromCheckpoint"
-    if step:
-        return "step"
-    if has_inputs(run_dir):
-        return "start"
-    return "none"
+    if not has_inputs(run_dir):
+        return "none"
+    return "step" if step else "start"
+
+
+def _resumable_checkpoint(run_dir: Path) -> bool:
+    """Whether *run_dir* holds a checkpoint a resume takes (its
+    ``resumable``)."""
+    from wfpy._checkpoint_runtime import CHECKPOINT
+
+    try:
+        checkpoint = json.loads((run_dir / CHECKPOINT).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(checkpoint, dict) and checkpoint.get("resumable") is True
 
 
 def resumable_step(run_dir: Path) -> int:

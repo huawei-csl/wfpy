@@ -242,8 +242,25 @@ class StopRequest:
         #: them (``firingsInFlight``). None before a stop.
         self.in_flight: list[Firing] | None = None
         #: The firings that had ended at the stop at once's look and were
-        #: still writing their end (`cut_at_once`, `wait_for_closing`).
+        #: still writing their end (`cut_at_once`, `wait_for_closing`), and
+        #: those of them still writing it past `CLOSING_WAIT_S`: the record
+        #: says them (``firingsStillClosing``), each with what it had taken.
         self.closing: list[tuple[object, Firing]] = []
+        self.still_closing: list[Firing] = []
+        #: Whether the stop at once has looked (`cut_at_once`): from then on
+        #: no token is moved between two queues by the scheduler (a nested
+        #: workflow's output passed to its parent, `moving`).
+        self.looked = False
+        #: The moves of a token from a nested workflow's output queue to its
+        #: parent's under way, by a token of each: ``{queueId, instancePath}``
+        #: of the child's queue. Each registers before it reads `looked`,
+        #: and the look reads them after it set it: a move the look did not
+        #: see sees `looked`, and moves nothing.
+        self.moving: dict[int, dict[str, Any]] = {}
+        #: The moves under way at the look, and those still under way past
+        #: `CLOSING_WAIT_S` (the record's ``outputsStillForwarding``).
+        self.closing_moves: list[tuple[int, dict[str, Any]]] = []
+        self.still_moving: list[dict[str, Any]] = []
         #: The read end of the pipe that ``signal.set_wakeup_fd`` writes a
         #: SIGINT's number to the moment it reaches the process, before the
         #: main thread runs its handler (`arrived`); None without one.
@@ -331,6 +348,9 @@ class StopRequest:
         stop). After this, the kill of the run's processes cannot make one
         of them `failed`."""
         cut = (STOPPED, None, None, True)
+        # Before the moves are read: a move that registers after this sees
+        # it (`moving`).
+        self.looked = True
         left: list[Firing] = []
         closing: list[tuple[object, Firing]] = []
         for token, firing in self.firings.copy().items():
@@ -340,8 +360,10 @@ class StopRequest:
             else:
                 closing.append((token, firing))
         # Ended before the look, and not yet out of `firings`: their outputs
-        # and entries are being written (`wait_for_closing`).
+        # and entries are being written (`wait_for_closing`); and the moves
+        # under way, which end theirs.
         self.closing = closing
+        self.closing_moves = list(self.moving.copy().items())
         return left
 
     def wait_for_closing(self, bound_s: float) -> None:
@@ -350,8 +372,19 @@ class StopRequest:
         outputs), so that the files of the stop hold each whole: what the
         look found. A firing it cut writes nothing (`cut_at_once`)."""
         deadline = time.monotonic() + bound_s
-        while any(token in self.firings for token, _firing in self.closing):
+        while any(token in self.firings for token, _firing in self.closing) or any(
+            token in self.moving for token, _move in self.closing_moves
+        ):
             if time.monotonic() >= deadline:
+                # Past the bound: what the files may hold of each only in
+                # part, said in the record.
+                still = [f for token, f in self.closing if token in self.firings]
+                for firing in still:
+                    firing.note_taken()
+                self.still_closing = still
+                self.still_moving = [
+                    move for token, move in self.closing_moves if token in self.moving
+                ]
                 return
             time.sleep(0.005)
 
@@ -395,8 +428,10 @@ class RunStopped(KeyboardInterrupt):
                 what += "; left running: " + ", ".join(left)
         elif finished:
             what = f"run {run_dir.name} had finished when it was interrupted"
-        else:
+        elif resume_by in (None, "checkpoint"):
             what = f"run {run_dir.name} stopped; its checkpoint is in {run_dir}"
+        else:
+            what = f"run {run_dir.name} stopped; no checkpoint a resume takes was written"
         super().__init__(what)
         self.run_dir = run_dir
         self.at_once = at_once
@@ -404,9 +439,9 @@ class RunStopped(KeyboardInterrupt):
         self.steps = steps
         self.left_running = left
         self.outputs = outputs
-        #: How a run stopped at once is resumed, as its record's
-        #: ``resumeBy`` says (`_journal_runtime.resume_by`), and the
-        #: checkpoint it was itself resumed from (``resumedFromCheckpoint``).
+        #: How the stopped run is resumed, as its record's ``resumeBy`` says
+        #: (`_journal_runtime.resume_by`), and the checkpoint it was itself
+        #: resumed from (``resumedFromCheckpoint``).
         self.resume_by = resume_by
         self.resumed_from_checkpoint = resumed_from_checkpoint
 
@@ -733,7 +768,14 @@ def outcome(control: RunControl) -> Any:
     control.error = None
     try:
         if isinstance(error, KeyboardInterrupt):
-            raise RunStopped(control.run_dir) from error
+            # As its record says it is resumed (`resumeBy`): from its
+            # checkpoint, or, where none could be written, as a stop at once.
+            raise RunStopped(
+                control.run_dir,
+                steps=control.resumable_at or 0,
+                resume_by=control.resume_by,
+                resumed_from_checkpoint=control.resumed_from_checkpoint,
+            ) from error
         if error is not None:
             raise error
         if stop.level:

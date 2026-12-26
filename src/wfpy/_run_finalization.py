@@ -177,8 +177,21 @@ def _persist_run_record(
     error: dict[str, Any] | None = None,
     resumed_from: str | None = None,
     extra: dict[str, Any] | None = None,
+    ledger: "Ledger | None" = None,
 ) -> None:
-    """Write run.wf-run.json and append to run-log.jsonl."""
+    """Write run.wf-run.json and append to run-log.jsonl.
+
+    *ledger*, given for a run a stop at once may end: the ledger's line is
+    left in it before the record is written, and appended once, by this
+    writer or by the stop (`Ledger.claim`), saying whether the record
+    stands (``recordWritten``)."""
+    log_entry = ledger_entry(
+        plan, rid, wf_def, run_out_dir, started_at, finished_at, outputs,
+        inputs=inputs, has_external=has_external, error=error,
+        resumed_from=resumed_from, extra=extra,
+    )  # fmt: skip
+    if ledger is not None:
+        ledger.entry = dict(log_entry)
     run_record = {
         "runId": rid,
         "workflowName": wf_def.name,
@@ -232,10 +245,50 @@ def _persist_run_record(
 
     run_record_path = run_out_dir / "run.wf-run.json"
     try:
-        _write_text_atomic(run_record_path, _runtime_json_dumps(run_record))
+        written = _write_text_atomic(run_record_path, _runtime_json_dumps(run_record))
     except OSError:
-        pass
+        written = False
+    if ledger is not None:
+        if not ledger.claim(ledger):
+            return  # the stop at once appended it
+        if not written:
+            # A stop at once gave up on the record: the ledger says the run
+            # happened, and that its folder has no record.
+            log_entry["recordWritten"] = False
+    append_ledger_line(base_out_dir, log_entry)
 
+
+class Ledger:
+    """A run's line of the ledger, appended once: by the record's writer
+    once its record is written or given up, or by a stop at once that gave
+    up on that writer (`claim`, one call into C)."""
+
+    def __init__(self) -> None:
+        #: The line the record's writer made, left here before its record.
+        self.entry: dict[str, Any] | None = None
+        self._by: dict[str, object] = {}
+
+    def claim(self, who: object) -> bool:
+        """Whether *who* appends the line: the first to ask."""
+        return self._by.setdefault("by", who) is who
+
+
+def ledger_entry(
+    plan: Any,
+    rid: str,
+    wf_def: Any,
+    run_out_dir: Path,
+    started_at: datetime,
+    finished_at: datetime,
+    outputs: dict[str, Any],
+    *,
+    inputs: dict[str, Any] | None = None,
+    has_external: bool = False,
+    error: dict[str, Any] | None = None,
+    resumed_from: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The run's line of the ledger (``run-log.jsonl``)."""
     log_entry = {
         "runId": rid,
         "workflowName": wf_def.name,
@@ -253,7 +306,11 @@ def _persist_run_record(
     if resumed_from is not None:
         log_entry["resumedFrom"] = resumed_from
     log_entry.update(extra or {})
+    return log_entry
 
+
+def append_ledger_line(base_out_dir: Path, log_entry: dict[str, Any]) -> None:
+    """Append *log_entry* to the ledger, ``run-log.jsonl`` of the output root."""
     run_log_path = base_out_dir / "run-log.jsonl"
     try:
         with open(run_log_path, "a") as f:

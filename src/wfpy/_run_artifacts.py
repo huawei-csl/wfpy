@@ -48,7 +48,7 @@ def _runtime_json_dumps_line(value: Any) -> str:
     return json.dumps(value, cls=_RuntimeJsonEncoder)
 
 
-def _write_text_atomic(path: Path, text: str) -> None:
+def _write_text_atomic(path: Path, text: str) -> bool:
     """Write ``text`` to ``path`` so that a reader sees the old file or the new one, never half.
 
     The IDE polls the live overlay every 400ms while a run writes it at every
@@ -56,23 +56,27 @@ def _write_text_atomic(path: Path, text: str) -> None:
     found it empty or cut short and the run's state blinked off the diagram.
     The text goes to a sibling file, renamed over ``path``, which is atomic on
     every platform the run supports.
+
+    Whether *path* was replaced: not when a stop at once gave up on the
+    writes into its folder (`cut_writes`).
     """
 
     folder = str(path.parent)
     if folder in _CUT:
-        return
+        return False
     tmp = path.with_name(path.name + ".tmp")
     token = object()
     _WRITING[id(token)] = tmp
     try:
         if folder in _CUT:
-            return
+            return False
         tmp.write_text(text)
         if folder in _CUT:
             # A stop at once gave up on this write: nothing half written left.
             tmp.unlink(missing_ok=True)
-            return
+            return False
         os.replace(tmp, path)
+        return True
     finally:
         _WRITING.pop(id(token), None)
 
@@ -690,13 +694,17 @@ def leftover_queues(plan: Any, instance_path: list[str] | None = None) -> list[d
     (``child/inner:copy.Out-->two.A``), and says the path as the steps do
     (``instancePath``): two instances of one workflow have queues of the same
     id, and a reader matching ids against the top-level graph's edges must
-    not find a nested one there. A workflow's output queues are left out at
-    every depth: their tokens were handed on.
+    not find a nested one there. The run's own output queues are left out:
+    their tokens are its outputs. A nested workflow's are not: a token there
+    was not handed on to its parent (a stop at once moves none once it has
+    looked, `_stream_workflow_outputs`).
     """
     path = instance_path or []
     found: list[dict[str, Any]] = []
     for q in plan.all_queues:
-        if q.size() <= 0 or any(q in queues for queues in plan.wf_output_queues.values()):
+        if q.size() <= 0:
+            continue
+        if not path and any(q in queues for queues in plan.wf_output_queues.values()):
             continue
         if not path:
             found.append({"queueId": q.id, "count": q.size()})
