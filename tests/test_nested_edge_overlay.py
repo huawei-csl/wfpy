@@ -103,12 +103,22 @@ def test_each_instance_keeps_its_own_edges_in_the_overlay(tmp_path: Path) -> Non
 
 
 def test_each_instance_keeps_its_own_queues_in_the_trace(tmp_path: Path) -> None:
+    """Each instance's queues are its own in the trace, by their instance
+    path. A nested workflow's output port has no queue of its own: the
+    token its producer puts goes on the parent's queue (`runner._Outlet`),
+    so ``p.Out-->WF.Out`` and ``i.Out-->WF.Out`` are edges of the overlay
+    (above) and of no step of the trace, and the token is on the top
+    level's queue."""
     run(top, out_dir=str(tmp_path), run_id="r", max_workers=1)
     steps = json.loads((tmp_path / "r" / "run.wf-queues.json").read_text())["steps"]
 
-    last = [q for q in steps[-1]["queueSizes"] if q["queueId"] == "p.Out-->WF.Out"]
+    last = [q for q in steps[-1]["queueSizes"] if q["queueId"] == "WF.In-->p.In"]
     assert sorted((q["instancePath"], q["lastToken"]) for q in last) == [
         (["a", "i"], "left"),
         (["b", "i"], "right"),
     ]
     assert all("instancePath" not in q for q in steps[-1]["queueSizes"] if q["scope"] == "top")
+    ids = {q["queueId"] for step in steps for q in step["queueSizes"]}
+    assert not ids & {"p.Out-->WF.Out", "i.Out-->WF.Out"}, ids
+    outputs = {q["queueId"]: q["lastToken"] for q in steps[-1]["queueSizes"] if q["scope"] == "top"}
+    assert (outputs["a.Out-->WF.A"], outputs["b.Out-->WF.B"]) == ("left", "right"), outputs

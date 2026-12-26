@@ -51,7 +51,8 @@ Dataflow makes the question well posed. Between two firings, a run is fully
 described by:
 
 - **the queues** — every token waiting on every edge, in order, including the
-  workflow's output queues and the inputs not yet consumed;
+  workflow's output queues and the inputs not yet consumed (a nested
+  workflow's output port has none: its tokens are on its parent's queues);
 - **each actor's state**:
   - its persistent task fields (`TaskMeta.state_fields`: annotated fields with
     defaults, and `_`-prefixed names);
@@ -112,7 +113,28 @@ records the state as the failure left it.
 
 A nested workflow is the exception: its tokens are handed to the sub-plan,
 which may consume them before failing. Its checkpoint is the sub-plan's own,
-taken recursively, and the parent's tokens are already in it.
+taken recursively, and the parent's tokens are already in it. The hand-over
+is a firing of its own (`runner._composite_part`): one token of each input
+port taken from the parent's queues and put on the child's whole, or not at
+all, and registered with the stop, so a stop at once that falls between the
+take and the put says the token taken by it (its record entry's `taken`),
+on no queue, and nothing of the child ran. It writes no journal entry: a
+resume at a step finds the token in the child's queues through the
+producer's replay and the child's own entries, as before.
+
+On the way out there is no hand-over. A nested workflow's output port has no
+queue of its own (`runner._Outlet`, joined when the plan is built): the
+child's producer puts its token on the parent's queue of that edge, one a
+consumer where the output fans out, held by its firing and queued at its end
+like any output. Its journal entry names the parent's queue
+(`"produced": [["i.Out-->c.In", ...]]` for a producer `i/b`), and its
+replay puts the token there. A `File` output is copied into the folder of
+the run inside that firing, so the copy fails with it (the file removed, the
+input given back); a replayed one hands on the path the stopped run copied.
+The checkpoint and the trace name no queue for the child's output port; a
+checkpoint or journal of a wfpy before this change, for a workflow with a
+nested workflow, has another graph and is refused in
+`_checkpoint_runtime.graph_changed`'s words, with no migration.
 
 ### Write a checkpoint when a run fails
 

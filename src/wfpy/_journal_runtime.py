@@ -25,6 +25,7 @@ import collections
 import hashlib
 import json
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, Any
 
@@ -38,6 +39,17 @@ from wfpy._checkpoint_runtime import (
 
 JOURNAL = "run.wf-journal.jsonl"
 VERSION = 1
+
+
+def _landing(queue: Any, via: tuple[Any, ...] = ()) -> Iterator[tuple[Any, tuple[Any, ...]]]:
+    """The queues a token put on *queue* lands on, each with the nested
+    workflow output edges (`runner._Outlet`) it goes through."""
+    targets = getattr(queue, "targets", None)
+    if targets is None:
+        yield queue, via
+        return
+    for target in targets:
+        yield from _landing(target, (*via, queue))
 
 
 def actor_path(plan: Any, actor: Any) -> str:
@@ -220,17 +232,29 @@ class Journal:
             for _ in range(count):
                 taken.append((queue, queue.dequeue()))
 
-        out_queues = {q.id: q for queues in actor.out_queues.values() for q in queues}
+        # A nested workflow's output edge (`runner._Outlet`) put its tokens
+        # on its parent's queues, which the entry names: each is put back
+        # there, as it was then, and recorded on the edges it went through.
+        out_queues = {
+            final.id: (final, via)
+            for queues in actor.out_queues.values()
+            for queue in queues
+            for final, via in _landing(queue)
+        }
         put: list[tuple[Any, Any]] = []
-        from wfpy._run_artifacts import _record_edge_token
+        from wfpy._run_artifacts import _record_edge, _record_edge_token
 
         for queue_id, tokens in entry["produced"]:
-            queue = out_queues[queue_id]
+            queue, via = out_queues[queue_id]
             for token in tokens:
                 value = decode(token)
                 queue.enqueue(value)
-                _record_edge_token(plan, queue, value)
+                for outlet in via:
+                    _record_edge(outlet.sub_plan, outlet, value)
+                _record_edge_token(via[-1].target_plan if via else plan, queue, value)
                 put.append((queue, value))
+                if via:
+                    via[-1].landed()
 
         actor.fire_count = entry["fireCount"]
         restore_actor_state(actor, entry)

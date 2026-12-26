@@ -1950,24 +1950,32 @@ def nested():
 """
 )
 
-#: The move of the nested workflow's output to its parent's queue, forced
-#: against the stop at once's look: ``before`` it (done, then the look);
-#: ``after`` it (begun once the look is made); ``during`` it (taken from
-#: the child's queue before the look, passed on after it); ``past`` the
-#: bound (taken before the look, held until the process ends).
-_MOVES = """
-import os, pathlib, time
+#: The nested workflow's boundary against the stop at once's look, forced.
+#: Its output port has no queue: ``b``'s firing puts its token on the
+#: parent's queue (``i.Out-->c.In``) and queues it at its end, as any
+#: output. ``before``: ``b`` ended whole before the look; ``closing``: its
+#: body returned before the look, its output queued after it; ``cut``: it
+#: runs at the look, its return let go after the look and come before the
+#: trace; ``held-at-publish``: its body returned before the look, its
+#: output held past CLOSING_WAIT_S. ``feed-cut``: the input side, the look
+#: made while the nested workflow's feed has taken its token from the
+#: parent's queue (``a.Out-->i.In``) and not yet put it on the child's.
+_BOUNDARY = """
+import os, pathlib, threading, time
+import wfpy._run_finalization as _fin
 import wfpy._stop_runtime as _stop
 import wfpy.runner as _runner
 
 _MARKS = pathlib.Path(os.environ["MARKS"])
-_MOVE = os.environ["MOVE"]
+_RUN = os.environ["RUN"]
+_ORDER = os.environ.get("ORDER", "")
 
 
 def _until(test, bound=30):
     deadline = time.monotonic() + bound
     while not test() and time.monotonic() < deadline:
         time.sleep(0.005)
+    return test()
 
 
 _cut_at_once = _stop.StopRequest.cut_at_once
@@ -1975,98 +1983,147 @@ _cut_at_once = _stop.StopRequest.cut_at_once
 
 def _looked(self):
     left = _cut_at_once(self)
-    (_MARKS / "looked").touch()
+    (_MARKS / ("looked-" + _RUN)).touch()
     return left
 
 
 _stop.StopRequest.cut_at_once = _looked
-_stream = _runner._stream_workflow_outputs
+_firing_ended = _stop.StopRequest.firing_ended
 
 
-def _streamed(plan, out_dir):
-    child = plan.workflow_output_handler is not None
-    ready = child and any(q.size() for qs in plan.wf_output_queues.values() for q in qs)
-    if ready and _MOVE == "after":
-        (_MARKS / "moving").touch()
-        _until((_MARKS / "looked").exists)
-    moved = _stream(plan, out_dir)
-    if ready and moved:
-        (_MARKS / "moved").touch()
-    return moved
+def _ended_marked(self, token, *args, **kwargs):
+    firing = self.firings.get(token)
+    _firing_ended(self, token, *args, **kwargs)
+    if firing is not None:
+        (_MARKS / ("ended-" + firing.path[-1] + "-" + _RUN)).touch()
 
 
-_runner._stream_workflow_outputs = _streamed
-_path = _runner._streamed_output_path
+_stop.StopRequest.firing_ended = _ended_marked
+_write_trace = _fin._write_queue_trace
 
 
-def _held_mid_way(plan, port_name, value, out_dir):
-    if _MOVE in ("during", "past"):
-        (_MARKS / "moving").touch()
-        _until((_MARKS / "looked").exists)
-        if _MOVE == "past":
+def _trace_after_the_end(plan, run_out_dir, finished_at, **kwargs):
+    if threading.current_thread().name == "wfpy-stop-record" and _ORDER == "cut":
+        (_MARKS / ("go-" + _RUN)).touch()
+        if _until((_MARKS / ("ended-b-" + _RUN)).exists):
+            (_MARKS / ("ended-before-the-trace-" + _RUN)).touch()
+    return _write_trace(plan, run_out_dir, finished_at, **kwargs)
+
+
+_fin._write_queue_trace = _trace_after_the_end
+_publish = _runner.Queue.publish
+_enqueue = _runner.Queue.enqueue
+
+
+def _published(self, value):
+    if self.id == "i.Out-->c.In":
+        if _ORDER == "held-at-publish":
+            (_MARKS / ("holding-its-end-" + _RUN)).touch()
             time.sleep(60)
-    return _path(plan, port_name, value, out_dir)
+        if _ORDER == "closing" and _until((_MARKS / ("looked-" + _RUN)).exists):
+            (_MARKS / ("published-after-the-look-" + _RUN)).touch()
+    return _publish(self, value)
 
 
-_runner._streamed_output_path = _held_mid_way
+def _fed(self, value):
+    if _ORDER == "feed-cut" and self.id == "WF.In-->b.In" and _RUN == "r":
+        (_MARKS / "feeding").touch()
+        _until((_MARKS / ("looked-" + _RUN)).exists)
+    return _enqueue(self, value)
+
+
+_runner.Queue.publish = _published
+_runner.Queue.enqueue = _fed
 """
 
 
 @pytestmark_posix
-@pytest.mark.parametrize("move", ["before", "after", "during", "past"])
-def test_a_nested_workflows_output_is_where_the_look_found_it(tmp_path: Path, move: str) -> None:
-    """The output of a nested workflow's firing that ended before a stop at
-    once is moved to its parent's queue by the scheduler, not by the
-    firing: once the look is made, nothing is moved (``after``: on the
-    child's queue in the trace), a move under way at the look is waited for
-    (``during``: on the parent's, as ``before``), and one still under way
-    past CLOSING_WAIT_S is said in the record (``outputsStillForwarding``),
-    the token on no queue of the trace. A resume at the record's step gives
-    a whole run's outputs, once."""
+@pytest.mark.parametrize("order", ["before", "closing", "cut", "held-at-publish", "feed-cut"])
+def test_a_nested_workflows_output_is_where_the_look_found_it(tmp_path: Path, order: str) -> None:
+    """A nested workflow's output port has no queue of its own: the firing
+    of its producer (``b``) puts the token on the parent's queue
+    (``i.Out-->c.In``) at its end, so what the files of a stop at once say
+    of it follows from that firing's end alone, as for any firing (`_cut`
+    rows of `test_the_queues_of_a_stop_at_once_are_what_its_look_found`):
+    ended before the look, or ended and queued after it within
+    CLOSING_WAIT_S, it is on the parent's queue; cut, it is on none and
+    ``b``'s record entry says the token it had taken; held past the bound,
+    ``b`` is in ``firingsStillClosing``. The nested workflow's feed is a
+    firing too: cut between its take and its put, its entry says the token
+    taken (``a.Out-->i.In``), on no queue, and nothing ran in the child.
+    The trace names no queue of the child's output port. Each run, resumed
+    by its line as printed, gives a whole run's outputs, once."""
     source = tmp_path / "nested.py"
     source.write_text(_NESTED_FLOW)
     marks = tmp_path / "marks"
     marks.mkdir()
     out = tmp_path / "out"
-    env = {**_env(tmp_path), "RUN": "r", "MOVE": move}
+    env = {**_env(tmp_path), "RUN": "r", "ORDER": order}
     argv = ["run", str(source), "--workflow", "nested", "--out-dir", str(out), "--run-id", "r"]
     argv += ["--input", "Text=x"]
-    boot = _BOOT + _MOVES + "from wfpy.cli import main; main()"
+    boot = _BOOT + _BOUNDARY + "from wfpy.cli import main; main()"
     proc = _Child(tmp_path, [sys.executable, "-c", boot, "wfpy", *argv], env)
-    _wait_for(marks / "holding-r", proc)
+    _wait_for(marks / ("feeding" if order == "feed-cut" else "holding-r"), proc)
     _wait_for(marks / "staying-r", proc)
     _interrupt(proc, "pid")
     _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
-    (marks / "go-r").touch()
-    _wait_for(marks / ("moved" if move == "before" else "moving"), proc)
+    if order == "before":
+        (marks / "go-r").touch()
+        _wait_for(marks / "ended-b-r", proc)
+    elif order == "closing":
+        (marks / "go-r").touch()
+        _wait_for(marks / "returned-r", proc)
+    elif order == "held-at-publish":
+        (marks / "go-r").touch()
+        _wait_for(marks / "holding-its-end-r", proc)
     _interrupt(proc, "pid")
     code, _, stderr, _ = _ended(proc, 30)
     assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
     run_dir = out / "r"
     error = _record(run_dir)["error"]
     trace = json.loads((run_dir / "run.wf-queues.json").read_text())
-    (left,) = error["firingsLeftRunning"]
-    assert left["instance"] == "h", left
+    _, entries = journal_runtime.load_journal(run_dir)
+    journalled = [e["actor"] for e in entries]
+    left = {firing["instance"]: firing for firing in error["firingsLeftRunning"]}
+    assert left["h"]["taken"] == [{"queueId": "WF.Text-->h.In", "count": 1}], left
+    ids = {q["queueId"] for step in trace["steps"] for q in step["queueSizes"]}
+    assert "b.Out-->WF.Out" not in ids, ids
     on_the_parents = [{"queueId": "i.Out-->c.In", "count": 1}]
-    on_the_childs = [{"queueId": "i:b.Out-->WF.Out", "count": 1, "instancePath": ["i"]}]
-    if move in ("before", "during"):
+    if order in ("before", "closing"):
+        if order == "closing":
+            assert (marks / "published-after-the-look-r").exists(), stderr
+        assert set(left) == {"h"}, left
         assert trace["leftovers"] == on_the_parents, trace
-    elif move == "after":
-        assert trace["leftovers"] == on_the_childs, trace
-    else:
+        assert journalled == ["a", "i/b"], entries
+        # The child's entry names the parent's queue it put the token on.
+        assert entries[1]["produced"] == [["i.Out-->c.In", ["x?!"]]], entries
+        assert "firingsStillClosing" not in error, error
+    elif order == "cut":
+        assert (marks / "ended-before-the-trace-r").exists(), stderr
+        assert set(left) == {"h", "i/b"}, left
+        assert left["i/b"]["taken"] == [
+            {"queueId": "i:WF.In-->b.In", "count": 1, "instancePath": ["i"]}
+        ], left
         assert trace["leftovers"] == [], trace
-        assert error["outputsStillForwarding"] == [
-            {"queueId": "i:b.Out-->WF.Out", "instancePath": ["i"]}
-        ], error
-    assert "outputsStillForwarding" not in error or move == "past", error
+        assert journalled == ["a"], entries
+    elif order == "held-at-publish":
+        assert set(left) == {"h"}, left
+        (closing,) = error["firingsStillClosing"]
+        assert closing["instance"] == "i/b" and closing["outcome"] == "ended", closing
+        assert trace["leftovers"] == [], trace
+        assert journalled == ["a", "i/b"], entries
+    else:
+        assert set(left) == {"h", "i"}, left
+        assert left["i"]["taken"] == [{"queueId": "a.Out-->i.In", "count": 1}], left
+        assert trace["leftovers"] == [], trace
+        assert not (marks / "holding-r").exists(), "the child ran"
+        assert journalled == ["a"], entries
+    assert "outputsStillForwarding" not in error, error
 
+    line = _lines(stderr)[-1]
     (marks / "go-resumed").touch()
     (marks / "release-resumed").touch()
-    resumed = _wfpy(
-        tmp_path, "run", str(source), "--workflow", "nested", "--out-dir", str(out),
-        "--run-id", "again", "--resume-from", str(run_dir),
-        "--at-step", str(error["resumableAtStep"]), env={**_env(tmp_path), "RUN": "resumed"},
-    )  # fmt: skip
+    resumed = _as_printed(tmp_path, line, env={**_env(tmp_path), "RUN": "resumed"})
     code, stdout, stderr, _ = _ended(resumed, 60)
     assert code == 0, stderr
     assert _outputs(stdout) == "Out: x?!?\n  Side: x.", stdout

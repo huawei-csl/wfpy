@@ -772,6 +772,20 @@ and Claude Code a turn as well.
   port prints one line the first time each action of a node does it in a
   run, naming the node (by its path in a sub-workflow), the action, the
   port and the dict's keys. It still emits nothing.
+- A nested workflow's output port has no queue in the plan (see Fixed):
+  `run.wf-queues.json`, `run.wf-journal.jsonl` and `run.wf-checkpoint.json`
+  name no `b.Out-->WF.Out` inside the child, and the journal entry of the
+  child's producer names the parent's queue it put the token on
+  (`["i.Out-->c.In", [...]]`). The graph's fingerprint changes with them:
+  a checkpoint or journal of an earlier wfpy, for a workflow with a nested
+  workflow, is refused ("the workflow's graph is not the run's ... and
+  gives a nested workflow's output port no queue of its own"), with no
+  migration; run it again from its start. A run resumed at a step hands on
+  the `File` a replayed child firing copied in the stopped run's folder,
+  where before it copied it again into its own, and so replays the firings
+  after it rather than running them again. The overlay
+  (`run.wf-viewer.json`) still has the token on the child's boundary edge
+  and on the parent's.
 - `leftovers` in `run.wf-queues.json` lists the queues of sub-workflows too,
   at any depth: `{"queueId": "child/inner:copy.Out-->two.A", "count": 1,
   "instancePath": ["child", "inner"]}`, the path being the one the firing
@@ -1190,11 +1204,18 @@ and Claude Code a turn as well.
   traceback.
 - A firing still writing its end past `CLOSING_WAIT_S` of a stop at once
   is listed in the record (`firingsStillClosing`, with what it had taken).
-  A nested workflow's output moved to its parent after the stop's look, or
-  in the middle of it, was in the trace on either queue or on none: once
-  the look is made nothing is moved, a move under way is waited for (one
-  past the bound is said, `outputsStillForwarding`), and a nested
-  workflow's output queue holding a token is a leftover of the trace.
+- A nested workflow's output was moved to its parent's queue by the
+  scheduler, after the firing that made it, so a stop at once could find it
+  on either queue or on none. A nested workflow's output port now has no
+  queue of its own: the firing that makes the token puts it on the
+  parent's queue for that edge (one a consumer where the output fans out)
+  and queues it at its end, as any output, and a `File` output is copied
+  into the run's folder inside that firing, so the copy fails or happens
+  with it (a copy that fails fails the firing, its input given back and
+  the copy removed). The hand-over of a nested workflow's inputs, and of a
+  workflow instance's recorded outputs, is a firing of its own, whole: a
+  stop at once that falls in it says the token taken in its record entry
+  (`taken`), where before the token was on no queue and in no entry.
 - A firing that raised stayed in the live file's `active`
   (`run.wf-viewer.live.json`) until the run ended, so a reader saw a
   failed node running while the other firings, or a stop, went on. A
@@ -1720,8 +1741,8 @@ and Claude Code a turn as well.
   cannot be written leaves the firing done (its outputs queued, its input
   consumed, an agent's turn not asked again) and fails the run after it,
   as before. A firing replayed from the journal holds to the same, and a
-  nested workflow's output whose copy into the run's folder fails stays
-  in the child. What an action did besides its tokens (its task's fields,
+  nested workflow's output whose copy into the run's folder fails fails
+  the firing that made it. What an action did besides its tokens (its task's fields,
   a conversation, the shared context, files) is not undone, as when the
   action raises.
 - A Ctrl-C during `wfpy run` no longer leaves a run that never ends, a
