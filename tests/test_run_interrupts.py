@@ -2248,9 +2248,9 @@ def _ledger_line(out: Path, run_id: str) -> dict[str, Any]:
 
 
 #: The record's write of a stop at once held past RECORD_WRITE_S: let go
-#: once the stop has given up on it (``writer-first``, the stop's claim of
-#: the ledger's line waiting for the writer's), or held until the process
-#: ends (``stop-first``).
+#: once the stop has given up on it (``writer-first``, the stop's line
+#: waiting until the writer's write, refused, has returned), or held until
+#: the process ends (``stop-first``).
 _RECORD_HELD = """
 import os, pathlib, time
 import wfpy._run_artifacts as _art
@@ -2275,29 +2275,23 @@ def _held_record(path, text):
         _until(lambda: str(path.parent) in _art._CUT, 30)
         if _LEDGER == "stop-first":
             time.sleep(60)
+        written = _write(path, text)
+        (_MARKS / "writer-returned").touch()
+        return written
     return _write(path, text)
 
 
 _fin._write_text_atomic = _held_record
-_claim = _fin.Ledger.claim
+_once = _fin.Ledger.once
 
 
-def _claim_after_the_writer(self, who):
-    if _LEDGER == "writer-first" and who is not self:
-        _until((_MARKS / "ledger-appended").exists, 10)
-    return _claim(self, who)
+def _once_after_the_writer(self, who):
+    if _LEDGER == "writer-first" and who == "cut":
+        _until((_MARKS / "writer-returned").exists, 10)
+    return _once(self, who)
 
 
-_fin.Ledger.claim = _claim_after_the_writer
-_append = _fin.append_ledger_line
-
-
-def _appended(base, entry):
-    _append(base, entry)
-    (_MARKS / "ledger-appended").touch()
-
-
-_fin.append_ledger_line = _appended
+_fin.Ledger.once = _once_after_the_writer
 """
 
 
@@ -2308,11 +2302,11 @@ def test_a_stop_at_once_whose_record_was_given_up_says_so_in_the_ledger(
 ) -> None:
     """A stop at once that gave up on its record (past RECORD_WRITE_S) left
     the run in the ledger (``run-log.jsonl``) as a run whose folder has its
-    record. The ledger's line is appended once, by the record's writer or
-    by the stop, whichever comes first; it says the record was not written
-    (``recordWritten``) and how the run is resumed, as the line printed
-    says it; a resume built from the ledger's line alone gives a whole
-    run's output."""
+    record. The ledger's line is appended once, by the stop that gave the
+    write up, whether the writer's refused write returns first or never; it
+    says the record was not written (``recordWritten``) and how the run is
+    resumed, as the line printed says it; a resume built from the ledger's
+    line alone gives a whole run's output."""
     source = tmp_path / "chain.py"
     source.write_text(_CUT_FLOW)
     marks = tmp_path / "marks"
@@ -2329,6 +2323,7 @@ def test_a_stop_at_once_whose_record_was_given_up_says_so_in_the_ledger(
     code, _, stderr, _ = _ended(proc, 30)
     assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
     assert (marks / "record-held").exists(), stderr
+    assert (marks / "writer-returned").exists() == (ledger == "writer-first"), stderr
     assert not (out / "r" / "run.wf-run.json").exists()
     entry = _ledger_line(out, "r")
     assert entry["recordWritten"] is False, entry
@@ -2351,80 +2346,113 @@ def test_a_stop_at_once_whose_record_was_given_up_says_so_in_the_ledger(
     assert "recordWritten" not in _ledger_line(out, "again")
 
 
-#: The record's write of the run's own thread, after a first stop, held:
-#: until the stop at once has given up on the run's writes
-#: (``until-the-cut``), or until the process ends (``held``).
-_RUNS_RECORD_HELD = """
+#: One file of the run's own thread's writes after a first stop (``HELD``:
+#: its trace, its checkpoint or its record) written half, then held: until
+#: the stop at once has given up on the run's writes (``until-the-cut``,
+#: after which the write ends whole), or until the process ends (``held``).
+_RUNS_WRITE_HELD = """
 import os, pathlib, threading, time
 import wfpy._run_artifacts as _art
-import wfpy._run_finalization as _fin
 
 _MARKS = pathlib.Path(os.environ["MARKS"])
+_HELD = os.environ["HELD"] + ".tmp"
 _HOLD = os.environ["HOLD"]
-_write = _fin._write_text_atomic
+_write_text = pathlib.Path.write_text
 
 
-def _held_record(path, text):
-    if path.name == "run.wf-run.json" and threading.current_thread().name == "wfpy-run":
-        (_MARKS / "runs-record-held").touch()
+def _held(self, text, *args, **kwargs):
+    if self.name == _HELD and threading.current_thread().name == "wfpy-run":
+        _write_text(self, text[: len(text) // 2], *args, **kwargs)
+        (_MARKS / "runs-write-held").touch()
         deadline = time.monotonic() + 60
-        while str(path.parent) not in _art._CUT and time.monotonic() < deadline:
+        while str(self.parent) not in _art._CUT and time.monotonic() < deadline:
             time.sleep(0.005)
         if _HOLD == "held":
             time.sleep(60)
-    return _write(path, text)
+    return _write_text(self, text, *args, **kwargs)
 
 
-_fin._write_text_atomic = _held_record
+pathlib.Path.write_text = _held
 """
 
 
 @pytestmark_posix
 @pytest.mark.parametrize("hold", ["until-the-cut", "held"])
-def test_a_stop_at_once_takes_the_ledger_over_from_the_runs_thread(
-    tmp_path: Path, hold: str
+@pytest.mark.parametrize(
+    ("held", "resume_by"),
+    [
+        ("run.wf-queues.json", "step"),
+        ("run.wf-checkpoint.json", "step"),
+        ("run.wf-run.json", "checkpoint"),
+    ],
+    ids=["trace", "checkpoint", "record"],
+)
+def test_a_stop_at_once_during_the_runs_own_writes_leaves_its_folder_whole(
+    tmp_path: Path, held: str, resume_by: str, hold: str
 ) -> None:
-    """A stop at once that came while the run's own thread wrote its record
-    (a first stop's, past RECORD_WAIT_S) left the ledger without the run:
-    the process ended before that thread appended its line. The stop gives
-    up on the run's writes as on its own writer's and the line is appended
-    once, by whichever of the two comes first, true about the record
-    (``recordWritten: false``, the folder has none), and saying how the run
-    is resumed (from its checkpoint, written before the record), as the
-    printed line does; a resume from the ledger's line gives a whole run's
-    output."""
+    """A stop at once that came while the run's own thread wrote a first
+    stop's files (past RECORD_WAIT_S) left a checkpoint cut in the middle,
+    no record, and a record's or trace's ``.tmp``; the ledger had no line
+    for the run, or one that said a checkpoint the folder did not hold
+    whole. The stop gives up on the run's writes (none lands after, the
+    file each was writing is removed, the checkpoint's too: it is written
+    beside and renamed, as the record) and writes its own record and
+    trace, with the ledger's one line: every file of the folder whole, the
+    record's and the line's resume what the folder holds (a checkpoint
+    written whole before the record is the resume's), and the printed line
+    and the ledger's line each resume the run to a whole run's output."""
     source = tmp_path / "chain.py"
     source.write_text(_CUT_FLOW)
     marks = tmp_path / "marks"
     marks.mkdir()
     out = tmp_path / "out"
-    env = {**_env(tmp_path), "RUN": "r", "HOLD": hold}
+    env = {**_env(tmp_path), "RUN": "r", "HELD": held, "HOLD": hold}
     argv = ["run", str(source), "--out-dir", str(out), "--run-id", "r", "--input", "Text=x"]
-    boot = _BOOT + _RUNS_RECORD_HELD + "from wfpy.cli import main; main()"
+    boot = _BOOT + _RUNS_WRITE_HELD + "from wfpy.cli import main; main()"
     proc = _Child(tmp_path, [sys.executable, "-c", boot, "wfpy", *argv], env)
     _wait_for(marks / "holding-r", proc)
     _interrupt(proc, "pid")
     _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
     (marks / "go-r").touch()
-    _wait_for(marks / "runs-record-held", proc)
+    _wait_for(marks / "runs-write-held", proc)
     _interrupt(proc, "pid")
     code, _, stderr, _ = _ended(proc, 30)
     assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
     run_dir = out / "r"
-    assert not (run_dir / "run.wf-run.json").exists()
-    assert not [p.name for p in run_dir.iterdir() if p.name.endswith(".tmp")]
-    entry = _ledger_line(out, "r")
-    assert entry["recordWritten"] is False, entry
-    assert entry["error"]["resumeBy"] == "checkpoint", entry
+    files = sorted(p.name for p in run_dir.iterdir())
+    assert not [name for name in files if name.endswith(".tmp")], files
+    for name in files:
+        if name.endswith(".json"):
+            json.loads((run_dir / name).read_text())  # whole
+    assert ("run.wf-checkpoint.json" in files) == (resume_by == "checkpoint"), files
+    error = _record(run_dir)["error"]
+    assert error["stoppedAtOnce"] is True, error
+    assert error["resumeBy"] == resume_by, error
+    entry = _ledger_line(out, "r")  # one line
+    assert "recordWritten" not in entry, entry
+    assert entry["error"] == error, entry
     line = _lines(stderr)[-1]
-    assert line.startswith("wfpy: run r stopped; resume it: wfpy run "), line
-    assert f"--resume-from={run_dir.resolve()}" in shlex.split(line.split(": ", 2)[-1]), line
+    words = shlex.split(line.split(": ", 2)[-1])
+    assert f"--resume-from={run_dir.resolve()}" in words, line
+    if resume_by == "step":
+        assert f"--at-step={error['resumableAtStep']}" in words, line
+    else:
+        assert "resumableAtStep" not in error and not any(
+            word.startswith("--at-step") for word in words
+        ), line
 
-    resumed = _wfpy(
+    (marks / "go-resumed").touch()
+    resumed_env = {**_env(tmp_path), "RUN": "resumed"}
+    by_line = _as_printed(tmp_path, line, env=resumed_env)
+    code, stdout, stderr, _ = _ended(by_line, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == "Out: x?!?", stdout
+    at_step = ["--at-step", str(error["resumableAtStep"])] if resume_by == "step" else []
+    by_ledger = _wfpy(
         tmp_path, "run", str(source), "--out-dir", str(out), "--run-id", "again",
-        "--resume-from", entry["outDir"], env={**_env(tmp_path), "RUN": "resumed"},
+        "--resume-from", entry["outDir"], *at_step, env=resumed_env,
     )  # fmt: skip
-    code, stdout, stderr, _ = _ended(resumed, 60)
+    code, stdout, stderr, _ = _ended(by_ledger, 60)
     assert code == 0, stderr
     assert _outputs(stdout) == "Out: x?!?", stdout
 

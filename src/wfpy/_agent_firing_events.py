@@ -33,7 +33,10 @@ for a stopped one, which a client that reads only ``stopReason`` shows as
 such. ``agent.message.start`` carries ``fire`` too: one per firing, and
 one more for each turn past its first. A firing that a stop
 at once leaves running is ended ``stopped`` before ``run.finished``
-(`close_open`), and its own end, if it comes, is not published again;
+(`close_open`), one that had ended at its look and is still closing
+``ended``, as the record says each, and its own end, if it comes, is not
+published again; a firing's own end is published once its end is settled
+(`runner._step_actor`, after `_atomic_firing.happened`), never before;
 if it comes first, it says ``stopped`` too, with no ``error``: the stop
 at once settled the firing at its look (`_stop_runtime.Firing.settle`,
 read through `runner._settled`), and what its end raises after is the
@@ -56,10 +59,14 @@ class FiringEvents:
     """The events of one agent firing, given to its transport as its
     ``_wf_event_publish``."""
 
-    def __init__(self, stream: Any, instance: str, fire: int) -> None:
+    def __init__(self, stream: Any, instance: str, fire: int, firing: Any = None) -> None:
         self.stream = stream
         self.instance = instance
         self.fire = fire
+        #: The firing's record entry (`_stop_runtime.Firing`), whose end is
+        #: settled once: what `close_open` says of a firing whose own end
+        #: has not come yet.
+        self.firing = firing
         self.held: dict[str, Any] = {}
         self.ended = False
         # The transport's turns so far, and whether one ended since the
@@ -87,8 +94,11 @@ class FiringEvents:
             return
         self._send(event)
 
-    def end(self, outcome: str, error: BaseException | None = None) -> None:
-        """Publish the firing's one end; nothing after the first."""
+    def end(
+        self, outcome: str, error: BaseException | None = None, error_line: str | None = None
+    ) -> None:
+        """Publish the firing's one end; nothing after the first. The
+        error's line is *error*'s, or *error_line* as the record says it."""
         with _LOCK:
             if self.ended:
                 return
@@ -101,15 +111,19 @@ class FiringEvents:
         event["fire"] = self.fire
         if error is not None:
             # The run's record says the same line (`_stop_runtime.Firing`).
-            from wfpy._stop_runtime import error_line
+            from wfpy._stop_runtime import error_line as line_of
 
-            event["error"] = error_line(error)
+            event["error"] = line_of(error)
+        elif error_line is not None:
+            event["error"] = error_line
         self._send(event)
 
 
-def begin(stream: Any, instance: str, fire: int) -> FiringEvents:
-    """A firing of agent ``instance`` starts: its ``agent.message.start``."""
-    events = FiringEvents(stream, instance, fire)
+def begin(stream: Any, instance: str, fire: int, firing: Any = None) -> FiringEvents:
+    """A firing of agent ``instance`` starts: its ``agent.message.start``.
+    *firing*, its record entry (`_stop_runtime.Firing`), where the run
+    keeps one."""
+    events = FiringEvents(stream, instance, fire, firing)
     with _LOCK:
         _OPEN.setdefault(id(stream), set()).add(events)
     events._send({"type": "agent.message.start", "fire": fire})
@@ -117,9 +131,17 @@ def begin(stream: Any, instance: str, fire: int) -> FiringEvents:
 
 
 def close_open(stream: Any, outcome: str = "stopped") -> None:
-    """End, as ``outcome``, every firing of ``stream`` still open: the run's
-    stream ends (a stop at once leaves firings running)."""
+    """End every firing of ``stream`` still open: the run's stream ends (a
+    stop at once leaves firings running). Each as its end was settled
+    (`_stop_runtime.Firing.settle`: a firing that had ended at the stop's
+    look and is still closing is ``ended``, as the record says it), and as
+    ``outcome`` where it was not."""
     with _LOCK:
         left = list(_OPEN.pop(id(stream), set()))
     for events in left:
-        events.end(outcome)
+        firing = events.firing
+        settled = firing.outcome if firing is not None else None
+        if settled is None:
+            events.end(outcome)
+        else:
+            events.end(settled, error_line=firing.error)

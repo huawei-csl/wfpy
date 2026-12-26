@@ -178,20 +178,24 @@ def _persist_run_record(
     resumed_from: str | None = None,
     extra: dict[str, Any] | None = None,
     ledger: "Ledger | None" = None,
+    writer: str = "run",
 ) -> None:
     """Write run.wf-run.json and append to run-log.jsonl.
 
     *ledger*, given for a run a stop at once may end: the ledger's line is
-    left in it before the record is written, and appended once, by this
-    writer or by the stop (`Ledger.claim`), saying whether the record
-    stands (``recordWritten``)."""
+    left in it before the record is written (as *writer*'s: ``run``, the
+    run's thread, or ``stop``, a stop at once's own), and appended once
+    (`Ledger.once`): by this writer when its record is written or could
+    not be (``recordWritten: false``); never by a writer whose write a stop
+    at once gave up on (`_run_artifacts.cut_writes`), whose line the stop
+    appends, as the run's folder then stands."""
     log_entry = ledger_entry(
         plan, rid, wf_def, run_out_dir, started_at, finished_at, outputs,
         inputs=inputs, has_external=has_external, error=error,
         resumed_from=resumed_from, extra=extra,
     )  # fmt: skip
     if ledger is not None:
-        ledger.entry = dict(log_entry)
+        ledger.entries[writer] = dict(log_entry)
     run_record = {
         "runId": rid,
         "workflowName": wf_def.name,
@@ -244,33 +248,48 @@ def _persist_run_record(
     run_record.update(extra or {})
 
     run_record_path = run_out_dir / "run.wf-run.json"
+    written: bool | None
     try:
         written = _write_text_atomic(run_record_path, _runtime_json_dumps(run_record))
     except OSError:
-        written = False
+        written = None  # could not be written (a full disk): said below
     if ledger is not None:
-        if not ledger.claim(ledger):
+        if written is False:
+            return  # given up by a stop at once: the line is the stop's
+        if written:
+            ledger.written_by = writer
+        if not ledger.once(writer):
             return  # the stop at once appended it
-        if not written:
-            # A stop at once gave up on the record: the ledger says the run
-            # happened, and that its folder has no record.
-            log_entry["recordWritten"] = False
+    if not written:
+        # The ledger says the run happened, and that its folder has no record.
+        log_entry["recordWritten"] = False
     append_ledger_line(base_out_dir, log_entry)
 
 
 class Ledger:
-    """A run's line of the ledger, appended once: by the record's writer
-    once its record is written or given up, or by a stop at once that gave
-    up on that writer (`claim`, one call into C)."""
+    """A run's line of the ledger, appended once (`once`), true about the
+    run's folder as it stands at the end: by the record's writer once its
+    record is written, or could not be; by a stop at once that gave up on
+    the writes into the folder (`_run_artifacts.cut_writes`), as the folder
+    then stands, the record's writer's line where its record is whole."""
 
     def __init__(self) -> None:
-        #: The line the record's writer made, left here before its record.
-        self.entry: dict[str, Any] | None = None
+        #: Each writer's line (``run``, ``stop``), left before its record.
+        self.entries: dict[str, dict[str, Any]] = {}
+        #: The writer whose record is on disk.
+        self.written_by: str | None = None
         self._by: dict[str, object] = {}
 
-    def claim(self, who: object) -> bool:
-        """Whether *who* appends the line: the first to ask."""
-        return self._by.setdefault("by", who) is who
+    def once(self, who: str) -> bool:
+        """Whether *who* (``run``, ``stop``, or ``cut``: the stop that gave
+        up on the writes) appends the line now: the first to ask (one call
+        into C)."""
+        token = object()
+        return self._by.setdefault("by", token) is token
+
+    @property
+    def appended(self) -> bool:
+        return "by" in self._by
 
 
 def ledger_entry(

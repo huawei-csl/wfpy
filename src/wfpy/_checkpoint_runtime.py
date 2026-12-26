@@ -33,6 +33,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from wfpy._run_artifacts import _write_text_atomic
 from wfpy.types import File, Resource
 
 logger = logging.getLogger("wfpy")
@@ -509,8 +510,10 @@ def write_checkpoint(
     source_path: str | None,
     run_id: str,
     error: dict[str, Any],
-) -> Path:
-    """Write ``run.wf-checkpoint.json`` for a run that stopped."""
+) -> Path | None:
+    """Write ``run.wf-checkpoint.json`` for a run that stopped: whole or not
+    at all (`_run_artifacts._write_text_atomic`). None when a stop at once
+    gave up on the writes into the run's folder (`cut_writes`)."""
     problems: list[str] = []
     state = capture(plan, problems)
     context = {
@@ -533,7 +536,8 @@ def write_checkpoint(
         "context": context,
     }
     path = run_out_dir / CHECKPOINT
-    path.write_text(json.dumps(checkpoint, indent=2))
+    if not _write_text_atomic(path, json.dumps(checkpoint, indent=2)):
+        return None
     return path
 
 
@@ -594,12 +598,46 @@ def load_checkpoint(path: str | Path) -> tuple[Path, dict[str, Any]]:
             f"no {CHECKPOINT} at {checkpoint_path}: only a run that failed or was "
             "stopped leaves one"
         )
-    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    checkpoint = _read_whole(checkpoint_path)
     if checkpoint.get("version") != VERSION:
         raise ValueError(
             f"{checkpoint_path}: checkpoint version {checkpoint.get('version')!r} is not {VERSION}"
         )
     return checkpoint_path, checkpoint
+
+
+#: What every checkpoint `write_checkpoint` writes holds.
+_KEYS = ("version", "workflowName", "graph", "resumable", "plan", "context")
+
+
+def _read_whole(checkpoint_path: Path) -> dict[str, Any]:
+    """The checkpoint at *checkpoint_path*, refused in words naming the file
+    where it is not one whole: cut short, not JSON, or JSON of another kind
+    (a run writes it whole or not at all, so it was changed after)."""
+
+    def not_whole(why: str) -> ValueError:
+        return ValueError(
+            f"{checkpoint_path} is not a whole checkpoint: {why}; a run writes its "
+            "checkpoint whole or not at all, so this file was cut or changed after"
+        )
+
+    try:
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        raise not_whole(f"it is not UTF-8 text (byte {exc.start})") from exc
+    except json.JSONDecodeError as exc:
+        raise not_whole(
+            f"it does not read as JSON ({exc.msg}: line {exc.lineno} column {exc.colno})"
+        ) from exc
+    if not isinstance(checkpoint, dict):
+        raise not_whole(f"it is JSON, but a {type(checkpoint).__name__}, not an object")
+    if "version" in checkpoint and checkpoint["version"] != VERSION:
+        return checkpoint  # another version's: `load_checkpoint` says which
+    missing = [key for key in _KEYS if key not in checkpoint]
+    if missing or not isinstance(checkpoint["plan"], dict):
+        said = ", ".join(repr(key) for key in missing) or "'plan' as an object"
+        raise not_whole(f"it is JSON, but without {said}")
+    return checkpoint
 
 
 def restore_checkpoint(

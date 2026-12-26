@@ -915,14 +915,17 @@ def hard_stop(control: RunControl) -> None:
         end_the_processes()
     if writer is not None:
         writer.join(max(0.0, deadline - time.monotonic()))
+        alive = writer.is_alive()
         if written:
             control.steps = written[0]
-        elif writer.is_alive():
-            if control.cut_writes is not None:
-                try:
-                    control.steps = control.cut_writes()
-                except Exception:  # noqa: BLE001 - the stop still ends
-                    pass
+        elif control.cut_writes is not None:
+            # Past its bound, or ended by an error it said: the writes given
+            # up, and the ledger's line appended as the folder then stands.
+            try:
+                control.steps = control.cut_writes()
+            except Exception:  # noqa: BLE001 - the stop still ends
+                pass
+        if not written and alive:
             _flush_stdout()  # what the run printed comes before, in a log of both
             say(
                 f"wfpy: the run's record and trace were not written within {RECORD_WRITE_S} s "

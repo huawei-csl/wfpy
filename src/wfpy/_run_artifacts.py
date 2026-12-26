@@ -58,49 +58,78 @@ def _write_text_atomic(path: Path, text: str) -> bool:
     every platform the run supports.
 
     Whether *path* was replaced: not when a stop at once gave up on the
-    writes into its folder (`cut_writes`).
+    writes into its folder (`cut_writes`). The stop's own writes into a
+    folder whose other writes it gave up on go on, through a sibling file
+    of their own name (``.stop.tmp``), which the given-up writes never
+    touch.
     """
 
     folder = str(path.parent)
-    if folder in _CUT:
+    me = threading.get_ident()
+
+    def given_up() -> bool:
+        return folder in _CUT and _SPARED.get(folder) != me
+
+    if given_up():
         return False
-    tmp = path.with_name(path.name + ".tmp")
+    spared = _SPARED.get(folder) == me
+    tmp = path.with_name(path.name + (".stop.tmp" if spared else ".tmp"))
     token = object()
-    _WRITING[id(token)] = tmp
+    _WRITING[id(token)] = (tmp, me)
     try:
-        if folder in _CUT:
+        if given_up():
             return False
         tmp.write_text(text)
-        if folder in _CUT:
+        if given_up():
             # A stop at once gave up on this write: nothing half written left.
             tmp.unlink(missing_ok=True)
             return False
-        os.replace(tmp, path)
+        try:
+            os.replace(tmp, path)
+        except FileNotFoundError:
+            if given_up():
+                return False  # removed by the stop's `cut_writes`
+            raise
         return True
     finally:
         _WRITING.pop(id(token), None)
 
 
-#: The folders whose writes a stop at once gave up on (`cut_writes`), and the
-#: files being written now, by a token of each write. Lists and dicts whose
-#: one operation is one call into C: a stop on the main thread takes no lock.
+#: The folders whose writes a stop at once gave up on (`cut_writes`), the
+#: thread whose writes go on in each (the stop's own, writing the record a
+#: run's thread did not), and the files being written now, by a token of
+#: each write, with its thread. Lists and dicts whose one operation is one
+#: call into C: a stop on the main thread takes no lock.
 _CUT: list[str] = []
-_WRITING: dict[int, Path] = {}
+_SPARED: dict[str, int] = {}
+_WRITING: dict[int, tuple[Path, int]] = {}
 #: How long `cut_writes` keeps removing the files of the writes it cut.
 CUT_WAIT_S = 0.3
 
 
-def cut_writes(folder: Path) -> None:
+def cut_writes(folder: Path, *, spare: int | None = None) -> None:
     """End the writes into *folder* (`_write_text_atomic`) that a stop at once
     did not wait for: no write starts there again, and the file each one
     is writing is removed, again until it has ended or for `CUT_WAIT_S`, so
     that a process that ends next leaves nothing half written. A write that
-    ends after has replaced its file whole, or removed its own."""
+    ends after has replaced its file whole, or removed its own.
+
+    *spare*, a thread's ident: that thread's writes go on (a stop at once
+    that gave up on the run's thread writes the record itself); a later
+    call without it gives them up too."""
     name = str(folder)
+    if spare is None:
+        _SPARED.pop(name, None)
+    else:
+        _SPARED[name] = spare
     _CUT.append(name)
     deadline = time.monotonic() + CUT_WAIT_S
     while True:
-        pending = [tmp for tmp in list(_WRITING.values()) if str(tmp.parent) == name]
+        pending = [
+            tmp
+            for tmp, writer in list(_WRITING.values())
+            if str(tmp.parent) == name and writer != _SPARED.get(name)
+        ]
         for tmp in pending:
             try:
                 tmp.unlink(missing_ok=True)
@@ -109,6 +138,12 @@ def cut_writes(folder: Path) -> None:
         if not pending or time.monotonic() >= deadline:
             return
         time.sleep(0.01)
+
+
+def writes_given_up(folder: Path) -> bool:
+    """Whether a stop at once gave up on the writes into *folder*
+    (`cut_writes`), whatever thread it spared."""
+    return str(folder) in _CUT
 
 
 def _materialize_edge_token(plan: Any, q: Any, value: Any) -> Any:
