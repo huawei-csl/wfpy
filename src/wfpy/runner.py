@@ -942,6 +942,13 @@ def _build_workflow_graph(
                 graph.name_from_the_body(
                     locals_snapshot, function_of(getattr(builder_fn, "__code__", None))
                 )
+                # A node the body holds that belongs to no graph is said, from
+                # the same snapshot of the body's locals the names above are
+                # read from: the names are this graph's nodes, the warning
+                # is of nodes of no graph, so the two passes never meet.
+                from wfpy.graph import warn_held_without_a_graph
+
+                warn_held_without_a_graph(graph, locals_snapshot, builder_fn)
         elif wf_def.cls is not None:
             # Class-based: look for connections attribute or a build() method
             connections = getattr(wf_def.cls, "connections", None)
@@ -966,10 +973,6 @@ def _build_workflow_graph(
     # nothing of the run is said, not left to the queue trace alone.
     definition = wf_def.builder_fn or wf_def.cls
     warn_wiring_mistakes(graph, getattr(definition, "__module__", None))
-    # A node the body made on a thread without its context is in no graph.
-    from wfpy.graph import warn_made_beside
-
-    warn_made_beside(graph, wf_def.builder_fn)
     return graph
 
 
@@ -1183,7 +1186,15 @@ def execute_plan(
                         plan.overlay_writer.set_active_with_prefix(
                             actor, plan.overlay_path_prefix
                         )
-                    fired = _step_actor(actor, plan, wdir, verbose, active_scopes)
+                    try:
+                        fired = _step_actor(actor, plan, wdir, verbose, active_scopes)
+                    except BaseException:
+                        # Ended, by raising: what is running says it no more.
+                        if plan.overlay_writer:
+                            plan.overlay_writer.remove_active_with_prefix(
+                                actor, plan.overlay_path_prefix
+                            )
+                        raise
                     if fired:
                         if plan.overlay_writer:
                             plan.overlay_writer.remove_active_with_prefix(
@@ -1210,7 +1221,16 @@ def execute_plan(
                     plan.overlay_writer.set_active_with_prefix(
                         actor, plan.overlay_path_prefix
                     )
-                fired = _step_actor(actor, plan, wdir, verbose, set(active_scopes))
+                try:
+                    fired = _step_actor(actor, plan, wdir, verbose, set(active_scopes))
+                except BaseException:
+                    # Ended, by raising: the live file's `active` is what is
+                    # running, and the other firings may go on a while.
+                    if plan.overlay_writer:
+                        plan.overlay_writer.remove_active_with_prefix(
+                            actor, plan.overlay_path_prefix
+                        )
+                    raise
                 if fired:
                     with plan._parallel_lock:
                         if plan.overlay_writer:
@@ -1437,8 +1457,9 @@ def _step_actor_of_the_run(
     context_version = plan.context_version
     # What a Ctrl-C waits for, and names: the firings running now.
     stop: _stop_runtime.StopRequest | None = plan.options.get("_wf_stop")
+    # Every leaf firing of every kind: how it ended goes in the run's record.
     running = (
-        stop.firing_started([*plan.overlay_path_prefix, actor.name], actor)
+        stop.firing_started([*plan.overlay_path_prefix, actor.name], actor, actor.fire_count)
         if stop is not None
         else None
     )
@@ -1447,10 +1468,11 @@ def _step_actor_of_the_run(
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
     except BaseException as exc:
         _note_failed_firing(exc, plan, actor)
-        raise
-    finally:
         if stop is not None:
-            stop.firing_ended(running)
+            stop.firing_ended(running, _how_it_ended(exc, plan), exc)
+        raise
+    if stop is not None:
+        stop.firing_ended(running)
     if fired and journal is not None:
         journal.record(plan, actor, firing.taken, firing.put, context_version)
     return fired
@@ -1471,6 +1493,11 @@ def _note_failed_firing(exc: BaseException, plan: FifoPlan, actor: RuntimeActor)
         exc._wfpy_failed_path = [*plan.overlay_path_prefix, actor.name]  # type: ignore[attr-defined]
     except (AttributeError, TypeError):
         pass
+
+
+def _firings_said(firings: list[_stop_runtime.Firing]) -> list[dict[str, Any]]:
+    """Firings as the run's record says them (`_stop_runtime.Firing.said`)."""
+    return [firing.said() for firing in firings]
 
 
 def failed_instance_path(exc: BaseException) -> list[str] | None:
@@ -1516,6 +1543,21 @@ def _dispatch_step(
         raise ValueError(f"Unknown actor kind: {actor.kind}")
 
 
+def _how_it_ended(exc: BaseException, plan: FifoPlan) -> str:
+    """How a firing that raised *exc* ended, ``stopped`` or ``failed``: the
+    one rule of the run's events (`_agent_firing`) and of its record
+    (`_stop_runtime.StopRequest.firing_ended`, from `_step_actor`). Stopped:
+    an interrupt, or, once the run's stop is asked, a generation or a
+    question the stop cancelled."""
+    if isinstance(exc, KeyboardInterrupt):
+        return _stop_runtime.STOPPED
+    if _stop_runtime.in_force(plan.options.get("_wf_stop")) and (
+        generation_cancelled(exc) or isinstance(exc, ElicitationCancelled)
+    ):
+        return _stop_runtime.STOPPED
+    return _stop_runtime.FAILED
+
+
 def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: bool) -> bool:
     """`_step_agent`, and the end of the firing it starts in the run's event
     stream, with its outcome (`_agent_firing_events`)."""
@@ -1524,11 +1566,7 @@ def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: b
     except BaseException as exc:
         events = actor.__dict__.pop("_wf_firing_events", None)
         if events is not None:
-            stopped = isinstance(exc, KeyboardInterrupt) or (
-                _stop_runtime.in_force(plan.options.get("_wf_stop"))
-                and (generation_cancelled(exc) or isinstance(exc, ElicitationCancelled))
-            )
-            events.end("stopped" if stopped else "failed", exc)
+            events.end(_how_it_ended(exc, plan), exc)
         raise
     events = actor.__dict__.pop("_wf_firing_events", None)
     if events is not None:
@@ -3405,6 +3443,25 @@ def run(
     if inputs:
         _val_runtime.check_input_names(wf_def.name or "", plan.wf_input_queues, inputs)
 
+    # Set source_path on the plan for CWD resolution
+    if source_path:
+        plan.source_path = str(Path(source_path).resolve())
+    elif wf_def.builder_fn is not None:
+        # Try to get source from the builder function
+        try:
+            import inspect as _inspect
+
+            src = _inspect.getfile(wf_def.builder_fn)
+            plan.source_path = str(Path(src).resolve())
+        except (TypeError, OSError):
+            pass
+
+    # A local generation agent that names a model no table defines (or one
+    # that only a grant names) refuses the run here, before anything is made
+    # (no run folder, no record, no line in run-log.jsonl): not at its firing,
+    # after other agents. `connectors.Refusal` is a `SettingRefused`.
+    LocalModels.of_plan(plan, {"source_path": plan.source_path}).refuse_unknown()
+
     # Resolve output directories
     base_out_dir = Path(out_dir) if out_dir else Path("./wf-out")
     base_out_dir = base_out_dir.resolve()
@@ -3497,29 +3554,12 @@ def run(
         if v is not None
     }
 
-    # Set source_path on the plan for CWD resolution
-    if source_path:
-        plan.source_path = str(Path(source_path).resolve())
-    elif wf_def.builder_fn is not None:
-        # Try to get source from the builder function
-        try:
-            import inspect as _inspect
-
-            src = _inspect.getfile(wf_def.builder_fn)
-            plan.source_path = str(Path(src).resolve())
-        except (TypeError, OSError):
-            pass
-
     # The agent runtime resolves a run's ACP connectors from the workflow file's
     # own location — the workspace's `.wfpy/connectors.toml` is the one at the
     # project root above it. It reads the path out of the options, so it has to
     # be in there; without it the workspace file is silently skipped and only
     # the discovered connectors and the user file apply.
     plan.options["source_path"] = plan.source_path
-    # A local generation agent that names a model no table defines (or one
-    # that only a grant names) refuses the run here, before anything fires
-    # and before the run's record: not at its firing, after other agents.
-    LocalModels.of_plan(plan).refuse_unknown()
 
     # One connection to the elicit socket serves the run. The handler that
     # holds it is cached in the options on first use, and a nested workflow
@@ -3702,15 +3742,17 @@ def run(
         # nested workflow it is in (an IDE goes there from the root). Without
         # one -- a failure outside any firing -- the last actor seen active.
         failed_path = failed_instance_path(exc)
+        a_stop = isinstance(exc, KeyboardInterrupt) or not checkpoint
         if failed_path:
             error_info["entityInstanceName"] = failed_path[-1]
             error_info["entityInstancePath"] = failed_path
-        elif last_active_entries:
+        elif last_active_entries and not a_stop:
             error_info["entityInstanceName"] = last_active_entries[-1].entity_instance_name
         cause = exc.__cause__ if isinstance(exc, KeyboardInterrupt) else None
         if isinstance(cause, Exception):
             # A firing that failed while the stop waited for it: the run is
-            # stopped, and the failure kept beside the stop.
+            # stopped, and the failure kept beside the stop; its node is the
+            # error's node.
             error_info["cause"] = {
                 "type": type(cause).__name__,
                 "message": str(cause).strip() or type(cause).__name__,
@@ -3718,9 +3760,24 @@ def run(
             cause_path = failed_instance_path(cause)
             if cause_path:
                 error_info["cause"]["entityInstancePath"] = cause_path
+                error_info["entityInstanceName"] = cause_path[-1]
+                error_info["entityInstancePath"] = cause_path
+        if a_stop:
+            # A stop is at no node: the firings that were in flight when it
+            # was asked, as its line named them, each with how it ended.
+            error_info["firingsInFlight"] = _firings_said(stop.in_flight or [])
+        left = control.left if not checkpoint else None
         if not checkpoint:
             # Stopped at once: the firings in flight were not waited for.
             error_info["stoppedAtOnce"] = True
+            error_info["firingsLeftRunning"] = _firings_said(control.left)
+        # Every firing that failed or was stopped, of every node kind and
+        # every nested workflow: the ones that ended so, then (a stop at
+        # once) the ones left running, the same objects as the two lists
+        # above, read with no wait.
+        error_info["firingsFailedOrStopped"] = _firings_said(
+            stop.not_ended_well(left if left is not None else [])
+        )
         _run_finalization._write_error_overlay(
             plan, writers.overlay_base, overlay_writer, run_out_dir, error_info, finished_at_err,
         )

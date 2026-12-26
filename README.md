@@ -65,11 +65,12 @@ the type the workflow declares for the input (`@workflow(inputs=...)`, or its
 | `Literal[...]` | one of its values; a `Literal` of strings takes one whole JSON string too (`"a"` for `Literal["a", "b"]`) |
 | `X \| None` | `null` is none, and so is the empty text unless `X` takes a `str` |
 | a union | read by its members: the first that reads it (the `str` of a union decodes one whole JSON string as a `str` does) |
-| `File`, a folder `File`, a `Resource` of kind `file` or `folder` | the path, made absolute; one where nothing is is given too (a file the run is to make), and a line before the run says so. An empty text is refused |
-| `Path`, a `Resource` of no kind | the path, made absolute when it exists, the text otherwise |
-| `Any`, `object` | as an input of no declared type: a number, JSON, the absolute path of a file or folder that exists, or the text |
+| `File`, a folder `File`, a `Resource` of kind `file` or `folder` | the path, made absolute, a leading `~` or `~user` read as a shell reads it (zsh leaves `-i X=~/a.png` as typed); one where nothing is is given too (a file the run is to make), and a line before the run says so. An empty text is refused |
+| `Path` | the path, a leading `~` read as a shell reads it, made absolute when it exists, the text otherwise |
+| a `Resource` of no kind | its locator: made absolute when it names what exists, the text otherwise, `~` untouched |
+| `Any`, `object` | as an input of no declared type: a number, JSON, the absolute path of a file or folder that exists (`~/a.png` too, when it exists), or the text |
 | a class of the workflow's own | a number, JSON, or the text; never a path |
-| no declared type | a number, JSON, the absolute path of a file or folder that exists, or the text |
+| no declared type | a number, JSON, the absolute path of a file or folder that exists (`~/a.png` too, when it exists), or the text |
 
 A text that is not of its type is refused before the run, with a message
 naming the input and the type. `run(workflow, inputs=...)` reads a text value

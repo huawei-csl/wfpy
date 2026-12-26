@@ -52,7 +52,9 @@ from pathlib import Path
 
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 held = Path(os.environ["WFPY_TEST_HOLD"])
-(held / "started").write_text(str(os.getpid()))
+# Written beside and renamed: a test that sees the file reads the whole pid.
+(held / ".started.part").write_text(str(os.getpid()))
+os.replace(held / ".started.part", held / "started")
 deadline = time.monotonic() + 60
 while not (held / "go").exists() and time.monotonic() < deadline:
     time.sleep(0.05)

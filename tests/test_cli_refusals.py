@@ -195,14 +195,17 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     message to the person (`Error: <it>`, no traceback) or a fault of wfpy's
     or of the person's code (its traceback kept)."""
     from wfpy import _model_host_client as client
+    from wfpy._generation_runtime import UnknownModel
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host import ERROR_CODES
     from wfpy._validation_runtime import refused
-    from wfpy.connectors import SettingRefused
+    from wfpy.connectors import Refusal, SettingRefused
 
     rows: dict[str, tuple[BaseException, bool]] = {
         "refused by run()": (refused(ValueError("no such input")), True),
         "a connectors file's setting": (SettingRefused("residency must be ..."), True),
+        "a model no table defines, before the run": (Refusal("agent 'p' (P): ..."), True),
+        "a model no table defines, at a firing": (UnknownModel("model 'm' is no ..."), True),
         "a host that died": (client.ModelHostDied("it died"), True),
         "a host past a bound": (client.ModelHostTimeout("past load_timeout_s"), True),
         "a host that could not start": (client.ModelHostStartError("no python"), True),
@@ -222,6 +225,8 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
 _TOLD_ROWS = [
     "refused by run()",
     "a connectors file's setting",
+    "a model no table defines, before the run",
+    "a model no table defines, at a firing",
     "a host that died",
     "a host past a bound",
     "a host that could not start",
@@ -360,3 +365,109 @@ def test_a_resume_of_another_wfpy_s_run_is_refused_in_one_line(
     assert [line for line in lines if not line.startswith("wfpy.")] == [lines[-1]], lines
     assert lines[-1].startswith(f"Error: {run_dir}"), lines[-1]
     assert "The run was made by wfpy 1.4.1, and this is wfpy " in lines[-1]
+
+
+_UNKNOWN_MODEL = """
+from pathlib import Path
+
+from wfpy import File, Port, action, agent, connect, task, workflow
+
+
+@task
+class Mark:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, value):
+        Path("fired").write_text(value)
+        return value
+
+
+@agent(prompt="{in.Subject}", transport="local", model="vega32")
+class Paint:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+
+@agent(prompt="{in.Subject}", transport="local", model="ok")
+class Known:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+
+@workflow(inputs={"Subject": str}, outputs={"Image": File})
+def child():
+    paint = Paint()
+    connect("Subject", paint.Subject)
+    connect(paint.Image, "Image")
+
+
+@workflow(inputs={"Subject": str}, outputs={"Image": File, "Other": File})
+def flow():
+    mark, nested, known, never = Mark(), child(), Known(), Paint()
+    connect("Subject", mark.In)
+    connect(mark.Out, nested.Subject)
+    connect(nested.Image, "Image")
+    connect(mark.Out, known.Subject)
+    connect(known.Image, "Other")
+    assert never is not None
+"""
+
+
+def test_a_model_no_table_defines_is_refused_before_anything_is_made(tmp_path: Path) -> None:
+    """A run whose local agents name a model no table defines is refused by
+    `run()` before anything is made: by an agent of a nested workflow and
+    by one no token reaches, one line each; no firing (the task before them
+    writes nothing), no run folder, no ``run-log.jsonl``. ``wfpy run``
+    says it as every refusal of the person's files, ``Error: <it>`` with no
+    traceback, and a library caller gets the same words in a
+    ``connectors.Refusal``, a ``SettingRefused``."""
+    from wfpy._validation_runtime import told_to_the_person
+    from wfpy.cli import _load_module
+    from wfpy.connectors import Refusal, SettingRefused
+
+    project = tmp_path / "project"
+    (project / ".wfpy").mkdir(parents=True)
+    (project / ".wfpy" / "connectors.toml").write_text('[models.ok]\nengine = "fake"\n')
+    (project / "flow.py").write_text(_UNKNOWN_MODEL)
+    env = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config")}
+    argv = [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
+    argv += ["-i", "Subject=a fox", "--out-dir", "out"]
+    done = subprocess.run(
+        argv, capture_output=True, text=True, cwd=project, env=env, timeout=120
+    )
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    lines = done.stderr.splitlines()
+    assert len(lines) == 2, lines
+    assert lines[0].startswith("Error: agent 'nested/paint' (Paint): model 'vega32' is no ")
+    assert lines[1].startswith("agent 'never' (Paint): model 'vega32' is no [models.*] table")
+    assert "define ok)" in lines[1], lines
+    assert not (project / "out").exists() and not (project / "fired").exists()
+    verbose = subprocess.run(
+        [*argv, "--verbose"], capture_output=True, text=True, cwd=project, env=env, timeout=120
+    )
+    assert verbose.returncode == 1 and "Traceback" in verbose.stderr, verbose.stderr
+    assert not (project / "out").exists() and not (project / "fired").exists()
+
+    # A library caller: the same words, nothing made.
+    module = _load_module(str(project / "flow.py"))
+    os.environ["XDG_CONFIG_HOME"] = env["XDG_CONFIG_HOME"]
+    try:
+        with pytest.raises(Refusal) as refused:
+            run(
+                module.flow,
+                {"Subject": "a fox"},
+                out_dir=str(project / "out"),
+                source_path=str(project / "flow.py"),
+            )
+    finally:
+        os.environ.pop("XDG_CONFIG_HOME")
+    assert isinstance(refused.value, SettingRefused)
+    assert told_to_the_person(refused.value) == str(refused.value)
+    assert f"Error: {refused.value}" == "\n".join(lines)
+    assert not (project / "out").exists()

@@ -45,14 +45,13 @@ def _run_streaming(
     that inherited our stdio used to fail with "(no stderr)", hiding the one
     thing a person needs to see.
     """
-    # A group of its own, as every child a firing waits for (`_child_group`),
-    # so its stdin is not the terminal it could no longer read.
-    proc = _child_group.popen(
+    # Given the terminal (`inherit_stdio`): wfpy's group and stdin, the
+    # terminal's Ctrl-C its too (`_child_group.foreground_popen`).
+    proc = _child_group.foreground_popen(
         cmd,
         cwd=cwd,
         env=env,
         shell=shell,
-        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -75,10 +74,7 @@ def _run_streaming(
     ]
     for thread in pumps:
         thread.start()
-    try:
-        returncode = proc.wait()
-    finally:
-        _child_group.ended(proc)
+    returncode = proc.wait()
     for thread in pumps:
         thread.join()
     return returncode, "".join(out_tail), "".join(err_tail)
@@ -293,12 +289,12 @@ def _step_external(
             run_cmd, cwd=cwd, env=env, shell=tool_spec.shell
         )
     else:
+        # No terminal: a session of its own, stdin /dev/null (`_child_group`).
         proc = _child_group.run(
             run_cmd,
             cwd=cwd,
             env=env,
             shell=tool_spec.shell,
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             errors="replace",

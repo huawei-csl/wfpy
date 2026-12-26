@@ -646,27 +646,32 @@ def test_a_port_map_or_a_tuple_for_several_ports(
     assert lines == ([said] if said else [])
 
 
+def _always(kind: str) -> str:
+    return (
+        f"[wfpy][task] d.look has a guard that returned a {kind}, which is true whatever "
+        "it holds, so the action fires every time: a guard is read by its truth, and is "
+        "not awaited, iterated or called. Return a value whose truth says whether it fires."
+    )
+
+
 @pytest.mark.parametrize(
     ("verdict", "said", "fired"),
     [
-        pytest.param(
-            '"no"',
-            "[wfpy][task] d.look has a guard that returned a str, not True or False: wfpy "
-            "read it as Python reads a condition, as true, so the action fired.",
-            ["T1", "T2"],
-            id="a text",
-        ),
-        pytest.param(
-            "None",
-            "[wfpy][task] d.look has a guard that returned None, not True or False: wfpy "
-            "read it as Python reads a condition, as false, so the action did not fire.",
-            None,
-            id="None",
-        ),
+        # Read by its truth, as Python's `if` reads it: no word.
         pytest.param("In == 't1'", None, ["T1"], id="a bool"),
+        pytest.param('"no"', None, ["T1", "T2"], id="a text"),
+        pytest.param("None", None, None, id="None"),
+        pytest.param("[In] if In == 't1' else []", None, ["T1"], id="a list"),
+        pytest.param("len(In) - 2", None, None, id="a number"),
+        pytest.param("{}", None, None, id="a dict"),
+        # True whatever it holds: the mistake worth a line.
+        pytest.param("(c for c in In)", _always("generator"), ["T1", "T2"], id="a generator"),
+        pytest.param("In.isupper", _always("builtin_function_or_method"), ["T1", "T2"],
+                     id="a method not called"),  # fmt: skip
+        pytest.param("object()", _always("object"), ["T1", "T2"], id="a plain object"),
     ],
 )
-def test_a_guard_s_return_that_is_not_a_bool_is_said(
+def test_a_guard_s_return_is_said_only_when_true_whatever_it_holds(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     verdict: str,

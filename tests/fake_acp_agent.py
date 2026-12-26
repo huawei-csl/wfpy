@@ -18,6 +18,9 @@ request is refused.
 pid to DIR/started, waits for DIR/go (60 s at most), answers, and writes
 DIR/done. It keeps SIGINT's default action, as an agent written in Node or
 in a language whose runtime has no handler of its own does: a SIGINT ends it.
+`--facts 1` writes, as it starts, what it has of a terminal (its session,
+its group, its stdin, whether `/dev/tty` opens) as JSON where
+`tests/terminal_facts.py` writes it.
 """
 
 from __future__ import annotations
@@ -109,7 +112,9 @@ class FakeAgent:
                                {"service": "session", "errorName": "provider.transport"})
         if HOLD:
             held = Path(HOLD)
-            (held / "started").write_text(str(os.getpid()), encoding="utf-8")
+            # Written beside and renamed: a reader that sees it reads the pid.
+            (held / ".started.part").write_text(str(os.getpid()), encoding="utf-8")
+            os.replace(held / ".started.part", held / "started")
             deadline = time.monotonic() + 60
             while not (held / "go").exists() and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
@@ -137,7 +142,12 @@ def main() -> None:
     parser.add_argument("--echo-env", default="")
     parser.add_argument("--hold", default="")
     parser.add_argument("--cancel", action="store_true")
+    parser.add_argument("--facts", default="")
     args = parser.parse_args()
+    if args.facts:
+        import runpy
+
+        runpy.run_path(str(Path(__file__).with_name("terminal_facts.py")), run_name="__main__")
     LOG, LOAD, MODEL = Path(args.log), args.load, args.model
     UNREACHABLE, ECHO_ENV, HOLD = args.unreachable, args.echo_env, args.hold
     CANCEL = args.cancel

@@ -174,8 +174,9 @@ def _resource_kind(declared: Any) -> str | None:
 def read_undeclared(text: str) -> Any:
     """A text given on the command line to an input of no declared type, or
     of ``Any`` or ``object``: an integer, a number, JSON, the absolute path
-    of a file or folder that exists, or the text (as wfpy 1.4 read every
-    input)."""
+    of a file or folder that exists (``~`` at its start read as the home
+    folder when what it then names exists), or the text (as wfpy 1.4 read
+    every input)."""
     try:
         return int(text)
     except ValueError:
@@ -191,7 +192,16 @@ def read_undeclared(text: str) -> Any:
             pass
     if text and Path(text).exists():
         return str(Path(text).resolve())
+    home = _home_expanded(text)
+    if home != text and Path(home).exists():
+        return str(Path(home).resolve())
     return text
+
+
+def _home_expanded(text: str) -> str:
+    """*text* with a leading ``~`` or ``~user`` read as a shell reads it (the
+    home folder; a user the system does not know left as typed)."""
+    return os.path.expanduser(text) if text.startswith("~") else text
 
 
 def _json_string(text: str) -> str | None:
@@ -296,6 +306,10 @@ def _read(text: str, declared: Any, command_line: bool) -> Any:
     if kind is not None or (isinstance(declared, type) and issubclass(declared, PurePath)):
         if not command_line or kind == "url":
             return text
+        if kind != "":
+            # A path as a shell reads it: `~` or `~user` at its start is
+            # that home folder (zsh leaves `-i X=~/a.png` as typed).
+            text = _home_expanded(text)
         path = Path(text)
         if text and path.exists():
             return str(path.resolve())
@@ -464,7 +478,11 @@ def told_to_the_person(exc: BaseException) -> str | None:
     (``tests/test_cli_refusals.py`` holds its table):
 
     - what ``run()`` refused before the run started (`refused`);
-    - a connectors file's setting refused (``connectors.SettingRefused``);
+    - a connectors file's setting refused (``connectors.SettingRefused``),
+      and its kinds: a model no table defines, refused before anything is
+      made (``connectors.Refusal``, ``_generation_runtime.UnknownModel``),
+      and the server an ``http-media`` agent names, refused at its firing
+      (``_http_media_runtime.resolve_server``);
     - a model host's answer (``ModelHostError``) but ``bad-request``, which
       is wfpy's own client's fault; a host that died, could not start,
       passed a bound or was interrupted; an ``http-media`` request's

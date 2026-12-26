@@ -1,17 +1,37 @@
-"""A child process a firing waits for, kept out of the group a terminal
-signals, and ended when wfpy dies.
+"""A child process a firing waits for: it shares wfpy's terminal and the
+terminal's Ctrl-C, or it has no terminal at all.
 
 A Ctrl-C in a terminal is a SIGINT to every process of the foreground
 process group, and an IDE's Stop sends SIGINT to the run's group: a child
 in wfpy's group (an agent's CLI or ACP process, a tool, a validator, a
 skill's script, an LSP or MCP server) gets the SIGINT wfpy got, and one
-that ends on it fails the firing that the first stop was to let end. So
-each such child starts in a process group of its own (`GROUP`): still
-wfpy's child, and wfpy's descendant, found by parent by the second
-Ctrl-C's end of the run's processes (`_stop_runtime`), but not reached by
-the signal the terminal or the IDE sends to wfpy's group. A wait that
-should end at the first stop has a cancel the stop's watcher calls, never
-the terminal's signal reaching it by accident.
+that ends on it fails the firing that the first stop was to let end. A
+process either shares the terminal, and then shares its Ctrl-C, or has
+none:
+
+- A child given the terminal by declaration (a ``@tool`` with
+  ``inherit_stdio=True``: `foreground_run`, `foreground_popen`) is a
+  foreground program beside wfpy, as on 1.4: in wfpy's process group, with
+  wfpy's stdin, so that it can set and read the terminal (``stty``, a
+  pager, a password prompt), and the terminal's Ctrl-C reaches it as the
+  terminal sends it. It is ended by what ends wfpy's group (an IDE's kill
+  of the group, the terminal's SIGHUP) and, by parent, by the second
+  Ctrl-C.
+- Every other child (`popen`, `run`) has no terminal, on every Python:
+  a session of its own (`GROUP`; a group alone, as ``process_group=0``
+  makes, would be a background group of wfpy's session, which the kernel
+  stops with SIGTTOU or SIGTTIN when it touches the terminal, until its
+  timeout or for ever), so that opening ``/dev/tty`` fails at once with
+  the system's own error, and its stdin is ``/dev/null`` unless the caller
+  gives one. It stays wfpy's child (no double fork) and wfpy's
+  descendant, found by parent by the second Ctrl-C's end of the run's
+  processes (`_stop_runtime`). A wait that should end at the first stop
+  has a cancel the stop's watcher calls, never the terminal's signal
+  reaching it by accident. Its group is orphaned (its parent is in another
+  session), so a SIGTSTP it sends itself, or a SIGTTIN, does not stop it;
+  a SIGSTOP does, and its firing then waits for its timeout (the group is
+  killed with SIGKILL, which a stopped process takes) or, with none, for
+  the second Ctrl-C.
 
 What a group of its own costs is the end that wfpy's group brought: an
 IDE kills the run by killing wfpy's group (SIGKILL to ``-pid``), and a
@@ -25,9 +45,15 @@ it still holds: SIGTERM, then SIGKILL after `TERM_WAIT_S`. It lives while
 wfpy holds a group and ends with the last one; a SIGTERM (the second
 Ctrl-C's) ends its groups as wfpy's death does.
 
-On Windows a child gets ``CREATE_NEW_PROCESS_GROUP``, which leaves it out
-of the console's Ctrl-C (it still gets Ctrl-Break and the console's
-close); there is no warden there."""
+On Windows a child with no terminal gets ``CREATE_NEW_PROCESS_GROUP``,
+which leaves it out of the console's Ctrl-C (it still gets Ctrl-Break and
+the console's close), and its stdin is ``NUL``; it keeps the console
+itself (it could open ``CONIN$``). The same rule as on POSIX there would
+be ``DETACHED_PROCESS`` (no console: ``CONIN$`` fails to open), not taken
+because every console program such a child starts would then open a
+console window of its own, and none of it is tested on Windows. A child
+given the terminal shares the console and its Ctrl-C, as on POSIX. There
+is no warden there."""
 
 from __future__ import annotations
 
@@ -40,15 +66,14 @@ import time
 from typing import IO, Any, Iterator
 
 #: The arguments of `subprocess.Popen` (and `asyncio.create_subprocess_exec`)
-#: that start a child in a process group of its own, set in the child before
-#: its program runs: a signal sent to wfpy's group never finds it in wfpy's.
-#: From Python 3.11 a group alone (``process_group=0``); on 3.10 a session,
-#: which makes the group the same way without a ``preexec_fn`` (Python code
-#: run in a forked child of a process with threads), as the model host's
-#: start does. Neither reparents the child.
+#: that start a child with no terminal: a session of its own (and so a
+#: process group of its own), made in the child before its program runs,
+#: the same on every Python, without a ``preexec_fn`` (Python code run in a
+#: forked child of a process with threads), as the model host's start does.
+#: It does not reparent the child.
 GROUP: dict[str, Any]
 if os.name == "posix":
-    GROUP = {"process_group": 0} if sys.version_info >= (3, 11) else {"start_new_session": True}
+    GROUP = {"start_new_session": True}
 else:  # pragma: no cover - Windows is not tested
     GROUP = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
 
@@ -145,11 +170,26 @@ def release(pid: int) -> None:
 
 
 def popen(args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
-    """`subprocess.Popen` in a group of its own, held by the warden until
-    `release` (`ended`, `run`)."""
+    """`subprocess.Popen` of a child with no terminal (a session of its own,
+    stdin ``/dev/null`` unless given), held by the warden until `release`
+    (`ended`, `run`)."""
+    kwargs.setdefault("stdin", subprocess.DEVNULL)
     proc: subprocess.Popen[Any] = subprocess.Popen(args, **GROUP, **kwargs)
     hold(proc.pid)
     return proc
+
+
+def foreground_popen(args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+    """`subprocess.Popen` of a child given the terminal: in wfpy's process
+    group, with wfpy's stdin unless given. The terminal's Ctrl-C reaches it,
+    and what ends wfpy's group ends it: no warden holds it."""
+    return subprocess.Popen(args, **kwargs)
+
+
+def foreground_run(args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+    """`subprocess.run` of a child given the terminal (`foreground_popen`):
+    past its ``timeout`` the child is killed, as `subprocess.run` does."""
+    return subprocess.run(args, **kwargs)
 
 
 def ended(proc: subprocess.Popen[Any]) -> None:

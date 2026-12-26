@@ -2248,6 +2248,60 @@ def test_a_user_table_that_only_grants_names_no_server(
     assert stand_in.gets() == []
 
 
+
+_NO_SERVER_FLOW = """
+from wfpy import File, Port, agent, connect, workflow
+
+
+@agent(prompt="{in.Subject}", transport="http-media", model="served")
+class Served:
+    class Ports:
+        Subject = Port[str](direction="in")
+        Image = Port[File](direction="out", ext=".png")
+
+
+@workflow(inputs={"Subject": str}, outputs={"Image": File})
+def flow():
+    s = Served()
+    connect("Subject", s.Subject)
+    connect(s.Image, "Image")
+"""
+
+
+def test_a_run_of_a_server_table_that_only_grants_is_told_in_one_line(tmp_path: Path) -> None:
+    """An agent that names a server only a grant names (the user's
+    ``[models.served]`` with an endpoint and a key's variable, no
+    ``engine = "http"``) fails its firing with what `resolve_server`
+    refuses, a ``SettingRefused``: ``wfpy run`` says it as wfpy's message to
+    the person, ``Error: <it>`` and no traceback, as it says a refused
+    setting of the connectors file. Before, the firing's ``ValueError`` was
+    printed with wfpy's traceback."""
+    project = tmp_path / "project"
+    (project / ".wfpy").mkdir(parents=True)
+    (project / ".wfpy" / "connectors.toml").write_text("")
+    (project / "flow.py").write_text(_NO_SERVER_FLOW)
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.parent.mkdir(parents=True)
+    user.write_text('[models.served]\nendpoint = "http://127.0.0.1:9/v1"\napi_key_env = "K"\n')
+    env = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config")}
+    done = subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
+        + ["-i", "Subject=a fox", "--out-dir", "out"],
+        capture_output=True,
+        text=True,
+        cwd=project,
+        env=env,
+        timeout=120,
+    )
+    assert done.returncode == 1, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    (said,) = [line for line in done.stderr.splitlines() if line.startswith("Error: ")]
+    assert said.startswith("Error: s: model 'served' on transport='http-media': model 'served' ")
+    assert said.endswith(
+        "it counts only for a model of that name that a table of the project defines"
+    )
+
+
 # ── A certificate, a cancel between attempts ────────────────────────────
 
 

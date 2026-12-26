@@ -96,8 +96,10 @@ class FiringEvents:
         event["outcome"] = outcome
         event["fire"] = self.fire
         if error is not None:
-            text = str(error).strip() or type(error).__name__
-            event["error"] = text.splitlines()[0]
+            # The run's record says the same line (`_stop_runtime.Firing`).
+            from wfpy._stop_runtime import error_line
+
+            event["error"] = error_line(error)
         self._send(event)
 
 

@@ -62,10 +62,12 @@ and neither says which port gets what: a tuple or a list is handed out by positi
 order `produces` names the ports, and any other value is sent to **every** port. Return
 the dict.
 
-A dict with a key that is no port the action produces, a tuple or a list for several ports
-of another length than `produces` names, and a guard that returns something other than
-`True` or `False` are not refused either: the run prints one `[wfpy][task]` line the first
-time an action of a node does it (`d.split returned a tuple of 3 values for its 2 output
+A dict with a key that is no port the action produces and a tuple or a list for several
+ports of another length than `produces` names are not refused either. A guard is read by
+its truth, as Python's `if` reads it (`return self._queue` fires while the queue holds
+something); only a value true whatever it holds (a coroutine, a generator, a function not
+called, a plain object) is said. The run prints one `[wfpy][task]` line the first time an
+action of a node does one of these (`d.split returned a tuple of 3 values for its 2 output
 ports ('A', 'B'), handed out by position, so the value past them went nowhere. ...`).
 
 Use **frozen dataclasses as tokens**, not dicts. Non-resource ports pass values through
@@ -128,7 +130,9 @@ class Ports:
   folder is the one the command was typed in, not the run's. Write under
   `run_out_dir() / "work" / <a folder of the task's>` to have the file handed on by its own
   name (the work folder is elsewhere only with `--work-dir`). A `@tool`'s process finds the
-  same folder in its own environment variable `WF_RUN_OUT_DIR`. A task reads
+  same folder in its own environment variable `WF_RUN_OUT_DIR`. A `@tool` has no terminal
+  (`/dev/tty` fails, stdin is empty) unless it is given it with `inherit_stdio=True`: then
+  it shares wfpy's terminal, and the terminal's Ctrl-C reaches it too. A task reads
   `run_out_dir()`, not `os.environ["WF_RUN_OUT_DIR"]`: the process's variable, which `run()`
   still sets, names only the run started last when two runs are at once in one process.
 - An output port **broadcasts**: wiring it to three consumers gives each its own copy of

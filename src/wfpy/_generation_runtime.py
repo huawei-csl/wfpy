@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from wfpy.connectors import HUB_ID
+from wfpy.connectors import HUB_ID, SettingRefused
 
 if TYPE_CHECKING:
     from wfpy import connectors
@@ -1105,10 +1105,11 @@ class Resolved:
         return f'residency = "{self.residency}"{where}'
 
 
-class UnknownModel(ValueError):
+class UnknownModel(SettingRefused):
     """A model name of a ``local`` agent that is no table that defines a
     model, no folder and no hub id: ``LocalModels.refuse_unknown`` refuses
-    the run with it before anything fires."""
+    the run with it before anything fires (and a firing of a plan run
+    without ``run()`` fails with it): wfpy's message to the person."""
 
 
 def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
@@ -1121,7 +1122,7 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     tables = connectors.load_models(source)
     table = tables.get(name)
     if table is not None and table.engine == "http":
-        raise ValueError(
+        raise SettingRefused(
             f'model {name!r} is the [models.{name}] table of engine = "http" '
             f"({table.origin or 'default'}), a server's model: an agent asks for it with "
             "transport='http-media'"
@@ -1351,23 +1352,31 @@ class LocalModels:
         self.reloads: dict[str, list[int]] = {}
 
     @classmethod
-    def of_plan(cls, plan: Any) -> LocalModels:
+    def of_plan(cls, plan: Any, options: dict[str, Any] | None = None) -> LocalModels:
+        """The run's local models, resolved with the plan's options, or with
+        *options* where given (``run()`` refuses an unknown model before the
+        plan's options are set)."""
         found = cls()
         # A nested workflow's agents read the options of the run's plan
         # (``runner._nested_options`` copies them as it fires): the models
         # are resolved with those, not with the sub-plan's own, which are
         # set only when it runs.
-        found._walk(plan, set(), dict(getattr(plan, "options", {}) or {}))
+        held = options if options is not None else getattr(plan, "options", {})
+        found._walk(plan, set(), dict(held or {}))
         return found
 
-    def _walk(self, plan: Any, seen: set[int], options: dict[str, Any]) -> None:
+    def _walk(
+        self, plan: Any, seen: set[int], options: dict[str, Any], within: str = ""
+    ) -> None:
+        """Each local agent of *plan* and of its nested plans, said by its
+        instance path (``nested/paint``, as a stop's line says a firing)."""
         if id(plan) in seen:
             return
         seen.add(id(plan))
         for actor in getattr(plan, "actors", []):
             sub = getattr(actor, "sub_plan", None)
             if sub is not None:
-                self._walk(sub, seen, options)
+                self._walk(sub, seen, options, f"{within}{actor.name}/")
             spec = getattr(actor.meta, "agent_spec", None)
             if actor.kind != "agent" or spec is None:
                 continue
@@ -1381,10 +1390,10 @@ class LocalModels:
                 variant = resolved.model.variant or agent_options.get("variant")
                 load = load_request(resolved, medium, revision, variant, False)
             except UnknownModel as exc:
-                self.unknown.append(f"agent '{actor.name}' ({actor.meta.name}): {exc}")
+                self.unknown.append(f"agent '{within}{actor.name}' ({actor.meta.name}): {exc}")
                 continue
             except Exception as exc:  # noqa: BLE001 - said once; its firing fails with it
-                self.unread.append(f"agent '{actor.name}' ({spec.model}): {exc}")
+                self.unread.append(f"agent '{within}{actor.name}' ({spec.model}): {exc}")
                 continue
             self.by_host.setdefault(resolved.host, {})[load["key"]] = (load, resolved)
 
@@ -1748,7 +1757,9 @@ def invoke_generation(
             said.event(event)
             if event.get("event") == "waiting" and event.get("for") == "room":
                 print(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
-            if callable(publish) and event.get("event") in ("downloading", "downloaded"):
+            # A load's wait for room is said in the stream too: a firing that
+            # waits for another model's generation is not one that hangs.
+            if callable(publish) and event.get("event") in ("downloading", "downloaded", "waiting"):
                 fields = {k: v for k, v in event.items() if k not in ("id", "event")}
                 publish({"type": f"agent.generation.{event['event']}", **fields})
 

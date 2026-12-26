@@ -477,19 +477,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         if candidate.is_file():
             agent_tool_registry = str(candidate)
 
-    from wfpy.connectors import Refusal
-
     try:
         # The process is this run: a stop at once ends what it started.
         with the_process_is_the_run():
             outputs = _run_from_cli(run, target, inputs, agent_tool_registry, args)
-    except Refusal as exc:
-        # Before anything ran: one line, as wfpy models says a fault of the
-        # connectors files, and the traceback with --verbose.
-        if args.verbose:
-            traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
     except RunStopped as exc:
         if exc.finished and exc.outputs is not None:
             _print_outputs(exc.outputs)

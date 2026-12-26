@@ -228,28 +228,12 @@ def test_the_file_systems_root_is_no_project_by_its_wfpy() -> None:
     assert not connectors.holds_a_workspace(Path(os.path.abspath(os.sep)))
 
 
-@pytest.mark.parametrize("marked", [False, True], ids=["only .wfpy", "with a pyproject.toml"])
-def test_a_project_in_the_home_folder_is_said_unread_once(tmp_path: Path, marked: bool) -> None:
-    """A project kept in the home folder itself, with only its `.wfpy`:
-    its `.wfpy/connectors.toml` is not read (a `.wfpy` there marks no
-    project), and `wfpy run` says so in one line, once, with the remedy; a
-    `pyproject.toml` beside it makes the home folder the project, and the
-    file is read."""
-    home = tmp_path / "home"
-    (home / ".wfpy").mkdir(parents=True)
-    (home / ".wfpy" / "connectors.toml").write_text('[models.vega]\nengine = "fake"\n')
-    (home / "flow.py").write_text(_FLOW)
-    if marked:
-        (home / "pyproject.toml").write_text("[project]\nname = 'p'\n")
-    for folder in home.parents:
-        if (folder / "pyproject.toml").is_file() or (folder / ".git").exists():
-            pytest.skip(f"{folder} holds a pyproject.toml or a .git")
-    done = subprocess.run(
-        [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
-        + ["-i", "Subject=a fox", "--out-dir", str(tmp_path / "out"), "--run-id", "r"],
+def _wfpy(argv: list[str], cwd: Path, home: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", "from wfpy.cli import main; main()", *argv],
         capture_output=True,
         text=True,
-        cwd=home,
+        cwd=cwd,
         env={
             **os.environ,
             "HOME": str(home),
@@ -258,17 +242,60 @@ def test_a_project_in_the_home_folder_is_said_unread_once(tmp_path: Path, marked
         },
         timeout=120,
     )
+
+
+def test_a_project_in_the_home_folder_is_said_unread_once_and_the_advice_works(
+    tmp_path: Path,
+) -> None:
+    """A project kept in the home folder itself, with only its `.wfpy`:
+    its `.wfpy/connectors.toml` is not read (a `.wfpy` there marks no
+    project), and `wfpy run` says so in one line, once, with the remedy: a
+    folder of its own below the home folder. Followed, the project's file
+    is read and the person's own `download = true` still counts; the home
+    folder made a project instead (a `pyproject.toml` in it, as the line
+    said before) puts their settings inside the project, which refuses it."""
+    home = tmp_path / "home"
+    (home / ".wfpy").mkdir(parents=True)
+    (home / ".wfpy" / "connectors.toml").write_text('[models.fakey]\nengine = "fake"\n')
+    (home / ".config" / "wfpy").mkdir(parents=True)
+    users = home / ".config" / "wfpy" / "connectors.toml"
+    users.write_text('[models.vega]\nmodel = "org/vega"\ndownload = true\n')
+    (home / "flow.py").write_text(_FLOW.replace("vega", "fakey"))
+    for folder in home.parents:
+        if (folder / "pyproject.toml").is_file() or (folder / ".git").exists():
+            pytest.skip(f"{folder} holds a pyproject.toml or a .git")
+    argv = ["run", "flow.py", "-i", "Subject=a fox", "--out-dir", str(tmp_path / "out")]
+    done = _wfpy([*argv, "--run-id", "r"], home, home)
     said = [line for line in done.stderr.splitlines() if "is not read" in line]
-    if marked:
-        assert said == [], done.stderr
-        assert done.returncode == 0, done.stdout + done.stderr
-        assert "model=vega, engine=fake" in done.stdout, done.stdout
-        return
     assert said == [
         f"wfpy: {home / '.wfpy' / 'connectors.toml'} is not read: a .wfpy in the home "
         "folder, above it, or holding the configuration folder marks no project (it is the "
-        f"wfpy IDE's file of a folder it opened). To make {home} a project, put a "
-        "pyproject.toml or a .git in it beside the .wfpy; this machine's settings go in "
-        f"{home / '.config' / 'wfpy' / 'connectors.toml'}"
+        f"wfpy IDE's file of a folder it opened), and {home} is not to be made one: this "
+        f"machine's settings ({users}) would then be inside the project, where their "
+        "download = true counts for nothing. Keep the project in a folder of its own below "
+        "the home folder: its workflows, its .wfpy, and a pyproject.toml or a .git beside "
+        "the .wfpy"
     ], done.stderr
     assert done.returncode != 0
+
+    # The advice followed: the project's file is read, the person's grant kept.
+    project = home / "fox"
+    project.mkdir()
+    (home / "flow.py").rename(project / "flow.py")
+    (home / ".wfpy").rename(project / ".wfpy")
+    (project / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    done = _wfpy([*argv, "--run-id", "followed"], project, home)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "is not read" not in done.stderr
+    assert "model=fakey, engine=fake" in done.stdout, done.stdout
+    listed = _wfpy(["models", "list"], project, home)
+    assert listed.returncode == 0, listed.stderr
+    (vega,) = [line.split() for line in listed.stdout.splitlines() if line.startswith("vega ")]
+    assert vega[:4] == ["vega", "diffusers", "default", "yes"]
+
+    # What the line no longer advises: the home folder made the project.
+    (project / ".wfpy").rename(home / ".wfpy")
+    (project / "pyproject.toml").rename(home / "pyproject.toml")
+    listed = _wfpy(["models", "list"], home, home)
+    assert listed.returncode != 0
+    assert "the user's connectors file is inside the project" in listed.stderr

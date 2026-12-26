@@ -693,16 +693,27 @@ and Claude Code a turn as well.
     no table that defines one, no folder and no hub id (a name written
     wrong, or one that only a grant names), in any workflow it holds,
     nested ones and agents no token reaches included: `wfpy run` prints
-    one line naming the agent, the name and the connectors files read
-    (`connectors.Refusal`). Before, the agent's firing failed, after other
-    agents had fired, with a traceback.
+    one line for each such agent, named by its instance path
+    (`nested/paint`), with the name and the connectors files read
+    (`connectors.Refusal`, a `SettingRefused`, said by the one rule of
+    `told_to_the_person`), and makes nothing: no run folder, no record, no
+    line in `run-log.jsonl`, the same for a library caller. Before, the
+    agent's firing failed, after other agents had fired, with a traceback.
   - What says a table that only grants says what was asked: `wfpy models
     pull --lora` names itself, not `options['loras']`; a table of
     `download = false` alone "turns download off" (its JSON row has `off`),
     it grants nothing; a run of `transport="http-media"` that names a
     user's table of `endpoint` and `api_key_env` alone is told that the
-    table only grants, beside how to name a server. A `[loras."org/style"]`
+    table only grants, beside how to name a server, in one line: what
+    `resolve_server` refuses (no server, an endpoint, an api, a key) is a
+    `SettingRefused`, which the firing's error keeps, so `wfpy run` prints
+    it as `Error: <it>` and no traceback. A `[loras."org/style"]`
     of `download = true` alone stays the LoRA its hub id names.
+  - A load that waits for room is said in the run's event stream
+    (`agent.generation.waiting`), as a generation's wait already was: an
+    observer saw a firing that started and then nothing while it waited.
+    The fake engine's `exit_at_step` (its model's own process exits, the
+    host lives on) is a key of its table, as `crash_at_step` is.
   - A load's `loadMs`, and its line's time, leave out the download of its
     files, which the download's own line says: a firing on the Mac that
     downloaded for 7.0 s said "loaded tiny in 8.5 s".
@@ -1029,18 +1040,23 @@ and Claude Code a turn as well.
   at its own pipe, to see a Ctrl-C before its handler runs, and read every
   byte there. The byte of every signal but SIGINT now goes on to the
   program's descriptor as it arrives, written as CPython writes it, and the
-  descriptor is put back at every way a run ends. A process forked during a
+  descriptor is put back at every way a run ends. Its `warn_on_full_buffer`
+  is put back as the default (True): Python has no call that reads it, so a
+  program that set False (trio does) is told of a full buffer after a run. A process forked during a
   run (a firing's helper, `multiprocessing`'s fork start) had the run's
   pipe too, so a SIGINT sent to the helper alone stopped the whole run: the
   child of a fork now has the descriptor the process had before the run.
 - A node made on a thread a workflow body starts (`ThreadPoolExecutor.map`)
   belongs to no graph, since the graph being built is a context variable,
   and was left out of the run in silence. It is refused at `connect()`, in
-  words that name the thread and the cure (`ctx =
-  contextvars.copy_context()` in the body, then `executor.submit(ctx.run,
-  Node, ...)`; `asyncio.to_thread` copies the context), and one made there
-  and never connected, which wfpy 1.4 put in its graph, is warned of when
-  the body returns.
+  words that name the thread and the cure (a copy of the body's context
+  for each call, `executor.submit(contextvars.copy_context().run, Node,
+  ...)`, since one context cannot be entered by two threads at once;
+  `asyncio.to_thread` copies it). A node the body holds as it returns (a
+  local, or an item of a list, tuple, set or dict a local holds) that
+  belongs to no graph, which wfpy 1.4 had in its graph where it ran, is
+  warned of at the line that made it, whatever thread made it; one held by
+  nothing the body holds is not seen.
 - A question an agent asked could hide text from the person in characters
   that show nothing beyond the format characters: variation selectors
   (a run of them after an emoji or a letter is a known hiding place), the
@@ -1066,6 +1082,38 @@ and Claude Code a turn as well.
   came after the run's `stopped` line: stdout is a block when it is not a
   terminal, and the stop's lines, the question's prompt among them, are
   now written after what stdout holds.
+- A firing that raised stayed in the live file's `active`
+  (`run.wf-viewer.live.json`) until the run ended, so a reader saw a
+  failed node running while the other firings, or a stop, went on. A
+  firing leaves `active` when it ends, however it ends.
+- The record of a stopped run named its node by a guess, the last firing
+  seen active: with a `cause` (a firing that failed while the first stop
+  waited) maybe not the cause's own, and with several firings in flight
+  one of them. The `error` of a stopped run now names the cause's node as
+  its `entityInstanceName` and `entityInstancePath` (none when there is no
+  cause), and adds `firingsInFlight` (the firings in flight when the stop
+  was asked, as its line names them) and, beside `stoppedAtOnce`,
+  `firingsLeftRunning`. `message`, `cause` and `stoppedAtOnce` are as they
+  were.
+- The record did not say how each firing ended: after a stop at once, a
+  firing of a nested workflow that had failed its output's validation
+  while the run waited beside two others was in no file but
+  `validation-events.jsonl`, and an IDE reloaded from the record drew
+  nothing. The `error` of a failed or stopped run now has
+  `firingsFailedOrStopped`: each firing, of any node kind and any nested
+  workflow, that failed or was stopped, in the order they ended, then the
+  ones a stop at once left running; each `{instance, entityInstanceName,
+  entityInstancePath, fire, outcome, error}` as the firing's event says it
+  (`instance` the path from the root joined by `/`, `fire` the event's,
+  `outcome` `failed` or `stopped`, `error` the first line of a failed
+  one's). The entries of `firingsInFlight` and `firingsLeftRunning` have
+  the same shape (`outcome` `ended` for a firing a first stop waited for
+  and that ended well), made of the same objects, so the three lists and
+  the `cause` agree by construction.
+- `run.wf-stream.live.json`, the port and token of the run's event stream
+  that the IDE reads once, is written beside and renamed, as the other live
+  files are: written in place, a reader that saw it as soon as it existed
+  could read it empty.
 - A failed agent firing was not said in the run's events. The events a
   viewer reads (the wfpy IDE's strip of running agents) had an agent's end
   from its ACP turn only: a firing whose turn ended well and that failed
@@ -1089,14 +1137,20 @@ and Claude Code a turn as well.
   waits for (those, a function tool's, `calpy run`, a validator, the MCP
   bridge of the validators, an agent's tool script and tool server, a
   prompt hook, an LSP server, `git rev-parse`, `opencode run --help`) now
-  starts in a process group of its own (`process_group=0`; on Python 3.10 a
-  session, as the model host's start), stays wfpy's child, and is ended by
-  the second Ctrl-C with the run's other descendants. Since a kill of
+  has no terminal: it starts in a session of its own, on every Python, with
+  stdin `/dev/null`, so that opening `/dev/tty` fails at once with the
+  system's own error and never stops it, stays wfpy's child, and is ended
+  by the second Ctrl-C with the run's other descendants. A tool given the
+  terminal by `inherit_stdio=True` shares it as on 1.4: wfpy's process
+  group and stdin, a foreground program beside wfpy (`stty`, a pager, a
+  password prompt work), which the terminal's Ctrl-C reaches too; its
+  firing ends as the tool does. Since a kill of
   wfpy's group (an IDE's last press) or a terminal's close no longer
   reaches it, a warden process (`wfpy/_child_group.py`, stdlib only, alive
   while wfpy holds such a child) ends the groups it holds when wfpy is
-  gone: SIGTERM, then SIGKILL 2 s later. A tool's stdin is no longer wfpy's
-  own: a tool in a background group that read the terminal would stop.
+  gone: SIGTERM, then SIGKILL 2 s later. On Windows such a child is in a
+  process group of its own, out of the console's Ctrl-C, with stdin `NUL`,
+  and keeps the console; nothing of it is tested there.
 - An inferred action without a return annotation dropped its value with
   no word, and so did other shapes of a returned value.
   A task whose only action is the one wfpy infers from a method named
@@ -1112,7 +1166,10 @@ and Claude Code a turn as well.
   `[wfpy][task]` line says a value returned by an action that produces
   nothing, a dict's keys that name no port the action produces, a tuple or
   a list of another length than its ports, and a guard's return that is
-  neither `True` nor `False`.
+  true whatever it holds (a coroutine, a generator, a function not called,
+  a plain object: its type says no truth of its own), which fires the
+  action every time; a guard is read by its truth, as Python's `if` reads
+  it, so any other value (a list, a number, None) is not said.
 - A Ctrl-C to the process group could start a firing after it: the signal
   ended the firing's own child at once, and on a loaded machine the
   scheduler started the next firing before the main thread ran SIGINT's
@@ -1196,7 +1253,11 @@ and Claude Code a turn as well.
   kind `file` or `folder`) is its path made absolute; one that names
   nothing is given too, a file the run is to make, and one line before the
   run says nothing is there (`wfpy: input 'X' names /abs/path, where there
-  is no file; the run is given that path`).
+  is no file; the run is given that path`). A leading `~` or `~user` of a
+  `File`, folder or `Path` input is read as a shell reads it, since a shell
+  can leave it (zsh's `-i Picture=~/x.png` had become `<cwd>/~/x.png`); an
+  input of no declared type reads it so when the path it names exists, and
+  a `str` input is untouched.
 - The line that resumes a stopped run names the run's folder: it gives
   `--out-dir` the stopped run's, so that the resumed run's folder goes
   beside it, and keeps the other options the run was given (its inputs and

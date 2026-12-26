@@ -392,20 +392,30 @@ def _carries_dicts(actor: Any, port: str) -> bool:
     return declared is not None and _holds_dicts(declared.port_type)
 
 
+def _true_by_its_type(value: Any) -> bool:
+    """Whether ``value`` is true whatever it holds: its type says no truth
+    of its own (no ``__bool__``, no ``__len__``), as a coroutine, a
+    generator, a function or a method not called, a plain object."""
+    kind = type(value)
+    return not hasattr(kind, "__bool__") and not hasattr(kind, "__len__")
+
+
 def say_of_a_guard(actor: Any, adef: Any, verdict: Any, plan: Any) -> None:
-    """Say a guard's return that is not ``True`` or ``False``: wfpy reads it
-    as Python reads a condition, so ``None`` (a guard with no ``return``)
-    never lets the action fire, and the text ``"no"`` always does."""
-    if type(verdict).__name__ in ("bool", "bool_"):
+    """A guard is read by its truth, as Python's ``if`` reads it: a value
+    whose type says its own truth (a bool, None, a number, a text, a
+    container, anything with ``__bool__`` or ``__len__``: ``return
+    self._queue``) is not said. Said is only a value that is true whatever
+    it holds, which lets the action fire every time: a guard made a
+    coroutine (never awaited), a generator (never run), a function returned
+    instead of called, a plain object."""
+    if not _true_by_its_type(verdict):
         return
-    shown = "None" if verdict is None else f"a {type(verdict).__name__}"
-    held = bool(verdict)
     _say_once(
         actor,
         plan,
         adef.name,
         "guard",
-        f"has a guard that returned {shown}, not True or False: wfpy read it as Python "
-        f"reads a condition, as {'true' if held else 'false'}, so the action "
-        f"{'fired' if held else 'did not fire'}.",
+        f"has a guard that returned a {type(verdict).__name__}, which is true whatever it "
+        "holds, so the action fires every time: a guard is read by its truth, and is not "
+        "awaited, iterated or called. Return a value whose truth says whether it fires.",
     )

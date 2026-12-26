@@ -938,6 +938,12 @@ def tool(
         @tool(cmd="python", args=["scripts/run.py", "--no-cleanup", "{so_path}"])
         def run_validation(so_path: str, num_tests: int = 5) -> subprocess.CompletedProcess:
             ...
+
+    ``inherit_stdio=True`` gives the tool the terminal: it runs in wfpy's
+    process group with wfpy's stdin, as a foreground program beside wfpy,
+    and the terminal's Ctrl-C reaches it too; every other tool has no
+    terminal (a session of its own, stdin ``/dev/null``), so that opening
+    ``/dev/tty`` fails at once.
     """
     _args = args or []
     _cwd = cwd
@@ -981,12 +987,13 @@ def tool(
             if _env:
                 run_env.update(_env)
 
-            # A group of its own, as every child a firing waits for.
-            result = _child_group.run(
+            # Given the terminal by `inherit_stdio`: wfpy's group and stdin,
+            # the terminal's Ctrl-C its too. Otherwise no terminal at all.
+            start = _child_group.foreground_run if inherit_stdio else _child_group.run
+            result = start(
                 [resolved_cmd, *resolved_args],
                 cwd=_cwd,
                 env=run_env,
-                stdin=_subprocess.DEVNULL,
                 capture_output=not inherit_stdio,
                 text=True,
                 shell=shell,

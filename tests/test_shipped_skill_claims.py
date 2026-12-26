@@ -983,6 +983,42 @@ class TestTheOtherDecorators:
         with pytest.raises(RuntimeError, match="exited with code 3"):
             run(wf, {"In": "x"}, out_dir=tmp_path)
 
+    @pytest.mark.skipif(os.name != "posix", reason="a terminal of POSIX's")
+    def test_a_tool_has_no_terminal_unless_given_it(self, tmp_path):
+        # `wfpy-actor-authoring`: no terminal (`/dev/tty` fails, stdin empty)
+        # unless `inherit_stdio=True`; `tests/test_tools_and_the_terminal.py`
+        # holds the terminal's side in a pseudo-terminal.
+        look = "cat; if (exec < /dev/tty) 2>/dev/null; then echo tty; else echo none; fi"
+
+        @tool(cmd="sh", args=["-c", look], timeout=30)
+        def plain() -> None: ...
+
+        @task
+        class Look:
+            class Ports:
+                Out = Port[str](direction="out")
+
+            _done: bool = False
+
+            @action(consumes={}, produces={"Out": 1})
+            def go(self) -> str | None:
+                if self._done:
+                    return None
+                self._done = True
+                done = plain()
+                return f"{done.stdout.strip()}|{done.returncode}"
+
+        @workflow(outputs={"Out": str})
+        def wf() -> None:
+            connect(Look().Out, "Out")
+
+        assert run(wf, {}, out_dir=tmp_path) == {"Out": ["none|0"]}
+        import wfpy
+
+        skill = Path(wfpy.__file__).parent / "skills" / "wfpy-actor-authoring" / "SKILL.md"
+        text = " ".join(skill.read_text(encoding="utf-8").split())
+        assert "A `@tool` has no terminal (`/dev/tty` fails, stdin is empty) unless" in text
+
     @pytest.mark.parametrize("coerce", [False, True])
     def test_a_source_emits_a_file_object(self, tmp_path, coerce):
         kernel = tmp_path / "kernel.txt"
@@ -1267,26 +1303,54 @@ class TestWiring:
 
     def test_a_node_made_on_a_helper_thread_needs_the_body_s_context(self, tmp_path):
         import contextvars
+        import time
         from concurrent.futures import ThreadPoolExecutor
+
+        @task
+        class SlowUpper:
+            # Made slowly: three threads are inside the making at once.
+            tag: str
+
+            class Ports:
+                In = Port[str](direction="in")
+                Out = Port[str](direction="out")
+
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+                time.sleep(0.3)
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, In: str) -> str:
+                return In.upper()
 
         def flow(copied: bool):
             @workflow(inputs={"A": str}, outputs={"Out": str})
             def wf() -> None:
-                with ThreadPoolExecutor(1) as pool:
+                with ThreadPoolExecutor(3) as pool:
                     if copied:
-                        ctx = contextvars.copy_context()
-                        a = pool.submit(ctx.run, Upper, tag="a").result()
+                        made = [
+                            pool.submit(contextvars.copy_context().run, SlowUpper, tag=t)
+                            for t in "abc"
+                        ]
                     else:
-                        a = pool.submit(Upper, tag="a").result()
+                        made = [pool.submit(SlowUpper, tag=t) for t in "abc"]
+                    a, b, c = [each.result() for each in made]
                 connect("A", a.In)
-                connect(a.Out, "Out")
+                connect(a.Out, b.In)
+                connect(b.Out, c.In)
+                connect(c.Out, "Out")
 
             return wf
 
         with pytest.raises(TypeError, match="on a thread the body started"):
             run(flow(False), {"A": "x"}, out_dir=tmp_path, run_id="plain")
         out = run(flow(True), {"A": "x"}, out_dir=tmp_path, run_id="copied")
-        assert len(out["Out"]) == 1
+        assert out == {"Out": ["X"]}
+        import wfpy
+
+        skill = Path(wfpy.__file__).parent / "skills" / "wfpy-graph-composition" / "SKILL.md"
+        text = " ".join(skill.read_text(encoding="utf-8").split())
+        assert "`pool.submit(contextvars.copy_context().run, Node, ...)`" in text
 
     def test_a_sub_workflow_s_outputs_stream_out_before_it_is_done(self, tmp_path):
         import threading

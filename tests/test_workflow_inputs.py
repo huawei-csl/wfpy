@@ -373,3 +373,48 @@ def test_a_json_string_is_no_other_type_s(declared: Any, text: str) -> None:
 
     with pytest.raises(ValueError, match="is not"):
         _input_from_text("X", text, _flow(declared)._wfpy_workflow)
+
+
+@pytest.mark.parametrize(
+    ("declared", "read"),
+    [
+        (File, "home"),
+        (File(ext=".png"), "home"),
+        (Resource(kind="folder"), "home"),
+        (Path, "home"),
+        (Optional[File], "home"),
+        (str, "typed"),
+        (Resource(kind=""), "typed"),
+        (Any, "home"),
+        (object, "home"),
+    ],
+)
+def test_a_leading_tilde_is_the_home_folder_for_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declared: Any, read: str
+) -> None:
+    """A shell can leave ``~`` as typed (zsh's ``-i X=~/x.png``): an input
+    declared as a path reads it as a shell would; a ``str`` is untouched;
+    an input of no declared type reads it so when the path exists."""
+    from wfpy.cli import _input_from_text
+
+    home = tmp_path / "home"
+    (home / "pics").mkdir(parents=True)
+    (home / "pics" / "x.png").write_bytes(b"png")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    got = _input_from_text("X", "~/pics/x.png", _flow(declared)._wfpy_workflow)
+    assert got == (str(home / "pics" / "x.png") if read == "home" else "~/pics/x.png")
+
+
+def test_a_tilde_path_with_nothing_there_is_the_home_folder_s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from wfpy.cli import _input_from_text
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    got = _input_from_text("X", "~/later.png", _flow(File)._wfpy_workflow)
+    assert got == str(tmp_path / "home" / "later.png")
+    # An undeclared input names nothing there: the text, as typed.
+    assert _input_from_text("X", "~/later.png", _flow(Any)._wfpy_workflow) == "~/later.png"
+    assert "where there is no file" in capsys.readouterr().err

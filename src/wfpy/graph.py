@@ -723,14 +723,12 @@ class WorkflowGraph:
 
         self._prev_graph = _ctx._current_graph
         _ctx._current_graph = self
-        _building(self)
         return self
 
     def __exit__(self, *exc: Any) -> None:
         import wfpy._graph_context as _ctx
 
         _ctx._current_graph = self._prev_graph
-        _BUILDS.pop(id(self), None)
 
     # ── Introspection ────────────────────────────────────────────────────
 
@@ -813,45 +811,17 @@ def _owner_of(instance: Any) -> _GraphOwner | None:
     return owner if isinstance(owner, _GraphOwner) else None
 
 
-#: The graphs being built (their ``with``), by id: the thread that builds
-#: each, and the threads alive when it began. A node made while one is
-#: built, on a thread with no graph (`note_made_without_a_graph`), on a
-#: thread that was not alive when the build began (a pool the body started),
-#: was in the graph before 1.5.0, which held one graph for the process.
-_BUILDS: dict[int, tuple[int, frozenset[int]]] = {}
-#: Such nodes: the builds they were made during, what they are, where.
-_MADE_BESIDE: list[tuple[frozenset[int], Any, str, tuple[str, int] | None, str]] = []
-
-
-def _building(graph: WorkflowGraph) -> None:
-    import threading
-
-    _BUILDS[id(graph)] = (
-        threading.get_ident(),
-        frozenset(t.ident for t in threading.enumerate() if t.ident is not None),
-    )
-
-
 def note_made_without_a_graph(instance: Any) -> None:
-    """A node made with no graph to belong to (`core`'s ``__init__``): kept
-    when a graph is being built and the node's thread began after it."""
-    if not _BUILDS:
-        return
+    """A node made with no graph to belong to (`core`'s ``__init__``): where
+    it was made (the line of the person's code: not wfpy's, not the standard
+    library's, as a pool's worker that calls the class) and on which thread,
+    kept on the node itself (``_wfpy_made_at``), for the word of
+    `warn_held_without_a_graph` if a workflow body holds it. Nothing is kept
+    anywhere else: the note lives and dies with the node."""
     import sys
+    import sysconfig
     import threading
 
-    here = threading.get_ident()
-    builds = frozenset(
-        gid
-        for gid, (builder, alive) in list(_BUILDS.items())
-        if here != builder and here not in alive
-    )
-    if not builds:
-        return
-    import sysconfig
-
-    # The line of the person's code that made it: not wfpy's, not the
-    # standard library's (a pool's worker calls the class itself).
     stdlib = sysconfig.get_paths().get("stdlib") or "\0"
     frame: Any = sys._getframe(1)
     while frame is not None and (
@@ -860,52 +830,69 @@ def note_made_without_a_graph(instance: Any) -> None:
     ):
         frame = frame.f_back
     where = (frame.f_code.co_filename, frame.f_lineno) if frame is not None else None
-    thread = threading.current_thread().name
-    _MADE_BESIDE.append((builds, weakref.ref(instance), type(instance).__name__, where, thread))
+    try:
+        instance.__dict__["_wfpy_made_at"] = (where, threading.current_thread().name)
+    except (AttributeError, TypeError):
+        pass
 
 
-def warn_made_beside(graph: WorkflowGraph, body: Any = None) -> None:
-    """What `note_made_without_a_graph` kept of ``graph``'s build: a
-    warning, at the line that made it (or at the body's ``def`` when no
-    line of the person's made it, as a pool's ``submit(Node, ...)``), for
-    each node (of no graph since) made on a thread the build did not have
-    when it began. Their records are dropped."""
+#: What a body holds that is looked into for a node: the containers whose
+#: items it holds directly (a dict's keys and values).
+_HOLDERS = (list, tuple, set, frozenset, dict)
+
+
+def held_without_a_graph(held: dict[str, Any]) -> list[tuple[str, Any]]:
+    """The nodes a workflow body holds as it returns (``held``, its locals:
+    a local, or an item of a list, tuple, set or dict a local holds) that
+    belong to no graph: each with the name it is held by, once."""
+    found: list[tuple[str, Any]] = []
+    seen: set[int] = set()
+    for name, value in held.items():
+        items: list[Any] = [value]
+        if isinstance(value, dict):
+            items += [*value.keys(), *value.values()]
+        elif isinstance(value, _HOLDERS):
+            items += list(value)
+        for item in items:
+            if id(item) in seen or node_definition(item) is None:
+                continue
+            seen.add(id(item))
+            if _owner_of(item) is None:
+                found.append((name, item))
+    return found
+
+
+def warn_held_without_a_graph(graph: WorkflowGraph, held: dict[str, Any], body: Any) -> None:
+    """A `UserWarning` for each node ``graph``'s body holds as it returns
+    that belongs to no graph (`held_without_a_graph`): it is not in the
+    graph and does not run, whatever thread made it and whenever that
+    thread started (wfpy 1.4 had a node made on a helper thread in its one
+    graph of the process, where it ran). Said at the line that made it
+    (`note_made_without_a_graph`), or at the body's ``def``."""
     import warnings
 
     code = getattr(inspect.unwrap(body), "__code__", None) if body is not None else None
-    for where, text in made_beside(graph):
+    here = graph.name or "this workflow"
+    for name, node in held_without_a_graph(held):
+        kind = type(node).__name__
+        where, thread = getattr(node, "_wfpy_made_at", (None, None))
+        made = f" on the thread {thread!r}" if thread else ""
+        text = (
+            f"the {kind} node {name!r} that {here}'s body holds belongs to no graph: it was "
+            f"made{made} outside the body's context (at import, in a function called outside a "
+            f"body, or on a thread the body started), so it is not in {here}'s graph and does "
+            "not run. A node belongs to the graph of the workflow body that makes it: make it "
+            "in the body, on the body's own thread, or give each call on a helper thread a "
+            f"copy of the body's context: executor.submit(contextvars.copy_context().run, "
+            f"{kind}, ...), the copy made for each call (one context cannot be entered by two "
+            "threads at once); asyncio.to_thread copies it."
+        )
         if where is None and code is not None:
             where = (code.co_filename, code.co_firstlineno)
         if where is None:
-            warnings.warn(text, UserWarning, stacklevel=2)
+            warnings.warn(text, UserWarning, stacklevel=3)
         else:
             warnings.warn_explicit(text, UserWarning, where[0], where[1])
-
-
-def made_beside(graph: WorkflowGraph) -> list[tuple[tuple[str, int] | None, str]]:
-    """The warnings of `warn_made_beside`, with their places."""
-    said: list[tuple[tuple[str, int] | None, str]] = []
-    kept: list[tuple[frozenset[int], Any, str, tuple[str, int] | None, str]] = []
-    for entry in _MADE_BESIDE:
-        builds, ref, kind, where, thread = entry
-        if id(graph) not in builds:
-            kept.append(entry)
-            continue
-        instance = ref()
-        if instance is not None and _owner_of(instance) is not None:
-            continue
-        here = graph.name or "this workflow"
-        text = (
-            f"a {kind} node made on the thread {thread!r}, which began while {here}'s body "
-            f"was built, belongs to no graph: it is not in {here}'s graph and does not run. "
-            "A node belongs to the graph of the workflow body that makes it, on the body's "
-            "own thread: make it there, or start the helper with the body's context (ctx = "
-            f"contextvars.copy_context() in the body, then executor.submit(ctx.run, {kind}, "
-            "...); asyncio.to_thread copies it)."
-        )
-        said.append((where, text))
-    _MADE_BESIDE[:] = kept
-    return said
 
 
 def _written_at(frame: Any | None) -> str:
@@ -935,9 +922,10 @@ def _foreign_node_message(
             f"workflow's body (at import, in a function called outside one, or on a thread "
             f"the body started, which has not its context), so it belongs to no graph. A "
             f"node belongs to the graph of the workflow body that makes it: make it in the "
-            f"body of {here}. A node made on a helper thread needs the body's context: ctx "
-            f"= contextvars.copy_context() in the body, then executor.submit(ctx.run, "
-            f"{kind}, ...); asyncio.to_thread copies it."
+            f"body of {here}. A node made on a helper thread needs a copy of the body's context "
+            f"for each call: executor.submit(contextvars.copy_context().run, {kind}, ...) "
+            f"(one context cannot be entered by two threads at once); asyncio.to_thread "
+            f"copies it."
         )
     built = "" if owner.graph() is not None else ", built before"
     return (

@@ -46,6 +46,7 @@ pidfd).
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import os
 import select
 import signal
@@ -104,6 +105,51 @@ def _sigint_pending() -> bool:
         return False
 
 
+#: How a firing ended (the events' ``outcome``, `_agent_firing_events`).
+ENDED, FAILED, STOPPED = "ended", "failed", "stopped"
+
+
+def error_line(error: BaseException) -> str:
+    """The first line of what *error* says, or its type's name: what a
+    firing's event and the run's record give of a firing's error."""
+    text = str(error).strip() or type(error).__name__
+    return text.splitlines()[0]
+
+
+@dataclasses.dataclass(eq=False)
+class Firing:
+    """One firing of a run, as the run's record says it: its instance path
+    from the run's root (a nested one's included), its fire number (the
+    events' ``fire``), and how it ended, None while it runs. The record's
+    ``firingsInFlight``, ``firingsLeftRunning`` and
+    ``firingsFailedOrStopped`` are made of these same objects, so they agree
+    by construction."""
+
+    path: tuple[str, ...]
+    fire: int
+    actor: Any
+    outcome: str | None = None
+    error: str | None = None
+
+    @property
+    def instance(self) -> str:
+        return "/".join(self.path)
+
+    def said(self) -> dict[str, Any]:
+        """The record's entry: a firing that still runs when the record is
+        written (a stop at once) is ``stopped``."""
+        entry: dict[str, Any] = {
+            "instance": self.instance,
+            "entityInstanceName": self.path[-1] if self.path else "",
+            "entityInstancePath": list(self.path),
+            "fire": self.fire,
+            "outcome": self.outcome or STOPPED,
+        }
+        if self.error is not None:
+            entry["error"] = self.error
+        return entry
+
+
 class StopRequest:
     """The Ctrl-C's a run has had. ``level`` is their count: one stops the
     run when its firings in flight end, two stop it at once.
@@ -117,7 +163,14 @@ class StopRequest:
         self._requests: list[int] = []
         #: The firings running now, by a token of each: what the first stop
         #: waits for and names.
-        self.firings: dict[object, tuple[str, Any]] = {}
+        self.firings: dict[object, Firing] = {}
+        #: The firings that ended failed or stopped, in the order they
+        #: ended: the run's record says them (``firingsFailedOrStopped``).
+        self.not_well: list[Firing] = []
+        #: The firings in flight when the first stop was seen (the
+        #: watcher's look, which its line names): the run's record says
+        #: them (``firingsInFlight``). None before a stop.
+        self.in_flight: list[Firing] | None = None
         #: The read end of the pipe that ``signal.set_wakeup_fd`` writes a
         #: SIGINT's number to the moment it reaches the process, before the
         #: main thread runs its handler (`arrived`); None without one.
@@ -176,13 +229,34 @@ class StopRequest:
     def request(self) -> None:
         self._requests.append(1)
 
-    def firing_started(self, path: list[str], actor: Any) -> object:
+    def firing_started(self, path: list[str], actor: Any, fire: int) -> object:
         token = object()
-        self.firings[token] = ("/".join(path), actor)
+        self.firings[token] = Firing(tuple(path), fire, actor)
         return token
 
-    def firing_ended(self, token: object) -> None:
+    def firing_ended(
+        self, token: object, outcome: str = ENDED, error: BaseException | None = None
+    ) -> None:
+        """A firing's end. A failed or stopped one is put in `not_well`
+        before it leaves `firings`, so that a reader that copies `firings`
+        and then `not_well` (`not_ended_well`) never misses it."""
+        firing = self.firings.get(token)
+        if firing is not None:
+            firing.error = error_line(error) if error is not None else None
+            firing.outcome = outcome
+            if outcome != ENDED:
+                self.not_well.append(firing)
         self.firings.pop(token, None)
+
+    def not_ended_well(self, running: list[Firing] | None = None) -> list[Firing]:
+        """Every firing of the run that failed or was stopped: those that
+        ended so, in order, then *running* (the firings still running: a
+        stop at once, which waits for none of them; by default those
+        running now), each once. Read with no lock and no wait."""
+        still = list(self.firings.copy().values()) if running is None else running
+        ended = list(self.not_well)
+        seen = {id(firing) for firing in ended}
+        return ended + [firing for firing in still if id(firing) not in seen]
 
 
 class RunStopped(KeyboardInterrupt):
@@ -242,6 +316,8 @@ class RunControl:
         self.steps = 0
         #: The firings a stop at once left running, by their paths.
         self.left_running: list[str] = []
+        #: The same firings, for the run's record (``firingsLeftRunning``).
+        self.left: list[Firing] = []
         #: Whether the process is the run (``wfpy run``): read on the
         #: caller's thread, where ``the_process_is_the_run`` was entered.
         self.owns_process = _PROCESS_IS_THE_RUN.get()
@@ -372,6 +448,14 @@ def run_off_the_main_thread(body: Callable[[], Any], control: RunControl) -> Any
                 stop.request()
     finally:
         if wakeup_before is not None:
+            # The program's descriptor, put back. Its ``warn_on_full_buffer``
+            # is not: Python has no call that reads it, and every call that
+            # tells the descriptor sets it, so it is the default (True,
+            # asyncio's) after a run. A program that set False (trio does)
+            # and whose buffer is full then sees CPython's "Exception ignored
+            # while trying to write to the signal wakeup fd" for each signal
+            # after the run, where it saw nothing (held by
+            # `test_a_program_s_quiet_descriptor_is_put_back_with_the_default_flag`).
             signal.set_wakeup_fd(wakeup_before)
             wakeup_before = None
         elif pipe is not None:
@@ -553,6 +637,7 @@ def _watch(control: RunControl) -> None:
                 return
             if level >= 1 and not said:
                 said = True
+                control.stop.in_flight = list(control.stop.firings.copy().values())
                 if control.generations is not None:
                     try:
                         control.generations.interrupt()
@@ -602,7 +687,7 @@ def _say_waiting(control: RunControl) -> None:
     firings = list(control.stop.firings.copy().values())
     if not firings:
         return
-    names = ", ".join(f"{path} ({describe(actor)})" for path, actor in firings[:6])
+    names = ", ".join(f"{f.instance} ({describe(f.actor)})" for f in firings[:6])
     if len(firings) > 6:
         names += f" and {len(firings) - 6} more"
     # What the run printed before it comes before it in a log of both
@@ -624,9 +709,11 @@ def hard_stop(control: RunControl) -> None:
     most); under ``wfpy run`` (``control.owns_process``), side by side with
     that write, end the model hosts and wfpy's other descendants. Every
     step bounded; a step that fails does not stop the next."""
-    control.left_running = [
-        f"{path} ({describe(actor)})" for path, actor in control.stop.firings.copy().values()
-    ]
+    left = list(control.stop.firings.copy().values())
+    control.left_running = [f"{f.instance} ({describe(f.actor)})" for f in left]
+    control.left = left
+    if control.stop.in_flight is None:  # both requests seen at one look
+        control.stop.in_flight = list(left)
     claimed = control.claim_record(by_run=False)
     if not claimed:
         # The run's thread is writing it: give it a moment.

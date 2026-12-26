@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import pytest
 
@@ -289,6 +290,10 @@ def test_an_invisible_character_beyond_the_format_ones_is_shown(text, shown):
     "text",
     [
         "\u2764\ufe0f",  # a heart, its emoji presentation
+        "\u2194\ufe0f",  # ↔️, a math symbol (Sm) with an emoji style
+        "\u203c\ufe0f",  # ‼️, punctuation (Po)
+        "\u2139\ufe0f",  # ℹ️, a letter (Ll)
+        "\u2194\ufe0f\u200d\U0001f525",  # a selector inside an emoji sequence
         "\u2764\ufe0e",  # its text presentation
         "1\ufe0f\u20e3",  # a keycap
         "\U0001f44d\U0001f3fd",  # a skin tone
@@ -713,3 +718,32 @@ def test_a_cancel_never_writes_into_a_descriptor_the_close_gave_back(monkeypatch
     finally:
         os.close(read)
         os.close(write)
+
+
+_VARIATIONS = Path("/usr/share/unicode/emoji/emoji-variation-sequences.txt")
+
+
+def test_every_standardized_emoji_variation_sequence_keeps_its_selector():
+    """Each base of Unicode's emoji variation sequences keeps one selector of
+    either style after it, and shows a second; read from the table wfpy
+    holds, and that table held to Unicode's file where the system has it."""
+    from wfpy._elicitation_runtime import _EMOJI_VARIATION_BASES, _shown
+
+    bases = [
+        code for low, high in _EMOJI_VARIATION_BASES for code in range(low, high + 1)
+    ]
+    assert len(bases) == 371
+    for code in bases:
+        for selector in ("\ufe0e", "\ufe0f"):
+            text = f"a {chr(code)}{selector} b"
+            assert _shown(text) == text, hex(code)
+            twice = f"{chr(code)}{selector}{selector}"
+            assert _shown(twice) == f"{chr(code)}{selector}\\u{ord(selector):04x}", hex(code)
+    if _VARIATIONS.is_file():
+        listed = set()
+        for line in _VARIATIONS.read_text(encoding="utf-8").splitlines():
+            fields = line.split("#")[0].split(";")[0].split()
+            if fields:
+                listed.add(int(fields[0], 16))
+        if "Emoji Version 16.0" in _VARIATIONS.read_text(encoding="utf-8"):
+            assert listed == set(bases)

@@ -231,9 +231,11 @@ def _workspace_of(start: str | Path | None) -> Path | None:
                 print(
                     f"wfpy: {unread} is not read: a .wfpy in the home folder, above it, or "
                     "holding the configuration folder marks no project (it is the wfpy "
-                    f"IDE's file of a folder it opened). To make {candidate} a project, put "
-                    "a pyproject.toml or a .git in it beside the .wfpy; this machine's "
-                    f"settings go in {user_file()}",
+                    f"IDE's file of a folder it opened), and {candidate} is not to be made "
+                    f"one: this machine's settings ({user_file()}) would then be inside the "
+                    "project, where their download = true counts for nothing. Keep the "
+                    "project in a folder of its own below the home folder: its workflows, "
+                    "its .wfpy, and a pyproject.toml or a .git beside the .wfpy",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -251,9 +253,11 @@ def files_read(start: str | Path | None) -> str:
     return " and ".join(said)
 
 
-class Refusal(ValueError):
+class Refusal(SettingRefused):
     """What the connectors files cannot give a run that names it, found
-    before the run starts: ``wfpy run`` prints it in one line."""
+    before the run starts and before anything is made: ``wfpy run`` prints
+    it as wfpy's message to the person (`SettingRefused`), one line for
+    each agent, with no traceback."""
 
 
 def _available(argv: list[str]) -> bool:
@@ -609,6 +613,8 @@ _FAKE_KEYS: dict[str, Any] = {
     "fail": str,
     "fail_at": str,
     "crash_at_step": int,
+    # The model's own process (its worker) exits after that step; the host lives.
+    "exit_at_step": int,
     "ignore_cancel": bool,
     "stdout_noise": bool,
     # Points a test stops a fake model at until it opens them (``_gate``).

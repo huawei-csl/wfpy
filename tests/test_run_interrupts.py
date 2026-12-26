@@ -199,27 +199,34 @@ def _counted(where: tuple[types.CodeType, int]) -> bool:
     return code in _COUNTING or (code is _RUN_OFF and _GUARDED <= line < _FINALLY)
 
 
+_Place = tuple[types.CodeType, int]
+
+
 def _interrupts_at(
-    at: tuple[int, ...], call: Callable[[], Any]
-) -> tuple[list[tuple[types.CodeType, int]], BaseException | None, Any, int]:
+    at: tuple[int, ...], call: Callable[[], Any], aim: _Place | None = None
+) -> tuple[list[_Place], BaseException | None, Any, int, set[_Place]]:
     """Run ``call`` with a KeyboardInterrupt raised at each point of ``at``
     (counted among the points of the main thread's wait only) where CPython
     handles a pending signal: a frame's entry, the instruction after a call
     or a backward jump, the return of a function of C (as
-    ``tests/test_model_host_client_interrupts.py`` counts them). The names
-    of the functions they were raised in, what ``call`` raised or returned,
-    and the count of points."""
+    ``tests/test_model_host_client_interrupts.py`` counts them); or, given
+    ``aim``, at the first point of that place (its function and line). The
+    places they were raised in, what ``call`` raised or returned, the count
+    of points, and the places of every point of the pass."""
     points = 0
-    hit: list[tuple[types.CodeType, int]] = []
+    hit: list[_Place] = []
+    places: set[_Place] = set()
     own = sys._getframe()
 
     def fire(frame: types.FrameType) -> None:
         nonlocal points
         points += 1
-        if points in at:
-            # A request or a look at the level counts as where it was made.
-            place = frame.f_back if frame.f_code in _HELPERS and frame.f_back else frame
-            hit.append((place.f_code, _line_at(place.f_code, place.f_lasti)))
+        # A request or a look at the level counts as where it was made.
+        at_frame = frame.f_back if frame.f_code in _HELPERS and frame.f_back else frame
+        place = (at_frame.f_code, _line_at(at_frame.f_code, at_frame.f_lasti))
+        places.add(place)
+        if (points in at) if aim is None else (place == aim and not hit):
+            hit.append(place)
             raise _Injected()
 
     def profiler(frame: types.FrameType, event: str, arg: Any) -> None:
@@ -271,7 +278,7 @@ def _interrupts_at(
         sys.setprofile(None)
         if collecting:
             gc.enable()
-    return hit, raised, result, points
+    return hit, raised, result, points, places
 
 
 def _free(lock: Any) -> bool:
@@ -394,8 +401,8 @@ def _every_point(second: bool, out: Path, stacks: Path) -> dict[str, int]:
     out_dir_before = os.environ.get("WF_RUN_OUT_DIR")
 
     def one(
-        at: tuple[int, ...],
-    ) -> tuple[list[tuple[types.CodeType, int]], BaseException | None, Any, int, list[str]]:
+        at: tuple[int, ...], aim: _Place | None = None
+    ) -> tuple[list[_Place], BaseException | None, Any, int, list[str], set[_Place]]:
         passes[0] += 1
         _RELEASE.clear()
         _STOPS.clear()
@@ -405,34 +412,42 @@ def _every_point(second: bool, out: Path, stacks: Path) -> dict[str, int]:
         timer = threading.Timer(0.01, _RELEASE.set)
         timer.start()
         try:
-            hit, raised, result, count = _interrupts_at(
-                at, lambda: runner.run(_held, out_dir=out, run_id=f"p{passes[0]}")
+            hit, raised, result, count, places = _interrupts_at(
+                at, lambda: runner.run(_held, out_dir=out, run_id=f"p{passes[0]}"), aim
             )
             timer.cancel()
             _RELEASE.set()
             wrong = _left_behind(_PLANS)
         finally:
             faulthandler.cancel_dump_traceback_later()
-        return hit, raised, result, count, wrong
+        return hit, raised, result, count, wrong, places
 
-    # The count of points of an uninterrupted pass: the fewest of three, as
-    # a pass the machine slows down waits longer, around more of the loop.
+    # The count of points of an uninterrupted pass (the fewest of three, as
+    # a pass the machine slows down waits longer, around more of the loop),
+    # and the places every one of them went through.
     counts = []
+    every: set[_Place] | None = None
     for _ in range(3):
-        hit, raised, result, count, wrong = one(())
+        hit, raised, result, count, wrong, places = one(())
         assert not hit and raised is None and result == {"Out": [2]}, raised
         assert wrong == [], wrong
         counts.append(count)
+        every = places if every is None else every & places
     points = min(counts)
-    assert points > 5
+    assert points > 5 and every
+    interrupted: set[_Place] = set()
 
-    def check(at: tuple[int, ...]) -> tuple[bool, bool, Any]:
+    def check(at: tuple[int, ...], aim: _Place | None = None) -> tuple[bool, bool, Any]:
         """One pass; whether its first interrupt was raised, whether it was
         counted, and where it was raised."""
-        hit, raised, result, count, wrong = one(at)
-        where = f"interrupt(s) at {at} of about {points}, raised in " + ", ".join(
+        hit, raised, result, count, wrong, _ = one(at, aim)
+        interrupted.update(hit[:1])
+        aimed = f" aimed at {aim[0].co_name}:{aim[1]}" if aim else ""
+        where = f"interrupt(s) at {at}{aimed} of about {points}, raised in " + ", ".join(
             f"{code.co_name}:{line}" for code, line in hit
         )
+        if aim is not None:
+            assert hit, (where, "a place every pass went through was not reached")
         if not hit:
             # The pass ended before its point `at`: whole, and with fewer
             # points than that (`at` past its last), not one the trace missed.
@@ -487,14 +502,30 @@ def _every_point(second: bool, out: Path, stacks: Path) -> dict[str, int]:
                     break
     # The sweep met every point of the pass that ended it (`check`). How many
     # points a pass has moves with the machine's speed (they are the main
-    # thread's wait, around its loop until the run ends), so the passes
-    # counted before the sweep are no bound on it: under load those three
-    # had 96 points, and the sweep's passes, the load gone, 47.
+    # thread's wait, around its loop until the run ends), so no count of
+    # them bounds the sweep: under load the passes before it had 96 points,
+    # and the sweep's, the load gone, 47 (a bound of half of the first
+    # count failed so, at 74 of 150). What the sweep is for is held instead:
+    # every place each uninterrupted pass went through was interrupted, and
+    # one the sweep's points missed (their places move with the timing) is
+    # interrupted by aiming at it.
     assert n > 5, (n, points)
+    aimed = 0
+    for place in sorted(every - interrupted, key=lambda p: (p[0].co_name, p[1])):
+        aimed += 1
+        assert check((), place)[0], place
+    assert every <= interrupted, sorted(f"{c.co_name}:{line}" for c, line in every - interrupted)
     # The next run, uninterrupted, as ever.
-    _, raised, result, _, wrong = one(())
+    _, raised, result, _, wrong, _ = one(())
     assert raised is None and result == {"Out": [2]} and wrong == []
-    return {"points": points, "first": n, "second": seconds, "passes": passes[0]}
+    return {
+        "points": points,
+        "first": n,
+        "second": seconds,
+        "passes": passes[0],
+        "places": len(every),
+        "aimed": aimed,
+    }
 
 
 @pytest.mark.skipif(not _opcode_events_work(), reason="no opcode events from sys.settrace")
@@ -528,7 +559,9 @@ def test_an_interrupt_at_any_point_of_the_main_threads_wait(tmp_path: Path, seco
         raise AssertionError(f"no end in 600 s\n{stacks.read_text()}") from exc
     assert proc.returncode == 0, (proc.stderr[-4000:], stacks.read_text()[-6000:])
     result = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert result["first"] > result["points"] * 0.5, result
+    # Every place of the wait was interrupted (`_every_point`); how many
+    # points a pass had is the machine's, not the code's.
+    assert result["places"] > 5 and result["first"] > 5, result
 
 
 def test_a_run_off_the_main_thread_runs_on_its_callers_thread(tmp_path: Path) -> None:
@@ -2394,4 +2427,81 @@ def test_the_lines_of_a_stopped_run_are_in_order_in_one_log(tmp_path: Path) -> N
         text.find("└─ your answer"),
         text.find("wfpy: run r stopped; resume it: "),
     ]
+    assert -1 not in places and places == sorted(places), text
+
+
+_HOLDS = """
+import os, sys, time
+from pathlib import Path
+from wfpy import Port, action, connect, task, workflow
+
+MARKS = Path(os.environ["MARKS"])
+
+
+@task
+class Holds:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self):
+        if self._done:
+            return None
+        self._done = True
+        print("the action began")  # stdout: a block when it is not a terminal
+        (MARKS / "began").write_text("1")
+        deadline = time.monotonic() + 30
+        while not (MARKS / "go").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return 1
+
+
+@workflow(outputs={"Out": int})
+def flow():
+    h = Holds()
+    connect(h.Out, "Out")
+"""
+
+
+def test_the_stop_s_waiting_line_comes_after_what_the_run_printed(tmp_path: Path) -> None:
+    """The first Ctrl-C's line naming the firings in flight (stderr, at
+    once) is written after what stdout holds, so that a log of both streams
+    has a firing's own lines before the stop that waits for it."""
+    source = tmp_path / "holds.py"
+    source.write_text(_HOLDS)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    log = tmp_path / "both.log"
+    env = {**_env(tmp_path), "MARKS": str(marks)}
+    env.pop("PYTHONUNBUFFERED", None)
+    argv = ["run", str(source), "--out-dir", str(tmp_path / "out"), "--run-id", "r"]
+    with log.open("w") as both:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _BOOT + "from wfpy.cli import main; main()", "wfpy", *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=both,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    try:
+        deadline = time.monotonic() + 30
+        while not (marks / "began").exists():
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.02)
+        os.kill(proc.pid, signal.SIGINT)
+        while "wfpy: stopping: waiting for " not in log.read_text(errors="replace"):
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.02)
+        (marks / "go").write_text("1")
+        proc.wait(30)
+    finally:
+        (marks / "go").write_text("1")
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    text = log.read_text(errors="replace")
+    places = [text.find("the action began"), text.find("wfpy: stopping: waiting for ")]
     assert -1 not in places and places == sorted(places), text

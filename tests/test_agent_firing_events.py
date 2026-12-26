@@ -79,6 +79,25 @@ def _flow(make: Any, out_type: Any = str) -> Any:
     return wf
 
 
+def _said_by_the_record(tmp_path: Path) -> list[dict[str, Any]]:
+    """The firings the run's record says failed or were stopped."""
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    said: list[dict[str, Any]] = record["error"]["firingsFailedOrStopped"]
+    return said
+
+
+def _as_the_event_says(end: dict[str, Any]) -> dict[str, Any]:
+    path = end["instance"].split("/")
+    return {
+        "instance": end["instance"],
+        "entityInstanceName": path[-1],
+        "entityInstancePath": path,
+        "fire": end["fire"],
+        "outcome": end["outcome"],
+        "error": end["error"],
+    }
+
+
 def _ran(flow: Any, tmp_path: Path, **kwargs: Any) -> BaseException | None:
     try:
         run(flow, {"In": "x"}, out_dir=str(tmp_path / "out"), run_id="r", **kwargs)
@@ -206,8 +225,10 @@ def _drawer(model: str) -> Any:
     [
         ('[models.m]\nengine = "fake"\n', "ended"),
         ('[models.m]\nengine = "fake"\nfail = "out-of-memory"\n', "failed"),
+        # The model's own process (its worker) dies; the host lives on.
+        ('[models.m]\nengine = "fake"\nexit_at_step = 2\n', "failed"),
     ],
-    ids=["ok", "failed"],
+    ids=["ok", "failed", "its-process-died"],
 )
 def test_a_generation_firing(
     tmp_path: Path, events: list[dict[str, Any]], table: str, outcome: str
@@ -218,8 +239,59 @@ def test_a_generation_firing(
     end = _one_firing(events)
     assert end["outcome"] == outcome
     assert end["stopReason"] == ("end_turn" if outcome == "ended" else "error")
+    if outcome != "ended":
+        # The run's record says the firing as its event does.
+        assert _said_by_the_record(tmp_path) == [_as_the_event_says(end)]
     # Its progress passes as it came.
     assert any(e.get("type", "").startswith("agent.generation.") for e in events)
+
+
+
+def test_a_generation_that_waited_for_room_ends_as_one_firing(
+    tmp_path: Path, events: list[dict[str, Any]]
+) -> None:
+    """Two agents of two models that do not fit beside each other: the
+    second one's load waits for the first one (``waiting``,
+    passed as ``agent.generation.waiting``), and each firing ends once,
+    ``ended``."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    source = _project(
+        tmp_path,
+        "[hosts.default]\nmemory_mb = 1000\n"
+        f'[models.a]\nengine = "fake"\nweights_mb = 600\ngate = "{gate}"\ngated = "generate"\n'
+        f'[models.b]\nengine = "fake"\nweights_mb = 600\ngate = "{gate}"\ngated = "generate"\n',
+    )
+    First, Second = _drawer("a"), _drawer("b")
+
+    @workflow(inputs={"In": str}, outputs={"Out": File, "Other": File})
+    def wf() -> None:
+        a, b = First(), Second()
+        connect("In", a.In)
+        connect("In", b.In)
+        connect(a.Out, "Out")
+        connect(b.Out, "Other")
+
+    def open_when_b_waits() -> None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if any(e.get("type") == "agent.generation.waiting" for e in list(events)):
+                break
+            time.sleep(0.05)
+        (gate / "generate.open").touch()
+
+    opener = threading.Thread(target=open_when_b_waits, daemon=True)
+    opener.start()
+    failure = _ran(wf, tmp_path, source_path=source, max_workers=2)
+    opener.join(timeout=60)
+    assert failure is None, failure
+    # Either load may come first: the other waits for its room.
+    waited = [e for e in events if e.get("type") == "agent.generation.waiting"]
+    assert waited and waited[0].get("instance") in ("a", "b"), waited
+    other = "b" if waited[0]["instance"] == "a" else "a"
+    assert [h["name"] for h in waited[0]["holders"]] == [other], waited
+    assert _one_firing(events, "a")["outcome"] == "ended"
+    assert _one_firing(events, "b")["outcome"] == "ended"
 
 
 def test_a_generation_the_run_s_stop_cancelled_is_stopped_not_failed(
@@ -254,6 +326,7 @@ def test_a_generation_the_run_s_stop_cancelled_is_stopped_not_failed(
     assert end["outcome"] == "stopped" and end["stopReason"] == "cancelled"
     assert end["error"]
     assert _finished(events)["status"] == "stopped"
+    assert _said_by_the_record(tmp_path) == [_as_the_event_says(end)]
 
 
 # --- a stop at once -------------------------------------------------------------
