@@ -33,7 +33,11 @@ for a stopped one, which a client that reads only ``stopReason`` shows as
 such. ``agent.message.start`` carries ``fire`` too: one per firing, and
 one more for each turn past its first. A firing that a stop
 at once leaves running is ended ``stopped`` before ``run.finished``
-(`close_open`), and its own end, if it comes, is not published again."""
+(`close_open`), and its own end, if it comes, is not published again;
+if it comes first, it says ``stopped`` too, with no ``error``: the stop
+at once settled the firing at its look (`_stop_runtime.Firing.settle`,
+read through `runner._settled`), and what its end raises after is the
+stop's own doing."""
 
 from __future__ import annotations
 

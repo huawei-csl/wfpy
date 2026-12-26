@@ -1042,8 +1042,9 @@ def test_a_firing_the_runs_stop_cancelled_is_said_stopped_not_failed(
     """At the first Ctrl-C, the line of a generation the stop cancelled says
     it was stopped by the run's stop, and nothing of API requests; a firing
     that fails otherwise, or an interrupt with no stop asked, or a
-    conversing agent's error, still says FAILED with its reason. The error
-    the run ends with is the firing's, as before."""
+    conversing agent's error, still says FAILED with its reason. The record
+    says the same outcome, and its cause is a firing that failed, never one
+    the stop cancelled. The error the run ends with is the firing's."""
     from wfpy import _stop_runtime
 
     make, error_of, ask, said = _STOP_LINES[case]
@@ -1076,7 +1077,12 @@ def test_a_firing_the_runs_stop_cancelled_is_said_stopped_not_failed(
     else:
         assert line[0] == f"[wfpy][agent] i FAILED on fire #0 after 0 API request(s): {error}"
     record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
-    if ask:
+    (said_of_it,) = record["error"]["firingsFailedOrStopped"]
+    assert said_of_it["outcome"] == ("stopped" if said == "stopped" else "failed")
+    if ask and said == "stopped":
+        # A firing the stop cancelled is no cause of the stop.
+        assert "cause" not in record["error"], record["error"]
+    elif ask:
         assert record["error"]["cause"]["message"] == str(error), record["error"]
         assert record["error"]["cause"]["type"] == type(error).__name__
 

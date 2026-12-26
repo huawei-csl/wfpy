@@ -128,8 +128,46 @@ class Firing:
     path: tuple[str, ...]
     fire: int
     actor: Any
-    outcome: str | None = None
-    error: str | None = None
+    #: How it ended, settled once (`settle`): ``(outcome, error line,
+    #: exception type, cut)``, ``cut`` when the stop at once settled it.
+    _end: dict[str, tuple[str, str | None, str | None, bool]] = dataclasses.field(
+        default_factory=dict
+    )
+
+    def settle(self, outcome: str, error: BaseException | None = None) -> str:
+        """How the firing ended, decided once: the first to say it (the
+        firing's own end, or the stop at once's look, `cut_at_once`) wins,
+        in one call into C, and every later reader gets the same. Returns
+        the outcome settled."""
+        said = (
+            outcome,
+            error_line(error) if error is not None and outcome != ENDED else None,
+            type(error).__name__ if error is not None and outcome != ENDED else None,
+            False,
+        )
+        return self._end.setdefault("end", said)[0]
+
+    @property
+    def outcome(self) -> str | None:
+        end = self._end.get("end")
+        return end[0] if end is not None else None
+
+    @property
+    def error(self) -> str | None:
+        end = self._end.get("end")
+        return end[1] if end is not None else None
+
+    @property
+    def error_type(self) -> str | None:
+        end = self._end.get("end")
+        return end[2] if end is not None else None
+
+    @property
+    def cut(self) -> bool:
+        """Whether the stop at once found it running: it was stopped, and
+        whatever its end raises after is the stop's own doing."""
+        end = self._end.get("end")
+        return end is not None and end[3]
 
     @property
     def instance(self) -> str:
@@ -242,11 +280,27 @@ class StopRequest:
         and then `not_well` (`not_ended_well`) never misses it."""
         firing = self.firings.get(token)
         if firing is not None:
-            firing.error = error_line(error) if error is not None else None
-            firing.outcome = outcome
-            if outcome != ENDED:
+            # A firing the stop at once found running is its, `stopped`,
+            # and in the stop's `left` already, whatever its end says.
+            if firing.settle(outcome, error) != ENDED and not firing.cut:
                 self.not_well.append(firing)
         self.firings.pop(token, None)
+
+    def firing(self, token: object) -> Firing | None:
+        return self.firings.get(token)
+
+    def cut_at_once(self) -> list[Firing]:
+        """The stop at once's one look: every firing running now is settled
+        `stopped` by it (`Firing.settle`), and is the list it leaves running;
+        one whose own end was settled first is not (it ended before the
+        stop). After this, the kill of the run's processes cannot make one
+        of them `failed`."""
+        cut = (STOPPED, None, None, True)
+        return [
+            firing
+            for firing in self.firings.copy().values()
+            if firing._end.setdefault("end", cut) is cut
+        ]
 
     def not_ended_well(self, running: list[Firing] | None = None) -> list[Firing]:
         """Every firing of the run that failed or was stopped: those that
@@ -726,7 +780,7 @@ def hard_stop(control: RunControl) -> None:
     most); under ``wfpy run`` (``control.owns_process``), side by side with
     that write, end the model hosts and wfpy's other descendants. Every
     step bounded; a step that fails does not stop the next."""
-    left = list(control.stop.firings.copy().values())
+    left = control.stop.cut_at_once()
     control.left_running = [f"{f.instance} ({describe(f.actor)})" for f in left]
     control.left = left
     if control.stop.in_flight is None:  # both requests seen at one look

@@ -242,6 +242,93 @@ def test_the_terminal_s_ctrl_c_reaches_a_tool_given_the_terminal(tmp_path: Path)
     assert (tmp_path / "out" / "r" / "run.wf-checkpoint.json").exists()
 
 
+#: A tool node given the terminal, which waits until the terminal's Ctrl-C
+#: ends it.
+WAITS_FLOW = """\
+from wfpy import File, Port, connect, tool, workflow
+
+
+@tool(cmd="sh", args=["-c", {cmd!r}], inherit_stdio=True, timeout=40)
+class Waits:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[File](direction="out", ext=".txt")
+
+
+@workflow(inputs={{"Text": str}}, outputs={{"Out": File}})
+def flow():
+    waits = Waits()
+    connect("Text", waits.In)
+    connect(waits.Out, "Out")
+"""
+
+
+def test_a_tool_node_the_terminal_s_ctrl_c_ended_was_stopped(tmp_path: Path) -> None:
+    """A tool node given the terminal ends on the terminal's Ctrl-C with
+    wfpy: the person stopped it. Its firing was said `failed`, and its
+    exit by SIGINT the stop's `cause`, as if the tool had failed by itself
+    while the stop waited; it is `stopped`, and the stop has no cause."""
+    ready = tmp_path / "ready"
+    cmd = f"stty -echo < /dev/tty; : > {shlex.quote(str(ready))}; sleep 30; echo late"
+    (tmp_path / "flow.py").write_text(WAITS_FLOW.format(cmd=cmd), encoding="utf-8")
+    typed: list[bool] = []
+
+    def ctrl_c(master: int) -> None:
+        if ready.exists() and not typed:
+            typed.append(True)
+            os.write(master, b"\x03")
+
+    argv = ["run", "flow.py", "-i", "Text=x", "--out-dir", "out", "--run-id", "r"]
+    ran = _in_a_terminal(tmp_path, argv, then=ctrl_c)
+    assert typed, ran.shown
+    assert ran.status is not None and os.WIFSIGNALED(ran.status), ran.shown
+    assert os.WTERMSIG(ran.status) == signal.SIGINT
+    assert "late" not in ran.shown
+    assert "wfpy: run r stopped; resume it: " in ran.shown
+    error = _run_record(tmp_path)["error"]
+    assert error["message"] == "KeyboardInterrupt"
+    assert "cause" not in error, error
+    assert "entityInstancePath" not in error, error
+    listed = [(f["instance"], f["outcome"]) for f in error["firingsFailedOrStopped"]]
+    assert listed == [("waits", "stopped")], error
+    # The tool may end on the SIGINT before the stop's look: then the stop
+    # found nothing in flight, and its line and the record say none.
+    assert [(f["instance"], f["outcome"]) for f in error["firingsInFlight"]] in ([], listed)
+
+
+@pytest.mark.parametrize("seen", ["after the tool's end", "never"])
+def test_a_tool_node_ended_by_sigint_was_stopped_only_by_a_ctrl_c_wfpy_had(
+    tmp_path: Path, seen: str
+) -> None:
+    """The terminal's Ctrl-C reaches the tool and wfpy in one call, but wfpy
+    sees it only once its main thread has run the signal's handler, which a
+    loaded machine delays past the tool's end (once in 61 passes of the row
+    above under load): the tool's end then read no stop, and was said
+    `failed`. The order forced: the tool ends by a SIGINT of its own, and
+    wfpy is sent one 0.3 s later, within `SIGINT_SEEN_S`; the tool was
+    stopped. A SIGINT wfpy never has is the tool's own: it failed."""
+    if seen == "never":
+        cmd = "kill -INT $$"
+    else:
+        # The sender holds none of the tool's pipes, which wfpy reads to
+        # their end before it looks at how the tool ended.
+        cmd = 'w=$PPID; (sleep 0.3; kill -INT "$w") </dev/null >/dev/null 2>&1 & kill -INT $$'
+    (tmp_path / "flow.py").write_text(WAITS_FLOW.format(cmd=cmd), encoding="utf-8")
+    argv = ["run", "flow.py", "-i", "Text=x", "--out-dir", "out", "--run-id", "r"]
+    ran = _in_a_terminal(tmp_path, argv)
+    assert "exit_code=-2" in ran.shown, ran.shown
+    error = _run_record(tmp_path)["error"]
+    listed = [(f["instance"], f["outcome"]) for f in error["firingsFailedOrStopped"]]
+    if seen == "never":
+        assert ran.exit_code() == 1, ran.shown
+        assert listed == [("waits", "failed")], error
+    else:
+        assert ran.status is not None and os.WIFSIGNALED(ran.status), ran.shown
+        assert error["message"] == "KeyboardInterrupt"
+        assert "cause" not in error, error
+        assert listed == [("waits", "stopped")], error
+
+
 # ── Each kind of child, its terminal ─────────────────────────────────────────
 
 FACTS_TOOL = """\

@@ -1099,6 +1099,27 @@ and Claude Code a turn as well.
   record's new `error.resumableAtStep` and the refusal's "its steps are 1
   to N" now read one fact, the last step the trace and the journal on disk
   hold whole: a step whose firing's journal line was cut short is not one.
+- A firing running when the stop at once was asked could be said `failed`:
+  the stop kills the run's processes while it writes the record, and a CLI
+  agent whose child it killed ended with an error before the record was
+  written (`firingsLeftRunning` said `failed`, CI's Python 3.10 with the
+  agent extra), its `agent.message.end` said `failed` and its line
+  `FAILED`. How a firing ended is now settled once: by its own end, or by
+  the stop at once's look, which settles every firing running then as
+  `stopped`. The record's three lists, the event, the agent's line, the
+  action's log line and a tool call's result in the shared context read
+  that one fact; such a firing is said with no error, is not journalled and
+  takes no step (what it gave came of the stop's kill). A firing that
+  failed before the stop stays `failed`.
+- A tool node given the terminal (`inherit_stdio=True`) that the
+  terminal's Ctrl-C ended with wfpy was said `failed`, and the stop's
+  `cause`; it is `stopped`. The record's `cause` is a firing that failed,
+  never one the stop cancelled or cut: a cancelled question or generation
+  that ended first was the cause before, and the task that failed beside it
+  was not.
+- A conversing agent whose error was of a generation's cancel type was
+  said `stopped` in the record while its line said `FAILED`; only a
+  generation agent's cancelled request is the stop's, in both.
 - A firing that raised stayed in the live file's `active`
   (`run.wf-viewer.live.json`) until the run ended, so a reader saw a
   failed node running while the other firings, or a stop, went on. A

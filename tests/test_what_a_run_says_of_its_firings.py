@@ -100,6 +100,7 @@ class _Run:
         flow: str = TWO,
         args: tuple[str, ...] = (),
         held: tuple[str, ...] = ("fails", "holds"),
+        boot: str = "",
     ) -> None:
         self.tmp = tmp_path
         self.held = held
@@ -111,7 +112,7 @@ class _Run:
         env = {**os.environ, "PYTHONPATH": str(SRC), "MARKS": str(self.marks)}
         env["XDG_CONFIG_HOME"] = str(tmp_path / "config")
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", BOOT, "run", "flow.py", "--out-dir", str(self.out)]
+            [sys.executable, "-c", boot + BOOT, "run", "flow.py", "--out-dir", str(self.out)]
             + ["--run-id", "r", *args],
             cwd=tmp_path,
             env=env,
@@ -430,7 +431,7 @@ _WRITER_FAILED = {
 }
 
 
-def _team(tmp_path: Path) -> _Run:
+def _team(tmp_path: Path, boot: str = "") -> _Run:
     claude = tmp_path / "claude.py"
     claude.write_text(CLAUDE, encoding="utf-8")
     command = f"{sys.executable} {claude}"
@@ -439,6 +440,7 @@ def _team(tmp_path: Path) -> _Run:
         TEAM,
         ("--agent-cli-claude-command", command),
         held=("writer", "helper", "holds"),
+        boot=boot,
     )
 
 
@@ -559,3 +561,94 @@ def test_a_stop_at_once_keeps_the_failure_and_says_the_firings_it_cut(tmp_path: 
     assert [f["instance"] for f in error["firingsInFlight"]] == named
     assert [f["instance"] for f in error["firingsLeftRunning"]] == named
     assert [f["instance"] for f in listed[1:]] == named
+
+
+#: The order CI met, forced: the stop at once's record is written only once
+#: the firing of ``helper`` has ended, its CLI child killed by the same stop
+#: (`end_the_processes`, side by side with the write). Every event of the
+#: run's stream is kept in ``MARKS/events.jsonl``.
+CUT_AFTER_THE_LOOK = """
+import json, os, pathlib, threading, time
+import wfpy._run_event_stream as _stream
+import wfpy._stop_runtime as _stop
+import wfpy.runner as _runner
+
+_MARKS = pathlib.Path(os.environ["MARKS"])
+_publish = _stream.RunEventStream.publish
+
+
+def _kept(self, event):
+    with open(_MARKS / "events.jsonl", "a", encoding="utf-8") as kept:
+        kept.write(json.dumps(event, default=str) + "\\n")
+    return _publish(self, event)
+
+
+_stream.RunEventStream.publish = _kept
+_ended = _stop.StopRequest.firing_ended
+
+
+def _marked(self, token, *args, **kwargs):
+    firing = self.firings.get(token)
+    _ended(self, token, *args, **kwargs)
+    if firing is not None:
+        (_MARKS / ("ended-" + firing.path[-1])).write_text("1")
+
+
+_stop.StopRequest.firing_ended = _marked
+_said = _runner._firings_said
+
+
+def _after_the_kill(firings):
+    if threading.current_thread().name == "wfpy-stop-record":
+        deadline = time.monotonic() + 20
+        while not (_MARKS / "ended-helper").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    return _said(firings)
+
+
+_runner._firings_said = _after_the_kill
+"""
+
+
+def test_a_firing_the_stop_at_once_cut_is_stopped_whatever_its_end_raises(
+    tmp_path: Path,
+) -> None:
+    """A firing running when the stop at once was asked was stopped by it:
+    the kill of its CLI child makes it raise, and that end came, on CI's
+    Python 3.10 with the agent extra, before the record was written, which
+    then said ``helper`` `failed` in ``firingsLeftRunning``, its event
+    `failed`, and its line `FAILED`. Settled once at the stop's look, it is
+    `stopped` in the record's three lists, in its one ``agent.message.end``
+    and in its line, and no error is said with it; the writer, which failed
+    before the stop, stays `failed`."""
+    run = _team(tmp_path, boot=CUT_AFTER_THE_LOOK)
+    try:
+        _the_writer_fails_beside_the_held_ones(run)
+        os.kill(run.proc.pid, signal.SIGINT)
+        run.wait_for(lambda: "wfpy: stopping: waiting for " in run.text())
+        os.kill(run.proc.pid, signal.SIGINT)
+        run.proc.wait(60)
+    finally:
+        code = run.end()
+    assert code == -signal.SIGINT, run.text()
+    # The order was met: the helper's firing ended before the record.
+    assert (run.marks / "ended-helper").exists(), run.text()
+    error = run.record()["error"]
+    _agrees(error)
+    # In the order the stop's line names them (the order they started).
+    text = (tmp_path / "log.txt").read_text(errors="replace")
+    named = _named_by_the_stop_s_line(text)
+    cut = [_held(name, "stopped") for name in named]
+    assert sorted(named) == ["helper", "holds"]
+    assert error["firingsFailedOrStopped"] == [_WRITER_FAILED, *cut]
+    assert error["firingsLeftRunning"] == cut
+    assert "helper FAILED" not in text, text
+    assert "[wfpy][agent] helper stopped on fire #0 by the run's stop (Ctrl-C)\n" in text, text
+    events = [
+        json.loads(line)
+        for line in (run.marks / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    (end,) = [
+        e for e in events if e.get("type") == "agent.message.end" and e["instance"] == "helper"
+    ]
+    assert (end["outcome"], end["stopReason"], "error" in end) == ("stopped", "cancelled", False)

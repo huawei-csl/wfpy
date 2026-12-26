@@ -1401,6 +1401,8 @@ class Holds:
         self._done = True
         (MARKS / f"holding{os.environ['HOLD']}").touch()
         wait_for(f"go{os.environ['HOLD']}")
+        if os.environ.get("RAISES"):
+            raise RuntimeError("its end raised")
         return 7
 
 
@@ -1413,9 +1415,12 @@ def flow():
 """
 
 #: The orders a stop at once meets, forced: ``late``, the held firing let go
-#: once the stop at once has written the trace, and the trace's write
-#: waiting until the scheduler has taken that firing's step (in memory, in
-#: no file); ``half``, the held firing's journal line written half and the
+#: after the first stop and ended before the second, its step taken by the
+#: scheduler only once the stop at once has written the trace, which waits
+#: until it is (in memory, in no file); ``cut``, the held firing let go
+#: once the stop at once has written the trace, and ended before the
+#: process (a firing the stop cut, which returns, or raises, all the
+#: same); ``half``, the held firing's journal line written half and the
 #: writer held there (as a process killed in its write leaves it), and the
 #: last step of `steps` taken once that line's number is counted, so that
 #: the trace has a step whose firings the journal does not hold whole.
@@ -1443,11 +1448,17 @@ _write_trace = _fin._write_queue_trace
 
 def _trace_then_a_late_step(plan, run_out_dir, finished_at, **kwargs):
     _write_trace(plan, run_out_dir, finished_at, **kwargs)
-    if _ORDER == "late" and threading.current_thread().name == "wfpy-stop-record":
+    if threading.current_thread().name != "wfpy-stop-record":
+        return
+    if _ORDER == "late":
         written = len(plan.queue_trace.steps)
-        (_MARKS / ("go" + _HOLD)).touch()
+        (_MARKS / ("trace-written" + _HOLD)).touch()
         if _until(lambda: len(plan.queue_trace.steps) > written):
             (_MARKS / ("late-step" + _HOLD)).touch()
+    elif _ORDER == "cut":
+        (_MARKS / ("go" + _HOLD)).touch()
+        if _until((_MARKS / ("ended-holds" + _HOLD)).exists):
+            (_MARKS / ("cut-ended" + _HOLD)).touch()
 
 
 _fin._write_queue_trace = _trace_then_a_late_step
@@ -1474,6 +1485,8 @@ def _step_after_the_half_line(self, plan, actor):
     if _ORDER == "half" and actor.name == "steps" and actor.fire_count == 3:
         (_MARKS / ("go" + _HOLD)).touch()
         _until((_MARKS / ("half" + _HOLD)).exists)
+    if _ORDER == "late" and actor.name == "holds":
+        _until((_MARKS / ("trace-written" + _HOLD)).exists)
     return _record_fire(self, plan, actor)
 
 
@@ -1488,6 +1501,17 @@ def _request_marked(self):
 
 
 _stop.StopRequest.request = _request_marked
+_firing_ended = _stop.StopRequest.firing_ended
+
+
+def _ended_marked(self, token, *args, **kwargs):
+    firing = self.firings.get(token)
+    _firing_ended(self, token, *args, **kwargs)
+    if firing is not None:
+        (_MARKS / ("ended-" + firing.path[-1] + _HOLD)).touch()
+
+
+_stop.StopRequest.firing_ended = _ended_marked
 """
 
 
@@ -1496,7 +1520,10 @@ def _stop_at_once_in_order(
 ) -> tuple[str, Path]:
     """`wfpy run` of `_LATE_STEP` with *argv*, stopped at once in *order*:
     its last line, and its run's folder."""
-    env = {**_env(tmp_path), "HOLD": hold, "ORDER": order}
+    env = {**_env(tmp_path), "HOLD": hold, "ORDER": order.split(", ")[0]}
+    if order == "cut, raising":
+        env["RAISES"] = "1"
+    order = env["ORDER"]
     proc = _Child(
         tmp_path,
         [sys.executable, "-c", _BOOT + _STOP_ORDERS + "from wfpy.cli import main; main()", "wfpy"]
@@ -1511,8 +1538,12 @@ def _stop_at_once_in_order(
         if hold == "-1":  # a resumed run replays the steps, its marks untouched
             _wait_for(marks / f"steps-3{hold}", proc)
     _interrupt(proc, "pid")
-    if order == "late":
+    if order != "half":
         _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+        if order == "late":
+            # The held firing ends before the stop at once: not cut by it.
+            (marks / f"go{hold}").touch()
+            _wait_for(marks / f"ended-holds{hold}", proc)
     else:
         # Its journal line held half written, the held firing has ended for
         # the stop, which names nothing in flight and says no line: the
@@ -1525,6 +1556,11 @@ def _stop_at_once_in_order(
     if order == "late":
         # The order was met: a step was taken after the trace was written.
         assert (marks / f"late-step{hold}").exists(), stderr
+    if order == "cut":
+        # The order was met: the firing the stop cut ended before the process,
+        # and its end, raising or not, is said as no failure.
+        assert (marks / f"cut-ended{hold}").exists(), stderr
+        assert "Action holds.go raised" not in stderr, stderr
     line = _lines(stderr)[-1]
     run_dir = Path(shlex.split(line.split(": ", 2)[-1])[-2].split("=", 1)[1])
     return line, run_dir
@@ -1545,7 +1581,7 @@ def _the_step_is_on_disk(line: str, run_dir: Path) -> int:
 
 
 @pytestmark_posix
-@pytest.mark.parametrize("order", ["late", "half"])
+@pytest.mark.parametrize("order", ["late", "cut", "cut, raising", "half"])
 def test_a_stop_at_once_names_a_step_its_files_hold(tmp_path: Path, order: str) -> None:
     """The line of a stop at once named the scheduler's count of steps, read
     after the trace was written: a firing that ended meanwhile (its child
@@ -1565,6 +1601,21 @@ def test_a_stop_at_once_names_a_step_its_files_hold(tmp_path: Path, order: str) 
     )
     assert run_dir == out / "r"
     step = _the_step_is_on_disk(line, run_dir)
+    _, entries = journal_runtime.load_journal(run_dir)
+    left = _record(run_dir)["error"]["firingsLeftRunning"]
+    if order.startswith("cut"):
+        # `holds`, running at the stop at once, was cut by it: stopped in
+        # the record, and neither journalled nor a step, though it returned
+        # after (a resume would replay as its result what came of the stop).
+        assert [(f["instance"], f["outcome"]) for f in left] == [("holds", "stopped")]
+        assert not [e for e in entries if e["actor"] == "holds"], entries
+    if order == "late":
+        # `holds` ended before the stop at once: journalled, not left
+        # running; its step, taken after the trace was written, is in no
+        # file, and the line names the trace's last.
+        assert left == []
+        assert [e["actor"] for e in entries].count("holds") == 1, entries
+        assert step == 3
     if order == "half":
         # The cut line is on disk, and is no step: the last step of `steps`
         # counts it, so the step named is the one before.
@@ -1727,6 +1778,82 @@ def asks():
     connect("In", a.In)
     connect(a.Out, "Out")
 """
+
+
+#: `_ASKS`, and beside the question a task that fails once let go.
+_ASKS_AND_FAILS = (
+    _ASKS.split("@workflow")[0]
+    + """
+import time
+from wfpy import action, task
+
+
+@task
+class Fails:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self):
+        if self._done:
+            return None
+        self._done = True
+        (MARKS / "fails.began").touch()
+        deadline = time.monotonic() + 60
+        while not (MARKS / "fails.go").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        raise RuntimeError("the failing firing")
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str, "F": int}, max_workers=2)
+def asks():
+    a = Asks()
+    f = Fails()
+    connect("In", a.In)
+    connect(a.Out, "Out")
+    connect(f.Out, "F")
+"""
+)
+
+
+@pytestmark_posix
+def test_the_cause_of_a_stop_is_a_firing_that_failed_not_one_it_stopped(
+    tmp_path: Path,
+) -> None:
+    """The first Ctrl-C cancels the question at once, and its firing, which
+    ends first, is the exception the scheduler raises the stop from; the
+    task beside it fails while the stop waits. The record's cause was the
+    cancelled question, a firing it says `stopped`; it is the task that
+    failed, its node the error's."""
+    source = tmp_path / "asks.py"
+    source.write_text(_ASKS_AND_FAILS)
+    argv = ["run", str(source), "-i", "In=x", "--out-dir", str(tmp_path / "out")]
+    proc = _wfpy(tmp_path, *argv, "--run-id", "r", "--interactive", stdin=subprocess.PIPE)
+    marks = tmp_path / "marks"
+    try:
+        _wait_for(marks / "asking", proc)
+        _wait_for(marks / "fails.began", proc)
+        _until(lambda: "your answer" in proc.stderr(), proc, "the prompt", 30)
+        _interrupt(proc, "pid")
+        _until(lambda: "a stopped on fire #0" in proc.stdout(), proc, "the question's end", 30)
+        (marks / "fails.go").touch()
+        code, stdout, stderr, _ = _ended(proc, 30)
+    finally:
+        (marks / "fails.go").touch()
+        if proc.proc.stdin is not None:
+            proc.proc.stdin.close()
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    error = _record(tmp_path / "out" / "r")["error"]
+    assert error["cause"] == {
+        "type": "RuntimeError",
+        "message": "the failing firing",
+        "entityInstancePath": ["f"],
+    }, error
+    assert error["entityInstancePath"] == ["f"]
+    outcomes = sorted((f["instance"], f["outcome"]) for f in error["firingsFailedOrStopped"])
+    assert outcomes == [("a", "stopped"), ("f", "failed")]
 
 
 class _Silent:
@@ -2143,6 +2270,12 @@ def test_an_http_media_request_is_cancelled_by_the_first_ctrl_c(tmp_path: Path) 
         )
         assert "the request was cancelled (a server may still finish, and bill, it)" in firing[0]
         assert (out / "r" / "run.wf-checkpoint.json").is_file()
+        # The firing the stop cancelled is no cause of the stop: it did not fail.
+        error = _record(out / "r")["error"]
+        assert "cause" not in error, error
+        assert [(f["instance"], f["outcome"]) for f in error["firingsFailedOrStopped"]] == [
+            ("m", "stopped")
+        ]
         deadline = time.monotonic() + 5
         while "client gone" not in _HeldImages.seen and time.monotonic() < deadline:
             time.sleep(0.02)

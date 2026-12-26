@@ -1159,6 +1159,8 @@ def execute_plan(
 
             def _record_actor_fire(actor: RuntimeActor) -> None:
                 nonlocal steps
+                if actor.__dict__.pop("_wf_cut", False):
+                    return  # cut by the stop at once: no step (`_step_actor`)
                 steps += 1
                 if plan.queue_trace:
                     plan.queue_trace.record_fire(plan, actor)
@@ -1463,17 +1465,33 @@ def _step_actor_of_the_run(
         if stop is not None
         else None
     )
+    # The firing's record entry, which says how it ended once for every
+    # reader (`_settled`): an actor fires once at a time.
+    said = stop.firing(running) if stop is not None else None
+    actor.__dict__["_wf_firing"] = said
     try:
         with _atomic_firing() as firing:
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
     except BaseException as exc:
         _note_failed_firing(exc, plan, actor)
         if stop is not None:
-            stop.firing_ended(running, _how_it_ended(exc, plan), exc)
+            stop.firing_ended(running, _how_it_ended(exc, plan, actor), exc)
+        if said is not None:
+            # The record's cause is a firing that failed, never one stopped.
+            with contextlib.suppress(Exception):
+                exc._wfpy_outcome = said.outcome  # type: ignore[attr-defined]
         raise
+    finally:
+        actor.__dict__.pop("_wf_firing", None)
     if stop is not None:
         stop.firing_ended(running)
-    if fired and journal is not None:
+    # A firing the stop at once cut (`Firing.cut`, settled before its end)
+    # has no journal line and no step (`_record_actor_fire`): what it gave
+    # came of the stop's kill (a child ended early), and a resume replaying
+    # it would take that as the firing's result.
+    cut = said is not None and said.cut
+    actor.__dict__["_wf_cut"] = cut
+    if fired and journal is not None and not cut:
         journal.record(plan, actor, firing.taken, firing.put, context_version)
     return fired
 
@@ -1543,7 +1561,22 @@ def _dispatch_step(
         raise ValueError(f"Unknown actor kind: {actor.kind}")
 
 
-def _how_it_ended(exc: BaseException, plan: FifoPlan) -> str:
+def _a_generation(actor: RuntimeActor | None) -> bool:
+    """Whether *actor* is a generation agent (`GENERATION_TRANSPORTS`):
+    the only kind whose cancelled request is the stop's (a conversing
+    agent's error, whatever its type, is its own)."""
+    spec = getattr(getattr(actor, "meta", None), "agent_spec", None)
+    if spec is None:
+        return False
+    try:
+        return _normalize_agent_transport(spec) in GENERATION_TRANSPORTS
+    except Exception:  # noqa: BLE001 - not an agent the run could fire
+        return False
+
+
+def _how_it_ended(
+    exc: BaseException, plan: FifoPlan, actor: RuntimeActor | None = None
+) -> str:
     """How a firing that raised *exc* ended, ``stopped`` or ``failed``: the
     one rule of the run's events (`_agent_firing`) and of its record
     (`_stop_runtime.StopRequest.firing_ended`, from `_step_actor`). Stopped:
@@ -1551,11 +1584,31 @@ def _how_it_ended(exc: BaseException, plan: FifoPlan) -> str:
     question the stop cancelled."""
     if isinstance(exc, KeyboardInterrupt):
         return _stop_runtime.STOPPED
-    if _stop_runtime.in_force(plan.options.get("_wf_stop")) and (
-        generation_cancelled(exc) or isinstance(exc, ElicitationCancelled)
+    stop = plan.options.get("_wf_stop")
+    if _stop_runtime.in_force(stop) and (
+        (generation_cancelled(exc) and (actor is None or _a_generation(actor)))
+        or isinstance(exc, ElicitationCancelled)
     ):
         return _stop_runtime.STOPPED
+    if getattr(exc, "_wfpy_ended_by_sigint", False) and stop is not None and stop.arrived():
+        # A tool given the terminal, which the terminal's Ctrl-C ended with
+        # wfpy: the person stopped it (`_step_external_runtime`).
+        return _stop_runtime.STOPPED
     return _stop_runtime.FAILED
+
+
+def _settled(
+    actor: RuntimeActor, exc: BaseException, plan: FifoPlan
+) -> tuple[str, BaseException | None]:
+    """How the firing of *actor* that raised *exc* ended, as the run's record
+    says it (`_stop_runtime.Firing.settle`, decided once), and the error to
+    say with it: none for a firing the stop at once cut, whose error is the
+    stop's own doing. The events' end and the run's line read this."""
+    outcome = _how_it_ended(exc, plan, actor)
+    said: _stop_runtime.Firing | None = actor.__dict__.get("_wf_firing")
+    if said is None:
+        return outcome, exc
+    return said.settle(outcome, exc), (None if said.cut else exc)
 
 
 def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: bool) -> bool:
@@ -1566,7 +1619,7 @@ def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: b
     except BaseException as exc:
         events = actor.__dict__.pop("_wf_firing_events", None)
         if events is not None:
-            events.end(_how_it_ended(exc, plan), exc)
+            events.end(*_settled(actor, exc, plan))
         raise
     events = actor.__dict__.pop("_wf_firing_events", None)
     if events is not None:
@@ -2298,14 +2351,14 @@ def _step_agent(
         if not isinstance(_err_usage, dict) and isinstance(response_debug_meta, dict):
             # A generation agent on an image server counts its own requests.
             _err_nr = response_debug_meta.get("requests", 0)
-        if _stop_runtime.in_force(plan.options.get("_wf_stop")) and (
-            (is_generation and generation_cancelled(agent_error))
-            or isinstance(agent_error, ElicitationCancelled)
-        ):
-            # The person asked for the stop: the firing it cancelled did not fail.
+        ended, said_error = _settled(actor, agent_error, plan)
+        if ended == _stop_runtime.STOPPED:
+            # The person asked for the stop: the firing it cancelled, or the
+            # stop at once cut, did not fail.
             print(
                 f"[wfpy][agent] {actor.name} stopped on fire #{actor.fire_count} "
-                f"by the run's stop (Ctrl-C): {agent_error}"
+                "by the run's stop (Ctrl-C)"
+                + (f": {agent_error}" if said_error is not None else "")
             )
         else:
             print(
@@ -3749,6 +3802,19 @@ def run(
         elif last_active_entries and not a_stop:
             error_info["entityInstanceName"] = last_active_entries[-1].entity_instance_name
         cause = exc.__cause__ if isinstance(exc, KeyboardInterrupt) else None
+        if getattr(cause, "_wfpy_outcome", _stop_runtime.FAILED) != _stop_runtime.FAILED:
+            # A firing the stop cancelled or cut is no cause: the failure the
+            # stop met, if any, is the first firing that failed.
+            cause = None
+            failed = [f for f in stop.not_well if f.outcome == _stop_runtime.FAILED]
+            if failed:
+                error_info["cause"] = {
+                    "type": failed[0].error_type or "Exception",
+                    "message": failed[0].error or "",
+                    "entityInstancePath": list(failed[0].path),
+                }
+                error_info["entityInstanceName"] = failed[0].path[-1]
+                error_info["entityInstancePath"] = list(failed[0].path)
         if isinstance(cause, Exception):
             # A firing that failed while the stop waited for it: the run is
             # stopped, and the failure kept beside the stop; its node is the

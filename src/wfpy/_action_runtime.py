@@ -178,7 +178,14 @@ def _try_fire_action(
         else:
             result = adef.fn(actor.instance, *flat_args)
     except Exception as e:
-        logger.error("Action %s.%s raised: %s", actor.name, adef.name, e)
+        # Said as the firing ended (`runner._settled`): a firing the stop at
+        # once cut, whose end is the stop's doing, did not fail.
+        from wfpy.runner import _settled
+
+        if _settled(actor, e, plan)[0] == "stopped":
+            logger.info("Action %s.%s stopped by the run's stop", actor.name, adef.name)
+        else:
+            logger.error("Action %s.%s raised: %s", actor.name, adef.name, e)
         raise
     finally:
         _active_wf_config.reset(_wf_token)

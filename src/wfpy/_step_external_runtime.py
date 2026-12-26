@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -78,6 +79,30 @@ def _run_streaming(
     for thread in pumps:
         thread.join()
     return returncode, "".join(out_tail), "".join(err_tail)
+
+
+#: How long a tool given the terminal that ended by SIGINT waits for that
+#: SIGINT to be seen by wfpy: the terminal sends it to the whole group in
+#: one call, but wfpy sees it once its main thread has run the signal's C
+#: handler (`_stop_runtime.StopRequest.arrived`), which a loaded machine
+#: can delay past the tool's end by milliseconds; seconds wider.
+SIGINT_SEEN_S = 2.0
+
+
+def _ctrl_c_reached_wfpy(stop: Any) -> bool:
+    """Whether the SIGINT that ended a tool given the terminal reached wfpy
+    too (the terminal's Ctrl-C, to the group), within `SIGINT_SEEN_S`; a
+    SIGINT sent to the tool alone never does."""
+    from wfpy import _stop_runtime
+
+    if stop is None:
+        return False
+    deadline = time.monotonic() + SIGINT_SEEN_S
+    while not _stop_runtime.in_force(stop):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def _failure_output(stdout: str | None, stderr: str | None) -> str:
@@ -307,6 +332,27 @@ def _step_external(
     )
     if returncode != 0:
         stderr = _failure_output(stdout_text, stderr_text)
+        # Given the terminal, the tool is in wfpy's group: the terminal's
+        # Ctrl-C reached it with wfpy, and the person stopped it; it did not
+        # fail (`runner._how_it_ended`).
+        stop = plan.options.get("_wf_stop")
+        by_ctrl_c = (
+            tool_spec.inherit_stdio
+            and returncode in (-signal.SIGINT, 128 + signal.SIGINT)
+            and _ctrl_c_reached_wfpy(stop)
+        )
+        error = RuntimeError(
+            f"External tool {cmd!r} (actor {actor.name!r}) exited with code "
+            f"{returncode}:\n{stderr}"
+        )
+        if by_ctrl_c:
+            error._wfpy_ended_by_sigint = True  # type: ignore[attr-defined]
+        # The call's result says how the firing ended, as the record does
+        # (`runner._settled`): stopped by the terminal's Ctrl-C, or cut by
+        # the stop at once, it did not fail.
+        from wfpy.runner import _settled
+
+        status = "stopped" if _settled(actor, error, plan)[0] == "stopped" else "failed"
         try:
             _apply_context_patch(
                 plan,
@@ -319,7 +365,7 @@ def _step_external(
                             "path": f"tools.calls.{actor.name}",
                             "value": {
                                 "phase": "result",
-                                "status": "failed",
+                                "status": status,
                                 "exitCode": returncode,
                                 "stderr": stderr,
                                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -331,10 +377,7 @@ def _step_external(
             )
         except Exception:
             pass
-        raise RuntimeError(
-            f"External tool {cmd!r} (actor {actor.name!r}) exited with code "
-            f"{returncode}:\n{stderr}"
-        )
+        raise error
 
     # ── Post-validation: validate File outputs after subprocess ───────
     # Before they are enqueued, as for an agent (`runner._step_agent`): an
