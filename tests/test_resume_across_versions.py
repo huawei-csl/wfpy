@@ -19,7 +19,7 @@ import pytest
 
 import wfpy
 from wfpy import Port, action, connect, run, task, workflow
-from wfpy._checkpoint_runtime import graph_fingerprint
+from wfpy._checkpoint_runtime import GRAPH_SCHEME, graph_fingerprint
 from wfpy.runner import _build_workflow_graph, build_plan
 
 
@@ -70,16 +70,23 @@ def _failed_run(tmp_path: Path) -> Path:
 
 
 def _as_made_by(
-    run_dir: Path, version: str | None, graph: str = "the graph another wfpy read"
+    run_dir: Path,
+    version: str | None,
+    graph: str = "the graph another wfpy read",
+    scheme: int | None = None,
 ) -> None:
     """The run as another wfpy would have written it: its version (none
-    before 1.5.0), and a graph that wfpy read from the same source."""
+    before 1.5.0), its graph's scheme (none before `GRAPH_SCHEME` 2), and a
+    graph that wfpy read from the same source."""
 
     def changed(record: dict[str, Any]) -> dict[str, Any]:
         record = dict(record)
         record.pop("wfpyVersion", None)
+        record.pop("graphScheme", None)
         if version is not None:
             record["wfpyVersion"] = version
+        if scheme is not None:
+            record["graphScheme"] = scheme
         record["graph"] = graph
         return record
 
@@ -133,7 +140,7 @@ def test_a_run_of_another_wfpy_is_told_so(
 
 def test_a_run_of_this_wfpy_whose_wiring_changed_is_told_so(tmp_path: Path) -> None:
     run_dir = _failed_run(tmp_path)
-    _as_made_by(run_dir, wfpy.__version__)
+    _as_made_by(run_dir, wfpy.__version__, scheme=GRAPH_SCHEME)
     with pytest.raises(ValueError) as refused:
         run(flow, out_dir=str(tmp_path), resume_from=str(run_dir))
     assert str(refused.value).endswith(
@@ -177,9 +184,10 @@ def test_a_run_whose_nested_output_had_a_queue_is_refused(
 ) -> None:
     """A run of a wfpy whose nested workflow's output port had a queue of its
     own, its checkpoint or its journal, is refused, in `graph_changed`'s
-    words: no migration. A released wfpy before 1.5.0 recorded no version;
-    a build of 1.5.0 before the change says the version that runs, and is
-    told its wiring changed."""
+    words for a graph of another wfpy: no migration. A released wfpy before
+    1.5.0 recorded no version; a build of 1.5.0 before the change records
+    the version that runs and no `graphScheme`, and is told it was another
+    build, never that its wiring changed."""
     assert _fingerprint() != _EARLIER_GRAPH
     _Broken.on = True
     with pytest.raises(ValueError, match="gate is broken"):
@@ -194,11 +202,18 @@ def test_a_run_whose_nested_output_had_a_queue_is_refused(
         _Broken.on = True
     said = str(refused.value)
     where = run_dir / "run.wf-checkpoint.json" if at_step is None else run_dir
-    if version is None:
-        assert said.startswith(f"{where}: the workflow's graph is not the run's"), said
-        assert "a wfpy before 1.5.0" in said and "no queue of its own" in said, said
-    else:
-        assert said == (
-            f"{where}: the workflow's graph changed since the run (its actors, their kinds or "
-            "its connections). An action's code can change before a resume; its wiring cannot."
-        )
+    made_by = (
+        "a wfpy before 1.5.0" if version is None else f"another build of wfpy {wfpy.__version__}"
+    )
+    assert said.startswith(
+        f"{where}: the workflow's graph is not the run's (its actors, their kinds or its "
+        f"connections). The run was made by {made_by}, and this is wfpy {wfpy.__version__}, "
+    ), said
+    assert "no queue of its own" in said and "changed since the run" not in said, said
+
+
+def test_a_run_records_the_scheme_of_its_graph(tmp_path: Path) -> None:
+    run_dir = _failed_run(tmp_path)
+    checkpoint = json.loads((run_dir / "run.wf-checkpoint.json").read_text())
+    head = json.loads((run_dir / "run.wf-journal.jsonl").read_text().splitlines()[0])["header"]
+    assert checkpoint["graphScheme"] == head["graphScheme"] == GRAPH_SCHEME == 2

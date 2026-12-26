@@ -52,6 +52,27 @@ def _landing(queue: Any, via: tuple[Any, ...] = ()) -> Iterator[tuple[Any, tuple
         yield from _landing(target, (*via, queue))
 
 
+def _output_names(actor: Any) -> dict[int, tuple[str, Any, tuple[Any, ...]]]:
+    """Each queue a firing of *actor* puts on, by the name its journal entry
+    gives it: a queue of the actor's own plan by its id; one of another plan,
+    reached through a nested workflow's output port (`runner._Outlet`), by
+    that plan's instance path from the run's root, ``:``, and its id
+    (``:i.Out-->c.In`` on the top level, ``m:i.Out-->c.In`` inside ``m``), so
+    that no two queues of a run are named alike whatever their plans. Keyed
+    by the queue's identity: ``(name, queue, the outlets it goes through)``."""
+    names: dict[int, tuple[str, Any, tuple[Any, ...]]] = {}
+    for queues in actor.out_queues.values():
+        for queue in queues:
+            for final, via in _landing(queue):
+                if via:
+                    where = "/".join(via[-1].target_plan.overlay_path_prefix)
+                    name = f"{where}:{final.id}"
+                else:
+                    name = final.id
+                names.setdefault(id(final), (name, final, via))
+    return names
+
+
 def actor_path(plan: Any, actor: Any) -> str:
     """The actor's name, under the nested workflows it is in: ``child/leaf``."""
     return "/".join([*plan.overlay_path_prefix, actor.name])
@@ -99,11 +120,12 @@ class Journal:
         resumed_from: str | None = None,
         resumed_from_checkpoint: str | None = None,
     ) -> None:
-        from wfpy._checkpoint_runtime import wfpy_version
+        from wfpy._checkpoint_runtime import GRAPH_SCHEME, wfpy_version
 
         head: dict[str, Any] = {
             "version": VERSION,
             "wfpyVersion": wfpy_version(),
+            "graphScheme": GRAPH_SCHEME,
             "workflowName": workflow_name,
             "graph": graph,
         }
@@ -141,10 +163,12 @@ class Journal:
                 [queue.id, len(values), _digest([encode(v, path) for v in values])]
                 for queue, values in _grouped(taken)
             ]
-            entry["produced"] = [
-                [queue.id, [encode(v, f"{path}->{queue.id}") for v in values]]
-                for queue, values in _grouped(put)
-            ]
+            names = _output_names(actor)
+            produced: list[list[Any]] = []
+            for queue, values in _grouped(put):
+                name = names[id(queue)][0] if id(queue) in names else queue.id
+                produced.append([name, [encode(v, f"{path}->{name}") for v in values]])
+            entry["produced"] = produced
             entry.update(actor_state(actor, encode, path))
             if plan.context_version != context_version:
                 entry["context"] = {
@@ -226,21 +250,23 @@ class Journal:
                 return None
             taking.append((queue, count))
 
+        # A nested workflow's output edge (`runner._Outlet`) put its tokens
+        # on its parent's queues, which the entry names (`_output_names`):
+        # each is put back there, as it was then, and recorded on the edges
+        # it went through. An entry that names a queue the actor has not is
+        # another graph's: the replay stops there, before anything is taken.
+        out_queues = {name: (final, via) for name, final, via in _output_names(actor).values()}
+        for queue_id, _tokens in entry["produced"]:
+            if queue_id not in out_queues:
+                self.stop_replay(f"{entry['actor']}: no output queue {queue_id}")
+                return None
+
         due.popleft()
         taken: list[tuple[Any, Any]] = []
         for queue, count in taking:
             for _ in range(count):
                 taken.append((queue, queue.dequeue()))
 
-        # A nested workflow's output edge (`runner._Outlet`) put its tokens
-        # on its parent's queues, which the entry names: each is put back
-        # there, as it was then, and recorded on the edges it went through.
-        out_queues = {
-            final.id: (final, via)
-            for queues in actor.out_queues.values()
-            for queue in queues
-            for final, via in _landing(queue)
-        }
         put: list[tuple[Any, Any]] = []
         from wfpy._run_artifacts import _record_edge, _record_edge_token
 

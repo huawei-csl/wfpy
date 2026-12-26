@@ -126,15 +126,25 @@ On the way out there is no hand-over. A nested workflow's output port has no
 queue of its own (`runner._Outlet`, joined when the plan is built): the
 child's producer puts its token on the parent's queue of that edge, one a
 consumer where the output fans out, held by its firing and queued at its end
-like any output. Its journal entry names the parent's queue
-(`"produced": [["i.Out-->c.In", ...]]` for a producer `i/b`), and its
-replay puts the token there. A `File` output is copied into the folder of
-the run inside that firing, so the copy fails with it (the file removed, the
-input given back); a replayed one hands on the path the stopped run copied.
-The checkpoint and the trace name no queue for the child's output port; a
-checkpoint or journal of a wfpy before this change, for a workflow with a
-nested workflow, has another graph and is refused in
-`_checkpoint_runtime.graph_changed`'s words, with no migration.
+like any output. Its journal entry names the parent's queue by that queue's
+plan, `:` and its id (`"produced": [[":i.Out-->c.In", ...]]` for a producer
+`i/b` of a nested workflow `i` on the top level; `"m:i.Out-->c.In"` for a
+queue inside `m`; a queue of the producer's own plan by its bare id, as
+every other entry), so a queue of the child and one of the parent with the
+same id are two queues of the entry, and its replay puts each token back
+on its own. An entry that names a queue the actor has not stops the replay
+there, in words (`replayStopped`). A `File` output is copied into the
+folder of the run inside that firing, beside its name and renamed, so the
+copy fails with it (the file removed, the input given back) and a name a
+token carries is a whole file or none; a replayed one hands on the path the
+stopped run copied. The checkpoint and the trace name no queue for the
+child's output port, and the graph's fingerprint hashes each edge into it
+with the queues it puts on. The checkpoint and the journal's header record
+`graphScheme` (2) beside `wfpyVersion`; a checkpoint or journal of a wfpy
+before this change, or of a build of the same version from before it (no
+`graphScheme`), for a workflow with a nested workflow, has another graph
+and is refused in `_checkpoint_runtime.graph_changed`'s words for a run of
+another wfpy, with no migration.
 
 ### Write a checkpoint when a run fails
 

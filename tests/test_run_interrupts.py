@@ -2096,7 +2096,7 @@ def test_a_nested_workflows_output_is_where_the_look_found_it(tmp_path: Path, or
         assert trace["leftovers"] == on_the_parents, trace
         assert journalled == ["a", "i/b"], entries
         # The child's entry names the parent's queue it put the token on.
-        assert entries[1]["produced"] == [["i.Out-->c.In", ["x?!"]]], entries
+        assert entries[1]["produced"] == [[":i.Out-->c.In", ["x?!"]]], entries
         assert "firingsStillClosing" not in error, error
     elif order == "cut":
         assert (marks / "ended-before-the-trace-r").exists(), stderr

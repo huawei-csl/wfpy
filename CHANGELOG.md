@@ -775,11 +775,22 @@ and Claude Code a turn as well.
 - A nested workflow's output port has no queue in the plan (see Fixed):
   `run.wf-queues.json`, `run.wf-journal.jsonl` and `run.wf-checkpoint.json`
   name no `b.Out-->WF.Out` inside the child, and the journal entry of the
-  child's producer names the parent's queue it put the token on
-  (`["i.Out-->c.In", [...]]`). The graph's fingerprint changes with them:
-  a checkpoint or journal of an earlier wfpy, for a workflow with a nested
-  workflow, is refused ("the workflow's graph is not the run's ... and
-  gives a nested workflow's output port no queue of its own"), with no
+  child's producer names the parent's queue it put the token on by that
+  queue's plan, `:` and its id (`[":i.Out-->c.In", [...]]` for a queue of
+  the top level, `["m:i.Out-->c.In", [...]]` for one inside `m`; a queue of
+  the producer's own plan keeps its bare id), so that a queue of the child
+  and one of the parent with the same id stay two. The graph's
+  fingerprint hashes the child's edges into its output ports with the
+  queues each puts on, so moving which inner node feeds an output port is
+  a changed graph. The fingerprint of a workflow with a nested workflow
+  changes with them; that of any other is as it was. The checkpoint and
+  the journal's header of every run record `graphScheme` (2) beside
+  `wfpyVersion`. A checkpoint or journal of an earlier wfpy, or of a build
+  of this version from before the change (it records no `graphScheme`),
+  for a workflow with a nested workflow, is refused as read by another
+  wfpy ("the workflow's graph is not the run's ... The run was made by
+  another build of wfpy 1.5.0 ... and gives a nested workflow's output
+  port no queue of its own"), never as a changed wiring, with no
   migration; run it again from its start. A run resumed at a step hands on
   the `File` a replayed child firing copied in the stopped run's folder,
   where before it copied it again into its own, and so replays the firings
@@ -1204,6 +1215,12 @@ and Claude Code a turn as well.
   traceback.
 - A firing still writing its end past `CLOSING_WAIT_S` of a stop at once
   is listed in the record (`firingsStillClosing`, with what it had taken).
+- A firing whose journal entry could not be written queued its outputs
+  before its error reached the scheduler, and on a loaded machine a
+  consumer could start on them in between: the checkpoint then held the
+  consumer's firing and the journal its entry without its producer's. The
+  run is now failing from the moment the write fails, and no firing
+  starts after it.
 - A nested workflow's output was moved to its parent's queue by the
   scheduler, after the firing that made it, so a stop at once could find it
   on either queue or on none. A nested workflow's output port now has no
@@ -1212,10 +1229,13 @@ and Claude Code a turn as well.
   and queues it at its end, as any output, and a `File` output is copied
   into the run's folder inside that firing, so the copy fails or happens
   with it (a copy that fails fails the firing, its input given back and
-  the copy removed). The hand-over of a nested workflow's inputs, and of a
+  the copy removed); the copy is made beside its name and renamed, so a
+  process ended in the middle of it leaves no half file under the name a
+  token carries, where before it did. The hand-over of a nested workflow's inputs, and of a
   workflow instance's recorded outputs, is a firing of its own, whole: a
   stop at once that falls in it says the token taken in its record entry
-  (`taken`), where before the token was on no queue and in no entry.
+  (`taken`), where before the token was on no queue and in no entry, and
+  one that fails names the nested workflow in the run's error.
 - A firing that raised stayed in the live file's `active`
   (`run.wf-viewer.live.json`) until the run ended, so a reader saw a
   failed node running while the other firings, or a stop, went on. A

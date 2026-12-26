@@ -378,8 +378,14 @@ class _atomic_firing:
         outcome_of: "Callable[[BaseException], str] | None" = None,
         *,
         holds: "Iterable[Queue] | None" = None,
+        failing: "list[BaseException] | None" = None,
     ) -> None:
         self._actor = actor
+        # The run's failing errors (`run()`'s ``_wf_failing``), shared by its
+        # plans: an entry that could not be written fails the run, and is
+        # put there before the outputs are queued, so that no scheduler of
+        # the run starts a firing on them meanwhile.
+        self._failing = failing
         self._said = said
         self._outcome_of = outcome_of
         # The queues it holds its tokens for, when not its actor's outputs
@@ -469,6 +475,8 @@ class _atomic_firing:
                 return
             # It happened: its outputs are queued now, in the order it put
             # them, and it keeps what it took, whatever fails after this.
+            if self.unjournalled is not None and self._failing is not None:
+                self._failing.append(self.unjournalled)
             if holds:
                 for queue, value in self.put:
                     if queue in holds:
@@ -838,6 +846,9 @@ class FifoPlan:
         # to for its parent, and how many of each port its firing has
         # copied (`_streamed_output_path`, through its `_Outlet`s).
         self.streamed_out_dir: str = ""
+        # Its output ports' edges (`_Outlet`), in the order the child's
+        # edges had them: part of its graph (`_checkpoint_runtime._graph_shape`).
+        self.outlets: list[_Outlet] = []
         self._streamed_output_counts: dict[str, int] = {}
         self._streamed_output_lock = threading.Lock()
 
@@ -1068,6 +1079,7 @@ def _join_nested_outputs(plan: FifoPlan, actor: RuntimeActor, sub_plan: FifoPlan
         for edge in edges:
             targets = list(actor.out_queues.get(port_name, []))
             outlet = _Outlet(edge, sub_plan, port_name, targets, plan)
+            sub_plan.outlets.append(outlet)
             _retarget(sub_plan, edge, outlet)
             if edge in sub_plan.all_queues:
                 sub_plan.all_queues.remove(edge)
@@ -1351,9 +1363,16 @@ def _streamed_output_path(
         dst = out_dir / f"{stem}{ext}"
     else:
         dst = out_dir / f"{stem}__{index}{ext}"
+    # Made beside its name and renamed: the name a token carries is a whole
+    # file or none, whenever the process ends. Both go with a firing that
+    # does not happen (`_atomic_firing`); a part left by a process ended in
+    # the middle is a hidden `.part` no token names.
+    part = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.part")
     if copied is not None:
-        copied.append(str(dst))  # before the copy: a copy cut half way goes too
-    _copy_file_safe(locator, str(dst))
+        copied.extend((str(part), str(dst)))
+    _copy_file_safe(locator, str(part))
+    if os.path.exists(part):
+        os.replace(part, dst)
     return str(dst)
 
 
@@ -1529,7 +1548,9 @@ def execute_plan(
 
             def _submit_ready_actors() -> bool:
                 submitted = False
-                if _stop_runtime.in_force(stop):
+                if _stop_runtime.in_force(stop) or plan.options.get("_wf_failing"):
+                    # Stopping, or failing: a firing ended whose entry could
+                    # not be written, its error not yet out of its worker.
                     return False
                 for actor in _collect_ready_actors(plan, active_scopes):
                     if len(in_flight) >= worker_limit:
@@ -1721,7 +1742,7 @@ def _step_actor_of_the_run(
     if journal is not None and journal.replaying:
         # A replayed firing is a firing: its outputs are queued after its
         # entry, and it has happened whatever the entry's write does.
-        with _atomic_firing(actor) as replay:
+        with _atomic_firing(actor, failing=plan.options.get("_wf_failing")) as replay:
             replayed = journal.replay_firing(plan, actor, replay)
         replay.raise_unjournalled()
         if replayed is not None:
@@ -1742,7 +1763,12 @@ def _step_actor_of_the_run(
     said = stop.firing(running) if stop is not None else None
     actor.__dict__["_wf_firing"] = said
     try:
-        with _atomic_firing(actor, said, lambda exc: _how_it_ended(exc, plan, actor)) as firing:
+        with _atomic_firing(
+            actor,
+            said,
+            lambda exc: _how_it_ended(exc, plan, actor),
+            failing=plan.options.get("_wf_failing"),
+        ) as firing:
             fired = _dispatch_step(actor, plan, out_dir, verbose, active_scopes)
             # Its end, decided once (`_atomic_firing.happened`): a firing the
             # stop at once cut writes no entry. Before its outputs are
@@ -3421,6 +3447,8 @@ def _composite_part(actor: RuntimeActor, plan: FifoPlan, holds: list[Queue]) -> 
             yield part
             firing.happened()
     except BaseException as exc:
+        # The run's error names the nested workflow whose part failed.
+        _note_failed_firing(exc, plan, actor)
         if stop is not None:
             settled = said.outcome if said is not None else None
             stop.firing_ended(running, settled or _how_it_ended(exc, plan, actor), exc)
@@ -3655,7 +3683,11 @@ def _replay_from_step(plan: FifoPlan, workflow_name: str, source: Path, step: in
             f"{run_dir} is a run of {header.get('workflowName')!r}, not {workflow_name!r}"
         )
     if header.get("graph") != _checkpoint_runtime.graph_fingerprint(plan):
-        raise ValueError(_checkpoint_runtime.graph_changed(run_dir, header.get("wfpyVersion")))
+        raise ValueError(
+            _checkpoint_runtime.graph_changed(
+                run_dir, header.get("wfpyVersion"), header.get("graphScheme")
+            )
+        )
     if "inputs" not in header:
         reason = header.get("inputsNotSaved") or (
             f"it was itself resumed from {header.get('resumedFrom')!r}; resume at a step "
@@ -3975,6 +4007,10 @@ def run(
     # its nested workflows share.
     stop = _stop_runtime.StopRequest()
     plan.options["_wf_stop"] = stop
+    # The errors that fail the run before their firing's worker returns (an
+    # entry that could not be written, `_atomic_firing`): one for the run,
+    # which its nested workflows share; no firing starts once one is there.
+    plan.options["_wf_failing"] = []
     # The run's id, for what is said outside the run (a question's message).
     plan.options["_wf_run_id"] = rid
 

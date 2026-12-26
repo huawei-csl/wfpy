@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -321,6 +322,30 @@ def test_an_agents_turn_whose_entry_fails_is_not_asked_again(
     outputs = run(talked, out_dir=str(out), run_id="second", resume_from=str(out / "first"))
     assert outputs == {"Out": ["said?"]}
     assert calls == ["call"]
+
+
+def test_no_firing_starts_on_the_output_of_a_firing_whose_entry_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The order the reviewer of pull request 153 met once, forced: a firing
+    whose entry could not be written has queued its output, and its error
+    reaches the scheduler only when its worker has returned, which a loaded
+    machine delays past the scheduler's next look (0.1 s at most). No
+    firing starts on that output meanwhile: the run is failing from the
+    moment the write failed (``_wf_failing``), so the checkpoint holds the
+    output on its queue and no consumer's entry comes without its
+    producer's."""
+    real = runner._atomic_firing.raise_unjournalled
+
+    def late(self: Any) -> None:
+        if self.unjournalled is not None:
+            time.sleep(0.5)
+        real(self)
+
+    monkeypatch.setattr(runner._atomic_firing, "raise_unjournalled", late)
+    test_an_agents_turn_whose_entry_fails_is_not_asked_again(tmp_path, monkeypatch)
+    lines = (tmp_path / "wf-out" / "first" / "run.wf-journal.jsonl").read_text().splitlines()
+    assert [json.loads(line).get("actor") for line in lines[1:]] == []
 
 
 def test_a_firings_entry_comes_before_its_outputs_are_queued(

@@ -248,9 +248,11 @@ def test_a_producers_entry_names_the_parents_queue(tmp_path: Path) -> None:
     run(top, out_dir=str(tmp_path), run_id="r", max_workers=1)
     lines = (tmp_path / "r" / "run.wf-journal.jsonl").read_text().splitlines()[1:]
     produced = {(e["actor"], qid) for e in map(json.loads, lines) for qid, _tokens in e["produced"]}
-    assert ("c/u", "c.Out-->WF.Direct") in produced
-    assert ("c/u", "c.Out-->after.In") in produced
-    assert ("g/c/u", "g.Out-->WF.Deep") in produced
+    # A queue of another plan, by its plan's instance path (the top's is
+    # empty), ``:`` and its id.
+    assert ("c/u", ":c.Out-->WF.Direct") in produced
+    assert ("c/u", ":c.Out-->after.In") in produced
+    assert ("g/c/u", ":g.Out-->WF.Deep") in produced
     assert not any(actor == "c/b" for actor, _ in produced)  # an output nothing reads
 
 
@@ -464,3 +466,238 @@ def test_a_consumer_that_steps_before_its_child_ends_resumes_at_every_step(
         assert all(n == 1 for n in CALLS.by_actor.values()), (step, CALLS.by_actor)
         record = json.loads((tmp_path / f"at{step}" / "run.wf-run.json").read_text())
         assert "replayStopped" not in record, (step, record["replayStopped"])
+
+
+# ── A queue of the child and one of the parent with the same id ──────────
+
+
+@task
+class Times10:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x: int) -> int:
+        return x * 10
+
+
+@task
+class Plus1000:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x: int) -> int:
+        return x + 1000
+
+
+@task
+class PlusOne:
+    class Ports:
+        In = Port[int](direction="in")
+        Out = Port[int](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x: int) -> int:
+        return x + 1
+
+
+@task
+class TwoNumbers:
+    _n: int = 0
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    @guard(lambda self: self._n < 2)
+    def go(self) -> int:
+        self._n += 1
+        return self._n
+
+
+@workflow(inputs={"In": int}, outputs={"Out": int, "Side": int})
+def same_names():
+    i = Times10()
+    c = Plus1000()
+    connect("In", i.In)
+    connect(i.Out, c.In)  # the child's i.Out-->c.In
+    connect(i.Out, "Out")
+    connect(c.Out, "Side")
+
+
+@workflow(outputs={"Out": int, "Side": int})
+def same_names_above():
+    s = TwoNumbers()
+    i = same_names()
+    c = PlusOne()
+    connect(s.Out, i.In)
+    connect(i.Out, c.In)  # the parent's i.Out-->c.In
+    connect(c.Out, "Out")
+    connect(i.Side, "Side")
+
+
+def test_a_childs_queue_and_its_parents_of_one_id_are_two_queues_of_the_journal(
+    tmp_path: Path,
+) -> None:
+    """The child's producer ``i/i`` puts on the child's ``i.Out-->c.In`` and,
+    through its output port, on the parent's ``i.Out-->c.In``. Its journal
+    entry names a queue of its own plan by its id and a queue of another
+    plan by that plan's instance path, ``:`` and its id (the run's top
+    level an empty path): ``[["i.Out-->c.In", [10]], [":i.Out-->c.In",
+    [10]]]``. A resume at each step puts each token back on its queue."""
+    whole = run(same_names_above, out_dir=str(tmp_path), run_id="first", max_workers=1)
+    assert whole == {"Out": [11, 21], "Side": [1010, 1020]}
+    first = tmp_path / "first"
+    lines = (first / "run.wf-journal.jsonl").read_text().splitlines()[1:]
+    produced = [e["produced"] for e in map(json.loads, lines) if e["actor"] == "i/i"]
+    assert produced == [
+        [["i.Out-->c.In", [10]], [":i.Out-->c.In", [10]]],
+        [["i.Out-->c.In", [20]], [":i.Out-->c.In", [20]]],
+    ], produced
+    for step in range(len(_trace(first)["steps"]) + 1):
+        outputs = run(
+            same_names_above, out_dir=str(tmp_path), run_id=f"at{step}",
+            resume_from=str(first), at_step=step, max_workers=1,
+        )  # fmt: skip
+        assert outputs == whole, step
+        record = json.loads((tmp_path / f"at{step}" / "run.wf-run.json").read_text())
+        assert "replayStopped" not in record, (step, record["replayStopped"])
+
+
+def test_an_entry_naming_a_queue_its_actor_has_not_stops_the_replay_in_words(
+    tmp_path: Path,
+) -> None:
+    run(top, out_dir=str(tmp_path), run_id="first", max_workers=1)
+    journal = tmp_path / "first" / "run.wf-journal.jsonl"
+    journal.write_text(journal.read_text().replace(":c.Out-->after.In", ":c.Out-->gone.In"))
+    steps = len(_trace(tmp_path / "first")["steps"])
+    outputs = run(
+        top, out_dir=str(tmp_path), run_id="again", resume_from=str(tmp_path / "first"),
+        at_step=steps, max_workers=1,
+    )  # fmt: skip
+    assert {k: sorted(v) for k, v in outputs.items()} == _WHOLE
+    record = json.loads((tmp_path / "again" / "run.wf-run.json").read_text())
+    assert record["replayStopped"] == "c/u: no output queue :c.Out-->gone.In"
+
+
+# ── The graph covers which inner node feeds a nested output ──────────────
+
+
+_WIRE = {"to": "x"}
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str})
+def rewired():
+    x = Up()
+    y = Bang()
+    connect("In", x.In)
+    connect("In", y.In)
+    if _WIRE["to"] == "x":
+        connect(x.Out, "Out")
+    else:
+        connect(y.Out, "Out")
+
+
+@workflow(outputs={"Out": str})
+def around_rewired():
+    n = Count()
+    k = rewired()
+    connect(n.Out, k.In)
+    connect(k.Out, "Out")
+
+
+@pytest.mark.parametrize("at_step", [None, 2, 4], ids=["checkpoint", "step-2", "step-4"])
+def test_a_child_whose_output_is_fed_by_another_node_is_a_changed_graph(
+    tmp_path: Path, at_step: int | None
+) -> None:
+    _WIRE["to"] = "x"
+    try:
+        before = _plan(around_rewired)
+        CALLS.broken = {"bang"}
+        with pytest.raises(ValueError, match="is broken"):
+            run(around_rewired, out_dir=str(tmp_path), run_id="first", max_workers=1)
+        CALLS.broken = set()
+        _WIRE["to"] = "y"
+        from wfpy._checkpoint_runtime import graph_fingerprint
+
+        assert graph_fingerprint(_plan(around_rewired)) != graph_fingerprint(before)
+        with pytest.raises(ValueError, match="the workflow's graph changed since the run"):
+            run(
+                around_rewired, out_dir=str(tmp_path), resume_from=str(tmp_path / "first"),
+                at_step=at_step, max_workers=1,
+            )  # fmt: skip
+    finally:
+        _WIRE["to"] = "x"
+
+
+# ── A copy is whole or absent ─────────────────────────────────────────────
+
+
+_CUT_COPY = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, {tests!r})
+import wfpy.runner as runner
+import test_nested_outputs_on_the_parents_queue as t
+from wfpy import run
+
+
+def copy(src, dst):
+    data = Path(src).read_bytes()
+    with open(dst, "wb") as f:
+        f.write(data[: len(data) // 2])
+        f.flush()
+        os._exit(9)  # the process ends with the copy half made
+
+
+runner._copy_file_safe = copy
+run(t.files_only, out_dir={out!r}, run_id="cut", max_workers=1)
+"""
+
+
+@workflow(outputs={"Out": File(ext=".txt")})
+def files_only():
+    n = Count()
+    f = files()
+    connect(n.Out, f.In)
+    connect(f.Out, "Out")
+
+
+def test_a_copy_cut_half_way_leaves_no_file_a_token_names(tmp_path: Path) -> None:
+    """A nested `File` output is copied beside its name and renamed, so a
+    process ended in the middle of the copy leaves the name absent, never
+    half a file under it."""
+    import subprocess
+    import sys
+
+    code = _CUT_COPY.format(tests=str(Path(__file__).parent), out=str(tmp_path))
+    ended = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert ended.returncode == 9, ended.stderr
+    work = tmp_path / "cut" / "work"
+    assert (tmp_path / "cut" / "scratch" / "t1.txt").read_text() == "t1"
+    assert not list(work.glob("f__Out__*.txt")), list(work.iterdir())
+
+
+# ── A feed that fails is said of its nested workflow ─────────────────────
+
+
+def test_a_feed_that_fails_names_its_nested_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wfpy.runner as runner
+
+    def fails(actor: Any, sub_plan: Any) -> None:
+        actor.in_queues["In"][0].dequeue()
+        raise RuntimeError("feed fails")
+
+    monkeypatch.setattr(runner, "_feed_sub_plan", fails)
+    with pytest.raises(RuntimeError, match="feed fails"):
+        run(files_only, out_dir=str(tmp_path), run_id="r", max_workers=1)
+    error = json.loads((tmp_path / "r" / "run.wf-run.json").read_text())["error"]
+    assert (error["entityInstanceName"], error["entityInstancePath"]) == ("f", ["f"]), error
+    checkpoint = json.loads((tmp_path / "r" / "run.wf-checkpoint.json").read_text())
+    (queue,) = [q for q in checkpoint["plan"]["queues"] if q["id"] == "n.Out-->f.In"]
+    assert len(queue["tokens"]) == 3  # the one the feed took given back
