@@ -1546,6 +1546,10 @@ class _Flow:
         self._own: set[str] = set()
         self._count: list[int] = parent._count if parent is not None else [0]
         self.followed_loops: set[int] = parent.followed_loops if parent is not None else set()
+        # Every node of the reading by its key, and the warnings of the blocks
+        # it does not read (`_unread_blocks`): one of each for the workflow.
+        self.made: dict[int, dict[str, Any]] = parent.made if parent is not None else {}
+        self.unread: list[dict[str, Any]] = parent.unread if parent is not None else []
         # Where the workflow's body was when a helper's node was made: the
         # helper's call (the run reads the body's frame, `_node_names`).
         self.call_site: tuple[int, int | None] | None = parent.call_site if parent else None
@@ -3140,6 +3144,39 @@ class RewriteEngine:
             flow.bind(stmt.target.value, last)
             flow.followed_loops.add(place.start.line)
 
+    def _note_unread_block(
+        self, stmt: cst.CSTNode, flow: _Flow, place: tuple[int, int | None] | None
+    ) -> None:
+        """Say a block of the body this reading does not read, where it
+        writes anything of the graph (`_unread_blocks`): on the graph, at the
+        block's line, and on each node the block uses by a name that holds
+        it there. Nothing is drawn for it."""
+        from wfpy._unread_blocks import CODE, Reader, block_kind, graph_entry, node_message
+
+        kind = block_kind(stmt)
+        if kind is None or place is None:
+            return
+        reader = self.__dict__.get("_unread_reader")
+        if reader is None:
+            reader = Reader(self.file_path, self._index())
+            self.__dict__["_unread_reader"] = reader
+        writes, names = reader.block(stmt)
+        if not writes:
+            return
+        line = place[0]
+        entry = graph_entry(self.file_path, kind, line, writes)
+        if not any(e.get("message") == entry["message"] for e in flow.unread):
+            flow.unread.append(entry)
+        message = node_message(kind, line, writes)
+        for name in names:
+            key = flow.lookup(name)
+            node = flow.made.get(key) if key is not None else None
+            if node is None:
+                continue
+            said = node.setdefault("metadata", {}).setdefault("diagnostics", [])
+            if not any(d.get("message") == message for d in said):
+                said.append({"severity": "warning", "code": CODE, "message": message})
+
     def _body_names(self, fn: cst.FunctionDef | None) -> Any:
         """`_node_names`' reading of workflow function ``fn``, from the
         engine's text; ``None`` where that text is not Python's to parse."""
@@ -3297,6 +3334,9 @@ class RewriteEngine:
             # starts again for each workflow's graph (`_made_name`).
             saved_counts = self.__dict__.get("_made_counts")
             self._made_counts: dict[str, int] = {}
+            # What the blocks the reading does not read write of the graph,
+            # for the export to say (`export_workflow_graph`).
+            self.__dict__["_unread_blocks"] = flow.unread
             try:
                 return self._collect_static_graph_items(
                     body,
@@ -3326,6 +3366,7 @@ class RewriteEngine:
             node["_made"] = made
             node["_type"] = callee.rsplit(".", 1)[-1].split("(")[0].strip()
             node["_at"] = current.call_site or _place(at)
+            current.made[node["_key"]] = node
 
         def _loc(node: cst.CSTNode) -> dict[str, Any] | None:
             # Best-effort source location from libcst PositionProvider metadata.
@@ -3363,8 +3404,10 @@ class RewriteEngine:
                 # `for x in [Up(), p]:`: the nodes its list makes, and the
                 # last one, which `x` holds after it. Its body is not read.
                 self._read_loop_header(stmt, flow, nodes, bindings, scope, _loc, _made)
+                self._note_unread_block(stmt, flow, _place(stmt))
                 continue
             if not isinstance(stmt, cst.SimpleStatementLine):
+                self._note_unread_block(stmt, flow, _place(stmt))
                 continue
             for simple in stmt.body:
                 # A name bound again stands for what it is bound to now: a
@@ -4883,6 +4926,7 @@ class RewriteEngine:
             nodes, edges, instance_to_type = self._collect_static_graph_items(
                 body, positions=self._source_positions(), workflow_fn=fn
             )
+            unread: list[dict[str, Any]] = list(self.__dict__.get("_unread_blocks") or [])
         finally:
             self._made_counts = saved_counts if saved_counts is not None else {}
         # Additively attach canonical, stable element ids (contract v2) without
@@ -4916,6 +4960,10 @@ class RewriteEngine:
         if elsewhere:
             graph["partial"] = True
             graph["errors"] = elsewhere
+        if unread:
+            # A warning, no fault: the graph is not `partial` for it. It is
+            # in `errors`, the one list of the graph an editor shows.
+            graph.setdefault("errors", []).extend(unread)
         if parents:
             factory_fn = parents[-1]
             helper_parameters = self._helper_default_parameters(factory_fn)
