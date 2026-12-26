@@ -4105,7 +4105,14 @@ def run(
         thread has written its own; the live files gone. The last step a
         resume can start at, as the files on disk say it (the record's
         `resumableAtStep`), never the scheduler's count, which a firing that
-        ends meanwhile raises past the trace written."""
+        ends meanwhile raises past the trace written.
+
+        When the run's thread holds the record and has not written it (past
+        RECORD_WAIT_S), its writes are given up as a writer's of the stop's
+        own (`_cut_stopped_writes`): the folder stands as it is from then
+        on, and the ledger's line is the stop's to append unless the run's
+        thread appended it first (`_run_finalization.Ledger`)."""
+        runs_writing = not record and not control.record_written
         try:
             if record:
                 # The firings that had ended at the look, whole in the files.
@@ -4117,6 +4124,8 @@ def run(
             _cleanup_live_files()
         if record and control.resumable_at is not None:
             return control.resumable_at
+        if runs_writing:
+            return _cut_stopped_writes()
         step = _journal_runtime.resumable_step(run_out_dir)
         control.resume_by = _journal_runtime.resume_by(run_out_dir, step, resumed_from_checkpoint)
         return step
@@ -4138,7 +4147,8 @@ def run(
             _cleanup_live_files()
 
     def _cut_stopped_writes() -> int:
-        """Past RECORD_WRITE_S of a stop at once: the record's and trace's
+        """Past RECORD_WRITE_S of a stop at once, or past RECORD_WAIT_S of
+        the run's thread that holds the record: the record's and trace's
         writes given up, and the step a resume can start at. The ledger's
         line appended here, unless the record's writer did: the run
         happened, its folder holds a record or says it has none

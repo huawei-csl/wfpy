@@ -2351,6 +2351,84 @@ def test_a_stop_at_once_whose_record_was_given_up_says_so_in_the_ledger(
     assert "recordWritten" not in _ledger_line(out, "again")
 
 
+#: The record's write of the run's own thread, after a first stop, held:
+#: until the stop at once has given up on the run's writes
+#: (``until-the-cut``), or until the process ends (``held``).
+_RUNS_RECORD_HELD = """
+import os, pathlib, threading, time
+import wfpy._run_artifacts as _art
+import wfpy._run_finalization as _fin
+
+_MARKS = pathlib.Path(os.environ["MARKS"])
+_HOLD = os.environ["HOLD"]
+_write = _fin._write_text_atomic
+
+
+def _held_record(path, text):
+    if path.name == "run.wf-run.json" and threading.current_thread().name == "wfpy-run":
+        (_MARKS / "runs-record-held").touch()
+        deadline = time.monotonic() + 60
+        while str(path.parent) not in _art._CUT and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if _HOLD == "held":
+            time.sleep(60)
+    return _write(path, text)
+
+
+_fin._write_text_atomic = _held_record
+"""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("hold", ["until-the-cut", "held"])
+def test_a_stop_at_once_takes_the_ledger_over_from_the_runs_thread(
+    tmp_path: Path, hold: str
+) -> None:
+    """A stop at once that came while the run's own thread wrote its record
+    (a first stop's, past RECORD_WAIT_S) left the ledger without the run:
+    the process ended before that thread appended its line. The stop gives
+    up on the run's writes as on its own writer's and the line is appended
+    once, by whichever of the two comes first, true about the record
+    (``recordWritten: false``, the folder has none), and saying how the run
+    is resumed (from its checkpoint, written before the record), as the
+    printed line does; a resume from the ledger's line gives a whole run's
+    output."""
+    source = tmp_path / "chain.py"
+    source.write_text(_CUT_FLOW)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    out = tmp_path / "out"
+    env = {**_env(tmp_path), "RUN": "r", "HOLD": hold}
+    argv = ["run", str(source), "--out-dir", str(out), "--run-id", "r", "--input", "Text=x"]
+    boot = _BOOT + _RUNS_RECORD_HELD + "from wfpy.cli import main; main()"
+    proc = _Child(tmp_path, [sys.executable, "-c", boot, "wfpy", *argv], env)
+    _wait_for(marks / "holding-r", proc)
+    _interrupt(proc, "pid")
+    _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
+    (marks / "go-r").touch()
+    _wait_for(marks / "runs-record-held", proc)
+    _interrupt(proc, "pid")
+    code, _, stderr, _ = _ended(proc, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    run_dir = out / "r"
+    assert not (run_dir / "run.wf-run.json").exists()
+    assert not [p.name for p in run_dir.iterdir() if p.name.endswith(".tmp")]
+    entry = _ledger_line(out, "r")
+    assert entry["recordWritten"] is False, entry
+    assert entry["error"]["resumeBy"] == "checkpoint", entry
+    line = _lines(stderr)[-1]
+    assert line.startswith("wfpy: run r stopped; resume it: wfpy run "), line
+    assert f"--resume-from={run_dir.resolve()}" in shlex.split(line.split(": ", 2)[-1]), line
+
+    resumed = _wfpy(
+        tmp_path, "run", str(source), "--out-dir", str(out), "--run-id", "again",
+        "--resume-from", entry["outDir"], env={**_env(tmp_path), "RUN": "resumed"},
+    )  # fmt: skip
+    code, stdout, stderr, _ = _ended(resumed, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == "Out: x?!?", stdout
+
+
 #: The checkpoint of a run that did not finish not written (a full disk).
 _NO_CHECKPOINT = """
 import wfpy._checkpoint_runtime as _checkpoint
@@ -2655,6 +2733,56 @@ def test_a_resumed_run_of_a_resumed_run_stopped_at_once_resumes_from_the_first(
         env={**_env(tmp_path), "SPAWN_S": "0.1"},
     )  # fmt: skip
     code, stdout, stderr, _ = _ended(f, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == _SPAWNED_WHOLE, stdout
+
+
+@pytestmark_posix
+def test_a_first_stop_of_a_resumed_run_without_its_checkpoint_resumes_from_the_first(
+    tmp_path: Path,
+) -> None:
+    """A run resumed from a checkpoint and stopped by one Ctrl-C, whose own
+    checkpoint could not be written, has no step to be resumed at (its
+    journal holds no inputs): its record says ``resumedFromCheckpoint`` and
+    its line points at the checkpoint it was resumed from. Resumed from the
+    record alone, and by the line as printed, it gives a whole run's
+    outputs."""
+    source = _project(tmp_path)
+    out = tmp_path / "out"
+    a, _ = _first_stopped(tmp_path, source, out)
+    expected = str((a / "run.wf-checkpoint.json").resolve())
+    b = _Child(
+        tmp_path,
+        [sys.executable, "-c", _BOOT + _NO_CHECKPOINT + "from wfpy.cli import main; main()"]
+        + ["wfpy", "run", str(source), "--workflow", "spawned", "--out-dir", str(out)]
+        + ["--run-id", "b", "--resume-from", str(a)],
+        {**_env(tmp_path), "SPAWN_S": "1"},
+    )
+    _wait_for(tmp_path / "marks" / "child-2", b)
+    _interrupt(b, "pid")
+    code, _, stderr, _ = _ended(b, 30)
+    assert code == -signal.SIGINT and "Traceback" not in stderr, stderr
+    assert not (out / "b" / "run.wf-checkpoint.json").exists()
+    record = _record(out / "b")
+    assert record["resumedFromCheckpoint"] == expected, record
+    assert record["error"]["resumeBy"] == "resumedFromCheckpoint", record["error"]
+    assert "resumableAtStep" not in record["error"]
+    line = _lines(stderr)[-1]
+    assert line.startswith(
+        "wfpy: run b stopped, without a checkpoint a resume takes; it was resumed from a "
+        "checkpoint and cannot be resumed at a step; resume from that checkpoint again: "
+    ), line
+    assert f"--resume-from={expected}" in shlex.split(line.split(": ", 2)[-1]), line
+
+    by_record = _wfpy(
+        tmp_path, *_resume_by_the_record(tmp_path, source, out / "b", "c"),
+        env={**_env(tmp_path), "SPAWN_S": "0.1"},
+    )  # fmt: skip
+    code, stdout, stderr, _ = _ended(by_record, 60)
+    assert code == 0, stderr
+    assert _outputs(stdout) == _SPAWNED_WHOLE, stdout
+    by_line = _as_printed(tmp_path, line, env={**_env(tmp_path), "SPAWN_S": "0.1"})
+    code, stdout, stderr, _ = _ended(by_line, 60)
     assert code == 0, stderr
     assert _outputs(stdout) == _SPAWNED_WHOLE, stdout
 

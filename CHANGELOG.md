@@ -1161,7 +1161,9 @@ and Claude Code a turn as well.
   a record, or none at all if the process ended first. The line is now
   appended once, by the record's writer or by the stop, and says
   `recordWritten: false` and how the run is resumed, as the printed line
-  does.
+  does. The same holds when the run's own thread held the record (a first
+  stop's, or a finished run's) and was still writing it when a stop at
+  once came: the stop gives up on its writes too, past `RECORD_WAIT_S`.
 - Only a stop at once's record said how its run is resumed; a first stop's
   line named a checkpoint even when none could be written. Every record of
   a run that did not finish now says `error.resumeBy` (the checkpoint is
