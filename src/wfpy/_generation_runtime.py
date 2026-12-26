@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from wfpy._stdio_runtime import say
 from wfpy.connectors import HUB_ID, SettingRefused
 
 if TYPE_CHECKING:
@@ -1421,7 +1422,7 @@ class LocalModels:
             if first:
                 latch = self._said[host.spec] = _Latch()
         for line in unread:
-            print(f"{prefix} not in the estimate of the run's local models: {line}")
+            say(f"{prefix} not in the estimate of the run's local models: {line}")
         if latch is None:
             return
         if not first:
@@ -1435,10 +1436,10 @@ class LocalModels:
             except ModelHostInterrupted:
                 raise
             except Exception as exc:  # noqa: BLE001 - one line of a log: the load says the rest
-                print(f"{prefix} no estimate of the run's local models: {exc}")
+                say(f"{prefix} no estimate of the run's local models: {exc}")
                 return
             for line in estimate_lines(reply, host.spec, {k: r for k, (_l, r) in models.items()}):
-                print(f"{prefix} {line}")
+                say(f"{prefix} {line}")
         finally:
             latch.set()
 
@@ -1679,7 +1680,7 @@ def invoke_generation(
             "pid": host.pid,
         }
         if started:
-            print(
+            say(
                 f"[wfpy][agent] model host '{host.spec.name}' started "
                 f"(python {host.python_version}, pid {host.pid})"
             )
@@ -1735,7 +1736,7 @@ def invoke_generation(
         def on_event(event: dict[str, Any]) -> None:
             kind = event.get("event")
             if kind == "waiting" and event.get("for") == "room":
-                print(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
+                say(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
             elif kind == "waiting":
                 holder = event.get("holder")
                 held = f"{holder} is generating" if holder else "another generation holds it"
@@ -1743,7 +1744,7 @@ def invoke_generation(
                     what = f"model {name}"
                 else:
                     what = f"the device of host '{host.spec.name}'"
-                print(f"[wfpy][agent] {instance} waiting for {what} ({held})")
+                say(f"[wfpy][agent] {instance} waiting for {what} ({held})")
             if callable(publish):
                 fields = {k: v for k, v in event.items() if k not in ("id", "event")}
                 publish({"type": f"agent.generation.{kind}", **fields})
@@ -1756,7 +1757,7 @@ def invoke_generation(
         def on_load_event(event: dict[str, Any]) -> None:
             said.event(event)
             if event.get("event") == "waiting" and event.get("for") == "room":
-                print(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
+                say(f"[wfpy][agent] {instance} {_room_line(event, host.spec.name)}")
             # A load's wait for room is said in the stream too: a firing that
             # waits for another model's generation is not one that hangs.
             if callable(publish) and event.get("event") in ("downloading", "downloaded", "waiting"):
@@ -1769,7 +1770,7 @@ def invoke_generation(
             for ended in loaded.get("endedEmpty") or []:
                 print(f"[wfpy][agent] {instance}: {_ended_empty(ended, name)}")
             for made in loaded.get("madeRoom") or []:
-                print(f"[wfpy][agent] {instance}: {_made_room(made, name)}")
+                say(f"[wfpy][agent] {instance}: {_made_room(made, name)}")
             load_ms = int(loaded.get("loadMs") or 0)
             if load_ms:
                 took = f"{load_ms} ms" if load_ms < 1000 else f"{load_ms / 1000:.1f} s"
@@ -1778,19 +1779,19 @@ def invoke_generation(
                 if isinstance(again, dict):
                     if isinstance(local, LocalModels):
                         local.note_reload(host.spec.name, load_ms)
-                    print(
+                    say(
                         f"[wfpy][agent] {instance}: loaded {name} again in {took}{details}; "
                         f"it had been released {again.get('why')}, {again.get('agoS')} s before"
                     )
                 else:
-                    print(f"[wfpy][agent] {instance}: loaded {name} in {took}{details}")
+                    say(f"[wfpy][agent] {instance}: loaded {name} in {took}{details}")
                 for note in loaded.get("notes") or []:
-                    print(f"[wfpy][agent] {instance}: {note}")
+                    say(f"[wfpy][agent] {instance}: {note}")
 
         def on_released(said: str, times: int) -> None:
             # Another firing's error released the model this one waited for.
             again = "again" if times == 1 else f"again ({times} times)"
-            print(f"[wfpy][agent] {instance}: {said}; loading it {again}")
+            say(f"[wfpy][agent] {instance}: {said}; loading it {again}")
 
         loaded, reply = generate(
             host,
@@ -1810,7 +1811,7 @@ def invoke_generation(
         for adapter in adapters:
             ms = int(adapter.get("loadMs") or 0)
             took = f"{ms} ms" if ms < 1000 else f"{ms / 1000:.1f} s"
-            print(
+            say(
                 f"[wfpy][agent] {instance}: loaded LoRA {adapter.get('name')} into {name} in "
                 f"{took} ({int(adapter.get('weightsMb') or 0):,} MB)"
             )
@@ -1823,7 +1824,7 @@ def invoke_generation(
                 frames = _video_figures(item, asked, reply.get("framesRule"))
             # A video's each port is a call of its own, with its own time.
             took = item.get("ms", reply.get("inferenceMs", 0))
-            print(
+            say(
                 f"[wfpy][agent] {instance} generated {port}: {item.get('width')}x"
                 f"{item.get('height')}{frames}, seed {seeds[port]}, "
                 f"{took} ms (waited {reply.get('waitMs', 0)} ms)"
@@ -1844,7 +1845,7 @@ def invoke_generation(
             if field in reply:
                 debug_meta[field] = reply[field]
         for note in reply.get("notes") or []:
-            print(f"[wfpy][agent] {instance}: {note}")
+            say(f"[wfpy][agent] {instance}: {note}")
         if adapters:
             debug_meta["adaptersLoaded"] = adapters
         if loras:
@@ -1853,18 +1854,18 @@ def invoke_generation(
             ]
         past = reply.get("overBudget")
         if isinstance(past, dict):
-            print(f"[wfpy][agent] {instance}: {_over_budget(past, host.spec, name)}")
+            say(f"[wfpy][agent] {instance}: {_over_budget(past, host.spec, name)}")
         after = reply.get("releasedAfter")
         if isinstance(after, dict):
             now = f"; {after['memoryNow']}" if after.get("memoryNow") else ""
-            print(
+            say(
                 f"[wfpy][agent] {instance}: released {name} after its firing "
                 f"({resolved.residency_said()}){now}"
             )
             debug_meta["releasedAfter"] = after
         unused = reply.get("negativePromptUnused")
         if isinstance(unused, dict):
-            print(f"[wfpy][agent] {instance}: {_negative_unused(unused)}")
+            say(f"[wfpy][agent] {instance}: {_negative_unused(unused)}")
         response = {"outputs": {port: str(written[port]["path"]) for port in written}}
         return json.dumps(response), [], None, debug_meta
     except Exception as exc:  # noqa: BLE001 - the 4-tuple carries it
@@ -2002,18 +2003,18 @@ class _DownloadLines:
                 if lora is not None
                 else f"model {describe_model(self.table)}"
             )
-            print(
+            say(
                 f"{self.prefix}: downloading {what} into the Hugging Face cache of host "
                 f"'{self.host}' ({event.get('cache')}); {ON_DISK_NOTE}"
             )
         elif kind == "downloading" and time.monotonic() - self.last >= PROGRESS_LINE_S:
             self.last = time.monotonic()
-            print(
+            say(
                 f"{self.prefix}: downloading {named}: {_megabytes(event.get('bytes'))} "
                 f"on disk so far, in {event.get('seconds')} s"
             )
         elif kind == "downloaded":
-            print(
+            say(
                 f"{self.prefix}: downloaded {named}: {_megabytes(event.get('bytes'))} "
                 f"in {event.get('seconds')} s"
             )

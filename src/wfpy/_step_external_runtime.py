@@ -22,6 +22,7 @@ from wfpy import _child_group, _run_folder
 from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._context_runtime import _actor_context_policy, _apply_context_patch
 from wfpy._run_artifacts import _record_edge_token
+from wfpy._stdio_runtime import say
 from wfpy._validation_runtime import run_port_validators
 from wfpy.core import TaskMeta
 
@@ -63,9 +64,18 @@ def _run_streaming(
     err_tail: collections.deque[str] = collections.deque(maxlen=_TAIL_LINES)
 
     def pump(stream: Any, sink: Any, tail: collections.deque[str]) -> None:
+        # A sink that fails (its reader gone, under a library caller whose
+        # streams wfpy does not keep) is written no more, and the tool's
+        # pipe is still read to its end: a pump that stopped would leave the
+        # tool blocked on a full pipe, and the firing waiting for it.
+        writing = True
         for line in stream:
-            sink.write(line)
-            sink.flush()
+            if writing:
+                try:
+                    sink.write(line)
+                    sink.flush()
+                except (OSError, ValueError):
+                    writing = False
             tail.append(line)
         stream.close()
 
@@ -326,7 +336,7 @@ def _step_external(
         )
         returncode, stdout_text, stderr_text = proc.returncode, proc.stdout, proc.stderr
     duration_ms = int((time.perf_counter() - tool_started) * 1000)
-    print(
+    say(
         f"[wfpy][tool] {actor.name} finished: duration={duration_ms}ms, exit_code={returncode}",
         flush=True,
     )

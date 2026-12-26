@@ -13,6 +13,7 @@ from typing import Any
 
 from wfpy._agent_tools_runtime import _resolve_api_key
 from wfpy._agent_validation_runtime import _is_resource_type
+from wfpy._stdio_runtime import say
 
 logger = logging.getLogger("wfpy")
 
@@ -972,7 +973,7 @@ def _print_agent_usage_summary(
         if cache_write or cache_read
         else ""
     )
-    print(
+    say(
         f"[wfpy][agent] {actor_name} usage: "
         f"{tok} tokens ({pt} prompt + {ct} completion), "
         f"{nr} requests{tool_round_str}{cache_str}{cost_str}"

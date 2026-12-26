@@ -57,6 +57,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from wfpy._stdio_runtime import say
+
 #: The longest the main thread sleeps between two looks at the run: the
 #: time a request takes to be seen when the signal woke another thread.
 POLL_S = 0.05
@@ -764,7 +766,7 @@ def _say_waiting(firings: list[Firing]) -> None:
     # What the run printed before it comes before it in a log of both
     # streams (stdout is a block, not a line, unless it is a terminal).
     _flush_stdout()
-    print(
+    say(
         f"wfpy: stopping: waiting for {names} to end; press Ctrl-C again to stop at once",
         file=sys.stderr,
         flush=True,
@@ -880,7 +882,7 @@ def end_the_processes() -> None:
         killer.start()
     if end_descendants(spare=spared) is None:
         _flush_stdout()  # what the run printed comes before, in a log of both
-        print(
+        say(
             "wfpy: the processes this run started could not be listed: none of them was ended",
             file=sys.stderr,
             flush=True,

@@ -19,6 +19,7 @@ from typing import Any
 from wfpy import _child_group, _run_folder
 from wfpy._generation_runtime import GENERATION_TRANSPORTS
 from wfpy._generation_runtime import start_summary as _generation_start_summary
+from wfpy._stdio_runtime import say
 from wfpy.core import AgentSpec
 
 #: Every name ``transport=`` takes, to the transport it is: the canonical
@@ -295,7 +296,7 @@ def _process_opencode_event(
     # ── Real-time emission ──────────────────────────────────────────
     if event_type in ("thinking", "reasoning") and event_text:
         preview = event_text[:200]
-        print(f"{emit_prefix} thinking: {preview}", flush=True)
+        say(f"{emit_prefix} thinking: {preview}", flush=True)
     elif event_type in ("tool_call", "tool_use", "mcp_call"):
         tool_name = ""
         if isinstance(part, dict):
@@ -312,10 +313,10 @@ def _process_opencode_event(
                 part.get("server") or part.get("mcpServer") or part.get("serverName") or ""
             ).strip()
         label = f"{server}.{tool_name}" if server and tool_name else (tool_name or event_type)
-        print(f"{emit_prefix} tool: {label}", flush=True)
+        say(f"{emit_prefix} tool: {label}", flush=True)
     elif event_type in ("tool_result", "result") and event_text:
         preview = event_text[:120]
-        print(f"{emit_prefix} result: {preview}", flush=True)
+        say(f"{emit_prefix} result: {preview}", flush=True)
 
     # ── Accumulate text for final response ──────────────────────────
     if event_text:
