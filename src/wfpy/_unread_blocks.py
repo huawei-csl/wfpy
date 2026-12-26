@@ -15,12 +15,21 @@ names (code `block_not_read`). A block that writes nothing of the graph says
 nothing. Nothing is guessed: no node and no edge is drawn for such a block.
 
 Whether a call makes a node is read from what its name is bound to, without
-importing anything (`_project_index`): a class or a function with a
-decorator of wfpy's that makes a node type, a class derived from one, or a
-function of the project that writes the graph itself (a helper, a factory);
-a name of a module outside the project and outside the standard library may
-make one. A builtin, a name of the standard library or of wfpy, and a method
-of a value the body holds make none.
+importing anything (`_project_index`), by `Reader.makes_node`, which the
+static readings also ask before they draw a call as a node, so that what a
+block's warning counts as a node is what is drawn outside a block. It makes
+one: a class or a function with a decorator of wfpy's that makes a node
+type, a class derived from one, a function of the project that writes the
+graph itself (a helper, a factory), the call of what such a factory returns
+(`factory(...)()`). It makes none: a builtin, a name of the
+standard library (a function, a class, a module's attribute), wfpy's own
+names that are not node types, a method of a value, a class or a function of
+the project that is no node type and writes nothing of the graph. It is not
+known: a name a module outside the project and the standard library binds, a
+name of the body called by itself (it may hold a node's type), a module's
+name bound to something else than a definition; such a call is drawn as a
+node (withheld, its connections would be dropped) and says that its type is
+not read (code `type_not_read`).
 """
 
 from __future__ import annotations
@@ -36,9 +45,17 @@ import libcst as cst
 from wfpy._project_index import Definition, External, ProjectIndex, _past_aliases
 
 CODE = "block_not_read"
+TYPE_NOT_READ = "type_not_read"
+# What a call may write when what it is bound to is not known.
+_UNKNOWN = "unknown"
 
 # The decorators of wfpy whose class or function is a node's type.
-_NODE_DECORATORS = frozenset({"task", "agent", "tool", "viewer", "streamblocks", "workflow"})
+_NODE_DECORATORS = frozenset(
+    {"task", "agent", "tool", "viewer", "streamblocks", "workflow", "source", "context"}
+)
+# wfpy's own modules whose classes are node types (an agent's templates).
+_WFPY_NODE_MODULES = ("wfpy.templates",)
+_WFPY_DIR = Path(__file__).resolve().parent
 # The calls that write the graph by their name, and what they write.
 _GRAPH_CALLS = {
     "connect": "connections",
@@ -72,11 +89,14 @@ def block_kind(stmt: cst.CSTNode) -> str | None:
 
 
 def _cst_dotted(expr: cst.BaseExpression) -> str | None:
+    """`a.b.C` of a callee; `Port[str]` is `Port`'s (a type applied)."""
     if isinstance(expr, cst.Name):
         return expr.value
     if isinstance(expr, cst.Attribute):
         head = _cst_dotted(expr.value)
         return None if head is None else f"{head}.{expr.attr.value}"
+    if isinstance(expr, cst.Subscript):
+        return _cst_dotted(expr.value)
     return None
 
 
@@ -86,6 +106,8 @@ def _ast_dotted(expr: ast.expr) -> str | None:
     if isinstance(expr, ast.Attribute):
         head = _ast_dotted(expr.value)
         return None if head is None else f"{head}.{expr.attr}"
+    if isinstance(expr, ast.Subscript):
+        return _ast_dotted(expr.value)
     return None
 
 
@@ -160,7 +182,60 @@ class Reader:
             dotted = _cst_dotted(call.func)
             if dotted is not None:
                 writes |= self._writes(self.file, dotted, frozenset(), here=True)
+        if _UNKNOWN in writes:
+            # A call whose type is not known is drawn as a node outside a
+            # block (`makes_node`): inside one, it is one the drawing may lack.
+            writes.add("nodes")
         return [word for word in _ORDER if word in writes], found.names
+
+    def makes_node(self, callee: cst.BaseExpression) -> tuple[bool | None, str | None]:
+        """Whether a call of `callee`, written in the workflow's body, makes
+        a node: True, False, or None where it is not known, with the reason
+        a person reads on the node (`type_not_read`)."""
+        if isinstance(callee, cst.Call):
+            # `factory(...)()`: a node where the factory makes one's type (a
+            # workflow it defines, as a block's reading counts the factory).
+            inner = _cst_dotted(callee.func)
+            if inner is not None and "nodes" in self._writes(
+                self.file, inner, frozenset(), here=True
+            ):
+                return True, None
+        dotted = _cst_dotted(callee)
+        if dotted is None and isinstance(callee, cst.Attribute):
+            # `Path("x").read_text()`: a method of a value.
+            return False, None
+        if dotted is None:
+            return None, (
+                "The call's callee is not a name this reading follows: whether this is a node, "
+                "and its kind and ports, are not known without running the file."
+            )
+        writes = self._writes(self.file, dotted, frozenset(), here=True)
+        if "nodes" in writes or "if_ or loop constructs" in writes:
+            # An `if_` or a `loop` is a construct of the graph, drawn as one.
+            return True, None
+        if _UNKNOWN in writes:
+            return None, self._why_unknown(dotted)
+        return False, None
+
+    def _why_unknown(self, dotted: str) -> str:
+        head = dotted.partition(".")[0]
+        bound = _past_aliases(self.index, self.index.binding(self.file, head, runtime=True))
+        if isinstance(bound, External):
+            module = bound.module or head
+            return (
+                f"`{dotted}` is bound by `{module}`, a module outside the project, which is not "
+                f"read without running the file: whether this is a node, and its kind and "
+                f"ports, are not known here."
+            )
+        if bound is None:
+            return (
+                f"`{head}` is a name of the workflow's body: what it holds is not known without "
+                f"running the file, so this may be no node."
+            )
+        return (
+            f"What `{dotted}` is bound to is not read without running the file: whether this "
+            f"is a node is not known here."
+        )
 
     def _writes(
         self, file: Path, dotted: str, seen: frozenset[tuple[str, str]], *, here: bool = False
@@ -178,7 +253,7 @@ class Reader:
                 return frozenset()
             # A name of the body (a parameter, a local): called by itself it
             # may be a node's type it holds; a method of a value makes none.
-            return frozenset({"nodes"}) if here and not rest else frozenset()
+            return frozenset({_UNKNOWN}) if here and not rest else frozenset()
         return self._bound_writes(bound, rest, seen)
 
     def _bound_writes(
@@ -189,6 +264,8 @@ class Reader:
             module = f"{bound.module}.{bound.name}" if bound.name else bound.module
             dotted = f"{module}.{rest}" if rest else module
             top = dotted.split(".")[0]
+            if any(dotted.startswith(f"{m}.") for m in _WFPY_NODE_MODULES):
+                return self._wfpy_writes(dotted, seen)
             if top == "wfpy" or top in _STDLIB:
                 return frozenset()
             # A module of the project imported whole (`import pkg.mod`).
@@ -198,9 +275,16 @@ class Reader:
                 if source is not None:
                     return self._writes(source, ".".join(parts[cut:]), seen)
             # A library outside the project: it may make a node.
-            return frozenset({"nodes"})
-        if not isinstance(bound, Definition) or rest:
-            # `Class.method(...)`, `value.attr(...)`: not read.
+            return frozenset({_UNKNOWN})
+        if isinstance(bound, Definition) and rest:
+            # `Class.method(...)`: a method of a node's type may return a
+            # node (a factory); one of any other class, or of a value the
+            # module holds, makes none.
+            if not isinstance(self.index.definition_node(bound), ast.ClassDef):
+                return frozenset()
+            whole = self._bound_writes(bound, "", seen)
+            return frozenset({_UNKNOWN}) if whole & {"nodes", _UNKNOWN} else frozenset()
+        if not isinstance(bound, Definition):
             return frozenset()
         key = bound.key()
         if key in seen or len(seen) > 16:
@@ -210,24 +294,53 @@ class Reader:
         node = self.index.definition_node(bound)
         if node is None:
             # An assignment of the module that is no alias: not known.
-            writes = frozenset({"nodes"})
+            writes = frozenset({_UNKNOWN})
         else:
             writes = self._definition_writes(bound.file, node, seen | {key})
         self._read[key] = writes
         return writes
 
+    def _node_decorator(self, file: Path, expr: ast.expr) -> bool:
+        """Whether a decorator is one of wfpy's that makes a node type: by
+        its word, or by the name of wfpy's it is bound to (`agent as ag`)."""
+        if _decorator_word(expr) in _NODE_DECORATORS:
+            return True
+        dotted = _ast_dotted(expr.func if isinstance(expr, ast.Call) else expr)
+        if dotted is None:
+            return False
+        head, _, rest = dotted.partition(".")
+        bound = _past_aliases(self.index, self.index.binding(file, head, runtime=True))
+        if not isinstance(bound, External):
+            return False
+        whole = ".".join(part for part in (bound.module, bound.name, rest) if part)
+        return whole.split(".")[0] == "wfpy" and whole.rsplit(".", 1)[-1] in _NODE_DECORATORS
+
+    def _wfpy_writes(self, dotted: str, seen: frozenset[tuple[str, str]]) -> frozenset[str]:
+        """A name of one of wfpy's modules of node types, read from its file."""
+        parts = dotted.split(".")[1:]
+        for cut in range(len(parts) - 1, 0, -1):
+            source = _WFPY_DIR.joinpath(*parts[:cut]).with_suffix(".py")
+            if source.is_file():
+                return self._writes(source, ".".join(parts[cut:]), seen)
+        return frozenset({_UNKNOWN})
+
     def _definition_writes(
         self, file: Path, node: ast.stmt, seen: frozenset[tuple[str, str]]
     ) -> frozenset[str]:
         decorators = getattr(node, "decorator_list", [])
-        if any(_decorator_word(d) in _NODE_DECORATORS for d in decorators):
+        if any(self._node_decorator(file, d) for d in decorators):
             return frozenset({"nodes"})
         if isinstance(node, ast.ClassDef):
+            found: set[str] = set()
             for base in node.bases:
                 dotted = _ast_dotted(base)
-                if dotted is not None and "nodes" in self._writes(file, dotted, seen):
+                if dotted is None:
+                    continue
+                based = self._writes(file, dotted, seen)
+                if "nodes" in based:
                     return frozenset({"nodes"})
-            return frozenset()
+                found |= based & {_UNKNOWN}
+            return frozenset(found)
         writes: set[str] = set()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             # A helper or a factory: what it writes itself.

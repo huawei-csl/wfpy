@@ -1550,6 +1550,9 @@ class _Flow:
         # it does not read (`_unread_blocks`): one of each for the workflow.
         self.made: dict[int, dict[str, Any]] = parent.made if parent is not None else {}
         self.unread: list[dict[str, Any]] = parent.unread if parent is not None else []
+        # The names bound to a call known to make no node (`n = len(x)`): an
+        # end of a connection through one is no node's.
+        self.no_node: set[str] = parent.no_node if parent is not None else set()
         # Where the workflow's body was when a helper's node was made: the
         # helper's call (the run reads the body's frame, `_node_names`).
         self.call_site: tuple[int, int | None] | None = parent.call_site if parent else None
@@ -1566,6 +1569,7 @@ class _Flow:
 
     def bind(self, name: str, key: int) -> None:
         self.env[name] = key
+        self.no_node.discard(name)
         self._own.add(name)
         self.ever.setdefault(key, set()).add(name)
 
@@ -3111,6 +3115,10 @@ class RewriteEngine:
                 if callee in ("connect",):
                     last = None
                     continue
+                makes, why = self._call_makes_node(callee)
+                if makes is False:
+                    last = None
+                    continue
                 name = self._made_name(callee)
                 at = loc(value)
                 node: dict[str, Any] = {
@@ -3131,6 +3139,7 @@ class RewriteEngine:
                     **({"location": at} if at else {}),
                 }
                 made(node, callee, value, name)
+                self._say_type_not_read(node, why)
                 self._made_by(node, value)
                 nodes.append(node)
                 last = node["_key"]
@@ -3151,16 +3160,12 @@ class RewriteEngine:
         writes anything of the graph (`_unread_blocks`): on the graph, at the
         block's line, and on each node the block uses by a name that holds
         it there. Nothing is drawn for it."""
-        from wfpy._unread_blocks import CODE, Reader, block_kind, graph_entry, node_message
+        from wfpy._unread_blocks import CODE, block_kind, graph_entry, node_message
 
         kind = block_kind(stmt)
         if kind is None or place is None:
             return
-        reader = self.__dict__.get("_unread_reader")
-        if reader is None:
-            reader = Reader(self.file_path, self._index())
-            self.__dict__["_unread_reader"] = reader
-        writes, names = reader.block(stmt)
+        writes, names = self._unread_reader().block(stmt)
         if not writes:
             return
         line = place[0]
@@ -3176,6 +3181,50 @@ class RewriteEngine:
             said = node.setdefault("metadata", {}).setdefault("diagnostics", [])
             if not any(d.get("message") == message for d in said):
                 said.append({"severity": "warning", "code": CODE, "message": message})
+
+    def _unread_reader(self) -> Any:
+        """The reader of what a call writes of the graph, for the module as
+        the engine holds it (a caller may have given it, not loaded it from
+        disk), a file of the project with a syntax fault read repaired, as
+        the ports of its classes are (`_static_export_ports`)."""
+        from wfpy._project_index import ProjectIndex
+        from wfpy._unread_blocks import Reader
+
+        cached = self.__dict__.get("_reader_of_calls")
+        if cached is not None and cached[0] is self.module:
+            return cached[1]
+        index = ProjectIndex.for_file(self.file_path)
+        index.repair_unparsed = True
+        index.use_text(self.file_path, self.module.code)
+        reader = Reader(self.file_path, index)
+        self.__dict__["_reader_of_calls"] = (self.module, reader)
+        return reader
+
+    def _call_makes_node(self, callee: str) -> tuple[bool | None, str | None]:
+        """Whether a call of ``callee`` (its text as the body resolves it)
+        makes a node, by the reader of the unread blocks (`_unread_blocks`),
+        so that a block's warning and the drawing count the same calls:
+        True, False, or None where it is not known, with the reason."""
+        try:
+            expr = cst.parse_expression(callee)
+        except cst.ParserSyntaxError:
+            return None, (
+                f"`{callee}` is not a name this reading follows: whether this is a node is not "
+                "known here."
+            )
+        made, why = self._unread_reader().makes_node(expr)
+        return made, why
+
+    @staticmethod
+    def _say_type_not_read(node: dict[str, Any], why: str | None) -> None:
+        """A node drawn for a call whose type is not read (`type_not_read`)."""
+        from wfpy._unread_blocks import TYPE_NOT_READ
+
+        if why is None:
+            return
+        said = node.setdefault("metadata", {}).setdefault("diagnostics", [])
+        if not any(d.get("code") == TYPE_NOT_READ for d in said):
+            said.append({"severity": "warning", "code": TYPE_NOT_READ, "message": why})
 
     def _body_names(self, fn: cst.FunctionDef | None) -> Any:
         """`_node_names`' reading of workflow function ``fn``, from the
@@ -3442,7 +3491,18 @@ class RewriteEngine:
                             # child(n, ...)`: the node it returns, named as the
                             # body binds it, as a run names it.
                             returned = self._returned_call(helper_fn)
-                            if isinstance(target, cst.Name) and returned is not None:
+                            makes, why = (
+                                self._call_makes_node(
+                                    self._resolve_expr_code(returned.func, helper_bindings)
+                                )
+                                if returned is not None
+                                else (None, None)
+                            )
+                            if (
+                                isinstance(target, cst.Name)
+                                and returned is not None
+                                and makes is not False
+                            ):
                                 callee = self._resolve_expr_code(returned.func, helper_bindings)
                                 made_name = self._made_name(callee)
                                 loc = _loc(returned)
@@ -3465,6 +3525,7 @@ class RewriteEngine:
                                 }
                                 # Made while the body ran `e = helper(8)`.
                                 _made(node, callee, call, made_name)
+                                self._say_type_not_read(node, why)
                                 node["_at"] = current.call_site or _place(call)
                                 flow.bind(target.value, node["_key"])
                                 # Written in the helper, not in the workflow: the
@@ -3472,10 +3533,27 @@ class RewriteEngine:
                                 # none either).
                                 self._made_by(node, returned, read=False)
                                 nodes.append(node)
+                            if (
+                                isinstance(target, cst.Name)
+                                and flow.lookup(target.value) is None
+                                and self._call_makes_node(
+                                    self._resolve_expr_code(call.func, bindings)
+                                )[0]
+                                is False
+                            ):
+                                # `k = plain(2)`, a helper that writes nothing.
+                                flow.no_node.add(target.value)
                         continue
 
                     if isinstance(target, cst.Name):
                         callee = self._resolve_expr_code(call.func, bindings)
+                        makes, why = self._call_makes_node(callee)
+                        if makes is False:
+                            # A builtin, the standard library, a value's
+                            # method, a class or function of the project that
+                            # is no node's type: no node, as in a run.
+                            flow.no_node.add(target.value)
+                            continue
                         made_name = self._made_name(callee)
                         loc = _loc(written_at)
                         node = {
@@ -3491,6 +3569,7 @@ class RewriteEngine:
                             **({"location": loc} if loc else {}),
                         }
                         _made(node, callee, call, made_name)
+                        self._say_type_not_read(node, why)
                         flow.bind(target.value, node["_key"])
                         if isinstance(simple, cst.Assign) and simple.value is call:
                             for assigned in simple.targets[1:]:
@@ -3535,11 +3614,23 @@ class RewriteEngine:
                             and isinstance(made_at.value.value, cst.Call)
                             else None
                         )
-                        if isinstance(made_at, cst.Attribute) and (
-                            isinstance(made_at.value, cst.Call) or walrus is not None
+                        made_call = walrus
+                        if (
+                            made_call is None
+                            and isinstance(made_at, cst.Attribute)
+                            and isinstance(made_at.value, cst.Call)
                         ):
-                            made = walrus if walrus is not None else made_at.value
-                            assert isinstance(made, cst.Call)
+                            made_call = made_at.value
+                        makes, why = (
+                            self._call_makes_node(self._resolve_expr_code(made_call.func, bindings))
+                            if made_call is not None
+                            else (None, None)
+                        )
+                        if made_call is not None and makes is False:
+                            # `len(x).Out`: no node, so no connection either.
+                            written_ends.append("")
+                        elif isinstance(made_at, cst.Attribute) and made_call is not None:
+                            made = made_call
                             callee = self._resolve_expr_code(made.func, bindings)
                             name = self._made_name(callee)
                             loc = _loc(made)
@@ -3566,6 +3657,7 @@ class RewriteEngine:
                                 }
                             )
                             _made(nodes[-1], callee, made, name)
+                            self._say_type_not_read(nodes[-1], why)
                             if walrus is not None:
                                 assert isinstance(made_at.value, cst.NamedExpr)
                                 assert isinstance(made_at.value.target, cst.Name)
@@ -3576,7 +3668,11 @@ class RewriteEngine:
                             end = self._resolve_expr_code(made_at, bindings)
                             head, dot, rest = end.partition(".")
                             key = flow.lookup(head) if dot else None
-                            written_ends.append((key, rest, head) if key is not None else end)
+                            if key is None and dot and head in flow.no_node:
+                                # `where.Out` of `where = Path(...)`: no node's.
+                                written_ends.append("")
+                            else:
+                                written_ends.append((key, rest, head) if key is not None else end)
                     left, right = written_ends
                     if not left or not right:
                         continue
@@ -6094,6 +6190,7 @@ class RewriteEngine:
 
     def delete_node(self, *, workflow: str | None = None, name: str) -> None:
         fn, _ = self._get_workflow_body(workflow)
+        self._refuse_no_node(fn, name, workflow)
 
         class _RemoveNode(_WorkflowBodyTransformer):
             def __init__(self, fn_node: cst.FunctionDef, node_name: str) -> None:
@@ -6274,6 +6371,7 @@ class RewriteEngine:
             )
         value = _parse_user_expression(newValue, f"the value of {entity}.{parameterName}")
         fn, body = self._get_workflow_body(workflow)
+        self._refuse_no_node(fn, entity, workflow)
         made = self._instance_assign(fn, entity)
         if made is not None:
             value = _rebased(value, self._indent_of(made))
@@ -8663,6 +8761,65 @@ class RewriteEngine:
         if changed:
             self._replace_node(fn, self._with_workflow_decorator(fn, call.with_changes(args=args)))
 
+    def _refuse_no_node(self, fn: cst.FunctionDef, name: str, workflow: str | None) -> None:
+        """Refuse an edit that names what the body binds only to calls known
+        to make no node (`len(...)`, `Path(...)`, a plain class): no reading
+        draws it, so it is an unknown node, in the words `connect` says."""
+        calls: list[cst.Call] = []
+        other = False
+
+        class _Bound(cst.CSTVisitor):
+            def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
+                return node is fn
+
+            def visit_ClassDef(self, node: cst.ClassDef) -> bool:
+                return False
+
+            def _value(self, target: cst.BaseExpression, value: cst.BaseExpression | None) -> None:
+                nonlocal other
+                if not (isinstance(target, cst.Name) and target.value == name):
+                    if name in _target_names(target):
+                        other = True
+                    return
+                if isinstance(value, cst.Call):
+                    calls.append(value)
+                else:
+                    other = True
+
+            def visit_Assign(self, node: cst.Assign) -> None:
+                for target in node.targets:
+                    self._value(target.target, node.value)
+
+            def visit_AnnAssign(self, node: cst.AnnAssign) -> None:
+                self._value(node.target, node.value)
+
+            def visit_NamedExpr(self, node: cst.NamedExpr) -> None:
+                self._value(node.target, node.value)
+
+            def visit_AugAssign(self, node: cst.AugAssign) -> None:
+                self._value(node.target, None)
+
+            def visit_For(self, node: cst.For) -> None:
+                self._value(node.target, None)
+
+        fn.visit(_Bound())
+        if other or not calls:
+            return
+        if any(
+            self._call_makes_node(self._resolve_expr_code(call.func, {}))[0] is not False
+            for call in calls
+        ):
+            return
+        known = (
+            self.list_instance_names(workflow=workflow) if workflow else self.list_instance_names()
+        )
+        if name in known:
+            return
+        raise RewriteError(
+            message=f"unknown node: {name}",
+            diagnostic={"code": "node_not_found", "name": name},
+        )
+
     def _body_assigns(self, fn: cst.FunctionDef, name: str) -> bool:
         """Whether workflow `fn`'s body binds `name` (`name = ...`): an instance."""
         found = False
@@ -8682,6 +8839,7 @@ class RewriteEngine:
     def rename_node(self, *, workflow: str | None = None, old: str, new: str, usedIn: Any = None) -> None:
         self._ensure_identifier(new)
         fn, _ = self._get_workflow_body(workflow)
+        self._refuse_no_node(fn, old, workflow)
         if not self._body_assigns(fn, old) and self._is_workflow_port(fn, old):
             # The diagram draws a workflow's own port as a node of its own,
             # and renames it as one. The workflows that use this one
@@ -9105,6 +9263,7 @@ class RewriteEngine:
 
     def move_node(self, *, workflow: str | None = None, name: str, target_control: str, target_scope: str) -> None:
         source_fn, _ = self._get_workflow_body(workflow)
+        self._refuse_no_node(source_fn, name, workflow)
 
         class _ExtractAssign(_WorkflowBodyTransformer):
             def __init__(self) -> None:
@@ -9143,6 +9302,8 @@ class RewriteEngine:
         if not node_names:
             raise RewriteError(message="node_names is required")
         fn, body = self._get_workflow_body(workflow)
+        for name in node_names:
+            self._refuse_no_node(fn, str(name), workflow)
         extracted: list[cst.BaseStatement] = []
         new_body: list[cst.BaseStatement] = []
         for stmt in body.body:

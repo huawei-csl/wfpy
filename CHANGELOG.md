@@ -1123,6 +1123,31 @@ and Claude Code a turn as well.
   graph --best-effort`) says both. Nothing is drawn for such a block, and a
   block that writes nothing of the graph says nothing. Before, a connection
   written inside a `for` was missing from the drawing without a word.
+- A call of a workflow's body is a node of the static readings (the
+  sidecar's graph, the document of a file that does not import) only where
+  it can make one, as the reader of the unread blocks says, so that a
+  block's warning and the drawing count the same calls. A call known to make
+  none (a builtin, the standard library: a function, a class such as
+  `Path`, a module's attribute such as `os.getcwd`; wfpy's own names that
+  are no node's type, such as `Port[str](...)`; a method of a value; a class
+  or a function of the project that is no node's type and writes nothing of
+  the graph, a dataclass included) is no node: no edge through its name, no
+  entry in the names the edit ops know, and an edit that names it
+  (`connect`, `checkConnection`, `updateNodeParameter`, `deleteNode`,
+  `renameNode`, `moveNode`, `wrapInIf`, `wrapInLoop`) is refused as
+  `unknown node: n`. Before, `n = len("abc")`, `where = Path("x")` and `home
+  = os.getcwd()` were each a node beside the run's, and a `connect()` from a
+  name bound to `plain(2)`, a function of the file, drew an edge to no node.
+  A call whose type is not known (a name a package outside the project
+  binds, a name of the body) is drawn as before, since withheld it would
+  drop its connections, and says so on the node (`metadata.diagnostics`,
+  code `type_not_read`). A class with wfpy's `@source` or `@context`, one
+  whose decorator is wfpy's under another name (`agent as ag`), and the call
+  of what a factory returns (`factory(...)()`) make a node, inside a block as
+  outside it. What a call makes is read in the text the sidecar holds, and a
+  file with a syntax fault in its repaired text, so a file being edited, or
+  one with a fault, says its unread blocks too (before, it said nothing);
+  its `syntax_error`s come first in `errors`.
 - `wfpy plan --format graph`, `--hierarchy` and the drawing of a file that
   does not import list a workflow's nodes as the sidecar's graph does: its
   own inputs, then its outputs, each by name, then its nodes and its `if_`

@@ -200,11 +200,7 @@ body of a `for` (its list and its target are), a `while`, an `if`, a `try`, a
 body. A `with` of an `if_` or a `loop` is read, and so is a helper function of
 the same file a statement calls (its own blocks the same way). Where a block
 that is not read writes anything of the graph (a `connect()`, an `if_()`, a
-`loop()`, or a call that makes a node: of a class or a function with wfpy's
-`@task`, `@agent`, `@tool`, `@viewer`, `@streamblocks` or `@workflow`, of a
-class derived from one, of a function of the project that writes the graph
-itself, or of a name a module outside the project and the standard library
-binds), the graph says so: one warning in its `errors` (`"severity":
+`loop()`, or a call that may make a node, as below), the graph says so: one warning in its `errors` (`"severity":
 "warning"`, code `block_not_read`, at the block's line: "The connections
 written in the `for` at line 20 are not read without running the file: this
 drawing may lack them."), which does not make the graph `partial`, and the
@@ -215,9 +211,41 @@ which runs the body, has none of these. The document of a file that does not
 import (`wfpy plan --format graph --best-effort`) says the same, in its
 `errors` and in the nodes' `meta.diagnostics`.
 
+A call of the body is a node of this reading only where it can make one,
+read without importing anything, from what its name is bound to
+(`_unread_blocks.Reader.makes_node`, the reader of the blocks above, so that
+what a block's warning counts as a node is what is drawn outside a block).
+It makes one: a class or a function with wfpy's `@task`, `@agent`, `@tool`,
+`@viewer`, `@streamblocks`, `@workflow`, `@source` or `@context`, a class
+derived from one, a function of the project that writes the graph itself (a
+helper, a factory), a workflow called by its name or an alias, the call of
+what a factory returns (`factory(...)()`) where the factory makes a node's
+type. It makes none,
+and is no node: a builtin (`len`, `dict`, `open`), a name of the standard
+library (a function, a class such as `Path`, a module's attribute such as
+`os.getcwd`), wfpy's own names that are no node's type (`Port[str](...)`), a
+method of a value (`home.join(...)`, `Path("x").with_suffix(".y")`), a class
+or a function of the project that is no node's type and writes nothing of the
+graph (a dataclass, a plain class, `plain(2)`). Such a name is no node
+anywhere: no edge is drawn through it, no name is withheld for it, it is not
+among the names the edit ops know, and an edit that names it (`connect`,
+`checkConnection`, `updateNodeParameter`, `deleteNode`, `renameNode`,
+`moveNode`, `wrapInIf`, `wrapInLoop`) is refused with `unknown node: n`. Where
+it is not known (a name a module outside the project and the standard library
+binds, a name of the body called by itself, a module's name bound to anything
+but a definition, a method of a node's type, which may be a factory), the call
+is drawn as a node, since withheld it would drop its connections, of kind
+`task` with the ports its connections name, and says so: a diagnostic of code
+`type_not_read` in its `metadata.diagnostics` (in the document of a file that
+does not import, its `meta.diagnostics`) names the name and why it is not
+read. No type is guessed. These are read in the text the engine holds, and a
+file of the project with a syntax fault in its repaired text, as the ports of
+its classes are; in `errors`, a file's `syntax_error`s come before the
+warnings.
+
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
-`duplicate_connection`, `name_withheld`, `block_not_read`. The code of its
-errors: `syntax_error`.
+`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`.
+The code of its errors: `syntax_error`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
