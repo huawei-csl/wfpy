@@ -95,7 +95,8 @@ def test_a_run_records_the_wfpy_that_made_it(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("version", "made_by"),
-    [(None, "a wfpy before 1.5.0"), ("1.4.9", "wfpy 1.4.9")],
+    # A version no wfpy is (a PEP 440 local label): never the running one.
+    [(None, "a wfpy before 1.5.0"), ("0.0.0+not.this.wfpy", "wfpy 0.0.0+not.this.wfpy")],
     ids=["before-1.5.0", "another-version"],
 )
 @pytest.mark.parametrize("at_step", [None, 1], ids=["checkpoint", "at-step"])

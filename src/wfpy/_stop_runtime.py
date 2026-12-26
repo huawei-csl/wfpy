@@ -637,14 +637,22 @@ def _watch(control: RunControl) -> None:
                 return
             if level >= 1 and not said:
                 said = True
-                control.stop.in_flight = list(control.stop.firings.copy().values())
+                # One look before the cancel: what the line names, and
+                # whether the run was still going. A generation the cancel
+                # ends at once (and a run that then ends) is still named,
+                # as the record's `firingsInFlight` names it.
+                going = not control.done
+                in_flight = list(control.stop.firings.copy().values())
+                control.stop.in_flight = in_flight
                 if control.generations is not None:
                     try:
+                        # A question's cancel ends its prompt's line itself,
+                        # before the stop's line.
                         control.generations.interrupt()
                     except Exception:  # noqa: BLE001 - the stop goes on
                         pass
-                if not control.done:
-                    _say_waiting(control)
+                if going:
+                    _say_waiting(in_flight)
             if control.done:
                 return
             # A program's own signals go on to its descriptor within a poll.
@@ -659,6 +667,10 @@ def _watch(control: RunControl) -> None:
 
 
 def _flush_stdout() -> None:
+    """Write out what stdout holds (a block, unless it is a terminal), so
+    that in a log of both streams each line of the stop on stderr comes
+    after what the run printed before it: called before every such line
+    (`tests/test_run_interrupts.py::test_a_line_of_the_stop_comes_after_what_stdout_held`)."""
     try:
         sys.stdout.flush()
     except (OSError, ValueError):
@@ -683,8 +695,8 @@ def describe(actor: Any) -> str:
     return "an action"
 
 
-def _say_waiting(control: RunControl) -> None:
-    firings = list(control.stop.firings.copy().values())
+def _say_waiting(firings: list[Firing]) -> None:
+    """The first stop's line: the firings in flight at its look."""
     if not firings:
         return
     names = ", ".join(f"{f.instance} ({describe(f.actor)})" for f in firings[:6])
@@ -744,6 +756,7 @@ def hard_stop(control: RunControl) -> None:
                     control.steps = control.cut_writes()
                 except Exception:  # noqa: BLE001 - the stop still ends
                     pass
+            _flush_stdout()  # what the run printed comes before, in a log of both
             print(
                 f"wfpy: the run's record and trace were not written within {RECORD_WRITE_S} s "
                 "(RECORD_WRITE_S of a stop at once: a slow disk, or a trace too large to "
@@ -773,7 +786,8 @@ def _start_writing(
         try:
             written.append(write(claimed))
         except Exception as exc:  # noqa: BLE001 - the processes still end
-            print(f"wfpy: the run's record was not written: {exc}", file=sys.stderr)
+            _flush_stdout()  # what the run printed comes before, in a log of both
+            print(f"wfpy: the run's record was not written: {exc}", file=sys.stderr, flush=True)
 
     writer = threading.Thread(target=_write, name="wfpy-stop-record", daemon=True)
     try:
@@ -806,6 +820,7 @@ def end_the_processes() -> None:
     for killer in killers:
         killer.start()
     if end_descendants(spare=spared) is None:
+        _flush_stdout()  # what the run printed comes before, in a log of both
         print(
             "wfpy: the processes this run started could not be listed: none of them was ended",
             file=sys.stderr,

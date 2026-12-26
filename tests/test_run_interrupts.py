@@ -2430,6 +2430,264 @@ def test_the_lines_of_a_stopped_run_are_in_order_in_one_log(tmp_path: Path) -> N
     assert -1 not in places and places == sorted(places), text
 
 
+_EARLY_AND_HELD = """
+import os, time
+from pathlib import Path
+from wfpy import Port, action, connect, task, workflow
+
+MARKS = Path(os.environ["MARKS"])
+
+
+def wait_for(name):
+    deadline = time.monotonic() + 60
+    while not (MARKS / name).exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+@task
+class Early:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self):
+        if self._done:
+            return None
+        self._done = True
+        print("the early firing's line")  # stdout: a block, not a terminal's
+        return 1
+
+
+@task
+class Holds:
+    _done: bool = False
+
+    class Ports:
+        Out = Port[int](direction="out")
+
+    @action(consumes={}, produces={"Out": 1})
+    def go(self):
+        if self._done:
+            return None
+        self._done = True
+        # Printed once the early firing's end has flushed stdout (its
+        # `finished` line): nothing flushes it again before the stop's line.
+        wait_for("may-print")
+        print("the held firing began")
+        (MARKS / "began").touch()
+        wait_for("said")
+        print("the held firing goes on")
+        (MARKS / "printed").touch()
+        wait_for("go")
+        if (MARKS / "fail").exists():
+            # Raised: no line of a firing's end flushes what it printed.
+            raise RuntimeError("the held firing fails")
+        return 1
+
+
+@workflow(outputs={"A": int, "B": int}, max_workers=2)
+def flow():
+    early = Early()
+    holds = Holds()
+    connect(early.Out, "A")
+    connect(holds.Out, "B")
+"""
+
+
+@pytestmark_posix
+@pytest.mark.parametrize("stops", ["once", "once, the held firing failing", "twice"])
+def test_each_line_of_a_stop_comes_after_what_the_run_printed_before_it(
+    tmp_path: Path, stops: str
+) -> None:
+    """In one log of both streams (``2>&1`` into a file: stdout a block),
+    each line of a stop on stderr comes after what stdout held when it was
+    written: a firing that ended printed a line, another printed one and is
+    held; the first Ctrl-C's waiting line comes after both, the held firing
+    prints a line after it, and the run's last line (stopped, or stopped at
+    once at the second Ctrl-C) comes after that. Held by the flush of stdout
+    before the waiting line (`_stop_runtime._say_waiting`) and before the
+    last line (`cli._interrupted`): without either, a line of stdout comes
+    after the stop's. A firing that ends well flushes stdout itself (its
+    ``finished`` line), so the last line's flush shows where the held one
+    fails, or is cut by a stop at once."""
+    source = tmp_path / "early.py"
+    source.write_text(_EARLY_AND_HELD)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    log = tmp_path / "both.log"
+    env = {**_env(tmp_path), "MARKS": str(marks)}
+    env.pop("PYTHONUNBUFFERED", None)
+    argv = ["run", str(source), "--out-dir", str(tmp_path / "out"), "--run-id", "r"]
+    with log.open("w") as both:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _BOOT + "from wfpy.cli import main; main()", "wfpy", *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=both,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+
+    def until(what: Any) -> None:
+        deadline = time.monotonic() + 60
+        while not what():
+            assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.02)
+
+    try:
+        until(lambda: "[wfpy][task] early finished" in log.read_text(errors="replace"))
+        (marks / "may-print").touch()
+        until((marks / "began").exists)
+        os.kill(proc.pid, signal.SIGINT)
+        until(lambda: "wfpy: stopping: waiting for " in log.read_text(errors="replace"))
+        (marks / "said").touch()
+        until((marks / "printed").exists)
+        if stops == "twice":
+            os.kill(proc.pid, signal.SIGINT)
+        else:
+            if stops != "once":
+                (marks / "fail").touch()
+            (marks / "go").touch()
+        proc.wait(60)
+    finally:
+        for name in ("may-print", "said", "go"):
+            (marks / name).touch()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    text = log.read_text(errors="replace")
+    last = "wfpy: run r stopped at once" if stops == "twice" else "wfpy: run r stopped; resume it: "
+    places = [
+        text.find("the early firing's line"),
+        text.find("the held firing began"),
+        text.find("wfpy: stopping: waiting for holds"),
+        text.find("the held firing goes on"),
+        text.find(last),
+    ]
+    assert -1 not in places and places == sorted(places), text
+
+
+class _Block:
+    """stdout as it is in a file (a block): what is written reaches the one
+    log only when flushed."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.log, self.held = log, []
+
+    def write(self, text: str) -> int:
+        self.held.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        if self.held:
+            self.log.append("".join(self.held))
+            self.held = []
+
+
+class _AtOnce:
+    """stderr: each write reaches the one log at once."""
+
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+
+    def write(self, text: str) -> int:
+        self.log.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "line", ["waiting", "record past its bound", "record not written", "processes not listed"]
+)
+def test_a_line_of_the_stop_comes_after_what_stdout_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    """Every line the stop writes on stderr flushes stdout first, so that in
+    a log of both streams it comes after what the run printed before it:
+    the first stop's waiting line, and the stop at once's lines of a record
+    not written within RECORD_WRITE_S, of a record whose write raised, and
+    of processes that could not be listed. Before, the last three were
+    written ahead of what stdout held."""
+    log: list[str] = []
+    monkeypatch.setattr(sys, "stdout", _Block(log))
+    monkeypatch.setattr(sys, "stderr", _AtOnce(log))
+    print("what the run printed")  # held in stdout's block
+    control = stop_runtime.RunControl(stop_runtime.StopRequest(), tmp_path / "r", None)
+    release = threading.Event()
+    if line == "waiting":
+        stop = control.stop
+        stop.firing_started(["holds"], types.SimpleNamespace(kind="internal"), 0)
+        stop_runtime._say_waiting(list(stop.firings.values()))
+        said = "wfpy: stopping: waiting for holds"
+    elif line == "processes not listed":
+        monkeypatch.setattr(stop_runtime, "_proc_table", lambda: None)
+        monkeypatch.setattr(stop_runtime, "_ps_table", lambda: None)
+        stop_runtime.end_the_processes()
+        said = "wfpy: the processes this run started could not be listed"
+    else:
+        monkeypatch.setattr(stop_runtime, "RECORD_WRITE_S", 0.2)
+
+        def write(claimed: bool) -> int:
+            if line == "record not written":
+                raise OSError("the disk is gone")
+            release.wait(10)
+            return 0
+
+        control.write_stopped = write
+        try:
+            stop_runtime.hard_stop(control)
+        finally:
+            release.set()
+        said = (
+            "wfpy: the run's record was not written: the disk is gone"
+            if line == "record not written"
+            else "wfpy: the run's record and trace were not written within"
+        )
+    places = [
+        next(i for i, text in enumerate(log) if "what the run printed" in text),
+        next(i for i, text in enumerate(log) if text.startswith(said)),
+    ]
+    assert places == sorted(places), log
+
+
+def test_the_first_stop_names_a_generation_its_cancel_ends_at_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first stop's line was read after the stop cancelled the run's
+    generations: an ``http-media`` request, which the cancel ends at once,
+    had left the firings (and the run could be done) by then, and the line
+    was not said, while the record named the firing in ``firingsInFlight``
+    (seen once in 49 passes of the request's test under load). The line now
+    names what the stop's look, taken before the cancel, found in flight,
+    and is said after the cancel (a question's cancel ends its prompt's line
+    first). Here the cancel ends the firing and the run before it returns."""
+    stop = stop_runtime.StopRequest()
+    spec = types.SimpleNamespace(transport="http-media")
+    actor = types.SimpleNamespace(kind="agent", meta=types.SimpleNamespace(agent_spec=spec))
+    token = stop.firing_started(["m"], actor, 0)
+    control = stop_runtime.RunControl(stop, tmp_path / "r", None)
+
+    def cancel() -> None:
+        stop.firing_ended(token, stop_runtime.STOPPED)
+        control.done = True
+
+    control.generations = types.SimpleNamespace(interrupt=cancel)
+    stop.request()
+    watcher = threading.Thread(target=stop_runtime._watch, args=(control,), daemon=True)
+    watcher.start()
+    watcher.join(10)
+    assert not watcher.is_alive()
+    assert capsys.readouterr().err == (
+        "wfpy: stopping: waiting for m (a generation, cancelled) to end; "
+        "press Ctrl-C again to stop at once\n"
+    )
+    assert [firing.instance for firing in stop.in_flight or []] == ["m"]
+
+
 _HOLDS = """
 import os, sys, time
 from pathlib import Path

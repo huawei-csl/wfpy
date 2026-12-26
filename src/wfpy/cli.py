@@ -497,6 +497,12 @@ def cmd_run(args: argparse.Namespace) -> None:
         said = told_to_the_person(exc)
         if said is None:
             raise
+        # What the run printed on stdout (a block, unless it is a terminal)
+        # comes before the error, in a log of both.
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
         if args.verbose:
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
         print(f"Error: {said}", file=sys.stderr, flush=True)

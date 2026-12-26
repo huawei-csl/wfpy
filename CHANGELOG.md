@@ -1082,6 +1082,16 @@ and Claude Code a turn as well.
   came after the run's `stopped` line: stdout is a block when it is not a
   terminal, and the stop's lines, the question's prompt among them, are
   now written after what stdout holds.
+  Three lines of a stop at once (the record not written within
+  `RECORD_WRITE_S`, a record whose write raised, processes that could not
+  be listed) and `wfpy run`'s `Error: ...` line still came ahead of what
+  stdout held; each now flushes it first.
+- The first stop's line (`wfpy: stopping: waiting for ...`) was read after
+  the stop had cancelled the run's generations: an `http-media` request,
+  which the cancel ends at once, had then left the firings, and the line
+  was not said (once in 49 passes of the request's test under load), while
+  the record named the firing in `firingsInFlight`. The line names what
+  the stop's look, taken before the cancel, found in flight.
 - A firing that raised stayed in the live file's `active`
   (`run.wf-viewer.live.json`) until the run ended, so a reader saw a
   failed node running while the other firings, or a stop, went on. A

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import wfpy
 from wfpy import Port, action, connect, run, task, workflow
 
 _FLOW = """
@@ -325,13 +326,23 @@ def flow():
 """
 
 
+#: A version no wfpy is: wfpy was never 0.0.0, and the local label names
+#: no build (a source tree says `0+unknown`).
+_NO_WFPY = "0.0.0+not.this.wfpy"
+
+
+@pytest.mark.parametrize("by", ["another wfpy", "this wfpy"])
 @pytest.mark.parametrize("at_step", [False, True], ids=["checkpoint", "at a step"])
 def test_a_resume_of_another_wfpy_s_run_is_refused_in_one_line(
-    tmp_path: Path, at_step: bool
+    tmp_path: Path, at_step: bool, by: str
 ) -> None:
-    """The refusal of a run whose graph is not the plan's, made by another
-    wfpy (`_checkpoint_runtime.graph_changed`, which names the versions),
-    is wfpy's message to the person: one line, no traceback."""
+    """The refusal of a run whose graph is not the plan's
+    (`_checkpoint_runtime.graph_changed`) is wfpy's message to the person:
+    one line, no traceback. A run made by another wfpy names both versions;
+    one made by the running wfpy (the version the first run wrote, which is
+    `wfpy.__version__` here, whatever this machine's distribution says)
+    names none. No literal version: in CI the installed wfpy is the
+    project's own version."""
     (tmp_path / "flow.py").write_text(_FAILS)
     env = {**os.environ, "ECHO_FAILS": "1"}
     first = subprocess.run(
@@ -345,17 +356,21 @@ def test_a_resume_of_another_wfpy_s_run_is_refused_in_one_line(
     )
     assert first.returncode == 1, first.stderr
     run_dir = tmp_path / "out" / "r"
+    running = json.loads((run_dir / "run.wf-checkpoint.json").read_text())["wfpyVersion"]
+    assert running == wfpy.__version__ != _NO_WFPY
+    written = _NO_WFPY if by == "another wfpy" else running
     if at_step:
         journal = run_dir / "run.wf-journal.jsonl"
         lines = journal.read_text().splitlines()
         record = json.loads(lines[0])
-        record["header"].update(wfpyVersion="1.4.1", graph="another")
+        assert record["header"]["wfpyVersion"] == running
+        record["header"].update(wfpyVersion=written, graph="another")
         journal.write_text("\n".join([json.dumps(record), *lines[1:]]) + "\n")
         argv = ["--resume-from", str(run_dir), "--at-step", "0"]
     else:
         checkpoint = run_dir / "run.wf-checkpoint.json"
         doc = json.loads(checkpoint.read_text())
-        doc.update(wfpyVersion="1.4.1", graph="another")
+        doc.update(wfpyVersion=written, graph="another")
         checkpoint.write_text(json.dumps(doc))
         argv = ["--resume-from", str(run_dir)]
     done = _wfpy(tmp_path, "run", "flow.py", *argv, "--out-dir", "out")
@@ -364,7 +379,15 @@ def test_a_resume_of_another_wfpy_s_run_is_refused_in_one_line(
     lines = [line for line in done.stderr.splitlines() if line.strip()]
     assert [line for line in lines if not line.startswith("wfpy.")] == [lines[-1]], lines
     assert lines[-1].startswith(f"Error: {run_dir}"), lines[-1]
-    assert "The run was made by wfpy 1.4.1, and this is wfpy " in lines[-1]
+    if by == "another wfpy":
+        assert f"The run was made by wfpy {_NO_WFPY}, and this is wfpy {running}, " in lines[-1]
+    else:
+        where = run_dir if at_step else run_dir / "run.wf-checkpoint.json"
+        assert lines[-1] == (
+            f"Error: {where}: the workflow's graph changed since the run (its actors, "
+            "their kinds or its connections). An action's code can change before a resume; "
+            "its wiring cannot."
+        ), lines[-1]
 
 
 _UNKNOWN_MODEL = """
@@ -471,3 +494,34 @@ def test_a_model_no_table_defines_is_refused_before_anything_is_made(tmp_path: P
     assert told_to_the_person(refused.value) == str(refused.value)
     assert f"Error: {refused.value}" == "\n".join(lines)
     assert not (project / "out").exists()
+
+
+def test_the_error_line_comes_after_what_the_run_printed(tmp_path: Path) -> None:
+    """In one log of both streams (``2>&1`` into a file: stdout a block),
+    ``Error: ...`` comes after what the run printed before it: here the
+    agent's ``start`` line, printed before its firing failed with a refused
+    setting (no ``finished`` line flushes it). Before, the error line was
+    written ahead of it."""
+    project = tmp_path / "project"
+    (project / ".wfpy").mkdir(parents=True)
+    (project / ".wfpy" / "connectors.toml").write_text(
+        '[models.ok]\nengine = "fake"\nresidency = "bogus"\n'
+    )
+    (project / "flow.py").write_text(_REFUSED_SETTING)
+    env = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config")}
+    env.pop("PYTHONUNBUFFERED", None)
+    log = tmp_path / "both.log"
+    with log.open("w") as both:
+        done = subprocess.run(
+            [sys.executable, "-c", "from wfpy.cli import main; main()", "run", "flow.py"]
+            + ["-i", "Subject=a fox", "--out-dir", "out"],
+            stdout=both,
+            stderr=subprocess.STDOUT,
+            cwd=project,
+            env=env,
+            timeout=120,
+        )
+    text = log.read_text(errors="replace")
+    assert done.returncode == 1, text
+    places = [text.find("[wfpy][agent] paint (Paint) start: "), text.find("Error: ")]
+    assert -1 not in places and places == sorted(places), text
