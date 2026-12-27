@@ -1326,8 +1326,17 @@ class DiffusersEngine(Engine):
                     f"{label}: a download of it is in flight ({busy[0]} is being fetched): "
                     "nothing removed. Stop that pull, or let it finish, then discard",
                 )
-            kept = _unfinished(_hub_cache(), request)
-            _drop_pull_note(_hub_cache(), request)
+            # Every note of the model, each partial removed under its file's
+            # lock (a pull that takes it after the look above keeps its own).
+            kept = _unfinished(_hub_cache(), request, any_revision=True)
+            busy = _drop_pull_note(_hub_cache(), request, any_revision=True)
+            if busy:
+                raise HostError(
+                    "in-flight",
+                    f"{label}: a download of it began while it was discarded ({busy[0]} is "
+                    "being fetched): that file and its note left. Stop that pull, or let it "
+                    "finish, then discard",
+                )
             return {"cached": False, "discarded": kept, "cache": _hub_cache()}
         folder, why = self._cached(request)
         downloaded = False
@@ -4458,9 +4467,19 @@ class _Tally:
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self._stopped = threading.Event()
         self._last: dict[str, Any] | None = None
-        #: wfpy's partial files of the model, by file name: those the last
-        #: download's note lists, and those of this one (`partial`).
+        #: This download's partial files, by file name (`partial`): what
+        #: its own note lists.
         self.partials: dict[str, dict[str, Any]] = {}
+        #: The partial files the notes of the downloads before of the same
+        #: revision and variant list, by file name: what this one goes on
+        #: from (a partial is its blob's: one of another revision is never
+        #: this download's).
+        self.earlier: dict[str, dict[str, Any]] = {}
+        #: This download's note, a file of its own: no two downloads write
+        #: one note.
+        #: (``WFPY_PULL_NOTE_TOKEN`` names it for a test that must know it.)
+        token = os.environ.get("WFPY_PULL_NOTE_TOKEN") or os.urandom(8).hex()
+        self.note_name = f"wfpy-pull.{token}.json"
         #: The bytes kept of each file in flight, by name.
         self.kept: dict[str, int] = {}
         #: The kept bytes the bars were given as their start (``initial``).
@@ -4509,47 +4528,84 @@ class _Tally:
                     "cached": cached,
                     "path": path,
                 }
-                last = self.partials.get(name)
+                last = self.earlier.get(name)
                 if last is not None and not cached and name not in self.kept:
                     try:
-                        self.kept[name] = os.path.getsize(last["path"])
+                        held = os.path.getsize(last["path"])
                     except OSError:
-                        pass
+                        held = 0
+                    # A part longer than the file is no part of it.
+                    if size is None or not isinstance(size, int) or held <= size:
+                        self.kept[name] = held
+            too_large = self._past_http_bound()
+        if too_large is not None:
+            name, size, bound = too_large
+            raise OSError(
+                f"{name} is {size:,} bytes, past the {bound:,} the hub library fetches over plain "
+                "HTTP, which wfpy's downloads use so that a stopped one goes on; set "
+                "WFPY_DOWNLOAD_XET=1 in the host's env to fetch it by Xet (a stopped download "
+                "then starts its files in flight over)"
+            )
         self._say()
+
+    def _past_http_bound(self) -> tuple[str, int, int] | None:
+        """A file to fetch over plain HTTP from its start whose size is past
+        the hub's bound for it (``MAX_HTTP_DOWNLOAD_SIZE``, 50 GB in 2.8),
+        which ``http_get`` refuses at its first byte: (name, size, bound)."""
+        if os.environ.get("HF_HUB_DISABLE_XET") != "1" or self.request.get("kind") == "lora":
+            return None
+        constants = sys.modules.get("huggingface_hub.constants")
+        bound = getattr(constants, "MAX_HTTP_DOWNLOAD_SIZE", None)
+        if not isinstance(bound, int):
+            return None
+        for f in self.files.values():
+            if f["cached"] or not isinstance(f["bytes"], int) or self.kept.get(f["name"]):
+                continue
+            if f["bytes"] > bound:
+                return f["name"], f["bytes"], bound
+        return None
 
     def start(self, cache: str) -> None:
         self.cache = cache
-        folder = _repo_folder(cache, str(self.request.get("model")))
-        try:
-            with open(os.path.join(folder, PULL_NOTE), encoding="utf-8") as fp:
-                last = json.load(fp)
-        except (OSError, ValueError):
-            last = None
-        if isinstance(last, dict):
-            for entry in _note_partials(last.get("partials")) or []:
-                path = os.path.join(folder, entry["path"])
-                self.partials[entry["name"]] = {**entry, "path": path}
+        if self.request.get("kind") != "lora":
+            notes = _pull_notes(cache, self.request)
+            for entry in _notes_partials(cache, notes):
+                self.earlier[entry["name"]] = entry
         threading.Thread(target=self._sample, name="download-tally", daemon=True).start()
 
     def partial(self, name: str, path: str, size: int | None, kept: int, resumed: int) -> None:
         """A file the download fetches into wfpy's partial file ``path``,
-        ``kept`` bytes of it there already; a partial of the same file named
-        otherwise (another revision, the file changed on the server) is
-        removed. The note is written again."""
+        ``kept`` bytes of it there already. A partial of the same file that
+        an earlier download of this revision and variant kept under another
+        etag (the file changed on the server) is removed, unless a download
+        fetches it now (`_unlink_unless_locked`), and said. The note is
+        written again."""
         with self.lock:
-            last = self.partials.get(name)
+            last = self.earlier.pop(name, None)
             self.partials[name] = {"name": name, "path": path, "bytes": size}
             self.kept[name] = kept
             self.resumed += resumed
-        if last is not None and last["path"] != path:
-            try:
-                os.unlink(last["path"])
-            except OSError:
-                pass
-            self.say_restarted(
-                name, "changed on the server since the last download: fetched from its start"
-            )
+        if last is not None and last["path"] != path and os.path.lexists(last["path"]):
+            if _unlink_unless_locked(self.cache, str(self.request.get("model")), last["path"]):
+                self.say_restarted(
+                    name, "changed on the server since the last download: fetched from its start"
+                )
         self.note(again=True)
+
+    def no_bar_from(self, had: int) -> None:
+        """Kept bytes no bar was given as its start (the hub asked a range
+        and made no bar: the server had no byte past them)."""
+        with self.lock:
+            self.resumed -= had
+
+    def from_its_start(self, name: str, had: int, why: str) -> None:
+        """A file whose kept bytes were given up (``had`` of them, which the
+        bars were given as their start: the server sent the whole file),
+        said in ``restarted``."""
+        with self.lock:
+            self.kept[name] = 0
+            self.resumed -= had
+        self.say_restarted(name, why)
 
     def partial_done(self, name: str) -> None:
         with self.lock:
@@ -4643,11 +4699,11 @@ class _Tally:
             "files": files,
             "partials": partials,
         }
-        beside = os.path.join(folder, f".{PULL_NOTE}.{os.getpid()}.tmp")
+        beside = os.path.join(folder, f".{self.note_name}.tmp")
         try:
             with open(beside, "w", encoding="utf-8") as fp:
                 json.dump(note, fp)
-            os.replace(beside, os.path.join(folder, PULL_NOTE))
+            os.replace(beside, os.path.join(folder, self.note_name))
         except OSError:
             try:
                 os.unlink(beside)
@@ -4736,24 +4792,49 @@ def _continued(
             return
         partial = destination + PARTIAL_SUFFIX
         kept = _size_of(partial)
-        if force_download or (expected_size is not None and kept > expected_size):
+        given_up = None
+        if kept and not _hashed(etag):
+            given_up = "the hub gives no hash to hold the part kept to"
+        elif kept and expected_size is not None and kept > expected_size:
+            given_up = "the part kept is longer than the file"
+        if kept and (force_download or given_up):
             _unlink(partial)
+            if given_up and not force_download:
+                tally.say_restarted(filename, f"{given_up}: fetched from its start")
             kept = 0
+        _check_space(hub_file, expected_size, kept, destination)
         went_on = kept > 0
         for attempt in (1, 2):
             have = _size_of(partial)
             resumed = have if expected_size is None or have < expected_size else 0
             tally.partial(filename, partial, expected_size, have if attempt == 1 else 0, resumed)
             if expected_size is None or have < expected_size:
-                with open(partial, "ab") as out:
-                    http_get(
-                        url_to_download,
-                        out,
-                        resume_size=have,
-                        headers=headers,
-                        expected_size=expected_size,
-                        displayed_filename=filename,
-                        tqdm_class=tqdm_class,
+                with open(partial, "ab") as raw:
+                    out = _Truncations(raw)
+                    try:
+                        http_get(
+                            url_to_download,
+                            out,
+                            resume_size=have,
+                            headers=headers,
+                            expected_size=expected_size,
+                            displayed_filename=filename,
+                            tqdm_class=tqdm_class,
+                        )
+                    except Exception as exc:
+                        # 416: the part kept is all there is (a size the
+                        # hub did not give); its hash says whether it is.
+                        if not (have and _status_of(exc) == 416):
+                            raise
+                        tally.no_bar_from(resumed)  # the hub made no bar
+                if out.truncated and have:
+                    # The server sent the whole file, not the bytes after
+                    # the part kept: the hub wrote it again from its start.
+                    tally.from_its_start(
+                        filename,
+                        resumed,
+                        "the server sent the whole file, not the bytes after the part kept: "
+                        "fetched from its start",
                     )
             if not went_on or _matches(partial, expected_size, etag):
                 break
@@ -4788,6 +4869,50 @@ def _unlink(path: str) -> None:
     try:
         os.unlink(path)
     except OSError:
+        pass
+
+
+def _hashed(etag: str | None) -> bool:
+    """Whether an ``etag`` is a hash a file can be held to (`_matches`): a
+    file's SHA-256 or its git blob hash. A mirror may give neither."""
+    tag = (etag or "").strip('"').lower()
+    return bool(re.fullmatch(r"[0-9a-f]{64}|[0-9a-f]{40}", tag))
+
+
+def _status_of(exc: BaseException) -> int | None:
+    """The HTTP status of the hub's error, where it has a response."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+class _Truncations:
+    """A partial file as ``http_get`` is given it, which notes a truncate:
+    the hub's answer to a server that sent the whole file for a ``Range``."""
+
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+        self.truncated = False
+
+    def truncate(self, *args: Any) -> int:
+        self.truncated = True
+        return int(self._raw.truncate(*args))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
+def _check_space(hub_file: Any, size: int | None, kept: int, destination: str) -> None:
+    """The hub's warning of too little disk space for a file
+    (``_check_disk_space``, which its own download into the cache gives and
+    `_continued` takes the place of), for what is left of it."""
+    import pathlib
+
+    check = getattr(hub_file, "_check_disk_space", None)
+    if size is None or not callable(check):
+        return
+    try:
+        check(size - kept, pathlib.Path(destination).parent)
+    except Exception:  # noqa: BLE001 - a warning only, as the hub's
         pass
 
 
@@ -4863,23 +4988,102 @@ def _bar_class(tally: _Tally) -> type:
     return Bar
 
 
-def _pull_note(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
-    """The note of a download of wfpy's of the model ``request`` names, in
-    its folder of the cache, where one is there for the same revision and
-    variant, and reads as one (`_note_files`): a note another program
-    wrote, or a hand edit, is no note."""
-    path = os.path.join(_repo_folder(cache, str(request.get("model"))), PULL_NOTE)
+def _is_note_name(name: str) -> bool:
+    """A file name of a note of wfpy's: each download writes one of its own,
+    ``wfpy-pull.<hex>.json`` (`_Tally.note_name`); ``wfpy-pull.json`` is the
+    one name of the notes before, read as one of them."""
+    if name == PULL_NOTE:
+        return True
+    head, _, rest = name.partition(".")
+    token, _, ext = rest.partition(".")
+    return (
+        head == PULL_NOTE[: -len(".json")]
+        and ext == "json"
+        and 8 <= len(token) <= 32
+        and all(c in "0123456789abcdef" for c in token)
+    )
+
+
+def _pull_notes(
+    cache: str, request: dict[str, Any], any_revision: bool = False
+) -> list[tuple[str, dict[str, Any]]]:
+    """The notes of wfpy's downloads of the model ``request`` names, in its
+    folder of the cache, each a file of its download's (path, note), the
+    newest last: those of the same revision and variant, or with
+    ``any_revision`` every one of the model. A note that does not read as
+    one (`_note_files`), another program's or a hand edit, is no note."""
+    folder = _repo_folder(cache, str(request.get("model")))
     try:
-        with open(path, encoding="utf-8") as fp:
-            note = json.load(fp)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(note, dict) or _note_files(note.get("files")) is None:
-        return None
-    for key in ("model", "revision", "variant"):
-        if (note.get(key) or None) != (request.get(key) or None):
-            return None
-    return note
+        names = [n for n in os.listdir(folder) if _is_note_name(n)]
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            with open(path, encoding="utf-8") as fp:
+                note = json.load(fp)
+            when = os.path.getmtime(path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(note, dict) or _note_files(note.get("files")) is None:
+            continue
+        if _note_partials(note.get("partials")) is None:
+            continue
+        keys = ("model",) if any_revision else ("model", "revision", "variant")
+        if any((note.get(key) or None) != (request.get(key) or None) for key in keys):
+            continue
+        found.append((when, path, note))
+    return [(path, note) for _when, path, note in sorted(found, key=lambda f: (f[0], f[1]))]
+
+
+def _pull_note(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
+    """The newest note of the model's revision and variant (`_pull_notes`)."""
+    notes = _pull_notes(cache, request)
+    return notes[-1][1] if notes else None
+
+
+def _notes_partials(cache: str, notes: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The partial files the notes list, each once (by its path), with the
+    path made the cache's."""
+    seen: dict[str, dict[str, Any]] = {}
+    for path, note in notes:
+        folder = os.path.dirname(path)
+        for partial in _note_partials(note.get("partials")) or []:
+            where = os.path.join(folder, partial["path"])
+            seen.setdefault(where, {**partial, "path": where})
+    return list(seen.values())
+
+
+def _unlink_unless_locked(cache: str, model: str, path: str) -> bool:
+    """Remove wfpy's partial file ``path`` unless a download is fetching its
+    file now, in any process: holding the hub's own lock of that file
+    (``<cache>/.locks/<repo>/<etag>.lock``, the ``flock`` of its
+    ``filelock``) across the removal, taken without a wait, so that no
+    download takes it between the look and the removal. False, and the
+    file left, where the lock is another's. Where ``flock`` is not
+    (Windows) the file is removed unchecked."""
+    try:
+        import fcntl
+    except ImportError:
+        _unlink(path)
+        return True
+    etag = os.path.basename(path)[: -len(PARTIAL_SUFFIX)]
+    locks = os.path.join(cache, ".locks", os.path.basename(_repo_folder(cache, model)))
+    try:
+        os.makedirs(locks, exist_ok=True)
+        fd = os.open(os.path.join(locks, f"{etag}.lock"), os.O_RDWR | os.O_CREAT, 0o664)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        _unlink(path)
+        return True
+    finally:
+        os.close(fd)  # the lock goes with the descriptor
 
 
 def _note_files(files: Any) -> list[dict[str, Any]] | None:
@@ -4915,17 +5119,20 @@ def _note_partials(partials: Any) -> list[dict[str, Any]] | None:
     return read
 
 
-def _unfinished(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
-    """What the cache holds of what a download of wfpy's that did not
-    finish wanted: read from the cache now, the note saying only what was
-    wanted and when."""
-    note = _pull_note(cache, request)
-    files = _note_files(note.get("files")) if note is not None else None
-    partials = _note_partials(note.get("partials")) if note is not None else None
-    if note is None or files is None or partials is None:
+def _unfinished(
+    cache: str, request: dict[str, Any], any_revision: bool = False
+) -> dict[str, Any] | None:
+    """What the cache holds of what wfpy's downloads that did not finish
+    wanted: read from the cache now, the notes saying only what was wanted
+    and when (the newest's files and start; the partial files of every
+    note of the revision and variant, or with ``any_revision`` of the
+    model, each once)."""
+    notes = _pull_notes(cache, request, any_revision)
+    if not notes:
         return None
-    folder = _repo_folder(cache, str(request.get("model")))
-    kept = [_size_of(os.path.join(folder, p["path"])) for p in partials]
+    folder, note = os.path.dirname(notes[-1][0]), notes[-1][1]
+    files = _note_files(note.get("files")) or []
+    kept = [_size_of(p["path"]) for p in _notes_partials(cache, notes)]
     have = [f for f in files if f["path"] and os.path.exists(os.path.join(folder, f["path"]))]
     started = note.get("startedAt")
     return {
@@ -4941,20 +5148,19 @@ def _unfinished(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _partials_in_flight(cache: str, request: dict[str, Any]) -> list[str]:
-    """The files of the note's partials that a download is fetching now, in
-    any process: the hub holds its lock of the file
-    (``<cache>/.locks/<repo>/<etag>.lock``, ``filelock``'s ``flock``) while it
-    downloads it, so a lock this process cannot take at once is a download
-    in flight. Where ``flock`` is not (Windows) nothing is found."""
-    note = _pull_note(cache, request)
-    partials = _note_partials(note.get("partials")) if note is not None else None
+    """The files of the model's notes' partials (every revision's) that a
+    download is fetching now, in any process: the hub holds its lock of the
+    file (``<cache>/.locks/<repo>/<etag>.lock``, ``filelock``'s ``flock``)
+    while it downloads it, so a lock this process cannot take at once is a
+    download in flight. Where ``flock`` is not (Windows) nothing is found."""
+    partials = _notes_partials(cache, _pull_notes(cache, request, any_revision=True))
     try:
         import fcntl
     except ImportError:
         return []
     busy = []
     repo = os.path.basename(_repo_folder(cache, str(request.get("model"))))
-    for partial in partials or []:
+    for partial in partials:
         etag = os.path.basename(partial["path"])[: -len(PARTIAL_SUFFIX)]
         lock = os.path.join(cache, ".locks", repo, f"{etag}.lock")
         try:
@@ -4971,17 +5177,27 @@ def _partials_in_flight(cache: str, request: dict[str, Any]) -> list[str]:
     return busy
 
 
-def _drop_pull_note(cache: str, request: dict[str, Any]) -> None:
-    """Remove the note of a download beside the model ``request`` names,
-    now whole: only a note of its revision and variant, which another's
-    whole copy does not make true."""
-    note = _pull_note(cache, request)
-    if note is None:
-        return
-    folder = _repo_folder(cache, str(request.get("model")))
-    for partial in _note_partials(note.get("partials")) or []:
-        _unlink(os.path.join(folder, partial["path"]))
-    _unlink(os.path.join(folder, PULL_NOTE))
+def _drop_pull_note(cache: str, request: dict[str, Any], any_revision: bool = False) -> list[str]:
+    """Remove the notes of wfpy's downloads of the model ``request`` names
+    and the partial files they list: those of its revision and variant, now
+    whole (another's whole copy does not make them true), or with
+    ``any_revision`` every one (``--discard``). A partial file whose file a
+    download is fetching now is left (`_unlink_unless_locked`), with every
+    note that lists it; the names of those files."""
+    model = str(request.get("model"))
+    busy: list[str] = []
+    for path, note in _pull_notes(cache, request, any_revision):
+        folder = os.path.dirname(path)
+        left = [
+            p["name"]
+            for p in _note_partials(note.get("partials")) or []
+            if not _unlink_unless_locked(cache, model, os.path.join(folder, p["path"]))
+        ]
+        if left:
+            busy += left
+        else:
+            _unlink(path)
+    return busy
 
 
 # ── The model's worker ───────────────────────────────────────────────────

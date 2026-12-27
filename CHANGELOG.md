@@ -29,7 +29,8 @@ and Claude Code a turn as well.
   finish (a Ctrl-C, a window closed, a process killed): what the cache
   holds of what it needs, read from the cache, and that `wfpy models pull`
   fetches the rest (`unfinished` in its JSON). The download notes itself in
-  the model's folder of the Hugging Face cache (`wfpy-pull.json`), which
+  the model's folder of the Hugging Face cache (`wfpy-pull.<hex>.json`, a
+  file of each download's own), which
   wfpy removes once the model is whole.
 - A model's download that was stopped (a Ctrl-C, a window closed, a kill)
   goes on from the bytes it had: a model's files are fetched over plain

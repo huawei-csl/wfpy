@@ -423,11 +423,20 @@ def drift() -> int:
         # ``--discard`` reads a download in flight from the hub's lock of
         # the file (an ``flock``, ``_model_host._partials_in_flight``).
         (
-            'lock_path = os.path.join(locks_dir, repo_folder_name(repo_id=repo_id, '
+            "lock_path = os.path.join(locks_dir, repo_folder_name(repo_id=repo_id, "
             'repo_type=repo_type), f"{etag}.lock")',
             "huggingface_hub.file_download",
         ),
         ("    with WeakFileLock(lock_path):", "huggingface_hub.file_download"),
+        # A file past the hub's bound for plain HTTP is refused at the plan
+        # (``_Tally._past_http_bound``); a server's 200 to a range truncates
+        # the file (``_Truncations``).
+        ("MAX_HTTP_DOWNLOAD_SIZE = ", "huggingface_hub.constants"),
+        (
+            "elif expected_size and expected_size > constants.MAX_HTTP_DOWNLOAD_SIZE:",
+            "huggingface_hub.file_download",
+        ),
+        ("temp_file.truncate()", "huggingface_hub.file_download"),
         (
             "if expected_size is not None and expected_size != new_resume_size:",
             "huggingface_hub.file_download",
@@ -684,6 +693,7 @@ def _download_progress_holds() -> list[str]:
         ("_download_to_tmp_and_move", _host_module()._TMP_AND_MOVE),
         ("_chmod_and_move", ("src", "dst")),
         ("http_get", ("url", "temp_file", "resume_size", "expected_size", "tqdm_class")),
+        ("_check_disk_space", ("expected_size", "target_dir")),
     ):
         real = getattr(hub_file, name, None)
         if real is None:

@@ -2246,6 +2246,12 @@ next pull of the same model asks the hub again, finds those files in the
 cache (its dry run says so, and the plan line says how much), fetches the
 others, and goes on with each file in flight from the bytes kept.
 
+**What belongs to whom.** A partial file is its blob's: its etag names it,
+and a pull removes only what its own etag or its own revision's notes name,
+holding the file's lock (the hub's own) for the removal; a note is its
+download's own file, so no two downloads write one, and `models list
+--check` and `--discard` read every note of the model.
+
 **Going on from the bytes kept.** A model's download fetches its files over
 plain HTTP: the download process sets `HF_HUB_DISABLE_XET=1` for itself
 (`WFPY_DOWNLOAD_XET=1` keeps Xet), because the Xet downloader keeps nothing
@@ -2270,7 +2276,13 @@ note lists the partials (`partials`: name, path, bytes), `wfpy models list
 when the model is whole, or by `wfpy models pull NAME --discard` (the `pull` request's `discard`, which downloads nothing and answers `discarded`, the `unfinished` it removed). The host's and wfpy's ends of a download remove
 only `*.incomplete`, so wfpy's partial files survive a stop, a kill of the
 host's group and the host's end. A LoRA's download is not continued: it
-keeps no note, so its partial would be said nowhere.
+keeps no note, so its partial would be said nowhere. The hub library fetches no single file over plain HTTP
+past `MAX_HTTP_DOWNLOAD_SIZE` (50 GB in 2.8): such a model is refused at the
+plan, naming `WFPY_DOWNLOAD_XET=1`; `_continued` gives the hub's disk-space
+warning (`_check_disk_space`) as the hub's own download does. A part is gone
+on from only where the etag is a hash; a part longer than the file, a 200 to
+a range and a mirror's etag that is no hash each start the file over, said in
+`restarted`; a whole part answered 416 is held to its hash.
 
 Proved on this machine against the real huggingface_hub 2.8.0 and a server
 on 127.0.0.1 (`wfpy models pull`, through the host and its download
@@ -2284,9 +2296,10 @@ what plain HTTP costs there against Xet. The first real pull that is
 stopped and run again shows it: its second pull's plan line says the bytes
 kept, and a server that ignores the range has the file fetched again from
 its start, which `bytesReceived` shows. The
-download writes a note in the model's folder of the cache (`PULL_NOTE`,
-`wfpy-pull.json`, beside `blobs`, `refs` and `snapshots`, written beside
-and renamed; one that cannot be written leaves the download as it is): the
+download writes a note in the model's folder of the cache, a file of its
+own (`_Tally.note_name`, `wfpy-pull.<hex>.json`; `PULL_NOTE`, `wfpy-pull.json`,
+an older wfpy's, is read as one), beside `blobs`, `refs` and `snapshots`,
+written beside and renamed; one that cannot be written leaves the download as it is): the
 model, its revision and variant, when it began, each file with its size and
 its path. The note is never believed over the cache: `wfpy models list
 --check` reads which of those files are in the cache now and says the

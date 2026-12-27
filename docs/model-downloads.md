@@ -30,7 +30,7 @@ From then on every `downloading` event (one a second) carries:
 | `bytesPerSecond` | float or null | the bytes written over the last 10 s (`RATE_WINDOW_S`), not the mean since the start; null in the first two seconds |
 | `secondsLeft` | int or null | what is left at that speed; null when `percent` is, or the window saw less than 1 MB written (`RATE_MIN_BYTES`: a pipeline's first files are a few hundred bytes each) |
 | `largestLeft` | object or null | `{"name": ..., "bytes": ...}`: the largest file not yet whole (the hub fetches eight at once, so it is one of those in flight or the next) |
-| `bytesReceived` | int or null | what the hub has received from the network for the model's files. Over plain HTTP the hub counts each piece as it writes it, so it equals `bytesDone` less `bytesCached`; with Xet it can run ahead of that (a file is written once its pieces are there) or stay below it (pieces the cache already had). Null before a byte is received, and for a LoRA's single file over HTTP, whose bar the hub gives no such count |
+| `bytesReceived` | int or null | what the hub has received from the network for the model's files. Over plain HTTP the hub counts each piece as it writes it, so it equals `bytesDone` less `bytesCached` and `bytesKept`; with Xet it can run ahead of that (a file is written once its pieces are there) or stay below it (pieces the cache already had). Null before a byte is received, and for a LoRA's single file over HTTP, whose bar the hub gives no such count |
 | `bytesKept` | int | the bytes of files in flight kept from a download that did not finish (wfpy's partial files), which this one goes on from rather than fetching again |
 | `partialsKept` | int | the files those bytes are of |
 | `bytesInFlight` | int | the bytes the files in flight hold now in wfpy's partial files, the kept ones included: what a stop at this moment would keep |
@@ -97,9 +97,12 @@ window or terminal closed, a kill of wfpy or of the host. The files it had
 completed stay in the cache, and the next pull of the same model fetches only
 the others; a file that was being written is fetched again from its start.
 
-wfpy notes a download when it starts in the model's folder of the cache
-(`wfpy-pull.json`, which the hub's own tools ignore and `hf cache delete`
-removes with the model), and removes the note at its success.
+wfpy notes a download when it starts in the model's folder of the cache,
+each download in a file of its own (`wfpy-pull.<hex>.json`; a note of an
+older wfpy is `wfpy-pull.json`, read as one of them), which the hub's own
+tools ignore and `hf cache delete` removes with the model, and removes the
+notes of the model's revision and variant once it is whole. A reader of the
+notes reads every file of those names.
 `wfpy models list --check --json` gives, on the row of a model that is not
 whole and has such a note (its `state` is `not-cached`):
 
@@ -121,9 +124,26 @@ does not match is fetched again from its start, once, and said in
 whole; to give up a download nobody will go on with,
 `wfpy models pull NAME --discard` removes them and the note and downloads
 nothing (with `--json-lines`, one `end` line: `"outcome": "discarded"`,
-`partials`, `bytesKept`; both 0 where nothing was kept). While a pull of
-that model is fetching a file it kept a part of (the hub holds its lock of
-that file), it removes nothing and fails with `in-flight`. A model whose download was never started by wfpy, or that
+`partialsKept`, `bytesKept`; both 0 where nothing was kept). It reads every
+note of the model, whatever its revision. While a pull of that model is
+fetching a file it kept a part of (the hub holds its lock of that file), it
+removes nothing and fails with `in-flight`; each file is removed holding
+that lock, so a pull that starts during the discard keeps its own. On
+Windows (no `flock`) whether a pull is in flight is not checked, and the
+command says so.
+
+A partial is its blob's: its etag names it, and a pull of another revision,
+whose file of the same name is another blob, never removes it. A pull goes on
+only from a part it can hold to a hash (the hub's etag is the file's SHA-256
+or its git hash; a mirror that gives neither has the file fetched from its
+start); a part longer than the file, and a server that sends the whole file
+for a range, are fetched from the start too, each said in `restarted`; a part
+that holds the whole file, of a size the hub did not give (the server answers
+416), is held to its hash. The hub library fetches no single file over plain
+HTTP past its bound (`MAX_HTTP_DOWNLOAD_SIZE`, 50 GB in 2.8): a model with such
+a file is refused before its first byte, in words that name
+`WFPY_DOWNLOAD_XET=1` (Xet, whose stopped files start over). The hub's warning
+of too little disk space for a file is given as the hub gives it. A model whose download was never started by wfpy, or that
 is whole, has no `unfinished`. The note is of the revision and variant it
 names: another revision or variant of the same model, whole, neither takes it
 as its own nor removes it. A download of a run (one allowed to download)

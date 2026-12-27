@@ -1131,16 +1131,11 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
 
     if not where.get("cache") or not where.get("model"):
         return None
-    folder = _model_host._repo_folder(str(where["cache"]), str(where["model"]))
-    try:
-        with open(os.path.join(folder, _model_host.PULL_NOTE), encoding="utf-8") as fp:
-            note = json.load(fp)
-    except (OSError, ValueError):
+    cache = str(where["cache"])
+    notes = _model_host._pull_notes(cache, {"model": where["model"]}, any_revision=True)
+    if not notes:
         return None
-    partials = _model_host._note_partials(note.get("partials") if isinstance(note, dict) else None)
-    if partials is None:
-        return None
-    sizes = [_model_host._size_of(os.path.join(folder, p["path"])) for p in partials]
+    sizes = [_model_host._size_of(p["path"]) for p in _model_host._notes_partials(cache, notes)]
     return sum(sizes), sum(1 for n in sizes if n)
 
 
@@ -1151,14 +1146,19 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
     gone = reply.get("discarded") or {}
     partials, size = int(gone.get("partialsKept") or 0), int(gone.get("bytesKept") or 0)
     if lines is not None:
-        lines.line("end", outcome="discarded", partials=partials, bytesKept=size)
+        lines.line("end", outcome="discarded", partialsKept=partials, bytesKept=size)
         return
+    unchecked = (
+        " (whether a pull of it was in flight is not checked on Windows)"
+        if os.name == "nt"
+        else ""
+    )
     if not gone:
-        print(f"{name}: no download of wfpy's that did not finish: nothing to remove")
+        print(f"{name}: no download of wfpy's that did not finish: nothing to remove{unchecked}")
         return
     print(
         f"{name}: removed what the download that did not finish had kept: {_size(size)} of "
-        f"{partials} file{'s' if partials != 1 else ''} in flight, and its note"
+        f"{partials} file{'s' if partials != 1 else ''} in flight, and its note{unchecked}"
     )
 
 

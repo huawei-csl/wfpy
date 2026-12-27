@@ -2550,7 +2550,7 @@ def test_a_stopped_pull_is_listed_unfinished_and_the_next_pull_goes_on(
     assert (end["event"], end["outcome"], end["filesTotal"]) == ("end", "stopped", 9), out
     assert end["filesDone"] >= 2 and end["bytesTotal"] == seen[-1]["bytesTotal"]
     repo = tmp_path / "hf" / "hub" / "models--org--vega"
-    assert (repo / host_program.PULL_NOTE).is_file()
+    assert _notes_in(repo)
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
     (row,) = json.loads(capsys.readouterr().out)["models"]
@@ -2573,7 +2573,7 @@ def test_a_stopped_pull_is_listed_unfinished_and_the_next_pull_goes_on(
         unfinished["bytesHave"],
     )
     assert lines[-1]["outcome"] == "done"
-    assert not (repo / host_program.PULL_NOTE).exists()
+    assert not _notes_in(repo)
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
     (row,) = json.loads(capsys.readouterr().out)["models"]
     assert "unfinished" not in row
@@ -2626,7 +2626,7 @@ def test_a_pull_whose_reader_is_gone_stops_as_a_ctrl_c_does(
     assert "the reader of its lines is gone" in err, err[-3000:]
     assert _incomplete(tmp_path, "org/vega") == []
     assert _no_whole_weights(tmp_path, "org/vega")
-    assert (tmp_path / "hf" / "hub" / "models--org--vega" / host_program.PULL_NOTE).is_file()
+    assert _notes_in(tmp_path / "hf" / "hub" / "models--org--vega")
 
 
 def test_a_host_named_for_a_model_is_refused_as_the_contract_says(
@@ -2656,11 +2656,14 @@ def test_a_note_that_cannot_be_written_leaves_the_download_as_it_is(
 ) -> None:
     _publish(tmp_path, "org/vega")
     source = _project(
-        tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        WFPY_PULL_NOTE_TOKEN="0123456789abcdef",
     )
-    # A folder where the note would go: its rename fails.
+    # A folder where the download's note would go: its rename fails.
     repo = tmp_path / "hf" / "hub" / "models--org--vega"
-    (repo / host_program.PULL_NOTE).mkdir(parents=True)
+    (repo / "wfpy-pull.0123456789abcdef.json").mkdir(parents=True)
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "pull", "vega") == 0
     assert "vega: pulled: 9 files" in capsys.readouterr().out
@@ -2890,9 +2893,9 @@ def test_a_lora_download_leaves_no_note(tmp_path: Path) -> None:
     """The note is a model's: a LoRA's file is whole or not there, and
     ``models list`` does not list a LoRA's repository."""
     _, folder = _planned_tally(tmp_path, {"model": "org/vega"})
-    assert (folder / host_program.PULL_NOTE).is_file()
+    assert _notes_in(folder)
     _, folder = _planned_tally(tmp_path, {"model": "org/style", "kind": "lora"})
-    assert not (folder / host_program.PULL_NOTE).exists()
+    assert not _notes_in(folder)
 
 
 def _write_note(folder: Path, **fields: Any) -> None:
@@ -2920,9 +2923,9 @@ def test_a_note_is_of_the_revision_and_variant_it_names(tmp_path: Path) -> None:
     for other in ({"model": "org/vega"}, {**fp16, "revision": "a" * 40}):
         assert host_program._unfinished(str(cache), other) is None
         host_program._drop_pull_note(str(cache), other)
-        assert (folder / host_program.PULL_NOTE).is_file(), other
+        assert _notes_in(folder), other
     host_program._drop_pull_note(str(cache), fp16)
-    assert not (folder / host_program.PULL_NOTE).exists()
+    assert not _notes_in(folder)
 
 
 @pytest.mark.parametrize(
@@ -2983,6 +2986,17 @@ def _continuing(tmp_path: Path, served: bytes, fail_at: int | None = None) -> An
     return download, calls, tally, folder
 
 
+def _notes_in(folder: Path) -> list[Path]:
+    """The notes of wfpy's downloads in a model's folder of the cache (each
+    download writes one of its own)."""
+    return sorted(p for p in folder.glob("wfpy-pull*.json") if host_program._is_note_name(p.name))
+
+
+def _the_note(folder: Path) -> dict[str, Any]:
+    (note,) = _notes_in(folder)
+    return dict(json.loads(note.read_text()))
+
+
 def _blob_of(folder: Path, data: bytes) -> tuple[Path, str]:
     tag = hashlib.sha256(data).hexdigest()
     (folder / "blobs").mkdir(exist_ok=True)
@@ -3007,7 +3021,7 @@ def test_a_stopped_file_goes_on_from_the_bytes_kept(tmp_path: Path) -> None:
         download(**args)
     partial = Path(str(blob) + host_program.PARTIAL_SUFFIX)
     assert partial.stat().st_size == 180_000 and not blob.exists()
-    note = json.loads((folder / host_program.PULL_NOTE).read_text())
+    note = _the_note(folder)
     assert note["partials"] == [
         {"name": "a.safetensors", "path": f"blobs/{tag}.wfpy-partial", "bytes": len(data)}
     ]
@@ -3017,7 +3031,7 @@ def test_a_stopped_file_goes_on_from_the_bytes_kept(tmp_path: Path) -> None:
     download(**args)
     assert calls == [0, 180_000]
     assert blob.read_bytes() == data and not partial.exists()
-    note = json.loads((folder / host_program.PULL_NOTE).read_text())
+    note = _the_note(folder)
     assert note["partials"] == []
 
 
@@ -3072,7 +3086,7 @@ def test_a_note_lists_only_wfpys_own_partial_files(tmp_path: Path) -> None:
         assert (host_program._unfinished(str(cache), request) is not None) == read, path
     host_program._drop_pull_note(str(cache), request)
     assert not (folder / "blobs" / "e.wfpy-partial").exists()
-    assert not (folder / host_program.PULL_NOTE).exists()
+    assert not _notes_in(folder)
 
 
 def test_the_fields_of_a_download_are_in_its_contract() -> None:
@@ -3561,7 +3575,7 @@ def test_a_runs_download_stopped_in_the_middle_is_listed_unfinished(
     )
     assert done.stdout.strip().splitlines()[-1] == "interrupted", done.stderr[-3000:]
     assert _incomplete(tmp_path, "org/vega") == []
-    assert (repo / host_program.PULL_NOTE).is_file()
+    assert _notes_in(repo)
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
     (row,) = json.loads(capsys.readouterr().out)["models"]
@@ -8099,7 +8113,7 @@ def test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it(
         assert progress[0]["bytesKept"] == sum(kept.values())
     assert (_snapshot(tmp_path, "org/vega") / name).read_bytes() == weights.read_bytes()
     assert _wfpy_partials(tmp_path, "org/vega") == {}
-    assert not (tmp_path / "hf" / "hub" / "models--org--vega" / "wfpy-pull.json").exists()
+    assert not _notes_in(tmp_path / "hf" / "hub" / "models--org--vega")
 
 
 def test_a_pull_with_discard_removes_what_a_stopped_download_kept(
@@ -8140,11 +8154,11 @@ def test_a_pull_with_discard_removes_what_a_stopped_download_kept(
     said = capsys.readouterr().out
     assert said.startswith("vega: removed what the download that did not finish had kept: "), said
     assert not (folder / "blobs" / "e.wfpy-partial").exists()
-    assert not (folder / host_program.PULL_NOTE).exists()
+    assert not _notes_in(folder)
     assert _events(tmp_path, "download.files") == []
     assert _cli(monkeypatch, "models", "pull", "vega", "--discard", "--json-lines") == 0
     end = _json_lines(capsys.readouterr().out)[-1]
-    assert (end["outcome"], end["partials"], end["bytesKept"]) == ("discarded", 0, 0)
+    assert (end["outcome"], end["partialsKept"], end["bytesKept"]) == ("discarded", 0, 0)
 
 
 def test_a_discard_beside_a_download_of_the_model_in_flight_is_refused(
@@ -8225,3 +8239,223 @@ def test_a_restart_after_the_last_progress_line_is_said_before_the_end() -> None
         "  b.safetensors: not the file the hub names",
         "  2 MB in 2 s, 1.0 MB/s on average",
     ]
+
+
+def _revision_download(
+    tmp_path: Path, served: bytes, revision: str, *, size: int | None = -1, **behaviour: Any
+) -> Any:
+    """`_continued` of a tally of ``org/vega`` at ``revision`` that has read
+    the notes before it (`_Tally.start`), with a stand-in ``http_get``:
+    ``fail_at`` drops the connection there on the first call; ``whole``
+    sends the whole file whatever the range (the hub then truncates);
+    ``status`` raises an error of that HTTP status where a range is asked."""
+    calls: list[int] = []
+
+    def http_get(url: str, out: Any, *, resume_size: int = 0, **kwargs: Any) -> None:
+        calls.append(resume_size)
+        if behaviour.get("status") and resume_size:
+            response = types.SimpleNamespace(status_code=behaviour["status"])
+            raise _HTTPError(response)
+        if behaviour.get("whole") and resume_size:
+            out.seek(max(out.tell() - resume_size, 0))
+            out.truncate()
+            resume_size = 0
+        fail_at = behaviour.get("fail_at")
+        end = len(served) if fail_at is None or len(calls) > 1 else fail_at
+        out.write(served[resume_size:end])
+        if end < len(served):
+            raise OSError("the connection dropped")
+
+    cache = tmp_path / "hub"
+    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    (folder / "snapshots" / revision).mkdir(parents=True, exist_ok=True)
+    (folder / "blobs").mkdir(exist_ok=True)
+    tally = host_program._Tally({"model": "org/vega", "revision": revision}, lambda line: None)
+    tally.start(str(cache))
+    tally.stop()
+    info = types.SimpleNamespace(
+        filename="a.safetensors",
+        file_size=len(served) if size == -1 else size,
+        is_cached=False,
+        local_path=str(folder / "snapshots" / revision / "a.safetensors"),
+    )
+    tally.plan([info])
+    hub_file = types.SimpleNamespace(is_xet_available=lambda: False)
+    download = host_program._continued(
+        hub_file, None, http_get, lambda src, dst: os.replace(src, dst), tally
+    )
+    return download, calls, tally, folder
+
+
+class _HTTPError(Exception):
+    def __init__(self, response: Any) -> None:
+        super().__init__("http")
+        self.response = response
+
+
+def _args_of(folder: Path, data: bytes, *, size: int | None = -1, etag: str = "") -> dict[str, Any]:
+    blob, tag = _blob_of(folder, data)
+    return dict(
+        incomplete_path=Path(str(blob) + ".incomplete"), destination_path=blob,
+        url_to_download="u", headers={}, expected_size=len(data) if size == -1 else size,
+        filename="a.safetensors", force_download=False, etag=etag or tag, xet_file_data=None,
+    )  # fmt: skip
+
+
+def test_a_pull_of_another_revision_leaves_the_others_partial(tmp_path: Path) -> None:
+    """A partial is its blob's: a pull of another revision whose file of the
+    same name is another blob neither removes the first revision's partial
+    nor says a change on the server, and each download writes a note of its
+    own; the first revision goes on from its bytes after."""
+    one, two = os.urandom(200_000), os.urandom(200_000)
+    first, _calls, _tally, folder = _revision_download(tmp_path, one, "r1", fail_at=120_000)
+    with pytest.raises(OSError, match="dropped"):
+        first(**_args_of(folder, one))
+    kept = Path(str(_blob_of(folder, one)[0]) + host_program.PARTIAL_SUFFIX)
+    second, _calls, tally, _ = _revision_download(tmp_path, two, "r2")
+    second(**_args_of(folder, two))
+    assert kept.stat().st_size == 120_000
+    assert tally.restarted == []
+    assert len(_notes_in(folder)) == 2
+    again, calls, tally, _ = _revision_download(tmp_path, one, "r1")
+    again(**_args_of(folder, one))
+    assert calls == [120_000] and _blob_of(folder, one)[0].read_bytes() == one
+    assert tally.restarted == []
+
+
+def test_a_changed_files_partial_is_removed_only_where_no_download_holds_it(
+    tmp_path: Path,
+) -> None:
+    """Of the same revision, a partial under another etag (the file changed
+    on the server) is removed and said, unless a download holds its file's
+    lock (the hub's), which another process's download of it does."""
+    import fcntl
+
+    old, new = os.urandom(100_000), os.urandom(100_000)
+    first, _calls, _tally, folder = _revision_download(tmp_path, old, "main", fail_at=50_000)
+    with pytest.raises(OSError, match="dropped"):
+        first(**_args_of(folder, old))
+    tag = _blob_of(folder, old)[1]
+    partial = folder / "blobs" / f"{tag}{host_program.PARTIAL_SUFFIX}"
+    locks = tmp_path / "hub" / ".locks" / folder.name
+    locks.mkdir(parents=True, exist_ok=True)
+    held = os.open(locks / f"{tag}.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        changed, _calls, tally, _ = _revision_download(tmp_path, new, "main")
+        changed(**_args_of(folder, new))
+        assert partial.exists() and tally.restarted == []
+    finally:
+        os.close(held)
+    newer = os.urandom(100_000)
+    changed, _calls, tally, _ = _revision_download(tmp_path, newer, "main")
+    changed(**_args_of(folder, newer))
+    assert not partial.exists()
+    assert [r["why"] for r in tally.restarted] == [
+        "changed on the server since the last download: fetched from its start"
+    ]
+
+
+def test_a_whole_partial_of_a_size_the_hub_did_not_give_is_held_to_its_hash(
+    tmp_path: Path,
+) -> None:
+    """A partial that holds the whole file, of a size the hub gave none for:
+    the server answers its range with 416, and the part is held to the
+    file's hash and moved, not failed for good."""
+    data = os.urandom(80_000)
+    download, calls, _tally, folder = _revision_download(
+        tmp_path, data, "main", size=None, status=416
+    )
+    blob, tag = _blob_of(folder, data)
+    Path(str(blob) + host_program.PARTIAL_SUFFIX).write_bytes(data)
+    download(**_args_of(folder, data, size=None))
+    assert calls == [80_000] and blob.read_bytes() == data
+    # Nothing written by this download, the part kept counted as kept.
+    assert (_tally.state()["written"], _tally.resumed) == (0, 0)
+
+
+def test_a_part_kept_that_cannot_be_gone_on_from_is_said(tmp_path: Path) -> None:
+    """A part longer than the file, a part of a file the hub gives no hash
+    for, and a server that sends the whole file for a range: each file is
+    fetched from its start and said in ``restarted``, and the figures are
+    what is on disk and what was written."""
+    data = os.urandom(60_000)
+    download, calls, tally, folder = _revision_download(tmp_path, data, "main")
+    blob, tag = _blob_of(folder, data)
+    partial = Path(str(blob) + host_program.PARTIAL_SUFFIX)
+    partial.write_bytes(data + b"more")
+    download(**_args_of(folder, data))
+    assert calls == [0] and blob.read_bytes() == data
+    assert [r["why"] for r in tally.restarted] == [
+        "the part kept is longer than the file: fetched from its start"
+    ]
+    # No hash to hold it to: not gone on from.
+    blob.unlink()
+    download, calls, tally, _ = _revision_download(tmp_path, data, "main")
+    partial.write_bytes(data[:30_000])
+    download(**_args_of(folder, data, etag='W/"not-a-hash"'))
+    assert calls == [0] and blob.read_bytes() == data
+    assert [r["why"] for r in tally.restarted] == [
+        "the hub gives no hash to hold the part kept to: fetched from its start"
+    ]
+    # The whole file for a range: the hub wrote it from its start.
+    blob.unlink()
+    download, calls, tally, _ = _revision_download(tmp_path, data, "main", whole=True)
+    partial.write_bytes(data[:30_000])
+    download(**_args_of(folder, data))
+    assert calls == [30_000] and blob.read_bytes() == data
+    assert [r["why"] for r in tally.restarted] == [
+        "the server sent the whole file, not the bytes after the part kept: fetched from its start"
+    ]
+    assert (tally.kept["a.safetensors"], tally.resumed) == (0, 0)
+
+
+def test_a_plan_with_a_kept_part_longer_than_its_file_keeps_none_of_it(tmp_path: Path) -> None:
+    data = os.urandom(10_000)
+    first, _calls, _tally, folder = _revision_download(tmp_path, data, "main", fail_at=5_000)
+    with pytest.raises(OSError, match="dropped"):
+        first(**_args_of(folder, data))
+    partial = Path(str(_blob_of(folder, data)[0]) + host_program.PARTIAL_SUFFIX)
+    partial.write_bytes(os.urandom(20_000))
+    _download, _calls, tally, _ = _revision_download(tmp_path, data, "main")
+    assert tally.state()["bytesKept"] == 0
+
+
+def test_a_discard_removes_a_partial_under_its_files_lock_only(tmp_path: Path) -> None:
+    """``--discard``'s removal takes each file's lock for the removal: a file
+    a download holds is left with its note, and named."""
+    import fcntl
+
+    data = os.urandom(10_000)
+    first, _calls, _tally, folder = _revision_download(tmp_path, data, "main", fail_at=5_000)
+    with pytest.raises(OSError, match="dropped"):
+        first(**_args_of(folder, data))
+    tag = _blob_of(folder, data)[1]
+    cache = str(tmp_path / "hub")
+    locks = tmp_path / "hub" / ".locks" / folder.name
+    locks.mkdir(parents=True, exist_ok=True)
+    held = os.open(locks / f"{tag}.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        busy = host_program._drop_pull_note(cache, {"model": "org/vega"}, any_revision=True)
+        assert busy == ["a.safetensors"]
+        assert (folder / "blobs" / f"{tag}{host_program.PARTIAL_SUFFIX}").exists()
+        assert _notes_in(folder)
+    finally:
+        os.close(held)
+    assert host_program._drop_pull_note(cache, {"model": "org/vega"}, any_revision=True) == []
+    assert not _notes_in(folder)
+
+
+def test_a_file_past_the_hubs_bound_for_http_is_refused_at_the_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file the hub library would refuse over plain HTTP at its first byte
+    (``MAX_HTTP_DOWNLOAD_SIZE``) is refused before any byte, in words that
+    name ``WFPY_DOWNLOAD_XET=1``."""
+    monkeypatch.setenv("HF_HUB_DISABLE_XET", "1")
+    monkeypatch.setitem(
+        sys.modules, "huggingface_hub.constants", types.SimpleNamespace(MAX_HTTP_DOWNLOAD_SIZE=4)
+    )
+    with pytest.raises(OSError, match="WFPY_DOWNLOAD_XET=1"):
+        _planned_tally(tmp_path, {"model": "org/vega"})
