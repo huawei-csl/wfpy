@@ -324,16 +324,22 @@ _METHOD_NOT_FOUND = -32601
 # Notifications a connector sends as a matter of course and wfpy does not act
 # on. `claude-agent-acp` pushes its login state as `auth/status_update` on
 # every turn, under that name and as the extension `_auth/status_update`.
-_ROUTINE_NOTIFICATIONS = frozenset({"auth/status_update"})
+# `quota/status_update` is the protocol's since schema 1.39 (SDK 1.2), which
+# drops it itself, as it drops `auth/status_update`, for a client that does
+# not implement it; SDK 1.1 has no route for it. Both are quiet with either.
+_ROUTINE_NOTIFICATIONS = frozenset({"auth/status_update", "quota/status_update"})
 
 
 def _drop_unrouted_notifications(connection: Any) -> None:
     """Drop a notification the SDK has no route for, without its traceback.
 
     A notification has no reply, so a client that does not know one ignores
-    it, and connectors count on that. SDK 1.0 logs each one as an unhandled
-    error with its traceback instead: three of them on a run that succeeds,
-    for the `auth/status_update` of `claude-agent-acp`.
+    it, and connectors count on that. The SDK logs one it has no route for as
+    an unhandled error with its traceback instead. Up to 1.1 it did so for a
+    notification the protocol names and the client does not implement too:
+    three of them on a run that succeeds, for the `auth/status_update` of
+    `claude-agent-acp`. From 1.2 it drops those itself, and only a method it
+    has no route for at all reaches this wrapper.
 
     A routine one (`_ROUTINE_NOTIFICATIONS`) is dropped at debug; any other
     is dropped with one warning line that names it. Only the SDK's own "no
