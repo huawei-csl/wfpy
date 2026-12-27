@@ -31,6 +31,18 @@ and Claude Code a turn as well.
   fetches the rest (`unfinished` in its JSON). The download notes itself in
   the model's folder of the Hugging Face cache (`wfpy-pull.json`), which
   wfpy removes once the model is whole.
+- A model's download that was stopped (a Ctrl-C, a window closed, a kill)
+  goes on from the bytes it had: a model's files are fetched over plain
+  HTTP (the Xet downloader keeps nothing of a file it did not finish;
+  `WFPY_DOWNLOAD_XET=1` keeps Xet), each into a partial file of wfpy's
+  (`blobs/<etag>.wfpy-partial`) that every stop keeps, and the next pull
+  asks the server only for the bytes not kept, holds the file to the hub's
+  size and hash, and fetches it from its start once where it does not
+  match. The plan line, `wfpy models list --check` and the JSON
+  (`bytesKept`, `partialsKept`, `bytesInFlight`, `restarted`, and
+  `bytesKept` in a stopped pull's `end`) say what was kept, and
+  `wfpy models pull NAME --discard` removes it. A LoRA's download still
+  starts over.
 - `wfpy.run_out_dir()`: the folder of the run whose firing calls it, where
   a task writes the files it makes. Two runs at once in one process each
   see their own, in a nested workflow and a resume too; the process's

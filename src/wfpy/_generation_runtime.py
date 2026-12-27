@@ -2340,6 +2340,7 @@ def pull_model(
     download: bool = True,
     say: Any = print,
     progress: Any = None,
+    discard: bool = False,
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
     put in its host's cache (or, with ``download`` false, whether it is
@@ -2374,7 +2375,11 @@ def pull_model(
         host, _ = REGISTRY.host_for(resolved.host, generations)
         reply = pull(
             host,
-            _pull_request(table, revision, download),
+            {
+                **_pull_request(table, revision, download and not discard),
+                # ``--discard``: what an unfinished download kept removed
+                **({"discard": True} if discard else {}),
+            },
             on_event=on_event,
             generations=generations,
         )

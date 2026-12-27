@@ -1315,6 +1315,12 @@ class DiffusersEngine(Engine):
         if os.path.isabs(str(request.get("model") or "")):
             raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
         label = _model_label(request)
+        if request.get("discard"):
+            # What a download that did not finish kept (its partial files,
+            # its note), removed: for a download nobody will go on with.
+            kept = _unfinished(_hub_cache(), request)
+            _drop_pull_note(_hub_cache(), request)
+            return {"cached": False, "discarded": kept, "cache": _hub_cache()}
         folder, why = self._cached(request)
         downloaded = False
         if folder is None and request.get("download"):
@@ -4124,6 +4130,7 @@ def _progress_fields(
         "bytesReceived": received if received else None,
         "bytesKept": kept,
         "partialsKept": int(state.get("partialsKept") or 0),
+        "bytesInFlight": int(state.get("inFlight") or 0),
         "restarted": list(state.get("restarted") or []),
     }
 
@@ -4570,6 +4577,7 @@ class _Tally:
             received = sum(bar.n for bar in self.bars if bar.counts == "received")
             kept = {name: n for name, n in self.kept.items() if n}
             restarted = list(self.restarted)
+            in_flight = [entry["path"] for entry in self.partials.values()]
         left = [f for f in files if not f["cached"] and not os.path.lexists(f["path"])]
         largest = max(left, key=lambda f: f["bytes"] or -1, default=None)
         return {
@@ -4583,6 +4591,7 @@ class _Tally:
             "received": int(received),
             "bytesKept": sum(kept.values()),
             "partialsKept": len(kept),
+            "inFlight": sum(_size_of(path) or 0 for path in in_flight),
             "restarted": restarted,
             "largestLeft": (
                 {"name": largest["name"], "bytes": largest["bytes"]} if largest else None

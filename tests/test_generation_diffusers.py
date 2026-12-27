@@ -2292,7 +2292,9 @@ def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
         tmp_path,
         stub_python,
         '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
-        WFPY_STUB_DOWNLOAD_S=0.4,
+        # Over HTTP the hub fetches a blob it has once: files of the same
+        # bytes are one fetch, so each is slower for the speed's 2 s.
+        WFPY_STUB_DOWNLOAD_S=0.8,
     )
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
@@ -2589,6 +2591,9 @@ def test_a_pull_whose_reader_is_gone_stops_as_a_ctrl_c_does(
         stub_python,
         '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
         WFPY_STUB_DOWNLOAD_S=1.5,
+        # The hub's own partial file (the Xet route): a model's over HTTP is
+        # wfpy's, which every end keeps.
+        WFPY_DOWNLOAD_XET="1",
     )
     script = tmp_path / "pull.py"
     script.write_text(_PULL_JSON)
@@ -3629,6 +3634,10 @@ def test_ctrl_c_during_models_pull_stops_the_download(
         # and its rename, a limit wfpy keeps (the file is held by no
         # process), left it in 2 runs of 49 on the free-threaded 3.14.
         WFPY_STUB_DOWNLOAD_S=7,
+        # The hub's own partial file (the Xet route, which a LoRA's takes
+        # too): a model's over HTTP is wfpy's, which every end keeps
+        # (test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it).
+        WFPY_DOWNLOAD_XET="1",
     )
     script = tmp_path / "pull.py"
     script.write_text(_PULL)
@@ -3705,6 +3714,10 @@ def test_a_download_ends_with_its_host(tmp_path: Path, host_python: str, on_syst
         '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
         download=True,
         WFPY_STUB_DOWNLOAD_S=5,
+        # The hub's own partial file (the Xet route, which a LoRA's takes
+        # too): a model's over HTTP is wfpy's, which every end keeps
+        # (test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it).
+        WFPY_DOWNLOAD_XET="1",
     )
     seen: dict[str, Any] = {}
 
@@ -3734,7 +3747,11 @@ def _in_a_download(
     """A host of the stand-ins in a download of org/vega, with the request's
     id and the download's process, once that process has a partial file."""
     _publish(tmp_path, "org/vega")
-    with _stub_host(tmp_path, stub_python, table, WFPY_STUB_DOWNLOAD_S=5) as host:
+    # The hub's own partial file (the Xet route, which a LoRA's takes too):
+    # a model's over HTTP is wfpy's, which every end keeps.
+    with _stub_host(
+        tmp_path, stub_python, table, WFPY_STUB_DOWNLOAD_S=5, WFPY_DOWNLOAD_XET="1"
+    ) as host:
         load = _load(tmp_path, key="vega", name="vega", model="org/vega", download=True)
         rid = host.submit(load)
         assert host.wait_for_event("downloading", 1, timeout=60)
@@ -7936,3 +7953,183 @@ def test_a_host_table_of_limits_alone_is_a_host_only_where_a_model_runs_on_it(
     listed = json.loads(capsys.readouterr().out)
     assert [row["name"] for row in listed["hosts"]] == ["default", "gpu"]
     assert listed["grants"] == []
+
+
+def _wfpy_partials(tmp_path: Path, model: str) -> dict[str, int]:
+    """wfpy's own partial files of a model's download, and their sizes."""
+    repo = tmp_path / "hf" / "hub" / f"models--{model.replace('/', '--')}"
+    return {p.name: p.stat().st_size for p in (repo / "blobs").glob("*.wfpy-partial")}
+
+
+@_READS_OPEN_FILES
+@pytest.mark.parametrize(
+    ("stop", "then"),
+    [
+        ("ctrl-c", "as-kept"),
+        ("ctrl-c", "changed"),
+        ("ctrl-c", "corrupt"),
+        ("wfpy-killed", "as-kept"),
+        ("host-killed", "as-kept"),
+    ],
+)
+def test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stop: str,
+    then: str,
+) -> None:
+    """A model's file in flight is written into wfpy's partial file over
+    plain HTTP (the stand-in hub's ``file_download``, as the hub's): a
+    Ctrl-C, wfpy killed outright (the host's end, by its watch of wfpy) and
+    the host killed outright (wfpy's end of the host's group, which reads
+    the open files) keep it and remove the hub's own; the stopped pull's
+    ``end`` says ``bytesKept``, and the next pull asks the hub from the byte
+    kept and makes the file whole. A file changed on the hub since is
+    fetched from its start and said; a kept part that is not the file is
+    fetched from its start once, and said."""
+    _publish(tmp_path, "org/vega")
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    source = _project(tmp_path, stub_python, tables, download=True, WFPY_STUB_DOWNLOAD_S=20)
+    script = tmp_path / "pull.py"
+    script.write_text(_PULL_JSON)
+    proc = subprocess.Popen(
+        [sys.executable, str(script)],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    host_pid = None
+    download: list[int] = []
+    try:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + 60
+        flight = 0
+        while not flight and time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            fields = json.loads(line)
+            flight = fields.get("bytesInFlight") or 0
+        assert flight, "no progress line said a byte in flight"
+        (host_pid,) = _children(proc.pid)
+        download = _children(host_pid)
+        if stop == "ctrl-c":
+            proc.send_signal(signal.SIGINT)
+        elif stop == "wfpy-killed":
+            proc.kill()
+        else:
+            os.kill(host_pid, signal.SIGKILL)
+        out, err = proc.communicate(timeout=90)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+        if host_pid is not None and _alive(host_pid):
+            os.kill(host_pid, signal.SIGKILL)
+    assert _gone_within([host_pid, *download], host_program.PARENT_POLL_S + 10)
+    if stop == "ctrl-c":
+        end = json.loads(out.splitlines()[-1])
+        assert (end["event"], end["outcome"]) == ("end", "stopped"), err[-3000:]
+        assert end["bytesKept"] >= flight, end
+    kept = _wfpy_partials(tmp_path, "org/vega")
+    assert len(kept) == 1 and all(kept.values()), kept
+    assert _incomplete(tmp_path, "org/vega") == []
+    assert _no_whole_weights(tmp_path, "org/vega")
+    (partial,) = (tmp_path / "hf" / "hub" / "models--org--vega" / "blobs").glob("*.wfpy-partial")
+    # The file in flight: the one whose hash names the partial.
+    files = tmp_path / "hub" / "org--vega" / "files"
+    digest = partial.name[: -len(host_program.PARTIAL_SUFFIX)]
+    (weights,) = [
+        p
+        for p in files.rglob("*")
+        if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == digest
+    ]
+    name = weights.relative_to(files).as_posix()
+    if then == "changed":
+        # Still a file the engine reads (a pipeline's config is JSON).
+        if weights.suffix == ".json":
+            changed = {**json.loads(weights.read_text()), "_changed": True}
+            weights.write_text(json.dumps(changed))
+        else:
+            weights.write_bytes(os.urandom(weights.stat().st_size))
+    elif then == "corrupt":
+        with partial.open("r+b") as fp:
+            fp.write(b"\xff" * min(16, partial.stat().st_size))
+    # The next pull, at once.
+    (tmp_path / "stub.jsonl").unlink()
+    _project(tmp_path, stub_python, tables, download=True, WFPY_STUB_DOWNLOAD_S=0)
+    monkeypatch.chdir(Path(source).parent)
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
+    lines = _json_lines(capsys.readouterr().out)
+    asked = [
+        e["resume_size"] for e in _events(tmp_path, "hub.http_get") if e["url"] == weights.name
+    ]
+    restarted = [r["name"] for line in lines for r in line.get("restarted") or []]
+    if then == "as-kept":
+        assert asked == list(kept.values())
+        assert restarted == []
+    elif then == "changed":
+        assert asked == [0]
+        assert restarted == [name]
+    else:
+        assert asked == [*kept.values(), 0]
+        assert restarted == [name]
+    progress = [line for line in lines if line["event"] == "progress" and "bytesKept" in line]
+    if then == "as-kept":
+        # From the plan on (a kept part that is not the file is dropped
+        # when it is found out, which the first line may come after).
+        assert progress[0]["bytesKept"] == sum(kept.values())
+    assert (_snapshot(tmp_path, "org/vega") / name).read_bytes() == weights.read_bytes()
+    assert _wfpy_partials(tmp_path, "org/vega") == {}
+    assert not (tmp_path / "hf" / "hub" / "models--org--vega" / "wfpy-pull.json").exists()
+
+
+def test_a_pull_with_discard_removes_what_a_stopped_download_kept(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``wfpy models pull NAME --discard`` downloads nothing and removes the
+    partial files and the note of a download that did not finish; `models
+    list --check` names it where bytes are kept."""
+    _publish(tmp_path, "org/vega")
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    source = _project(tmp_path, stub_python, tables, download=True)
+    folder = tmp_path / "hf" / "hub" / "models--org--vega"
+    (folder / "blobs").mkdir(parents=True)
+    (folder / "blobs" / "e.wfpy-partial").write_bytes(b"12345")
+    (folder / host_program.PULL_NOTE).write_text(
+        json.dumps(
+            {
+                "model": "org/vega",
+                "revision": None,
+                "variant": "fp16",
+                "startedAt": "2026-12-27T00:00:00Z",
+                "files": [
+                    {"name": "a.safetensors", "bytes": 10, "path": "snapshots/c/a.safetensors"}
+                ],
+                "partials": [
+                    {"name": "a.safetensors", "path": "blobs/e.wfpy-partial", "bytes": 10}
+                ],
+            }
+        )
+    )
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--check") == 1
+    assert "`wfpy models pull vega --discard` removes what was kept" in capsys.readouterr().out
+    assert _cli(monkeypatch, "models", "pull", "vega", "--discard") == 0
+    said = capsys.readouterr().out
+    assert said.startswith("vega: removed what the download that did not finish had kept: "), said
+    assert not (folder / "blobs" / "e.wfpy-partial").exists()
+    assert not (folder / host_program.PULL_NOTE).exists()
+    assert _events(tmp_path, "download.files") == []
+    assert _cli(monkeypatch, "models", "pull", "vega", "--discard", "--json-lines") == 0
+    end = _json_lines(capsys.readouterr().out)[-1]
+    assert (end["outcome"], end["partials"], end["bytesKept"]) == ("discarded", 0, 0)

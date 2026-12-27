@@ -29,6 +29,7 @@ import json
 import os
 import secrets
 import time
+from pathlib import Path
 from typing import Any
 
 import _wfpy_stub as stub
@@ -137,13 +138,43 @@ def _dry_run(repo_id: str, wanted: list[str], root: str, commit: str) -> list[Dr
     return infos
 
 
-def _fetch(repo: str, data: bytes, target: str, seconds: float, bar: Any = None) -> None:
+def _fetch(
+    repo: str,
+    data: bytes,
+    target: str,
+    seconds: float,
+    bar: Any = None,
+    source: str | None = None,
+    name: str = "",
+) -> None:
     """One file, as huggingface_hub 2.8 fetches it: into a partial file of a
     name of its own, removed if the download raises and left if its process
     is killed; renamed to the repository's blob once whole; moved to the
     cache's shared store, the blob made a link to it; and linked from the
     snapshot."""
     digest = hashlib.sha256(data).hexdigest()
+    from huggingface_hub import constants, file_download
+
+    if constants.HF_HUB_DISABLE_XET and source is not None:
+        # Over plain HTTP: the blob is the file itself, named by its etag
+        # (an LFS file's SHA-256), fetched by the download into the cache
+        # the module's name finds (which a caller may have replaced).
+        blob = os.path.join(repo, "blobs", digest)
+        file_download._download_to_tmp_and_move(
+            incomplete_path=Path(blob + ".incomplete"),
+            destination_path=Path(blob),
+            url_to_download=source,
+            headers={},
+            expected_size=len(data),
+            filename=name,
+            force_download=False,
+            etag=digest,
+            xet_file_data=None,
+            tqdm_class=bar,
+        )
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.symlink(os.path.relpath(blob, os.path.dirname(target)), target)
+        return
     blob = os.path.join(repo, "blobs", digest[:20])
     partial = f"{blob}.{secrets.token_hex(4)}.incomplete"
     try:
@@ -259,7 +290,7 @@ def _fetch_files(
                 bar = _bar(tqdm_class, desc=name, total=size, initial=0, unit="B", unit_scale=True)
             else:
                 bar = _Aggregated(written, transfer, size)
-            _fetch(repo, data, target, per_file, bar)
+            _fetch(repo, data, target, per_file, bar, os.path.join(root, name), name)
         if not single:
             count.update(1)
     return os.path.join(repo, "snapshots", commit)

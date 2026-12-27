@@ -33,6 +33,7 @@ From then on every `downloading` event (one a second) carries:
 | `bytesReceived` | int or null | what the hub has received from the network for the model's files. Over plain HTTP the hub counts each piece as it writes it, so it equals `bytesDone` less `bytesCached`; with Xet it can run ahead of that (a file is written once its pieces are there) or stay below it (pieces the cache already had). Null before a byte is received, and for a LoRA's single file over HTTP, whose bar the hub gives no such count |
 | `bytesKept` | int | the bytes of files in flight kept from a download that did not finish (wfpy's partial files), which this one goes on from rather than fetching again |
 | `partialsKept` | int | the files those bytes are of |
+| `bytesInFlight` | int | the bytes the files in flight hold now in wfpy's partial files, the kept ones included: what a stop at this moment would keep |
 | `restarted` | list | `{"name": ..., "why": ...}` for each file that could not go on and was fetched from its start (its part kept did not match the hub's size or hash, or the file changed on the server), in order |
 
 Before the hub has answered (the first event, which has `cache`), and with a
@@ -65,7 +66,11 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
     `bytesPerSecond`;
   - `"stopped"`: a Ctrl-C, a SIGINT to the process, or a reader of the
     lines that went away (exit by SIGINT, 130 on Windows), with the last
-    `filesDone`, `filesTotal`, `bytesDone`, `bytesTotal` seen;
+    `filesDone`, `filesTotal`, `bytesDone`, `bytesTotal` seen, and
+    `bytesKept`, the last `bytesInFlight` seen: what the stop kept for the
+    next pull to go on from, as of the last progress line (null before one);
+  - `"discarded"`: `wfpy models pull NAME --discard` only, which
+    downloads nothing: `partials` and `bytesKept`, what it removed;
   - `"failed"`: `code` (one of the host's error codes, as
     `download-failed`, `not-cached`, `unsafe-model`, or `refused` for what
     wfpy refuses before a host is asked) and `message`; exit status 1, or
@@ -109,8 +114,12 @@ asked only for the bytes not kept, and a file that went on is held to the
 hub's size and SHA-256 (or git hash) before it becomes the cache's; one that
 does not match is fetched again from its start, once, and said in
 `restarted`. Those partial files are removed with the note when the model is
-whole; to give up a download nobody will go on with, remove the model's
-`*.wfpy-partial` files and its note by hand (no command does it yet). A model whose download was never started by wfpy, or that
+whole; to give up a download nobody will go on with,
+`wfpy models pull NAME --discard` removes them and the note and downloads
+nothing (with `--json-lines`, one `end` line: `"outcome": "discarded"`,
+`partials`, `bytesKept`; both 0 where nothing was kept). Run it while no
+pull of that model is in flight: a pull still writing a partial it removes
+fails at its end and is run again. A model whose download was never started by wfpy, or that
 is whole, has no `unfinished`. The note is of the revision and variant it
 names: another revision or variant of the same model, whole, neither takes it
 as its own nor removes it. A download of a run (one allowed to download)

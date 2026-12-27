@@ -406,6 +406,28 @@ def drift() -> int:
             "bar.total = max(current_total, int(n_after * 1.25) + 1)",
             "huggingface_hub.utils._xet_progress_reporting",
         ),
+        # A model's download goes on from the bytes kept
+        # (``_model_host._continued``): the hub's download into the cache
+        # calls ``_download_to_tmp_and_move`` by its module's name, writes a
+        # partial file of its own, takes the HTTP route where Xet is
+        # disabled, and moves the file by ``_chmod_and_move``; ``http_get``
+        # checks the size from ``resume_size`` on. The stand-in's
+        # ``file_download``.
+        ("_download_to_tmp_and_move(", "huggingface_hub.file_download"),
+        (
+            'tmp_path = incomplete_path.with_name(f"{incomplete_path.stem}.{uuid.uuid4().hex[:8]}'
+            '.incomplete")',
+            "huggingface_hub.file_download",
+        ),
+        ("_chmod_and_move(tmp_path, destination_path)", "huggingface_hub.file_download"),
+        (
+            "if expected_size is not None and expected_size != new_resume_size:",
+            "huggingface_hub.file_download",
+        ),
+        (
+            'HF_HUB_DISABLE_XET: bool = _is_true(os.environ.get("HF_HUB_DISABLE_XET"))',
+            "huggingface_hub.constants",
+        ),
         # Video: CogVideoX's one video a call, its frame count floored to a
         # multiple of 4 plus one, its guidance decided inside the call, the
         # 8 its check of the sides writes (its factor is 16), the 49 frames
@@ -649,6 +671,19 @@ def _download_progress_holds() -> list[str]:
             f"at its import: {bound.stdout.strip() or bound.stderr.strip()[-500:]}"
         )
     hub = importlib.import_module("huggingface_hub")
+    hub_file = importlib.import_module("huggingface_hub.file_download")
+    for name, takes in (
+        ("_download_to_tmp_and_move", _host_module()._TMP_AND_MOVE),
+        ("_chmod_and_move", ("src", "dst")),
+        ("http_get", ("url", "temp_file", "resume_size", "expected_size", "tqdm_class")),
+    ):
+        real = getattr(hub_file, name, None)
+        if real is None:
+            differences.append(f"huggingface_hub.file_download has no {name}")
+            continue
+        missing = set(takes) - set(inspect.signature(real).parameters)
+        if missing:
+            differences.append(f"huggingface_hub.file_download.{name} takes no {sorted(missing)}")
     info_fields = {f.name for f in dataclasses.fields(hub.DryRunFileInfo)}
     for name in ("file_size", "filename", "local_path", "is_cached"):
         if name not in info_fields:
