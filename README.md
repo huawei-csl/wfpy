@@ -225,6 +225,12 @@ There, make an environment of Python 3.11 or newer with PyTorch and
 installed in it), and name its interpreter in `[hosts.<name>] python` of
 `connectors.toml`: the model host runs on that interpreter, and wfpy on 3.10.
 
+A model's download (`wfpy models pull`, or a run allowed to download) is
+bounded by its progress, never by its length: it is stopped only when
+nothing of it has arrived for `download_stall_s` of its host (300 s by
+default), and a pull again goes on from what it kept. A model's load is
+bounded by `load_timeout_s` (900 s), the time spent downloading not counted.
+
 An agent on the `acp` transport needs one thing more, which `pip` does not
 install: a connector, the command wfpy spawns. Most are Node.js packages; they
 are listed, with the Node.js version each needs, under

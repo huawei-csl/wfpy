@@ -446,6 +446,7 @@ TABLE_KEYS: dict[str, dict[str, tuple[str, ...]]] = {
         "limits": (
             "max_concurrent",
             "load_timeout_s",
+            "download_stall_s",
             "cancel_grace_s",
             "wait_timeout_s",
             "threads",
@@ -554,6 +555,7 @@ _HOST_KEYS: dict[str, Any] = {
     "env": dict,
     "max_concurrent": int,
     "load_timeout_s": _NUMBER,
+    "download_stall_s": _NUMBER,
     "cancel_grace_s": _NUMBER,
     "wait_timeout_s": _NUMBER,
     "threads": int,
@@ -597,7 +599,14 @@ _LORA_KEYS: dict[str, Any] = {
 }
 #: The limits a message of a wait past one names, with the file that set it,
 #: and the memory settings a generation past one is said to have gone past.
-_LIMITS = ("load_timeout_s", "cancel_grace_s", "wait_timeout_s", "memory_mb", "headroom_mb")
+_LIMITS = (
+    "load_timeout_s",
+    "download_stall_s",
+    "cancel_grace_s",
+    "wait_timeout_s",
+    "memory_mb",
+    "headroom_mb",
+)
 #: Keys a fake engine's table refuses: it downloads nothing.
 _NOT_FAKE_KEYS = ("download", "token_env")
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -636,7 +645,8 @@ class HostTable:
     device: str = "auto"
     env: tuple[tuple[str, str], ...] = ()
     max_concurrent: int = 1
-    load_timeout_s: float = 900.0
+    load_timeout_s: float = 900.0     # a load's own time, its downloads not counted
+    download_stall_s: float = 300.0   # a download with no byte arriving for that long
     cancel_grace_s: float = 30.0
     wait_timeout_s: float = 3600.0
     threads: int | None = None        # None: PyTorch's default
@@ -809,6 +819,7 @@ def load_hosts(
             env=tuple(sorted((str(k), str(v)) for k, v in env.items())),
             max_concurrent=read.positive("max_concurrent", 1),
             load_timeout_s=float(read.positive("load_timeout_s", 900.0)),
+            download_stall_s=float(read.positive("download_stall_s", 300.0)),
             cancel_grace_s=float(read.positive("cancel_grace_s", 30.0)),
             wait_timeout_s=float(read.positive("wait_timeout_s", 3600.0)),
             threads=read.positive("threads"),

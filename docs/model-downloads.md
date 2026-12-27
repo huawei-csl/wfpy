@@ -89,6 +89,27 @@ ends the download and removes its partial files, says
 process ends by SIGINT; the lines after it, its `end` too, go nowhere. A
 reader that goes away after the `end` changes nothing.
 
+## How long a download may take
+
+A download is bounded by its progress, never by its length: a pull, a run's
+download before a load and a LoRA's all go on for as long as they receive,
+and wfpy stops one only when nothing of it has moved for `download_stall_s`
+of its host (`[hosts.<name>]`, 300 s by default; the hub's own read timeout
+and retries come first). What moves is read from the host's `downloading`
+events, one a second: the bytes on disk under the repository's blobs (which
+the host measures whatever the hub), the bytes received and written where
+the hub says them, and the files done. The message names the limit and the
+file that set it, and says to pull again, which goes on from what was kept
+(below):
+
+```text
+the download received nothing for download_stall_s = 300 s of host 'default', wfpy's default; it was stopped. The files it completed stay in the cache, with what it had of the files in flight: pull the model again (wfpy models pull) and the download goes on from them
+```
+
+A load's `load_timeout_s` (900 s) counts the load alone: a run whose load
+downloads first has the download under its stall bound, then the load under
+`load_timeout_s`.
+
 ## A download that did not finish
 
 Every end of a download that is not its success removes the files it was

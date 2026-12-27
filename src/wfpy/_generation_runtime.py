@@ -1190,6 +1190,7 @@ def _host_spec(host: connectors.HostTable) -> HostSpec:
         env=host.env,
         max_concurrent=host.max_concurrent,
         load_timeout_s=host.load_timeout_s,
+        download_stall_s=host.download_stall_s,
         cancel_grace_s=host.cancel_grace_s,
         wait_timeout_s=host.wait_timeout_s,
         threads=host.threads,

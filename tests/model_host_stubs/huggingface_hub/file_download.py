@@ -56,6 +56,10 @@ def http_get(
             if callable(update_transfer := getattr(bar, "update_transfer", None)):
                 update_transfer(len(piece))
         time.sleep(seconds / pieces)
+        if index == 0:
+            # A download that stalls: its first piece written, nothing more
+            # until the test opens the gate (a test's, not the hub's).
+            stub.gate("download-piece")
     new_resume_size = resume_size + len(data)
     if expected_size is not None and expected_size != new_resume_size:
         raise OSError(
