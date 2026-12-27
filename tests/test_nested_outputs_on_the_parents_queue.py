@@ -868,6 +868,38 @@ def test_the_stop_at_once_s_look_removes_no_file_itself(
     assert not copied.exists()
 
 
+def test_a_stop_at_once_returns_once_the_cut_copies_are_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`hard_stop` waits for the thread that removes the cut firings' copies
+    until its deadline: a process that ends after the stop would otherwise
+    leave a copy its look found half made. The removal is slowed, so a stop
+    that did not wait returns with the copy still there."""
+    import time
+
+    from wfpy import _stop_runtime as stop_runtime
+
+    stop = stop_runtime.StopRequest()
+    firing = stop_runtime.Firing(("k", "w"), 0, None)
+    firing.copies = stop_runtime.Copies(firing)
+    copied = tmp_path / "f.txt"
+    copied.write_bytes(b"whole")
+    firing.copies.paths.append(str(copied))
+    stop.firings[object()] = firing
+    real_unlink = stop_runtime._unlink
+
+    def slow_unlink(path: str) -> None:
+        time.sleep(0.5)
+        real_unlink(path)
+
+    monkeypatch.setattr(stop_runtime, "_unlink", slow_unlink)
+    control = stop_runtime.RunControl(stop, tmp_path, None)
+    started = time.monotonic()
+    stop_runtime.hard_stop(control)
+    assert not copied.exists()
+    assert time.monotonic() - started < stop_runtime.STOP_WAITS_S + stop_runtime.END_S
+
+
 @task
 class NamesAGoneFile:
     class Ports:
@@ -908,3 +940,19 @@ def test_a_file_a_token_names_that_is_gone_fails_its_firing_naming_it(tmp_path: 
     assert "never-written.txt" in said and "work" not in said.split("names the file")[0], said
     assert told_to_the_person(gone.value) == said
     assert not [p for p in (tmp_path / "r").rglob("*") if p.name.startswith("g__Out")]
+    # A first run says what is known, the file not there, and no journal.
+    assert said.endswith("which does not exist: nothing to copy into the run's folder"), said
+    # A run continued from its journal says so: its firings' files are read
+    # where they wrote them.
+    (tmp_path / "r" / "run.wf-checkpoint.json").unlink()
+    with pytest.raises(FileGone) as again:
+        run(
+            _holds_a_gone_file,
+            out_dir=str(tmp_path),
+            run_id="r2",
+            resume_from=str(tmp_path / "r"),
+        )
+    assert str(again.value).endswith(
+        "(this run continues another from its journal, and reads each file its firings "
+        "gave where they wrote it: was it moved or removed?)"
+    ), str(again.value)

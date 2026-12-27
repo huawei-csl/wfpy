@@ -16,7 +16,8 @@ and Claude Code a turn as well.
 - The sidecar's `createNode` takes `definedIn: <file>`, the file of the
   definition meant (absolute, as `typeParameters` gives it), where two
   modules of the project define the name and the op was refused; refused
-  in words where that file does not define it, cannot be imported from the
+  in words where that file does not define it, does not parse (with its
+  faults, `source_does_not_parse`), cannot be imported from the
   diagram's file, already binds the name to another file's, or disagrees
   with `importFrom`. Feature `createNodeDefinedIn`.
 - A model's download says how far it is. Before its first byte it asks the
@@ -1169,16 +1170,18 @@ and Claude Code a turn as well.
   (6 of 25 runs of `test_the_stream_carries_them` beside a load on every
   core): the stream now sends what was published before it closed, and
   the end of a run waits for its observers 1 s at most (not a stop at
-  once, whose waits have one deadline).
+  once, whose waits have one deadline, nor an interrupt before the run
+  began, handled on the main thread).
 - A stop at once removed a cut firing's copies in its look, a call into the
   file system before the stop's deadline was set: a disk that hangs held
   the stop. They are removed on a thread the stop waits for until its
   deadline.
 - A nested workflow's `File` output that names a file that is not there (a
-  run continued from its journal whose stopped run's file was removed or
-  moved) was skipped with a warning, and a later firing failed naming the
-  new run's `work/` copy that was never made. The producer's firing fails
-  naming the file, as `Error: ...` (`FileGone`).
+  task's path to no file, or a run continued from its journal whose stopped
+  run's file was removed or moved) was skipped with a warning, and a later
+  firing failed naming the new run's `work/` copy that was never made. The
+  producer's firing fails naming the file, as `Error: ...` (`FileGone`); the
+  journal is named only where the run continues another from it.
 - A run that cannot be continued (`resumeBy` `none`) was printed as
   "stopped, without a checkpoint a resume takes: <folder>", and
   `--resume-from` refused it naming only the checkpoint's reasons. Both say

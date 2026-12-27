@@ -1371,14 +1371,21 @@ def _streamed_output_path(
     else:
         dst = out_dir / f"{stem}__{index}{ext}"
     if not os.path.isfile(locator):
-        # The token names a file that is not there (a run continued from its
-        # journal whose stopped run's file was removed or moved): the firing
-        # fails here, naming that file, never later on a copy never made.
+        # The token names a file that is not there (a task's path to no file,
+        # or a run continued from its journal whose stopped run's file was
+        # removed or moved): the firing fails here, naming that file, never
+        # later on a copy never made.
         where = "/".join([*plan.overlay_path_prefix]) or "the workflow"
+        continued = bool(plan.options.get("_wf_continued_from"))
         raise _val_runtime.FileGone(
             f"output '{port_name}' of {where} names the file {locator}, which does not "
-            "exist: nothing to copy into the run's folder (a run continued from its "
-            "journal reads each file its firings gave where they wrote it)"
+            "exist: nothing to copy into the run's folder"
+            + (
+                " (this run continues another from its journal, and reads each file its "
+                "firings gave where they wrote it: was it moved or removed?)"
+                if continued
+                else ""
+            )
         )
     # Made beside its name and renamed: the name a token carries is a whole
     # file or none, whenever the process ends. Both go with a firing that
@@ -4174,6 +4181,9 @@ def run(
             if at_step is not None:
                 inputs = _replay_from_step(plan, wf_def.name or "", Path(resume_from), at_step)
             elif continued:
+                # Read by a firing whose file is gone (`FileGone`): its nested
+                # workflows' plans copy it.
+                plan.options["_wf_continued_from"] = True
                 inputs, started_from = _continue_from_journal(
                     plan, wf_def.name or "", _run_folder_of(Path(resume_from))
                 )
@@ -4486,7 +4496,10 @@ def run(
             if plan.journal is not None:
                 plan.journal.close()
             _restore_run_out_dir()
-            _end_event_stream("stopped" if _stop_runtime.in_force(stop) else "failed")
+            # On the main thread: no wait for an observer there (`drain`).
+            _end_event_stream(
+                "stopped" if _stop_runtime.in_force(stop) else "failed", drain=False
+            )
         finally:
             _cleanup_live_files()
 

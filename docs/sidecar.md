@@ -442,7 +442,9 @@ and as a port's `location.file` gives another file: absolute (a relative one
 is read from the sidecar's working folder, as the request's `file`). The
 import is written from that file's module, or from the shortest package that
 re-exports that same definition. Refused, with nothing written: a file that
-defines no task or workflow of the name (`type_not_in_file`); a file outside
+defines no task or workflow of the name (`type_not_in_file`); a file that
+does not parse (`source_does_not_parse`, with that file's faults in `errors`,
+as for the diagram's own file); a file outside
 the project or not importable from it by a dotted name (`type_not_importable`);
 an `importFrom` given too that is not a module that definition is imported
 from (`import_from_disagrees`; one that is, is written); and a file that

@@ -4589,6 +4589,7 @@ class RewriteEngine:
                 diagnostic={"code": "type_not_importable", "type": type_name, "file": str(target)},
             ) from None
         if not any(d.file == target for d in index.definitions_named(type_name)):
+            self._refuse_unparsed(target, type_name)
             raise RewriteError(
                 message=(
                     f"{target.relative_to(index.root)} defines no task or workflow "
@@ -4597,6 +4598,46 @@ class RewriteEngine:
                 diagnostic={"code": "type_not_in_file", "type": type_name, "file": str(target)},
             )
         return target
+
+    def _refuse_unparsed(self, target: Path, type_name: str) -> None:
+        """Refuse `definedIn` naming a file that does not parse, which the
+        project's index cannot read (so it seems to define nothing): the
+        sidecar's `source_does_not_parse`, with that file's faults as its
+        drawing says them."""
+        if not target.is_file():
+            return
+        try:
+            load_module(str(target))
+        except cst.ParserSyntaxError as exc:
+            try:
+                _module, _text, faults = load_drawable_module(str(target))
+            except (cst.ParserSyntaxError, RewriteError, OSError):
+                faults = ()
+            errors = fault_errors(faults, str(target)) if faults else []
+            if not errors:
+                errors = [
+                    {
+                        "severity": "error",
+                        "code": "syntax_error",
+                        "message": str(exc).splitlines()[0] if str(exc) else "syntax error",
+                        "location": {"file": str(target), "line": exc.raw_line},
+                    }
+                ]
+            first = errors[0]
+            raise RewriteError(
+                message=(
+                    f"{target.name} does not parse (line {first['location'].get('line')}: "
+                    f"{first['message']}): '{type_name}' cannot be read from it until it parses"
+                ),
+                diagnostic={
+                    "code": "source_does_not_parse",
+                    "type": type_name,
+                    "file": str(target),
+                    "errors": errors,
+                },
+            ) from None
+        except (RewriteError, OSError):
+            return
 
     def _refuse_bound_elsewhere(self, type_name: str, defined_in: Path) -> None:
         """Refuse `definedIn` where this file's top level binds `type_name`
