@@ -360,28 +360,28 @@ def test_a_files_copy_into_the_parents_folder_fails_with_its_firing(
     each output once."""
     import wfpy.runner as runner
 
-    copy = runner._copy_file_safe
+    copy = runner._copy_into
     calls: list[str] = []
 
-    def fails_the_second(src: str, dst: str) -> None:
-        calls.append(dst)
-        copy(src, dst)
+    def fails_the_second(src: str, out: Any) -> None:
+        calls.append(src)
+        copy(src, out)
         if len(calls) == 2:
             raise OSError("the disk is full")
 
-    monkeypatch.setattr(runner, "_copy_file_safe", fails_the_second)
+    monkeypatch.setattr(runner, "_copy_into", fails_the_second)
     with pytest.raises(OSError, match="the disk is full"):
         run(top, out_dir=str(tmp_path), run_id="first", max_workers=1)
     first = tmp_path / "first"
     work = first / "work"
-    assert sorted(p.name for p in work.glob("f__Out__*.txt")) == ["f__Out__0.txt"]
+    assert sorted(p.name for p in work.iterdir() if "f__Out__" in p.name) == ["f__Out__0.txt"]
     error = json.loads((first / "run.wf-run.json").read_text())["error"]
     (failed,) = error["firingsFailedOrStopped"]
     assert failed["instance"] == "f/w" and failed["outcome"] == "failed", failed
     lines = (first / "run.wf-journal.jsonl").read_text().splitlines()[1:]
     assert [e["actor"] for e in map(json.loads, lines)].count("f/w") == 1
 
-    monkeypatch.setattr(runner, "_copy_file_safe", copy)
+    monkeypatch.setattr(runner, "_copy_into", copy)
     outputs = run(top, out_dir=str(tmp_path), run_id="again", resume_from=str(first))
     assert sorted(outputs["Read"])[0].endswith("=t1")
     assert sorted(v.split("=")[1] for v in outputs["Read"]) == ["t1", "t2", "t3"]
@@ -645,15 +645,14 @@ import test_nested_outputs_on_the_parents_queue as t
 from wfpy import run
 
 
-def copy(src, dst):
+def copy(src, out):
     data = Path(src).read_bytes()
-    with open(dst, "wb") as f:
-        f.write(data[: len(data) // 2])
-        f.flush()
-        os._exit(9)  # the process ends with the copy half made
+    out.write(data[: len(data) // 2])
+    out.flush()
+    os._exit(9)  # the process ends with the copy half made
 
 
-runner._copy_file_safe = copy
+runner._copy_into = copy
 run(t.files_only, out_dir={out!r}, run_id="cut", max_workers=1)
 """
 
@@ -681,6 +680,77 @@ def test_a_copy_cut_half_way_leaves_no_file_a_token_names(tmp_path: Path) -> Non
     assert not list(work.glob("f__Out__*.txt")), list(work.iterdir())
 
 
+_STOPPED_IN_A_COPY = """
+import os, signal, sys, threading, time
+from pathlib import Path
+signal.signal(signal.SIGINT, signal.default_int_handler)
+sys.path.insert(0, {tests!r})
+import wfpy.runner as runner
+from wfpy import cli
+
+ctl = Path({ctl!r})
+
+
+def copy(src, out):
+    data = Path(src).read_bytes()
+    out.write(data[: len(data) // 2])
+    out.flush()
+    (ctl / "reached").write_text("1")
+    while True:  # the copy never ends: the stop at once ends the process
+        time.sleep(0.05)
+
+
+def poke():
+    while not (ctl / "reached").exists():
+        time.sleep(0.02)
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGINT)
+    time.sleep(0.5)
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+runner._copy_into = copy
+threading.Thread(target=poke, daemon=True).start()
+sys.argv = ["wfpy", "run", {source!r}, "--workflow", "files_only", "--out-dir", {out!r},
+            "--run-id", "cut"]
+cli.main()
+"""
+
+
+def test_a_copy_a_stop_at_once_cuts_leaves_no_file_of_any_name(tmp_path: Path) -> None:
+    """`wfpy run` stopped at once while a nested `File` output is copied
+    into the parent's folder: the process ends with the copy half made,
+    and the look that cut its firing removed the copy's part, so the
+    run's `work/` holds no file of the copy, under its name or any other;
+    a resume at the step the record names makes it whole."""
+    import subprocess
+    import sys
+
+    ctl = tmp_path / "ctl"
+    ctl.mkdir()
+    code = _STOPPED_IN_A_COPY.format(
+        tests=str(Path(__file__).parent), ctl=str(ctl), source=__file__, out=str(tmp_path)
+    )
+    ended = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert ended.returncode == -2, ended.stderr  # ended by SIGINT, at once
+    assert (ctl / "reached").exists()
+    work = tmp_path / "cut" / "work"
+    assert not [p.name for p in work.iterdir() if "f__Out__" in p.name], list(work.iterdir())
+    record = json.loads((tmp_path / "cut" / "run.wf-run.json").read_text())
+    assert record["error"]["stoppedAtOnce"] is True
+    (cut,) = record["error"]["firingsLeftRunning"]
+    assert cut["instance"] == "f/w", cut
+    outputs = run(
+        files_only, out_dir=str(tmp_path), run_id="again", resume_from=str(tmp_path / "cut"),
+        at_step=record["error"]["resumableAtStep"], max_workers=1,
+    )  # fmt: skip
+    assert sorted(Path(p).read_text() for p in outputs["Out"]) == ["t1", "t2", "t3"]
+    for folder in (tmp_path / "cut" / "work", tmp_path / "again" / "work"):
+        assert not [p.name for p in folder.iterdir() if p.name.endswith(".part")]
+
+
 # ── A feed that fails is said of its nested workflow ─────────────────────
 
 
@@ -701,3 +771,58 @@ def test_a_feed_that_fails_names_its_nested_workflow(
     checkpoint = json.loads((tmp_path / "r" / "run.wf-checkpoint.json").read_text())
     (queue,) = [q for q in checkpoint["plan"]["queues"] if q["id"] == "n.Out-->f.In"]
     assert len(queue["tokens"]) == 3  # the one the feed took given back
+
+
+@pytest.mark.parametrize("held", ["open", "replace"])
+def test_the_looks_removal_never_waits_behind_a_copys_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    """A copy's `open` of its part and `os.replace` of it to its name ran
+    under the guard the stop at once's look takes to remove the firing's
+    copies: on a disk that hangs, the look waited behind them, and the
+    stop's writes were lost. Only the check of the cut and the note of a
+    path are under it now: the look removes at once, and the copy, once its
+    call returns, finds the cut and removes what it made."""
+    import os
+    import time
+
+    from wfpy import _stop_runtime as stop_runtime
+
+    firing = stop_runtime.Firing(("k", "w"), 0, None)
+    copies = stop_runtime.Copies(firing)
+    part, name = str(tmp_path / ".f.part"), str(tmp_path / "f.txt")
+    entered, release = threading.Event(), threading.Event()
+    if held == "open":
+        real_open = open
+
+        def hanging_open(path: str, mode: str) -> object:
+            entered.set()
+            release.wait(10)
+            return real_open(path, mode)
+
+        monkeypatch.setattr(stop_runtime, "open", hanging_open, raising=False)
+        work = lambda: copies.open(part)  # noqa: E731
+    else:
+        Path(part).write_bytes(b"whole")
+        real_replace = os.replace
+
+        def hanging_replace(src: str, dst: str) -> None:
+            entered.set()
+            release.wait(10)
+            real_replace(src, dst)
+
+        monkeypatch.setattr(stop_runtime.os, "replace", hanging_replace)
+        work = lambda: copies.place(part, name)  # noqa: E731
+    got: list[object] = []
+    copier = threading.Thread(target=lambda: got.append(work()), daemon=True)
+    copier.start()
+    assert entered.wait(10)
+    started = time.monotonic()
+    # The look: the firing cut, its copies removed.
+    firing._end.setdefault("end", (stop_runtime.STOPPED, None, None, True))
+    copies.remove()
+    assert time.monotonic() - started < 0.5
+    release.set()
+    copier.join(10)
+    assert got == [None if held == "open" else False], got
+    assert sorted(p.name for p in tmp_path.iterdir()) == [], list(tmp_path.iterdir())

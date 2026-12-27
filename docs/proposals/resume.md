@@ -265,9 +265,10 @@ says `"resumedFrom": "<run id>"`, so a chain of resumes can be followed back,
 and `"resumedFromCheckpoint": "<the checkpoint file, resolved>"` (in its
 journal's header too), so that a reader of its files alone can resume it
 again from the same checkpoint: a run resumed from a checkpoint and stopped
-at once has no inputs to start again from, and its record's `resumeBy` says
-`resumedFromCheckpoint`. A run resumed at a step says the run's folder
-(`resumedFromRunFolder`).
+at once has no inputs to start again from, and is continued from that
+checkpoint and its own journal (below). A run resumed at a step says the
+run's folder (`resumedFromRunFolder`) and the step (`resumedAtStep`); a run
+continued from a journal, the folder and the journal (`resumedFromJournal`).
 It takes no `--input`: the inputs were consumed into the checkpoint's queues.
 
 File tokens keep pointing into the earlier run's `work/` directory. That run
@@ -326,6 +327,47 @@ between a firing's entry and its step):
 Each trace step carries `journalSeq`, the journal's length when it was
 recorded, and `replayed: true` when the firing was replayed.
 
+Step N is what the trace's first N steps hold, by this rule, for every N
+and every run, and step 0 is the run's start: nothing is replayed. A step
+is taken at the end of a top-level firing, and a composite (a nested
+workflow, an `if_`, a `loop`) is one step at the end of its own firing, none
+for the firings inside it: a stop at once that cuts a firing inside a
+composite leaves the firings that ended in it in the journal, whole, and in
+no step. A run again at any step fires them again, with the code as it is
+now: an edited node runs as edited.
+
+### Continuing a run from its journal
+
+A run stopped at once has no checkpoint; its journal is where a checkpoint
+would be. `--resume-from <run>` with no `--at-step` continues it as a
+checkpoint would: every firing whose journal line is whole is taken as done
+and replayed, at any depth, whatever its step, and only the firings the stop
+cut run again (`runner._continue_from_journal`). The record says it by its
+own word, `resumeBy: "journal"`, and the line wfpy prints is that command;
+the record still says the last step a run again can take
+(`resumableAtStep`), and the firings the continuation keeps that a run again
+there fires again (`error.firingsEndedPastTheStep`: each `instance`,
+`entityInstanceName`, `entityInstancePath`, `fire`, `outcome: "ended"`,
+`journalSeq`). A run that was itself resumed from a checkpoint is continued
+from that checkpoint, restored first, and its own journal. A run that
+finished is not continued, and a run whose checkpoint is written but not
+resumable is not either (its journal could not replay the state that
+stopped the checkpoint).
+
+Like a checkpoint, a continuation keeps what ended: a node edited after the
+stop runs as edited only in the firings the stop cut, and the wiring cannot
+change (the graph's fingerprint is checked). To run an edited node again, run
+again at a step (`--at-step`), or at 0 from the start.
+
+A replayed `File` token names the file where the stopped run's firing wrote
+it: in the stopped run's folder, a nested workflow's inner firings included.
+A continued run depends on that folder as a run resumed from a checkpoint
+does. Where the file or the folder is gone, the run says `Cannot
+materialize output — source missing: <the stopped run's path>` when it
+passes the token on, and the firing that reads it fails with the path of its
+own copy (`No such file or directory: <the new run's work/...>`); the run's
+record names that firing.
+
 ### When the run goes another way
 
 A replayed firing checks that the tokens it takes are the ones the original
@@ -346,13 +388,15 @@ A fix to an actor's code applies to its firings after N.
 - The queue trace is now written when a run fails too: the last step is the
   last firing that completed.
 - A resumed run keeps its own journal, replayed firings included, so it can be
-  resumed at a step in turn. A run resumed from a checkpoint (phase 2) cannot,
-  because it did not start from inputs. Resume at a step of the run it came
-  from instead.
+  resumed at a step, or continued, in turn. A run resumed from a checkpoint
+  (phase 2) cannot be resumed at a step, because it did not start from
+  inputs; it is continued from that checkpoint and its journal. Resume at a
+  step of the run it came from instead.
 - `queue_trace=False` keeps no journal either.
 - Not done: the trace is not appended as the run goes (`run.wf-queues.jsonl`).
-  The journal is, so a run killed outright can still be resumed at a step if
-  its trace survives, which today it does not.
+  The journal is, so a run killed outright can still be continued from its
+  journal, and resumed at a step if its trace survives, which today it does
+  not.
 
 ## The stepper resumes
 

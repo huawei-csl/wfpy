@@ -215,3 +215,104 @@ def test_a_cut_that_spares_the_stop_lets_its_write_land_and_no_other(
         while str(tmp_path) in _run_artifacts._CUT:
             _run_artifacts._CUT.remove(str(tmp_path))
         _run_artifacts._SPARED.pop(str(tmp_path), None)
+
+
+@pytest.mark.parametrize("indent", [None, 2, 4, "\t"])
+def test_a_long_text_is_written_as_the_standard_library_writes_it(indent: Any) -> None:
+    """The run's files escape a long text a part at a time (so that one call
+    into C does not hold the interpreter's lock for the whole text): the
+    text written is the standard library's, escapes and indents included."""
+    import math
+
+    from wfpy import _run_artifacts
+
+    part = _run_artifacts._TEXT_PART
+    long = ("a\u00e9\"\\\n\U0001f600\x00\ud800" * (part // 3 + 7))[: part * 2 + 5]
+    value = {
+        "t": [long, "x" * (part + 1), "y" * part, "", 1.5, 2, None, True, {"k": {"n": [long]}}],
+        "f": [math.inf, -math.inf, math.nan],
+        3: "three",
+    }
+
+    class _Plain(json.JSONEncoder):
+        default = _run_artifacts._RuntimeJsonEncoder.default
+
+    for ensure_ascii in (True, False):
+        got = json.dumps(value, cls=_run_artifacts._RuntimeJsonEncoder, indent=indent,
+                         ensure_ascii=ensure_ascii)  # fmt: skip
+        want = json.dumps(value, cls=_Plain, indent=indent, ensure_ascii=ensure_ascii)
+        assert got == want
+    assert _run_artifacts._runtime_json_dumps(value) == json.dumps(value, cls=_Plain, indent=2)
+    assert _run_artifacts._runtime_json_dumps_line(value) == json.dumps(value, cls=_Plain)
+    assert json.dumps(value, cls=_run_artifacts.PartedJsonEncoder, default=repr) == json.dumps(
+        value, default=repr
+    )
+
+
+def test_a_journals_heads_are_what_its_reading_gives_at_every_cut(tmp_path: Path) -> None:
+    """What a stop at once reads of the journal without parsing its values
+    (`journal_heads`: each whole firing's ``actor``, ``fireCount`` and
+    ``seq``) is what `load_journal` gives, the journal cut at any byte: a
+    line cut short dropped, a line of another form read whole."""
+    from wfpy import _journal_runtime
+
+    lines = [
+        {"header": {"workflow": "w", "inputs": {"In": 'a"}\n'}}},
+        {"actor": "a", "fireCount": 1, "consumed": [], "produced": [["Out", ['"seq": 9}']]],
+         "seq": 1},
+        {"actor": 'k/\u00e9"q', "fireCount": 2, "replayed": True, "produced": [], "seq": 2},
+        {"actor": "b", "fireCount": 1, "notReplayable": "x" * 300, "seq": 3},
+    ]  # fmt: skip
+    text = "".join(json.dumps(line) + "\n" for line in lines).encode()
+    other = (json.dumps({"seq": 4, "actor": "c", "fireCount": 1}) + "\n").encode()
+    for whole in (text, text + other):
+        for cut in range(len(whole) + 1):
+            (tmp_path / _journal_runtime.JOURNAL).write_bytes(whole[:cut])
+            try:
+                _, entries = _journal_runtime.load_journal(tmp_path)
+            except ValueError:
+                continue  # no header whole: neither reads it
+            want = [{"actor": e["actor"], "fireCount": e["fireCount"], "seq": e["seq"]}
+                    for e in entries]  # fmt: skip
+            assert _journal_runtime.journal_heads(tmp_path) == want, cut
+            assert _journal_runtime.last_whole_seq(tmp_path) == (want[-1]["seq"] if want else 0)
+
+
+def test_a_long_text_written_leaves_the_other_threads_running() -> None:
+    """The escape of a 60 MB value lets another thread run between its parts
+    (one call into C escaped a 30 MB text whole, about 0.2 s of the
+    interpreter's lock, during which no other thread of the process ran),
+    and a write given up stops at its next part."""
+    import threading
+    import time
+
+    from wfpy import _run_artifacts
+
+    value = {"steps": [{"tokens": ["1" * 30_000_000]}, {"tokens": ["2" * 30_000_000]}]}
+    gaps: list[float] = []
+    done = threading.Event()
+
+    def beside() -> None:
+        last = time.perf_counter()
+        while not done.is_set():
+            time.sleep(0.001)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    other = threading.Thread(target=beside)
+    other.start()
+    try:
+        text = _run_artifacts._runtime_json_dumps(value)
+    finally:
+        done.set()
+        other.join()
+    assert len(text) > 60_000_000
+    assert max(gaps) < 0.1, max(gaps)
+
+    parts: list[int] = []
+    with _run_artifacts.given_up_when(lambda: len(parts) > 2):
+        escape = _run_artifacts._in_parts(lambda t: parts.append(len(t)) or json.dumps(t))
+        with pytest.raises(_run_artifacts.WritesGivenUp):
+            escape("x" * (_run_artifacts._TEXT_PART * 10))
+    assert len(parts) == 3, parts

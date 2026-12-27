@@ -2,21 +2,76 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import json
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 from wfpy._agent_io_runtime import reply_ends_record
 from wfpy.types import File, Resource
 
 
-class _RuntimeJsonEncoder(json.JSONEncoder):
+class PartedJsonEncoder(json.JSONEncoder):
+    """The standard library's encoder, a long text escaped a part at a time
+    (`iterencode`): the run's files and the journal's lines."""
+
+    def iterencode(self, o: Any, _one_shot: bool = False) -> Any:
+        """The standard library's encoding, but a long text escaped a part
+        at a time (`_in_parts`): one call into C escapes a text whole and
+        holds the interpreter's lock for it (about 0.2 s for 30 MB), so a
+        run's file of large values kept every other thread of the process
+        from running, a stop at once's included, past its bound. The text
+        written is the same."""
+        try:
+            from json import encoder as std
+        except ImportError:  # pragma: no cover
+            return super().iterencode(o, _one_shot)
+        make_c = getattr(std, "c_make_encoder", None)
+        make_py = getattr(std, "_make_iterencode", None)
+        if make_py is None:  # pragma: no cover - another json
+            return super().iterencode(o, _one_shot)
+        markers: dict[int, Any] | None = {} if self.check_circular else None
+        escape = _in_parts(
+            std.encode_basestring_ascii if self.ensure_ascii else std.encode_basestring
+        )
+        indent = self.indent
+        if indent is not None and not isinstance(indent, str):
+            indent = " " * indent
+        if _one_shot and make_c is not None and (indent is None or sys.version_info >= (3, 13)):
+            # The C encoder, as the standard library uses it on this Python
+            # (with an indent from 3.13), calling *escape* for each text.
+            return make_c(
+                markers, self.default, escape, indent, self.key_separator,
+                self.item_separator, self.sort_keys, self.skipkeys, self.allow_nan,
+            )(o, 0)  # fmt: skip
+
+        def floatstr(value: float, allow_nan: bool = self.allow_nan) -> str:
+            if value != value:
+                text = "NaN"
+            elif value == float("inf"):
+                text = "Infinity"
+            elif value == float("-inf"):
+                text = "-Infinity"
+            else:
+                return float.__repr__(value)
+            if not allow_nan:
+                raise ValueError("Out of range float values are not JSON compliant: " + repr(value))
+            return text
+
+        return make_py(
+            markers, self.default, escape, indent, floatstr, self.key_separator,
+            self.item_separator, self.sort_keys, self.skipkeys, _one_shot,
+        )(o, 0)  # fmt: skip
+
+
+class _RuntimeJsonEncoder(PartedJsonEncoder):
     """JSON encoder matching the TS ``runtimeJsonReplacer``."""
 
     def default(self, o: Any) -> Any:  # noqa: D401
@@ -36,6 +91,67 @@ class _RuntimeJsonEncoder(json.JSONEncoder):
         return repr(o)
 
 
+class WritesGivenUp(OSError):
+    """An encoding of a file whose write was given up (`given_up_when`)."""
+
+
+#: Thread id -> when that thread's encoding is given up (`given_up_when`).
+_GIVE_UP: dict[int, Callable[[], bool]] = {}
+
+
+@contextlib.contextmanager
+def given_up_when(abandoned: Callable[[], bool]) -> Iterator[None]:
+    """The encodings of this thread inside it end, by `WritesGivenUp`, at
+    the next part of a long text once *abandoned* says so: a write a stop
+    at once gave up on no longer takes the interpreter's lock from the
+    stop's own work."""
+    me = threading.get_ident()
+    before = _GIVE_UP.get(me)
+    if before is None:
+        _GIVE_UP[me] = abandoned
+    else:  # inside another's: either gives it up
+        _GIVE_UP[me] = lambda: abandoned() or before()
+    try:
+        yield
+    finally:
+        if before is None:
+            _GIVE_UP.pop(me, None)
+        else:
+            _GIVE_UP[me] = before
+
+
+def given_up_for(folder: Path) -> bool:
+    """Whether this thread's writes into *folder* were given up by a stop at
+    once (`cut_writes`, which may spare one thread's)."""
+    name = str(folder)
+    return name in _CUT and _SPARED.get(name) != threading.get_ident()
+
+
+#: The length of text escaped in one call (`_in_parts`): about 7 ms of the
+#: interpreter's lock.
+_TEXT_PART = 1 << 20
+
+
+def _in_parts(escape: Callable[[str], str]) -> Callable[[str], str]:
+    """*escape* (the standard library's JSON escape of a text, quotes
+    included) of a long text a part at a time: a text is escaped code point
+    by code point, so its parts' escapes joined are its own."""
+
+    def escaped(text: str) -> str:
+        if len(text) <= _TEXT_PART:
+            return escape(text)
+        parts = ['"']
+        abandoned = _GIVE_UP.get(threading.get_ident())
+        for at in range(0, len(text), _TEXT_PART):
+            if abandoned is not None and abandoned():
+                raise WritesGivenUp("the write was given up")
+            parts.append(escape(text[at : at + _TEXT_PART])[1:-1])
+        parts.append('"')
+        return "".join(parts)
+
+    return escaped
+
+
 def _runtime_json_dumps(value: Any, *, indent: int | None = 2) -> str:
     """Pretty-print ``value`` using the wf-lang custom JSON encoder."""
 
@@ -48,7 +164,12 @@ def _runtime_json_dumps_line(value: Any) -> str:
     return json.dumps(value, cls=_RuntimeJsonEncoder)
 
 
-def _write_text_atomic(path: Path, text: str) -> bool:
+def _write_text_atomic(
+    path: Path,
+    text: str,
+    on_replaced: Callable[[os.stat_result], None] | None = None,
+    abandoned: Callable[[], bool] | None = None,
+) -> bool:
     """Write ``text`` to ``path`` so that a reader sees the old file or the new one, never half.
 
     The IDE polls the live overlay every 400ms while a run writes it at every
@@ -61,14 +182,19 @@ def _write_text_atomic(path: Path, text: str) -> bool:
     writes into its folder (`cut_writes`). The stop's own writes into a
     folder whose other writes it gave up on go on, through a sibling file
     of their own name (``.stop.tmp``), which the given-up writes never
-    touch.
+    touch. *on_replaced* is given the new file's status (its inode, size
+    and time, as the name holds them once replaced) when it was. A write
+    whose *abandoned* says so (a live file's writer ended, `_drop_live`)
+    is given up the same way.
     """
 
     folder = str(path.parent)
     me = threading.get_ident()
 
     def given_up() -> bool:
-        return folder in _CUT and _SPARED.get(folder) != me
+        if abandoned is not None and abandoned():
+            return True
+        return given_up_for(path.parent)
 
     if given_up():
         return False
@@ -85,11 +211,17 @@ def _write_text_atomic(path: Path, text: str) -> bool:
             tmp.unlink(missing_ok=True)
             return False
         try:
+            written = os.stat(tmp)
             os.replace(tmp, path)
         except FileNotFoundError:
             if given_up():
                 return False  # removed by the stop's `cut_writes`
             raise
+        if abandoned is not None and abandoned():
+            path.unlink(missing_ok=True)  # placed after its writer's end
+            return False
+        if on_replaced is not None:
+            on_replaced(written)
         return True
     finally:
         _WRITING.pop(id(token), None)
@@ -403,12 +535,8 @@ class _ViewerOverlayWriter:
     def cleanup(self) -> None:
         """Delete the live overlay file, and write it no more."""
 
-        with self._lock:
-            self._ended = True
-            try:
-                self._live_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        self._ended = True
+        _drop_live(self._live_path)
 
     def _write(
         self,
@@ -429,7 +557,22 @@ class _ViewerOverlayWriter:
         self._running = running
         overlay = _build_viewer_overlay_v1(self._plan, self._base, active, running)
         try:
-            _write_text_atomic(self._live_path, _runtime_json_dumps(overlay))
+            with given_up_when(lambda: self._ended):
+                text = _runtime_json_dumps(overlay)
+            _write_text_atomic(self._live_path, text, abandoned=lambda: self._ended)
+        except OSError:
+            pass
+
+
+def _drop_live(path: Path) -> None:
+    """Remove a live file whose writer has ended, and the file a write of it
+    may be making (`_write_text_atomic`'s ``.tmp``), without waiting for
+    that write: it is given up (its ``abandoned``), and one that placed the
+    file after this removes it itself. A stop at once removes the live files
+    within its bound whatever the size of the write in flight."""
+    for name in (path, path.with_name(path.name + ".tmp")):
+        try:
+            name.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -534,7 +677,9 @@ class _AgentContextWriter:
             self._source_path,
         )
         try:
-            _write_text_atomic(self._live_path, _runtime_json_dumps(overlay))
+            with given_up_when(lambda: self._ended):
+                text = _runtime_json_dumps(overlay)
+            _write_text_atomic(self._live_path, text, abandoned=lambda: self._ended)
         except OSError:
             pass
 
@@ -542,10 +687,7 @@ class _AgentContextWriter:
         """Delete the live file, and write it no more."""
 
         self._ended = True
-        try:
-            self._live_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _drop_live(self._live_path)
 
     def _signature(self) -> str:
         parts: list[str] = []
@@ -618,16 +760,15 @@ class _ContextLiveWriter:
             self._source_path,
         )
         try:
-            _write_text_atomic(self._live_path, _runtime_json_dumps(overlay))
+            with given_up_when(lambda: self._ended):
+                text = _runtime_json_dumps(overlay)
+            _write_text_atomic(self._live_path, text, abandoned=lambda: self._ended)
         except OSError:
             pass
 
     def cleanup(self) -> None:
         self._ended = True
-        try:
-            self._live_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _drop_live(self._live_path)
 
 
 def _rewrite_viewer_overlay_tokens(
