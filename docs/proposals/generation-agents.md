@@ -2252,7 +2252,7 @@ holding the file's lock (the hub's own) for the removal; a note is its
 download's own file, so no two downloads write one, and `models list
 --check` and `--discard` read every note of the model.
 
-**Going on from the bytes kept.** A model's download fetches its files over
+**Going on from the bytes kept.** A model's or a LoRA's download fetches its files over
 plain HTTP: the download process sets `HF_HUB_DISABLE_XET=1` for itself
 (`WFPY_DOWNLOAD_XET=1` keeps Xet), because the Xet downloader keeps nothing
 of a file it did not finish (hf_xet 1.8.2's `XetConfig()` has
@@ -2275,8 +2275,12 @@ note lists the partials (`partials`: name, path, bytes), `wfpy models list
 --check` says them (`partialsKept`, `bytesKept`), and they go with the note
 when the model is whole, or by `wfpy models pull NAME --discard` (the `pull` request's `discard`, which downloads nothing and answers `discarded`, the `unfinished` it removed). The host's and wfpy's ends of a download remove
 only `*.incomplete`, so wfpy's partial files survive a stop, a kill of the
-host's group and the host's end. A LoRA's download is not continued: it
-keeps no note, so its partial would be said nowhere. The hub library fetches no single file over plain HTTP
+host's group and the host's end. A LoRA's download goes on the same way (its
+`wfpy models pull`, and a run's `fetchLoras`, which goes through the same
+download process): its note is a LoRA's (`"kind": "lora"`, the `weightName`
+its pull names, read for that pull only, never for a model's of the same
+repository), `models list --check` says it on the LoRA's row, and
+`wfpy models pull NAME --discard` removes it. The hub library fetches no single file over plain HTTP
 past `MAX_HTTP_DOWNLOAD_SIZE` (50 GB in 2.8): such a model is refused at the
 plan, naming `WFPY_DOWNLOAD_XET=1`; `_continued` gives the hub's disk-space
 warning (`_check_disk_space`) as the hub's own download does. A part is gone

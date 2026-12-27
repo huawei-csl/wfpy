@@ -42,8 +42,8 @@ and Claude Code a turn as well.
   match. The plan line, `wfpy models list --check` and the JSON
   (`bytesKept`, `partialsKept`, `bytesInFlight`, `restarted`, and
   `bytesKept` in a stopped pull's `end`) say what was kept, and
-  `wfpy models pull NAME --discard` removes it. A LoRA's download still
-  starts over.
+  `wfpy models pull NAME --discard` removes it. A LoRA's download (its
+  pull and a run's fetch of it) goes on the same way.
 - `wfpy.run_out_dir()`: the folder of the run whose firing calls it, where
   a task writes the files it makes. Two runs at once in one process each
   see their own, in a nested workflow and a resume too; the process's

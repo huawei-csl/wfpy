@@ -925,6 +925,8 @@ def cmd_models(args: argparse.Namespace) -> None:
             local = Path(str(row["model"])).is_absolute()
             said = (_FOUND_SAID if local else _CHECK_SAID)[row["state"]]
             print(f"{'':<26} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        if isinstance(row.get("unfinished"), dict):
+            print(f"{'':<26} {_unfinished_said(row['name'], row['unfinished'])}")
         print(f"{'':<26} {row['file']}")
     # A table that defines nothing here: one line each, so that a grant left
     # behind is seen; it is not checked, and leaves the status alone.
@@ -1035,7 +1037,11 @@ def _models_pull(args: argparse.Namespace) -> None:
 
     def watch(event: dict[str, Any]) -> None:
         if event.get("event") == "downloading" and event.get("cache") is not None:
-            where.update(cache=event.get("cache"), model=event.get("model"))
+            where.update(
+                cache=event.get("cache"),
+                model=event.get("model"),
+                kind="lora" if event.get("lora") else None,
+            )
 
     def failed(code: str, message: str, status: int) -> NoReturn:
         end_status_line()
@@ -1058,12 +1064,24 @@ def _models_pull(args: argparse.Namespace) -> None:
                 from wfpy._generation_runtime import lora_host
 
                 lines.host = lora_host(args.workspace, args.host).name
+            if getattr(args, "discard", False):
+                reply = pull_lora(
+                    args.name,
+                    workspace=args.workspace,
+                    revision=args.revision,
+                    host=args.host,
+                    download=False,
+                    discard=True,
+                )
+                _discarded_said(args.name, reply, lines)
+                return
             reply = pull_lora(
                 args.name,
                 workspace=args.workspace,
                 revision=args.revision,
                 host=args.host,
                 progress=progress,
+                watch=watch,
             )
         else:
             if lines is not None:
@@ -1132,7 +1150,8 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     if not where.get("cache") or not where.get("model"):
         return None
     cache = str(where["cache"])
-    notes = _model_host._pull_notes(cache, {"model": where["model"]}, any_revision=True)
+    asked = {"model": where["model"], "kind": where.get("kind")}
+    notes = _model_host._pull_notes(cache, asked, any_revision=True)
     if not notes:
         return None
     sizes = [_model_host._size_of(p["path"]) for p in _model_host._notes_partials(cache, notes)]
@@ -1330,7 +1349,11 @@ def _lora_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
         return said("unchecked", str(exc))
     if reply.get("cached"):
         return said("ready", "", True)
-    return said("not-cached", str(reply.get("reason") or ""), False)
+    checked = said("not-cached", str(reply.get("reason") or ""), False)
+    if isinstance(reply.get("unfinished"), dict):
+        # A LoRA's download of wfpy's that did not finish, as a model's.
+        checked["unfinished"] = reply["unfinished"]
+    return checked
 
 
 def cmd_skills(args: argparse.Namespace) -> None:
@@ -1917,8 +1940,8 @@ def main() -> None:
     models_pull.add_argument(
         "--discard",
         action="store_true",
-        help="Download nothing: remove what a download of the model that did not finish kept "
-        "(its partial files and its note), for a download nobody will go on with",
+        help="Download nothing: remove what a download of the model or LoRA that did not "
+        "finish kept (its partial files and its note), for a download nobody will go on with",
     )
     models_pull.add_argument(
         "--json-lines",
