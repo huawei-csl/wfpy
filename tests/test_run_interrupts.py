@@ -1781,6 +1781,7 @@ import wfpy._stop_runtime as _stop
 _MARKS = pathlib.Path(os.environ["MARKS"])
 _HOLD = os.environ["HOLD"]
 _ORDER = os.environ.get("ORDER", "")
+_HOLDS_FIRST = bool(os.environ.get("HOLDS_FIRST"))
 
 
 def _until(test):
@@ -1825,6 +1826,25 @@ def _half_written(self, line):
 
 _journal.Journal._write = _half_written
 
+_journal_record = _journal.Journal.record
+
+
+# Each journal line marked once written (journalled-<actor>-<fire>). With
+# HOLDS_FIRST, the order a worker descheduled between its body's end and
+# its line gives on a loaded machine: the line of holds first, then the
+# third line of steps and its step, then the rest of the firing of holds.
+def _record_in_order(self, plan, actor, *args, **kwargs):
+    if _HOLDS_FIRST and actor.name == "steps" and actor.fire_count == 3:
+        _until((_MARKS / ("journalled-holds-1" + _HOLD)).exists)
+    seq = _journal_record(self, plan, actor, *args, **kwargs)
+    (_MARKS / f"journalled-{actor.name}-{actor.fire_count}{_HOLD}").touch()
+    if _HOLDS_FIRST and actor.name == "holds":
+        _until((_MARKS / ("stepped-steps-3" + _HOLD)).exists)
+    return seq
+
+
+_journal.Journal.record = _record_in_order
+
 _record_fire = _artifacts.QueueTraceCollector.record_fire
 
 
@@ -1834,7 +1854,9 @@ def _step_after_the_half_line(self, plan, actor):
         _until((_MARKS / ("half" + _HOLD)).exists)
     if _ORDER == "late" and actor.name == "holds":
         _until((_MARKS / ("trace-written" + _HOLD)).exists)
-    return _record_fire(self, plan, actor)
+    fired = _record_fire(self, plan, actor)
+    (_MARKS / f"stepped-{actor.name}-{actor.fire_count}{_HOLD}").touch()
+    return fired
 
 
 _artifacts.QueueTraceCollector.record_fire = _step_after_the_half_line
@@ -1870,6 +1892,9 @@ def _stop_at_once_in_order(
     env = {**_env(tmp_path), "HOLD": hold, "ORDER": order.split(", ")[0]}
     if order == "cut, raising":
         env["RAISES"] = "1"
+    holds_first = order == "late, holds first"
+    if holds_first:
+        env["HOLDS_FIRST"] = "1"
     order = env["ORDER"]
     proc = _Child(
         tmp_path,
@@ -1883,7 +1908,11 @@ def _stop_at_once_in_order(
     else:
         _wait_for(marks / f"holding{hold}", proc)
         if hold == "-1":  # a resumed run replays the steps, its marks untouched
-            _wait_for(marks / f"steps-3{hold}", proc)
+            # The third line of `steps` in the journal, not its body's end:
+            # a worker descheduled between the two let the line of `holds`
+            # come first, which is the order `late, holds first` forces.
+            third = f"steps-3{hold}" if holds_first else f"journalled-steps-3{hold}"
+            _wait_for(marks / third, proc)
     _interrupt(proc, "pid")
     if order != "half":
         _until(lambda: "Ctrl-C again" in proc.stderr(), proc, "the line of the first stop", 30)
@@ -1891,6 +1920,9 @@ def _stop_at_once_in_order(
             # The held firing ends before the stop at once: not cut by it.
             (marks / f"go{hold}").touch()
             _wait_for(marks / f"ended-holds{hold}", proc)
+            if holds_first:
+                # Its third step taken, after the line of `holds`.
+                _wait_for(marks / f"stepped-steps-3{hold}", proc)
     else:
         # Its journal line held half written, the held firing has ended for
         # the stop, which names nothing in flight and says no line: the
@@ -1931,7 +1963,7 @@ def _the_step_is_on_disk(line: str, run_dir: Path) -> int:
 
 
 @pytestmark_posix
-@pytest.mark.parametrize("order", ["late", "cut", "cut, raising", "half"])
+@pytest.mark.parametrize("order", ["late", "late, holds first", "cut", "cut, raising", "half"])
 def test_a_stop_at_once_names_a_step_its_files_hold(tmp_path: Path, order: str) -> None:
     """The line of a stop at once named the scheduler's count of steps, read
     after the trace was written: a firing that ended meanwhile (its child
@@ -1961,7 +1993,7 @@ def test_a_stop_at_once_names_a_step_its_files_hold(tmp_path: Path, order: str) 
         # after (a resume would replay as its result what came of the stop).
         assert [(f["instance"], f["outcome"]) for f in left] == [("holds", "stopped")]
         assert not [e for e in entries if e["actor"] == "holds"], entries
-    if order == "late":
+    if order.startswith("late"):
         # `holds` ended before the stop at once: journalled, not left
         # running; its step, taken after the trace was written, is in no
         # file, and the line names the trace's last.
@@ -1973,11 +2005,28 @@ def test_a_stop_at_once_names_a_step_its_files_hold(tmp_path: Path, order: str) 
         # counts it, so the step named is the one before.
         assert not (run_dir / journal_runtime.JOURNAL).read_text().endswith("\n")
         assert step == 2
-    if order == "late":
-        # Its line whole, `holds` has happened, past the step: the record
-        # names it, and the resume as printed replays it and fires it no more.
-        past = _record(run_dir)["error"]["firingsEndedPastTheStep"]
-        assert [(f["instance"], f["outcome"]) for f in past] == [("holds", "ended")], past
+    if order == "late, holds first":
+        # The line of `holds` came before the third of `steps` (CI's 3.12
+        # job, once, on a loaded runner): `holds` has no step in the trace,
+        # and a run again at step 3 replays it with the journal's lines up
+        # to that step's (`_held_at`), so it is past no step, and the record
+        # lists nothing past it, as that run does: the two resumes replay
+        # it and fire it no more.
+        assert "firingsEndedPastTheStep" not in _record(run_dir)["error"]
+        again = _wfpy(
+            tmp_path, "run", str(source), "--out-dir", str(out), "--run-id", "at3",
+            f"--resume-from={run_dir}", "--at-step=3", env={**_env(tmp_path), "HOLD": "-4"},
+        )  # fmt: skip
+        code, _, stderr, _ = _ended(again, 60)
+        assert code == 0, stderr
+        assert not (tmp_path / "marks" / "holding-4").exists()
+    if order.startswith("late"):
+        if order == "late":
+            # Its line whole after the step's, `holds` has happened past the
+            # step: the record names it, which a run again at it fires again.
+            past = _record(run_dir)["error"]["firingsEndedPastTheStep"]
+            assert [(f["instance"], f["outcome"]) for f in past] == [("holds", "ended")], past
+        # The resume as printed (the continuation) replays it and fires it no more.
         resumed = _as_printed(tmp_path, line, env={**_env(tmp_path), "HOLD": "-2"})
         code, stdout, stderr, _ = _ended(resumed, 60)
         assert code == 0, stderr
