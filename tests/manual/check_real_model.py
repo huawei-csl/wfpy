@@ -420,6 +420,14 @@ def drift() -> int:
             "huggingface_hub.file_download",
         ),
         ("_chmod_and_move(tmp_path, destination_path)", "huggingface_hub.file_download"),
+        # ``--discard`` reads a download in flight from the hub's lock of
+        # the file (an ``flock``, ``_model_host._partials_in_flight``).
+        (
+            'lock_path = os.path.join(locks_dir, repo_folder_name(repo_id=repo_id, '
+            'repo_type=repo_type), f"{etag}.lock")',
+            "huggingface_hub.file_download",
+        ),
+        ("    with WeakFileLock(lock_path):", "huggingface_hub.file_download"),
         (
             "if expected_size is not None and expected_size != new_resume_size:",
             "huggingface_hub.file_download",

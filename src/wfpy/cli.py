@@ -1005,12 +1005,12 @@ class _PullJson:
             fields["bytesPerSecond"] = self.downloaded.get("bytesPerSecond")
         self.line("end", outcome="done", **fields)
 
-    def stopped(self) -> None:
-        kept = ("filesDone", "filesTotal", "bytesDone", "bytesTotal")
-        fields = {k: self.last.get(k) for k in kept}
-        # what the files in flight held at the last progress line: kept, and
-        # the next pull goes on from it
-        fields["bytesKept"] = self.last.get("bytesInFlight")
+    def stopped(self, kept: tuple[int, int] | None = None) -> None:
+        names = ("filesDone", "filesTotal", "bytesDone", "bytesTotal")
+        fields = {k: self.last.get(k) for k in names}
+        # What wfpy's partial files hold on disk once the download has
+        # ended (`_kept_on_disk`): the next pull goes on from it.
+        fields["bytesKept"] = kept[0] if kept is not None else None
         self.line("end", outcome="stopped", **fields)
 
     def failed(self, code: str, message: str) -> None:
@@ -1028,6 +1028,12 @@ def _models_pull(args: argparse.Namespace) -> None:
     if lines is not None:
         keep_the_streams()  # a reader gone stops the pull (`_PullJson.line`)
     progress = lines.event if lines is not None else None
+    # The cache and model a download names: what its stop kept is read there.
+    where: dict[str, Any] = {}
+
+    def watch(event: dict[str, Any]) -> None:
+        if event.get("event") == "downloading" and event.get("cache") is not None:
+            where.update(cache=event.get("cache"), model=event.get("model"))
 
     def failed(code: str, message: str, status: int) -> NoReturn:
         end_status_line()
@@ -1071,17 +1077,31 @@ def _models_pull(args: argparse.Namespace) -> None:
                 _discarded_said(args.name, reply, lines)
                 return
             reply = pull_model(
-                args.name, workspace=args.workspace, revision=args.revision, progress=progress
+                args.name,
+                workspace=args.workspace,
+                revision=args.revision,
+                progress=progress,
+                watch=watch,
             )
     except KeyboardInterrupt:
         end_status_line()
+        kept = _kept_on_disk(where)
         if lines is not None:
-            lines.stopped()
+            lines.stopped(kept)
         else:
+            from wfpy._generation_runtime import _size
+
+            files = kept[1] if kept is not None else 0
             print(
                 "interrupted: the download was stopped. The files it completed stay in the "
-                "cache, with what it had of the files in flight, and a later pull goes on "
-                "from them",
+                "cache"
+                + (
+                    f", with {_size(kept[0])} of {files} file{'s' if files != 1 else ''} "
+                    "in flight,"
+                    if kept is not None and kept[0]
+                    else ","
+                )
+                + " and a later pull goes on from them",
                 file=sys.stderr,
             )
         _end_as_python_does(again_at_once=False)
@@ -1099,6 +1119,27 @@ def _models_pull(args: argparse.Namespace) -> None:
         f"{args.name}: {what}: {reply.get('files')} files, "
         f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
     )
+
+
+def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
+    """The bytes wfpy's partial files of a stopped download hold, and their
+    count, read from its note in the cache once the download has ended (a
+    stop waits for its end); None where no download began or no note says."""
+    from wfpy import _model_host
+
+    if not where.get("cache") or not where.get("model"):
+        return None
+    folder = _model_host._repo_folder(str(where["cache"]), str(where["model"]))
+    try:
+        with open(os.path.join(folder, _model_host.PULL_NOTE), encoding="utf-8") as fp:
+            note = json.load(fp)
+    except (OSError, ValueError):
+        return None
+    partials = _model_host._note_partials(note.get("partials") if isinstance(note, dict) else None)
+    if partials is None:
+        return None
+    sizes = [_model_host._size_of(os.path.join(folder, p["path"])) for p in partials]
+    return sum(sizes), sum(1 for n in sizes if n)
 
 
 def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -> None:

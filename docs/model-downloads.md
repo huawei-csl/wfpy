@@ -67,8 +67,9 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
   - `"stopped"`: a Ctrl-C, a SIGINT to the process, or a reader of the
     lines that went away (exit by SIGINT, 130 on Windows), with the last
     `filesDone`, `filesTotal`, `bytesDone`, `bytesTotal` seen, and
-    `bytesKept`, the last `bytesInFlight` seen: what the stop kept for the
-    next pull to go on from, as of the last progress line (null before one);
+    `bytesKept`: what wfpy's partial files hold on disk once the download
+    has ended, which the next pull goes on from (null where no download
+    began);
   - `"discarded"`: `wfpy models pull NAME --discard` only, which
     downloads nothing: `partials` and `bytesKept`, what it removed;
   - `"failed"`: `code` (one of the host's error codes, as
@@ -117,9 +118,9 @@ does not match is fetched again from its start, once, and said in
 whole; to give up a download nobody will go on with,
 `wfpy models pull NAME --discard` removes them and the note and downloads
 nothing (with `--json-lines`, one `end` line: `"outcome": "discarded"`,
-`partials`, `bytesKept`; both 0 where nothing was kept). Run it while no
-pull of that model is in flight: a pull still writing a partial it removes
-fails at its end and is run again. A model whose download was never started by wfpy, or that
+`partials`, `bytesKept`; both 0 where nothing was kept). While a pull of
+that model is fetching a file it kept a part of (the hub holds its lock of
+that file), it removes nothing and fails with `in-flight`. A model whose download was never started by wfpy, or that
 is whole, has no `unfinished`. The note is of the revision and variant it
 names: another revision or variant of the same model, whole, neither takes it
 as its own nor removes it. A download of a run (one allowed to download)

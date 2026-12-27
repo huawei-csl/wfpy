@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import builtins
 import dataclasses
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -153,29 +154,50 @@ def _fetch(
     cache's shared store, the blob made a link to it; and linked from the
     snapshot."""
     digest = hashlib.sha256(data).hexdigest()
-    from huggingface_hub import constants, file_download
+    from huggingface_hub import constants
 
     if constants.HF_HUB_DISABLE_XET and source is not None:
         # Over plain HTTP: the blob is the file itself, named by its etag
         # (an LFS file's SHA-256), fetched by the download into the cache
         # the module's name finds (which a caller may have replaced).
         blob = os.path.join(repo, "blobs", digest)
-        file_download._download_to_tmp_and_move(
-            incomplete_path=Path(blob + ".incomplete"),
-            destination_path=Path(blob),
-            url_to_download=source,
-            headers={},
-            expected_size=len(data),
-            filename=name,
-            force_download=False,
-            etag=digest,
-            xet_file_data=None,
-            tqdm_class=bar,
-        )
+        # The hub's lock of the file for its download (``WeakFileLock``, a
+        # ``filelock`` that is an ``flock`` of ``.locks/<repo>/<etag>.lock``).
+        locks = os.path.join(_cache(), ".locks", os.path.basename(repo))
+        os.makedirs(locks, exist_ok=True)
+        lock = os.open(os.path.join(locks, f"{digest}.lock"), os.O_RDWR | os.O_CREAT, 0o664)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            _fetch_over_http(blob, source, data, name, digest, bar)
+        finally:
+            os.close(lock)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         os.symlink(os.path.relpath(blob, os.path.dirname(target)), target)
         return
     blob = os.path.join(repo, "blobs", digest[:20])
+    _fetch_over_xet(repo, blob, data, target, seconds, bar, digest)
+
+
+def _fetch_over_http(blob: str, source: str, data: bytes, name: str, digest: str, bar: Any) -> None:
+    from huggingface_hub import file_download
+
+    file_download._download_to_tmp_and_move(
+        incomplete_path=Path(blob + ".incomplete"),
+        destination_path=Path(blob),
+        url_to_download=source,
+        headers={},
+        expected_size=len(data),
+        filename=name,
+        force_download=False,
+        etag=digest,
+        xet_file_data=None,
+        tqdm_class=bar,
+    )
+
+
+def _fetch_over_xet(
+    repo: str, blob: str, data: bytes, target: str, seconds: float, bar: Any, digest: str
+) -> None:
     partial = f"{blob}.{secrets.token_hex(4)}.incomplete"
     try:
         with builtins.open(partial, "wb") as out:

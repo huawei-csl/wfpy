@@ -2341,6 +2341,7 @@ def pull_model(
     say: Any = print,
     progress: Any = None,
     discard: bool = False,
+    watch: Any = None,
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
     put in its host's cache (or, with ``download`` false, whether it is
@@ -2369,6 +2370,13 @@ def pull_model(
             "not pulled"
         )
     on_event = progress or _DownloadLines("", table, resolved.host.name, say_line=say).event
+    if watch is not None:
+        said = on_event
+
+        def on_event(event: dict[str, Any]) -> None:
+            watch(event)
+            said(event)
+
     generations = Generations()
     REGISTRY.run_started()
     try:

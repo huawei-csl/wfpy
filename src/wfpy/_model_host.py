@@ -134,6 +134,7 @@ ERROR_CODES = (
     "released",
     "blank-output",
     "lora-mismatch",
+    "in-flight",
     "failed",
 )
 
@@ -1318,6 +1319,13 @@ class DiffusersEngine(Engine):
         if request.get("discard"):
             # What a download that did not finish kept (its partial files,
             # its note), removed: for a download nobody will go on with.
+            busy = _partials_in_flight(_hub_cache(), request)
+            if busy:
+                raise HostError(
+                    "in-flight",
+                    f"{label}: a download of it is in flight ({busy[0]} is being fetched): "
+                    "nothing removed. Stop that pull, or let it finish, then discard",
+                )
             kept = _unfinished(_hub_cache(), request)
             _drop_pull_note(_hub_cache(), request)
             return {"cached": False, "discarded": kept, "cache": _hub_cache()}
@@ -4927,6 +4935,37 @@ def _unfinished(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
         "partialsKept": sum(1 for n in kept if n),
         "bytesKept": sum(kept),
     }
+
+
+def _partials_in_flight(cache: str, request: dict[str, Any]) -> list[str]:
+    """The files of the note's partials that a download is fetching now, in
+    any process: the hub holds its lock of the file
+    (``<cache>/.locks/<repo>/<etag>.lock``, ``filelock``'s ``flock``) while it
+    downloads it, so a lock this process cannot take at once is a download
+    in flight. Where ``flock`` is not (Windows) nothing is found."""
+    note = _pull_note(cache, request)
+    partials = _note_partials(note.get("partials")) if note is not None else None
+    try:
+        import fcntl
+    except ImportError:
+        return []
+    busy = []
+    repo = os.path.basename(_repo_folder(cache, str(request.get("model"))))
+    for partial in partials or []:
+        etag = os.path.basename(partial["path"])[: -len(PARTIAL_SUFFIX)]
+        lock = os.path.join(cache, ".locks", repo, f"{etag}.lock")
+        try:
+            fd = os.open(lock, os.O_RDWR)
+        except OSError:
+            continue  # no lock file: no download has it
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            busy.append(partial["name"])
+        finally:
+            os.close(fd)
+    return busy
 
 
 def _drop_pull_note(cache: str, request: dict[str, Any]) -> None:

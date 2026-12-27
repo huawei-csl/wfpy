@@ -8018,6 +8018,11 @@ def test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it(
         assert flight, "no progress line said a byte in flight"
         (host_pid,) = _children(proc.pid)
         download = _children(host_pid)
+        # A stop between two progress lines: the partial holds more than
+        # the last line read said.
+        while sum(_wfpy_partials(tmp_path, "org/vega").values()) <= flight:
+            assert time.monotonic() < deadline, "the partial did not grow"
+            time.sleep(0.01)
         if stop == "ctrl-c":
             proc.send_signal(signal.SIGINT)
         elif stop == "wfpy-killed":
@@ -8035,8 +8040,10 @@ def test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it(
     if stop == "ctrl-c":
         end = json.loads(out.splitlines()[-1])
         assert (end["event"], end["outcome"]) == ("end", "stopped"), err[-3000:]
-        assert end["bytesKept"] >= flight, end
     kept = _wfpy_partials(tmp_path, "org/vega")
+    if stop == "ctrl-c":
+        # What the partial holds on disk once the download has ended.
+        assert end["bytesKept"] == sum(kept.values()) > flight, (end, kept)
     assert len(kept) == 1 and all(kept.values()), kept
     assert _incomplete(tmp_path, "org/vega") == []
     assert _no_whole_weights(tmp_path, "org/vega")
@@ -8133,3 +8140,48 @@ def test_a_pull_with_discard_removes_what_a_stopped_download_kept(
     assert _cli(monkeypatch, "models", "pull", "vega", "--discard", "--json-lines") == 0
     end = _json_lines(capsys.readouterr().out)[-1]
     assert (end["outcome"], end["partials"], end["bytesKept"]) == ("discarded", 0, 0)
+
+
+def test_a_discard_beside_a_download_of_the_model_in_flight_is_refused(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--discard`` while another pull of the model is fetching a file it
+    kept a part of (the hub holds its lock of that file) removes nothing and
+    says why (``in-flight``); once that pull has stopped it removes it."""
+    _publish(tmp_path, "org/vega")
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    source = _project(tmp_path, stub_python, tables, download=True, WFPY_STUB_DOWNLOAD_S=20)
+    script = tmp_path / "pull.py"
+    script.write_text(_PULL_JSON)
+    proc = subprocess.Popen(
+        [sys.executable, str(script)],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    monkeypatch.chdir(Path(source).parent)
+    try:
+        deadline = time.monotonic() + 60
+        while not any(_wfpy_partials(tmp_path, "org/vega").values()):
+            assert time.monotonic() < deadline, "the download wrote no partial of wfpy's"
+            time.sleep(0.01)
+        assert _cli(monkeypatch, "models", "pull", "vega", "--discard") == 1
+        err = capsys.readouterr().err
+        assert "a download of it is in flight" in err and "nothing removed" in err, err
+        assert _wfpy_partials(tmp_path, "org/vega")
+        proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=90)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert proc.returncode == -signal.SIGINT
+    assert _cli(monkeypatch, "models", "pull", "vega", "--discard") == 0
+    assert capsys.readouterr().out.startswith("vega: removed what the download")
+    assert _wfpy_partials(tmp_path, "org/vega") == {}
