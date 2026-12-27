@@ -4158,6 +4158,9 @@ def _downloaded_fields(state: dict[str, Any] | None, seconds: float) -> dict[str
         "bytesDone": int(state.get("bytesCached") or 0) + kept + written,
         "bytesKept": kept,
         "bytesPerSecond": round(written / seconds, 1) if seconds > 0 else None,
+        # Every file fetched again from its start: one after the last
+        # progress event is said here only.
+        "restarted": list(state.get("restarted") or []),
     }
 
 

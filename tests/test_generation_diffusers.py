@@ -2335,6 +2335,7 @@ def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
         "bytes": whole,
         "seconds": end["seconds"],
         "bytesPerSecond": end["bytesPerSecond"],
+        "restarted": [],
     }
     assert end["bytesPerSecond"] == pytest.approx(whole / end["seconds"], rel=0.2)
     # Whole in the cache: said at once, its end alone.
@@ -8077,7 +8078,10 @@ def test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it(
     asked = [
         e["resume_size"] for e in _events(tmp_path, "hub.http_get") if e["url"] == weights.name
     ]
-    restarted = [r["name"] for line in lines for r in line.get("restarted") or []]
+    # The whole list is the end's: a restart after the last progress line
+    # (a fast pull, which 3.10 makes here most times) is in no progress line.
+    assert lines[-1]["outcome"] == "done", lines[-1]
+    restarted = [r["name"] for r in lines[-1]["restarted"]]
     if then == "as-kept":
         assert asked == list(kept.values())
         assert restarted == []
@@ -8185,3 +8189,38 @@ def test_a_discard_beside_a_download_of_the_model_in_flight_is_refused(
     assert _cli(monkeypatch, "models", "pull", "vega", "--discard") == 0
     assert capsys.readouterr().out.startswith("vega: removed what the download")
     assert _wfpy_partials(tmp_path, "org/vega") == {}
+
+
+def test_a_restart_after_the_last_progress_line_is_said_before_the_end() -> None:
+    """A file fetched again from its start after the last progress event (a
+    fast download has none after it) is said once, before the end's line;
+    one a progress event said already is not said again."""
+    from wfpy.connectors import ModelTable
+
+    table = ModelTable(name="vega", model="org/vega")
+    plan = {"filesTotal": 2, "filesCached": 0, "bytesTotal": 2 * MIB, "sizesUnknown": 0}
+    first = {"name": "a.json", "why": "changed on the server"}
+    second = {"name": "b.safetensors", "why": "not the file the hub names"}
+    said: list[str] = []
+    lines = gen._DownloadLines("", table, "default", say_line=said.append)
+    for event in (
+        {"event": "downloading", "cache": "/c", "bytes": 0, "seconds": 0},
+        {"event": "downloading", **plan, "filesDone": 0, "bytesDone": 0, "restarted": []},
+        {"event": "downloading", **plan, "filesDone": 1, "bytesDone": MIB, "restarted": [first]},
+        {
+            "event": "downloaded",
+            **plan,
+            "bytesDone": 2 * MIB,
+            "bytesCached": 0,
+            "seconds": 2.0,
+            "bytesPerSecond": float(MIB),
+            "bytes": 2 * MIB,
+            "restarted": [first, second],
+        },
+    ):
+        lines.event(event)
+    assert said[2:] == [
+        "  a.json: changed on the server",
+        "  b.safetensors: not the file the hub names",
+        "  2 MB in 2 s, 1.0 MB/s on average",
+    ]

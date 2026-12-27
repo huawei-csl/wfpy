@@ -2120,12 +2120,7 @@ class _DownloadLines:
             self.planned = named
             self.say(f"{self._lead('downloading', named)}{download_plan_said(event)}")
         elif kind == "downloading" and len(event.get("restarted") or []) > self.restarts:
-            # A file that could not go on: said once each.
-            for restart in (event.get("restarted") or [])[self.restarts :]:
-                end_status_line()
-                lead = self._lead("downloading", named)
-                self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
-            self.restarts = len(event.get("restarted") or [])
+            self._say_restarts(event, named)
         elif kind == "downloading":
             said = download_progress_said(event)
             if event.get("filesTotal") is None and not self.noted:
@@ -2138,7 +2133,19 @@ class _DownloadLines:
                 self.say(f"{self._lead('downloading', named)}{said}")
         elif kind == "downloaded":
             end_status_line()
+            # A restart after the last progress event (a fast download has
+            # none after it) is said before the end.
+            self._say_restarts(event, named)
             self.say(f"{self._lead('downloaded', named)}{download_end_said(event)}")
+
+    def _say_restarts(self, event: dict[str, Any], named: str) -> None:
+        """Each file that could not go on and was fetched from its start,
+        said once."""
+        for restart in (event.get("restarted") or [])[self.restarts :]:
+            end_status_line()
+            lead = self._lead("downloading", named)
+            self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
+        self.restarts = max(self.restarts, len(event.get("restarted") or []))
 
 
 def _video_figures(item: dict[str, Any], asked: Any, rule: Any) -> str:

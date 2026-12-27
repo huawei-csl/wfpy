@@ -43,7 +43,9 @@ disk) and `seconds`. A reader shows a figure only where its field is there
 and not null; wfpy never invents a total.
 
 `downloaded` adds `filesTotal`, `filesCached`, `bytesTotal`, `bytesCached`,
-`bytesKept`, `bytesDone` and `bytesPerSecond` (the mean over the whole download) to its
+`bytesKept`, `bytesDone`, `bytesPerSecond` (the mean over the whole download) and
+`restarted` (every file fetched again from its start: a restart after the
+last `downloading` event is in this list only) to its
 `bytes`, `seconds` and `path`.
 
 A model in more than one repository (a pipeline whose card names another)
@@ -62,8 +64,9 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
   above, and `seconds`.
 - `{"event": "end", "outcome": ...}`, once, last:
   - `"done"`: `downloaded` (false for a model that was in the cache
-    already), `path`, `files`, `bytes`, and for a download `seconds` and
-    `bytesPerSecond`;
+    already), `path`, `files`, `bytes`, and for a download `seconds`,
+    `bytesPerSecond` and `restarted` (the whole list, as `downloaded`
+    says it);
   - `"stopped"`: a Ctrl-C, a SIGINT to the process, or a reader of the
     lines that went away (exit by SIGINT, 130 on Windows), with the last
     `filesDone`, `filesTotal`, `bytesDone`, `bytesTotal` seen, and

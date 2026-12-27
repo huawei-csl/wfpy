@@ -1002,6 +1002,9 @@ class _PullJson:
         if self.downloaded is not None:
             fields["seconds"] = self.downloaded.get("seconds")
             fields["bytesPerSecond"] = self.downloaded.get("bytesPerSecond")
+            # Every file fetched again from its start, the progress lines'
+            # and any after the last of them.
+            fields["restarted"] = self.downloaded.get("restarted") or []
         self.line("end", outcome="done", **fields)
 
     def stopped(self, kept: tuple[int, int] | None = None) -> None:
