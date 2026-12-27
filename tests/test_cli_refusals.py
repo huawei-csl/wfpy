@@ -266,7 +266,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     from wfpy._generation_runtime import UnknownModel
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host import ERROR_CODES
-    from wfpy._validation_runtime import refused
+    from wfpy._validation_runtime import FileGone, refused
     from wfpy.connectors import Refusal, SettingRefused
 
     rows: dict[str, tuple[BaseException, bool]] = {
@@ -279,6 +279,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         "a host that could not start": (client.ModelHostStartError("no python"), True),
         "a host interrupted": (client.ModelHostInterrupted("interrupted"), True),
         "an http-media failure": (Failure("the server said 500"), True),
+        "a file a token names, gone": (FileGone("output 'Out' of k names ..."), True),
         "wfpy's own request to its host": (client.ModelHostError("bad-request", "?"), False),
         "a ValueError of a task": (ValueError("a task's own"), False),
         "a RuntimeError of wfpy": (RuntimeError("a bug"), False),
@@ -300,6 +301,7 @@ _TOLD_ROWS = [
     "a host that could not start",
     "a host interrupted",
     "an http-media failure",
+    "a file a token names, gone",
     "wfpy's own request to its host",
     "a ValueError of a task",
     "a RuntimeError of wfpy",

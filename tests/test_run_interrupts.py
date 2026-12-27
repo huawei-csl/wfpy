@@ -4682,3 +4682,35 @@ def test_the_stop_s_waiting_line_comes_after_what_the_run_printed(tmp_path: Path
     text = log.read_text(errors="replace")
     places = [text.find("the action began"), text.find("wfpy: stopping: waiting for ")]
     assert -1 not in places and places == sorted(places), text
+
+
+def test_the_ledger_counts_the_inputs_as_it_counts_the_outputs(tmp_path: Path) -> None:
+    """The ledger's line says how many tokens each input was given
+    (``inputTokens``), not their values, which are the record's: a stop at
+    once appends the line within its bound whatever the inputs' size, as for
+    the outputs (a 2 MB input made a line of 2 MB)."""
+
+    @task
+    class Echo:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+        @action
+        def go(self, In: str) -> dict[str, str]:
+            return {"Out": In[:3]}
+
+    @workflow(inputs={"In": str}, outputs={"Out": str})
+    def flow() -> None:
+        e = Echo()
+        connect("In", e.In)
+        connect(e.Out, "Out")
+
+    big = "x" * 2_000_000
+    wfpy.run(flow, inputs={"In": big}, out_dir=str(tmp_path), run_id="r")
+    entry = _ledger_line(tmp_path, "r")
+    assert len(json.dumps(entry)) < 4096, len(json.dumps(entry))
+    assert (entry["inputTokens"], entry["outputTokens"]) == ({"In": 1}, {"Out": 1})
+    assert "inputs" not in entry
+    record = json.loads((tmp_path / "r" / "run.wf-run.json").read_text())
+    assert record["inputs"]["In"] == big

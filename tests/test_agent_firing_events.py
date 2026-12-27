@@ -606,3 +606,202 @@ def test_an_agent_of_a_nested_workflow_is_said_by_its_path(
     assert _ran(outer, tmp_path) is None
     assert _one_firing(events, "i/a")["outcome"] == "ended"
     assert _finished(events)["status"] == "done"
+
+
+@pytest.mark.parametrize("drain", [False, True])
+def test_the_stream_sends_what_was_published_before_it_closed(drain: bool) -> None:
+    """`run.finished` is published just before the stream is closed: an
+    observer whose thread is still writing earlier events when it closes is
+    sent every one, `run.finished` last (it read the flag and dropped the
+    rest before). Forced: the observer reads nothing until the stream is
+    closed, so its thread is blocked in a write the socket cannot take."""
+    import socket
+
+    stream = RunEventStream("r")
+    port = stream.start()
+    sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+    sock.sendall(f"GET /events?token={stream.token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+    first = b""
+    while b": connected" not in first:
+        first += sock.recv(4096)
+    many, filler = 1500, "x" * 8192
+    for n in range(many):
+        stream.publish({"type": "filler", "n": n, "text": filler})
+    stream.publish({"type": "run.finished", "status": "done"})
+    closed: list[float] = []
+
+    def close() -> None:
+        stream.stop(drain=drain)
+        closed.append(time.monotonic())
+
+    closer = threading.Thread(target=close)
+    closer.start()
+    if not drain:
+        closer.join(30)
+        assert closed, "stop() without drain waits for no observer"
+    body = bytearray(first)
+    while True:
+        part = sock.recv(1 << 16)
+        if not part:
+            break
+        body += part
+        if b'"run.finished"' in body[-200_000:] and body.endswith(b"\n\n"):
+            break
+    closer.join(30)
+    sock.close()
+    events = [
+        json.loads(line[len("data: ") :])
+        for line in body.decode().split("\n")
+        if line.startswith("data: ")
+    ]
+    assert [e["n"] for e in events[:-1]] == list(range(many))
+    assert events[-1]["type"] == "run.finished"
+
+
+_DRAINED_CHILD = """
+import os, sys
+from wfpy import _run_event_stream
+from wfpy._run_event_stream import RunEventStream
+
+_run_event_stream.DRAIN_S = 30.0  # the bound is not what is held here
+
+stream = RunEventStream("r")
+port = stream.start()
+print(port, stream.token, flush=True)
+sys.stdin.readline()  # the observer is connected
+for n in range({many}):
+    stream.publish({{"type": "filler", "n": n, "text": "x" * 8192}})
+stream.publish({{"type": "run.finished", "status": "done"}})
+stream.stop(drain=True)
+os._exit(0)  # the process ends next, as `wfpy run` does: no thread of it runs on
+"""
+
+
+def test_an_observer_gets_run_finished_from_a_process_that_ends_next(tmp_path: Path) -> None:
+    """`run.finished` is published, the stream stopped with ``drain`` and the
+    process ends (`wfpy run`): what an observer's thread had not yet written
+    died with the process, `run.finished` with it. More is published than
+    the sockets' buffers hold, and the observer starts reading after the
+    stop, so only a stop that waited for the observer to have been sent
+    every event lets it read them all."""
+    import socket
+
+    many = 1500
+    child = subprocess.Popen(
+        [sys.executable, "-c", _DRAINED_CHILD.format(many=many)],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(SRC)},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None and child.stdin is not None
+        port, token = child.stdout.readline().split()
+        sock = socket.create_connection(("127.0.0.1", int(port)), timeout=30)
+        sock.sendall(f"GET /events?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+        body = bytearray()
+        while b": connected" not in body:
+            body += sock.recv(4096)
+        child.stdin.write("go\n")
+        child.stdin.flush()
+        # The observer reads late: the child has published everything and
+        # stopped the stream by then, its thread blocked in a write.
+        time.sleep(1.0)
+        while part := sock.recv(1 << 16):
+            body += part
+        sock.close()
+        assert child.wait(30) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    events = [
+        json.loads(line[len("data: ") :])
+        for line in body.decode().split("\n")
+        if line.startswith("data: ")
+    ]
+    assert [e["n"] for e in events[:-1]] == list(range(many))
+    assert events[-1]["type"] == "run.finished"
+
+
+@pytest.mark.parametrize("end", ["stop-at-once", "not-started"])
+def test_a_stop_waits_for_no_observer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    """The run's end drains its stream (`stop(drain=True)`), but a stop at
+    once has its deadline, and an interrupt before the run began is handled
+    on the main thread, where nothing of a run waits: both stop the stream
+    without waiting for an observer. Here one is connected that never reads
+    (its queue is never taken from, as an observer's thread blocked in a
+    write), and the drain's bound is made long."""
+    from wfpy import _run_event_stream, _stop_runtime, runner
+
+    monkeypatch.setattr(_run_event_stream, "DRAIN_S", 10.0)
+    start, stop = RunEventStream.start, RunEventStream.stop
+    unread: list[Any] = []
+    took: list[float] = []
+
+    def started(self: RunEventStream) -> int:
+        port = start(self)
+        unread.append(self._subscribe())
+        return port
+
+    def stopped(self: RunEventStream, drain: bool = False) -> None:
+        began = time.monotonic()
+        stop(self, drain)
+        took.append(time.monotonic() - began)
+
+    monkeypatch.setattr(RunEventStream, "start", started)
+    monkeypatch.setattr(RunEventStream, "stop", stopped)
+
+    @agent(prompt="x", transport="mock", mock_outputs={"Out": "said"})
+    class A:
+        class Ports:
+            In = Port[str](direction="in")
+            Out = Port[str](direction="out")
+
+    if end == "not-started":
+
+        def interrupted(*_args: Any) -> Any:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(_stop_runtime, "run_off_the_main_thread", interrupted)
+        assert isinstance(_ran(_flow(A), tmp_path), KeyboardInterrupt)
+    else:
+        made: list[Any] = []
+        first_init = _stop_runtime.StopRequest.__init__
+
+        def recorded(self: Any) -> None:
+            first_init(self)
+            made.append(self)
+
+        monkeypatch.setattr(_stop_runtime.StopRequest, "__init__", recorded)
+        holding, release = threading.Event(), threading.Event()
+        dispatch = runner._dispatch_step
+
+        def held(actor: Any, *args: Any) -> bool:
+            fired: bool = dispatch(actor, *args)
+            holding.set()
+            release.wait(60)
+            return fired
+
+        monkeypatch.setattr(runner, "_dispatch_step", held)
+
+        def stop_twice() -> None:
+            if holding.wait(60):
+                made[-1].request()
+                time.sleep(0.3)
+                made[-1].request()
+
+        threading.Thread(target=stop_twice, daemon=True).start()
+        try:
+            failure = _ran(_flow(A), tmp_path)
+            assert isinstance(failure, wfpy.RunStopped) and failure.at_once, repr(failure)
+        finally:
+            release.set()
+    assert unread, "the stream was started"
+    deadline = time.monotonic() + 15
+    while not took and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert took and took[0] < 3.0, took

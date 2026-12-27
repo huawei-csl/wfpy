@@ -10,13 +10,14 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import sys
 from collections.abc import Callable
 from typing import Any
 
 import libcst as cst
 
-from wfpy._drawable_source import mark_faults
+from wfpy._drawable_source import fault_errors, mark_faults
 from wfpy._generation_runtime import agent_transports
 from wfpy._project_index import port_uses, type_parameters
 from wfpy._python_environment import python_environment
@@ -196,6 +197,9 @@ FEATURES: dict[str, Any] = {
     "typeParameters": True,
     # createNode writes `expressions: {name: source}` as given.
     "createNodeExpressions": True,
+    # createNode takes `definedIn: <file>`, the file of the definition meant
+    # where two modules of the project define the name.
+    "createNodeDefinedIn": True,
     # mergeDefinitionAnnotationArgs takes `argRemovals: [name]`, the args to take out.
     "mergeArgRemovals": True,
     # `listTypeTemplates {kind}` lists the templates a class can be made from,
@@ -465,6 +469,40 @@ def _unparsed_graph(
         )
     mark_faults(graph, faults, file_path, source_text)
     return graph
+
+
+def _does_not_parse(file_path: str, op: str, exc: cst.ParserSyntaxError) -> SidecarResponse:
+    """An op met a file that does not parse: refused, nothing written, with
+    each fault at its line as the drawing says it (`syntax_error` entries
+    of `fault_errors`, in ``errors``), never ``internal_error``."""
+    try:
+        _module, _text, faults = load_drawable_module(file_path)
+    except (cst.ParserSyntaxError, RewriteError, OSError):
+        faults = ()
+    errors = fault_errors(faults, file_path) if faults else []
+    if not errors:
+        # The fault is the parser's alone (no repaired copy), or in another
+        # file the op reads: said as libcst says it.
+        errors = [
+            {
+                "severity": "error",
+                "code": "syntax_error",
+                "message": str(exc).splitlines()[0] if str(exc) else "syntax error",
+                "location": {"file": file_path, "line": exc.raw_line},
+            }
+        ]
+    first = errors[0]
+    where = os.path.basename(str(first["location"].get("file") or file_path))
+    return SidecarResponse(
+        status="error",
+        file=file_path,
+        revision=_current_revision(file_path),
+        message=(
+            f"{where} does not parse (line {first['location'].get('line')}: "
+            f"{first['message']}): {op} edits nothing until the file parses"
+        ),
+        diagnostic={"code": "source_does_not_parse", "errors": errors},
+    )
 
 
 def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarResponse:
@@ -813,8 +851,8 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
         # Partial-graph contract v2: an un-parseable file must NOT collapse the diagram for
         # the export op — return `status: ok` with a partial graph drawn from a repaired
         # copy of the text, carrying a file-level `syntax_error` for each fault. All OTHER
-        # ops keep their original error behavior (fall through to the generic
-        # internal_error envelope): none of them edits a file that does not parse.
+        # ops are refused: none of them edits a file that does not parse
+        # (`_does_not_parse`, code `source_does_not_parse`).
         if op == "exportWorkflowGraph":
             return SidecarResponse(
                 status="ok",
@@ -825,13 +863,7 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                     "graph": _unparsed_graph(file_path, payload.get("args", {}) or {}, exc)
                 },
             )
-        return SidecarResponse(
-            status="error",
-            file=file_path,
-            revision=_current_revision(file_path),
-            message=f"Unhandled error: {exc}",
-            diagnostic={"code": "internal_error"},
-        )
+        return _does_not_parse(file_path, str(op), exc)
     except RewriteError as exc:
         if op == "exportWorkflowGraph" and isinstance(exc, UnreadableSource):
             # A file Python cannot read is drawn as one that does not parse.

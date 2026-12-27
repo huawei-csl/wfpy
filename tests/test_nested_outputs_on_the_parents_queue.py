@@ -826,3 +826,133 @@ def test_the_looks_removal_never_waits_behind_a_copys_disk(
     copier.join(10)
     assert got == [None if held == "open" else False], got
     assert sorted(p.name for p in tmp_path.iterdir()) == [], list(tmp_path.iterdir())
+
+
+def test_the_stop_at_once_s_look_removes_no_file_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The look of a stop at once removed a cut firing's copies itself, a
+    call into the file system with no bound before the stop's deadline was
+    set: a removal that hangs held the whole stop. The look notes them and
+    returns; `remove_cut_copies`, on a thread the stop waits for until its
+    deadline, removes them."""
+    import time
+
+    from wfpy import _stop_runtime as stop_runtime
+
+    stop = stop_runtime.StopRequest()
+    firing = stop_runtime.Firing(("k", "w"), 0, None)
+    firing.copies = stop_runtime.Copies(firing)
+    copied = tmp_path / "f.txt"
+    copied.write_bytes(b"whole")
+    firing.copies.paths.append(str(copied))
+    stop.firings[object()] = firing
+    entered, release = threading.Event(), threading.Event()
+    real_unlink = stop_runtime._unlink
+
+    def hanging_unlink(path: str) -> None:
+        entered.set()
+        release.wait(10)
+        real_unlink(path)
+
+    monkeypatch.setattr(stop_runtime, "_unlink", hanging_unlink)
+    started = time.monotonic()
+    assert stop.cut_at_once() == [firing]
+    assert time.monotonic() - started < 0.5 and not entered.is_set()
+    remover = threading.Thread(target=stop.remove_cut_copies, daemon=True)
+    remover.start()
+    assert entered.wait(10)
+    assert copied.exists()
+    release.set()
+    remover.join(10)
+    assert not copied.exists()
+
+
+def test_a_stop_at_once_returns_once_the_cut_copies_are_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`hard_stop` waits for the thread that removes the cut firings' copies
+    until its deadline: a process that ends after the stop would otherwise
+    leave a copy its look found half made. The removal is slowed, so a stop
+    that did not wait returns with the copy still there."""
+    import time
+
+    from wfpy import _stop_runtime as stop_runtime
+
+    stop = stop_runtime.StopRequest()
+    firing = stop_runtime.Firing(("k", "w"), 0, None)
+    firing.copies = stop_runtime.Copies(firing)
+    copied = tmp_path / "f.txt"
+    copied.write_bytes(b"whole")
+    firing.copies.paths.append(str(copied))
+    stop.firings[object()] = firing
+    real_unlink = stop_runtime._unlink
+
+    def slow_unlink(path: str) -> None:
+        time.sleep(0.5)
+        real_unlink(path)
+
+    monkeypatch.setattr(stop_runtime, "_unlink", slow_unlink)
+    control = stop_runtime.RunControl(stop, tmp_path, None)
+    started = time.monotonic()
+    stop_runtime.hard_stop(control)
+    assert not copied.exists()
+    assert time.monotonic() - started < stop_runtime.STOP_WAITS_S + stop_runtime.END_S
+
+
+@task
+class NamesAGoneFile:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[File](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x: str) -> str:
+        return str(Path(run_out_dir()) / "never-written.txt")
+
+
+@workflow(inputs={"In": str}, outputs={"Out": File})
+def _gives_a_gone_file() -> None:
+    w = NamesAGoneFile()
+    connect("In", w.In)
+    connect(w.Out, "Out")
+
+
+@workflow(inputs={"In": str}, outputs={"Out": File})
+def _holds_a_gone_file() -> None:
+    g = _gives_a_gone_file()
+    connect("In", g.In)
+    connect(g.Out, "Out")
+
+
+def test_a_file_a_token_names_that_is_gone_fails_its_firing_naming_it(tmp_path: Path) -> None:
+    """A nested workflow's `File` output naming a file that is not there (a
+    run continued from its journal whose stopped run's file was removed):
+    the copy into the parent's folder was skipped with a warning and the
+    token named a copy never made, so a later firing failed naming the new
+    run's `work/` path. Its producer's firing fails, naming the file, as
+    wfpy's message to the person."""
+    from wfpy._validation_runtime import FileGone, told_to_the_person
+
+    with pytest.raises(FileGone) as gone:
+        run(_holds_a_gone_file, inputs={"In": "x"}, out_dir=str(tmp_path), run_id="r")
+    said = str(gone.value)
+    assert "never-written.txt" in said and "work" not in said.split("names the file")[0], said
+    assert told_to_the_person(gone.value) == said
+    assert not [p for p in (tmp_path / "r").rglob("*") if p.name.startswith("g__Out")]
+    # A first run says what is known, the file not there, and no journal.
+    assert said.endswith("which does not exist: nothing to copy into the run's folder"), said
+    # A run continued from its journal says so: its firings' files are read
+    # where they wrote them.
+    (tmp_path / "r" / "run.wf-checkpoint.json").unlink()
+    with pytest.raises(FileGone) as again:
+        run(
+            _holds_a_gone_file,
+            out_dir=str(tmp_path),
+            run_id="r2",
+            resume_from=str(tmp_path / "r"),
+        )
+    assert str(again.value).endswith(
+        "(this run continues another from its journal, and reads each file its firings "
+        "gave where they wrote it: was it moved or removed?)"
+    ), str(again.value)

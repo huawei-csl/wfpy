@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from wfpy.rewrite import RewriteEngine, RewriteError, load_module
-from wfpy.sidecar import _handle_request
+from wfpy.sidecar import _MUTATION_OPS, _handle_request
 
 
 def test_sidecar_update_node_parameter_rewrites_source(tmp_path: Path) -> None:
@@ -831,3 +831,29 @@ def test_a_name_bound_twice_is_refused_only_where_the_connection_is_written(
     written = connect("else")
     assert written.status == "ok", written.message
     assert src.read_text(encoding="utf-8").count("connect(b.Out, z.In)") == 2
+
+
+_DOES_NOT_PARSE = "from wfpy import workflow\n\n\n@workflow\ndef flow():\n    a = A(\n"
+
+
+@pytest.mark.parametrize("op", sorted(_MUTATION_OPS))
+def test_an_op_that_edits_a_file_that_does_not_parse_is_refused_in_words(
+    tmp_path: Path, op: str
+) -> None:
+    """Every edit of a file that does not parse (drawn as a partial graph,
+    "Add to Diagram" on it) answered ``internal_error`` with libcst's text:
+    it is refused with ``source_does_not_parse``, each fault at its line as
+    the drawing says it, and the file is left as it was."""
+    src = tmp_path / "wf.py"
+    src.write_text(_DOES_NOT_PARSE, encoding="utf-8")
+    args = {"workflow": "flow", "type": "A", "name": "critic"}
+    resp = _handle_request({"file": str(src), "op": f"wfpy.{op}", "args": args})
+    drawn = _handle_request({"file": str(src), "op": "wfpy.exportGraph", "args": {}})
+    assert resp.status == "error"
+    assert (resp.diagnostic or {})["code"] == "source_does_not_parse", resp
+    assert (resp.diagnostic or {})["errors"] == (drawn.diagnostic or {})["graph"]["errors"]
+    assert resp.message == (
+        f"wf.py does not parse (line 6: '(' was never closed): {op} edits nothing "
+        "until the file parses"
+    )
+    assert src.read_text(encoding="utf-8") == _DOES_NOT_PARSE

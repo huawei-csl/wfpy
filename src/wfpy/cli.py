@@ -704,7 +704,33 @@ def _stopped_line(exc: RunStopped, args: argparse.Namespace) -> str:
             f"{stopped}; it was resumed from a checkpoint and kept no journal; "
             f"resume from that checkpoint again: {shlex.join(command)}"
         )
-    return f"{stopped}: {run_dir}"
+    # Not continued (`resumeBy` `none`): why, and a run again at a step
+    # where its journal holds its inputs (the record's `resumableAtStep`).
+    why = _not_continued_why(run_dir)
+    if _journal_runtime.has_inputs(run_dir):
+        step = _journal_runtime.resumable_step(run_dir)
+        command.append(_option_word("--resume-from", run_dir.resolve()))
+        command.append(_option_word("--at-step", step))
+        return (
+            f"{stopped}, and it cannot be continued ({why}); run it again from step "
+            f"{step}, every firing after it run again: {shlex.join(command)}"
+        )
+    return f"{stopped}, and it cannot be continued ({why}): {run_dir}"
+
+
+def _not_continued_why(run_dir: Path) -> str:
+    """Why a run's record says ``resumeBy`` ``none``: its checkpoint's
+    reasons, or that it kept no journal to continue it from."""
+    import json as _json
+
+    try:
+        checkpoint = _json.loads((run_dir / "run.wf-checkpoint.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return "it kept no journal that a continuation reads"
+    reasons = checkpoint.get("notResumable") if isinstance(checkpoint, dict) else None
+    if isinstance(reasons, list) and reasons:
+        return "its checkpoint holds state that cannot be saved: " + "; ".join(map(str, reasons))
+    return "its checkpoint cannot be resumed"
 
 
 def _run_from_cli(

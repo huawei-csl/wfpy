@@ -481,8 +481,28 @@ def test_state_that_cannot_be_saved_makes_the_run_not_resumable(tmp_path: Path) 
     (reason,) = checkpoint["notResumable"]
     # A class defined inside a function can be found by neither its name nor pickle.
     assert reason.startswith("e._handle: a ") and "Opaque cannot be saved" in reason
-    with pytest.raises(ValueError, match="cannot be resumed: e._handle"):
+    with pytest.raises(ValueError, match="cannot be resumed: e._handle") as refused:
         run(wf, out_dir=str(out), resume_from=str(out / "first"))
+    # What the person can do instead, in the refusal and in the stop's line.
+    assert "cannot be continued" in str(refused.value) and "--at-step" in str(refused.value)
+    record = json.loads((out / "first" / "run.wf-run.json").read_text())
+    assert record["error"]["resumeBy"] == "none"
+    step = record["error"]["resumableAtStep"]
+    from types import SimpleNamespace
+
+    from wfpy.cli import _stopped_line
+
+    stopped = SimpleNamespace(
+        run_dir=out / "first", finished=False, at_once=False, resume_by="none",
+        resumed_from_checkpoint=None,
+    )  # fmt: skip
+    line = _stopped_line(stopped, SimpleNamespace(file=str(tmp_path / "flow.py"), workflow="wf"))
+    said = "it cannot be continued (its checkpoint holds state that cannot be saved: e._handle"
+    assert said in line, line
+    assert line.endswith(f"--at-step={step}"), line
+    # The run again the line gives is taken (and fails as the run did).
+    with pytest.raises(ValueError, match="no"):
+        run(wf, out_dir=str(out), resume_from=str(out / "first"), at_step=step)
 
 
 @pytest.mark.parametrize(

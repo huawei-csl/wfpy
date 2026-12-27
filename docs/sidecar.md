@@ -321,8 +321,13 @@ block the new `connect()` goes in is read for it.
 A file with a syntax fault is drawn too, from a repaired copy of its text:
 each statement Python refuses is replaced, the rest is the file's own, and
 every line keeps its number. The copy is for this op only. Nothing is run, the
-file is not written, and every other op still answers a file that does not
-parse with an error.
+file is not written, and every other op refuses a file that does not parse:
+`status: "error"`, `diagnostic.code` `source_does_not_parse`, nothing
+written, and `diagnostic.errors` the same `syntax_error` entries the drawing
+gives (each fault, its message, line and column), the message
+`<file> does not parse (line N: <message>): <op> edits nothing until the
+file parses`. Before, an edit answered `internal_error` with the parser's
+text.
 
 - The graph has `"partial": true` and an `errors` entry of code `syntax_error`
   for each fault, with the message, the line and the column Python gives for
@@ -420,6 +425,31 @@ Response shape includes:
   }
 }
 ```
+
+A type the file does not bind is imported: from `importFrom` (a dotted
+module) when given, else from where the project defines it. A name that two
+modules of the project define is refused (`type_ambiguous`) unless
+`definedIn` names the file of the one meant:
+
+```json
+{"op": "wfpy.createNode",
+ "args": {"workflow": "flow", "type": "Text", "name": "t",
+          "definedIn": "/abs/path/to/compile/other/text.py"}}
+```
+
+`definedIn` is the path of the file as `typeParameters` answers it in `file`
+and as a port's `location.file` gives another file: absolute (a relative one
+is read from the sidecar's working folder, as the request's `file`). The
+import is written from that file's module, or from the shortest package that
+re-exports that same definition. Refused, with nothing written: a file that
+defines no task or workflow of the name (`type_not_in_file`); a file that
+does not parse (`source_does_not_parse`, with that file's faults in `errors`,
+as for the diagram's own file); a file outside
+the project or not importable from it by a dotted name (`type_not_importable`);
+an `importFrom` given too that is not a module that definition is imported
+from (`import_from_disagrees`; one that is, is written); and a file that
+already binds the name to the definition of another file
+(`type_bound_elsewhere`). Feature `createNodeDefinedIn`.
 
 ### Create a class from a template
 

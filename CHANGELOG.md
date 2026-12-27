@@ -13,6 +13,13 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- The sidecar's `createNode` takes `definedIn: <file>`, the file of the
+  definition meant (absolute, as `typeParameters` gives it), where two
+  modules of the project define the name and the op was refused; refused
+  in words where that file does not define it, does not parse (with its
+  faults, `source_does_not_parse`), cannot be imported from the
+  diagram's file, already binds the name to another file's, or disagrees
+  with `importFrom`. Feature `createNodeDefinedIn`.
 - A model's download says how far it is. Before its first byte it asks the
   hub what it will fetch (huggingface_hub's `dry_run`): the files, their
   size, those in the cache already. `wfpy models pull` and a run then say
@@ -1153,6 +1160,36 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- An edit of a file that does not parse ("Add to Diagram" on a file drawn
+  as a partial graph, and every other op of the sidecar's edits) answered
+  `internal_error` with the parser's text. It is refused with
+  `source_does_not_parse`, each fault at its line as the drawing says it,
+  and nothing is written.
+- The run's event stream sent no `run.finished` to an observer whose
+  thread was still writing earlier events when the run closed the stream
+  (6 of 25 runs of `test_the_stream_carries_them` beside a load on every
+  core): the stream now sends what was published before it closed, and
+  the end of a run waits for its observers 1 s at most (not a stop at
+  once, whose waits have one deadline, nor an interrupt before the run
+  began, handled on the main thread).
+- A stop at once removed a cut firing's copies in its look, a call into the
+  file system before the stop's deadline was set: a disk that hangs held
+  the stop. They are removed on a thread the stop waits for until its
+  deadline.
+- A nested workflow's `File` output that names a file that is not there (a
+  task's path to no file, or a run continued from its journal whose stopped
+  run's file was removed or moved) was skipped with a warning, and a later
+  firing failed naming the new run's `work/` copy that was never made. The
+  producer's firing fails naming the file, as `Error: ...` (`FileGone`); the
+  journal is named only where the run continues another from it.
+- A run that cannot be continued (`resumeBy` `none`) was printed as
+  "stopped, without a checkpoint a resume takes: <folder>", and
+  `--resume-from` refused it naming only the checkpoint's reasons. Both say
+  it cannot be continued and why, and the line gives the run again at its
+  last step (`--at-step`) where its journal holds its inputs.
+- The ledger's line (`run-log.jsonl`) says each input's count of tokens in
+  `inputTokens`, where it said the values in `inputs` (the record's): a
+  stop at once appends it within its bound whatever the inputs' size.
 - A run stopped at once while a nested workflow's `File` output was copied
   into its parent's folder left the copy's hidden `.part` in `work/`: the
   look that cuts the firing now removes its copies, and from then on none

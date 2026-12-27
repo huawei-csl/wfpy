@@ -470,6 +470,12 @@ def refusal(exc: BaseException) -> str | None:
 _WFPYS_OWN_HOST_CODES = frozenset({"bad-request"})
 
 
+class FileGone(FileNotFoundError):
+    """A file a token names is not there when wfpy copies it (a run
+    continued from its journal whose stopped run's file was removed or
+    moved): wfpy's message to the person about their files."""
+
+
 def told_to_the_person(exc: BaseException) -> str | None:
     """What ``wfpy run`` prints of an error that is wfpy's message to the
     person, about their files, settings, inputs or models, as ``Error:
@@ -488,7 +494,8 @@ def told_to_the_person(exc: BaseException) -> str | None:
       is wfpy's own client's fault; a host that died, could not start,
       passed a bound or was interrupted; an ``http-media`` request's
       ``Failure``: the firing's line said it whole, and the traceback shows
-      only wfpy's wait for the answer.
+      only wfpy's wait for the answer;
+    - a file a token names, gone when wfpy copies it (`FileGone`).
     """
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host_client import (
@@ -512,6 +519,7 @@ def told_to_the_person(exc: BaseException) -> str | None:
         ModelHostStartError,
         ModelHostInterrupted,
         Failure,
+        FileGone,
     )
     return str(exc) if isinstance(exc, told) else None
 
