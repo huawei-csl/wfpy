@@ -606,6 +606,7 @@ def drift() -> int:
             differences.append(f"{module_name} no longer says {text!r}")
     checked += 2
     differences += _download_progress_holds()
+    differences += _hub_cache_rule_holds()
     # torch's words for a module of meta tensors moved to a device, which
     # the stand-ins' ``building`` raises for a build inside another's.
     stub_spec = importlib.util.spec_from_file_location("wfpy_stub_helper", STUBS / "_wfpy_stub.py")
@@ -657,6 +658,39 @@ def drift() -> int:
     if not differences:
         print("  no difference")
     return len(differences)
+
+
+def _hub_cache_rule_holds() -> list[str]:
+    """``_model_host.hub_cache_of``, the hub's rule for its cache read
+    without importing it (the host's look at a note, and wfpy's before it
+    starts a host), against ``huggingface_hub.constants.HF_HUB_CACHE`` in a
+    process of each environment."""
+    host = _host_module()
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "HUGGINGFACE_"))}
+    base.pop("XDG_CACHE_HOME", None)
+    cases = [
+        {},
+        {"XDG_CACHE_HOME": "/x"},
+        {"HF_HOME": "~/hf"},
+        {"HF_HOME": "$WFPY_D/hf", "WFPY_D": "/d"},
+        {"HF_HOME": "${WFPY_UNSET}/hf"},
+        {"HUGGINGFACE_HUB_CACHE": "/old"},
+        {"HUGGINGFACE_HUB_CACHE": "/old", "HF_HUB_CACHE": "/c"},
+        {"HF_HUB_CACHE": "~/c", "HF_HOME": "/h"},
+        {"XDG_CACHE_HOME": ""},
+    ]
+    differences: list[str] = []
+    for case in cases:
+        env = {**base, **case}
+        hub = subprocess.run(
+            [sys.executable, "-I", "-c",
+             "from huggingface_hub import constants; print(constants.HF_HUB_CACHE)"],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout.strip()  # fmt: skip
+        ours = host.hub_cache_of(env)
+        if ours != hub:
+            differences.append(f"hub_cache_of({case}) is {ours!r}, the hub's {hub!r}")
+    return differences
 
 
 def _download_progress_holds() -> list[str]:

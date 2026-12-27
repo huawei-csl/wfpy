@@ -50,6 +50,7 @@ import wfpy._agent_staging_runtime as _staging_runtime
 import wfpy._checkpoint_runtime as _checkpoint_runtime
 import wfpy._journal_runtime as _journal_runtime
 import wfpy._model_host_client as _model_host_client
+import wfpy._models_needed as _models_needed
 import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
 from wfpy._stdio_runtime import say
@@ -3799,6 +3800,7 @@ def _continue_from_journal(
     return inputs, started_from
 
 
+@_models_needed.gives_back_the_check
 def run(
     target: Any,
     inputs: dict[str, Any] | None = None,
@@ -3854,6 +3856,7 @@ def run(
     elicit_default: str | None = None,
     elicit_require: bool = False,
     allow_model_download: bool = False,
+    allow_missing_models: bool = False,
 ) -> dict[str, Any]:
     """Run a @workflow-decorated function or class.
 
@@ -3926,6 +3929,12 @@ def run(
             that is not in its host's cache (``wfpy run
             --allow-model-download``). Without it, or ``download = true`` in
             the model's table, such a firing fails and says how to allow it.
+        allow_missing_models: Start the run even where a generation agent's
+            model or LoRA is not in its host's cache and the run may not
+            download it (``wfpy run --allow-missing-models``). Without it
+            such a run is refused before it starts (``ModelsMissing``, wfpy's
+            message to the person), with the command that fetches each; with
+            it, a firing that needs one fails as before.
 
     Returns:
         A dict of output port name → list of output values.
@@ -3987,6 +3996,21 @@ def run(
     # (no run folder, no record, no line in run-log.jsonl): not at its firing,
     # after other agents. `connectors.Refusal` is a `SettingRefused`.
     LocalModels.of_plan(plan, {"source_path": plan.source_path}).refuse_unknown()
+    # A model or a LoRA the run may not download and that is not in its
+    # host's cache refuses it here too (`_models_needed`). A host the check
+    # started is the run's, warm for its first firing, and so is the count
+    # of runs it took (`check_hold`, which `_execute` takes over); the
+    # wrapper of run() (`_models_needed.gives_back_the_check`) gives it back
+    # however run() ends before its body took it: a refusal, an error or an
+    # interrupt anywhere in the setup, a thread that could not start.
+    check_hold = _models_needed.HOLD.get() or _models_needed.Hold()
+    _models_needed.check_before_run(
+        plan,
+        plan.source_path,
+        allow_model_download=allow_model_download,
+        allow_missing_models=allow_missing_models,
+        hold=check_hold,
+    )
 
     # Resolve output directories
     base_out_dir = Path(out_dir) if out_dir else Path("./wf-out")
@@ -4559,8 +4583,10 @@ def run(
         """Execute the plan and finalize the run: on a thread of its own when
         `run()` is called on the main thread (`_stop_runtime`)."""
         # A model host lives while a run in this process does: the last run
-        # to finish ends them (`_model_host_client`).
-        _model_host_client.REGISTRY.run_started()
+        # to finish ends them (`_model_host_client`). The count the check
+        # took before the run is this one.
+        if not check_hold.taken_over():
+            _model_host_client.REGISTRY.run_started()
         try:
             outputs = execute_plan(
                 plan,

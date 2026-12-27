@@ -1,0 +1,734 @@
+"""What a workflow needs that is not on this machine, asked before a run
+(``wfpy models needed``, and ``run()`` before it starts), offline on the
+stand-in hub of ``test_generation_diffusers`` (docs/model-downloads.md,
+"What a workflow needs").
+
+A model an agent names is a dependency of the workflow, as an import is:
+one that is not in its host's cache and that the run may not download
+refuses the run before its folder is made, in words that say the command
+that fetches it, rather than failing its first firing minutes in.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import test_generation_diffusers as diffusers_tests
+from test_generation_diffusers import (
+    _child_env,
+    _children_within,
+    _cli,
+    _flow,
+    _gone_within,
+    _illustrator,
+    _lora,
+    _project,
+    _publish,
+    _publish_lora,
+    _run,
+)
+from wfpy import _models_needed, connect, workflow
+from wfpy._model_host_client import REGISTRY, ModelHostError
+from wfpy._models_needed import ModelsMissing
+from wfpy._validation_runtime import told_to_the_person
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environment's bin/python")
+
+# The stand-ins' interpreters and the checks that no host is left, as the
+# diffusers tests have them.
+stub_python = diffusers_tests.stub_python
+bare_python = diffusers_tests.bare_python
+_no_model_host_left = diffusers_tests._no_model_host_left
+_no_host_interpreter_from_the_tester = diffusers_tests._no_host_interpreter_from_the_tester
+_user_connectors_file = diffusers_tests._user_connectors_file
+
+TABLES = (
+    '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    '[models.absent]\nmodel = "org/absent"\nvariant = "fp16"\n'
+    '[loras.style]\nmodel = "org/style"\nweight_name = "pytorch_lora_weights.safetensors"\n'
+)
+
+#: A workflow file of the project: ``paint`` on vega with a LoRA, and a
+#: nested workflow whose ``paint`` names a model not in the cache; a fake
+#: model fetches nothing, and a model on a host no table declares is read
+#: by no check (``unread``).
+FLOW = textwrap.dedent(
+    """
+    from wfpy import File, Port, action, agent, connect, guard, task, workflow
+
+
+    @task
+    class Subject:
+        _i: int = 0
+
+        class Ports:
+            Out = Port[str](direction="out")
+
+        @action(consumes={}, produces={"Out": 1})
+        @guard(lambda self: self._i < 1)
+        def emit(self) -> str:
+            self._i += 1
+            return "a lighthouse"
+
+
+    def painter(model, **kwargs):
+        @agent(prompt="{in.Subject}", transport="local", model=model, **kwargs)
+        class Paint:
+            class Ports:
+                Subject = Port[str](direction="in")
+                Image = Port[File](direction="out", ext=".png")
+
+        return Paint
+
+
+    Vega = painter("vega", options={"loras": {"style": 1}})
+    Absent = painter("absent")
+    Fake = painter("fake")
+    Elsewhere = painter("elsewhere")
+
+
+    @workflow(inputs={"Subject": str}, outputs={"Image": File})
+    def inner():
+        paint = Absent()
+        connect("Subject", paint.Subject)
+        connect(paint.Image, "Image")
+
+
+    @workflow(outputs={"A": File, "B": File, "C": File})
+    def flow():
+        s = Subject()
+        paint, nested, fake = Vega(), inner(), Fake()
+        for node in (paint, nested, fake):
+            connect(s.Out, node.Subject)
+        connect(paint.Image, "A")
+        connect(nested.Image, "B")
+        connect(fake.Image, "C")
+    """
+)
+
+#: ``FLOW`` with an agent on a model of a host no table declares.
+FLOW_ELSEWHERE = (
+    FLOW.replace('"C": File}', '"C": File, "D": File}')
+    .replace(
+        "fake = Vega(), inner(), Fake()",
+        "fake, elsewhere = Vega(), inner(), Fake(), Elsewhere()",
+    )
+    .replace("(paint, nested, fake)", "(paint, nested, fake, elsewhere)")
+    .replace(
+        'connect(fake.Image, "C")\n',
+        'connect(fake.Image, "C")\n    connect(elsewhere.Image, "D")\n',
+    )
+)  # fmt: skip
+
+ELSEWHERE = '[models.elsewhere]\nmodel = "org/vega"\nhost = "nowhere"\n'
+
+
+def _needed(monkeypatch: pytest.MonkeyPatch, capsys: Any, *argv: str) -> tuple[int, Any, str]:
+    status = _cli(monkeypatch, "models", "needed", *argv)
+    said = capsys.readouterr()
+    out = said.out
+    return status, (json.loads(out) if "--json" in argv and out.strip() else out), said.err
+
+
+def _flow_file(tmp_path: Path, python: str, tables: str = TABLES, **kw: Any) -> str:
+    source = _project(tmp_path, python, tables, **kw)
+    Path(source).write_text(FLOW_ELSEWHERE if ELSEWHERE in tables else FLOW)
+    return source
+
+
+def test_models_needed_says_each_model_and_lora_and_what_fetches_it(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _publish(tmp_path, "org/vega")
+    _publish_lora(tmp_path, "org/style")
+    source = _flow_file(tmp_path, stub_python, TABLES + ELSEWHERE)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    capsys.readouterr()
+    status, said, err = _needed(monkeypatch, capsys, source, "--json")
+    assert status == 1, err
+    assert said["workflow"] == "flow" and said["file"] == source
+    assert said["startsRun"] is False
+    assert said["missing"] == ["absent", "style"]
+    rows = {row["name"]: row for row in said["needed"]}
+    assert set(rows) == {"vega", "absent", "style"}  # the fake model fetches nothing
+    workspace = ["--workspace", str(Path(source).parent)]
+    vega = rows["vega"]
+    assert {k: vega[k] for k in ("kind", "model", "variant", "host", "state", "ready")} == {
+        "kind": "model",
+        "model": "org/vega",
+        "variant": "fp16",
+        "host": "default",
+        "state": "ready",
+        "ready": True,
+    }
+    assert vega["agents"] == ["paint"]
+    assert vega["mayDownload"] == {"allowed": False, "by": None, "file": None}
+    assert vega["pull"] == ["wfpy", "models", "pull", "vega", *workspace]
+    absent = rows["absent"]
+    assert (absent["state"], absent["ready"], absent["cached"]) == ("not-cached", False, False)
+    assert absent["agents"] == ["nested/paint"]
+    assert absent["bytesTotal"] is None and absent["filesTotal"] is None
+    style = rows["style"]
+    assert (style["kind"], style["state"], style["weightName"]) == (
+        "lora",
+        "not-cached",
+        "pytorch_lora_weights.safetensors",
+    )
+    assert style["pull"] == ["wfpy", "models", "pull", "--lora", "style", *workspace]
+    # The model on a host no table declares: read by no check, refusing nothing.
+    (unread,) = said["unread"]
+    assert unread["agent"] == "elsewhere" and unread["refusesRun"] is False
+    assert "host 'nowhere', which no [hosts.*] table declares" in unread["reason"]
+    # The same for a person.
+    status, text, _ = _needed(monkeypatch, capsys, source)
+    assert status == 1
+    assert "model absent (org/absent), host default, for nested/paint: not in the cache" in text
+    assert "    fetch it: wfpy models pull absent --workspace " in text
+    assert text.rstrip().endswith("a run is refused before it starts: see above")
+
+
+def test_a_grant_or_the_runs_leave_is_no_refusal(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _flow_file(tmp_path, stub_python, TABLES, download=True)
+    user = Path(tmp_path, "config", "wfpy", "connectors.toml")
+    user.write_text(user.read_text() + "[loras.style]\ndownload = true\n")
+    status, said, err = _needed(monkeypatch, capsys, source, "--json")
+    assert status == 0, err
+    assert said["startsRun"] is True and said["missing"] == []
+    for row in said["needed"]:
+        assert row["mayDownload"] == {
+            "allowed": True,
+            "by": "grant",
+            "file": str(user),
+        }, row
+
+
+def test_models_needed_sizes_asks_the_hub_what_it_would_fetch_and_fetches_nothing(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _publish(tmp_path, "org/absent")
+    _publish_lora(tmp_path, "org/style")
+    source = _flow_file(tmp_path, stub_python, TABLES)
+    status, said, _ = _needed(monkeypatch, capsys, source, "--json")
+    rows = {row["name"]: row for row in said["needed"]}
+    assert rows["absent"]["filesTotal"] is None
+    status, said, err = _needed(monkeypatch, capsys, source, "--json", "--sizes")
+    assert status == 1, err
+    rows = {row["name"]: row for row in said["needed"]}
+    absent = rows["absent"]
+    assert absent["state"] == "not-cached"
+    assert isinstance(absent["filesTotal"], int) and absent["filesTotal"] > 0
+    assert isinstance(absent["bytesTotal"], int) and absent["bytesTotal"] > 0
+    assert rows["style"]["filesTotal"] == 1 and rows["style"]["bytesTotal"] > 0
+    # A dry look fetched nothing and wrote no note of a download.
+    cache = tmp_path / "hf" / "hub"
+    for repo in ("models--org--absent", "models--org--style"):
+        assert not list((cache / repo).glob("blobs/*")), repo
+        assert not list((cache / repo).glob("wfpy-pull.*.json")), repo
+    status, said, _ = _needed(monkeypatch, capsys, source, "--json")
+    assert {r["name"]: r["state"] for r in said["needed"]}["absent"] == "not-cached"
+    assert not any("unfinished" in r for r in said["needed"])
+
+
+def test_models_needed_of_a_file_that_gives_no_plan_says_why_on_stderr_only(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _project(tmp_path, stub_python, TABLES)
+    Path(source).write_text("import no_such_module_here\n")
+    status, said, err = _needed(monkeypatch, capsys, source, "--json")
+    assert status == 2 and said == ""
+    assert err.startswith("Error: ") and "no_such_module_here" in err
+    Path(source).write_text(FLOW)
+    status, said, err = _needed(monkeypatch, capsys, source, "--json", "--workflow", "nope")
+    assert status == 2 and said == ""
+    assert err.startswith("Error: workflow 'nope' not found.")
+
+
+# ── A run asks the same before it starts ──────────────────────────────
+
+
+def _hosts_seen() -> list[Any]:
+    seen: list[Any] = []
+    REGISTRY.on_start.append(seen.append)
+    return seen
+
+
+def test_a_run_that_needs_a_model_not_here_is_refused_before_it_starts(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish(tmp_path, "org/absent", unet_mb=4.0)
+    source = _project(tmp_path, stub_python, TABLES)
+    seen = _hosts_seen()
+    try:
+        with pytest.raises(ModelsMissing) as refused:
+            _run(_flow(_illustrator("absent")), tmp_path, source)
+    finally:
+        REGISTRY.on_start.remove(seen.append)
+    said = str(refused.value)
+    assert said.startswith(
+        "this run needs models that are not on this machine, and it may not download them:\n"
+        "  model 'absent' (org/absent), for agent i: not in the Hugging Face cache of host "
+        "'default'\n"
+        "Fetch them first:               wfpy models pull absent"
+    ), said
+    assert "Or let this run download them:  wfpy run " in said
+    assert said.rstrip().endswith(
+        "--allow-missing-models (a firing that needs one fails as before)"
+    )
+    assert told_to_the_person(refused.value) == said
+    # Nothing was made, and the host the check started has ended.
+    assert not (tmp_path / "out").exists()
+    assert len(seen) == 1 and _gone_within([seen[0].pid], 20)
+    assert REGISTRY.hosts() == []
+
+
+def _ready_notes(tmp_path: Path, model: str = "org/vega") -> list[Path]:
+    folder = tmp_path / "hf" / "hub" / ("models--" + model.replace("/", "--"))
+    return sorted(folder.glob("wfpy-ready.*.json"))
+
+
+def test_a_run_whose_models_are_noted_ready_starts_no_host_for_its_check(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pull's end notes the library's verdict; the check holds it to the
+    disk with no host, and the run's host starts at its first firing."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    assert len(_ready_notes(tmp_path)) == 1
+    needed = _models_needed.of_plan(_plan_of(_flow(_illustrator("vega"))), source)
+    seen = _hosts_seen()
+    try:
+        assert _models_needed.look_here(needed, only_held_back=False) == []
+        assert seen == []
+        # Vega with no LoRA, in both places.
+        Path(source).write_text(
+            FLOW.replace("Absent()", "Vega()").replace(
+                'painter("vega", options={"loras": {"style": 1}})', 'painter("vega")'
+            )
+        )
+        status, said, _err = _needed(monkeypatch, capsys, source, "--json")
+        assert seen == [], seen
+        assert status == 0 and {e["state"] for e in said["needed"]} == {"ready"}, said
+        outputs = _run(_flow(_illustrator("vega")), tmp_path, source)
+    finally:
+        REGISTRY.on_start.remove(seen.append)
+    assert outputs["Image"] and len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "no-note", "file-gone", "file-size", "ref-moved", "note-garbled"]
+)
+def test_a_note_that_does_not_hold_is_the_librarys_look_again(
+    tmp_path: Path, stub_python: str, change: str
+) -> None:
+    """Held to the disk: where it does not hold, the library looks, in the
+    model's process, and its look writes the note again or removes it."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    (note,) = _ready_notes(tmp_path)
+    written = json.loads(note.read_text())
+    snapshot = note.parent / "snapshots" / written["commit"]
+    weights = next(f["path"] for f in written["files"] if f["path"].endswith(".safetensors"))
+    if change == "no-note":
+        note.unlink()
+    elif change == "file-gone":
+        (snapshot / weights).unlink()
+    elif change == "file-size":
+        target = (snapshot / weights).resolve()
+        target.write_bytes(target.read_bytes() + b"\0")
+    elif change == "ref-moved":
+        (note.parent / "refs" / "main").write_text("0" * 40)
+    elif change == "note-garbled":
+        note.write_text("{")
+    (tmp_path / "stub.jsonl").unlink()
+    needed = _models_needed.of_plan(_plan_of(_flow(_illustrator("vega"))), source)
+    REGISTRY.run_started()
+    try:
+        _models_needed.check(needed, only_held_back=False)
+    finally:
+        REGISTRY.run_finished()
+    (entry,) = needed.entries
+    looked = [e for e in _log_of(tmp_path) if e["event"] == "download"]
+    if change == "none":
+        assert entry.row["state"] == "ready" and looked == []
+        return
+    assert len(looked) == 1, looked
+    if change in ("no-note", "note-garbled", "file-size"):
+        # The library finds it whole (it reads no size): noted again.
+        assert entry.row["state"] == "ready"
+        (again,) = _ready_notes(tmp_path)
+        assert json.loads(again.read_text())["commit"] == written["commit"]
+    else:
+        assert entry.row["state"] == "not-cached", entry.row
+        assert _ready_notes(tmp_path) == []
+
+
+def test_a_model_with_no_folder_in_the_cache_is_said_by_the_host_alone(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """No folder of it in the cache: the host says so with no worker and no
+    library; the refusal costs a host's start and no import."""
+    source = _project(tmp_path, stub_python, TABLES)
+    seen = _hosts_seen()
+    try:
+        with pytest.raises(ModelsMissing):
+            _run(_flow(_illustrator("absent")), tmp_path, source)
+    finally:
+        REGISTRY.on_start.remove(seen.append)
+    assert len(seen) == 1
+    assert _log_of(tmp_path) == []  # no worker imported a library
+    assert _gone_within([seen[0].pid], 20)
+
+
+def test_the_hubs_cache_is_found_by_its_own_rule() -> None:
+    from wfpy._model_host import hub_cache_of
+
+    home = {"HOME": "/h"}
+    assert hub_cache_of(home) == "/h/.cache/huggingface/hub"
+    assert hub_cache_of({**home, "XDG_CACHE_HOME": "/x"}) == "/x/huggingface/hub"
+    assert hub_cache_of({**home, "HF_HOME": "~/hf"}) == "/h/hf/hub"
+    assert hub_cache_of({**home, "HF_HOME": "$D/hf", "D": "/d"}) == "/d/hf/hub"
+    assert hub_cache_of({**home, "HUGGINGFACE_HUB_CACHE": "/old"}) == "/old"
+    assert hub_cache_of({**home, "HUGGINGFACE_HUB_CACHE": "/old", "HF_HUB_CACHE": "/c"}) == "/c"
+    assert hub_cache_of({**home, "HF_HUB_CACHE": "${UNSET}/c"}) == "${UNSET}/c"
+
+
+@pytest.mark.parametrize("point", ["after-the-check", "the-runs-folder", "the-launch"])
+def test_whatever_ends_run_before_its_body_gives_the_checks_host_back(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, point: str
+) -> None:
+    """An interrupt or a refusal between the check and the run's body: the
+    count of runs the check took is given back, and its host ends."""
+    import wfpy.runner as runner_module
+    from wfpy import _stop_runtime
+
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    for note in _ready_notes(tmp_path):
+        note.unlink()  # the check asks the host
+    out_dir = tmp_path / "out"
+    expected: type[BaseException] = KeyboardInterrupt
+    if point == "after-the-check":
+
+        def interrupted(*_a: Any, **_k: Any) -> Any:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(runner_module, "_sanitize_run_id", interrupted)
+    elif point == "the-runs-folder":
+        out_dir.write_text("a file where the run's folder goes")
+        expected = OSError
+    else:
+
+        def no_launch(*_a: Any, **_k: Any) -> Any:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(_stop_runtime, "run_off_the_main_thread", no_launch)
+    seen = _hosts_seen()
+    try:
+        with pytest.raises(expected):
+            runner_module.run(
+                _flow(_illustrator("vega")), out_dir=str(out_dir), run_id="r", source_path=source
+            )
+    finally:
+        REGISTRY.on_start.remove(seen.append)
+    assert len(seen) == 1, "the check started no host"
+    assert REGISTRY._runs == 0
+    assert _gone_within([seen[0].pid], 20)
+    assert REGISTRY.hosts() == []
+
+
+def test_a_run_with_its_models_here_takes_the_checks_host_warm(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Where the library must look (no note), the check's host is the run's:
+    one host started, its model's process started once (for the check), and
+    the run's first load is in it."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    for note in _ready_notes(tmp_path):
+        note.unlink()
+    (tmp_path / "stub.jsonl").unlink()
+    seen = _hosts_seen()
+    try:
+        started = time.monotonic()
+        outputs = _run(_flow(_illustrator("vega")), tmp_path, source)
+        took = time.monotonic() - started
+    finally:
+        REGISTRY.on_start.remove(seen.append)
+    assert outputs["Image"], outputs
+    assert len(seen) == 1, seen
+    # The check's look into the cache (the library's ``download`` with
+    # ``local_files_only``) and the load ran in one process: the model's.
+    log = _log_of(tmp_path)
+    looked = [e["pid"] for e in log if e["event"] == "download"]
+    loaded = [e["pid"] for e in log if e["event"] == "from_pretrained"]
+    assert looked and loaded and set(looked) == set(loaded), log[:6]
+    assert took < 60
+    assert _gone_within([seen[0].pid], 20)
+
+
+def gen_pull(source: str, name: str) -> bool:
+    from wfpy._generation_runtime import pull_model
+
+    return bool(pull_model(name, workspace=source, say=lambda *a, **k: None).get("cached"))
+
+
+def _log_of(tmp_path: Path) -> list[dict[str, Any]]:
+    path = tmp_path / "stub.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_allow_missing_models_starts_the_run_and_the_firing_says_it_as_before(
+    tmp_path: Path, stub_python: str
+) -> None:
+    source = _project(tmp_path, stub_python, TABLES)
+    seen = _hosts_seen()
+    try:
+        with pytest.raises(ModelHostError) as failed:
+            _run(_flow(_illustrator("absent")), tmp_path, source, allow_missing_models=True)
+    finally:
+        REGISTRY.on_start.remove(seen.append)
+    assert failed.value.code == "not-cached"
+    said = str(failed.value)
+    assert "  Fetch it first:                wfpy models pull absent\n" in said
+    assert "  Or let this run download it:   wfpy run " in said
+    # The run started: its folder and record are there.
+    assert (tmp_path / "out" / "r" / "run.wf-run.json").is_file()
+    assert all(_gone_within([h.pid], 20) for h in seen)
+
+
+def test_allow_model_download_asks_no_host_before_the_run(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run may download what is missing: nothing is held back, and the
+    check starts no host (the firing downloads as before)."""
+    source = _project(tmp_path, stub_python, TABLES)
+    asked: list[Any] = []
+    monkeypatch.setattr(_models_needed, "ask_hosts", lambda *a, **k: asked.append(a))
+    _publish(tmp_path, "org/absent")
+    outputs = _run(_flow(_illustrator("absent")), tmp_path, source, allow_model_download=True)
+    assert outputs["Image"] and asked == [], asked
+
+
+def test_a_check_that_could_not_be_made_refuses_nothing(
+    tmp_path: Path, stub_python: str, bare_python: str
+) -> None:
+    """A host without the engine's libraries: the check says it cannot, and
+    the run goes on; its firing says what it says today."""
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.bare]\nmodel = "org/vega"\nhost = "bare"\n',
+        host=f"[hosts.bare]\npython = {json.dumps(bare_python)}\n",
+    )
+    with pytest.raises(ModelHostError) as failed:
+        _run(_flow(_illustrator("bare")), tmp_path, source)
+    assert failed.value.code == "engine-missing", failed.value
+    assert (tmp_path / "out" / "r" / "run.wf-run.json").is_file()
+
+
+def test_a_lora_read_where_it_is_and_not_there_refuses_the_run_with_no_host(
+    tmp_path: Path, stub_python: str
+) -> None:
+    _publish(tmp_path, "org/vega")
+    missing = tmp_path / "loras" / "gone.safetensors"
+    source = _project(
+        tmp_path,
+        stub_python,
+        TABLES + f"[loras.gone]\nmodel = {json.dumps(str(missing))}\n",
+    )
+    assert gen_pull(source, "vega")
+    _lora(missing)
+    needed = _models_needed.of_plan(
+        _plan_of(_flow(_illustrator("vega", options={"loras": {"gone": 1}}))), source
+    )
+    missing.unlink()
+    _models_needed.check(needed, only_held_back=True)
+    gone = {e.row["name"]: e for e in needed.entries}["gone"]
+    assert gone.row["state"] == "not-cached" and gone.row["pull"] is None
+    text = _models_needed.refusal(needed, source)
+    assert "lora 'gone' (" in text and "no such folder or file on this machine" in text
+    assert "Fetch them first" not in text
+
+
+def _plan_of(flow: Any) -> Any:
+    from wfpy.runner import _build_workflow_graph, build_plan
+
+    wf_def = flow._wfpy_workflow
+    return build_plan(_build_workflow_graph(wf_def), wf_def)
+
+
+def test_a_refused_run_leaves_another_runs_host_running(tmp_path: Path, stub_python: str) -> None:
+    """Two runs at once: one refused while the other generates; the other's
+    host, which the check shared, is not ended by the refusal."""
+    _publish(tmp_path, "org/vega")
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    source = _project(
+        tmp_path, stub_python, TABLES, WFPY_STUB_GATE=str(gate), WFPY_STUB_GATED="step"
+    )
+    assert gen_pull(source, "vega")
+    results: dict[str, Any] = {}
+
+    def first() -> None:
+        try:
+            results["first"] = run_at(_flow(_illustrator("vega")), tmp_path / "a", source)
+        except BaseException as exc:  # noqa: BLE001
+            results["first"] = exc
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 60
+        while not (gate / "step.reached").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (gate / "step.reached").exists(), results
+        (host,) = REGISTRY.hosts()
+        with pytest.raises(ModelsMissing):
+            run_at(_flow(_illustrator("absent")), tmp_path / "b", source)
+        assert host.alive()
+        assert not (tmp_path / "b").exists()
+    finally:
+        (gate / "step.open").write_text("")
+        thread.join(120)
+    assert isinstance(results["first"], dict), results
+    assert _gone_within([host.pid], 20)
+
+
+def run_at(flow: Any, out: Path, source: str, **kwargs: Any) -> Any:
+    from wfpy import run
+
+    return run(flow, out_dir=str(out), run_id="r", source_path=source, **kwargs)
+
+
+def test_a_library_callers_run_on_a_thread_is_refused_alike(
+    tmp_path: Path, stub_python: str
+) -> None:
+    source = _project(tmp_path, stub_python, TABLES)
+    caught: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            _run(_flow(_illustrator("absent")), tmp_path, source)
+        except BaseException as exc:  # noqa: BLE001
+            caught.append(exc)
+
+    thread = threading.Thread(target=call)
+    thread.start()
+    thread.join(120)
+    assert len(caught) == 1 and isinstance(caught[0], ModelsMissing), caught
+    assert not (tmp_path / "out").exists()
+
+
+def test_wfpy_run_says_the_refusal_as_an_error_and_exit_1(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _flow_file(tmp_path, stub_python, TABLES)
+    monkeypatch.chdir(Path(source).parent)
+    status = _cli(monkeypatch, "run", source, "--out-dir", str(tmp_path / "out"))
+    err = capsys.readouterr().err
+    assert status == 1
+    assert err.startswith(
+        "Error: this run needs models that are not on this machine, and it may not download them:\n"
+    ), err
+    assert "  model 'vega' (org/vega), for agent paint: not in the Hugging Face cache" in err
+    assert "  model 'absent' (org/absent), for agent nested/paint: " in err
+    assert "  lora 'style' (org/style), for agent paint: " in err
+    # The current folder reads the workflow's tables: the pulls as typed.
+    assert "Fetch them first:               wfpy models pull vega; wfpy models pull absent; " \
+        "wfpy models pull --lora style\n" in err  # fmt: skip
+    assert "Traceback" not in err
+    assert not (tmp_path / "out").exists()
+
+
+# ── A Ctrl-C during the check ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize("command", ["needed", "run"])
+def test_ctrl_c_during_the_check_ends_as_a_stop_before_anything_started(
+    tmp_path: Path, stub_python: str, command: str
+) -> None:
+    slow = tmp_path / "slow-python"
+    slow.write_text(f'#!/bin/sh\nsleep 5\nexec {stub_python} "$@"\n')
+    slow.chmod(0o755)
+    source = _flow_file(tmp_path, str(slow), TABLES)
+    cli = (
+        "import signal; signal.signal(signal.SIGINT, signal.default_int_handler); "
+        "from wfpy.cli import main; main()"
+    )
+    argv = (
+        ["models", "needed", source]
+        if command == "needed"
+        else ["run", source, "--out-dir", str(tmp_path / "out")]
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", cli, *argv],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    try:
+        host = _children_within(proc.pid, 30)
+        assert host, "the host did not start"
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert proc.returncode == -signal.SIGINT, (out[-3000:], err[-3000:])
+    if command == "needed":
+        assert err.strip() == "interrupted: the check was stopped"
+    else:
+        assert err.strip().endswith("wfpy: interrupted before the run started; nothing ran"), err
+        assert not (tmp_path / "out").exists()
+    assert _gone_within(host, 20)
+
+
+def test_the_flows_of_this_file_use_connect(tmp_path: Path) -> None:
+    """The module's own workflows build (a guard against a FLOW that no
+    longer parses: every other row would fail on it)."""
+    namespace: dict[str, Any] = {}
+    exec(compile(FLOW_ELSEWHERE, "flow.py", "exec"), namespace)  # noqa: S102
+    assert namespace["flow"]._wfpy_workflow.name == "flow"
+    assert connect and workflow

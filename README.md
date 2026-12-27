@@ -146,6 +146,16 @@ adds the diffusers engine of a generation agent on the `local` transport. The
 files; a `.gif` needs the `local` extra alone. Install both for video:
 `pip install "wfpy[local,video]"`.
 
+A model a `local` generation agent names is a dependency of the workflow, as
+an import is. `wfpy models needed flow.py` says each model and LoRA the
+workflow's agents name, at every depth, whether it is in its host's cache,
+and the command that fetches it (`--json` for a program,
+docs/model-downloads.md). A run asks the same before it starts: one that
+needs a model that is not here, and that it may not download, is refused
+before its folder is made, with the command that fetches it;
+`--allow-model-download` lets the run download it at its firing, and
+`--allow-missing-models` starts the run all the same.
+
 A video agent on the `local` transport makes one whole video for each of its
 output ports: an agent with an `.mp4` port and a `.gif` port runs the model
 twice, each time with all its steps. On a GV100 of 32 GB,

@@ -2201,8 +2201,14 @@ def test_a_run_downloads_only_with_one_of_three_permissions(
         assert reply["files"] > 0 and reply["path"] == str(_snapshot(tmp_path, "org/vega"))
     flow = _flow(_illustrator("vega"))
     if route == "none":
-        with pytest.raises(ModelHostError) as err:
+        # Refused before the run starts (`_models_needed`); started all the
+        # same, its firing says the three ways.
+        from wfpy._models_needed import ModelsMissing
+
+        with pytest.raises(ModelsMissing):
             _run(flow, tmp_path, source)
+        with pytest.raises(ModelHostError) as err:
+            _run(flow, tmp_path, source, allow_missing_models=True)
         message = str(err.value)
         assert err.value.code == "not-cached"
         assert (
@@ -3238,7 +3244,9 @@ def test_a_download_past_load_timeout_is_stopped_and_leaves_no_whole_model(
     # A run that may not download finds no model; one that may, completes it.
     source = _project(tmp_path, stub_python, tables)
     with pytest.raises(ModelHostError) as later:
-        _run(_flow(_illustrator("vega")), tmp_path, source)
+        # Past the check before the run (`_models_needed`), which refuses
+        # it: the firing's own look.
+        _run(_flow(_illustrator("vega")), tmp_path, source, allow_missing_models=True)
     assert later.value.code == "not-cached"
     assert "is incomplete" in str(later.value) or "lacks the weights" in str(later.value)
     source = _project(tmp_path, stub_python, tables, download=True)
@@ -3258,8 +3266,12 @@ def test_a_cache_without_a_file_listing_is_checked_by_its_weights(
     refs.mkdir()
     (refs / "main").write_text(COMMIT)
     source = _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\n')
-    with pytest.raises(ModelHostError) as err:
+    from wfpy._models_needed import ModelsMissing
+
+    with pytest.raises(ModelsMissing):
         _run(_flow(_illustrator("vega")), tmp_path, source)
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator("vega")), tmp_path, source, allow_missing_models=True)
     assert err.value.code == "not-cached"
     assert "the copy in the cache lacks the weights of unet" in str(err.value)
 
@@ -4827,7 +4839,7 @@ def test_not_cached_names_the_three_ways_to_allow_the_download(tmp_path: Path) -
     lines = str(err.value).splitlines()
     assert err.value.code == "not-cached"
     assert lines[0].startswith("i: model 'm' (m) is not in the Hugging Face cache")
-    assert lines[1].split() == ["Download", "it", "once:", "wfpy", "models", "pull", "m"]
+    assert lines[1].split() == ["Fetch", "it", "first:", "wfpy", "models", "pull", "m"]
     assert lines[2].split()[:6] == ["Or", "let", "this", "run", "download", "it:"]
     assert lines[2].endswith(f"{Path(source).name} --allow-model-download")
     # The user's file, the one that can allow it.
@@ -5331,8 +5343,14 @@ def test_a_lora_not_in_the_cache_is_not_downloaded_without_leave(
     source = _project(
         tmp_path, stub_python, _folder_model(tmp_path) + '[loras.style]\nmodel = "org/style"\n'
     )
-    with pytest.raises(ModelHostError) as err:
+    from wfpy._models_needed import ModelsMissing
+
+    with pytest.raises(ModelsMissing) as refused:
         _run(_flow(_illustrator(options={"loras": {"style": 1}})), tmp_path, source)
+    assert "  lora 'style' (org/style), for agent i: " in str(refused.value)
+    with pytest.raises(ModelHostError) as err:
+        flow = _flow(_illustrator(options={"loras": {"style": 1}}))
+        _run(flow, tmp_path, source, allow_missing_models=True)
     assert err.value.code == "not-cached" and err.value.lora == "style"
     message = str(err.value)
     assert "LoRA 'style' (org/style) is not in the Hugging Face cache of host 'default'" in message

@@ -2291,7 +2291,7 @@ def _not_cached(
     message = (
         f"{instance}: model '{table.name}' ({model_id}{at}) is not in the Hugging Face cache of "
         f"host '{host}', and this run may not download it.\n"
-        f"  Download it once:              {pull}\n"
+        f"  Fetch it first:                {pull}\n"
         f"  Or let this run download it:   wfpy run {workflow} --allow-model-download\n"
         f"  Or allow it on this machine:   download = true in [models.{table_name}] of "
         f"{_home_path(connectors.user_file())}\n"
@@ -2318,7 +2318,7 @@ def _lora_not_cached(exc: Exception, instance: str, name: str, host: str, source
     )
     message = (
         f"{instance}: {exc}\n"
-        f"  Download it once:              wfpy models pull --lora {name}{on_host}\n"
+        f"  Fetch it first:                wfpy models pull --lora {name}{on_host}\n"
         f"  Or let this run download it:   wfpy run {workflow} --allow-model-download\n"
         f"  Or allow it on this machine:   {allow}"
     )
