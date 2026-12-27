@@ -150,7 +150,9 @@ as its own nor removes it. A download of a run (one allowed to download)
 leaves the same note as a pull. A LoRA's download (`wfpy models pull NAME`
 of a `[loras.*]` table, or `--lora`, and a run's fetch of a LoRA) goes on
 the same way: its note says `"kind": "lora"` and the `weightName` its pull
-names, and is read only for that LoRA's pull; its row of `wfpy models list
+names, and is read only for that LoRA's pull (a LoRA of another file of the
+same repository, or the model, has notes of its own, which neither its
+`--discard` nor its `bytesKept` reads); its row of `wfpy models list
 --check --json` (under `loras`) has the same `unfinished`, and
 `wfpy models pull NAME --discard` (with `--lora` for a hub id) removes what
 it kept. A note that

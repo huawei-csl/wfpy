@@ -1167,7 +1167,7 @@ that wfpy can tell a host that works from one that does not answer. A `load`
 that loads sends `loading` first, and a `pull` sends `checking`. A download,
 in a load or a pull, sends `downloading` when it starts (with the model, the
 revision and the cache, the only folder in which wfpy's end of the host's
-group removes partial files), then every second with `bytes` and `seconds` so far,
+group removes partial files; for a LoRA its `lora` name and `weightName` too), then every second with `bytes` and `seconds` so far,
 and `downloaded` at its end. Once the hub has said what the download will
 fetch (its `dry_run`, before the first byte), each `downloading` also has
 `filesTotal`, `filesCached`, `filesDone`, `bytesTotal`, `sizesUnknown`,

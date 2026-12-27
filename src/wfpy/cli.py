@@ -1041,6 +1041,7 @@ def _models_pull(args: argparse.Namespace) -> None:
                 cache=event.get("cache"),
                 model=event.get("model"),
                 kind="lora" if event.get("lora") else None,
+                weightName=event.get("weightName"),
             )
 
     def failed(code: str, message: str, status: int) -> NoReturn:
@@ -1150,7 +1151,7 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     if not where.get("cache") or not where.get("model"):
         return None
     cache = str(where["cache"])
-    asked = {"model": where["model"], "kind": where.get("kind")}
+    asked = {key: where.get(key) for key in ("model", "kind", "weightName")}
     notes = _model_host._pull_notes(cache, asked, any_revision=True)
     if not notes:
         return None

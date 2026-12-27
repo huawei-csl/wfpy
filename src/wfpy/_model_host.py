@@ -3949,7 +3949,11 @@ def _run_download(
     blobs = os.path.join(_repo_folder(cache, str(request.get("model"))), "blobs")
     before = _blob_bytes(blobs)
     # A LoRA's events name it: the run says which download it is.
-    of = {"lora": _lora_name(request)} if request.get("kind") == "lora" else {}
+    of = (
+        {"lora": _lora_name(request), "weightName": request.get("weightName")}
+        if request.get("kind") == "lora"
+        else {}
+    )
     job.send(
         "downloading",
         model=request.get("model"),
@@ -5012,7 +5016,8 @@ def _pull_notes(
     """The notes of wfpy's downloads of the model ``request`` names, in its
     folder of the cache, each a file of its download's (path, note), the
     newest last: those of the same revision and variant, or with
-    ``any_revision`` every one of the model. A note that does not read as
+    ``any_revision`` every one of the model; a LoRA's (``kind``) apart from
+    a model's, and each of its own weight file (``weightName``). A note that does not read as
     one (`_note_files`), another program's or a hand edit, is no note."""
     folder = _repo_folder(cache, str(request.get("model")))
     try:
@@ -5032,7 +5037,11 @@ def _pull_notes(
             continue
         if _note_partials(note.get("partials")) is None:
             continue
-        keys = ("model",) if any_revision else ("model", "revision", "variant", "weightName")
+        # A LoRA's note is of its weight file, whatever the revision (a
+        # model's and a snapshot LoRA's have none).
+        keys: tuple[str, ...] = ("model", "weightName")
+        if not any_revision:
+            keys += ("revision", "variant")
         if any((note.get(key) or None) != (request.get(key) or None) for key in keys):
             continue
         # A LoRA's notes and a model's are of two pulls, whatever the names.
