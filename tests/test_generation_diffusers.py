@@ -3295,6 +3295,104 @@ def test_a_download_longer_than_load_timeout_s_that_keeps_receiving_ends_whole(
         assert gave == 0
 
 
+_STILL = """
+from wfpy import File, Port, agent, connect, workflow
+
+
+@agent(prompt="a lighthouse", transport="local", model="vega", timeout_ms=600_000)
+class Still:
+    class Ports:
+        Image = Port[File](direction="out", ext=".png")
+
+
+@workflow(outputs={"Image": File})
+def flow():
+    s = Still()
+    connect(s.Image, "Image")
+"""
+
+
+def _wfpy_run(tmp_path: Path, source: str, run_id: str) -> subprocess.CompletedProcess[str]:
+    """``wfpy run <source> --allow-model-download`` in a process of its own."""
+    Path(source).write_text(_STILL)
+    return subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import signal; signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "from wfpy.cli import main; main()",
+            "run",
+            source,
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--run-id",
+            run_id,
+            "--allow-model-download",
+        ],
+        cwd=str(Path(source).parent),
+        env=_child_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+
+
+@_READS_OPEN_FILES
+@pytest.mark.parametrize("how", ["receives", "stalls"])
+def test_wfpy_run_allowed_to_download_is_bounded_by_the_downloads_progress(
+    tmp_path: Path, stub_python: str, how: str
+) -> None:
+    """``wfpy run --allow-model-download`` as a process: a download longer
+    than ``load_timeout_s`` that keeps receiving ends whole and the run gives
+    its picture; one that stalls ends the run with the message as ``Error:``,
+    wfpy's partial kept, and the next run goes on from it."""
+    _publish(tmp_path, "org/vega")
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    if how == "receives":
+        source = _project(
+            tmp_path, stub_python, tables, host="load_timeout_s = 1.5", WFPY_STUB_DOWNLOAD_S=1.2
+        )
+    else:
+        source = _project(
+            tmp_path,
+            stub_python,
+            tables,
+            host="download_stall_s = 2",
+            WFPY_STUB_GATE=str(gate),
+            WFPY_STUB_GATED="download-piece",
+        )
+    started = time.monotonic()
+    done = _wfpy_run(tmp_path, source, "first")
+    took = time.monotonic() - started
+    assert "Traceback" not in done.stderr, done.stderr[-3000:]
+    if how == "receives":
+        assert done.returncode == 0, done.stderr[-3000:]
+        assert took > 3 * 1.5
+        assert list((tmp_path / "out" / "first").rglob("*.png"))
+        assert not _no_whole_weights(tmp_path, "org/vega")
+        return
+    assert done.returncode == 1, done.stderr[-3000:]
+    connectors_file = Path(source).parent / ".wfpy" / "connectors.toml"
+    (said,) = [line for line in done.stderr.splitlines() if line.startswith("Error: ")]
+    assert (
+        f"the download received nothing for download_stall_s = 2 s of host 'default', set in "
+        f"{connectors_file}; it was stopped." in said
+    ), said
+    assert "pull the model again (wfpy models pull)" in said
+    assert took < 2 + 30
+    kept = _wfpy_partials(tmp_path, "org/vega")
+    assert kept and all(kept.values()), kept
+    assert _incomplete(tmp_path, "org/vega") == []
+    # The next run, its hub let go, goes on from the byte kept.
+    (gate / "download-piece.open").touch()
+    again = _wfpy_run(tmp_path, source, "second")
+    assert again.returncode == 0, again.stderr[-3000:]
+    assert list((tmp_path / "out" / "second").rglob("*.png"))
+    assert any(e["resume_size"] > 0 for e in _events(tmp_path, "hub.http_get"))
+
+
 def test_a_download_then_a_slow_load_is_bounded_from_the_downloads_end(
     tmp_path: Path, stub_python: str
 ) -> None:
