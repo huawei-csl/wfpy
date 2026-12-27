@@ -2032,7 +2032,8 @@ def _past_load_timeout(host: ModelHost, rid: int) -> None:
             f"the download took longer than {limit}, which counts a download and the load "
             "after it; the download was stopped"
             + ("" if ended is not None else ", and the host with it")
-            + ". The files it completed stay in the cache, and a later download fetches the rest"
+            + ". The files it completed stay in the cache, with what it had of the files in flight,"
+            " and a later download goes on from them"
         )
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
     raise ModelHostTimeout(

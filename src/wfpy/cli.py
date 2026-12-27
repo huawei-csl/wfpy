@@ -1002,11 +1002,18 @@ class _PullJson:
         if self.downloaded is not None:
             fields["seconds"] = self.downloaded.get("seconds")
             fields["bytesPerSecond"] = self.downloaded.get("bytesPerSecond")
+            # Every file fetched again from its start, the progress lines'
+            # and any after the last of them.
+            fields["restarted"] = self.downloaded.get("restarted") or []
         self.line("end", outcome="done", **fields)
 
-    def stopped(self) -> None:
-        kept = ("filesDone", "filesTotal", "bytesDone", "bytesTotal")
-        self.line("end", outcome="stopped", **{k: self.last.get(k) for k in kept})
+    def stopped(self, kept: tuple[int, int] | None = None) -> None:
+        names = ("filesDone", "filesTotal", "bytesDone", "bytesTotal")
+        fields = {k: self.last.get(k) for k in names}
+        # What wfpy's partial files hold on disk once the download has
+        # ended (`_kept_on_disk`): the next pull goes on from it.
+        fields["bytesKept"] = kept[0] if kept is not None else None
+        self.line("end", outcome="stopped", **fields)
 
     def failed(self, code: str, message: str) -> None:
         self.line("end", outcome="failed", code=code, message=message)
@@ -1023,6 +1030,12 @@ def _models_pull(args: argparse.Namespace) -> None:
     if lines is not None:
         keep_the_streams()  # a reader gone stops the pull (`_PullJson.line`)
     progress = lines.event if lines is not None else None
+    # The cache and model a download names: what its stop kept is read there.
+    where: dict[str, Any] = {}
+
+    def watch(event: dict[str, Any]) -> None:
+        if event.get("event") == "downloading" and event.get("cache") is not None:
+            where.update(cache=event.get("cache"), model=event.get("model"))
 
     def failed(code: str, message: str, status: int) -> NoReturn:
         end_status_line()
@@ -1055,17 +1068,42 @@ def _models_pull(args: argparse.Namespace) -> None:
         else:
             if lines is not None:
                 lines.host = _model_host_name(args.name, args.workspace)
+            if getattr(args, "discard", False):
+                reply = pull_model(
+                    args.name,
+                    workspace=args.workspace,
+                    revision=args.revision,
+                    download=False,
+                    discard=True,
+                )
+                _discarded_said(args.name, reply, lines)
+                return
             reply = pull_model(
-                args.name, workspace=args.workspace, revision=args.revision, progress=progress
+                args.name,
+                workspace=args.workspace,
+                revision=args.revision,
+                progress=progress,
+                watch=watch,
             )
     except KeyboardInterrupt:
         end_status_line()
+        kept = _kept_on_disk(where)
         if lines is not None:
-            lines.stopped()
+            lines.stopped(kept)
         else:
+            from wfpy._generation_runtime import _size
+
+            files = kept[1] if kept is not None else 0
             print(
                 "interrupted: the download was stopped. The files it completed stay in the "
-                "cache, and a later pull fetches the rest",
+                "cache"
+                + (
+                    f", with {_size(kept[0])} of {files} file{'s' if files != 1 else ''} "
+                    "in flight,"
+                    if kept is not None and kept[0]
+                    else ","
+                )
+                + " and a later pull goes on from them",
                 file=sys.stderr,
             )
         _end_as_python_does(again_at_once=False)
@@ -1082,6 +1120,45 @@ def _models_pull(args: argparse.Namespace) -> None:
     print(
         f"{args.name}: {what}: {reply.get('files')} files, "
         f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
+    )
+
+
+def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
+    """The bytes wfpy's partial files of a stopped download hold, and their
+    count, read from its note in the cache once the download has ended (a
+    stop waits for its end); None where no download began or no note says."""
+    from wfpy import _model_host
+
+    if not where.get("cache") or not where.get("model"):
+        return None
+    cache = str(where["cache"])
+    notes = _model_host._pull_notes(cache, {"model": where["model"]}, any_revision=True)
+    if not notes:
+        return None
+    sizes = [_model_host._size_of(p["path"]) for p in _model_host._notes_partials(cache, notes)]
+    return sum(sizes), sum(1 for n in sizes if n)
+
+
+def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -> None:
+    """``wfpy models pull --discard``: what was removed, or that nothing was."""
+    from wfpy._generation_runtime import _size
+
+    gone = reply.get("discarded") or {}
+    partials, size = int(gone.get("partialsKept") or 0), int(gone.get("bytesKept") or 0)
+    if lines is not None:
+        lines.line("end", outcome="discarded", partialsKept=partials, bytesKept=size)
+        return
+    unchecked = (
+        " (whether a pull of it was in flight is not checked on Windows)"
+        if os.name == "nt"
+        else ""
+    )
+    if not gone:
+        print(f"{name}: no download of wfpy's that did not finish: nothing to remove{unchecked}")
+        return
+    print(
+        f"{name}: removed what the download that did not finish had kept: {_size(size)} of "
+        f"{partials} file{'s' if partials != 1 else ''} in flight, and its note{unchecked}"
     )
 
 
@@ -1182,10 +1259,21 @@ def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
     sizes = f"{_size(unfinished.get('bytesHave'))} of {_size(unfinished.get('bytesTotal'))}"
     if unfinished.get("sizesUnknown"):
         sizes += f", {unfinished['sizesUnknown']} files of a size the hub did not give"
+    if unfinished.get("bytesKept"):
+        partials = int(unfinished.get("partialsKept") or 0)
+        sizes += (
+            f", and {_size(unfinished['bytesKept'])} of {partials} file"
+            f"{'s' if partials != 1 else ''} in flight, kept to go on from"
+        )
     return (
         f"the download begun at {unfinished.get('startedAt')} did not finish: "
         f"{unfinished.get('filesHave')} of {unfinished.get('filesTotal')} files, {sizes}; "
         f"`wfpy models pull {name}` fetches the rest"
+        + (
+            f", and `wfpy models pull {name} --discard` removes what was kept"
+            if unfinished.get("bytesKept")
+            else ""
+        )
     )
 
 
@@ -1825,6 +1913,12 @@ def main() -> None:
     models_pull.add_argument("--revision", default=None, help="The revision (default: the table's)")
     models_pull.add_argument(
         "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    models_pull.add_argument(
+        "--discard",
+        action="store_true",
+        help="Download nothing: remove what a download of the model that did not finish kept "
+        "(its partial files and its note), for a download nobody will go on with",
     )
     models_pull.add_argument(
         "--json-lines",

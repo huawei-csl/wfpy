@@ -2014,9 +2014,15 @@ def download_plan_said(event: dict[str, Any]) -> str:
             f"{_size(total)} for the others"
         )
     cached = int(event.get("filesCached") or 0)
+    kept, partials = int(event.get("bytesKept") or 0), int(event.get("partialsKept") or 0)
     if cached:
         said += f"; {cached} of them, {_size(event.get('bytesCached'))}, in the cache already"
-    left = max(0, total - int(event.get("bytesCached") or 0))
+    if kept:
+        said += (
+            f"; {_size(kept)} of {partials} file{'s' if partials != 1 else ''} in flight kept "
+            "from the last download"
+        )
+    left = max(0, total - int(event.get("bytesCached") or 0) - kept)
     return said + f"; {'at least ' if unknown else ''}{_size(left)} to fetch"
 
 
@@ -2077,6 +2083,7 @@ class _DownloadLines:
         self.began: str | None = None
         self.planned: str | None = None
         self.noted = False
+        self.restarts = 0
         self.last = 0.0
         self.in_place = False
 
@@ -2112,6 +2119,8 @@ class _DownloadLines:
         ):
             self.planned = named
             self.say(f"{self._lead('downloading', named)}{download_plan_said(event)}")
+        elif kind == "downloading" and len(event.get("restarted") or []) > self.restarts:
+            self._say_restarts(event, named)
         elif kind == "downloading":
             said = download_progress_said(event)
             if event.get("filesTotal") is None and not self.noted:
@@ -2124,7 +2133,19 @@ class _DownloadLines:
                 self.say(f"{self._lead('downloading', named)}{said}")
         elif kind == "downloaded":
             end_status_line()
+            # A restart after the last progress event (a fast download has
+            # none after it) is said before the end.
+            self._say_restarts(event, named)
             self.say(f"{self._lead('downloaded', named)}{download_end_said(event)}")
+
+    def _say_restarts(self, event: dict[str, Any], named: str) -> None:
+        """Each file that could not go on and was fetched from its start,
+        said once."""
+        for restart in (event.get("restarted") or [])[self.restarts :]:
+            end_status_line()
+            lead = self._lead("downloading", named)
+            self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
+        self.restarts = max(self.restarts, len(event.get("restarted") or []))
 
 
 def _video_figures(item: dict[str, Any], asked: Any, rule: Any) -> str:
@@ -2326,6 +2347,8 @@ def pull_model(
     download: bool = True,
     say: Any = print,
     progress: Any = None,
+    discard: bool = False,
+    watch: Any = None,
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
     put in its host's cache (or, with ``download`` false, whether it is
@@ -2354,13 +2377,24 @@ def pull_model(
             "not pulled"
         )
     on_event = progress or _DownloadLines("", table, resolved.host.name, say_line=say).event
+    if watch is not None:
+        said = on_event
+
+        def on_event(event: dict[str, Any]) -> None:
+            watch(event)
+            said(event)
+
     generations = Generations()
     REGISTRY.run_started()
     try:
         host, _ = REGISTRY.host_for(resolved.host, generations)
         reply = pull(
             host,
-            _pull_request(table, revision, download),
+            {
+                **_pull_request(table, revision, download and not discard),
+                # ``--discard``: what an unfinished download kept removed
+                **({"discard": True} if discard else {}),
+            },
             on_event=on_event,
             generations=generations,
         )
