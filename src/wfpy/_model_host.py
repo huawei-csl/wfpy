@@ -1269,6 +1269,7 @@ class DiffusersEngine(Engine):
                 path = hub.hf_hub_download(
                     model, str(weight), revision=revision, local_files_only=True, token=False
                 )
+                _drop_pull_note(_hub_cache(), {**lora, "kind": "lora"})
                 return str(path), ""
             # The patterns of the download: the hub's look into its cache
             # checks the files of the repository's listing they leave.
@@ -1279,6 +1280,8 @@ class DiffusersEngine(Engine):
             return None, _not_cached_why(exc, model, revision)
         if not _top_safetensors(str(folder)):
             return None, "the copy in the cache holds no .safetensors file at its top"
+        # Whole: a note of a download of it that did not finish is no longer true.
+        _drop_pull_note(_hub_cache(), {**lora, "kind": "lora"})
         return _lora_in(str(folder), None, lora), ""
 
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
@@ -1317,27 +1320,7 @@ class DiffusersEngine(Engine):
             raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
         label = _model_label(request)
         if request.get("discard"):
-            # What a download that did not finish kept (its partial files,
-            # its note), removed: for a download nobody will go on with.
-            busy = _partials_in_flight(_hub_cache(), request)
-            if busy:
-                raise HostError(
-                    "in-flight",
-                    f"{label}: a download of it is in flight ({busy[0]} is being fetched): "
-                    "nothing removed. Stop that pull, or let it finish, then discard",
-                )
-            # Every note of the model, each partial removed under its file's
-            # lock (a pull that takes it after the look above keeps its own).
-            kept = _unfinished(_hub_cache(), request, any_revision=True)
-            busy = _drop_pull_note(_hub_cache(), request, any_revision=True)
-            if busy:
-                raise HostError(
-                    "in-flight",
-                    f"{label}: a download of it began while it was discarded ({busy[0]} is "
-                    "being fetched): that file and its note left. Stop that pull, or let it "
-                    "finish, then discard",
-                )
-            return {"cached": False, "discarded": kept, "cache": _hub_cache()}
+            return _discard(request, label)
         folder, why = self._cached(request)
         downloaded = False
         if folder is None and request.get("download"):
@@ -1373,6 +1356,8 @@ class DiffusersEngine(Engine):
     def _pull_lora(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
         if os.path.isabs(str(request.get("model") or "")):
             raise HostError("bad-request", "a LoRA's folder or file is read where it is")
+        if request.get("discard"):
+            return _discard({**request, "kind": "lora"}, f"LoRA {_lora_label(request)}")
         path, why = self._lora_file(request)
         downloaded = False
         if path is None and request.get("download"):
@@ -1387,7 +1372,11 @@ class DiffusersEngine(Engine):
                 )
             downloaded = True
         if path is None:
-            return {"cached": False, "reason": why, "cache": _hub_cache()}
+            reply: dict[str, Any] = {"cached": False, "reason": why, "cache": _hub_cache()}
+            unfinished = _unfinished(_hub_cache(), {**request, "kind": "lora"})
+            if unfinished is not None:
+                reply["unfinished"] = unfinished
+            return reply
         return {
             "cached": True,
             "path": path,
@@ -2197,11 +2186,20 @@ def _not_cached_why(exc: BaseException, model: str, revision: Any) -> str:
     when the look failed for another reason (a name the hub refuses)."""
     if not isinstance(exc, FileNotFoundError):
         return f"{type(exc).__name__}: {_first_line(exc)}"
+    repo = _repo_folder(_hub_cache(), model)
     try:
-        snapshots = sorted(os.listdir(os.path.join(_repo_folder(_hub_cache(), model), "snapshots")))
+        snapshots = sorted(os.listdir(os.path.join(repo, "snapshots")))
     except OSError:
         return ""
-    if not snapshots:
+    ref = str(revision) if revision else "main"
+    try:
+        with open(os.path.join(repo, "refs", ref), encoding="utf-8") as named:
+            commit = named.read().strip()
+    except (OSError, ValueError):
+        commit = ""
+    if not snapshots or ref in snapshots or commit in snapshots:
+        # The revision asked is the one held, without the file (a download
+        # that did not finish): nothing to add.
         return ""
     held = ", ".join(name[:7] for name in snapshots)
     wanted = str(revision)[:7] if revision else "main"
@@ -3951,7 +3949,11 @@ def _run_download(
     blobs = os.path.join(_repo_folder(cache, str(request.get("model"))), "blobs")
     before = _blob_bytes(blobs)
     # A LoRA's events name it: the run says which download it is.
-    of = {"lora": _lora_name(request)} if request.get("kind") == "lora" else {}
+    of = (
+        {"lora": _lora_name(request), "weightName": request.get("weightName")}
+        if request.get("kind") == "lora"
+        else {}
+    )
     job.send(
         "downloading",
         model=request.get("model"),
@@ -4385,8 +4387,8 @@ def _download_main(host: int) -> None:
 
     try:
         request = json.loads(sys.stdin.read() or "{}")
-        if request.get("kind") != "lora" and os.environ.get("WFPY_DOWNLOAD_XET") != "1":
-            # A model's files over plain HTTP, which a download goes on
+        if os.environ.get("WFPY_DOWNLOAD_XET") != "1":
+            # A model's or a LoRA's files over plain HTTP, which a download goes on
             # from (`_continued`); the Xet downloader keeps nothing of a
             # file it did not finish (hf_xet 1.8.2: chunk cache 0 bytes).
             os.environ["HF_HUB_DISABLE_XET"] = "1"
@@ -4395,8 +4397,7 @@ def _download_main(host: int) -> None:
         hub = importlib.import_module("huggingface_hub")
         tally = _Tally(request, send)
         setattr(hub, "snapshot_download", tally.planned(hub.snapshot_download))  # noqa: B010
-        if request.get("kind") != "lora":
-            _install_continuation(tally)
+        _install_continuation(tally)
         diffusers = importlib.import_module("diffusers")
         caches.append(_hub_cache())
         tally.start(_hub_cache())
@@ -4552,7 +4553,7 @@ class _Tally:
         """A file to fetch over plain HTTP from its start whose size is past
         the hub's bound for it (``MAX_HTTP_DOWNLOAD_SIZE``, 50 GB in 2.8),
         which ``http_get`` refuses at its first byte: (name, size, bound)."""
-        if os.environ.get("HF_HUB_DISABLE_XET") != "1" or self.request.get("kind") == "lora":
+        if os.environ.get("HF_HUB_DISABLE_XET") != "1":
             return None
         constants = sys.modules.get("huggingface_hub.constants")
         bound = getattr(constants, "MAX_HTTP_DOWNLOAD_SIZE", None)
@@ -4567,10 +4568,9 @@ class _Tally:
 
     def start(self, cache: str) -> None:
         self.cache = cache
-        if self.request.get("kind") != "lora":
-            notes = _pull_notes(cache, self.request)
-            for entry in _notes_partials(cache, notes):
-                self.earlier[entry["name"]] = entry
+        notes = _pull_notes(cache, self.request)
+        for entry in _notes_partials(cache, notes):
+            self.earlier[entry["name"]] = entry
         threading.Thread(target=self._sample, name="download-tally", daemon=True).start()
 
     def partial(self, name: str, path: str, size: int | None, kept: int, resumed: int) -> None:
@@ -4671,7 +4671,7 @@ class _Tally:
         file), and ``again`` when its partial files change: a model's, never
         a LoRA's. Written beside and renamed; a note that cannot be written
         leaves the download as it is."""
-        if (self.noted and not again) or self.request.get("kind") == "lora" or not self.cache:
+        if (self.noted and not again) or not self.cache:
             return
         folder = _repo_folder(self.cache, str(self.request.get("model")))
         if not os.path.isdir(folder):
@@ -4695,6 +4695,12 @@ class _Tally:
             "model": self.request.get("model"),
             "revision": self.request.get("revision"),
             "variant": self.request.get("variant"),
+            # A LoRA's note names what a LoRA's pull names: its file too.
+            **(
+                {"kind": "lora", "weightName": self.request.get("weightName")}
+                if self.request.get("kind") == "lora"
+                else {}
+            ),
             "startedAt": self.started_at,
             "files": files,
             "partials": partials,
@@ -5010,7 +5016,8 @@ def _pull_notes(
     """The notes of wfpy's downloads of the model ``request`` names, in its
     folder of the cache, each a file of its download's (path, note), the
     newest last: those of the same revision and variant, or with
-    ``any_revision`` every one of the model. A note that does not read as
+    ``any_revision`` every one of the model; a LoRA's (``kind``) apart from
+    a model's, and each of its own weight file (``weightName``). A note that does not read as
     one (`_note_files`), another program's or a hand edit, is no note."""
     folder = _repo_folder(cache, str(request.get("model")))
     try:
@@ -5030,8 +5037,15 @@ def _pull_notes(
             continue
         if _note_partials(note.get("partials")) is None:
             continue
-        keys = ("model",) if any_revision else ("model", "revision", "variant")
+        # A LoRA's note is of its weight file, whatever the revision (a
+        # model's and a snapshot LoRA's have none).
+        keys: tuple[str, ...] = ("model", "weightName")
+        if not any_revision:
+            keys += ("revision", "variant")
         if any((note.get(key) or None) != (request.get(key) or None) for key in keys):
+            continue
+        # A LoRA's notes and a model's are of two pulls, whatever the names.
+        if (note.get("kind") == "lora") != (request.get("kind") == "lora"):
             continue
         found.append((when, path, note))
     return [(path, note) for _when, path, note in sorted(found, key=lambda f: (f[0], f[1]))]
@@ -5145,6 +5159,32 @@ def _unfinished(
         "partialsKept": sum(1 for n in kept if n),
         "bytesKept": sum(kept),
     }
+
+
+def _discard(request: dict[str, Any], label: str) -> dict[str, Any]:
+    """``wfpy models pull NAME --discard`` (``--lora`` too): what downloads
+    of the model or LoRA that did not finish kept (their partial files,
+    their notes), removed, for a download nobody will go on with; refused
+    while one of its files is being fetched."""
+    busy = _partials_in_flight(_hub_cache(), request)
+    if busy:
+        raise HostError(
+            "in-flight",
+            f"{label}: a download of it is in flight ({busy[0]} is being fetched): "
+            "nothing removed. Stop that pull, or let it finish, then discard",
+        )
+    # Every note of the model, each partial removed under its file's
+    # lock (a pull that takes it after the look above keeps its own).
+    kept = _unfinished(_hub_cache(), request, any_revision=True)
+    busy = _drop_pull_note(_hub_cache(), request, any_revision=True)
+    if busy:
+        raise HostError(
+            "in-flight",
+            f"{label}: a download of it began while it was discarded ({busy[0]} is "
+            "being fetched): that file and its note left. Stop that pull, or let it "
+            "finish, then discard",
+        )
+    return {"cached": False, "discarded": kept, "cache": _hub_cache()}
 
 
 def _partials_in_flight(cache: str, request: dict[str, Any]) -> list[str]:

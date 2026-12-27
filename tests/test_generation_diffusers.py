@@ -2889,13 +2889,22 @@ def _planned_tally(tmp_path: Path, request: dict[str, Any]) -> Any:
     return tally, folder
 
 
-def test_a_lora_download_leaves_no_note(tmp_path: Path) -> None:
-    """The note is a model's: a LoRA's file is whole or not there, and
-    ``models list`` does not list a LoRA's repository."""
+def test_a_lora_downloads_note_names_what_a_loras_pull_names(tmp_path: Path) -> None:
+    """A LoRA's download notes itself as a model's, with what a LoRA's pull
+    names (its file): read for that LoRA's pull, never for a model's of the
+    same repository, nor for another file of it."""
     _, folder = _planned_tally(tmp_path, {"model": "org/vega"})
     assert _notes_in(folder)
-    _, folder = _planned_tally(tmp_path, {"model": "org/style", "kind": "lora"})
-    assert not _notes_in(folder)
+    lora = {"model": "org/style", "kind": "lora", "weightName": "a.safetensors"}
+    _, folder = _planned_tally(tmp_path, lora)
+    assert _the_note(folder)["kind"] == "lora"
+    assert _the_note(folder)["weightName"] == "a.safetensors"
+    cache = str(tmp_path / "hub")
+    assert host_program._pull_notes(cache, lora)
+    assert not host_program._pull_notes(cache, {"model": "org/style"})
+    assert not host_program._pull_notes(cache, {**lora, "weightName": "b.safetensors"})
+    assert host_program._pull_notes(cache, lora, True)
+    assert not host_program._pull_notes(cache, {"model": "org/style", "kind": "lora"}, True)
 
 
 def _write_note(folder: Path, **fields: Any) -> None:
@@ -5661,22 +5670,35 @@ _REVIEW_STYLE = {
 
 
 @_READS_OPEN_FILES
+@pytest.mark.parametrize("route", ["http", "xet"])
 @pytest.mark.parametrize("how", ["cancel", "host-killed", "host-stopped-closed", "closed"])
 def test_a_lora_download_ended_leaves_no_partial_file(
-    tmp_path: Path, stub_python: str, how: str
+    tmp_path: Path, stub_python: str, how: str, route: str
 ) -> None:
+    """A run's fetch of a LoRA (``fetchLoras``) ended by a cancel, a kill
+    or a stop of its host, or the host's close: the hub's own partial file
+    removed; over plain HTTP (a LoRA's download as a model's) wfpy's own
+    partial kept, listed in a note of the LoRA's, which the next download
+    goes on from."""
     _publish_lora(tmp_path, "org/style")
     folder = _pipeline(tmp_path / "models" / "m")
-    with _stub_host(tmp_path, stub_python, None, WFPY_STUB_DOWNLOAD_S=5) as host:
+    xet = {"WFPY_DOWNLOAD_XET": "1"} if route == "xet" else {}
+
+    def partial() -> list[str]:
+        if route == "xet":
+            return _incomplete(tmp_path, "org/style")
+        return [n for n, size in _wfpy_partials(tmp_path, "org/style").items() if size]
+
+    with _stub_host(tmp_path, stub_python, None, WFPY_STUB_DOWNLOAD_S=5, **xet) as host:
         assert host.request(_load(folder), timeout=60)["loadMs"] > 0
         rid = host.submit(_load(folder, loras=[_REVIEW_STYLE]))
         assert host.wait_for_event("downloading", 1, timeout=60)
         assert host.pid is not None
         download = _children_within(host.pid, 30)
         deadline = time.monotonic() + 30
-        while not _incomplete(tmp_path, "org/style") and time.monotonic() < deadline:
+        while not partial() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert download and _incomplete(tmp_path, "org/style"), "the download never began"
+        assert download and partial(), "the download never began"
         if how == "cancel":
             host.cancel(rid)
             with pytest.raises(ModelHostError) as err:
@@ -5696,6 +5718,12 @@ def test_a_lora_download_ended_leaves_no_partial_file(
             host.close()
     assert not any(_alive(pid) for pid in download), download
     assert _incomplete(tmp_path, "org/style") == []
+    if route == "http":
+        kept = _wfpy_partials(tmp_path, "org/style")
+        assert kept and all(kept.values()), kept
+        repo = tmp_path / "hf" / "hub" / "models--org--style"
+        notes = [json.loads(n.read_text()) for n in _notes_in(repo)]
+        assert [n["kind"] for n in notes] == ["lora"], notes
 
 
 def test_review_a_first_lora_loaded_then_a_second_refused_leaves_the_next_call_plain(
@@ -8242,7 +8270,13 @@ def test_a_restart_after_the_last_progress_line_is_said_before_the_end() -> None
 
 
 def _revision_download(
-    tmp_path: Path, served: bytes, revision: str, *, size: int | None = -1, **behaviour: Any
+    tmp_path: Path,
+    served: bytes,
+    revision: str,
+    *,
+    size: int | None = -1,
+    request: dict[str, Any] | None = None,
+    **behaviour: Any,
 ) -> Any:
     """`_continued` of a tally of ``org/vega`` at ``revision`` that has read
     the notes before it (`_Tally.start`), with a stand-in ``http_get``:
@@ -8266,11 +8300,12 @@ def _revision_download(
         if end < len(served):
             raise OSError("the connection dropped")
 
+    asked = {**(request or {"model": "org/vega"}), "revision": revision}
     cache = tmp_path / "hub"
-    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    folder = Path(host_program._repo_folder(str(cache), str(asked["model"])))
     (folder / "snapshots" / revision).mkdir(parents=True, exist_ok=True)
     (folder / "blobs").mkdir(exist_ok=True)
-    tally = host_program._Tally({"model": "org/vega", "revision": revision}, lambda line: None)
+    tally = host_program._Tally(asked, lambda line: None)
     tally.start(str(cache))
     tally.stop()
     info = types.SimpleNamespace(
@@ -8459,3 +8494,177 @@ def test_a_file_past_the_hubs_bound_for_http_is_refused_at_the_plan(
     )
     with pytest.raises(OSError, match="WFPY_DOWNLOAD_XET=1"):
         _planned_tally(tmp_path, {"model": "org/vega"})
+
+
+_PULL_LORA_JSON = _PULL_JSON.replace('"vega"', '"style"')
+
+
+@_READS_OPEN_FILES
+@pytest.mark.parametrize("then", ["as-kept", "changed", "discard"])
+def test_a_stopped_lora_pull_goes_on_from_the_bytes_it_kept(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    then: str,
+) -> None:
+    """A LoRA's pull goes on as a model's: stopped by a Ctrl-C, its file's
+    bytes stay in wfpy's partial (the hub's own removed), `models list
+    --check` says the LoRA's download unfinished with the bytes kept, and
+    the next pull asks the hub from the byte kept; a file changed on the hub
+    since is fetched from its start and said; `--discard` removes what was
+    kept and downloads nothing."""
+    _publish_lora(tmp_path, "org/style")
+    weight = "pytorch_lora_weights.safetensors"
+    remote = tmp_path / "hub" / "org--style" / "files" / weight
+    remote.write_bytes(os.urandom(300_000))
+    tables = (
+        _folder_model(tmp_path) + f'[loras.style]\nmodel = "org/style"\nweight_name = "{weight}"\n'
+    )
+    source = _project(tmp_path, stub_python, tables, WFPY_STUB_DOWNLOAD_S=20)
+    script = tmp_path / "pull.py"
+    script.write_text(_PULL_LORA_JSON)
+    proc = subprocess.Popen(
+        [sys.executable, str(script)],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not any(_wfpy_partials(tmp_path, "org/style").values()):
+            assert time.monotonic() < deadline, "the download wrote no partial of wfpy's"
+            time.sleep(0.01)
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=90)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert proc.returncode == -signal.SIGINT, err[-3000:]
+    end = json.loads(out.splitlines()[-1])
+    kept = _wfpy_partials(tmp_path, "org/style")
+    assert len(kept) == 1 and all(kept.values()), kept
+    assert (end["outcome"], end["bytesKept"]) == ("stopped", sum(kept.values()))
+    assert _incomplete(tmp_path, "org/style") == []
+    monkeypatch.chdir(Path(source).parent)
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+    (row,) = json.loads(capsys.readouterr().out)["loras"]
+    assert row["unfinished"]["bytesKept"] == sum(kept.values()), row
+    assert "it holds revision" not in row["reason"], row
+    (tmp_path / "stub.jsonl").unlink()
+    _project(tmp_path, stub_python, tables, WFPY_STUB_DOWNLOAD_S=0)
+    if then == "discard":
+        assert _cli(monkeypatch, "models", "pull", "style", "--discard", "--json-lines") == 0
+        last = _json_lines(capsys.readouterr().out)[-1]
+        assert (last["outcome"], last["bytesKept"]) == ("discarded", sum(kept.values()))
+        assert _wfpy_partials(tmp_path, "org/style") == {}
+        assert not _notes_in(tmp_path / "hf" / "hub" / "models--org--style")
+        assert _events(tmp_path, "download.files") == []
+        return
+    if then == "changed":
+        remote.write_bytes(os.urandom(300_000))
+    assert _cli(monkeypatch, "models", "pull", "style", "--json-lines") == 0
+    lines = _json_lines(capsys.readouterr().out)
+    asked = [e["resume_size"] for e in _events(tmp_path, "hub.http_get")]
+    restarted = [r["name"] for r in lines[-1]["restarted"]]
+    if then == "as-kept":
+        assert (asked, restarted) == (list(kept.values()), [])
+    else:
+        assert (asked, restarted) == ([0], [weight])
+    snapshot = tmp_path / "hf" / "hub" / "models--org--style" / "snapshots" / COMMIT
+    assert (snapshot / weight).read_bytes() == remote.read_bytes()
+    assert _wfpy_partials(tmp_path, "org/style") == {}
+    assert not _notes_in(tmp_path / "hf" / "hub" / "models--org--style")
+
+
+#: A model and two LoRAs of one repository: a LoRA's file, and a LoRA read
+#: as the .safetensors file at the top of the repository (no ``weightName``).
+_ONE_REPOSITORY = {
+    "model": {"model": "org/m"},
+    "lora-file": {"model": "org/m", "kind": "lora", "weightName": "a.safetensors"},
+    "lora-folder": {"model": "org/m", "kind": "lora"},
+}
+
+
+def _stopped_downloads(tmp_path: Path) -> tuple[dict[str, Path], dict[str, str]]:
+    """Each of ``_ONE_REPOSITORY`` stopped halfway: its partial, its tag."""
+    partials, tags = {}, {}
+    for which, request in _ONE_REPOSITORY.items():
+        data = os.urandom(20_000)
+        first, _calls, _tally, folder = _revision_download(
+            tmp_path, data, "main", request=request, fail_at=10_000
+        )
+        with pytest.raises(OSError, match="dropped"):
+            first(**_args_of(folder, data))
+        tags[which] = _blob_of(folder, data)[1]
+        partials[which] = folder / "blobs" / f"{tags[which]}{host_program.PARTIAL_SUFFIX}"
+        assert partials[which].stat().st_size == 10_000
+    return partials, tags
+
+
+@pytest.mark.parametrize("discarded", list(_ONE_REPOSITORY))
+def test_a_discard_is_of_its_own_model_or_lora_file_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, discarded: str
+) -> None:
+    """A model and the LoRAs of its repository are each a download of their
+    own, and so is each LoRA file: `--discard` of one removes its own kept
+    part and note alone, is not refused while another of them is fetched,
+    and a stopped pull's `bytesKept` counts its own bytes alone."""
+    import fcntl
+
+    from wfpy import cli
+
+    partials, tags = _stopped_downloads(tmp_path)
+    cache = str(tmp_path / "hub")
+    monkeypatch.setattr(host_program, "_hub_cache", lambda: cache)
+    request = {**_ONE_REPOSITORY[discarded], "revision": "main"}
+    where = {"cache": cache, **request}
+    assert cli._kept_on_disk(where) == (10_000, 1)
+    locks = tmp_path / "hub" / ".locks" / "models--org--m"
+    locks.mkdir(parents=True, exist_ok=True)
+    held = []
+    try:
+        # Every other download of the repository in flight: none is this one's.
+        for which, tag in tags.items():
+            if which != discarded:
+                held.append(os.open(locks / f"{tag}.lock", os.O_RDWR | os.O_CREAT))
+                fcntl.flock(held[-1], fcntl.LOCK_EX)
+        gone = host_program._discard(request, discarded)["discarded"]
+    finally:
+        for fd in held:
+            os.close(fd)
+    assert (gone["partialsKept"], gone["bytesKept"]) == (1, 10_000)
+    assert {w: p.exists() for w, p in partials.items()} == {w: w != discarded for w in partials}
+    for which, other in _ONE_REPOSITORY.items():
+        noted = host_program._pull_notes(cache, other, any_revision=True)
+        assert bool(noted) == (which != discarded), which
+
+
+@pytest.mark.parametrize("which", ["lora-file", "lora-folder"])
+def test_a_lora_found_whole_drops_its_stale_note_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    """A LoRA whose download stopped and whose file the cache then holds
+    whole (fetched by other means) drops its note when it is found, in both
+    forms; the notes of the rest of its repository stay."""
+    _stopped_downloads(tmp_path)
+    cache = str(tmp_path / "hub")
+    snapshot = tmp_path / "hub" / "models--org--m" / "snapshots" / "main"
+    (snapshot / "a.safetensors").write_bytes(b"whole")
+    hub = types.SimpleNamespace(
+        hf_hub_download=lambda model, name, **kwargs: str(snapshot / name),
+        snapshot_download=lambda model, **kwargs: str(snapshot),
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setattr(host_program, "_hub_cache", lambda: cache)
+    lora = {"name": "a", **_ONE_REPOSITORY[which], "revision": "main"}
+    engine = object.__new__(host_program.DiffusersEngine)
+    assert engine._lora_file(lora) == (str(snapshot / "a.safetensors"), "")
+    for other, request in _ONE_REPOSITORY.items():
+        noted = host_program._pull_notes(cache, request, any_revision=True)
+        assert bool(noted) == (other != which), other

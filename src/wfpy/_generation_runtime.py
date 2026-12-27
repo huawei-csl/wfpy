@@ -2443,6 +2443,8 @@ def pull_lora(
     host: str | None = None,
     say: Any = print,
     progress: Any = None,
+    discard: bool = False,
+    watch: Any = None,
 ) -> dict[str, Any]:
     """``wfpy models pull --lora``: the LoRA ``options["loras"]`` would name
     by ``name``, put in the cache of its host (``lora_host``), or with
@@ -2461,6 +2463,12 @@ def pull_lora(
         )
     spec = _host_spec(lora_host(workspace, host))
     on_event = progress or _DownloadLines("", table, spec.name, lora=True, say_line=say).event
+    if watch is not None:
+        said = on_event
+
+        def on_event(event: dict[str, Any]) -> None:
+            watch(event)
+            said(event)
 
     request = {
         "op": "pull",
@@ -2471,7 +2479,9 @@ def pull_lora(
         "revision": revision or table.revision,
         "weightName": table.weight_name,
         "tokenEnv": table.token_env,
-        "download": download,
+        "download": download and not discard,
+        # ``--discard``: what an unfinished download kept removed
+        **({"discard": True} if discard else {}),
     }
     generations = Generations()
     REGISTRY.run_started()

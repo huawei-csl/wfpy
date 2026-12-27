@@ -147,6 +147,14 @@ of too little disk space for a file is given as the hub gives it. A model whose 
 is whole, has no `unfinished`. The note is of the revision and variant it
 names: another revision or variant of the same model, whole, neither takes it
 as its own nor removes it. A download of a run (one allowed to download)
-leaves the same note as a pull; a LoRA's download leaves none. A note that
+leaves the same note as a pull. A LoRA's download (`wfpy models pull NAME`
+of a `[loras.*]` table, or `--lora`, and a run's fetch of a LoRA) goes on
+the same way: its note says `"kind": "lora"` and the `weightName` its pull
+names, and is read only for that LoRA's pull (a LoRA of another file of the
+same repository, or the model, has notes of its own, which neither its
+`--discard` nor its `bytesKept` reads); its row of `wfpy models list
+--check --json` (under `loras`) has the same `unfinished`, and
+`wfpy models pull NAME --discard` (with `--lora` for a hub id) removes what
+it kept. A note that
 does not read as one wfpy wrote (sizes that are not numbers, a path outside
 the model's folder) is no note. To go on, run `wfpy models pull NAME` again.
