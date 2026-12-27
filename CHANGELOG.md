@@ -1160,6 +1160,18 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A run again at a step (`--at-step=N`) replayed a firing that no step
+  holds where it should have fired it again with the code as it is: a
+  top-level firing that ended as a stop at once wrote the trace, and a
+  firing inside a nested workflow whose own firing has no step. Such a
+  firing was taken for one in the body of an `if_` or a `loop` and held by
+  the step's journal position, so the same stopped run gave a different run
+  again depending on which thread wrote its journal line first, and its
+  record left `firingsEndedPastTheStep` out in one of the two orders (CI,
+  once, on Python 3.12). A firing of an actor the trace never shows is now
+  held only by the step of the control node it ran in, the first step taken
+  after its journal line; any other is past every step: the record names
+  it, a run again fires it again and the continuation keeps it.
 - An edit of a file that does not parse ("Add to Diagram" on a file drawn
   as a partial graph, and every other op of the sidecar's edits) answered
   `internal_error` with the parser's text. It is refused with
