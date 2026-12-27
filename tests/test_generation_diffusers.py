@@ -3047,18 +3047,15 @@ def test_a_kept_part_that_is_not_the_file_is_fetched_again_once(tmp_path: Path) 
     assert not other.exists()
 
 
-def test_a_file_is_held_to_the_hubs_size_and_hash() -> None:
-    path = Path(tempfile.mkdtemp(dir=Path(__file__).resolve().parent.parent / ".tmp")) / "f"
-    try:
-        path.write_bytes(b"hello\n")
-        git = hashlib.sha1(b"blob 6\0hello\n").hexdigest()  # noqa: S324
-        assert host_program._matches(str(path), 6, hashlib.sha256(b"hello\n").hexdigest())
-        assert host_program._matches(str(path), 6, f'"{git}"')
-        assert not host_program._matches(str(path), 6, hashlib.sha256(b"x").hexdigest())
-        assert not host_program._matches(str(path), 7, None)
-        assert host_program._matches(str(path), 6, "W/not-a-hash")
-    finally:
-        shutil.rmtree(path.parent)
+def test_a_file_is_held_to_the_hubs_size_and_hash(tmp_path: Path) -> None:
+    path = tmp_path / "f"
+    path.write_bytes(b"hello\n")
+    git = hashlib.sha1(b"blob 6\0hello\n").hexdigest()  # noqa: S324
+    assert host_program._matches(str(path), 6, hashlib.sha256(b"hello\n").hexdigest())
+    assert host_program._matches(str(path), 6, f'"{git}"')
+    assert not host_program._matches(str(path), 6, hashlib.sha256(b"x").hexdigest())
+    assert not host_program._matches(str(path), 7, None)
+    assert host_program._matches(str(path), 6, "W/not-a-hash")
 
 
 def test_a_note_lists_only_wfpys_own_partial_files(tmp_path: Path) -> None:
@@ -3770,16 +3767,20 @@ def test_a_loads_time_leaves_out_its_download(tmp_path: Path, stub_python: str) 
     download's line's (the run's ``downloaded`` line), and the load's time
     (``loadMs``) is the load's own, as its wait for room is left out of it."""
     _publish(tmp_path, "org/vega")
-    with _stub_host(tmp_path, stub_python, None, WFPY_STUB_DOWNLOAD_S=0.4) as host:
+    events: list[dict[str, Any]] = []
+    with _stub_host(tmp_path, stub_python, None, WFPY_STUB_DOWNLOAD_S=0.8) as host:
         load = _load(tmp_path, key="vega", name="vega", model="org/vega", download=True)
-        began = time.monotonic()
-        loaded = host.request(load, timeout=120)
-        took = time.monotonic() - began
+        loaded = host.request(load, timeout=120, on_event=events.append)
         again = host.request({**load, "key": "vega-2"}, timeout=120)
-    # The download of the stand-in's files takes 0.4 s each; the load of
-    # what is then in the cache, as the second load shows, well under it.
-    assert took > 2.0
-    assert loaded["loadMs"] < again["loadMs"] + 1000, (loaded["loadMs"], took)
+    # The download's own time, as its line says it (0.8 s for each file the
+    # stand-in hub fetches; over HTTP a blob already there is not fetched
+    # again, so the files of the same bytes are one fetch).
+    (downloaded,) = [e for e in events if e.get("event") == "downloaded"]
+    download_ms = 1000 * downloaded["seconds"]
+    assert download_ms > 1500, downloaded
+    # The load's time is a load of what is then in the cache, as the second
+    # load shows: half the download's time would be in it otherwise.
+    assert loaded["loadMs"] < again["loadMs"] + download_ms / 2, (loaded["loadMs"], download_ms)
 
 
 def _ended_with_its_host(tmp_path: Path, host: ModelHost, download: list[int]) -> None:
