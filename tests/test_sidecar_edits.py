@@ -635,6 +635,170 @@ def test_create_node_refuses_a_type_defined_twice(project: Path) -> None:
     assert answer["diagnostic"]["code"] == "type_ambiguous"
 
 
+def _holder(project: Path) -> Path:
+    """A workflow in a file that binds no `Text`, which two modules define."""
+    holder = project / "compile/workflows/__init__.py"
+    assert _send(holder, "createWorkflowType", name="holder")["status"] == "ok"
+    return holder
+
+
+@pytest.mark.parametrize(
+    ("defined_in", "written"),
+    [
+        ("compile/other/text.py", "from compile.other.text import Text\n"),
+        # The shortest package that re-exports that same definition.
+        ("compile/sources/text.py", "from compile.sources import Text\n"),
+    ],
+)
+def test_create_node_imports_the_type_defined_in_the_file_named(
+    project: Path, defined_in: str, written: str
+) -> None:
+    holder = _holder(project)
+    answer = _send(
+        holder,
+        "createNode",
+        workflow="holder",
+        type="Text",
+        name="t",
+        definedIn=str(project / defined_in),
+    )
+    assert answer["status"] == "ok", answer
+    after = _text(project, "compile/workflows/__init__.py")
+    assert written in after
+    assert after.count("import Text") == 1
+    assert "\n    t = Text()" in after
+    # The node is of that definition: its ports are drawn from that file.
+    graph = _handle_request(
+        {"file": str(holder), "op": "wfpy.exportGraph", "args": {"workflow": "holder"}}
+    ).diagnostic
+    assert graph is not None
+    (node,) = [n for n in graph["graph"]["nodes"] if n.get("id") == "t"]
+    assert {p["location"]["file"] for p in node["ports"]} == {str(project / defined_in)}
+    assert FEATURES["createNodeDefinedIn"] is True
+
+
+def test_create_node_refuses_a_file_that_does_not_define_the_type(project: Path) -> None:
+    holder = _holder(project)
+    before = _text(project, "compile/workflows/__init__.py")
+    answer = _send(
+        holder,
+        "createNode",
+        workflow="holder",
+        type="Text",
+        name="t",
+        definedIn=str(project / "compile/sources/join.py"),
+    )
+    assert answer["status"] == "error"
+    assert answer["diagnostic"]["code"] == "type_not_in_file"
+    assert answer["message"] == "compile/sources/join.py defines no task or workflow named 'Text'"
+    assert _text(project, "compile/workflows/__init__.py") == before
+
+
+def test_create_node_refuses_a_file_the_diagram_cannot_import(
+    project: Path, tmp_path: Path
+) -> None:
+    holder = _holder(project)
+    before = _text(project, "compile/workflows/__init__.py")
+    # A folder whose name is no Python name: no dotted name reaches it.
+    stray = project / "compile/not-a-module/text.py"
+    stray.parent.mkdir()
+    stray.write_text(FILES["compile/other/text.py"], encoding="utf-8")
+    answer = _send(
+        holder, "createNode", workflow="holder", type="Text", name="t", definedIn=str(stray)
+    )
+    assert answer["status"] == "error"
+    assert answer["diagnostic"]["code"] == "type_not_importable"
+    assert answer["message"] == (
+        f"'Text' is defined in {stray}, which is not importable from {project}"
+    )
+    # A file outside the project.
+    outside = tmp_path / "elsewhere/text.py"
+    outside.parent.mkdir()
+    outside.write_text(FILES["compile/other/text.py"], encoding="utf-8")
+    answer = _send(
+        holder, "createNode", workflow="holder", type="Text", name="t", definedIn=str(outside)
+    )
+    assert answer["status"] == "error"
+    assert answer["diagnostic"]["code"] == "type_not_importable"
+    assert answer["message"] == (
+        f"'Text' is to be imported from {outside}, which is outside the project "
+        f"({project}): __init__.py cannot import it"
+    )
+    assert _text(project, "compile/workflows/__init__.py") == before
+
+
+def test_create_node_takes_an_import_from_that_agrees_with_defined_in(project: Path) -> None:
+    holder = _holder(project)
+    answer = _send(
+        holder,
+        "createNode",
+        workflow="holder",
+        type="Text",
+        name="t",
+        definedIn=str(project / "compile/sources/text.py"),
+        importFrom="compile.sources.text",
+    )
+    assert answer["status"] == "ok", answer
+    after = _text(project, "compile/workflows/__init__.py")
+    assert "from compile.sources.text import Text\n" in after
+    assert "\n    t = Text()" in after
+
+
+def test_create_node_refuses_an_import_from_that_disagrees_with_defined_in(
+    project: Path,
+) -> None:
+    holder = _holder(project)
+    before = _text(project, "compile/workflows/__init__.py")
+    answer = _send(
+        holder,
+        "createNode",
+        workflow="holder",
+        type="Text",
+        name="t",
+        definedIn=str(project / "compile/sources/text.py"),
+        importFrom="compile.other.text",
+    )
+    assert answer["status"] == "error"
+    assert answer["diagnostic"]["code"] == "import_from_disagrees"
+    assert answer["message"] == (
+        "importFrom 'compile.other.text' is not where the 'Text' of compile/sources/text.py "
+        "is imported from (compile.sources, compile.sources.text): give one, or leave "
+        "importFrom out"
+    )
+    assert _text(project, "compile/workflows/__init__.py") == before
+
+
+def test_create_node_refuses_defined_in_where_the_file_binds_another(project: Path) -> None:
+    flow = project / "compile/flow.py"
+    before = _text(project, "compile/flow.py")
+    answer = _send(
+        flow,
+        "createNode",
+        workflow="flow",
+        type="Text",
+        name="t",
+        definedIn=str(project / "compile/other/text.py"),
+    )
+    assert answer["status"] == "error"
+    assert answer["diagnostic"]["code"] == "type_bound_elsewhere"
+    assert answer["message"] == (
+        "flow.py already binds 'Text' to the one in compile/sources/text.py, "
+        "not the one in compile/other/text.py"
+    )
+    assert _text(project, "compile/flow.py") == before
+    # The one it binds is taken as named.
+    answer = _send(
+        flow,
+        "createNode",
+        workflow="flow",
+        type="Text",
+        name="t",
+        definedIn=str(project / "compile/sources/text.py"),
+    )
+    assert answer["status"] == "ok", answer
+    assert "    t = Text()\n" in _text(project, "compile/flow.py")
+
+
 # ── S9 the workflow a factory builds ──────────────────────────────────
 
 

@@ -13,6 +13,12 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- The sidecar's `createNode` takes `definedIn: <file>`, the file of the
+  definition meant (absolute, as `typeParameters` gives it), where two
+  modules of the project define the name and the op was refused; refused
+  in words where that file does not define it, cannot be imported from the
+  diagram's file, already binds the name to another file's, or disagrees
+  with `importFrom`. Feature `createNodeDefinedIn`.
 - A model's download says how far it is. Before its first byte it asks the
   hub what it will fetch (huggingface_hub's `dry_run`): the files, their
   size, those in the cache already. `wfpy models pull` and a run then say
@@ -1153,6 +1159,11 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- An edit of a file that does not parse ("Add to Diagram" on a file drawn
+  as a partial graph, and every other op of the sidecar's edits) answered
+  `internal_error` with the parser's text. It is refused with
+  `source_does_not_parse`, each fault at its line as the drawing says it,
+  and nothing is written.
 - A run stopped at once while a nested workflow's `File` output was copied
   into its parent's folder left the copy's hidden `.part` in `work/`: the
   look that cuts the firing now removes its copies, and from then on none

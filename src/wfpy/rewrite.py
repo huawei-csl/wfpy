@@ -2006,6 +2006,14 @@ _PORT_DIRECTIONS = {
 }
 
 
+def _relative_to(path: Path, root: Path) -> str:
+    """`path` as it reads from the project's `root`, or whole outside it."""
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
+
+
 def _rebased(value: cst.BaseExpression, indent: str) -> cst.BaseExpression:
     """`value`, parsed from a text whose later lines stand at the columns
     they have in the file (as the graph export gives an argument, and the
@@ -3899,11 +3907,14 @@ class RewriteEngine:
         scope_control: str | None = None,
         scope_branch: str | None = None,
         importFrom: str | None = None,
+        definedIn: str | None = None,
     ) -> None:
         """`name = type(...)` in the workflow: `params` as literals of their
         values, then `expressions` as written (`text=FRONT_OPTIONS`), in the
         order given. A type this file does not bind is imported: from
-        `importFrom` when given, else from where the project defines it."""
+        `importFrom` when given, else from where the project defines it --
+        in file `definedIn` when given (a name two modules define), with
+        `importFrom`, if given too, one of the modules it is imported from."""
         self._ensure_identifier(name)
         type_name = str(type).strip()
         if not type_name.isidentifier() or keyword.iskeyword(type_name):
@@ -3944,7 +3955,14 @@ class RewriteEngine:
         # (`@workflow def filter`) unless this file binds the name itself.
         import_from = str(importFrom).strip() if importFrom else ""
         bound = self._binds(type_name, fn, builtins=False)
-        if not bound and not import_from:
+        defined_in = str(definedIn).strip() if definedIn else ""
+        if defined_in:
+            target = self._defined_in(type_name, defined_in)
+            if bound:
+                self._refuse_bound_elsewhere(type_name, target)
+            else:
+                import_from = self._project_module_of(type_name, target, import_from)
+        elif not bound and not import_from:
             try:
                 import_from = self._project_module_of(type_name)
             except RewriteError as refused:
@@ -4553,13 +4571,67 @@ class RewriteEngine:
         visit(self.module.body, [])
         return chain
 
-    def _project_module_of(self, type_name: str) -> str:
+    def _defined_in(self, type_name: str, defined_in: str) -> Path:
+        """The file `definedIn` names (absolute, as `typeParameters` and a
+        port's `location` give it; a relative one from the working folder,
+        as the request's `file`), refused where the project defines no task
+        or workflow `type_name` there."""
+        index = self._index()
+        target = Path(defined_in).resolve()
+        try:
+            target.relative_to(index.root)
+        except ValueError:
+            raise RewriteError(
+                message=(
+                    f"'{type_name}' is to be imported from {target}, which is outside the project "
+                    f"({index.root}): {Path(self.file_path).name} cannot import it"
+                ),
+                diagnostic={"code": "type_not_importable", "type": type_name, "file": str(target)},
+            ) from None
+        if not any(d.file == target for d in index.definitions_named(type_name)):
+            raise RewriteError(
+                message=(
+                    f"{target.relative_to(index.root)} defines no task or workflow "
+                    f"named '{type_name}'"
+                ),
+                diagnostic={"code": "type_not_in_file", "type": type_name, "file": str(target)},
+            )
+        return target
+
+    def _refuse_bound_elsewhere(self, type_name: str, defined_in: Path) -> None:
+        """Refuse `definedIn` where this file's top level binds `type_name`
+        to the definition of another file: the node would be that one."""
+        from wfpy._project_index import Definition
+
+        index = self._index()
+        here = Path(self.file_path).resolve()
+        bound = index.binding(here, type_name, runtime=True)
+        if isinstance(bound, Definition) and bound.file != defined_in:
+            raise RewriteError(
+                message=(
+                    f"{here.name} already binds '{type_name}' to the one in "
+                    f"{_relative_to(bound.file, index.root)}, not the one in "
+                    f"{_relative_to(defined_in, index.root)}"
+                ),
+                diagnostic={
+                    "code": "type_bound_elsewhere",
+                    "type": type_name,
+                    "file": str(bound.file),
+                },
+            )
+
+    def _project_module_of(
+        self, type_name: str, defined_in: Path | None = None, import_from: str = ""
+    ) -> str:
         """The module this file imports `type_name` from: where the project
-        defines that task or workflow, by the shortest package re-exporting
-        it, or one this file already imports from."""
+        defines that task or workflow (in file `defined_in` when given), by
+        the shortest package re-exporting it, or one this file already
+        imports from; `import_from` when given, if it is one of those."""
         index = self._index()
         here = Path(self.file_path).resolve()
         found = [d for d in index.definitions_named(type_name) if d.file != here]
+        if defined_in is not None:
+            found = [d for d in found if d.file == defined_in]
         if not found:
             raise RewriteError(
                 message=(
@@ -4580,6 +4652,22 @@ class RewriteEngine:
                 message=f"'{type_name}' is defined in {found[0].file}, which is not importable from {index.root}",
                 diagnostic={"code": "type_not_importable", "type": type_name, "file": str(found[0].file)},
             )
+        if import_from:
+            if import_from not in modules:
+                raise RewriteError(
+                    message=(
+                        f"importFrom '{import_from}' is not where the '{type_name}' of "
+                        f"{_relative_to(found[0].file, index.root)} is imported from "
+                        f"({', '.join(modules)}): give one, or leave importFrom out"
+                    ),
+                    diagnostic={
+                        "code": "import_from_disagrees",
+                        "type": type_name,
+                        "importFrom": import_from,
+                        "modules": modules,
+                    },
+                )
+            return import_from
         already = self._imported_from_modules()
         for module in modules:
             if module in already:
