@@ -1183,6 +1183,12 @@ def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
     sizes = f"{_size(unfinished.get('bytesHave'))} of {_size(unfinished.get('bytesTotal'))}"
     if unfinished.get("sizesUnknown"):
         sizes += f", {unfinished['sizesUnknown']} files of a size the hub did not give"
+    if unfinished.get("bytesKept"):
+        partials = int(unfinished.get("partialsKept") or 0)
+        sizes += (
+            f", and {_size(unfinished['bytesKept'])} of {partials} file"
+            f"{'s' if partials != 1 else ''} in flight, kept to go on from"
+        )
     return (
         f"the download begun at {unfinished.get('startedAt')} did not finish: "
         f"{unfinished.get('filesHave')} of {unfinished.get('filesTotal')} files, {sizes}; "

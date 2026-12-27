@@ -22,6 +22,7 @@ bound seconds wider than the time expected.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -2952,6 +2953,123 @@ def test_a_note_names_files_inside_its_models_folder_only(tmp_path: Path, path: 
     (cache / "x").write_bytes(b"12345")
     _write_note(folder, files=[{"name": "a", "bytes": 5, "path": path}])
     assert host_program._unfinished(str(cache), {"model": "org/vega", "variant": "fp16"}) is None
+
+
+def _continuing(tmp_path: Path, served: bytes, fail_at: int | None = None) -> Any:
+    """`_continued` with a stand-in for the hub's ``http_get``, which
+    appends what ``served`` holds from ``resume_size`` (to ``fail_at``,
+    where it raises, as a dropped connection does), and its own move."""
+    calls: list[int] = []
+
+    def http_get(url: str, out: Any, *, resume_size: int = 0, **kwargs: Any) -> None:
+        calls.append(resume_size)
+        end = len(served) if fail_at is None or len(calls) > 1 else fail_at
+        out.write(served[resume_size:end])
+        if end < len(served):
+            raise OSError("the connection dropped")
+
+    def move(src: Path, dst: Path) -> None:
+        os.replace(src, dst)
+
+    tally, folder = _planned_tally(tmp_path, {"model": "org/vega"})
+    hub_file = types.SimpleNamespace(is_xet_available=lambda: False)
+    download = host_program._continued(hub_file, None, http_get, move, tally)
+    return download, calls, tally, folder
+
+
+def _blob_of(folder: Path, data: bytes) -> tuple[Path, str]:
+    tag = hashlib.sha256(data).hexdigest()
+    (folder / "blobs").mkdir(exist_ok=True)
+    return folder / "blobs" / tag, tag
+
+
+def test_a_stopped_file_goes_on_from_the_bytes_kept(tmp_path: Path) -> None:
+    """A file whose download dropped keeps its bytes in wfpy's partial file
+    (never the hub's ``*.incomplete``), listed in the note with what
+    ``models list`` says kept; the next download asks the server only for
+    the rest, checks the whole against the hub's SHA-256, and makes it the
+    blob, the partial and its entry gone."""
+    data = os.urandom(300_000)
+    download, calls, tally, folder = _continuing(tmp_path, data, fail_at=180_000)
+    blob, tag = _blob_of(folder, data)
+    args = dict(
+        incomplete_path=Path(str(blob) + ".incomplete"), destination_path=blob,
+        url_to_download="u", headers={}, expected_size=len(data), filename="a.safetensors",
+        force_download=False, etag=tag, xet_file_data=None,
+    )  # fmt: skip
+    with pytest.raises(OSError, match="dropped"):
+        download(**args)
+    partial = Path(str(blob) + host_program.PARTIAL_SUFFIX)
+    assert partial.stat().st_size == 180_000 and not blob.exists()
+    note = json.loads((folder / host_program.PULL_NOTE).read_text())
+    assert note["partials"] == [
+        {"name": "a.safetensors", "path": f"blobs/{tag}.wfpy-partial", "bytes": len(data)}
+    ]
+    unfinished = host_program._unfinished(str(tmp_path / "hub"), {"model": "org/vega"})
+    assert (unfinished["partialsKept"], unfinished["bytesKept"]) == (1, 180_000)
+    # The next download: the rest only.
+    download(**args)
+    assert calls == [0, 180_000]
+    assert blob.read_bytes() == data and not partial.exists()
+    note = json.loads((folder / host_program.PULL_NOTE).read_text())
+    assert note["partials"] == []
+
+
+def test_a_kept_part_that_is_not_the_file_is_fetched_again_once(tmp_path: Path) -> None:
+    """A partial file that went on and is not the file the hub names (a
+    byte changed on disk) is fetched again from its start, once, and said;
+    one that still does not match fails the download, never a blob."""
+    data = os.urandom(200_000)
+    download, calls, tally, folder = _continuing(tmp_path, data)
+    blob, tag = _blob_of(folder, data)
+    partial = Path(str(blob) + host_program.PARTIAL_SUFFIX)
+    partial.write_bytes(data[:100_000][:-1] + b"\0")
+    args = dict(
+        incomplete_path=Path(str(blob) + ".incomplete"), destination_path=blob,
+        url_to_download="u", headers={}, expected_size=len(data), filename="a.safetensors",
+        force_download=False, etag=tag, xet_file_data=None,
+    )  # fmt: skip
+    download(**args)
+    assert calls == [100_000, 0] and blob.read_bytes() == data
+    assert [r["name"] for r in tally.state()["restarted"]] == ["a.safetensors"]
+    # A server whose file is not the one its etag names: no blob.
+    other, _ = _blob_of(folder, b"x")
+    bad = {**args, "destination_path": other, "etag": hashlib.sha256(b"y").hexdigest()}
+    Path(str(other) + host_program.PARTIAL_SUFFIX).write_bytes(data[:10])
+    with pytest.raises(OSError, match="still not the file the hub names"):
+        download(**bad)
+    assert not other.exists()
+
+
+def test_a_file_is_held_to_the_hubs_size_and_hash() -> None:
+    path = Path(tempfile.mkdtemp(dir=Path(__file__).resolve().parent.parent / ".tmp")) / "f"
+    try:
+        path.write_bytes(b"hello\n")
+        git = hashlib.sha1(b"blob 6\0hello\n").hexdigest()  # noqa: S324
+        assert host_program._matches(str(path), 6, hashlib.sha256(b"hello\n").hexdigest())
+        assert host_program._matches(str(path), 6, f'"{git}"')
+        assert not host_program._matches(str(path), 6, hashlib.sha256(b"x").hexdigest())
+        assert not host_program._matches(str(path), 7, None)
+        assert host_program._matches(str(path), 6, "W/not-a-hash")
+    finally:
+        shutil.rmtree(path.parent)
+
+
+def test_a_note_lists_only_wfpys_own_partial_files(tmp_path: Path) -> None:
+    """A note's partial file is one of wfpy's, inside the model's folder;
+    a note naming another (the hub's ``*.incomplete``) is no note, and a
+    whole model's note takes its partial files with it."""
+    cache = tmp_path / "hub"
+    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    (folder / "blobs").mkdir(parents=True)
+    (folder / "blobs" / "e.wfpy-partial").write_bytes(b"12345")
+    request = {"model": "org/vega", "variant": "fp16"}
+    for path, read in (("blobs/e.incomplete", False), ("blobs/e.wfpy-partial", True)):
+        _write_note(folder, partials=[{"name": "a", "bytes": 9, "path": path}])
+        assert (host_program._unfinished(str(cache), request) is not None) == read, path
+    host_program._drop_pull_note(str(cache), request)
+    assert not (folder / "blobs" / "e.wfpy-partial").exists()
+    assert not (folder / host_program.PULL_NOTE).exists()
 
 
 def test_the_fields_of_a_download_are_in_its_contract() -> None:

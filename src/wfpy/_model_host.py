@@ -196,6 +196,11 @@ RATE_MIN_BYTES = 1024 * 1024
 #: What the cache holds is read from the cache, never from the note; the
 #: note is removed beside a model that is whole (``_drop_pull_note``).
 PULL_NOTE = "wfpy-pull.json"
+#: The suffix of a partial file of wfpy's own, beside the blob it will be
+#: (``blobs/<etag>.wfpy-partial``): a model's file that a download stopped
+#: or killed in flight, which the next download goes on from (`_continued`).
+#: Never the hub's ``*.incomplete``, which every end of a download removes.
+PARTIAL_SUFFIX = ".wfpy-partial"
 #: The argument that makes this file a download process (``_download_main``).
 DOWNLOAD_ARG = "--download"
 #: How long a host that ends (the end of its stdin, or its parent gone) waits,
@@ -4089,7 +4094,8 @@ def _progress_fields(
     if state is None:
         return {}
     total = int(state.get("bytesTotal") or 0)
-    done = int(state.get("bytesCached") or 0) + int(state.get("written") or 0)
+    kept = int(state.get("bytesKept") or 0)
+    done = int(state.get("bytesCached") or 0) + kept + int(state.get("written") or 0)
     known = not state.get("sizesUnknown")
     whole = done >= total and state.get("filesDone") == state.get("filesTotal")
     percent: float | None = None
@@ -4116,6 +4122,9 @@ def _progress_fields(
         "secondsLeft": left,
         "largestLeft": state.get("largestLeft"),
         "bytesReceived": received if received else None,
+        "bytesKept": kept,
+        "partialsKept": int(state.get("partialsKept") or 0),
+        "restarted": list(state.get("restarted") or []),
     }
 
 
@@ -4125,12 +4134,14 @@ def _downloaded_fields(state: dict[str, Any] | None, seconds: float) -> dict[str
     if state is None:
         return {}
     written = int(state.get("written") or 0)
+    kept = int(state.get("bytesKept") or 0)
     return {
         "filesTotal": state.get("filesTotal"),
         "filesCached": state.get("filesCached"),
         "bytesTotal": int(state.get("bytesTotal") or 0),
         "bytesCached": int(state.get("bytesCached") or 0),
-        "bytesDone": int(state.get("bytesCached") or 0) + written,
+        "bytesDone": int(state.get("bytesCached") or 0) + kept + written,
+        "bytesKept": kept,
         "bytesPerSecond": round(written / seconds, 1) if seconds > 0 else None,
     }
 
@@ -4347,11 +4358,18 @@ def _download_main(host: int) -> None:
 
     try:
         request = json.loads(sys.stdin.read() or "{}")
+        if request.get("kind") != "lora" and os.environ.get("WFPY_DOWNLOAD_XET") != "1":
+            # A model's files over plain HTTP, which a download goes on
+            # from (`_continued`); the Xet downloader keeps nothing of a
+            # file it did not finish (hf_xet 1.8.2: chunk cache 0 bytes).
+            os.environ["HF_HUB_DISABLE_XET"] = "1"
         # The hub first, and its snapshot download made one that says what
         # it will fetch, before diffusers binds it by name at its import.
         hub = importlib.import_module("huggingface_hub")
         tally = _Tally(request, send)
         setattr(hub, "snapshot_download", tally.planned(hub.snapshot_download))  # noqa: B010
+        if request.get("kind") != "lora":
+            _install_continuation(tally)
         diffusers = importlib.import_module("diffusers")
         caches.append(_hub_cache())
         tally.start(_hub_cache())
@@ -4422,6 +4440,14 @@ class _Tally:
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self._stopped = threading.Event()
         self._last: dict[str, Any] | None = None
+        #: wfpy's partial files of the model, by file name: those the last
+        #: download's note lists, and those of this one (`partial`).
+        self.partials: dict[str, dict[str, Any]] = {}
+        #: The bytes kept of each file in flight, by name.
+        self.kept: dict[str, int] = {}
+        #: The kept bytes the bars were given as their start (``initial``).
+        self.resumed = 0
+        self.restarted: list[dict[str, str]] = []
 
     def planned(self, download: Callable[..., Any]) -> Callable[..., Any]:
         """``download`` (the hub's ``snapshot_download`` or
@@ -4457,17 +4483,64 @@ class _Tally:
             for info in infos:
                 path = str(getattr(info, "local_path", "") or "")
                 size = getattr(info, "file_size", None)
+                name = str(getattr(info, "filename", ""))
+                cached = bool(getattr(info, "is_cached", False))
                 self.files[path or str(len(self.files))] = {
-                    "name": str(getattr(info, "filename", "")),
+                    "name": name,
                     "bytes": int(size) if isinstance(size, int) else None,
-                    "cached": bool(getattr(info, "is_cached", False)),
+                    "cached": cached,
                     "path": path,
                 }
+                last = self.partials.get(name)
+                if last is not None and not cached and name not in self.kept:
+                    try:
+                        self.kept[name] = os.path.getsize(last["path"])
+                    except OSError:
+                        pass
         self._say()
 
     def start(self, cache: str) -> None:
         self.cache = cache
+        folder = _repo_folder(cache, str(self.request.get("model")))
+        try:
+            with open(os.path.join(folder, PULL_NOTE), encoding="utf-8") as fp:
+                last = json.load(fp)
+        except (OSError, ValueError):
+            last = None
+        if isinstance(last, dict):
+            for entry in _note_partials(last.get("partials")) or []:
+                path = os.path.join(folder, entry["path"])
+                self.partials[entry["name"]] = {**entry, "path": path}
         threading.Thread(target=self._sample, name="download-tally", daemon=True).start()
+
+    def partial(self, name: str, path: str, size: int | None, kept: int, resumed: int) -> None:
+        """A file the download fetches into wfpy's partial file ``path``,
+        ``kept`` bytes of it there already; a partial of the same file named
+        otherwise (another revision, the file changed on the server) is
+        removed. The note is written again."""
+        with self.lock:
+            last = self.partials.get(name)
+            self.partials[name] = {"name": name, "path": path, "bytes": size}
+            self.kept[name] = kept
+            self.resumed += resumed
+        if last is not None and last["path"] != path:
+            try:
+                os.unlink(last["path"])
+            except OSError:
+                pass
+            self.say_restarted(
+                name, "changed on the server since the last download: fetched from its start"
+            )
+        self.note(again=True)
+
+    def partial_done(self, name: str) -> None:
+        with self.lock:
+            self.partials.pop(name, None)
+        self.note(again=True)
+
+    def say_restarted(self, name: str, why: str) -> None:
+        with self.lock:
+            self.restarted.append({"name": name, "why": why})
 
     def stop(self) -> None:
         self._stopped.set()
@@ -4493,8 +4566,10 @@ class _Tally:
             if not self.files:
                 return None
             files = list(self.files.values())
-            written = sum(bar.n for bar in self.bars if bar.counts == "written")
+            written = sum(bar.n for bar in self.bars if bar.counts == "written") - self.resumed
             received = sum(bar.n for bar in self.bars if bar.counts == "received")
+            kept = {name: n for name, n in self.kept.items() if n}
+            restarted = list(self.restarted)
         left = [f for f in files if not f["cached"] and not os.path.lexists(f["path"])]
         largest = max(left, key=lambda f: f["bytes"] or -1, default=None)
         return {
@@ -4506,17 +4581,21 @@ class _Tally:
             "bytesCached": sum(f["bytes"] or 0 for f in files if f["cached"]),
             "written": int(written),
             "received": int(received),
+            "bytesKept": sum(kept.values()),
+            "partialsKept": len(kept),
+            "restarted": restarted,
             "largestLeft": (
                 {"name": largest["name"], "bytes": largest["bytes"]} if largest else None
             ),
         }
 
-    def note(self) -> None:
+    def note(self, again: bool = False) -> None:
         """Write the note of this download in the model's folder of the
         cache, once that folder is the hub's (it has made it for its first
-        file): a model's, never a LoRA's. Written beside and renamed; a note
-        that cannot be written leaves the download as it is."""
-        if self.noted or self.request.get("kind") == "lora" or not self.cache:
+        file), and ``again`` when its partial files change: a model's, never
+        a LoRA's. Written beside and renamed; a note that cannot be written
+        leaves the download as it is."""
+        if (self.noted and not again) or self.request.get("kind") == "lora" or not self.cache:
             return
         folder = _repo_folder(self.cache, str(self.request.get("model")))
         if not os.path.isdir(folder):
@@ -4531,6 +4610,10 @@ class _Tally:
                 }
                 for f in self.files.values()
             ]
+            partials = [
+                {"name": p["name"], "path": os.path.relpath(p["path"], folder), "bytes": p["bytes"]}
+                for p in self.partials.values()
+            ]
         note = {
             "v": 1,
             "model": self.request.get("model"),
@@ -4538,6 +4621,7 @@ class _Tally:
             "variant": self.request.get("variant"),
             "startedAt": self.started_at,
             "files": files,
+            "partials": partials,
         }
         beside = os.path.join(folder, f".{PULL_NOTE}.{os.getpid()}.tmp")
         try:
@@ -4549,6 +4633,163 @@ class _Tally:
                 os.unlink(beside)
             except OSError:
                 pass
+
+
+#: The arguments of the hub's ``file_download._download_to_tmp_and_move``
+#: (huggingface_hub 2.8) that `_continued` takes in its place.
+_TMP_AND_MOVE = (
+    "incomplete_path",
+    "destination_path",
+    "url_to_download",
+    "headers",
+    "expected_size",
+    "filename",
+    "force_download",
+    "etag",
+    "xet_file_data",
+)
+
+
+def _install_continuation(tally: _Tally) -> bool:
+    """Put `_continued` in place of the hub's ``_download_to_tmp_and_move``,
+    which its download into the cache calls by its module's name; False,
+    and the hub as it is, where the hub has not the calls it takes."""
+    try:
+        hub_file = importlib.import_module("huggingface_hub.file_download")
+        original = getattr(hub_file, "_download_to_tmp_and_move")  # noqa: B009
+        http_get = getattr(hub_file, "http_get")  # noqa: B009
+        move = getattr(hub_file, "_chmod_and_move")  # noqa: B009
+        if not set(_TMP_AND_MOVE) <= set(inspect.signature(original).parameters):
+            return False
+        if "resume_size" not in inspect.signature(http_get).parameters:
+            return False
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return False
+    continued = _continued(hub_file, original, http_get, move, tally)
+    setattr(hub_file, "_download_to_tmp_and_move", continued)  # noqa: B010
+    return True
+
+
+def _continued(
+    hub_file: Any, original: Any, http_get: Any, move: Any, tally: _Tally
+) -> Callable[..., None]:
+    """The hub's download of one file into the cache, with a partial file
+    of wfpy's (``<blob>.wfpy-partial``) in place of its own: opened to
+    append, the bytes it holds asked of the server no more (``http_get``'s
+    ``resume_size``, a ``Range`` request; a server that answers the whole
+    file has it written again from its start), kept at any end but the
+    file's, and moved to the blob once whole. A file that went on is held
+    to the hub's size and, where the ``etag`` is one, its SHA-256 or git
+    hash before it becomes a blob; one that does not match is fetched again
+    from its start, once, and said. The Xet downloader, where it is in use,
+    is called as the hub calls it."""
+
+    def download(
+        incomplete_path: Any,
+        destination_path: Any,
+        url_to_download: str,
+        headers: dict[str, str],
+        expected_size: int | None,
+        filename: str,
+        force_download: bool,
+        etag: str | None,
+        xet_file_data: Any,
+        tqdm_class: Any = None,
+    ) -> None:
+        xet = getattr(hub_file, "is_xet_available", lambda: False)
+        if xet_file_data is not None and xet():
+            original(
+                incomplete_path=incomplete_path,
+                destination_path=destination_path,
+                url_to_download=url_to_download,
+                headers=headers,
+                expected_size=expected_size,
+                filename=filename,
+                force_download=force_download,
+                etag=etag,
+                xet_file_data=xet_file_data,
+                tqdm_class=tqdm_class,
+            )
+            return
+        destination = str(destination_path)
+        if os.path.exists(destination) and not force_download:
+            return
+        partial = destination + PARTIAL_SUFFIX
+        kept = _size_of(partial)
+        if force_download or (expected_size is not None and kept > expected_size):
+            _unlink(partial)
+            kept = 0
+        went_on = kept > 0
+        for attempt in (1, 2):
+            have = _size_of(partial)
+            resumed = have if expected_size is None or have < expected_size else 0
+            tally.partial(filename, partial, expected_size, have if attempt == 1 else 0, resumed)
+            if expected_size is None or have < expected_size:
+                with open(partial, "ab") as out:
+                    http_get(
+                        url_to_download,
+                        out,
+                        resume_size=have,
+                        headers=headers,
+                        expected_size=expected_size,
+                        displayed_filename=filename,
+                        tqdm_class=tqdm_class,
+                    )
+            if not went_on or _matches(partial, expected_size, etag):
+                break
+            if attempt == 2:
+                raise OSError(
+                    f"{filename}: fetched again from its start, and still not the file the hub "
+                    "names (its size or its hash)"
+                )
+            tally.say_restarted(
+                filename,
+                "the part kept from the last download is not the file the hub names: fetched "
+                "again from its start",
+            )
+            _unlink(partial)
+        # The hub's own move (its permissions, its rename), given paths as it
+        # is given them.
+        move(type(destination_path)(partial), destination_path)
+        tally.partial_done(filename)
+
+    download.__wrapped__ = original  # type: ignore[attr-defined]
+    return download
+
+
+def _size_of(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _matches(path: str, size: int | None, etag: str | None) -> bool:
+    """Whether the file ``path`` is the one the hub names: its size, and
+    its SHA-256 (a large file's ``etag``) or its git blob hash (a small
+    file's), where the ``etag`` is one of those."""
+    have = _size_of(path)
+    if size is not None and have != size:
+        return False
+    tag = (etag or "").strip('"').lower()
+    if re.fullmatch(r"[0-9a-f]{64}", tag):
+        digest = hashlib.sha256()
+    elif re.fullmatch(r"[0-9a-f]{40}", tag):
+        digest = hashlib.sha1()  # noqa: S324 - git's own hash of a blob
+        digest.update(b"blob %d\0" % have)
+    else:
+        return True
+    with open(path, "rb") as fp:
+        for block in iter(lambda: fp.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest() == tag
 
 
 def _bar_class(tally: _Tally) -> type:
@@ -4642,15 +4883,29 @@ def _note_files(files: Any) -> list[dict[str, Any]] | None:
     return read
 
 
+def _note_partials(partials: Any) -> list[dict[str, Any]] | None:
+    """A note's partial files of wfpy's, each a name, a size and a path
+    inside the model's folder that ends in `PARTIAL_SUFFIX`; None when one
+    does not read so (no list: none)."""
+    if partials is None:
+        return []
+    read = _note_files(partials)
+    if read is None or any(not p["path"].endswith(PARTIAL_SUFFIX) for p in read):
+        return None
+    return read
+
+
 def _unfinished(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
     """What the cache holds of what a download of wfpy's that did not
     finish wanted: read from the cache now, the note saying only what was
     wanted and when."""
     note = _pull_note(cache, request)
     files = _note_files(note.get("files")) if note is not None else None
-    if note is None or files is None:
+    partials = _note_partials(note.get("partials")) if note is not None else None
+    if note is None or files is None or partials is None:
         return None
     folder = _repo_folder(cache, str(request.get("model")))
+    kept = [_size_of(os.path.join(folder, p["path"])) for p in partials]
     have = [f for f in files if f["path"] and os.path.exists(os.path.join(folder, f["path"]))]
     started = note.get("startedAt")
     return {
@@ -4660,6 +4915,8 @@ def _unfinished(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
         "bytesHave": sum(f["bytes"] or 0 for f in have),
         "sizesUnknown": sum(1 for f in files if f["bytes"] is None),
         "startedAt": started if isinstance(started, str) else None,
+        "partialsKept": sum(1 for n in kept if n),
+        "bytesKept": sum(kept),
     }
 
 
@@ -4667,12 +4924,13 @@ def _drop_pull_note(cache: str, request: dict[str, Any]) -> None:
     """Remove the note of a download beside the model ``request`` names,
     now whole: only a note of its revision and variant, which another's
     whole copy does not make true."""
-    if _pull_note(cache, request) is None:
+    note = _pull_note(cache, request)
+    if note is None:
         return
-    try:
-        os.unlink(os.path.join(_repo_folder(cache, str(request.get("model"))), PULL_NOTE))
-    except OSError:
-        pass
+    folder = _repo_folder(cache, str(request.get("model")))
+    for partial in _note_partials(note.get("partials")) or []:
+        _unlink(os.path.join(folder, partial["path"]))
+    _unlink(os.path.join(folder, PULL_NOTE))
 
 
 # ── The model's worker ───────────────────────────────────────────────────

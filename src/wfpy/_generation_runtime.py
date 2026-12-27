@@ -2014,9 +2014,15 @@ def download_plan_said(event: dict[str, Any]) -> str:
             f"{_size(total)} for the others"
         )
     cached = int(event.get("filesCached") or 0)
+    kept, partials = int(event.get("bytesKept") or 0), int(event.get("partialsKept") or 0)
     if cached:
         said += f"; {cached} of them, {_size(event.get('bytesCached'))}, in the cache already"
-    left = max(0, total - int(event.get("bytesCached") or 0))
+    if kept:
+        said += (
+            f"; {_size(kept)} of {partials} file{'s' if partials != 1 else ''} in flight kept "
+            "from the last download"
+        )
+    left = max(0, total - int(event.get("bytesCached") or 0) - kept)
     return said + f"; {'at least ' if unknown else ''}{_size(left)} to fetch"
 
 
@@ -2077,6 +2083,7 @@ class _DownloadLines:
         self.began: str | None = None
         self.planned: str | None = None
         self.noted = False
+        self.restarts = 0
         self.last = 0.0
         self.in_place = False
 
@@ -2112,6 +2119,13 @@ class _DownloadLines:
         ):
             self.planned = named
             self.say(f"{self._lead('downloading', named)}{download_plan_said(event)}")
+        elif kind == "downloading" and len(event.get("restarted") or []) > self.restarts:
+            # A file that could not go on: said once each.
+            for restart in (event.get("restarted") or [])[self.restarts :]:
+                end_status_line()
+                lead = self._lead("downloading", named)
+                self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
+            self.restarts = len(event.get("restarted") or [])
         elif kind == "downloading":
             said = download_progress_said(event)
             if event.get("filesTotal") is None and not self.noted:

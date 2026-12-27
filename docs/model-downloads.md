@@ -25,12 +25,15 @@ From then on every `downloading` event (one a second) carries:
 | `bytesTotal` | int | the size of the files the hub gave a size for |
 | `sizesUnknown` | int | the files the hub gave no size for (0 as a rule) |
 | `bytesCached` | int | the size of the files that were in the cache |
-| `bytesDone` | int | `bytesCached` and the bytes this download has written |
+| `bytesDone` | int | `bytesCached`, `bytesKept` and the bytes this download has written |
 | `percent` | float or null | `bytesDone` of `bytesTotal`, cut to one decimal (never rounded up): 100.0 only once every byte and every file is there, 99.9 at most before; null when `sizesUnknown` is not 0 |
 | `bytesPerSecond` | float or null | the bytes written over the last 10 s (`RATE_WINDOW_S`), not the mean since the start; null in the first two seconds |
 | `secondsLeft` | int or null | what is left at that speed; null when `percent` is, or the window saw less than 1 MB written (`RATE_MIN_BYTES`: a pipeline's first files are a few hundred bytes each) |
 | `largestLeft` | object or null | `{"name": ..., "bytes": ...}`: the largest file not yet whole (the hub fetches eight at once, so it is one of those in flight or the next) |
 | `bytesReceived` | int or null | what the hub has received from the network for the model's files. Over plain HTTP the hub counts each piece as it writes it, so it equals `bytesDone` less `bytesCached`; with Xet it can run ahead of that (a file is written once its pieces are there) or stay below it (pieces the cache already had). Null before a byte is received, and for a LoRA's single file over HTTP, whose bar the hub gives no such count |
+| `bytesKept` | int | the bytes of files in flight kept from a download that did not finish (wfpy's partial files), which this one goes on from rather than fetching again |
+| `partialsKept` | int | the files those bytes are of |
+| `restarted` | list | `{"name": ..., "why": ...}` for each file that could not go on and was fetched from its start (its part kept did not match the hub's size or hash, or the file changed on the server), in order |
 
 Before the hub has answered (the first event, which has `cache`), and with a
 huggingface_hub that has no `dry_run`, these fields are absent: the event
@@ -39,7 +42,7 @@ disk) and `seconds`. A reader shows a figure only where its field is there
 and not null; wfpy never invents a total.
 
 `downloaded` adds `filesTotal`, `filesCached`, `bytesTotal`, `bytesCached`,
-`bytesDone` and `bytesPerSecond` (the mean over the whole download) to its
+`bytesKept`, `bytesDone` and `bytesPerSecond` (the mean over the whole download) to its
 `bytes`, `seconds` and `path`.
 
 A model in more than one repository (a pipeline whose card names another)
@@ -97,7 +100,17 @@ whole and has such a note (its `state` is `not-cached`):
 ```
 
 `filesHave` and `bytesHave` are what the cache holds now of what the
-download needed. A model whose download was never started by wfpy, or that
+download needed; `partialsKept` and `bytesKept` what it holds of the files
+that were in flight, in wfpy's own partial files (`blobs/<etag>.wfpy-partial`,
+listed in the note's `partials`, never the hub's `*.incomplete`), which the
+next pull or run goes on from: a model's files are fetched over plain HTTP
+(the Xet downloader keeps nothing of a file it did not finish), the server
+asked only for the bytes not kept, and a file that went on is held to the
+hub's size and SHA-256 (or git hash) before it becomes the cache's; one that
+does not match is fetched again from its start, once, and said in
+`restarted`. Those partial files are removed with the note when the model is
+whole; to give up a download nobody will go on with, remove the model's
+`*.wfpy-partial` files and its note by hand (no command does it yet). A model whose download was never started by wfpy, or that
 is whole, has no `unfinished`. The note is of the revision and variant it
 names: another revision or variant of the same model, whole, neither takes it
 as its own nor removes it. A download of a run (one allowed to download)
