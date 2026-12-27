@@ -14,6 +14,10 @@ around it:
   that cannot be written is lost, never the firing it was written in. It is
   all a library caller of `run()` gets: wfpy does not replace the streams of
   a process that is not its own.
+- `status_line`, a line of wfpy's rewritten in place on a terminal (a
+  download's progress), which the next write of anyone through `say` or a
+  kept stream ends first with a newline, so no other line is written over
+  it.
 - `keep_the_streams`, for `wfpy run` alone (the process is the run): the
   first write that finds its reader gone points the stream's descriptor at
   the null device, so that this write and every later one succeed, a task's
@@ -23,8 +27,10 @@ around it:
 
 from __future__ import annotations
 
+import _thread
 import errno
 import os
+import shutil
 import sys
 from typing import Any
 
@@ -53,9 +59,93 @@ def say(
     the program), the run goes on: a line of wfpy's never fails a firing or
     the end of a run."""
     try:
-        print(*values, sep=sep, end=end, file=file, flush=flush)
+        # The open status line ended and the line written in one hold of
+        # the lock: no status line is written between them.
+        with _status_lock:
+            end_status_line()
+            print(*values, sep=sep, end=end, file=file, flush=flush)
     except (OSError, ValueError):
         pass
+
+
+class _StatusGuard(_thread.RLock):  # type: ignore[misc]  # final in typeshed alone
+    """The lock of the status line, taken by ``with`` alone, by its own
+    thread again inside (a line `say` writes through a kept stream). Its
+    ``__enter__`` is Python, so that a Ctrl-C on the main thread as the
+    lock is taken gives it back (as ``_model_host_client._Guard``)."""
+
+    def __enter__(self, blocking: bool = True, timeout: float = -1) -> bool:
+        try:
+            return self.acquire(blocking, timeout)
+        except BaseException:
+            try:
+                self.release()
+            except RuntimeError:  # interrupted in the acquire: not taken
+                pass
+            raise
+
+
+#: The stream a status line is open on, if one is (``status_line``).
+_status_on: Any = None
+#: Held by a status line's write and its end, and by a kept stream's write
+#: on a terminal from its look for an open status line to its own write.
+_status_lock = _StatusGuard()
+#: The kept streams on a terminal whose last write did not end its line (a
+#: ``print`` writes its text, then its newline): no status line is written
+#: into it (`status_line` leaves that rewrite out).
+_lines_open: set[int] = set()
+
+
+def _raw(stream: Any) -> Any:
+    return stream._stream if isinstance(stream, _Kept) else stream
+
+
+def status_line(text: str) -> bool:
+    """Write *text* on stdout as a line rewritten in place, replacing the
+    one this wrote before, where stdout is a terminal that can rewrite a
+    line; False elsewhere (a pipe, a file, ``TERM`` unset or ``dumb``: an
+    IDE's log, Emacs' shell), and the caller says its lines as lines. The
+    text is cut to the terminal's width: a line that wraps is not rewritten
+    whole by a carriage return."""
+    global _status_on
+    stream = sys.stdout
+    if os.environ.get("TERM", "dumb") == "dumb":
+        return False
+    try:
+        if stream is None or not stream.isatty():
+            return False
+    except (AttributeError, OSError, ValueError):
+        return False
+    width = shutil.get_terminal_size((80, 24)).columns
+    if len(text) >= width:
+        text = text[: max(1, width - 2)] + "…"
+    raw = _raw(stream)
+    with _status_lock:
+        if _lines_open:
+            return True  # a line being written: this rewrite is left out
+        try:
+            raw.write("\r" + text + "\x1b[K")
+            raw.flush()
+        except (OSError, ValueError):
+            return True
+        _status_on = raw
+    return True
+
+
+def end_status_line() -> None:
+    """End an open status line with a newline, so that what is written next
+    starts on a line of its own; nothing when none is open."""
+    global _status_on
+    if _status_on is None:
+        return
+    with _status_lock:
+        stream, _status_on = _status_on, None
+        if stream is not None:
+            try:
+                stream.write("\n")
+                stream.flush()
+            except (OSError, ValueError):
+                pass
 
 
 def _to_the_null_device(fd: int) -> None:
@@ -76,6 +166,26 @@ class _Kept:
         self._stream = stream
         self._fd = fd
         self.lost = False
+        try:
+            #: Whether a status line can be open on it: its writes and the
+            #: status line's are then one at a time (`_status_lock`).
+            self.terminal = bool(stream.isatty())
+        except (AttributeError, OSError, ValueError):
+            self.terminal = False
+
+    def _beside_the_status(self, call: Any, data: Any, ends_its_line: bool) -> Any:
+        """``call(data)`` on a terminal: an open status line ended first,
+        and none written from that look to the end of the write, nor into
+        a line it leaves open."""
+        with _status_lock:
+            end_status_line()
+            try:
+                return self._kept(call, data)
+            finally:
+                if ends_its_line:
+                    _lines_open.discard(id(self))
+                else:
+                    _lines_open.add(id(self))
 
     def _kept(self, call: Any, *args: Any) -> Any:
         try:
@@ -98,11 +208,19 @@ class _Kept:
             return None
 
     def write(self, text: str) -> int:
-        written = self._kept(self._stream.write, text)
+        if text and self.terminal:
+            written = self._beside_the_status(self._stream.write, text, text.endswith("\n"))
+        else:
+            written = self._kept(self._stream.write, text)
         return len(text) if written is None else int(written)
 
     def writelines(self, lines: Any) -> None:
-        self._kept(self._stream.writelines, lines)
+        lines = list(lines)
+        if self.terminal and any(lines):
+            last = next(line for line in reversed(lines) if line)
+            self._beside_the_status(self._stream.writelines, lines, last.endswith("\n"))
+        else:
+            self._kept(self._stream.writelines, lines)
 
     def flush(self) -> None:
         self._kept(self._stream.flush)
@@ -124,8 +242,13 @@ class _KeptBuffer:
         self._text = kept
 
     def write(self, data: Any) -> int:
-        written = self._text._kept(self._buffer.write, data)
-        return len(memoryview(data)) if written is None else int(written)
+        size = len(memoryview(data))
+        if size and self._text.terminal:
+            ends = bytes(memoryview(data)[-1:]) == b"\n"
+            written = self._text._beside_the_status(self._buffer.write, data, ends)
+        else:
+            written = self._text._kept(self._buffer.write, data)
+        return size if written is None else int(written)
 
     def flush(self) -> None:
         self._text._kept(self._buffer.flush)

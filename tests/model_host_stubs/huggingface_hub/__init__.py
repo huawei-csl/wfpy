@@ -9,11 +9,20 @@ As the real ones: a look into the cache (``local_files_only``) raises
 there, and ``IncompleteSnapshotError`` where the files the repository's
 listing names, after the patterns, are not all there; a download writes the
 listing first, then each file under a partial name renamed once whole.
+``dry_run=True`` says what a download would fetch (``DryRunFileInfo``: each
+file, its size, whether it is in the cache), fetching nothing; a
+``tqdm_class`` is given the bars the real ones make of it (a class that is
+not the hub's own ``tqdm`` is called with the bar's keywords alone): a
+snapshot's ``Downloading bytes``, ``Reconstructing (incomplete total...)``,
+to which each file adds its size and its bytes, and ``Fetching N files``;
+a single file's bar has the file's name. ``WFPY_STUB_NO_SIZE`` names files,
+by commas, whose size the stand-in hub does not give.
 """
 
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import fnmatch
 import hashlib
 import json
@@ -51,7 +60,84 @@ def _read(path: str) -> str | None:
         return None
 
 
-def _fetch(repo: str, data: bytes, target: str, seconds: float) -> None:
+@dataclasses.dataclass
+class DryRunFileInfo:
+    """What a dry run says of one file, as huggingface_hub 2.8's."""
+
+    commit_hash: str
+    file_size: int | None
+    filename: str
+    local_path: str
+    is_cached: bool
+    will_download: bool
+
+
+def _update_transfer_bar(bar: Any, inc: int) -> None:
+    """As ``utils._xet_progress_reporting._update_transfer_bar``: the bytes
+    received, its total grown past them."""
+    n_after = getattr(bar, "n", 0) + inc
+    current_total = getattr(bar, "total", 0) or 0
+    if n_after > 0 and current_total < n_after:
+        bar.total = max(current_total, int(n_after * 1.25) + 1)
+    bar.update(inc)
+
+
+class _Aggregated:
+    """A snapshot's bar for each file, as its ``_AggregatedTqdm``: its
+    total added to the bars of the bytes written and received, its bytes
+    written to the one and received to the other."""
+
+    def __init__(self, written: Any, transfer: Any, total: int | None) -> None:
+        self._written = written
+        self._transfer = transfer
+        if total is not None:
+            written.total = (written.total or 0) + total
+            transfer.total = (transfer.total or 0) + total
+
+    def update(self, n: Any = 1) -> None:
+        self._written.update(n)
+
+    def update_transfer(self, n: Any = 1) -> None:
+        _update_transfer_bar(self._transfer, int(n or 0))
+
+
+class _NoBar:
+    """The hub's own bar, which ``HF_HUB_DISABLE_PROGRESS_BARS`` turns off."""
+
+    total = 0
+    n = 0
+
+    def update(self, n: Any = 1) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _bar(tqdm_class: Any, **kwargs: Any) -> Any:
+    """A bar as ``_create_progress_bar`` makes one of a class that is not
+    the hub's ``tqdm``: the class called with the bar's keywords."""
+    return _NoBar() if tqdm_class is None else tqdm_class(**kwargs)
+
+
+def _size(root: str, name: str) -> int | None:
+    if name in stub.setting("NO_SIZE").split(","):
+        return None
+    return os.path.getsize(os.path.join(root, name))
+
+
+def _dry_run(repo_id: str, wanted: list[str], root: str, commit: str) -> list[DryRunFileInfo]:
+    repo = _repo(repo_id)
+    infos = []
+    for name in wanted:
+        pointer = os.path.join(repo, "snapshots", commit, name)
+        cached = os.path.exists(pointer)
+        infos.append(DryRunFileInfo(commit, _size(root, name), name, pointer, cached, not cached))
+    stub.record("hub.dry_run", model=repo_id, files=wanted)
+    return infos
+
+
+def _fetch(repo: str, data: bytes, target: str, seconds: float, bar: Any = None) -> None:
     """One file, as huggingface_hub 2.8 fetches it: into a partial file of a
     name of its own, removed if the download raises and left if its process
     is killed; renamed to the repository's blob once whole; moved to the
@@ -64,8 +150,16 @@ def _fetch(repo: str, data: bytes, target: str, seconds: float) -> None:
         with builtins.open(partial, "wb") as out:
             pieces = 10
             for index in range(pieces):
-                out.write(data[index * len(data) // pieces : (index + 1) * len(data) // pieces])
+                piece = data[index * len(data) // pieces : (index + 1) * len(data) // pieces]
+                out.write(piece)
                 out.flush()
+                if bar is not None:
+                    # As ``file_download.http_get``: each chunk counted
+                    # written, and received where the bar takes it (a
+                    # snapshot's ``_AggregatedTqdm``).
+                    bar.update(len(piece))
+                    if callable(update_transfer := getattr(bar, "update_transfer", None)):
+                        update_transfer(len(piece))
                 time.sleep(seconds / pieces)
         os.replace(partial, blob)
     finally:
@@ -121,7 +215,14 @@ def _remote(repo_id: str, token: Any) -> tuple[str, str, list[str]]:
 
 
 def _fetch_files(
-    repo_id: str, revision: str | None, wanted: list[str], root: str, commit: str, files: list[str]
+    repo_id: str,
+    revision: str | None,
+    wanted: list[str],
+    root: str,
+    commit: str,
+    files: list[str],
+    tqdm_class: Any = None,
+    single: bool = False,
 ) -> str:
     repo = _repo(repo_id)
     for folder in ("refs", "trees", "blobs", os.path.join("snapshots", commit)):
@@ -133,13 +234,34 @@ def _fetch_files(
         json.dump(files, fp)
     stub.record("download.files", model=repo_id, files=wanted)
     per_file = stub.number("DOWNLOAD_S", 0)
+    if not single:
+        # A snapshot's bars: the bytes received, the bytes written (each
+        # file adds its size to it as its download starts), the files.
+        transfer = _bar(
+            tqdm_class, desc="Downloading bytes", total=0, initial=0, unit="B", unit_scale=True
+        )
+        written = _bar(
+            tqdm_class,
+            desc="Reconstructing (incomplete total...)",
+            total=0,
+            initial=0,
+            unit="B",
+            unit_scale=True,
+        )
+        count = _bar(tqdm_class, desc=f"Fetching {len(wanted)} files", total=len(wanted))
     for name in wanted:
         target = os.path.join(repo, "snapshots", commit, name)
-        if os.path.exists(target):
-            continue
-        with builtins.open(os.path.join(root, name), "rb") as fp:
-            data = fp.read()
-        _fetch(repo, data, target, per_file)
+        if not os.path.exists(target):
+            with builtins.open(os.path.join(root, name), "rb") as fp:
+                data = fp.read()
+            size = _size(root, name)
+            if single:
+                bar = _bar(tqdm_class, desc=name, total=size, initial=0, unit="B", unit_scale=True)
+            else:
+                bar = _Aggregated(written, transfer, size)
+            _fetch(repo, data, target, per_file, bar)
+        if not single:
+            count.update(1)
     return os.path.join(repo, "snapshots", commit)
 
 
@@ -150,7 +272,9 @@ def hf_hub_download(
     revision: str | None = None,
     token: Any = None,
     local_files_only: bool = False,
-) -> str:
+    tqdm_class: Any = None,
+    dry_run: bool = False,
+) -> Any:
     stub.record(
         "hub.file",
         model=repo_id,
@@ -158,6 +282,7 @@ def hf_hub_download(
         revision=revision,
         token=token,
         local_files_only=local_files_only,
+        dry_run=dry_run,
     )
     stub.noise("look" if local_files_only else "fetch")
     if local_files_only:
@@ -174,7 +299,11 @@ def hf_hub_download(
     root, commit, files = _remote(repo_id, token)
     if filename not in files:
         raise EntryNotFoundError(f"404 Client Error. Entry Not Found for url: {filename}")
-    snapshot = _fetch_files(repo_id, revision, [filename], root, commit, files)
+    if dry_run:
+        return _dry_run(repo_id, [filename], root, commit)[0]
+    snapshot = _fetch_files(
+        repo_id, revision, [filename], root, commit, files, tqdm_class, single=True
+    )
     return os.path.join(snapshot, filename)
 
 
@@ -186,7 +315,9 @@ def snapshot_download(
     local_files_only: bool = False,
     allow_patterns: Any = None,
     ignore_patterns: Any = None,
-) -> str:
+    tqdm_class: Any = None,
+    dry_run: bool = False,
+) -> Any:
     stub.record(
         "hub.snapshot",
         model=repo_id,
@@ -195,6 +326,7 @@ def snapshot_download(
         local_files_only=local_files_only,
         allow_patterns=allow_patterns,
         ignore_patterns=ignore_patterns,
+        dry_run=dry_run,
     )
     stub.noise("look" if local_files_only else "fetch")
     if local_files_only:
@@ -223,4 +355,6 @@ def snapshot_download(
         return snapshot
     root, commit, files = _remote(repo_id, token)
     wanted = _filtered(files, allow_patterns, ignore_patterns)
-    return _fetch_files(repo_id, revision, wanted, root, commit, files)
+    if dry_run:
+        return _dry_run(repo_id, wanted, root, commit)
+    return _fetch_files(repo_id, revision, wanted, root, commit, files, tqdm_class)

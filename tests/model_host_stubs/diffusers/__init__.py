@@ -56,7 +56,7 @@ from typing import Any
 
 import _wfpy_stub as stub
 import torch
-from huggingface_hub import _fetch, _read, _repo
+from huggingface_hub import _read, _repo, snapshot_download
 from PIL import Image
 
 from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
@@ -130,7 +130,6 @@ def _download(
         )
     if os.path.exists(os.path.join(remote, "gated")) and token != stub.setting("TOKEN"):
         raise OSError(f"401 Client Error: Access to model {model} is restricted")
-    commit = _read(os.path.join(remote, "commit")) or "0" * 40
     root = os.path.join(remote, "files")
     files = sorted(
         os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/")
@@ -147,24 +146,9 @@ def _download(
             "Pass `trust_remote_code=True` to allow loading remote code modules."
         )
     wanted = _wanted(files, variant, safetensors)
-    repo = _repo(model)
-    for folder in ("refs", "trees", "blobs", os.path.join("snapshots", commit)):
-        os.makedirs(os.path.join(repo, folder), exist_ok=True)
-    if not revision:
-        with builtins.open(os.path.join(repo, "refs", "main"), "w", encoding="utf-8") as fp:
-            fp.write(commit)
-    with builtins.open(os.path.join(repo, "trees", f"{commit}.json"), "w", encoding="utf-8") as fp:
-        json.dump(files, fp)
-    stub.record("download.files", model=model, files=wanted)
-    per_file = stub.number("DOWNLOAD_S", 0)
-    for name in wanted:
-        target = os.path.join(repo, "snapshots", commit, name)
-        if os.path.exists(target):
-            continue
-        with builtins.open(os.path.join(root, name), "rb") as fp:
-            data = fp.read()
-        _fetch(repo, data, target, per_file)
-    return os.path.join(repo, "snapshots", commit)
+    # As diffusers 0.43: the files chosen, then the hub's snapshot download
+    # of them, by the name bound when diffusers was imported.
+    return str(snapshot_download(model, revision=revision, token=token, allow_patterns=wanted))
 
 
 def _cached(model: str, revision: str | None, variant: str | None) -> str:

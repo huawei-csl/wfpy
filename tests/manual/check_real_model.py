@@ -95,6 +95,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import dataclasses
 import hashlib
 import importlib
 import importlib.util
@@ -108,6 +109,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -367,6 +369,43 @@ def drift() -> int:
             "class LocalEntryNotFoundError(FileNotFoundError, EntryNotFoundError):",
             "huggingface_hub.errors",
         ),
+        # A download's progress (``_model_host._Tally``): the hub's bars of a
+        # snapshot, a file's own bars, a class not the hub's called with
+        # the bar's keywords alone, and each file's bytes fed into the bar
+        # of the bytes written.
+        ('desc="Downloading bytes"', "huggingface_hub._snapshot_download"),
+        ('desc="Reconstructing (incomplete total...)"', "huggingface_hub._snapshot_download"),
+        (
+            "reconstruct_progress.total = (reconstruct_progress.total or 0) + total",
+            "huggingface_hub._snapshot_download",
+        ),
+        ("tqdm_class=_AggregatedTqdm", "huggingface_hub._snapshot_download"),
+        (
+            'transfer_desc=f"{displayed_filename}: downloading bytes"',
+            "huggingface_hub.file_download",
+        ),
+        ("return cls(**kwargs)", "huggingface_hub.utils.tqdm"),
+        ("cached_folder = snapshot_download(", "diffusers.pipelines.pipeline_utils"),
+        # Over plain HTTP as over Xet, each chunk received is fed into the
+        # snapshot's bar of the bytes received (``bytesReceived``), which
+        # grows its total past them; the stand-in's ``_Aggregated``.
+        (
+            'if callable(update_transfer := getattr(progress, "update_transfer", None)):',
+            "huggingface_hub.file_download",
+        ),
+        ("update_transfer(len(chunk))", "huggingface_hub.file_download"),
+        (
+            "_update_transfer_bar(transfer_progress, int(n or 0))",
+            "huggingface_hub._snapshot_download",
+        ),
+        (
+            "transfer_progress.total = (transfer_progress.total or 0) + total",
+            "huggingface_hub._snapshot_download",
+        ),
+        (
+            "bar.total = max(current_total, int(n_after * 1.25) + 1)",
+            "huggingface_hub.utils._xet_progress_reporting",
+        ),
         # Video: CogVideoX's one video a call, its frame count floored to a
         # multiple of 4 plus one, its guidance decided inside the call, the
         # 8 its check of the sides writes (its factor is 16), the 49 frames
@@ -526,6 +565,8 @@ def drift() -> int:
         checked += 1
         if text not in inspect.getsource(importlib.import_module(module_name)):
             differences.append(f"{module_name} no longer says {text!r}")
+    checked += 2
+    differences += _download_progress_holds()
     # torch's words for a module of meta tensors moved to a device, which
     # the stand-ins' ``building`` raises for a build inside another's.
     stub_spec = importlib.util.spec_from_file_location("wfpy_stub_helper", STUBS / "_wfpy_stub.py")
@@ -577,6 +618,82 @@ def drift() -> int:
     if not differences:
         print("  no difference")
     return len(differences)
+
+
+def _download_progress_holds() -> list[str]:
+    """What a download's progress and the note of an unfinished one rest
+    on, run against the real libraries without the network: diffusers takes
+    the hub's ``snapshot_download`` by its name when it is imported (the
+    download process replaces it before), a dry run says what the engine
+    reads of each file, and the hub's scan of a cache whose model folder
+    holds wfpy's note warns of nothing and counts nothing of it, and its
+    delete of the model takes the note with it."""
+    differences: list[str] = []
+    bound = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import huggingface_hub as h\n"
+            "h.snapshot_download = mark = lambda *a, **k: None\n"
+            "import diffusers.pipelines.pipeline_utils as p\n"
+            "print(p.snapshot_download is mark)",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if bound.stdout.strip() != "True":
+        differences.append(
+            "diffusers' pipeline_utils no longer takes the hub's snapshot_download by its name "
+            f"at its import: {bound.stdout.strip() or bound.stderr.strip()[-500:]}"
+        )
+    hub = importlib.import_module("huggingface_hub")
+    info_fields = {f.name for f in dataclasses.fields(hub.DryRunFileInfo)}
+    for name in ("file_size", "filename", "local_path", "is_cached"):
+        if name not in info_fields:
+            differences.append(f"huggingface_hub.DryRunFileInfo has no {name}")
+    host = _host_module()
+    scratch = HERE.parents[1] / ".tmp"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as cache:
+        commit = "a" * 40
+        repo = Path(cache) / "models--org--noted"
+        (repo / "blobs").mkdir(parents=True)
+        (repo / "blobs" / ("b" * 64)).write_bytes(b"x" * 1000)
+        (repo / "refs").mkdir()
+        (repo / "refs" / "main").write_text(commit)
+        (repo / "snapshots" / commit).mkdir(parents=True)
+        (repo / "snapshots" / commit / "model_index.json").symlink_to(
+            Path("..", "..", "blobs", "b" * 64)
+        )
+        (repo / host.PULL_NOTE).write_text('{"v": 1, "files": []}' + " " * 5000)
+        scanned = hub.scan_cache_dir(cache)
+        if scanned.warnings:
+            differences.append(
+                f"the hub's scan of a cache with wfpy's note warns: {scanned.warnings}"
+            )
+        (found,) = scanned.repos
+        if (found.size_on_disk, found.nb_files) != (1000, 1):
+            differences.append(
+                "the hub's scan counts wfpy's note: "
+                f"{found.size_on_disk} bytes, {found.nb_files} files for one file of 1000"
+            )
+        scanned.delete_revisions(commit).execute()
+        if repo.exists():
+            differences.append(
+                "the hub's delete of a model leaves its folder: "
+                f"{sorted(p.name for p in repo.iterdir())}"
+            )
+    return differences
+
+
+def _host_module() -> Any:
+    spec = importlib.util.spec_from_file_location("wfpy_model_host", HOST_FILE)
+    assert spec is not None and spec.loader is not None
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+    return host
 
 
 # ── The runs (on wfpy's python) ──────────────────────────────────────────

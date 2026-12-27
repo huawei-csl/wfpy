@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from wfpy._stdio_runtime import say
+from wfpy._stdio_runtime import end_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused
 
 if TYPE_CHECKING:
@@ -1952,15 +1952,19 @@ def _with_context(exc: Exception, instance: str, model: str, host: str) -> Excep
 
 # ── Downloads: what a run says of them, and `wfpy models` ─────────────────
 
-#: How often a download that goes on says how far it is, in the run's log;
-#: its events (``agent.generation.downloading``) come every second.
+#: How often a download that goes on says how far it is where its lines are
+#: not a terminal (a run's log, a pipe); on a terminal, one line rewritten in
+#: place at each of its events (``agent.generation.downloading``), one a
+#: second.
 PROGRESS_LINE_S = 10.0
-#: What a progress line's figure is: the bytes of the repository's files on
-#: disk (``_model_host._blob_bytes``). The hub's Xet downloader (``hf_xet``)
-#: holds a file in memory and writes it when it is whole, so the figure can
-#: stay near 0 for minutes and then jump; said once, on the first line.
+#: What a progress line's figure is where the hub could not say what it
+#: would fetch (a huggingface_hub without ``dry_run``): the bytes of the
+#: repository's files on disk (``_model_host._blob_bytes``). The hub's Xet
+#: downloader (``hf_xet``) holds a file in memory and writes it when it is
+#: whole, so the figure can stay near 0 for minutes and then jump; said
+#: once, on the first such line.
 ON_DISK_NOTE = (
-    "the figures below are the bytes on disk, and the hub's downloader can hold a file "
+    "the figures are the bytes on disk, and the hub's downloader can hold a file "
     "in memory until it is whole"
 )
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
@@ -1970,24 +1974,114 @@ def _megabytes(count: Any) -> str:
     return f"{int(count or 0) / (1024 * 1024):,.0f} MB"
 
 
+def _size(count: Any) -> str:
+    """A size as a person reads it: KB below a MB, MB below a GB, GB with
+    two decimals."""
+    count = int(count or 0)
+    if count >= 1024**3:
+        return f"{count / 1024**3:,.2f} GB"
+    if 0 < count < 1024**2:
+        return f"{max(1, round(count / 1024))} KB"
+    return _megabytes(count)
+
+
+def _speed(per_second: Any) -> str:
+    per_second = float(per_second or 0)
+    if per_second >= 1024**2:
+        return f"{per_second / 1024**2:,.1f} MB/s"
+    return f"{per_second / 1024:,.0f} KB/s"
+
+
+def _duration(seconds: Any) -> str:
+    seconds = int(round(float(seconds or 0)))
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min {seconds % 60:02d} s"
+    return f"{seconds // 3600} h {seconds % 3600 // 60:02d} min"
+
+
+def download_plan_said(event: dict[str, Any]) -> str:
+    """What a download will fetch, said once the hub has answered: its
+    files and their size, those in the cache already, what is left. A size
+    the hub did not give is said, and no total is made up for it."""
+    files, total = int(event.get("filesTotal") or 0), int(event.get("bytesTotal") or 0)
+    unknown = int(event.get("sizesUnknown") or 0)
+    said = f"{files} files, {_size(total)}"
+    if unknown:
+        said = (
+            f"{files} files, {unknown} of them of a size the hub does not give; "
+            f"{_size(total)} for the others"
+        )
+    cached = int(event.get("filesCached") or 0)
+    if cached:
+        said += f"; {cached} of them, {_size(event.get('bytesCached'))}, in the cache already"
+    left = max(0, total - int(event.get("bytesCached") or 0))
+    return said + f"; {'at least ' if unknown else ''}{_size(left)} to fetch"
+
+
+def download_progress_said(event: dict[str, Any]) -> str:
+    """How far a download is: done of the total, the percentage, the files,
+    the speed over the last seconds and the time left, each where known;
+    the bytes on disk where the hub could not say what it would fetch."""
+    if event.get("filesTotal") is None:
+        return f"{_megabytes(event.get('bytes'))} on disk so far, in {event.get('seconds')} s"
+    said = f"{_size(event.get('bytesDone'))} of {_size(event.get('bytesTotal'))}"
+    if event.get("percent") is not None:
+        said += f" ({float(event['percent']):.1f}%)"
+    said += f", {event.get('filesDone')} of {event.get('filesTotal')} files"
+    if event.get("bytesPerSecond") is not None:
+        said += f", {_speed(event['bytesPerSecond'])}"
+    if event.get("secondsLeft") is not None:
+        said += f", {_duration(event['secondsLeft'])} left"
+    return said
+
+
+def download_end_said(event: dict[str, Any]) -> str:
+    """A download's end: what it fetched, in how long, and its mean speed."""
+    if event.get("bytesTotal") is None:
+        return f"{_megabytes(event.get('bytes'))} in {event.get('seconds')} s"
+    fetched = max(0, int(event.get("bytesDone") or 0) - int(event.get("bytesCached") or 0))
+    said = f"{_size(fetched)} in {_duration(event.get('seconds'))}"
+    if event.get("bytesPerSecond"):
+        said += f", {_speed(event['bytesPerSecond'])} on average"
+    if event.get("filesCached"):
+        said += f"; {_size(event.get('bytesDone'))} in the cache in all"
+    return said
+
+
 class _DownloadLines:
-    """The lines a download writes to the run's log: one before it starts,
-    naming the model and the host, one every ``PROGRESS_LINE_S`` while it
-    goes on, and one at its end."""
+    """The lines a download writes: one before it starts, naming the model
+    and the host, one with what it will fetch once the hub has said, how far
+    it is (on a terminal one line rewritten in place at each event, else a
+    line every ``PROGRESS_LINE_S``), and one at its end. A run's lines
+    (``prefix`` its agent's) name the model on each; ``wfpy models pull``'s
+    (no prefix) are indented under the first."""
 
     def __init__(
         self,
         prefix: str,
-        table: ModelTable,
+        table: ModelTable | LoraTable,
         host: str,
         loras: dict[str, LoraTable] | None = None,
+        *,
+        lora: bool = False,
+        say_line: Any = None,
     ) -> None:
         self.prefix = prefix
         self.table = table
         self.host = host
         self.loras = loras or {}
+        self.lora = lora
+        self.say = say_line or say
         self.began: str | None = None
+        self.planned: str | None = None
+        self.noted = False
         self.last = 0.0
+        self.in_place = False
+
+    def _lead(self, verb: str, named: str) -> str:
+        return f"{self.prefix}: {verb} {named}: " if self.prefix else "  "
 
     def event(self, event: dict[str, Any]) -> None:
         """A download's event: of the model, or of the LoRA its ``lora``
@@ -1997,27 +2091,40 @@ class _DownloadLines:
         named = lora.name if lora is not None else self.table.name
         if kind == "downloading" and event.get("cache") is not None and self.began != named:
             self.began = named
+            self.planned = None
+            self.noted = False
             self.last = time.monotonic()
-            what = (
-                f"LoRA {describe_lora(lora)}"
-                if lora is not None
-                else f"model {describe_model(self.table)}"
+            if lora is not None or self.lora:
+                what = f"LoRA {describe_lora(lora or self.table)}"  # type: ignore[arg-type]
+            elif self.prefix:
+                what = f"model {describe_model(self.table)}"  # type: ignore[arg-type]
+            else:
+                what = describe_model(self.table)  # type: ignore[arg-type]
+            lead = f"{self.prefix}: " if self.prefix else ""
+            self.say(
+                f"{lead}downloading {what} into the Hugging Face cache of host "
+                f"'{self.host}' ({event.get('cache')})"
             )
-            say(
-                f"{self.prefix}: downloading {what} into the Hugging Face cache of host "
-                f"'{self.host}' ({event.get('cache')}); {ON_DISK_NOTE}"
-            )
-        elif kind == "downloading" and time.monotonic() - self.last >= PROGRESS_LINE_S:
-            self.last = time.monotonic()
-            say(
-                f"{self.prefix}: downloading {named}: {_megabytes(event.get('bytes'))} "
-                f"on disk so far, in {event.get('seconds')} s"
-            )
+        elif (
+            kind == "downloading"
+            and event.get("filesTotal") is not None
+            and (self.planned != named)
+        ):
+            self.planned = named
+            self.say(f"{self._lead('downloading', named)}{download_plan_said(event)}")
+        elif kind == "downloading":
+            said = download_progress_said(event)
+            if event.get("filesTotal") is None and not self.noted:
+                self.noted = True
+                said += f"; {ON_DISK_NOTE}"
+            if status_line(f"{self._lead('downloading', named)}{said}"):
+                self.in_place = True
+            elif time.monotonic() - self.last >= PROGRESS_LINE_S:
+                self.last = time.monotonic()
+                self.say(f"{self._lead('downloading', named)}{said}")
         elif kind == "downloaded":
-            say(
-                f"{self.prefix}: downloaded {named}: {_megabytes(event.get('bytes'))} "
-                f"in {event.get('seconds')} s"
-            )
+            end_status_line()
+            self.say(f"{self._lead('downloaded', named)}{download_end_said(event)}")
 
 
 def _video_figures(item: dict[str, Any], asked: Any, rule: Any) -> str:
@@ -2218,11 +2325,13 @@ def pull_model(
     revision: str | None = None,
     download: bool = True,
     say: Any = print,
+    progress: Any = None,
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
     put in its host's cache (or, with ``download`` false, whether it is
     there). The host is started and ended here. A folder is not pulled: it
-    is loaded where it is."""
+    is loaded where it is. ``progress``, where given, gets each event of the
+    download (``downloading``, ``downloaded``) in place of the lines."""
     import types
 
     from wfpy import connectors
@@ -2244,21 +2353,7 @@ def pull_model(
             f"model {name!r} is the folder {model_id}, which a run loads where it is: a folder is "
             "not pulled"
         )
-    said: list[float] = []
-
-    def on_event(event: dict[str, Any]) -> None:
-        if event.get("event") == "downloading" and not said:
-            said.append(time.monotonic())
-            say(
-                f"downloading {describe_model(table)} into the Hugging Face cache of host "
-                f"'{resolved.host.name}' ({event.get('cache')}); {ON_DISK_NOTE}"
-            )
-        elif event.get("event") == "downloading" and time.monotonic() - said[-1] >= PROGRESS_LINE_S:
-            said.append(time.monotonic())
-            say(f"  {_megabytes(event.get('bytes'))} on disk so far, in {event.get('seconds')} s")
-        elif event.get("event") == "downloaded":
-            say(f"  {_megabytes(event.get('bytes'))} in {event.get('seconds')} s")
-
+    on_event = progress or _DownloadLines("", table, resolved.host.name, say_line=say).event
     generations = Generations()
     REGISTRY.run_started()
     try:
@@ -2313,6 +2408,7 @@ def pull_lora(
     download: bool = True,
     host: str | None = None,
     say: Any = print,
+    progress: Any = None,
 ) -> dict[str, Any]:
     """``wfpy models pull --lora``: the LoRA ``options["loras"]`` would name
     by ``name``, put in the cache of its host (``lora_host``), or with
@@ -2330,20 +2426,7 @@ def pull_lora(
             "not pulled"
         )
     spec = _host_spec(lora_host(workspace, host))
-    said: list[float] = []
-
-    def on_event(event: dict[str, Any]) -> None:
-        if event.get("event") == "downloading" and not said:
-            said.append(time.monotonic())
-            say(
-                f"downloading LoRA {describe_lora(table)} into the Hugging Face cache of host "
-                f"'{spec.name}' ({event.get('cache')}); {ON_DISK_NOTE}"
-            )
-        elif event.get("event") == "downloading" and time.monotonic() - said[-1] >= PROGRESS_LINE_S:
-            said.append(time.monotonic())
-            say(f"  {_megabytes(event.get('bytes'))} on disk so far, in {event.get('seconds')} s")
-        elif event.get("event") == "downloaded":
-            say(f"  {_megabytes(event.get('bytes'))} in {event.get('seconds')} s")
+    on_event = progress or _DownloadLines("", table, spec.name, lora=True, say_line=say).event
 
     request = {
         "op": "pull",

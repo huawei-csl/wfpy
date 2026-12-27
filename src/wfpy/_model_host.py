@@ -179,6 +179,23 @@ _EARLY_CANCELS = 256
 _FAKE_MAX_PIXELS = 2048 * 2048
 #: How often a download says how far it is (the event ``downloading``).
 DOWNLOAD_REPORT_S = 1.0
+#: How often a download process tells its host what it has written.
+DOWNLOAD_SAMPLE_S = 0.5
+#: The window over which a download's speed is measured: the bytes written
+#: in its last seconds, not the mean since its start.
+RATE_WINDOW_S = 10.0
+#: The shortest span of that window that gives a speed.
+RATE_MIN_SPAN_S = 2.0
+#: The least a window must have seen written to give a time left: the
+#: first files of a pipeline are a few hundred bytes each, and a speed
+#: measured on them would say hours.
+RATE_MIN_BYTES = 1024 * 1024
+#: The note of a download of wfpy's, in the model's folder of the Hugging
+#: Face cache (beside ``blobs``, ``refs`` and ``snapshots``, which are all
+#: the hub's own tools read there): that a pull began, what it wanted, when.
+#: What the cache holds is read from the cache, never from the note; the
+#: note is removed beside a model that is whole (``_drop_pull_note``).
+PULL_NOTE = "wfpy-pull.json"
 #: The argument that makes this file a download process (``_download_main``).
 DOWNLOAD_ARG = "--download"
 #: How long a host that ends (the end of its stdin, or its parent gone) waits,
@@ -1174,6 +1191,8 @@ class DiffusersEngine(Engine):
             return None, exc.message
         if missing:
             return None, f"the copy in the cache lacks the weights of {', '.join(missing)}"
+        # Whole: a note of a download that did not finish is no longer true.
+        _drop_pull_note(_hub_cache(), request)
         return folder, ""
 
     def _folder(self, request: dict[str, Any], job: Job) -> str:
@@ -1304,7 +1323,11 @@ class DiffusersEngine(Engine):
                 )
             downloaded = True
         if folder is None:
-            return {"cached": False, "reason": why, "cache": _hub_cache()}
+            reply: dict[str, Any] = {"cached": False, "reason": why, "cache": _hub_cache()}
+            unfinished = _unfinished(_hub_cache(), request)
+            if unfinished is not None:
+                reply["unfinished"] = unfinished
+            return reply
         index = _model_index(folder, label)
         _check_folder(folder, index, label, self._diffusers)
         # A tokenizer this host cannot read is said by the check too.
@@ -3925,9 +3948,25 @@ def _run_download(
         env=env,
     )
     download = _Download(proc, cache)
-    out = b""
+    assert proc.stdout is not None
+    said = _DownloadSaid(proc.stdout)
+    rate = _Rate()
+
+    def report() -> None:
+        now = time.monotonic()
+        state = said.state
+        if state is not None:
+            rate.add(now, int(state.get("written") or 0))
+        job.send(
+            "downloading",
+            bytes=max(0, _blob_bytes(blobs) - before),
+            seconds=round(now - started, 1),
+            **_progress_fields(state, rate.per_second(), rate.seen()),
+            **of,
+        )
+
     try:
-        assert proc.stdin is not None and proc.stdout is not None
+        assert proc.stdin is not None
         fields = ("model", "revision", "variant", "tokenEnv", "kind", "weightName")
         try:
             proc.stdin.write(json.dumps({k: request.get(k) for k in fields}).encode("utf-8"))
@@ -3935,6 +3974,7 @@ def _run_download(
         except OSError:
             pass  # it ended at once: its status says how
         next_report = started + DOWNLOAD_REPORT_S
+        planned = False
         while proc.poll() is None:
             if job.cancel.cancelled.wait(_POLL_S):
                 raise Cancelled()
@@ -3942,21 +3982,20 @@ def _run_download(
                 # Its worker is gone: the download is ended, its partial files
                 # removed (``download.end``), and the load answered.
                 raise asker._gone("download")
-            if time.monotonic() >= next_report:
-                job.send(
-                    "downloading",
-                    bytes=max(0, _blob_bytes(blobs) - before),
-                    seconds=round(time.monotonic() - started, 1),
-                    **of,
-                )
+            if not planned and said.state is not None:
+                # What the download will fetch is said before its first byte.
+                planned = True
+                report()
+            elif time.monotonic() >= next_report:
+                report()
                 next_report += DOWNLOAD_REPORT_S
-        out = proc.stdout.read()
+        said.join(DOWNLOAD_END_S)
     finally:
         download.end(DOWNLOAD_END_S)
         for stream in (proc.stdin, proc.stdout):
             if stream is not None:
                 stream.close()
-    answer = _last_json(out)
+    answer = said.answer
     if not answer.get("ok"):
         raise HostError(
             str(answer.get("code") or "download-failed"),
@@ -3967,13 +4006,133 @@ def _run_download(
             ),
             lora=of.get("lora"),
         )
+    seconds = time.monotonic() - started
     job.send(
         "downloaded",
         bytes=max(0, _blob_bytes(blobs) - before),
-        seconds=round(time.monotonic() - started, 1),
+        seconds=round(seconds, 1),
         path=answer.get("path"),
+        **_downloaded_fields(said.state, seconds),
         **of,
     )
+
+
+class _DownloadSaid:
+    """What a download process says on its stdout, read on a thread of its
+    own: a ``progress`` line every ``DOWNLOAD_SAMPLE_S`` once it knows what
+    it will fetch (``state``, the last one), and its answer, the last line."""
+
+    def __init__(self, stream: IO[bytes]) -> None:
+        self.state: dict[str, Any] | None = None
+        self.answer: dict[str, Any] = {}
+        self._thread = threading.Thread(
+            target=self._read, args=(stream,), name="download-said", daemon=True
+        )
+        self._thread.start()
+
+    def _read(self, stream: IO[bytes]) -> None:
+        try:
+            for raw in stream:
+                try:
+                    line = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(line, dict):
+                    continue
+                if isinstance(line.get("progress"), dict):
+                    self.state = line["progress"]
+                elif "ok" in line:
+                    self.answer = line
+        except (OSError, ValueError):
+            pass  # the stream closed under the read: the download was ended
+
+    def join(self, timeout: float) -> None:
+        self._thread.join(timeout)
+
+
+class _Rate:
+    """A download's speed over its last ``RATE_WINDOW_S``: the bytes written
+    between the window's first reading and its last, over the time between."""
+
+    def __init__(self) -> None:
+        self._readings: collections.deque[tuple[float, int]] = collections.deque()
+
+    def add(self, now: float, written: int) -> None:
+        self._readings.append((now, written))
+        while len(self._readings) > 2 and now - self._readings[1][0] >= RATE_WINDOW_S:
+            self._readings.popleft()
+
+    def per_second(self) -> float | None:
+        if len(self._readings) < 2:
+            return None
+        (first, was), (last, now) = self._readings[0], self._readings[-1]
+        if last - first < RATE_MIN_SPAN_S:
+            return None
+        return round(max(0, now - was) / (last - first), 1)
+
+    def seen(self) -> int:
+        """The bytes written over the window."""
+        if len(self._readings) < 2:
+            return 0
+        return max(0, self._readings[-1][1] - self._readings[0][1])
+
+
+def _progress_fields(
+    state: dict[str, Any] | None, per_second: float | None, seen: int | None = None
+) -> dict[str, Any]:
+    """The fields of a ``downloading`` event that say how far the download
+    is, from its process's last ``progress`` line; none before it has one
+    (before the hub has said what it will fetch, or a hub without
+    ``dry_run``). A percentage and a time left only where every file's size
+    is known: no total is invented; a time left only from a window that saw
+    ``RATE_MIN_BYTES`` written (``seen``)."""
+    if state is None:
+        return {}
+    total = int(state.get("bytesTotal") or 0)
+    done = int(state.get("bytesCached") or 0) + int(state.get("written") or 0)
+    known = not state.get("sizesUnknown")
+    whole = done >= total and state.get("filesDone") == state.get("filesTotal")
+    percent: float | None = None
+    if known and total:
+        # Cut, never rounded up, and 100 only once the download is whole:
+        # every byte and every file (a file is done once it is linked).
+        percent = min(99.9, math.floor(1000 * done / total) / 10)
+    if known and whole:
+        percent = 100.0
+    left = None
+    if percent is not None and per_second and (seen is None or seen >= RATE_MIN_BYTES):
+        left = math.ceil(max(0, total - done) / per_second)
+    received = state.get("received")
+    return {
+        "filesTotal": state.get("filesTotal"),
+        "filesCached": state.get("filesCached"),
+        "filesDone": state.get("filesDone"),
+        "bytesTotal": total,
+        "sizesUnknown": state.get("sizesUnknown"),
+        "bytesCached": state.get("bytesCached"),
+        "bytesDone": done,
+        "percent": percent,
+        "bytesPerSecond": per_second,
+        "secondsLeft": left,
+        "largestLeft": state.get("largestLeft"),
+        "bytesReceived": received if received else None,
+    }
+
+
+def _downloaded_fields(state: dict[str, Any] | None, seconds: float) -> dict[str, Any]:
+    """What the ``downloaded`` event adds of the plan: the sizes, and the
+    mean speed over the whole download."""
+    if state is None:
+        return {}
+    written = int(state.get("written") or 0)
+    return {
+        "filesTotal": state.get("filesTotal"),
+        "filesCached": state.get("filesCached"),
+        "bytesTotal": int(state.get("bytesTotal") or 0),
+        "bytesCached": int(state.get("bytesCached") or 0),
+        "bytesDone": int(state.get("bytesCached") or 0) + written,
+        "bytesPerSecond": round(written / seconds, 1) if seconds > 0 else None,
+    }
 
 
 class _Download:
@@ -4177,20 +4336,34 @@ def _download_main(host: int) -> None:
     threading.Thread(
         target=_watch_parent, args=(parent, None, "the model host"), name="parent", daemon=True
     ).start()
+    out = os.fdopen(answer_fd, "w", encoding="utf-8")
+    out_lock = threading.Lock()
+    tally: _Tally | None = None
+
+    def send(line: dict[str, Any]) -> None:
+        with out_lock:
+            out.write(json.dumps(line) + "\n")
+            out.flush()
+
     try:
         request = json.loads(sys.stdin.read() or "{}")
+        # The hub first, and its snapshot download made one that says what
+        # it will fetch, before diffusers binds it by name at its import.
+        hub = importlib.import_module("huggingface_hub")
+        tally = _Tally(request, send)
+        setattr(hub, "snapshot_download", tally.planned(hub.snapshot_download))  # noqa: B010
         diffusers = importlib.import_module("diffusers")
         caches.append(_hub_cache())
+        tally.start(_hub_cache())
         token_env = request.get("tokenEnv")
         # No token unless the table names the variable that holds one.
         token = os.environ.get(str(token_env)) if token_env else False
         if request.get("kind") == "lora":
             # A LoRA: its one file, or the .safetensors files at the top of
             # its repository, which the engine chooses among.
-            hub = importlib.import_module("huggingface_hub")
             revision = request.get("revision") or None
             if request.get("weightName"):
-                path = hub.hf_hub_download(
+                path = tally.planned(hub.hf_hub_download)(
                     str(request.get("model")),
                     str(request["weightName"]),
                     revision=revision,
@@ -4212,10 +4385,294 @@ def _download_main(host: int) -> None:
             half = MAX_ERROR_CHARS // 2
             message = message[:half] + " [cut] " + message[-half:]
         answer = {"ok": False, "code": code, "message": message}
-    with os.fdopen(answer_fd, "w", encoding="utf-8") as out:
-        out.write(json.dumps(answer) + "\n")
+    try:
+        # The last state first: the host's figures at the end are the
+        # download's whole.
+        if tally is not None:
+            tally.stop()
+        send(answer)
+    except (OSError, ValueError):
+        pass  # the host is gone: no one reads the answer
     sys.stderr.flush()
     os._exit(0)
+
+
+class _Tally:
+    """What a download process will fetch and has written, said to its host
+    as a ``progress`` line every ``DOWNLOAD_SAMPLE_S`` once known.
+
+    What it will fetch is the hub's own answer, asked before the download by
+    the same call with ``dry_run=True`` (huggingface_hub 1.x and 2.x): each
+    file, its size where the hub gives one, and whether it is in the cache.
+    What it has written is counted by the progress bars the hub is given
+    (``tqdm_class``, ``_bar_class``): a snapshot's bar of the bytes written,
+    to which each file's download adds its size and its bytes, or a single
+    file's own bar. A hub without ``dry_run`` or ``tqdm_class`` is called
+    as it is, and the host then says what it can see on disk."""
+
+    def __init__(self, request: dict[str, Any], send: Callable[[dict[str, Any]], None]) -> None:
+        self.request = request
+        self.send = send
+        self.lock = threading.Lock()
+        self.files: dict[str, dict[str, Any]] = {}
+        self.bars: list[Any] = []
+        self.bar = _bar_class(self)
+        self.cache = ""
+        self.noted = False
+        self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self._stopped = threading.Event()
+        self._last: dict[str, Any] | None = None
+
+    def planned(self, download: Callable[..., Any]) -> Callable[..., Any]:
+        """``download`` (the hub's ``snapshot_download`` or
+        ``hf_hub_download``), asked first what it will fetch, then called
+        with the tally's progress bars; as it is where the hub cannot be
+        asked, and for a look into the cache."""
+        try:
+            parameters = inspect.signature(download).parameters
+        except (TypeError, ValueError):
+            return download
+        if "dry_run" not in parameters or "tqdm_class" not in parameters:
+            return download
+
+        def planned_download(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("local_files_only") or kwargs.get("dry_run") or kwargs.get("tqdm_class"):
+                return download(*args, **kwargs)
+            try:
+                plan = download(*args, **{**kwargs, "dry_run": True})
+            except Exception:  # noqa: BLE001 - the download that follows says it
+                plan = None
+            if plan is not None:
+                self.plan(plan if isinstance(plan, list) else [plan])
+            return download(*args, **{**kwargs, "tqdm_class": self.bar})
+
+        planned_download.__wrapped__ = download  # type: ignore[attr-defined]
+        return planned_download
+
+    def plan(self, infos: list[Any]) -> None:
+        """The files of a download (the hub's ``DryRunFileInfo``), added to
+        those of the downloads before it in this process (a pipeline whose
+        card names another repository)."""
+        with self.lock:
+            for info in infos:
+                path = str(getattr(info, "local_path", "") or "")
+                size = getattr(info, "file_size", None)
+                self.files[path or str(len(self.files))] = {
+                    "name": str(getattr(info, "filename", "")),
+                    "bytes": int(size) if isinstance(size, int) else None,
+                    "cached": bool(getattr(info, "is_cached", False)),
+                    "path": path,
+                }
+        self._say()
+
+    def start(self, cache: str) -> None:
+        self.cache = cache
+        threading.Thread(target=self._sample, name="download-tally", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stopped.set()
+        self._say()
+
+    def _sample(self) -> None:
+        while not self._stopped.wait(DOWNLOAD_SAMPLE_S):
+            self._say()
+
+    def _say(self) -> None:
+        state = self.state()
+        if state is None or state == self._last:
+            return
+        self._last = state
+        self.note()
+        try:
+            self.send({"progress": state})
+        except (OSError, ValueError):
+            pass
+
+    def state(self) -> dict[str, Any] | None:
+        with self.lock:
+            if not self.files:
+                return None
+            files = list(self.files.values())
+            written = sum(bar.n for bar in self.bars if bar.counts == "written")
+            received = sum(bar.n for bar in self.bars if bar.counts == "received")
+        left = [f for f in files if not f["cached"] and not os.path.lexists(f["path"])]
+        largest = max(left, key=lambda f: f["bytes"] or -1, default=None)
+        return {
+            "filesTotal": len(files),
+            "filesCached": sum(1 for f in files if f["cached"]),
+            "filesDone": len(files) - len(left),
+            "bytesTotal": sum(f["bytes"] or 0 for f in files),
+            "sizesUnknown": sum(1 for f in files if f["bytes"] is None),
+            "bytesCached": sum(f["bytes"] or 0 for f in files if f["cached"]),
+            "written": int(written),
+            "received": int(received),
+            "largestLeft": (
+                {"name": largest["name"], "bytes": largest["bytes"]} if largest else None
+            ),
+        }
+
+    def note(self) -> None:
+        """Write the note of this download in the model's folder of the
+        cache, once that folder is the hub's (it has made it for its first
+        file): a model's, never a LoRA's. Written beside and renamed; a note
+        that cannot be written leaves the download as it is."""
+        if self.noted or self.request.get("kind") == "lora" or not self.cache:
+            return
+        folder = _repo_folder(self.cache, str(self.request.get("model")))
+        if not os.path.isdir(folder):
+            return
+        self.noted = True
+        with self.lock:
+            files = [
+                {
+                    "name": f["name"],
+                    "bytes": f["bytes"],
+                    "path": os.path.relpath(f["path"], folder) if f["path"] else "",
+                }
+                for f in self.files.values()
+            ]
+        note = {
+            "v": 1,
+            "model": self.request.get("model"),
+            "revision": self.request.get("revision"),
+            "variant": self.request.get("variant"),
+            "startedAt": self.started_at,
+            "files": files,
+        }
+        beside = os.path.join(folder, f".{PULL_NOTE}.{os.getpid()}.tmp")
+        try:
+            with open(beside, "w", encoding="utf-8") as fp:
+                json.dump(note, fp)
+            os.replace(beside, os.path.join(folder, PULL_NOTE))
+        except OSError:
+            try:
+                os.unlink(beside)
+            except OSError:
+                pass
+
+
+def _bar_class(tally: _Tally) -> type:
+    """The progress bar a download process gives the hub (``tqdm_class``):
+    it draws nothing and counts. The hub makes one with ``unit="B"`` for the
+    bytes written (a snapshot's ``Reconstructing ...``, a file's own) and
+    one for the bytes its Xet downloader receives (``Downloading bytes``,
+    ``<file>: downloading bytes``), and one for the files done, which is not
+    counted here: a file is done when its link in the snapshot is there."""
+
+    def _nothing(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    class Bar:
+        def __init__(self, iterable: Any = None, *args: Any, **kwargs: Any) -> None:
+            self.iterable = iterable
+            self.total = kwargs.get("total")
+            self.n = kwargs.get("initial") or 0
+            self.desc = str(kwargs.get("desc") or "")
+            self.unit = kwargs.get("unit")
+            self.counts: str | None = None
+            if self.unit == "B":
+                self.counts = "received" if "downloading bytes" in self.desc.lower() else "written"
+                with tally.lock:
+                    tally.bars.append(self)
+
+        def update(self, n: Any = 1) -> None:
+            with tally.lock:
+                self.n += n or 0
+
+        def __iter__(self) -> Any:
+            return iter(self.iterable or ())
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+        @property
+        def format_dict(self) -> dict[str, Any]:
+            return {"n": self.n, "total": self.total, "rate": None, "elapsed": 0}
+
+        def __getattr__(self, name: str) -> Any:
+            # A method of tqdm's that draws (refresh, close, set_postfix_str,
+            # set_description, ...): nothing to draw.
+            if name.startswith("__"):
+                raise AttributeError(name)
+            return _nothing
+
+    return Bar
+
+
+def _pull_note(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
+    """The note of a download of wfpy's of the model ``request`` names, in
+    its folder of the cache, where one is there for the same revision and
+    variant, and reads as one (`_note_files`): a note another program
+    wrote, or a hand edit, is no note."""
+    path = os.path.join(_repo_folder(cache, str(request.get("model"))), PULL_NOTE)
+    try:
+        with open(path, encoding="utf-8") as fp:
+            note = json.load(fp)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(note, dict) or _note_files(note.get("files")) is None:
+        return None
+    for key in ("model", "revision", "variant"):
+        if (note.get(key) or None) != (request.get(key) or None):
+            return None
+    return note
+
+
+def _note_files(files: Any) -> list[dict[str, Any]] | None:
+    """A note's files, each a name, a size (an int, or None where the hub
+    gave none) and a path inside the model's folder (relative, and no
+    ``..`` leaves it); None when one does not read so."""
+    if not isinstance(files, list):
+        return None
+    read = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            return None
+        size, path = entry.get("bytes"), entry.get("path", "")
+        if size is not None and (isinstance(size, bool) or not isinstance(size, int)):
+            return None
+        if not isinstance(path, str) or os.path.isabs(path):
+            return None
+        if path and os.path.normpath(path).split(os.sep)[0] == os.pardir:
+            return None
+        read.append({"name": str(entry.get("name") or ""), "bytes": size, "path": path})
+    return read
+
+
+def _unfinished(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
+    """What the cache holds of what a download of wfpy's that did not
+    finish wanted: read from the cache now, the note saying only what was
+    wanted and when."""
+    note = _pull_note(cache, request)
+    files = _note_files(note.get("files")) if note is not None else None
+    if note is None or files is None:
+        return None
+    folder = _repo_folder(cache, str(request.get("model")))
+    have = [f for f in files if f["path"] and os.path.exists(os.path.join(folder, f["path"]))]
+    started = note.get("startedAt")
+    return {
+        "filesTotal": len(files),
+        "filesHave": len(have),
+        "bytesTotal": sum(f["bytes"] or 0 for f in files),
+        "bytesHave": sum(f["bytes"] or 0 for f in have),
+        "sizesUnknown": sum(1 for f in files if f["bytes"] is None),
+        "startedAt": started if isinstance(started, str) else None,
+    }
+
+
+def _drop_pull_note(cache: str, request: dict[str, Any]) -> None:
+    """Remove the note of a download beside the model ``request`` names,
+    now whole: only a note of its revision and variant, which another's
+    whole copy does not make true."""
+    if _pull_note(cache, request) is None:
+        return
+    try:
+        os.unlink(os.path.join(_repo_folder(cache, str(request.get("model"))), PULL_NOTE))
+    except OSError:
+        pass
 
 
 # ── The model's worker ───────────────────────────────────────────────────

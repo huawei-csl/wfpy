@@ -22,8 +22,10 @@ bound seconds wider than the time expected.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import logging
+import math
 import os
 import re
 import select
@@ -2225,7 +2227,7 @@ def test_a_run_downloads_only_with_one_of_three_permissions(
             f"i: downloading model vega (org/vega) into the Hugging Face cache of host "
             f"'default' ({cache})"
         ) in printed
-        assert re.search(r"i: downloaded vega: \d+ MB in [\d.]+ s", printed)
+        assert re.search(r"i: downloaded vega: [\d,.]+ [KMG]B in \d+ s", printed), printed
 
 
 def test_a_long_download_says_how_far_it_is(
@@ -2250,17 +2252,717 @@ def test_a_long_download_says_how_far_it_is(
     )
     _run(_flow(_illustrator("vega")), tmp_path, source)
     printed = capsys.readouterr().out
-    # The figure is what is on disk, and the first line says so: the hub's
-    # Xet downloader holds a file in memory until it is whole.
-    assert re.search(r"i: downloading vega: [\d,]+ MB on disk so far, in [\d.]+ s", printed)
-    assert f"; {gen.ON_DISK_NOTE}" in printed
-    # The end counts each file once it is whole, a link to the cache's
-    # shared store as the file it links to.
-    end = re.search(r"i: downloaded vega: ([\d,]+) MB in [\d.]+ s", printed)
-    assert end, printed
     whole = sum(p.stat().st_size for p in _snapshot(tmp_path, "org/vega").rglob("*") if p.is_file())
     assert whole > 3 * MIB
-    assert int(end.group(1).replace(",", "")) == round(whole / MIB)
+    # What it will fetch, said once the hub has answered (its dry run),
+    # before the first byte; then how far it is; then its end.
+    assert f"i: downloading vega: 9 files, {gen._size(whole)}; {gen._size(whole)} to fetch" in (
+        printed
+    ), printed
+    assert re.search(
+        r"i: downloading vega: [\d,.]+ [KMG]B of [\d,.]+ [KMG]B \(\d+\.\d%\), \d of 9 files",
+        printed,
+    ), printed
+    assert gen.ON_DISK_NOTE not in printed
+    end = r"i: downloaded vega: [\d,.]+ MB in \d+ s, [\d,.]+ [KM]B/s on average"
+    assert re.search(end, printed), printed
+
+
+def _json_lines(text: str) -> list[dict[str, Any]]:
+    lines = [json.loads(line) for line in text.splitlines() if line.strip()]
+    assert all(line["v"] == 1 and line["name"] for line in lines), lines
+    return lines
+
+
+def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``wfpy models pull --json-lines``: a start, the plan before the first
+    byte (the hub's dry run), progress once a second, and one end; a model
+    already whole has its end alone (docs/model-downloads.md)."""
+    _publish(tmp_path, "org/vega")
+    unet = tmp_path / "hub" / "org--vega" / "files" / "unet"
+    with (unet / "diffusion_pytorch_model.fp16.safetensors").open("ab") as fp:
+        fp.write(b"\0" * (2 * MIB))
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        WFPY_STUB_DOWNLOAD_S=0.4,
+    )
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
+    lines = _json_lines(capsys.readouterr().out)
+    whole = sum(p.stat().st_size for p in _snapshot(tmp_path, "org/vega").rglob("*") if p.is_file())
+    start, *progress, end = lines
+    assert start["event"] == "start" and start["kind"] == "model"
+    assert (start["host"], start["model"]) == ("default", "org/vega")
+    assert start["cache"] == str(tmp_path / "hf" / "hub")
+    assert {line["event"] for line in progress} == {"progress"}
+    # The whole is known at the first progress line, before a byte is written.
+    first = progress[0]
+    assert (first["filesTotal"], first["filesCached"], first["bytesTotal"]) == (9, 0, whole)
+    assert (first["bytesDone"], first["sizesUnknown"], first["percent"]) == (0, 0, 0.0)
+    assert first["largestLeft"]["name"] == "unet/diffusion_pytorch_model.fp16.safetensors"
+    done = [line["bytesDone"] for line in progress]
+    assert done == sorted(done) and done[-1] <= whole
+    assert any(line["bytesPerSecond"] for line in progress), progress
+    for line in progress:
+        if line["percent"] is not None:
+            assert line["percent"] == math.floor(1000 * line["bytesDone"] / whole) / 10
+    # Over HTTP the hub counts each chunk it receives as it writes it
+    # (``http_get``'s ``update_transfer``): what was received is what was
+    # written, a byte not counted twice.
+    received = [line["bytesReceived"] for line in progress]
+    assert any(received), progress
+    for line in progress:
+        assert line["bytesReceived"] in (None, line["bytesDone"] - line["bytesCached"]), line
+    assert end == {
+        "v": 1,
+        "event": "end",
+        "name": "vega",
+        "kind": "model",
+        "outcome": "done",
+        "downloaded": True,
+        "path": str(_snapshot(tmp_path, "org/vega")),
+        "files": 9,
+        "bytes": whole,
+        "seconds": end["seconds"],
+        "bytesPerSecond": end["bytesPerSecond"],
+    }
+    assert end["bytesPerSecond"] == pytest.approx(whole / end["seconds"], rel=0.2)
+    # Whole in the cache: said at once, its end alone.
+    assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
+    (again,) = _json_lines(capsys.readouterr().out)
+    assert (again["event"], again["outcome"], again["downloaded"]) == ("end", "done", False)
+    assert len(_events(tmp_path, "download.files")) == 1
+
+
+def test_a_size_the_hub_does_not_give_makes_no_total(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        WFPY_STUB_NO_SIZE="unet/diffusion_pytorch_model.fp16.safetensors",
+        WFPY_STUB_DOWNLOAD_S=0.3,
+    )
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
+    progress = [x for x in _json_lines(capsys.readouterr().out) if x["event"] == "progress"]
+    assert progress
+    for line in progress:
+        assert (line["sizesUnknown"], line["percent"], line["secondsLeft"]) == (1, None, None)
+    shutil.rmtree(tmp_path / "hf")
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    printed = capsys.readouterr().out
+    assert "  9 files, 1 of them of a size the hub does not give; " in printed, printed
+    assert "; at least " in printed
+
+
+def test_the_lines_of_a_download_on_a_terminal_and_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a terminal one line rewritten in place at each event, ended by
+    the next line anyone says; elsewhere a line every PROGRESS_LINE_S."""
+    from wfpy import _stdio_runtime
+    from wfpy.connectors import ModelTable
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setenv("TERM", "xterm-256color")  # a terminal that rewrites a line
+    table = ModelTable(name="vega", model="org/vega")
+    plan = {"filesTotal": 3, "filesCached": 0, "bytesTotal": 3 * MIB, "sizesUnknown": 0}
+    events = [
+        {"event": "downloading", "cache": "/c", "bytes": 0, "seconds": 0},
+        {"event": "downloading", **plan, "filesDone": 0, "bytesDone": 0, "percent": 0.0},
+        *(
+            {
+                "event": "downloading",
+                **plan,
+                "filesDone": n,
+                "bytesDone": n * MIB,
+                "percent": round(100 * n / 3, 1),
+                "bytesPerSecond": float(MIB),
+                "secondsLeft": 3 - n,
+            }
+            for n in (1, 2)
+        ),
+    ]
+    terminal = Terminal()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    lines = gen._DownloadLines("", table, "default", say_line=_stdio_runtime.say)
+    for event in events:
+        lines.event(event)
+    _stdio_runtime.say("another line")
+    monkeypatch.undo()
+    written = terminal.getvalue()
+    assert "\r  1 MB of 3 MB (33.3%), 1 of 3 files, 1.0 MB/s, 2 s left\x1b[K" in written
+    assert written.endswith(
+        "\r  2 MB of 3 MB (66.7%), 2 of 3 files, 1.0 MB/s, 1 s left\x1b[K\nanother line\n"
+    )
+    # Elsewhere: lines, and no progress line within PROGRESS_LINE_S of the
+    # first.
+    said: list[str] = []
+    lines = gen._DownloadLines("[wfpy][agent] i", table, "default", say_line=said.append)
+    for event in events:
+        lines.event(event)
+    lines.event(
+        {
+            "event": "downloaded",
+            **plan,
+            "bytesDone": 3 * MIB,
+            "bytesCached": 0,
+            "seconds": 3.2,
+            "bytesPerSecond": 3 * MIB / 3.2,
+            "bytes": 3 * MIB,
+        }
+    )
+    assert said == [
+        "[wfpy][agent] i: downloading model vega (org/vega) into the Hugging Face cache of host "
+        "'default' (/c)",
+        "[wfpy][agent] i: downloading vega: 3 files, 3 MB; 3 MB to fetch",
+        "[wfpy][agent] i: downloaded vega: 3 MB in 3 s, 960 KB/s on average",
+    ]
+
+
+def test_a_downloads_speed_is_its_last_seconds_and_its_time_left_follows() -> None:
+    rate = host_program._Rate()
+    # 1 MB/s for a minute, then 10 MB/s.
+    for second in range(60):
+        rate.add(float(second), second * MIB)
+    for second in range(60, 71):
+        rate.add(float(second), 59 * MIB + (second - 59) * 10 * MIB)
+    assert rate.per_second() == pytest.approx(10 * MIB, rel=0.01)
+    state = {
+        "filesTotal": 2,
+        "filesCached": 1,
+        "filesDone": 1,
+        "bytesTotal": 300 * MIB,
+        "sizesUnknown": 0,
+        "bytesCached": 100 * MIB,
+        "written": 100 * MIB,
+        "received": 0,
+        "largestLeft": {"name": "unet", "bytes": 200 * MIB},
+    }
+    fields = host_program._progress_fields(state, 10.0 * MIB)
+    # Cut, never rounded up: 66.66... is 66.6.
+    assert (fields["bytesDone"], fields["percent"], fields["secondsLeft"]) == (200 * MIB, 66.6, 10)
+    assert fields["bytesReceived"] is None
+    # No speed yet: no time left; a size unknown: no percentage, no time.
+    assert host_program._progress_fields(state, None)["secondsLeft"] is None
+    unknown = host_program._progress_fields({**state, "sizesUnknown": 1}, 10.0 * MIB)
+    assert (unknown["percent"], unknown["secondsLeft"]) == (None, None)
+    # A window that saw less than RATE_MIN_BYTES written gives a speed and
+    # no time left: a pipeline's first files are a few hundred bytes each.
+    small = host_program._progress_fields(state, 100.0, host_program.RATE_MIN_BYTES - 1)
+    assert (small["bytesPerSecond"], small["secondsLeft"]) == (100.0, None)
+    assert rate.seen() == 10 * 10 * MIB
+    # Before the hub has said what it will fetch: the fields are absent.
+    assert host_program._progress_fields(None, 1.0) == {}
+    fresh = host_program._Rate()
+    fresh.add(0.0, 0)
+    fresh.add(1.0, MIB)
+    assert fresh.per_second() is None
+
+
+def test_a_hub_that_cannot_be_asked_is_called_as_it_is() -> None:
+    """A huggingface_hub without dry_run (or tqdm_class): no plan, the
+    download as it was; the host then says the bytes on disk."""
+
+    def old_snapshot_download(repo_id: str, *, revision: str | None = None) -> str:
+        return "folder"
+
+    tally = host_program._Tally({"model": "org/vega"}, lambda line: None)
+    assert tally.planned(old_snapshot_download) is old_snapshot_download
+    assert tally.state() is None
+
+
+_PULL_JSON = """
+import signal, sys
+from wfpy import cli
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+sys.argv = ["wfpy", "models", "pull", "vega", "--json-lines"]
+cli.main()
+"""
+
+
+def test_a_stopped_pull_is_listed_unfinished_and_the_next_pull_goes_on(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A Ctrl-C ends the JSON lines with ``stopped``; ``models list --check``
+    says what the cache holds of what the download wanted, read from the
+    cache; the next pull fetches only the rest, and a whole model has no
+    note left beside it."""
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        WFPY_STUB_DOWNLOAD_S=1.5,
+    )
+    script = tmp_path / "pull.py"
+    script.write_text(_PULL_JSON)
+    proc = subprocess.Popen(
+        [sys.executable, str(script)],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + 60
+        seen: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            line = json.loads(_line(proc.stdout, "{", 60))
+            seen.append(line)
+            if line["event"] == "progress" and line["filesDone"] >= 2:
+                break
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert proc.returncode == -signal.SIGINT, err[-3000:]
+    end = _json_lines(out)[-1]
+    assert (end["event"], end["outcome"], end["filesTotal"]) == ("end", "stopped", 9), out
+    assert end["filesDone"] >= 2 and end["bytesTotal"] == seen[-1]["bytesTotal"]
+    repo = tmp_path / "hf" / "hub" / "models--org--vega"
+    assert (repo / host_program.PULL_NOTE).is_file()
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+    (row,) = json.loads(capsys.readouterr().out)["models"]
+    unfinished = row["unfinished"]
+    snapshot = _snapshot(tmp_path, "org/vega")
+    have = [p for p in snapshot.rglob("*") if p.is_file()]
+    assert unfinished["filesTotal"] == 9
+    assert unfinished["filesHave"] == len(have) >= end["filesDone"]
+    assert unfinished["bytesHave"] == sum(p.stat().st_size for p in have)
+    assert unfinished["bytesTotal"] == end["bytesTotal"]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", unfinished["startedAt"])
+    assert _cli(monkeypatch, "models", "list", "--check") == 1
+    assert f"did not finish: {len(have)} of 9 files" in capsys.readouterr().out
+    # The next pull fetches the rest: what was whole is in the cache already.
+    assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
+    lines = _json_lines(capsys.readouterr().out)
+    plan = next(line for line in lines if line["event"] == "progress")
+    assert (plan["filesCached"], plan["bytesCached"]) == (
+        len(have),
+        unfinished["bytesHave"],
+    )
+    assert lines[-1]["outcome"] == "done"
+    assert not (repo / host_program.PULL_NOTE).exists()
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
+    (row,) = json.loads(capsys.readouterr().out)["models"]
+    assert "unfinished" not in row
+
+
+def test_a_pull_whose_reader_is_gone_stops_as_a_ctrl_c_does(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """``--json-lines`` read by a program that goes away (an IDE's window
+    closed, ``| head -n 2``): the first line that finds no reader stops the
+    pull as a Ctrl-C does, the download ended and its partial file removed,
+    the note left; no traceback, ended by SIGINT."""
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        WFPY_STUB_DOWNLOAD_S=1.5,
+    )
+    script = tmp_path / "pull.py"
+    script.write_text(_PULL_JSON)
+    proc = subprocess.Popen(
+        [sys.executable, str(script)],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            line = json.loads(_line(proc.stdout, "{", 60))
+            if line["event"] == "progress" and line["filesDone"] >= 2:
+                break
+        proc.stdout.close()
+        proc.wait(timeout=60)
+        err = proc.stderr.read()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert proc.returncode == -signal.SIGINT, err[-3000:]
+    assert "Traceback" not in err and "Exception ignored" not in err, err[-3000:]
+    assert "the reader of its lines is gone" in err, err[-3000:]
+    assert _incomplete(tmp_path, "org/vega") == []
+    assert _no_whole_weights(tmp_path, "org/vega")
+    assert (tmp_path / "hf" / "hub" / "models--org--vega" / host_program.PULL_NOTE).is_file()
+
+
+def test_a_host_named_for_a_model_is_refused_as_the_contract_says(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--host`` goes with a LoRA: with a model it is a command line the
+    command refuses, exit status 2, its ``end`` ``failed`` ``refused``."""
+    source = _project(
+        tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    )
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega", "--host", "default", "--json-lines") == 2
+    (end,) = _json_lines(capsys.readouterr().out)
+    assert (end["event"], end["outcome"], end["code"]) == ("end", "failed", "refused")
+    contract = (Path(__file__).resolve().parent.parent / "docs" / "model-downloads.md").read_text()
+    assert "exit status 2 for a command line it refuses" in " ".join(contract.split())
+
+
+def test_a_note_that_cannot_be_written_leaves_the_download_as_it_is(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    )
+    # A folder where the note would go: its rename fails.
+    repo = tmp_path / "hf" / "hub" / "models--org--vega"
+    (repo / host_program.PULL_NOTE).mkdir(parents=True)
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    assert "vega: pulled: 9 files" in capsys.readouterr().out
+    assert sorted(p.name for p in repo.iterdir() if p.name.startswith(".")) == []
+
+
+class _Terminal(io.StringIO):
+    """A stream that says it is a terminal."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+class _BinaryTerminal(io.TextIOWrapper):
+    """A text stream over bytes, with a buffer, that says it is a terminal."""
+
+    def __init__(self) -> None:
+        super().__init__(io.BytesIO(), encoding="utf-8", write_through=True)
+
+    def isatty(self) -> bool:
+        return True
+
+    def written(self) -> str:
+        return self.buffer.getvalue().decode()  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("where", ["pipe", "TERM=dumb", "no TERM"])
+def test_a_status_line_is_written_in_place_on_a_terminal_only(
+    monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """Into a pipe (an IDE's log, ``| cat``) and on a terminal that cannot
+    rewrite a line (Emacs' shell, ``TERM=dumb``, no ``TERM``) no carriage
+    return and no erase: the caller says its lines as lines."""
+    from wfpy import _stdio_runtime
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    stream: io.StringIO = io.StringIO() if where == "pipe" else _Terminal()
+    if where == "TERM=dumb":
+        monkeypatch.setenv("TERM", "dumb")
+    elif where == "no TERM":
+        monkeypatch.delenv("TERM")
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert _stdio_runtime.status_line("1 MB of 3 MB") is False
+    _stdio_runtime.say("a line")
+    assert stream.getvalue() == "a line\n"
+    # A real terminal: in place.
+    monkeypatch.setenv("TERM", "xterm-256color")
+    terminal = _Terminal()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    assert _stdio_runtime.status_line("1 MB of 3 MB") is True
+    _stdio_runtime.end_status_line()
+    assert terminal.getvalue() == "\r1 MB of 3 MB\x1b[K\n"
+
+
+def test_a_status_line_is_cut_to_the_terminals_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A line longer than the terminal wraps, and a carriage return then
+    rewrites its last row only: the line is cut to the width."""
+    from wfpy import _stdio_runtime
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    terminal = _Terminal()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    monkeypatch.setattr(
+        _stdio_runtime.shutil, "get_terminal_size", lambda fallback: os.terminal_size((20, 24))
+    )
+    assert _stdio_runtime.status_line("x" * 50)
+    _stdio_runtime.end_status_line()
+    assert terminal.getvalue() == "\r" + "x" * 18 + "…\x1b[K\n"
+
+
+@pytest.mark.parametrize("how", ["write", "writelines", "buffer"])
+def test_a_kept_stream_ends_an_open_status_line_first(
+    monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Under ``wfpy run`` a task's print beside a download: whatever it
+    writes through (``write``, ``writelines``, the binary buffer) starts on
+    a line of its own, never over the status line."""
+    from wfpy import _stdio_runtime
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    terminal = _BinaryTerminal()
+    kept = _stdio_runtime._Kept(terminal, 1)
+    monkeypatch.setattr(sys, "stdout", kept)
+    assert _stdio_runtime.status_line("1 MB of 3 MB")
+    if how == "write":
+        kept.write("a task's line\n")
+    elif how == "writelines":
+        kept.writelines(["a task's ", "line\n"])
+    else:
+        kept.buffer.write(b"a task's line\n")
+    kept.flush()
+    assert terminal.written() == "\r1 MB of 3 MB\x1b[K\na task's line\n"
+
+
+def _screen(written: str) -> list[str]:
+    """The lines a terminal shows of *written*: a carriage return starts its
+    line again, an erase clears the rest of it."""
+    screen, line = [], ""
+    for part in re.split(r"(\r\n|\n|\r|\x1b\[K)", written):
+        if part in ("\r\n", "\n"):
+            screen.append(line)
+            line = ""
+        elif part == "\r":
+            line = ""
+        elif part != "\x1b[K":
+            line += part
+    return [*screen, line]
+
+
+@pytest.mark.parametrize("through", ["kept", "say"])
+def test_a_status_line_written_inside_a_print_waits_for_its_line(
+    monkeypatch: pytest.MonkeyPatch, through: str
+) -> None:
+    """A status line written by another thread (a download's progress)
+    while a task prints: between the print's look for an open status line
+    and its write, and between its text and its newline. The printed line
+    is whole on the screen, and the status line is never written into it
+    (the review's pseudo-terminal probe met the first of these)."""
+    from wfpy import _stdio_runtime
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    statuses: list[threading.Thread] = []
+
+    class Racing(_Terminal):
+        def write(self, text: str) -> int:
+            if not text.startswith("\r") and text != "\n" and not statuses:
+                # Inside the print's write, after its look: the status
+                # written now, by another thread, if it can be.
+                status = threading.Thread(
+                    target=_stdio_runtime.status_line, args=("  1 MB of 52 MB",)
+                )
+                statuses.append(status)
+                status.start()
+                status.join(0.5)
+            return super().write(text)
+
+    terminal = Racing()
+    if through == "kept":
+        monkeypatch.setattr(sys, "stdout", _stdio_runtime._Kept(terminal, 1))
+        print("FIRING-LINE-000 printed by a task")
+    else:
+        monkeypatch.setattr(sys, "stdout", terminal)
+        _stdio_runtime.say("FIRING-LINE-000 said by wfpy")
+    statuses[0].join(10)
+    assert not statuses[0].is_alive()
+    # The next rewrite, once the line is ended, is in place again.
+    assert _stdio_runtime.status_line("  2 MB of 52 MB")
+    _stdio_runtime.end_status_line()
+    monkeypatch.undo()
+    screen = [line for line in _screen(terminal.getvalue()) if line]
+    assert screen[0].startswith("FIRING-LINE-000 "), screen
+    assert not [line for line in screen if "FIRING" in line and "MB" in line], screen
+    assert screen[-1] == "  2 MB of 52 MB", screen
+
+
+def test_a_percent_says_100_when_the_download_is_whole() -> None:
+    """A percent is cut, never rounded up: 99.96 % of the bytes with a file
+    still to fetch is 99.9; 100 only with every byte and every file; never
+    more than 100 where the hub's count runs past its sizes."""
+    state = {
+        "filesTotal": 9,
+        "filesCached": 0,
+        "filesDone": 8,
+        "bytesTotal": 10_000,
+        "sizesUnknown": 0,
+        "bytesCached": 0,
+        "written": 9_996,
+        "received": 0,
+        "largestLeft": {"name": "unet", "bytes": 4},
+    }
+    assert host_program._progress_fields(state, None)["percent"] == 99.9
+    whole = {**state, "filesDone": 9, "written": 10_000, "largestLeft": None}
+    assert host_program._progress_fields(whole, None)["percent"] == 100.0
+    # Every byte and a file not yet linked: not whole.
+    assert host_program._progress_fields({**whole, "filesDone": 8}, None)["percent"] == 99.9
+    past = {**whole, "written": 12_000}
+    assert host_program._progress_fields(past, None)["percent"] == 100.0
+    assert host_program._progress_fields({**past, "filesDone": 8}, None)["percent"] == 99.9
+
+
+def _planned_calls() -> tuple[list[dict[str, Any]], Any]:
+    calls: list[dict[str, Any]] = []
+
+    def snapshot_download(
+        repo_id: str,
+        *,
+        local_files_only: bool = False,
+        dry_run: bool = False,
+        tqdm_class: Any = None,
+    ) -> Any:
+        calls.append({"local_files_only": local_files_only, "dry_run": dry_run, "bars": tqdm_class})
+        return [] if dry_run else "folder"
+
+    return calls, snapshot_download
+
+
+def test_a_look_into_the_cache_is_asked_no_plan() -> None:
+    """``local_files_only`` (diffusers' look into the cache, before and
+    after a download) makes no dry run: a look asks the hub nothing."""
+    tally = host_program._Tally({"model": "org/vega"}, lambda line: None)
+    calls, snapshot_download = _planned_calls()
+    planned = tally.planned(snapshot_download)
+    assert planned("org/vega", local_files_only=True) == "folder"
+    assert calls == [{"local_files_only": True, "dry_run": False, "bars": None}]
+    calls.clear()
+    assert planned("org/vega") == "folder"
+    assert [(c["dry_run"], c["bars"] is tally.bar) for c in calls] == [(True, False), (False, True)]
+
+
+def _planned_tally(tmp_path: Path, request: dict[str, Any]) -> Any:
+    cache = tmp_path / "hub"
+    folder = Path(host_program._repo_folder(str(cache), str(request["model"])))
+    (folder / "snapshots" / "c").mkdir(parents=True)
+    tally = host_program._Tally(request, lambda line: None)
+    tally.cache = str(cache)
+    info = types.SimpleNamespace(
+        filename="a.safetensors",
+        file_size=5,
+        is_cached=False,
+        local_path=str(folder / "snapshots" / "c" / "a.safetensors"),
+    )
+    tally.plan([info])
+    return tally, folder
+
+
+def test_a_lora_download_leaves_no_note(tmp_path: Path) -> None:
+    """The note is a model's: a LoRA's file is whole or not there, and
+    ``models list`` does not list a LoRA's repository."""
+    _, folder = _planned_tally(tmp_path, {"model": "org/vega"})
+    assert (folder / host_program.PULL_NOTE).is_file()
+    _, folder = _planned_tally(tmp_path, {"model": "org/style", "kind": "lora"})
+    assert not (folder / host_program.PULL_NOTE).exists()
+
+
+def _write_note(folder: Path, **fields: Any) -> None:
+    note = {
+        "v": 1,
+        "model": "org/vega",
+        "revision": None,
+        "variant": "fp16",
+        "startedAt": "2026-12-27T10:00:00Z",
+        "files": [{"name": "a", "bytes": 5, "path": "snapshots/c/a"}],
+        **fields,
+    }
+    (folder / host_program.PULL_NOTE).write_text(json.dumps(note))
+
+
+def test_a_note_is_of_the_revision_and_variant_it_names(tmp_path: Path) -> None:
+    """A note says a download of one revision and variant: another's whole
+    copy neither lists it as its own nor removes it."""
+    cache = tmp_path / "hub"
+    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    (folder / "snapshots" / "c").mkdir(parents=True)
+    _write_note(folder)
+    fp16 = {"model": "org/vega", "variant": "fp16"}
+    assert host_program._unfinished(str(cache), fp16) is not None
+    for other in ({"model": "org/vega"}, {**fp16, "revision": "a" * 40}):
+        assert host_program._unfinished(str(cache), other) is None
+        host_program._drop_pull_note(str(cache), other)
+        assert (folder / host_program.PULL_NOTE).is_file(), other
+    host_program._drop_pull_note(str(cache), fp16)
+    assert not (folder / host_program.PULL_NOTE).exists()
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        [{"name": "a", "bytes": "abc", "path": "snapshots/c/a"}],
+        [{"name": "a", "bytes": [1], "path": "snapshots/c/a"}],
+        [{"name": "a", "bytes": True, "path": "snapshots/c/a"}],
+        [{"name": "a", "bytes": 5, "path": 7}],
+        ["a"],
+        "abc",
+    ],
+    ids=["bytes-text", "bytes-list", "bytes-bool", "path-number", "file-text", "files-text"],
+)
+def test_a_note_that_does_not_read_as_one_is_no_note(tmp_path: Path, files: Any) -> None:
+    """A note another program wrote, or a hand edit, says nothing: the
+    model is said from the cache alone, never ``unchecked``."""
+    cache = tmp_path / "hub"
+    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    (folder / "snapshots" / "c").mkdir(parents=True)
+    (folder / "snapshots" / "c" / "a").write_bytes(b"12345")
+    _write_note(folder, files=files)
+    assert host_program._unfinished(str(cache), {"model": "org/vega", "variant": "fp16"}) is None
+
+
+@pytest.mark.parametrize("path", ["/etc/hostname", "../../outside", "snapshots/../../x"])
+def test_a_note_names_files_inside_its_models_folder_only(tmp_path: Path, path: str) -> None:
+    """A path of the note that leaves the model's folder (absolute, or by
+    ``..``) is never looked at: the note is no note."""
+    cache = tmp_path / "hub"
+    folder = Path(host_program._repo_folder(str(cache), "org/vega"))
+    (folder / "snapshots" / "c").mkdir(parents=True)
+    (tmp_path / "outside").write_bytes(b"12345")
+    (cache / "x").write_bytes(b"12345")
+    _write_note(folder, files=[{"name": "a", "bytes": 5, "path": path}])
+    assert host_program._unfinished(str(cache), {"model": "org/vega", "variant": "fp16"}) is None
+
+
+def test_the_fields_of_a_download_are_in_its_contract() -> None:
+    """Every field a ``downloading`` event says of how far it is is in the
+    table of docs/model-downloads.md, which an IDE reads."""
+    contract = (Path(__file__).resolve().parent.parent / "docs" / "model-downloads.md").read_text()
+    state = {"filesTotal": 1, "bytesTotal": 1, "written": 0}
+    for field in host_program._progress_fields(state, None):
+        assert f"| `{field}` |" in contract, field
+    for field in host_program._downloaded_fields(state, 1.0):
+        assert f"`{field}`" in contract, field
 
 
 # ── A download that ends before its end ─────────────────────────────────
@@ -2671,6 +3373,81 @@ def test_ctrl_c_during_a_runs_download_stops_it(
     # The partial file of the file in progress is gone, when the run's
     # process has ended, with no wait.
     assert _incomplete(tmp_path, "org/vega") == []
+
+
+_RUN_STOPPED_IN_ITS_DOWNLOAD = """
+import os, signal, sys, threading, time
+from pathlib import Path
+from wfpy import File, Port, agent, connect, run, workflow
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+out_dir, source, snapshots = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+
+@agent(prompt="a lighthouse", transport="local", model="vega", timeout_ms=600_000)
+class Still:
+    class Ports:
+        Image = Port[File](direction="out", ext=".png")
+
+@workflow(outputs={"Image": File})
+def flow():
+    s = Still()
+    connect(s.Image, "Image")
+
+def interrupt():
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        whole = [p for p in snapshots.rglob("*") if p.is_file()] if snapshots.is_dir() else []
+        if len(whole) >= 2:
+            break
+        time.sleep(0.02)
+    os.kill(os.getpid(), signal.SIGINT)
+
+threading.Thread(target=interrupt, daemon=True).start()
+try:
+    run(flow, out_dir=out_dir, run_id="r", source_path=source)
+    print("finished")
+except KeyboardInterrupt:
+    print("interrupted")
+"""
+
+
+def test_a_runs_download_stopped_in_the_middle_is_listed_unfinished(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A run allowed to download, stopped while it downloads, leaves the
+    note as a pull does: ``models list --check`` says the model unfinished,
+    with what the cache holds of it."""
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        download=True,
+        WFPY_STUB_DOWNLOAD_S=1.5,
+    )
+    script = tmp_path / "stopped.py"
+    script.write_text(_RUN_STOPPED_IN_ITS_DOWNLOAD)
+    repo = tmp_path / "hf" / "hub" / "models--org--vega"
+    done = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "out"), source, str(repo / "snapshots")],
+        capture_output=True,
+        text=True,
+        env=_child_env(tmp_path),
+        timeout=180,
+    )
+    assert done.stdout.strip().splitlines()[-1] == "interrupted", done.stderr[-3000:]
+    assert _incomplete(tmp_path, "org/vega") == []
+    assert (repo / host_program.PULL_NOTE).is_file()
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+    (row,) = json.loads(capsys.readouterr().out)["models"]
+    have = [p for p in _snapshot(tmp_path, "org/vega").rglob("*") if p.is_file()]
+    assert row["unfinished"]["filesTotal"] == 9
+    assert row["unfinished"]["filesHave"] == len(have) >= 2
+    assert row["unfinished"]["bytesHave"] == sum(p.stat().st_size for p in have)
 
 
 _PULL = (
@@ -4423,8 +5200,11 @@ def test_a_lora_is_downloaded_with_leave_then_read_from_the_cache(
         "model": "org/style",
         "files": ["pytorch_lora_weights.safetensors"],
     }
-    (snapshot,) = [e for e in _events(tmp_path, "hub.snapshot") if not e["local_files_only"]]
-    assert snapshot["token"] is False
+    # The hub is asked what it will fetch (its dry run), then fetches it: no
+    # token either time.
+    asked = [e for e in _events(tmp_path, "hub.snapshot") if not e["local_files_only"]]
+    assert [e["dry_run"] for e in asked] == [True, False]
+    assert all(e["token"] is False for e in asked)
     (loaded,) = _events(tmp_path, "pipe.load_lora")
     assert loaded["folder"] == str(_snapshot(tmp_path, "org/style"))
     assert _png_text(out["Image"][0])["loras"] == [

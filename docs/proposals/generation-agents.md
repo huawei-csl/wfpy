@@ -1160,7 +1160,7 @@ that wfpy does not see (see Each model in a process of its own).
 | `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}], "firing": ...}` | waits for the model's lock and a slot on the device, and, without its `firing`'s token, behind a load that waits for its model's room; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can; a video with one call for each output, the step events counted across them, and a cancel taken at the end of a step or between two outputs); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames, and for a video `fps`, `seed`, `framesMade` (the frames the pipeline made; `frames` is the file's, a GIF's read back), `fileFps` (a GIF's rate when its frame time does not give `fps`), `fpsFrom` (`agent`, `call`, `family` or `wfpy`) and `ms` (the port's own call and write)), for a video `vaeTiling` (whether its VAE tiled), `framesAsked` when the frames made are not `options.frames`, and `framesRule` where a rule holds for every count, and `notes`, `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it, in the model's own process, for a model without an offload; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `othersMb` (what the host's other model processes held, counted against `memory_mb`), `freeMb` for the headroom, `device`, `message`); `releasedAfter` (`name`, `weightsMb`, `idleS`, `residency`, and `callMb` and `memoryNow` where the engine gives them) for a model released after its firing (`residency = "firing"`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
 | `{"op": "release", "key": ...}` | drops the model inside its process and empties PyTorch's cache there; the process stays, empty, for the model's next load | `released`, and `memoryNow` where the engine gives it: what PyTorch in the model's process holds of the device now |
-| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "kind": "lora", "weightName": ...}` | says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`; `cache` |
+| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "kind": "lora", "weightName": ...}` | says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`, and `unfinished` (`filesTotal`, `filesHave`, `bytesTotal`, `bytesHave`, `sizesUnknown`, `startedAt`) where the note of a download of wfpy's is beside it (see Downloads); `cache` |
 
 The host answers every request at once, with its reply or with an event, so
 that wfpy can tell a host that works from one that does not answer. A `load`
@@ -1168,11 +1168,20 @@ that loads sends `loading` first, and a `pull` sends `checking`. A download,
 in a load or a pull, sends `downloading` when it starts (with the model, the
 revision and the cache, the only folder in which wfpy's end of the host's
 group removes partial files), then every second with `bytes` and `seconds` so far,
-and `downloaded` at its end. `bytes` is what the repository's files hold on
+and `downloaded` at its end. Once the hub has said what the download will
+fetch (its `dry_run`, before the first byte), each `downloading` also has
+`filesTotal`, `filesCached`, `filesDone`, `bytesTotal`, `sizesUnknown`,
+`bytesCached`, `bytesDone`, `percent`, `bytesPerSecond` (over the last
+`RATE_WINDOW_S`, 10 s), `secondsLeft`, `largestLeft` and `bytesReceived`,
+and `downloaded` has `filesTotal`, `filesCached`, `bytesTotal`,
+`bytesCached`, `bytesDone` and `bytesPerSecond` (the mean): their meanings
+are those of `docs/model-downloads.md`, the contract an IDE reads, and A
+download's progress below. `bytes` is what the repository's files hold on
 disk: the hub's Xet downloader (`hf_xet` 1.8.2, measured with
 huggingface_hub 2.8.0) keeps a file in memory and writes it whole at its
 end, its partial file open at 0 bytes until then, so the figure stays low
-and then jumps. wfpy prints it as on disk, and its first line says why. A `generate` sends events before its reply,
+and then jumps; wfpy prints it, with a line that says why, only for a hub
+that cannot say what it will fetch. A `generate` sends events before its reply,
 each with the request's `id`:
 
 - `waiting`, with `for` (`model`, `device` or `room`) and, for a model,
@@ -2184,6 +2193,94 @@ from the same files. `wfpy connectors` is joined by `wfpy models` (below).
 
 This section makes decision 4 exact.
 
+**A download's progress.** The download process asks the hub what it will
+fetch before it fetches it: the same call, `snapshot_download` (which
+diffusers' `DiffusionPipeline.download` makes, by the name it bound at its
+import, after the process has put its own in its place) or `hf_hub_download`
+(a LoRA's file), with `dry_run=True`, whose `DryRunFileInfo` gives each
+file, its size where the hub gives one, and whether it is in the cache. It
+then makes the call with a `tqdm_class` of its own, which draws nothing and
+counts what the hub's bars are given: the bytes written (a snapshot's
+`Reconstructing ...` bar, to which each file adds its size and its bytes,
+or a file's own bar) and the bytes received (a bar whose description says
+`downloading bytes`: a snapshot's, which `http_get` feeds with each chunk
+over plain HTTP as it writes it, so that it equals the bytes written, and
+the Xet downloader with what it receives, which can run ahead of them or
+stay below; a LoRA's single file over HTTP has no such bar, and its
+`bytesReceived` is null). A file is done when its link in the snapshot is
+there. `percent` is cut to one decimal, never rounded up, and is 100 only
+once every byte and every file is there. The process says this to its host on its stdout
+every `DOWNLOAD_SAMPLE_S`; the host measures the speed over the last
+`RATE_WINDOW_S` and sends the fields above. A size the hub does not give
+leaves `percent` and `secondsLeft` null: no total is made up. A
+huggingface_hub without `dry_run` or `tqdm_class` is called as before, and
+the events have `bytes` alone. The dry run is requests of its own: it does
+not write the hub's listing of the repository into the cache, so the call
+that follows lists it again, and each file's metadata is asked twice. For a
+repository of five files over plain HTTP the real huggingface_hub 2.8.0,
+against a stand-in server on 127.0.0.1, made 19 requests with the dry run
+(10 `HEAD`, 4 calls of the API, 5 downloads) where it made 12 without (5,
+2, 5), measured in review: about two more for each file, against the hub's
+limit on `resolve` requests, and no more bytes. With `HF_HUB_OFFLINE=1`
+the dry run raises, is passed over, and nothing is asked; `models list
+--check` and a run not allowed to download start no download process and
+make none. `wfpy models pull` and a run say the plan in
+one line before the first byte, then how far it is: on a terminal one line
+rewritten in place each second (`_stdio_runtime.status_line`, which the next
+line anyone writes through `say` or a kept stream, its `writelines` and its
+binary buffer included, ends first), elsewhere (a pipe, a file, `TERM` unset
+or `dumb`) a line every `PROGRESS_LINE_S`; then the size, the time and the mean speed. A
+model already whole is said at once, with no download. `wfpy models pull
+--json-lines` gives the same as lines of JSON (`start`, `progress`, one
+`end` that is `done`, `stopped` or `failed` with its `code`), and its words
+are `docs/model-downloads.md`; a reader of those lines that goes away stops
+the pull as a Ctrl-C does (`cli._PullJson.line`, on stdout kept).
+
+**What a stop leaves.** Every end of a download that is not its success (a
+Ctrl-C, the terminal or the IDE's window closed, a kill of wfpy or of the
+host) removes the partial file of each file in flight, as said below; the
+files it completed stay in the cache, linked from the snapshot. The next
+pull of the same model asks the hub again, finds those files in the cache
+(its dry run says so, and the plan line says how much), and fetches the
+others; a file that was being written is fetched again from its start. The
+download writes a note in the model's folder of the cache (`PULL_NOTE`,
+`wfpy-pull.json`, beside `blobs`, `refs` and `snapshots`, written beside
+and renamed; one that cannot be written leaves the download as it is): the
+model, its revision and variant, when it began, each file with its size and
+its path. The note is never believed over the cache: `wfpy models list
+--check` reads which of those files are in the cache now and says the
+model's download did not finish, with what is there of what it needs
+(`unfinished`); a model that is whole has none, and the engine removes the
+note it finds beside a whole model of the note's own revision and variant
+(another's whole copy leaves it). A run's download leaves the same note as a
+pull's; a LoRA's leaves none. A note that does not read as one wfpy wrote
+(a size that is not a number, a path that is absolute or leaves the model's
+folder by `..`) is no note: the model is said from the cache alone. The hub's own scan of the cache warns of
+nothing and counts nothing of the note, and its delete of the model takes
+the note with it (the drift check holds both against the real library).
+
+**Going on with a file from where it stopped** (not built). huggingface_hub
+2.8 resumes a file only inside one call: `http_get` asks for the rest
+(`Range`) when its connection breaks. Across calls it does not:
+`_download_to_tmp_and_move` writes to a name of its own,
+`<etag>.<8 hex>.incomplete`, opened `wb`, and removes it in its `finally`;
+no later call looks for one. For wfpy to keep a stopped pull's partial
+file, it would have to rename it to a name of its own beside the blob, and
+at the next pull give the hub's call that file's bytes, which no argument
+of `snapshot_download` takes: it would mean calling `http_get` itself, with
+`resume_size`, for each file the dry run lists, in place of the hub's own
+download, and the Xet downloader, which holds a file in memory and writes
+it at its end, would keep nothing worth resuming. The rule would be: keep a
+partial file only on a stop by the person (a Ctrl-C, a closed window) and
+only for a download over HTTP; list it in the note with its size; remove it
+when the model is whole, when the note's revision is not the one asked, and
+in `wfpy models list --check`'s look when the file it names is gone. Its
+cost is a download of wfpy's own beside the hub's, kept in step with each
+release of the hub, and the tests that hold that no end of a download
+leaves a partial file (`_no_whole_weights`, `_incomplete(...) == []` in
+about fifteen tests of a stop, a kill or a host's end) would hold it for
+each end but that one stop.
+
 **A load never downloads unless allowed.** The host loads with
 `from_pretrained(..., local_files_only=True)`. If the model is not in the
 cache, the firing fails with the code `not-cached`, and wfpy raises with this
@@ -2420,8 +2517,9 @@ called with `use_safetensors=True`, `trust_remote_code=False`, and
 token: a token in `HF_TOKEN` or in the hub's token file is never sent. A host's
 `env` may hold any variable, `HF_TOKEN` included; only `token_env` makes one a
 token. A run that downloads says so on its log line before the download
-starts, naming the model, the host and the cache; it says how far it is every
-10 s, and its end with the size and the time. The run's event stream gets
+starts, naming the model, the host and the cache; then what it will fetch,
+how far it is (on a terminal, one line rewritten in place; elsewhere every
+10 s), and its end with the size, the time and the mean speed. The run's event stream gets
 `agent.generation.downloading` every second and `agent.generation.downloaded`.
 
 **The download runs in a process of its own,** which the host starts with its
