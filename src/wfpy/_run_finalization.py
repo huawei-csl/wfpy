@@ -312,9 +312,11 @@ def ledger_entry(
     it ran and how it ended (an IDE's history reads its id, workflow, source,
     times and error). The values it gave are its record's (``outputs`` of
     ``run.wf-run.json``): the line says how many tokens each output port
-    gave (``outputTokens``), the same for a run that finished and one that
-    did not, so that no size of output costs a stop at once, which appends
-    it within its bound, its line."""
+    gave (``outputTokens``), and the values it was given are its record's
+    too (``inputs``): it says how many tokens each input was given
+    (``inputTokens``), the same for a run that finished and one that did
+    not, so that no size of input or output costs a stop at once, which
+    appends it within its bound, its line."""
     log_entry = {
         "runId": rid,
         "workflowName": wf_def.name,
@@ -323,7 +325,7 @@ def ledger_entry(
         "startedAt": started_at.isoformat(),
         "finishedAt": finished_at.isoformat(),
         "outDir": str(run_out_dir),
-        "inputs": {k: _serialize_value(v) for k, v in (inputs or {}).items()},
+        "inputTokens": {k: _token_count(v) for k, v in (inputs or {}).items()},
         "outputTokens": {k: _token_count(v) for k, v in outputs.items()},
         "hasExternal": has_external,
     }

@@ -1371,8 +1371,15 @@ def _streamed_output_path(
     else:
         dst = out_dir / f"{stem}__{index}{ext}"
     if not os.path.isfile(locator):
-        logger.warning("Cannot materialize output — source missing: %s", locator)
-        return str(dst)
+        # The token names a file that is not there (a run continued from its
+        # journal whose stopped run's file was removed or moved): the firing
+        # fails here, naming that file, never later on a copy never made.
+        where = "/".join([*plan.overlay_path_prefix]) or "the workflow"
+        raise _val_runtime.FileGone(
+            f"output '{port_name}' of {where} names the file {locator}, which does not "
+            "exist: nothing to copy into the run's folder (a run continued from its "
+            "journal reads each file its firings gave where they wrote it)"
+        )
     # Made beside its name and renamed: the name a token carries is a whole
     # file or none, whenever the process ends. Both go with a firing that
     # does not happen (`_atomic_firing`) and with one a stop at once cuts
@@ -4396,8 +4403,10 @@ def run(
 
     stream_ended = threading.Lock()
 
-    def _end_event_stream(status: str) -> None:
-        """``status``: how the run ended, ``done``, ``failed`` or ``stopped``."""
+    def _end_event_stream(status: str, drain: bool = True) -> None:
+        """``status``: how the run ended, ``done``, ``failed`` or ``stopped``;
+        ``drain``: its observers sent every event first, `DRAIN_S` at most
+        (not at a stop at once, whose waits have one deadline)."""
         if event_stream is None:
             return
         # Ended once, by the run's thread or by a stop at once; its live file
@@ -4409,7 +4418,7 @@ def run(
                     event_stream, "stopped" if status == "stopped" else "failed"
                 )
                 event_stream.publish({"type": "run.finished", "status": status})
-                event_stream.stop()
+                event_stream.stop(drain=drain)
             except Exception:
                 pass
         try:
@@ -4454,7 +4463,7 @@ def run(
                     _record_failure(KeyboardInterrupt(), checkpoint=False)
             finally:
                 control.record_written = True
-                _end_event_stream("stopped")
+                _end_event_stream("stopped", drain=False)
                 _cleanup_live_files()
         if (record or took_over) and control.resumable_at is not None:
             return control.resumable_at

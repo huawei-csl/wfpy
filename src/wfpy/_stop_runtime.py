@@ -146,8 +146,9 @@ class Copies:
 
     A firing the stop at once cuts writes nothing at its end, and under
     ``wfpy run`` its process ends before that end: the look that cuts it
-    removes its copies (`remove`, from `cut_at_once`), and from then on the
-    firing makes no name. Under the guard are only the check of the cut and
+    has its copies removed (`remove`, by `StopRequest.remove_cut_copies`,
+    on a thread the stop waits for until its deadline), and from then on
+    the firing makes no name. Under the guard are only the check of the cut and
     the note of a path, never a call into the file system, so that the
     stop's look never waits behind a disk that hangs: a part is noted, then
     created (`open`), a name noted, then renamed to (`place`), and the cut
@@ -352,6 +353,10 @@ class StopRequest:
         #: says them (``firingsStillClosing``), each with what it had taken.
         self.closing: list[tuple[object, Firing]] = []
         self.still_closing: list[Firing] = []
+        #: The copies of the firings the look cut, removed after it
+        #: (`remove_cut_copies`), within the stop's deadline: a removal is a
+        #: call into the file system, which a disk that hangs holds.
+        self.cut_copies: list[Copies] = []
         #: The read end of the pipe that ``signal.set_wakeup_fd`` writes a
         #: SIGINT's number to the moment it reaches the process, before the
         #: main thread runs its handler (`arrived`); None without one.
@@ -446,8 +451,10 @@ class StopRequest:
                 firing.note_taken()
                 if firing.copies is not None:
                     # Its copies into a parent's folder: none is queued, and
-                    # the process may end before its own end removes them.
-                    firing.copies.remove()
+                    # the process may end before its own end removes them
+                    # (`remove_cut_copies`, after the look: the look makes
+                    # no call into the file system).
+                    self.cut_copies.append(firing.copies)
                 left.append(firing)
             else:
                 closing.append((token, firing))
@@ -455,6 +462,11 @@ class StopRequest:
         # and entries are being written (`wait_for_closing`).
         self.closing = closing
         return left
+
+    def remove_cut_copies(self) -> None:
+        """The copies of the firings the look cut, gone (`Copies.remove`)."""
+        for copies in self.cut_copies:
+            copies.remove()
 
     def wait_for_closing(self, bound_s: float) -> None:
         """Wait, *bound_s* at most, for the firings that had ended at the
@@ -1011,6 +1023,18 @@ def hard_stop(control: RunControl) -> None:
     # side with the end of the processes, and waited for until the deadline:
     # a disk that does not keep up neither keeps the processes running nor
     # holds the stop past its bound.
+    # The cut firings' copies removed on a thread of their own, waited for
+    # until the deadline as the writes are: a disk that hangs in a removal
+    # holds that thread, never the stop.
+    removing = threading.Thread(
+        target=control.stop.remove_cut_copies, name="wfpy-stop-copies", daemon=True
+    )
+    remover: threading.Thread | None = removing
+    try:
+        removing.start()
+    except RuntimeError:  # "can't start new thread"
+        remover = None
+        control.stop.remove_cut_copies()
     written: list[int] = []
     writer = _start_writing(control, claimed, written, deadline)
     ender = None
@@ -1030,7 +1054,7 @@ def hard_stop(control: RunControl) -> None:
         except RuntimeError:  # "can't start new thread"
             ender = None
             end_the_processes(deadline)
-    for waited_for in (writer, ender):
+    for waited_for in (remover, writer, ender):
         while waited_for is not None and waited_for.is_alive() and time.monotonic() < deadline:
             waited_for.join(min(POLL_S, max(0.0, deadline - time.monotonic())))
     control.ending = True

@@ -23,6 +23,7 @@ import queue
 import secrets
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
@@ -34,6 +35,12 @@ logger = logging.getLogger(__name__)
 _SUBSCRIBER_QUEUE_MAX = 2048
 # Seconds the SSE loop waits for an event before emitting a keepalive comment.
 _KEEPALIVE_INTERVAL = 15.0
+# The marker `stop()` puts on each subscriber's queue after the last event.
+_CLOSING = "run.stream.closing"
+# Seconds `stop(drain=True)` waits for each observer to have been sent every
+# event published before it (`run.finished` last): the process may end next,
+# and the observers' threads are daemons.
+DRAIN_S = 1.0
 
 
 def _find_free_port() -> int:
@@ -131,13 +138,23 @@ class RunEventStream:
                 try:
                     self.wfile.write(b": connected\n\n")
                     self.wfile.flush()
-                    while not stream._closed.is_set():
+                    while True:
+                        # Once the stream is closed, what is queued still goes
+                        # out (`run.finished` is published just before), then
+                        # the loop ends.
                         try:
-                            event = q.get(timeout=_KEEPALIVE_INTERVAL)
+                            if stream._closed.is_set():
+                                event = q.get_nowait()
+                            else:
+                                event = q.get(timeout=_KEEPALIVE_INTERVAL)
                         except queue.Empty:
+                            if stream._closed.is_set():
+                                break
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
                             continue
+                        if event.get("type") == _CLOSING:
+                            break
                         payload = json.dumps(event, default=str)
                         self.wfile.write(f"data: {payload}\n\n".encode())
                         self.wfile.flush()
@@ -156,16 +173,25 @@ class RunEventStream:
         logger.info("Run event stream listening on http://127.0.0.1:%d/events", port)
         return port
 
-    def stop(self) -> None:
+    def stop(self, drain: bool = False) -> None:
+        """Close the stream. With ``drain``, first wait `DRAIN_S` at most for
+        each observer to have been sent every event published before."""
         self._closed.set()
-        # Wake any blocked SSE loops so they notice _closed and exit.
+        # Wake any blocked SSE loops: they send what is queued and exit.
         with self._lock:
             subs = list(self._subscribers)
         for q in subs:
             try:
-                q.put_nowait({"type": "run.stream.closing"})
+                q.put_nowait({"type": _CLOSING})
             except queue.Full:
-                pass
+                pass  # the loop ends on an empty queue once closed
+        if drain:
+            ends = time.monotonic() + DRAIN_S
+            while time.monotonic() < ends:
+                with self._lock:
+                    if not self._subscribers:
+                        break
+                time.sleep(0.01)
         if self._server is not None:
             try:
                 self._server.shutdown()

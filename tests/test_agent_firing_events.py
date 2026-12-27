@@ -606,3 +606,53 @@ def test_an_agent_of_a_nested_workflow_is_said_by_its_path(
     assert _ran(outer, tmp_path) is None
     assert _one_firing(events, "i/a")["outcome"] == "ended"
     assert _finished(events)["status"] == "done"
+
+
+@pytest.mark.parametrize("drain", [False, True])
+def test_the_stream_sends_what_was_published_before_it_closed(drain: bool) -> None:
+    """`run.finished` is published just before the stream is closed: an
+    observer whose thread is still writing earlier events when it closes is
+    sent every one, `run.finished` last (it read the flag and dropped the
+    rest before). Forced: the observer reads nothing until the stream is
+    closed, so its thread is blocked in a write the socket cannot take."""
+    import socket
+
+    stream = RunEventStream("r")
+    port = stream.start()
+    sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+    sock.sendall(f"GET /events?token={stream.token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+    first = b""
+    while b": connected" not in first:
+        first += sock.recv(4096)
+    many, filler = 1500, "x" * 8192
+    for n in range(many):
+        stream.publish({"type": "filler", "n": n, "text": filler})
+    stream.publish({"type": "run.finished", "status": "done"})
+    closed: list[float] = []
+
+    def close() -> None:
+        stream.stop(drain=drain)
+        closed.append(time.monotonic())
+
+    closer = threading.Thread(target=close)
+    closer.start()
+    if not drain:
+        closer.join(30)
+        assert closed, "stop() without drain waits for no observer"
+    body = bytearray(first)
+    while True:
+        part = sock.recv(1 << 16)
+        if not part:
+            break
+        body += part
+        if b'"run.finished"' in body[-200_000:] and body.endswith(b"\n\n"):
+            break
+    closer.join(30)
+    sock.close()
+    events = [
+        json.loads(line[len("data: ") :])
+        for line in body.decode().split("\n")
+        if line.startswith("data: ")
+    ]
+    assert [e["n"] for e in events[:-1]] == list(range(many))
+    assert events[-1]["type"] == "run.finished"

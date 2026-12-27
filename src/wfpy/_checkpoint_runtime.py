@@ -676,7 +676,11 @@ def restore_checkpoint(
         )
     if not checkpoint.get("resumable", False):
         reasons = "; ".join(checkpoint.get("notResumable") or ["no reason recorded"])
-        raise ValueError(f"{checkpoint_path} cannot be resumed: {reasons}")
+        raise ValueError(
+            f"{checkpoint_path} cannot be resumed: {reasons}. Its run cannot be continued "
+            "(its journal could not restore that state either): run it again at a step "
+            "(--at-step), every firing after it run again, or from its start"
+        )
     if checkpoint.get("graph") != graph_fingerprint(plan):
         raise ValueError(
             graph_changed(
