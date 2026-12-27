@@ -789,6 +789,69 @@ and Claude Code a turn as well.
     its limits.
 
 ### Changed
+- A run stopped at once is continued from its journal: `wfpy run
+  --resume-from <run>` with no `--at-step` (`run(resume_from=<run folder>)`)
+  of a run with no checkpoint keeps every firing whose journal line is
+  whole, at any depth, as a checkpoint keeps what ended, and runs only the
+  firings the stop cut. Before, the line printed `--at-step` at the record's
+  step, which fired again every firing that had ended inside a nested
+  workflow, an `if_` branch or a `loop` body the stop cut (a composite is one
+  step, at the end of its own firing): a nested workflow of five agent turns
+  stopped in the fifth lost the five. A continuation keeps an edited node's
+  old firings, as a checkpoint does; to run the edit, run again at a step.
+  `error.resumeBy` says the continuation, one of `checkpoint`, `journal`,
+  `resumedFromCheckpoint` (a run resumed from a checkpoint that kept no
+  journal) or `none`; `step` and `start` are gone. `resumableAtStep` is the
+  last step a run again at a step takes, said where the journal holds the
+  run's inputs and no resumable checkpoint is written, and beside it
+  `error.firingsEndedPastTheStep` names the firings the continuation keeps
+  that a run again at that step fires again (`instance`,
+  `entityInstanceName`, `entityInstancePath`, `fire`, `outcome`,
+  `journalSeq`). A run continued from a journal says `resumedFromJournal` and
+  `resumedFromRunFolder`; a run resumed from a checkpoint and then stopped at
+  once is continued from that checkpoint and its own journal. `--at-step=N`
+  is a run again at step N for every N and every run: what the trace's
+  first N steps hold is replayed, every other firing runs, edits included,
+  and 0 is the start.
+- The record of a run that did not finish says the outputs it had given in
+  `outputs` (the tokens on its output queues, a `File` as the path its
+  token names: where the firing wrote it, in the run's folder or in its
+  `work/`), where it said `{}`; the trace's `leftovers` leave those queues
+  out, so a reader of the files found an output given only in the journal.
+- The ledger's line (`run-log.jsonl`) is the run's entry in the list of
+  runs: which run, its folder, its times, how it ended. It says each output
+  port's count of tokens in `outputTokens`, where it said the values in
+  `outputs`, for a run that finished and one that did not: the values are
+  the record's, and a stop at once appends the line within its bound
+  whatever the outputs' size (two outputs of 300 KB made a line of 601 KB).
+- A stop at once's bounds are one deadline: every wait of the stop (for a
+  record the run's thread is writing, `RECORD_WAIT_S`, now 0.5 s; for the
+  firings closing at its look, `CLOSING_WAIT_S`; its writes; the end of the
+  processes, `TERM_WAIT_S`) ends `STOP_WAITS_S` (1.5 s) after the second
+  Ctrl-C, and the main thread returns `END_S` (0.5 s) after that, in place
+  of `HARD_STOP_S` (1.8 s), so that what follows the waits (the live files,
+  the writes given up, the ledger's line, the line saying so) is done before
+  the process ends; once it has begun, the main thread gives it `LATE_S`
+  (1 s) more at most, since a run's threads busy with the interpreter's lock
+  can slow it. `RECORD_WRITE_S` is gone: the line of writes given up
+  names `STOP_WAITS_S`.
+- A stop at once of a run whose tokens are tens of MB keeps its bound and
+  its line. Two tokens of 30 MB ended the process at its bound with no
+  ledger line, its live files and a `.tmp` left: one call into C escaped
+  each text whole and held the interpreter's lock (0.2 s for 30 MB), the
+  live file's removal waited for a firing's write of it, and the stop's
+  reads of the journal and the trace parsed every token. The run's files
+  and the journal's lines now escape a long text a part at a time (the text
+  written is the same), a write given up stops encoding at its next part
+  (the stop's own past its deadline, a live file's once its writer ended),
+  a live file is removed first and without waiting for a write in flight
+  (which gives itself up), the stop reads only each journal
+  line's start and end and the trace's step positions, and the processes
+  are ended on a thread of their own beside the writes. Under `wfpy run`,
+  whose process ends after it, the stop also shortens the interpreter's
+  switch interval. Measured: 300 KB ends 0.2 s after the second Ctrl-C with
+  its record; 30 MB ends 2.1 to 2.5 s after it with the ledger's line, the
+  line of the writes given up, no live file and nothing half written.
 - A second producer connected into one input port is warned of when the
   graph is built: a `UserWarning` at the line of the later `connect()`,
   naming the port and both producers (`t.In: b.Out is connected into this
@@ -1089,6 +1152,25 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A run stopped at once while a nested workflow's `File` output was copied
+  into its parent's folder left the copy's hidden `.part` in `work/`: the
+  look that cuts the firing now removes its copies, and from then on none
+  is made or renamed (the copy writes through the file it opened), so the
+  process may end at any point after it. The look never waits behind the
+  copy's disk: only the check of the cut and the note of a path are under
+  the guard both take, and the copy checks the cut again after its `open`
+  and its rename, removing what it made.
+- A stop at once whose look found a firing closing and whose record's write
+  did not keep up ended the process at 1.85 s with no record, no ledger
+  line, no line saying the writes were given up, its live files left, and a
+  line naming step 0 while the trace on disk held 3: its waits added up to
+  the main thread's bound (0.5 + 1.0 + 0.3 s, and 2.9 s where the run's
+  thread was writing). They now share one deadline under it (see Changed).
+- A firing replayed inside a nested workflow (a continuation, a run again at
+  a step) that had written the run's shared context (`@context`) left the
+  context as it was: the replay gave the nested plan a store of its own,
+  where the live firing writes the parent's. It is now put into the
+  parent's store.
 - A program that handles a signal through its own wakeup descriptor
   (asyncio's `loop.add_signal_handler`, Twisted, a Qt program's socket)
   lost that signal during `run()`: the run pointed `signal.set_wakeup_fd`

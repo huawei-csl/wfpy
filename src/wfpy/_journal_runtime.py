@@ -24,6 +24,9 @@ from __future__ import annotations
 import collections
 import hashlib
 import json
+import mmap
+import os
+import re
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -108,7 +111,9 @@ class Journal:
     def _write(self, line: dict[str, Any]) -> None:
         if self._file is None:
             return
-        self._file.write(json.dumps(line) + "\n")
+        from wfpy._run_artifacts import PartedJsonEncoder
+
+        self._file.write(json.dumps(line, cls=PartedJsonEncoder) + "\n")
         self._file.flush()
 
     def header(
@@ -287,7 +292,11 @@ class Journal:
         context_version = plan.context_version
         context = entry.get("context")
         if context is not None:
-            plan.context_store = decode(context["store"])
+            # In place: a nested workflow's plan shares its parent's store
+            # (`runner._step_workflow`), which a new dict would leave as it was.
+            store = decode(context["store"])
+            plan.context_store.clear()
+            plan.context_store.update(store or {})
             plan.context_version = context["version"]
             plan.context_commit_seq = context["commitSeq"]
         if firing is None:
@@ -361,27 +370,54 @@ def has_inputs(run_dir: Path) -> bool:
 
 
 #: How a run that did not finish is resumed, as its record's
-#: ``error.resumeBy`` and its line say it (`resume_by`).
-RESUME_BY = ("checkpoint", "resumedFromCheckpoint", "step", "start", "none")
-#: The ways that resume at a step: the record gives their
-#: ``resumableAtStep``, and only theirs.
-AT_A_STEP = ("step", "start")
+#: ``error.resumeBy`` and its line say it (`resume_by`). Each is a
+#: continuation, ``wfpy run --resume-from <it>`` with no ``--at-step``: what
+#: ended is kept. A run again at a step (``--at-step``) is another thing,
+#: said by the record's ``resumableAtStep``.
+RESUME_BY = ("checkpoint", "journal", "resumedFromCheckpoint", "none")
 
 
-def resume_by(run_dir: Path, step: int, resumed_from_checkpoint: str | None) -> str:
+def resume_by(run_dir: Path, resumed_from_checkpoint: str | None) -> str:
     """How the run of *run_dir*, which did not finish (it failed, or was
-    stopped), is resumed, from its files and the checkpoint it was itself
-    resumed from: from its own checkpoint (written, and resumable), from
-    that checkpoint again (no inputs to start from, so no step), at *step*,
-    from its start (step 0), the two last only where its journal holds its
-    inputs; or not at all."""
+    stopped), is continued, from its files and the checkpoint it was itself
+    resumed from: from its own checkpoint (written, and resumable); from
+    its journal (`continues`), where no checkpoint was written; from that
+    checkpoint again, where its journal is not there to read; or not at
+    all. A checkpoint written but not resumable holds state that cannot be
+    saved, which its journal could not replay either: not continued."""
+    from wfpy._checkpoint_runtime import CHECKPOINT
+
     if _resumable_checkpoint(run_dir):
         return "checkpoint"
+    if (run_dir / CHECKPOINT).is_file():
+        return "none"
+    if continues(run_dir):
+        return "journal"
     if resumed_from_checkpoint is not None:
         return "resumedFromCheckpoint"
-    if not has_inputs(run_dir):
-        return "none"
-    return "step" if step else "start"
+    return "none"
+
+
+def said_at_a_step(run_dir: Path, resume_by: str) -> bool:
+    """Whether the record of *run_dir*'s run, continued as *resume_by* says,
+    says the step it can be run again at (``resumableAtStep``) and the
+    firings a continuation keeps past it (``firingsEndedPastTheStep``):
+    where its journal holds its inputs and it is not continued from its
+    checkpoint. A run with a resumable checkpoint says neither; one started
+    from a checkpoint has no inputs to run again from."""
+    return resume_by != "checkpoint" and has_inputs(run_dir)
+
+
+def continues(run_dir: Path) -> bool:
+    """Whether *run_dir*'s journal can be continued (`continuation`): it
+    holds the inputs its run started from, or names the checkpoint it
+    started from."""
+    try:
+        with open(run_dir / JOURNAL, encoding="utf-8") as journal:
+            head = json.loads(journal.readline()).get("header", {})
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(head, dict) and ("inputs" in head or "resumedFromCheckpoint" in head)
 
 
 def _resumable_checkpoint(run_dir: Path) -> bool:
@@ -397,23 +433,80 @@ def _resumable_checkpoint(run_dir: Path) -> bool:
 
 
 def resumable_step(run_dir: Path) -> int:
-    """The last step of *run_dir* a resume can start at, read from its files
-    on disk as they are now (`journalled_steps` of its trace and its
-    journal): the step a stop at once's line and record name, and the last
-    `entries_at_step` takes. 0 when there is none."""
+    """The last step of *run_dir* a run again at a step can take, read from
+    its files on disk as they are now (`journalled_steps` of its trace and
+    its journal): the record's ``resumableAtStep``, and the last
+    `entries_at_step` takes. 0 when there is none.
+
+    Read without parsing the tokens either file holds (`_trace_steps`,
+    `last_whole_seq`), so that a stop at once reads it within its bound
+    whatever the size of the run's values."""
     try:
-        trace = json.loads((run_dir / "run.wf-queues.json").read_text(encoding="utf-8"))
-        _, entries = load_journal(run_dir)
+        steps = _trace_steps(run_dir / "run.wf-queues.json")
+        held = last_whole_seq(run_dir)
     except (OSError, ValueError):
         return 0
+    count = 0
+    for step in steps:
+        seq = step.get("journalSeq")
+        if seq is None or int(seq) > held:
+            break
+        count += 1
+    return count
+
+
+#: The trace each run of this process placed, by its path: the file's
+#: status as it was placed (inode, size, time) and its steps as
+#: `_trace_steps` gives them (`note_trace`).
+_TRACES: dict[str, tuple[tuple[int, int, int], list[dict[str, Any]]]] = {}
+
+
+def _light(steps: list[Any]) -> list[dict[str, Any]]:
+    """Of each of a trace's *steps*, what a resume reads of it: its actor
+    and its journal position."""
+    return [
+        {"actorInstanceName": step.get("actorInstanceName"), "journalSeq": step.get("journalSeq")}
+        for step in steps
+    ]
+
+
+def note_trace(path: Path, placed: Any, steps: list[Any]) -> None:
+    """Keep what a resume reads of the trace's *steps* just placed at *path*
+    (*placed*: its `os.stat_result`)."""
+    key = (placed.st_ino, placed.st_size, placed.st_mtime_ns)
+    _TRACES[str(path)] = (key, _light(steps))
+
+
+def _trace_steps(path: Path) -> list[dict[str, Any]]:
+    """The steps of the trace at *path*, each its actor and journal
+    position: as this process placed it, where the file is still that one,
+    else parsed."""
+    known = _TRACES.get(str(path))
+    status = os.stat(path)
+    if known is not None and known[0] == (status.st_ino, status.st_size, status.st_mtime_ns):
+        return known[1]
+    trace = json.loads(path.read_text(encoding="utf-8"))
     steps = trace.get("steps") if isinstance(trace, dict) else None
-    return journalled_steps(steps or [], entries)
+    return _light(list(steps or []))
+
+
+#: The end of a journal line as `Journal.record` writes it: ``seq`` last.
+_SEQ_AT_END = re.compile(rb'"seq": (\d+)\}$')
+
+
+def last_whole_seq(run_dir: Path) -> int:
+    """`_whole_seq` of *run_dir*'s journal, from `journal_heads`: no value
+    of a line parsed."""
+    heads = journal_heads(run_dir)
+    return int(heads[-1]["seq"]) if heads else 0
 
 
 def entries_at_step(
     run_dir: Path, step: int, entries: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """The firings of *entries* that the run had completed by its step *step*.
+    """The firings of *entries* that a run again at step *step* replays:
+    those the trace's first *step* steps hold, and no other. Step 0 is the
+    run's start: nothing is replayed.
 
     Chosen per actor, not by one cut-off. With parallel workers another
     actor's firing can be journalled between a firing's own journal entry and
@@ -423,28 +516,58 @@ def entries_at_step(
     follows that workflow's steps (its path starts with the workflow's name).
     An actor the trace never shows fires only inside an if or a loop, whose
     firings run with nothing else in flight, so the cut-off of step N itself is
-    exact for it.
+    exact for it. A composite (a nested workflow, an ``if_``, a ``loop``) is
+    one step, at the end of its own firing: a firing that ended inside one
+    whose firing has no step (a stop at once cut a firing in it) is past every
+    step, fired again by a run again at any step, kept by a continuation
+    (`continuation`; the record's ``firingsEndedPastTheStep``).
     """
+    if step < 0:
+        raise ValueError(f"at_step must be 0 or more, not {step}")
     if step == 0:
         return []
-    trace_path = run_dir / "run.wf-queues.json"
-    if not trace_path.is_file():
-        raise FileNotFoundError(f"no run.wf-queues.json in {run_dir}: the run kept no queue trace")
-    steps = json.loads(trace_path.read_text(encoding="utf-8")).get("steps") or []
-    if 1 <= step <= len(steps) and any("journalSeq" not in entry for entry in steps[:step]):
+    steps = _steps_of(run_dir)
+    if step <= len(steps) and any("journalSeq" not in entry for entry in steps[:step]):
         raise ValueError(
             f"{run_dir}'s trace carries no journal positions: the run was made by a wfpy "
             "that did not keep a journal"
         )
     held = journalled_steps(steps, entries)
-    if not 1 <= step <= held:
+    if step > held:
         if held == 0:
             raise ValueError(
                 f"{run_dir} has no step {step}: its journal holds no step whole; it can be "
-                "resumed from its start, at step 0"
+                "run again from its start, at step 0"
             )
         raise ValueError(f"{run_dir} has no step {step}; its steps are 1 to {held}")
+    return _held_at(steps, step, entries)
 
+
+def continuation(run_dir: Path, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The firings of *entries* a continuation of *run_dir*'s run from its
+    journal replays: every one whose line is whole (`load_journal`), at any
+    depth, as done, as a checkpoint keeps what ended. A firing whose line is
+    whole has happened: its outputs were queued, or are queued by its
+    replay."""
+    return list(entries)
+
+
+def _steps_of(run_dir: Path) -> list[dict[str, Any]]:
+    """The trace's steps."""
+    trace_path = run_dir / "run.wf-queues.json"
+    if not trace_path.is_file():
+        raise FileNotFoundError(f"no run.wf-queues.json in {run_dir}: the run kept no queue trace")
+    steps = json.loads(trace_path.read_text(encoding="utf-8")).get("steps") or []
+    return list(steps)
+
+
+def _held_at(
+    steps: list[dict[str, Any]], step: int, entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The firings of *entries* the trace's steps up to *step* hold, per
+    actor (`entries_at_step`); none at step 0."""
+    if step == 0:
+        return []
     traced = {entry["actorInstanceName"] for entry in steps}
     upto: dict[str, int] = {}
     for entry in steps[:step]:
@@ -457,3 +580,99 @@ def entries_at_step(
         return int(entry["seq"]) <= limit
 
     return [entry for entry in entries if due(entry)]
+
+
+def past_the_step(run_dir: Path, step: int, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The firings of *entries* a continuation keeps that a run again at
+    step *step* fires again: each one whole in the journal that no step up
+    to *step* holds (a firing inside a composite whose own firing has no
+    step, one whose step the trace does not hold). None at the last step
+    of a run that finished."""
+    if step == 0:
+        held: set[int] = set()
+    else:
+        try:
+            steps = _trace_steps(run_dir / "run.wf-queues.json")
+        except FileNotFoundError:
+            steps = _steps_of(run_dir)  # its own words
+        held = {int(entry["seq"]) for entry in _held_at(steps, step, entries)}
+    return [entry for entry in entries if int(entry["seq"]) not in held]
+
+
+#: The start of a firing's line as `Journal.record` writes it.
+_HEAD = re.compile(rb'^\{"actor": ("(?:[^"\\\\]|\\\\.)*"), "fireCount": (-?\d+)[,}]')
+
+
+def journal_heads(run_dir: Path) -> list[dict[str, Any]]:
+    """The ``actor``, ``fireCount`` and ``seq`` of each firing *run_dir*'s
+    journal holds whole, as `load_journal` gives them, read from each line's
+    start and end without parsing the values between: a stop at once reads
+    them within its bound whatever the size of the run's tokens. A line of
+    another form is read by `load_journal`, and so is the whole journal
+    then."""
+    path = run_dir / JOURNAL
+    heads: list[dict[str, Any]] = []
+    with open(path, "rb") as journal:
+        size = os.fstat(journal.fileno()).st_size
+        # Mapped, not read: no copy of a line, and no read call per block of
+        # it (each a wait for the interpreter's lock, which a busy thread of
+        # the run can make long).
+        whole = True
+        if size:
+            with mmap.mmap(journal.fileno(), size, access=mmap.ACCESS_READ) as text:
+                at = 0
+                while at < size:
+                    end_at = text.find(b"\n", at)
+                    ended = end_at >= 0
+                    stop = end_at if ended else size
+                    first = text[at : min(stop, at + 4096)]
+                    last = text[max(at, stop - 64) : stop]
+                    at = stop + 1
+                    if first.startswith(b'{"header"') or not (first + last).strip():
+                        continue
+                    if not ended and not last.rstrip().endswith(b"}"):
+                        break  # a last line cut short, which load_journal drops
+                    head = _HEAD.match(first)
+                    seq = _SEQ_AT_END.search(last.rstrip())
+                    if not ended or head is None or seq is None:
+                        whole = False  # read whole below
+                        break
+                    heads.append(
+                        {
+                            "actor": json.loads(head.group(1)),
+                            "fireCount": int(head.group(2)),
+                            "seq": int(seq.group(1)),
+                        }
+                    )
+        if whole:
+            return heads
+    _, entries = load_journal(run_dir)
+    return [
+        {"actor": e["actor"], "fireCount": e.get("fireCount", 1), "seq": e["seq"]} for e in entries
+    ]
+
+
+def past_the_step_said(run_dir: Path, step: int) -> list[dict[str, Any]]:
+    """`past_the_step` of *run_dir*'s files as they are on disk, at the
+    record's ``resumableAtStep`` *step*, each firing as the record's lists
+    say one (``instance``, ``entityInstanceName``,
+    ``entityInstancePath``, ``fire``, ``outcome``), with its journal line's
+    ``journalSeq``: the record's ``firingsEndedPastTheStep``."""
+    try:
+        past = past_the_step(run_dir, step, journal_heads(run_dir))
+    except (OSError, ValueError):
+        return []
+    said = []
+    for entry in past:
+        path = str(entry["actor"]).split("/")
+        said.append(
+            {
+                "instance": str(entry["actor"]),
+                "entityInstanceName": path[-1],
+                "entityInstancePath": path,
+                "fire": int(entry.get("fireCount", 1)) - 1,
+                "outcome": "ended",
+                "journalSeq": int(entry["seq"]),
+            }
+        )
+    return said

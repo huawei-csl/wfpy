@@ -448,6 +448,6 @@ def test_a_step_is_resumable_only_where_the_journal_holds_it_whole(tmp_path: Pat
     with pytest.raises(ValueError) as refused:
         run(flow, out_dir=str(out), resume_from=str(run_dir), at_step=1)
     assert str(refused.value) == (
-        f"{run_dir} has no step 1: its journal holds no step whole; it can be resumed "
-        "from its start, at step 0"
+        f"{run_dir} has no step 1: its journal holds no step whole; it can be run "
+        "again from its start, at step 0"
     )

@@ -465,8 +465,8 @@ def _stopped_whole(run_dir: Path, signals: int) -> list[str]:
     assert left["taken"] == [{"queueId": "a.Out-->b.In", "count": 1}], left
     assert trace["leftovers"] == [], trace
     assert error["resumableAtStep"] == 1, error
-    assert error["resumeBy"] == "step", error
-    return ["--at-step", str(error["resumableAtStep"])]
+    assert error["resumeBy"] == "journal", error
+    return []
 
 
 @pytest.mark.parametrize("closed", ["stdout", "stderr", "both"])

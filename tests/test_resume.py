@@ -182,10 +182,11 @@ def _fail_then_resume(wf: Any, tmp_path: Path, broken: Broken) -> tuple[dict[str
 def test_a_failed_runs_record_says_how_it_is_resumed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: str
 ) -> None:
-    """Every record of a run that did not finish says how it is resumed
+    """Every record of a run that did not finish says how it is continued
     (``error.resumeBy``, `_journal_runtime.resume_by`): from its checkpoint;
-    at a step, where no checkpoint could be written and its journal holds
-    its inputs (with ``resumableAtStep``); or not at all, with neither. A
+    from its journal, where no checkpoint could be written and its journal
+    holds its inputs (with ``resumableAtStep``, the step it can be run again
+    at); or not at all, with neither. A
     resume built from the record alone gives a whole run's outputs; the
     record of the run that finished says no resume."""
     broken = Broken()
@@ -215,7 +216,7 @@ def test_a_failed_runs_record_says_how_it_is_resumed(
         assert error["resumeBy"] == "checkpoint", error
         assert "resumableAtStep" not in error
     elif left == "journal":
-        assert error["resumeBy"] == "step", error
+        assert error["resumeBy"] == "journal", error
         assert error["resumableAtStep"] >= 1, error
     else:
         assert error["resumeBy"] == "none", error
@@ -223,12 +224,17 @@ def test_a_failed_runs_record_says_how_it_is_resumed(
         return
 
     broken.on = False  # the fix
-    at_step = error["resumableAtStep"] if error["resumeBy"] == "step" else None
-    outputs = run(
-        wf, out_dir=str(out), run_id="second", resume_from=str(out / "first"), at_step=at_step
-    )
+    # Continued, from its checkpoint or its journal; and, from its journal's
+    # inputs, run again at its step.
+    outputs = run(wf, out_dir=str(out), run_id="second", resume_from=str(out / "first"))
     assert outputs["Out"] == [2, 4, 6]
     assert "error" not in json.loads((out / "second" / "run.wf-run.json").read_text())
+    if left == "journal":
+        outputs = run(
+            wf, out_dir=str(out), run_id="third", resume_from=str(out / "first"),
+            at_step=error["resumableAtStep"],
+        )  # fmt: skip
+        assert outputs["Out"] == [2, 4, 6]
 
 
 def test_a_failed_run_resumes_without_repeating_what_it_did(tmp_path: Path) -> None:
