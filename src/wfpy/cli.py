@@ -954,10 +954,26 @@ class _PullJson:
         self.host: str | None = None
         self.last: dict[str, Any] = {}
         self.downloaded: dict[str, Any] | None = None
+        self.reader_gone = False
 
     def line(self, event: str, **fields: Any) -> None:
+        """One line, on stdout kept (`keep_the_streams`): the first that
+        finds its reader gone (an IDE's window closed, ``| head``) stops the
+        pull as a Ctrl-C does, the download ended and its partial files
+        removed, unless it is the last line; the lines after go to the null
+        device."""
         said = {"v": self.VERSION, "event": event, "name": self.name, "kind": self.kind}
         print(json.dumps({**said, **fields}), flush=True)
+        if self.reader_gone or not getattr(sys.stdout, "lost", False):
+            return
+        self.reader_gone = True
+        if event != "end":
+            from wfpy._stdio_runtime import say
+
+            say("wfpy: the pull stopped: the reader of its lines is gone", file=sys.stderr)
+            # The pull waits on the main thread, which the interrupt reaches
+            # from this one (the host's event listener) as a Ctrl-C would.
+            signal.raise_signal(signal.SIGINT)
 
     def event(self, event: dict[str, Any]) -> None:
         kind = event.get("event")
@@ -1005,6 +1021,8 @@ def _models_pull(args: argparse.Namespace) -> None:
 
     lora = bool(args.lora) or _is_lora(args.name, args.workspace)
     lines = _PullJson(args.name, "lora" if lora else "model") if args.json_lines else None
+    if lines is not None:
+        keep_the_streams()  # a reader gone stops the pull (`_PullJson.line`)
     progress = lines.event if lines is not None else None
 
     def failed(code: str, message: str, status: int) -> NoReturn:

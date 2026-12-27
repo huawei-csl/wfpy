@@ -26,11 +26,11 @@ From then on every `downloading` event (one a second) carries:
 | `sizesUnknown` | int | the files the hub gave no size for (0 as a rule) |
 | `bytesCached` | int | the size of the files that were in the cache |
 | `bytesDone` | int | `bytesCached` and the bytes this download has written |
-| `percent` | float or null | `bytesDone` of `bytesTotal`, one decimal; null when `sizesUnknown` is not 0 |
+| `percent` | float or null | `bytesDone` of `bytesTotal`, cut to one decimal (never rounded up): 100.0 only once every byte and every file is there, 99.9 at most before; null when `sizesUnknown` is not 0 |
 | `bytesPerSecond` | float or null | the bytes written over the last 10 s (`RATE_WINDOW_S`), not the mean since the start; null in the first two seconds |
 | `secondsLeft` | int or null | what is left at that speed; null when `percent` is, or the window saw less than 1 MB written (`RATE_MIN_BYTES`: a pipeline's first files are a few hundred bytes each) |
 | `largestLeft` | object or null | `{"name": ..., "bytes": ...}`: the largest file not yet whole (the hub fetches eight at once, so it is one of those in flight or the next) |
-| `bytesReceived` | int or null | what the hub's Xet downloader has received from the network, which can run ahead of `bytesDone` (it writes a file once it has its pieces); null for a download without Xet |
+| `bytesReceived` | int or null | what the hub has received from the network for the model's files. Over plain HTTP the hub counts each piece as it writes it, so it equals `bytesDone` less `bytesCached`; with Xet it can run ahead of that (a file is written once its pieces are there) or stay below it (pieces the cache already had). Null before a byte is received, and for a LoRA's single file over HTTP, whose bar the hub gives no such count |
 
 Before the hub has answered (the first event, which has `cache`), and with a
 huggingface_hub that has no `dry_run`, these fields are absent: the event
@@ -60,15 +60,22 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
   - `"done"`: `downloaded` (false for a model that was in the cache
     already), `path`, `files`, `bytes`, and for a download `seconds` and
     `bytesPerSecond`;
-  - `"stopped"`: a Ctrl-C, or a SIGINT to the process (exit by SIGINT, 130 on
-    Windows), with the last `filesDone`, `filesTotal`, `bytesDone`,
-    `bytesTotal` seen;
+  - `"stopped"`: a Ctrl-C, a SIGINT to the process, or a reader of the
+    lines that went away (exit by SIGINT, 130 on Windows), with the last
+    `filesDone`, `filesTotal`, `bytesDone`, `bytesTotal` seen;
   - `"failed"`: `code` (one of the host's error codes, as
     `download-failed`, `not-cached`, `unsafe-model`, or `refused` for what
-    wfpy refuses before a host is asked) and `message`; exit status 1.
+    wfpy refuses before a host is asked) and `message`; exit status 1, or
+    exit status 2 for a command line it refuses (`--host` with a model, as
+    the parser's own refusals).
 
 A process that ends without an `end` line was killed: the download did not
-finish.
+finish. A reader that goes away (closes its end of the pipe: an IDE's window
+closed) stops the pull as a Ctrl-C does: the first line that finds no reader
+ends the download and removes its partial files, says
+`wfpy: the pull stopped: the reader of its lines is gone` on stderr, and the
+process ends by SIGINT; the lines after it, its `end` too, go nowhere. A
+reader that goes away after the `end` changes nothing.
 
 ## A download that did not finish
 
@@ -91,4 +98,9 @@ whole and has such a note (its `state` is `not-cached`):
 
 `filesHave` and `bytesHave` are what the cache holds now of what the
 download needed. A model whose download was never started by wfpy, or that
-is whole, has no `unfinished`. To go on, run `wfpy models pull NAME` again.
+is whole, has no `unfinished`. The note is of the revision and variant it
+names: another revision or variant of the same model, whole, neither takes it
+as its own nor removes it. A download of a run (one allowed to download)
+leaves the same note as a pull; a LoRA's download leaves none. A note that
+does not read as one wfpy wrote (sizes that are not numbers, a path outside
+the model's folder) is no note. To go on, run `wfpy models pull NAME` again.

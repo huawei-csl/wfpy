@@ -72,6 +72,35 @@ class DryRunFileInfo:
     will_download: bool
 
 
+def _update_transfer_bar(bar: Any, inc: int) -> None:
+    """As ``utils._xet_progress_reporting._update_transfer_bar``: the bytes
+    received, its total grown past them."""
+    n_after = getattr(bar, "n", 0) + inc
+    current_total = getattr(bar, "total", 0) or 0
+    if n_after > 0 and current_total < n_after:
+        bar.total = max(current_total, int(n_after * 1.25) + 1)
+    bar.update(inc)
+
+
+class _Aggregated:
+    """A snapshot's bar for each file, as its ``_AggregatedTqdm``: its
+    total added to the bars of the bytes written and received, its bytes
+    written to the one and received to the other."""
+
+    def __init__(self, written: Any, transfer: Any, total: int | None) -> None:
+        self._written = written
+        self._transfer = transfer
+        if total is not None:
+            written.total = (written.total or 0) + total
+            transfer.total = (transfer.total or 0) + total
+
+    def update(self, n: Any = 1) -> None:
+        self._written.update(n)
+
+    def update_transfer(self, n: Any = 1) -> None:
+        _update_transfer_bar(self._transfer, int(n or 0))
+
+
 class _NoBar:
     """The hub's own bar, which ``HF_HUB_DISABLE_PROGRESS_BARS`` turns off."""
 
@@ -125,7 +154,12 @@ def _fetch(repo: str, data: bytes, target: str, seconds: float, bar: Any = None)
                 out.write(piece)
                 out.flush()
                 if bar is not None:
+                    # As ``file_download.http_get``: each chunk counted
+                    # written, and received where the bar takes it (a
+                    # snapshot's ``_AggregatedTqdm``).
                     bar.update(len(piece))
+                    if callable(update_transfer := getattr(bar, "update_transfer", None)):
+                        update_transfer(len(piece))
                 time.sleep(seconds / pieces)
         os.replace(partial, blob)
     finally:
@@ -203,7 +237,9 @@ def _fetch_files(
     if not single:
         # A snapshot's bars: the bytes received, the bytes written (each
         # file adds its size to it as its download starts), the files.
-        _bar(tqdm_class, desc="Downloading bytes", total=0, initial=0, unit="B", unit_scale=True)
+        transfer = _bar(
+            tqdm_class, desc="Downloading bytes", total=0, initial=0, unit="B", unit_scale=True
+        )
         written = _bar(
             tqdm_class,
             desc="Reconstructing (incomplete total...)",
@@ -222,8 +258,7 @@ def _fetch_files(
             if single:
                 bar = _bar(tqdm_class, desc=name, total=size, initial=0, unit="B", unit_scale=True)
             else:
-                written.total = (written.total or 0) + (size or 0)
-                bar = written
+                bar = _Aggregated(written, transfer, size)
             _fetch(repo, data, target, per_file, bar)
         if not single:
             count.update(1)

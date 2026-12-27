@@ -2202,22 +2202,39 @@ file, its size where the hub gives one, and whether it is in the cache. It
 then makes the call with a `tqdm_class` of its own, which draws nothing and
 counts what the hub's bars are given: the bytes written (a snapshot's
 `Reconstructing ...` bar, to which each file adds its size and its bytes,
-or a file's own bar) and, from the Xet downloader, the bytes received (a bar
-whose description says `downloading bytes`). A file is done when its link
-in the snapshot is there. The process says this to its host on its stdout
+or a file's own bar) and the bytes received (a bar whose description says
+`downloading bytes`: a snapshot's, which `http_get` feeds with each chunk
+over plain HTTP as it writes it, so that it equals the bytes written, and
+the Xet downloader with what it receives, which can run ahead of them or
+stay below; a LoRA's single file over HTTP has no such bar, and its
+`bytesReceived` is null). A file is done when its link in the snapshot is
+there. `percent` is cut to one decimal, never rounded up, and is 100 only
+once every byte and every file is there. The process says this to its host on its stdout
 every `DOWNLOAD_SAMPLE_S`; the host measures the speed over the last
 `RATE_WINDOW_S` and sends the fields above. A size the hub does not give
 leaves `percent` and `secondsLeft` null: no total is made up. A
 huggingface_hub without `dry_run` or `tqdm_class` is called as before, and
-the events have `bytes` alone. `wfpy models pull` and a run say the plan in
+the events have `bytes` alone. The dry run is requests of its own: it does
+not write the hub's listing of the repository into the cache, so the call
+that follows lists it again, and each file's metadata is asked twice. For a
+repository of five files over plain HTTP the real huggingface_hub 2.8.0,
+against a stand-in server on 127.0.0.1, made 19 requests with the dry run
+(10 `HEAD`, 4 calls of the API, 5 downloads) where it made 12 without (5,
+2, 5), measured in review: about two more for each file, against the hub's
+limit on `resolve` requests, and no more bytes. With `HF_HUB_OFFLINE=1`
+the dry run raises, is passed over, and nothing is asked; `models list
+--check` and a run not allowed to download start no download process and
+make none. `wfpy models pull` and a run say the plan in
 one line before the first byte, then how far it is: on a terminal one line
 rewritten in place each second (`_stdio_runtime.status_line`, which the next
-line anyone writes through `say` or a kept stream ends first), elsewhere a
-line every `PROGRESS_LINE_S`; then the size, the time and the mean speed. A
+line anyone writes through `say` or a kept stream, its `writelines` and its
+binary buffer included, ends first), elsewhere (a pipe, a file, `TERM` unset
+or `dumb`) a line every `PROGRESS_LINE_S`; then the size, the time and the mean speed. A
 model already whole is said at once, with no download. `wfpy models pull
 --json-lines` gives the same as lines of JSON (`start`, `progress`, one
 `end` that is `done`, `stopped` or `failed` with its `code`), and its words
-are `docs/model-downloads.md`.
+are `docs/model-downloads.md`; a reader of those lines that goes away stops
+the pull as a Ctrl-C does (`cli._PullJson.line`, on stdout kept).
 
 **What a stop leaves.** Every end of a download that is not its success (a
 Ctrl-C, the terminal or the IDE's window closed, a kill of wfpy or of the
@@ -2234,7 +2251,11 @@ its path. The note is never believed over the cache: `wfpy models list
 --check` reads which of those files are in the cache now and says the
 model's download did not finish, with what is there of what it needs
 (`unfinished`); a model that is whole has none, and the engine removes the
-note it finds beside a whole model. The hub's own scan of the cache warns of
+note it finds beside a whole model of the note's own revision and variant
+(another's whole copy leaves it). A run's download leaves the same note as a
+pull's; a LoRA's leaves none. A note that does not read as one wfpy wrote
+(a size that is not a number, a path that is absolute or leaves the model's
+folder by `..`) is no note: the model is said from the cache alone. The hub's own scan of the cache warns of
 nothing and counts nothing of the note, and its delete of the model takes
 the note with it (the drift check holds both against the real library).
 

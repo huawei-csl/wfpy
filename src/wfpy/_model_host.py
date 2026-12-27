@@ -1192,7 +1192,7 @@ class DiffusersEngine(Engine):
         if missing:
             return None, f"the copy in the cache lacks the weights of {', '.join(missing)}"
         # Whole: a note of a download that did not finish is no longer true.
-        _drop_pull_note(_hub_cache(), str(request.get("model")))
+        _drop_pull_note(_hub_cache(), request)
         return folder, ""
 
     def _folder(self, request: dict[str, Any], job: Job) -> str:
@@ -4091,8 +4091,13 @@ def _progress_fields(
     total = int(state.get("bytesTotal") or 0)
     done = int(state.get("bytesCached") or 0) + int(state.get("written") or 0)
     known = not state.get("sizesUnknown")
-    percent = round(min(100.0, 100.0 * done / total), 1) if known and total else None
-    if known and not total:
+    whole = done >= total and state.get("filesDone") == state.get("filesTotal")
+    percent: float | None = None
+    if known and total:
+        # Cut, never rounded up, and 100 only once the download is whole:
+        # every byte and every file (a file is done once it is linked).
+        percent = min(99.9, math.floor(1000 * done / total) / 10)
+    if known and whole:
         percent = 100.0
     left = None
     if percent is not None and per_second and (seen is None or seen >= RATE_MIN_BYTES):
@@ -4600,14 +4605,15 @@ def _bar_class(tally: _Tally) -> type:
 def _pull_note(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
     """The note of a download of wfpy's of the model ``request`` names, in
     its folder of the cache, where one is there for the same revision and
-    variant."""
+    variant, and reads as one (`_note_files`): a note another program
+    wrote, or a hand edit, is no note."""
     path = os.path.join(_repo_folder(cache, str(request.get("model"))), PULL_NOTE)
     try:
         with open(path, encoding="utf-8") as fp:
             note = json.load(fp)
     except (OSError, ValueError):
         return None
-    if not isinstance(note, dict) or not isinstance(note.get("files"), list):
+    if not isinstance(note, dict) or _note_files(note.get("files")) is None:
         return None
     for key in ("model", "revision", "variant"):
         if (note.get(key) or None) != (request.get(key) or None):
@@ -4615,30 +4621,56 @@ def _pull_note(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
     return note
 
 
+def _note_files(files: Any) -> list[dict[str, Any]] | None:
+    """A note's files, each a name, a size (an int, or None where the hub
+    gave none) and a path inside the model's folder (relative, and no
+    ``..`` leaves it); None when one does not read so."""
+    if not isinstance(files, list):
+        return None
+    read = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            return None
+        size, path = entry.get("bytes"), entry.get("path", "")
+        if size is not None and (isinstance(size, bool) or not isinstance(size, int)):
+            return None
+        if not isinstance(path, str) or os.path.isabs(path):
+            return None
+        if path and os.path.normpath(path).split(os.sep)[0] == os.pardir:
+            return None
+        read.append({"name": str(entry.get("name") or ""), "bytes": size, "path": path})
+    return read
+
+
 def _unfinished(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
     """What the cache holds of what a download of wfpy's that did not
     finish wanted: read from the cache now, the note saying only what was
     wanted and when."""
     note = _pull_note(cache, request)
-    if note is None:
+    files = _note_files(note.get("files")) if note is not None else None
+    if note is None or files is None:
         return None
     folder = _repo_folder(cache, str(request.get("model")))
-    files = [f for f in note["files"] if isinstance(f, dict)]
-    have = [f for f in files if f.get("path") and os.path.exists(os.path.join(folder, f["path"]))]
+    have = [f for f in files if f["path"] and os.path.exists(os.path.join(folder, f["path"]))]
+    started = note.get("startedAt")
     return {
         "filesTotal": len(files),
         "filesHave": len(have),
-        "bytesTotal": sum(int(f.get("bytes") or 0) for f in files),
-        "bytesHave": sum(int(f.get("bytes") or 0) for f in have),
-        "sizesUnknown": sum(1 for f in files if f.get("bytes") is None),
-        "startedAt": note.get("startedAt"),
+        "bytesTotal": sum(f["bytes"] or 0 for f in files),
+        "bytesHave": sum(f["bytes"] or 0 for f in have),
+        "sizesUnknown": sum(1 for f in files if f["bytes"] is None),
+        "startedAt": started if isinstance(started, str) else None,
     }
 
 
-def _drop_pull_note(cache: str, model: str) -> None:
-    """Remove the note of a download beside a model that is whole."""
+def _drop_pull_note(cache: str, request: dict[str, Any]) -> None:
+    """Remove the note of a download beside the model ``request`` names,
+    now whole: only a note of its revision and variant, which another's
+    whole copy does not make true."""
+    if _pull_note(cache, request) is None:
+        return
     try:
-        os.unlink(os.path.join(_repo_folder(cache, model), PULL_NOTE))
+        os.unlink(os.path.join(_repo_folder(cache, str(request.get("model"))), PULL_NOTE))
     except OSError:
         pass
 

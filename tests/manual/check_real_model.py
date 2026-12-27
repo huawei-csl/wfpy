@@ -386,6 +386,26 @@ def drift() -> int:
         ),
         ("return cls(**kwargs)", "huggingface_hub.utils.tqdm"),
         ("cached_folder = snapshot_download(", "diffusers.pipelines.pipeline_utils"),
+        # Over plain HTTP as over Xet, each chunk received is fed into the
+        # snapshot's bar of the bytes received (``bytesReceived``), which
+        # grows its total past them; the stand-in's ``_Aggregated``.
+        (
+            'if callable(update_transfer := getattr(progress, "update_transfer", None)):',
+            "huggingface_hub.file_download",
+        ),
+        ("update_transfer(len(chunk))", "huggingface_hub.file_download"),
+        (
+            "_update_transfer_bar(transfer_progress, int(n or 0))",
+            "huggingface_hub._snapshot_download",
+        ),
+        (
+            "transfer_progress.total = (transfer_progress.total or 0) + total",
+            "huggingface_hub._snapshot_download",
+        ),
+        (
+            "bar.total = max(current_total, int(n_after * 1.25) + 1)",
+            "huggingface_hub.utils._xet_progress_reporting",
+        ),
         # Video: CogVideoX's one video a call, its frame count floored to a
         # multiple of 4 plus one, its guidance decided inside the call, the
         # 8 its check of the sides writes (its factor is 16), the 49 frames
