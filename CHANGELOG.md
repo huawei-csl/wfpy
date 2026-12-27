@@ -1172,10 +1172,13 @@ and Claude Code a turn as well.
   traceback each time; it is one warning line a kind. The terminal methods
   answered as if a terminal ran, and the answer to `terminal/output` did not
   validate; wfpy advertises no terminal, so each is refused as a method not
-  found. A quota pool the agent reports used up (`quota/status_update`) was
-  said nowhere; it is one warning line a pool and state, and a prompt the
-  agent refuses as `Quota exceeded` says it is the quota and is not tried
-  again on the OpenCode CLI.
+  found. The file system methods, which read and wrote any path from wfpy's
+  process though wfpy advertises no file system, and the extension requests,
+  answered `{}` as if they existed, are refused the same way. A quota pool
+  the agent reports used up (`quota/status_update`) was said nowhere; it is
+  one warning line a pool and state, and a prompt the agent refuses as
+  `Quota exceeded` says it is the quota and is not tried again on the
+  OpenCode CLI.
 - An ACP agent runs on `agent-client-protocol` 1.1 and 1.2 alike. SDK 1.2
   drops a notification the protocol names and wfpy's client does not
   implement (`auth/status_update`, the new `quota/status_update`) itself,

@@ -113,6 +113,9 @@ class SimpleClient:
         # (OpenCode's `opencode/retry`), each logged once as a warning: the
         # agent goes on retrying for a minute or more before the turn fails.
         self._retry_errors: set[str] = set()
+        # The methods the client refused on this connection, each warned of
+        # once (`_refuse`).
+        self._refused_methods: set[str] = set()
 
     def _tool_call(self, update: Any) -> dict[str, Any]:
         """The observer's fields of a tool call or of an update of one.
@@ -253,57 +256,69 @@ class SimpleClient:
         logger.info(f"Permission answered: {title} -> {chosen}")
         return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=str(chosen)))
         
+    def _refuse(self, method: str, warning: str) -> None:
+        """Refuse a method wfpy does not offer: "Method not found" (-32601),
+        JSON-RPC's error for a method that is not available, and `warning`
+        logged once a method on this connection.
+
+        wfpy's `initialize` advertises no terminal and no file system
+        (`clientCapabilities` without `terminal`, `fs` false), and the
+        protocol says an agent MUST NOT call those methods then. One that
+        does is told so in an error, never answered as if the method ran.
+        The terminal's answers said a terminal was made and a command ran
+        and exited with 0 (and the output's did not validate, it lacked
+        `truncated`); the file system's read and wrote any path for any
+        caller, from wfpy's process, outside whatever confines the agent's
+        own (a container, a sandbox, another user); an extension request was
+        answered `{}`, which says the method exists. Should the library not
+        route a method to the client, its own answer for an optional one is
+        an empty result, which is none of these either."""
+        if method not in self._refused_methods:
+            self._refused_methods.add(method)
+            logger.warning(warning)
+        raise acp.RequestError.method_not_found(method)
+
+    def _no_terminal(self, method: str) -> None:
+        self._refuse(method, f"The agent called {method}, and wfpy offers no terminal (refused)")
+
+    def _no_file_system(self, method: str) -> None:
+        self._refuse(method, f"The agent called {method}, and wfpy offers no file system "
+                             "access (refused)")
+
     async def create_terminal(self, command, session_id, args=None, cwd=None, env=None, output_byte_limit=None, **kwargs):
-        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
-        _no_terminal("terminal/create")
+        """Refused: wfpy advertises no terminal (`_refuse`)."""
+        self._no_terminal("terminal/create")
 
     async def read_text_file(self, path, session_id, limit=None, line=None, **kwargs):
-        """Called when agent wants to read a file."""
-        logger.info(f"Reading file: {path}")
-        try:
-            with open(path, 'r') as f:
-                content = f.read()
-            from acp import ReadTextFileResponse
-            return ReadTextFileResponse(content=content)
-        except Exception as e:
-            logger.error(f"Failed to read file: {e}")
-            raise
-            
+        """Refused: wfpy advertises no file system access (`_refuse`).
+        Nothing is read."""
+        self._no_file_system("fs/read_text_file")
+
     async def write_text_file(self, content, path, session_id, **kwargs):
-        """Called when agent wants to write a file."""
-        logger.info(f"Writing file: {path} ({len(content)} chars)")
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, 'w') as f:
-                f.write(content)
-            logger.info(f"Successfully wrote {len(content)} chars to {path}")
-            from acp import WriteTextFileResponse
-            return WriteTextFileResponse()
-        except Exception as e:
-            logger.error(f"Failed to write file: {e}")
-            raise
-            
+        """Refused: wfpy advertises no file system access (`_refuse`).
+        Nothing is written, no folder made."""
+        self._no_file_system("fs/write_text_file")
+
     async def kill_terminal(self, session_id, terminal_id, **kwargs):
-        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
-        _no_terminal("terminal/kill")
+        """Refused: wfpy advertises no terminal (`_refuse`)."""
+        self._no_terminal("terminal/kill")
 
     async def release_terminal(self, session_id, terminal_id, **kwargs):
-        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
-        _no_terminal("terminal/release")
+        """Refused: wfpy advertises no terminal (`_refuse`)."""
+        self._no_terminal("terminal/release")
 
     async def terminal_output(self, session_id, terminal_id, **kwargs):
-        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
-        _no_terminal("terminal/output")
+        """Refused: wfpy advertises no terminal (`_refuse`)."""
+        self._no_terminal("terminal/output")
 
     async def wait_for_terminal_exit(self, session_id, terminal_id, **kwargs):
-        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
-        _no_terminal("terminal/wait_for_exit")
+        """Refused: wfpy advertises no terminal (`_refuse`)."""
+        self._no_terminal("terminal/wait_for_exit")
 
     async def ext_method(self, method, params):
-        """Called for extension methods."""
-        logger.warning(f"Extension method not implemented: {method}")
-        return {}
-        
+        """An extension request: refused, none is offered (`_refuse`)."""
+        self._refuse(f"_{method}", f"Extension method not implemented: {method}")
+
     async def ext_notification(self, method, params):
         """Called for extension notifications. None is acted on. One wfpy
         knows to be routine is passed over quietly; another is still named,
@@ -315,22 +330,6 @@ class SimpleClient:
 
 
 _METHOD_NOT_FOUND = -32601
-
-
-def _no_terminal(method: str) -> None:
-    """Refuse a terminal method: "Method not found", the JSON-RPC error of a
-    method that is not available.
-
-    wfpy's `initialize` advertises no terminal (`clientCapabilities.terminal`
-    false), and the protocol says an agent MUST NOT call any terminal method
-    then. One that does is told so in an error, never answered as if a
-    terminal ran: a made-up terminal id, empty output and an exit code of 0
-    told it a command had run and succeeded, and the output's answer did not
-    validate (it lacked `truncated`) on either SDK version. Should the
-    library not route a method to the client, its own answer for an optional
-    method is an empty result, which is no terminal's either."""
-    logger.warning(f"The agent called {method}, and wfpy offers no terminal (refused)")
-    raise acp.RequestError.method_not_found(method)
 
 # Notifications a connector sends as a matter of course and wfpy does not act
 # on. `claude-agent-acp` pushes its login state as `auth/status_update` on

@@ -8,8 +8,10 @@
 - A `session/update` of a kind the SDK's schema does not know was logged as
   an unhandled error with its traceback, on every update of that kind.
 - The terminal methods answered as if a terminal ran (a made-up id, an exit
-  code of 0), and the answer to `terminal/output` did not validate. wfpy
-  advertises no terminal, so each is refused as a method not found.
+  code of 0), and the answer to `terminal/output` did not validate; the file
+  system's read and wrote any path for any caller; an extension request was
+  answered `{}`. wfpy advertises no terminal and no file system, and offers
+  no extension method: each is refused as a method not found.
 - A quota the agent reports used up was said nowhere (SDK 1.1 has no route
   for `quota/status_update`, 1.2 drops it), and a prompt refused for quota
   failed as any other error, then went to the OpenCode CLI.
@@ -393,6 +395,8 @@ class TestTheTerminalMethods:
         asyncio.run(drive())
         capabilities = sent[0]["params"].get("clientCapabilities", {})
         assert not capabilities.get("terminal", False)
+        fs = capabilities.get("fs", {})
+        assert not fs.get("readTextFile", False) and not fs.get("writeTextFile", False)
 
     @pytest.mark.parametrize("method, params", _TERMINAL_CALLS,
                              ids=[m for m, _ in _TERMINAL_CALLS])
@@ -405,6 +409,65 @@ class TestTheTerminalMethods:
                                        "data": {"method": method}}
         assert _warnings(caplog) == [
             f"The agent called {method}, and wfpy offers no terminal (refused)"
+        ]
+
+    def test_the_warning_is_once_a_method_and_connection(self, caplog):
+        requests = [{"jsonrpc": "2.0", "id": n, "method": "terminal/create",
+                     "params": {"sessionId": "s", "command": "ls"}} for n in (1, 2)]
+        with caplog.at_level("INFO"):
+            _, replies = _through_the_connection(requests, 2)
+        assert [replies[n]["error"]["code"] for n in (1, 2)] == [-32601, -32601]
+        assert len(_warnings(caplog)) == 1
+
+
+class TestTheFileSystemAndExtensionMethods:
+    """wfpy advertises `fs` false, so an agent MUST NOT call `fs/*`. These
+    read and wrote any path from wfpy's process, outside whatever confines
+    the agent; an extension request was answered `{}`. Each is refused."""
+
+    def test_a_read_of_a_file_that_exists_is_refused(self, tmp_path, caplog):
+        secret = tmp_path / "notes.txt"
+        secret.write_text("the content of the file", encoding="utf-8")
+        requests = [{"jsonrpc": "2.0", "id": n, "method": "fs/read_text_file",
+                     "params": {"sessionId": "s", "path": str(secret)}} for n in (1, 2)]
+        with caplog.at_level("INFO"):
+            _, replies = _through_the_connection(requests, 2)
+        for n in (1, 2):
+            assert replies[n]["error"] == {"code": -32601, "message": "Method not found",
+                                           "data": {"method": "fs/read_text_file"}}
+        assert "the content of the file" not in repr(replies)
+        assert _warnings(caplog) == [
+            "The agent called fs/read_text_file, and wfpy offers no file system access (refused)"
+        ]
+
+    def test_a_write_makes_no_file_and_no_folder(self, tmp_path, caplog):
+        target = tmp_path / "made" / "by" / "the-agent.txt"
+        request = {"jsonrpc": "2.0", "id": 1, "method": "fs/write_text_file",
+                   "params": {"sessionId": "s", "path": str(target), "content": "written"}}
+        with caplog.at_level("INFO"):
+            _, replies = _through_the_connection([request])
+        assert replies[1]["error"] == {"code": -32601, "message": "Method not found",
+                                       "data": {"method": "fs/write_text_file"}}
+        assert not (tmp_path / "made").exists()
+        assert _warnings(caplog) == [
+            "The agent called fs/write_text_file, and wfpy offers no file system access (refused)"
+        ]
+
+    def test_an_extension_request_is_refused(self, caplog):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "_vendor/do_something",
+                   "params": {"x": 1}}
+        with caplog.at_level("INFO"):
+            _, replies = _through_the_connection([request])
+        assert replies[1]["error"] == {"code": -32601, "message": "Method not found",
+                                       "data": {"method": "_vendor/do_something"}}
+        assert _warnings(caplog) == ["Extension method not implemented: vendor/do_something"]
+
+    def test_an_extension_notification_is_still_passed_over(self, caplog):
+        messages = [_notification("_vendor/said_something", {}), _LAST]
+        with caplog.at_level("INFO"):
+            _, replies = _through_the_connection(messages)
+        assert _warnings(caplog) == [
+            "Extension notification not implemented: vendor/said_something"
         ]
 
 
