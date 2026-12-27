@@ -262,11 +262,18 @@ Error: this run needs models that are not on this machine, and it may not downlo
   lora 'ink' (org/ink-lora), for agent paint: a download that did not finish, 1.2 GB of 3.4 GB here
 Fetch them first:               wfpy models pull vega; wfpy models pull --lora ink
 Or let this run download them:  wfpy run flow.py --allow-model-download
+Or allow them on this machine:  download = true in [models.vega], [loras.ink] of ~/.config/wfpy/connectors.toml
 Or run without this check:      wfpy run flow.py --allow-missing-models (a firing that needs one fails as before)
 ```
 
-A size is said only for a download that did not finish (a run never asks the
-hub). A pull is written with `--workspace` where the current folder reads
+The ways are the firing's, in its order: the pull of each, the run's leave,
+the grant of this machine's connectors file naming each table, and the run
+without the check. The check asks for every model and LoRA the workflow's
+agents name, as an import is asked for, whether or not a firing of this run
+will need it: an agent no token reaches, a branch not taken, a resume whose
+firings left need none (a run again at a step, or continued, is checked as
+a run is). `--allow-missing-models` is the way past it. A size is said only
+for a download that did not finish (a run never asks the hub). A pull is written with `--workspace` where the current folder reads
 other tables than the workflow's. `--allow-missing-models`
 (`run(allow_missing_models=True)`) starts the run all the same, for an agent
 that may never fire; the firing that needs a missing model then fails

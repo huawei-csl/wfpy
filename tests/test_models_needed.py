@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -297,6 +298,13 @@ def test_a_run_that_needs_a_model_not_here_is_refused_before_it_starts(
         "Fetch them first:               wfpy models pull absent"
     ), said
     assert "Or let this run download them:  wfpy run " in said
+    # The ways the firing gives, in its order (`_generation_runtime._not_cached`).
+    lines = said.splitlines()
+    assert lines[3].startswith("Or let this run download them:  wfpy run "), lines
+    assert lines[4].startswith(
+        "Or allow them on this machine:  download = true in [models.absent] of "
+    ), lines
+    assert lines[5].startswith("Or run without this check:      wfpy run "), lines
     assert said.rstrip().endswith(
         "--allow-missing-models (a firing that needs one fails as before)"
     )
@@ -345,7 +353,8 @@ def test_a_run_whose_models_are_noted_ready_starts_no_host_for_its_check(
 
 
 @pytest.mark.parametrize(
-    "change", ["none", "no-note", "file-gone", "file-size", "ref-moved", "note-garbled"]
+    "change",
+    ["none", "no-note", "file-gone", "file-size", "other-blob", "ref-moved", "note-garbled"],
 )
 def test_a_note_that_does_not_hold_is_the_librarys_look_again(
     tmp_path: Path, stub_python: str, change: str
@@ -366,6 +375,14 @@ def test_a_note_that_does_not_hold_is_the_librarys_look_again(
     elif change == "file-size":
         target = (snapshot / weights).resolve()
         target.write_bytes(target.read_bytes() + b"\0")
+    elif change == "other-blob":
+        # The same name and size, another blob: the note does not hold.
+        link = snapshot / weights
+        blob = link.resolve()
+        other = blob.with_name("f" * 64)
+        other.write_bytes(bytes(b ^ 1 for b in blob.read_bytes()))
+        link.unlink()
+        link.symlink_to(os.path.relpath(other, link.parent))
     elif change == "ref-moved":
         (note.parent / "refs" / "main").write_text("0" * 40)
     elif change == "note-garbled":
@@ -383,11 +400,14 @@ def test_a_note_that_does_not_hold_is_the_librarys_look_again(
         assert entry.row["state"] == "ready" and looked == []
         return
     assert len(looked) == 1, looked
-    if change in ("no-note", "note-garbled", "file-size"):
-        # The library finds it whole (it reads no size): noted again.
+    if change in ("no-note", "note-garbled", "file-size", "other-blob"):
+        # The library finds it whole (it reads no size, no bytes): noted again.
         assert entry.row["state"] == "ready"
         (again,) = _ready_notes(tmp_path)
-        assert json.loads(again.read_text())["commit"] == written["commit"]
+        noted = json.loads(again.read_text())
+        assert noted["commit"] == written["commit"]
+        blobs = {f["path"]: f["blob"] for f in noted["files"]}
+        assert (blobs[weights] == "f" * 64) == (change == "other-blob")
     else:
         assert entry.row["state"] == "not-cached", entry.row
         assert _ready_notes(tmp_path) == []
@@ -423,7 +443,9 @@ def test_the_hubs_cache_is_found_by_its_own_rule() -> None:
     assert hub_cache_of({**home, "HF_HUB_CACHE": "${UNSET}/c"}) == "${UNSET}/c"
 
 
-@pytest.mark.parametrize("point", ["after-the-check", "the-runs-folder", "the-launch"])
+@pytest.mark.parametrize(
+    "point", ["at-the-count", "after-the-check", "the-runs-folder", "the-launch"]
+)
 def test_whatever_ends_run_before_its_body_gives_the_checks_host_back(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, point: str
 ) -> None:
@@ -439,7 +461,16 @@ def test_whatever_ends_run_before_its_body_gives_the_checks_host_back(
         note.unlink()  # the check asks the host
     out_dir = tmp_path / "out"
     expected: type[BaseException] = KeyboardInterrupt
-    if point == "after-the-check":
+    if point == "at-the-count":
+        # An interrupt as the count's store returns, before the host is asked.
+        counted = REGISTRY.run_started
+
+        def interrupted_at(token: object | None = None) -> None:
+            counted(token)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(REGISTRY, "run_started", interrupted_at)
+    elif point == "after-the-check":
 
         def interrupted(*_a: Any, **_k: Any) -> Any:
             raise KeyboardInterrupt
@@ -462,10 +493,114 @@ def test_whatever_ends_run_before_its_body_gives_the_checks_host_back(
             )
     finally:
         REGISTRY.on_start.remove(seen.append)
-    assert len(seen) == 1, "the check started no host"
-    assert REGISTRY._runs == 0
-    assert _gone_within([seen[0].pid], 20)
+    assert REGISTRY.runs() == 0
+    if point == "at-the-count":
+        assert seen == []
+    else:
+        assert len(seen) == 1, "the check started no host"
+        assert _gone_within([seen[0].pid], 20)
     assert REGISTRY.hosts() == []
+
+
+def test_a_resume_is_checked_as_a_run_and_run_anyway_by_its_leave(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Decided (pull request 159): the check reads the workflow's agents,
+    not what is left of a run, so a resume whose firings are all replayed is
+    refused where a model is gone; --allow-missing-models runs it."""
+    from wfpy import run
+
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    flow = _flow(_illustrator("vega"))
+    assert _run(flow, tmp_path, source)["Image"]
+    folder = tmp_path / "out" / "r"
+    steps = len(json.loads((folder / "run.wf-queues.json").read_text()).get("steps", []))
+    shutil.rmtree(tmp_path / "hf" / "hub" / "models--org--vega")
+    again = {"out_dir": str(tmp_path / "out"), "source_path": source}
+    with pytest.raises(ModelsMissing):
+        run(flow, run_id="r2", resume_from=str(folder), at_step=steps, **again)
+    assert not (tmp_path / "out" / "r2").exists()
+    out = run(
+        flow,
+        run_id="r3",
+        resume_from=str(folder),
+        at_step=steps,
+        allow_missing_models=True,
+        **again,
+    )
+    assert out["Image"]
+    assert REGISTRY.hosts() == []
+
+
+def test_two_variants_of_one_model_are_two_asks(tmp_path: Path, stub_python: str) -> None:
+    """The fp16 variant noted says nothing of the model without a variant:
+    the library is asked for that one."""
+    _publish(tmp_path, "org/vega")
+    tables = TABLES + '[models.plain]\nmodel = "org/vega"\n'
+    source = _project(tmp_path, stub_python, tables)
+    assert gen_pull(source, "vega")
+    (tmp_path / "stub.jsonl").unlink()
+    plan = _plan_of(_flow(_illustrator("vega"), _illustrator("plain")))
+    needed = _models_needed.of_plan(plan, source)
+    REGISTRY.run_started()
+    try:
+        _models_needed.check(needed, only_held_back=False)
+    finally:
+        REGISTRY.run_finished()
+    states = {e.row["name"]: e.row["state"] for e in needed.entries}
+    looked = [e for e in _log_of(tmp_path) if e["event"] == "download"]
+    assert states["vega"] == "ready" and len(looked) == 1, (states, looked)
+    assert states["plain"] == "not-cached", states
+
+
+def test_a_note_under_another_asks_name_is_no_note(tmp_path: Path, stub_python: str) -> None:
+    from wfpy import _model_host
+
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    (note,) = _ready_notes(tmp_path)
+    cache = str(tmp_path / "hf" / "hub")
+    fp16 = {"model": "org/vega", "variant": "fp16"}
+    plain = {"model": "org/vega"}
+    assert _model_host.noted_ready(cache, fp16) is not None
+    copied = Path(_model_host._ready_note_path(cache, plain))
+    copied.write_text(note.read_text())
+    assert _model_host.noted_ready(cache, plain) is None
+
+
+def test_no_note_is_written_where_the_ref_names_another_commit(
+    tmp_path: Path, stub_python: str
+) -> None:
+    from wfpy import _model_host
+
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    (note,) = _ready_notes(tmp_path)
+    snapshot = note.parent / "snapshots" / json.loads(note.read_text())["commit"]
+    note.unlink()
+    (note.parent / "refs" / "main").write_text("0" * 40)
+    cache = str(tmp_path / "hf" / "hub")
+    _model_host._note_ready(cache, {"model": "org/vega", "variant": "fp16"}, str(snapshot))
+    assert _ready_notes(tmp_path) == []
+
+
+def test_a_refused_check_gives_its_count_back_itself(tmp_path: Path, stub_python: str) -> None:
+    """Without run()'s wrapper too: a refusal never leaves its count."""
+    source = _project(tmp_path, stub_python, TABLES)
+    hold = _models_needed.Hold()
+    with pytest.raises(ModelsMissing):
+        _models_needed.check_before_run(
+            _plan_of(_flow(_illustrator("absent"))),
+            source,
+            allow_model_download=False,
+            allow_missing_models=False,
+            hold=hold,
+        )
+    assert not hold.held() and REGISTRY.runs() == 0
 
 
 def test_a_run_with_its_models_here_takes_the_checks_host_warm(
