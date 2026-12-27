@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, Callable, Optional
 
 import acp
+import pydantic
 from acp.client.connection import ClientSideConnection
 from acp.schema import AllowedOutcome, DeniedOutcome, TextContentBlock
 
@@ -253,11 +254,9 @@ class SimpleClient:
         return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=str(chosen)))
         
     async def create_terminal(self, command, session_id, args=None, cwd=None, env=None, output_byte_limit=None, **kwargs):
-        """Called when agent wants to create a terminal."""
-        logger.info(f"Terminal creation requested: command={command}, args={args}, cwd={cwd}")
-        from acp import CreateTerminalResponse
-        return CreateTerminalResponse(terminal_id="not-implemented")
-        
+        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
+        _no_terminal("terminal/create")
+
     async def read_text_file(self, path, session_id, limit=None, line=None, **kwargs):
         """Called when agent wants to read a file."""
         logger.info(f"Reading file: {path}")
@@ -285,25 +284,21 @@ class SimpleClient:
             raise
             
     async def kill_terminal(self, session_id, terminal_id, **kwargs):
-        """Called when agent wants to kill a terminal."""
-        logger.warning("Terminal kill not implemented")
-        
+        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
+        _no_terminal("terminal/kill")
+
     async def release_terminal(self, session_id, terminal_id, **kwargs):
-        """Called when agent wants to release a terminal."""
-        logger.warning("Terminal release not implemented")
-        
+        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
+        _no_terminal("terminal/release")
+
     async def terminal_output(self, session_id, terminal_id, **kwargs):
-        """Called when agent wants terminal output."""
-        logger.warning("Terminal output not implemented")
-        from acp import TerminalOutputResponse
-        return TerminalOutputResponse(output="")
-        
+        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
+        _no_terminal("terminal/output")
+
     async def wait_for_terminal_exit(self, session_id, terminal_id, **kwargs):
-        """Called when agent wants to wait for terminal exit."""
-        logger.warning("Terminal exit wait not implemented")
-        from acp import WaitForTerminalExitResponse
-        return WaitForTerminalExitResponse(exit_code=0)
-        
+        """Refused: wfpy advertises no terminal (`_no_terminal`)."""
+        _no_terminal("terminal/wait_for_exit")
+
     async def ext_method(self, method, params):
         """Called for extension methods."""
         logger.warning(f"Extension method not implemented: {method}")
@@ -321,13 +316,91 @@ class SimpleClient:
 
 _METHOD_NOT_FOUND = -32601
 
+
+def _no_terminal(method: str) -> None:
+    """Refuse a terminal method: "Method not found", the JSON-RPC error of a
+    method that is not available.
+
+    wfpy's `initialize` advertises no terminal (`clientCapabilities.terminal`
+    false), and the protocol says an agent MUST NOT call any terminal method
+    then. One that does is told so in an error, never answered as if a
+    terminal ran: a made-up terminal id, empty output and an exit code of 0
+    told it a command had run and succeeded, and the output's answer did not
+    validate (it lacked `truncated`) on either SDK version. Should the
+    library not route a method to the client, its own answer for an optional
+    method is an empty result, which is no terminal's either."""
+    logger.warning(f"The agent called {method}, and wfpy offers no terminal (refused)")
+    raise acp.RequestError.method_not_found(method)
+
 # Notifications a connector sends as a matter of course and wfpy does not act
 # on. `claude-agent-acp` pushes its login state as `auth/status_update` on
 # every turn, under that name and as the extension `_auth/status_update`.
-# `quota/status_update` is the protocol's since schema 1.39 (SDK 1.2), which
-# drops it itself, as it drops `auth/status_update`, for a client that does
-# not implement it; SDK 1.1 has no route for it. Both are quiet with either.
+# `quota/status_update` is read by the wrapper (`_say_quota`); its extension
+# form is routine.
 _ROUTINE_NOTIFICATIONS = frozenset({"auth/status_update", "quota/status_update"})
+
+#: The JSON-RPC error an agent refuses a request with when a quota is used
+#: up (schema 1.39, `RequestError.quota_exceeded` in SDK 1.2).
+QUOTA_EXCEEDED = -32003
+
+#: The states of a quota pool that say it cannot be used now. The protocol
+#: says a client takes a state it does not know for `unavailable`.
+_FINE_POOL_STATES = frozenset({"available"})
+
+
+def _pool_name(pool: dict[str, Any]) -> str:
+    return str(pool.get("label") or pool.get("poolId") or pool.get("pool_id") or "a quota pool")
+
+
+def _quota_detail(pool: dict[str, Any]) -> str:
+    """What a pool says of itself beyond its name: its description, the
+    meters it says are exceeded and when each resets, its page."""
+    parts: list[str] = []
+    if pool.get("description"):
+        parts.append(str(pool["description"]))
+    for meter in pool.get("meters") or []:
+        if not isinstance(meter, dict) or meter.get("status") != "exceeded":
+            continue
+        meter_said = str(meter.get("label") or meter.get("meterId") or "a meter") + " exceeded"
+        resets = meter.get("resetsAt") or meter.get("resets_at")
+        if resets:
+            meter_said += f", resets at {resets}"
+        parts.append(meter_said)
+    if pool.get("url"):
+        parts.append(str(pool["url"]))
+    return "; ".join(parts)
+
+
+def _say_quota(params: Any, said: dict[str, str]) -> None:
+    """Say a quota pool the agent reports as used up (`exhausted`) or
+    otherwise not usable now: one warning line a pool and state, nothing for
+    an `available` pool or one whose state the agent does not know. A pool
+    that is available again is said again when it next runs out.
+
+    `quota/status_update` (schema 1.39) is read here, from the payload as it
+    came, on every SDK version: SDK 1.1 has no route for it, and 1.2 routes it
+    only with its unstable protocol on, and drops it otherwise. It is read
+    leniently: what does not read as a pool is passed over, and nothing in
+    it fails the turn."""
+    pools = params.get("pools") if isinstance(params, dict) else None
+    for pool in pools if isinstance(pools, list) else []:
+        if not isinstance(pool, dict):
+            continue
+        key = str(pool.get("poolId") or pool.get("pool_id") or pool.get("label") or "")
+        state = pool.get("state")
+        if not key or state is None:
+            continue
+        state = str(state)
+        if state in _FINE_POOL_STATES:
+            said.pop(key, None)
+            continue
+        if said.get(key) == state:
+            continue
+        said[key] = state
+        what = "used up" if state == "exhausted" else f"not available ({state})"
+        detail = _quota_detail(pool)
+        logger.warning(f"The agent says its quota {_pool_name(pool)} is {what}"
+                       + (f": {detail}" if detail else ""))
 
 
 def _drop_unrouted_notifications(connection: Any) -> None:
@@ -347,6 +420,15 @@ def _drop_unrouted_notifications(connection: Any) -> None:
     fails (it has a reply to carry the error), and so does any other failure
     inside a notification, a "method not found" for another method included.
 
+    A `quota/status_update` is read here before the SDK sees it
+    (`_say_quota`).
+
+    A `session/update` of a kind the SDK's schema does not know (an agent
+    newer than the SDK) is dropped the same way: one warning line that names
+    the kind, once a kind for the connection, the turn going on. Both SDK
+    versions refuse such an update in their validation, with a traceback; an
+    update of a known kind that does not validate keeps it.
+
     The SDK offers no hook for this, so the handler of its connection is
     wrapped. Should its layout change, nothing is wrapped and the tracebacks
     come back; a run is unaffected either way.
@@ -357,10 +439,31 @@ def _drop_unrouted_notifications(connection: Any) -> None:
         logger.debug("The ACP SDK's connection has no handler to wrap; "
                      "notifications it has no route for keep their traceback")
         return
+    # The kinds of session update already named on this connection, and the
+    # state each quota pool was last said in.
+    unknown_kinds: set[str] = set()
+    pools_said: dict[str, str] = {}
 
     async def handle(method, params, is_notification):
+        if is_notification and method == "quota/status_update":
+            try:
+                _say_quota(params, pools_said)
+            except Exception as exc:  # noqa: BLE001 - a report of the quota never fails a turn
+                logger.debug(f"A quota update not read: {exc}")
+            return None
         try:
             return await handler(method, params, is_notification)
+        except pydantic.ValidationError as exc:
+            kind = _unknown_update_kind(method, params, is_notification, exc)
+            if kind is None:
+                raise
+            if kind not in unknown_kinds:
+                unknown_kinds.add(kind)
+                logger.warning(
+                    f"The agent sent a session update of a kind wfpy does not know: "
+                    f"{kind} (ignored)"
+                )
+            return None
         except acp.RequestError as exc:
             data = getattr(exc, "data", None)
             unrouted = (is_notification
@@ -377,6 +480,27 @@ def _drop_unrouted_notifications(connection: Any) -> None:
             return None
 
     conn._handler = handle
+
+
+def _unknown_update_kind(method: str, params: Any, is_notification: bool,
+                         exc: Exception) -> Optional[str]:
+    """The kind of a `session/update` the SDK refused for its kind alone,
+    else None. The schema reads the update as a union tagged by
+    `sessionUpdate`; an unknown tag is pydantic's one `union_tag_invalid`
+    error at `update`, which names the tag."""
+    if method != "session/update" or not is_notification:
+        return None
+    update = params.get("update") if isinstance(params, dict) else None
+    kind = update.get("sessionUpdate") if isinstance(update, dict) else None
+    errors = exc.errors() if isinstance(exc, pydantic.ValidationError) else []
+    if not isinstance(kind, str) or len(errors) != 1:
+        return None
+    error = errors[0]
+    ctx = error.get("ctx") or {}
+    if (error.get("type") != "union_tag_invalid" or tuple(error.get("loc", ())) != ("update",)
+            or ctx.get("tag") != kind):
+        return None
+    return kind
 
 
 
@@ -420,6 +544,19 @@ def _current_model(response: Any) -> Optional[str]:
     return str(value) if value else None
 
 
+def _quota_refusal(data: Any) -> str:
+    """What an agent's refusal for quota says of its pools, if anything."""
+    if not isinstance(data, dict):
+        return ""
+    pools = data.get("pools")
+    if isinstance(pools, list):
+        named = [_pool_name(p) + (f" ({_quota_detail(p)})" if _quota_detail(p) else "")
+                 for p in pools if isinstance(p, dict)]
+        if named:
+            return ", ".join(named)
+    return _quota_detail(data) if any(k in data for k in ("description", "meters", "url")) else ""
+
+
 class ACPTurnError(RuntimeError):
     """A turn the agent ended with an error.
 
@@ -430,11 +567,19 @@ class ACPTurnError(RuntimeError):
     server cannot be reached (`ECONNREFUSED`)."""
 
     def __init__(self, reason: str, *, model: Optional[str] = None,
-                 error_name: Optional[str] = None):
+                 error_name: Optional[str] = None, code: Optional[int] = None):
         super().__init__(f"{reason} (model {model})" if model else reason)
         self.reason = reason
         self.model = model
         self.error_name = error_name
+        self.code = code
+
+    @property
+    def quota_exceeded(self) -> bool:
+        """Whether the agent refused the turn because a quota is used up
+        (`Quota exceeded`, -32003): another try, or the CLI of the same
+        agent on the same account, meets the same quota."""
+        return self.code == QUOTA_EXCEEDED
 
     @property
     def model_failed(self) -> bool:
@@ -448,16 +593,85 @@ def _turn_error(exc: Exception, model: Optional[str]) -> ACPTurnError:
     the agent's name for the error."""
     data = getattr(exc, "data", None)
     name = data.get("errorName") if isinstance(data, dict) else None
-    return ACPTurnError(str(exc), model=model, error_name=str(name) if name else None)
+    code = getattr(exc, "code", None)
+    reason = str(exc)
+    if code == QUOTA_EXCEEDED:
+        pools = _quota_refusal(data)
+        reason = ("The agent refused the prompt: its quota is used up"
+                  + (f": {pools}" if pools else "") + f" ({reason})")
+    return ACPTurnError(reason, model=model, error_name=str(name) if name else None,
+                        code=code if isinstance(code, int) else None)
 
 #: Seconds of each step of an agent's end: its stdin closed, then SIGTERM,
-#: then SIGKILL (`acp.transports.spawn_stdio_transport`'s own steps).
+#: then SIGKILL (`acp.transports.spawn_stdio_transport`'s own steps). Also
+#: the wait, once the agent has ended, for the end of its stderr, which a
+#: process it started and left running may hold open.
 _AGENT_END_S = 2.0
+
+#: Bytes of the agent's stderr kept: its last ones, for the error of a turn
+#: that fails and for `--agent-debug`.
+STDERR_TAIL_BYTES = 4096
+
+
+class StderrTail:
+    """The agent's stderr, read to its end whatever is kept of it.
+
+    A pipe nobody reads fills: asyncio buffers twice the reader's limit
+    (20 MB here), and past that the agent blocks on its next write to
+    stderr, its turn silent until the stuck detector gives it up. Every byte
+    is read as it comes; the last `limit` are kept, from the start of a line
+    where one begins in them."""
+
+    def __init__(self, limit: int = STDERR_TAIL_BYTES):
+        self.limit = limit
+        self.total = 0
+        self._kept = bytearray()
+
+    def feed(self, chunk: bytes) -> None:
+        self.total += len(chunk)
+        self._kept += chunk
+        if len(self._kept) > self.limit:
+            del self._kept[: len(self._kept) - self.limit]
+
+    async def read(self, stream: Any) -> None:
+        """Read `stream` to its end."""
+        while True:
+            chunk = await stream.read(64 * 1024)
+            if not chunk:
+                return
+            self.feed(chunk)
+
+    def text(self) -> str:
+        """What is kept, as text; empty when the agent wrote nothing. A tail
+        cut from more says how many bytes came before it."""
+        kept = bytes(self._kept)
+        dropped = self.total - len(kept)
+        if dropped:
+            line_start = kept.find(b"\n")
+            if 0 <= line_start < len(kept) - 1:
+                dropped += line_start + 1
+                kept = kept[line_start + 1:]
+        text = kept.decode("utf-8", errors="replace").rstrip()
+        if dropped and text:
+            text = f"[{dropped} bytes before]\n{text}"
+        return text
+
+
+async def _read_to_its_end(reader: "asyncio.Task[None]") -> None:
+    """Wait for the stderr reader of an agent that has ended, `_AGENT_END_S`
+    at most, then cancel it; it has ended when this returns, however this
+    is left."""
+    try:
+        await asyncio.wait({reader}, timeout=_AGENT_END_S)
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
 
 
 @asynccontextmanager
 async def _spawn_agent_process(
-    client: Any, argv: list[str], *, env: Optional[dict[str, str]], limit: int
+    client: Any, argv: list[str], *, env: Optional[dict[str, str]], limit: int,
+    stderr_tail: Optional[StderrTail] = None,
 ) -> AsyncGenerator[tuple[Any, Any], None]:
     """`acp.spawn_agent_process`, with the agent in a process group of its
     own (`_child_group.GROUP`, set in the child before the agent's program
@@ -465,7 +679,10 @@ async def _spawn_agent_process(
     that the first stop waits for. The library takes no such argument
     (agent-client-protocol 1.0: `spawn_stdio_transport` passes only `stderr`,
     `limit` and `shutdown_timeout` on), so the process is started here as it
-    starts it, with its environment, pipes and end."""
+    starts it, with its environment, pipes and end. Its stderr is read to its
+    end into `stderr_tail` (a `StderrTail` of the call's own without one)
+    from the start, and the reader has ended when the context does, on every
+    path it is left by."""
     from acp.transports import default_environment
 
     from wfpy import _child_group
@@ -483,6 +700,8 @@ async def _spawn_agent_process(
         **_child_group.GROUP,
     )
     _child_group.hold(process.pid)
+    tail = stderr_tail if stderr_tail is not None else StderrTail()
+    reader = asyncio.ensure_future(tail.read(process.stderr))
     try:
         connection = ClientSideConnection(client, process.stdin, process.stdout)
         try:
@@ -490,22 +709,34 @@ async def _spawn_agent_process(
         finally:
             await connection.close()
     finally:
-        if process.stdin is not None:
-            try:
-                process.stdin.close()
-                await asyncio.wait_for(process.stdin.wait_closed(), timeout=_AGENT_END_S)
-            except Exception:
-                pass
         try:
-            await asyncio.wait_for(process.wait(), timeout=_AGENT_END_S)
-        except asyncio.TimeoutError:
-            process.terminate()
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                    await asyncio.wait_for(process.stdin.wait_closed(), timeout=_AGENT_END_S)
+                except Exception:
+                    pass
             try:
                 await asyncio.wait_for(process.wait(), timeout=_AGENT_END_S)
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-        _child_group.release(process.pid)
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=_AGENT_END_S)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+            _child_group.release(process.pid)
+        finally:
+            try:
+                await _read_to_its_end(reader)
+            finally:
+                # A process the agent left running may hold its stderr open:
+                # the pipes are closed with the agent, or the transport is
+                # closed after its loop (`Event loop is closed`). The agent
+                # has been waited for, so this ends no process.
+                transport = getattr(process, "_transport", None)
+                if transport is not None:
+                    transport.close()
 
 
 class ACPClient:
@@ -540,6 +771,9 @@ class ACPClient:
         self.connection: Optional[ClientSideConnection] = None
         self.process = None
         self._context_manager = None
+        # The agent's stderr, read to its end; its tail is final once the
+        # client has stopped.
+        self.stderr = StderrTail()
 
     async def start(self):
         """Start the opencode subprocess and initialize ACP connection."""
@@ -555,6 +789,7 @@ class ACPClient:
             self.agent_argv,
             env=self.env,
             limit=10 * 1024 * 1024,  # 10MB buffer
+            stderr_tail=self.stderr,
         )
         
         # Enter the context manager
@@ -1098,6 +1333,10 @@ async def invoke_opencode_acp(
     
     client = ACPClient(opencode_command=opencode_command, env=env, on_event=on_event,
                        agent_argv=agent_argv, on_permission=on_permission)
+    # The reply, or the error the call ends with: each is given the tail of
+    # the agent's stderr once the agent has ended (`stderr`, `agent_stderr`).
+    response: dict[str, Any] | None = None
+    failure: Exception | None = None
     
     try:
         # Start the client
@@ -1148,7 +1387,21 @@ async def invoke_opencode_acp(
         response["resumed"] = resumed
         response["applied"] = applied
         return response
-        
+
+    except Exception as exc:
+        failure = exc
+        raise
     finally:
         # Always stop the client
         await client.stop()
+        tail = getattr(client, "stderr", None)
+        said = tail.text() if isinstance(tail, StderrTail) else ""
+        if response is not None:
+            response["stderr"] = said
+        if failure is not None:
+            # An attribute, so that the error keeps its type and its words;
+            # the caller says it where it says the error.
+            try:
+                failure.agent_stderr = said  # type: ignore[attr-defined]
+            except AttributeError:
+                pass
