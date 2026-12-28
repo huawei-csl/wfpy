@@ -17,6 +17,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -1294,3 +1295,64 @@ def test_the_memory_verdict_at_its_edges(reply: Any, spec: Any, verdict: str) ->
     assert "total memory" in said["rule"]
     table = _hub_models._table("m", "org/m", COMMIT, None, verdict == "fits-with-offload")
     assert ('offload = "model"' in table) is (verdict == "fits-with-offload")
+
+
+def test_inspects_look_at_a_pull_is_a_question_not_a_download(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``inspect``'s look at what a pull would fetch is a dry look: a hub
+    slow to give its plan (held 4 s, twice ``download_stall_s``) is no
+    download that received nothing, and the plan is said; past wfpy's bound
+    on a question (``HUB_ANSWER_S``) it is stopped in a question's words,
+    and nothing is left in the cache nor in a cache of the look's own."""
+    _image(tmp_path, "org/vega", 9)
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (tmp_path / "tmp").mkdir()
+    workspace = _workspace(
+        tmp_path,
+        stub_python,
+        host="download_stall_s = 2\ncancel_grace_s = 2",
+        TMPDIR=str(tmp_path / "tmp"),
+        WFPY_STUB_GATE=str(gate),
+        WFPY_STUB_GATED="index-fetched",
+    )
+    reached = gate / "index-fetched.reached"
+
+    def open_after(seconds: float) -> None:
+        deadline = time.monotonic() + 60
+        while not reached.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(seconds)
+        (gate / "index-fetched.open").touch()
+
+    opener = threading.Thread(target=open_after, args=(4,), daemon=True)
+    opener.start()
+    status, found, err = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--json", "--workspace", workspace
+    )
+    opener.join(timeout=60)
+    assert reached.exists(), "the look never reached the hub"
+    assert status == 0, err
+    assert "download_stall_s" not in err and "received nothing" not in err, err
+    # The plan said (the files of the pipeline and its card).
+    assert found["fetch"]["files"] == 10 and found["fetch"]["from"], found["fetch"]
+    _nothing_in_the_cache(tmp_path)
+    assert not list((tmp_path / "tmp").glob("wfpy-dry-look-*"))
+    # Held past the question's bound: stopped as a question.
+    reached.unlink()
+    (gate / "index-fetched.open").unlink()
+    monkeypatch.setattr(_model_host_client, "HUB_ANSWER_S", 3.0)
+    status, _, err = _hub(monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace)
+    (gate / "index-fetched.open").touch()
+    assert status == 1, err
+    assert err.strip().startswith(
+        "Error: the hub's answer took longer than 3 s, wfpy's bound on wfpy models inspect; "
+        "the question was stopped"
+    ), err
+    assert "download_stall_s" not in err, err
+    _nothing_in_the_cache(tmp_path)
+    assert not list((tmp_path / "tmp").glob("wfpy-dry-look-*"))
