@@ -35,6 +35,8 @@ From then on every `downloading` event (one a second) carries:
 | `partialsKept` | int | the files those bytes are of |
 | `bytesInFlight` | int | the bytes the files in flight hold now in wfpy's partial files, the kept ones included: what a stop at this moment would keep |
 | `restarted` | list | `{"name": ..., "why": ...}` for each file that could not go on and was fetched from its start (its part kept did not match the hub's size or hash, or the file changed on the server), in order |
+| `bytesChecked` | int | the bytes of files continued from a download that did not finish that wfpy has read to hold them to their hash, all files together: such a file is read whole once its last byte is there, before it becomes the cache's, and no byte arrives meanwhile (about 200 s for 20 GB on a disk of 100 MB/s) |
+| `checking` | object or null | `{"name": ..., "bytes": ..., "bytesChecked": ...}`: the file being held to its hash now and how much of it is read; null when none is |
 
 Before the hub has answered (the first event, which has `cache`), and with a
 huggingface_hub that has no `dry_run`, these fields are absent: the event
@@ -98,9 +100,16 @@ of its host (`[hosts.<name>]`, 300 s by default; the hub's own read timeout
 and retries come first). What moves is read from the host's `downloading`
 events, one a second: the bytes on disk under the repository's blobs (which
 the host measures whatever the hub), the bytes received and written where
-the hub says them, and the files done. The message names the limit and the
-file that set it, and says to pull again, which goes on from what was kept
-(below):
+the hub says them, the files done, and `bytesChecked` (wfpy's hash check of
+a continued file, during which nothing arrives). The download has moved when
+one of them is greater than at the event before: a figure that falls (a
+partial file removed) is no progress, and one that climbs again below an
+earlier high (a file fetched again from its start) is. `download_stall_s`
+must be 2 s or more (twice the period of the events): a file that sets less
+is refused. A value under the hub's own read timeout (about 10 s) stops a
+download that the hub would have retried. The message names the limit and
+the file that set it, and says to pull again, which goes on from what was
+kept (below):
 
 ```text
 the download received nothing for download_stall_s = 300 s of host 'default', wfpy's default; it was stopped. The files it completed stay in the cache, with what it had of the files in flight: pull the model again (wfpy models pull) and the download goes on from them

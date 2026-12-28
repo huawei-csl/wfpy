@@ -4151,6 +4151,9 @@ def _progress_fields(
         "partialsKept": int(state.get("partialsKept") or 0),
         "bytesInFlight": int(state.get("inFlight") or 0),
         "restarted": list(state.get("restarted") or []),
+        # A continued file held to its hash: no byte arrives meanwhile.
+        "bytesChecked": int(state.get("checked") or 0),
+        "checking": state.get("checking"),
     }
 
 
@@ -4486,6 +4489,11 @@ class _Tally:
         #: The kept bytes the bars were given as their start (``initial``).
         self.resumed = 0
         self.restarted: list[dict[str, str]] = []
+        #: The bytes of continued files held to their hash so far (`_matches`),
+        #: all files together, and the file being held now: a long check
+        #: at the end of a large file is said, and is progress.
+        self.checked = 0
+        self.checking: dict[str, Any] | None = None
 
     def planned(self, download: Callable[..., Any]) -> Callable[..., Any]:
         """``download`` (the hub's ``snapshot_download`` or
@@ -4645,6 +4653,8 @@ class _Tally:
             kept = {name: n for name, n in self.kept.items() if n}
             restarted = list(self.restarted)
             in_flight = [entry["path"] for entry in self.partials.values()]
+            checked = self.checked
+            checking = dict(self.checking) if self.checking else None
         left = [f for f in files if not f["cached"] and not os.path.lexists(f["path"])]
         largest = max(left, key=lambda f: f["bytes"] or -1, default=None)
         return {
@@ -4663,7 +4673,27 @@ class _Tally:
             "largestLeft": (
                 {"name": largest["name"], "bytes": largest["bytes"]} if largest else None
             ),
+            "checked": checked,
+            "checking": checking,
         }
+
+    def check(self, name: str, size: int) -> Callable[[int], None]:
+        """A continued file ``name`` of ``size`` bytes being held to its hash:
+        the count `_matches` calls after each block it read."""
+        with self.lock:
+            self.checking = {"name": name, "bytes": size, "bytesChecked": 0}
+
+        def read(n: int) -> None:
+            with self.lock:
+                self.checked += n
+                if self.checking is not None:
+                    self.checking["bytesChecked"] += n
+
+        return read
+
+    def checked_all(self) -> None:
+        with self.lock:
+            self.checking = None
 
     def note(self, again: bool = False) -> None:
         """Write the note of this download in the model's folder of the
@@ -4842,7 +4872,18 @@ def _continued(
                         "the server sent the whole file, not the bytes after the part kept: "
                         "fetched from its start",
                     )
-            if not went_on or _matches(partial, expected_size, etag):
+            if not went_on:
+                break
+            # The whole file is read for its hash, a long time for a large
+            # one: said, so that a download stopped by no byte arriving is
+            # not stopped for it (`_progress_fields`' ``bytesChecked``).
+            try:
+                same = _matches(
+                    partial, expected_size, etag, tally.check(filename, _size_of(partial))
+                )
+            finally:
+                tally.checked_all()
+            if same:
                 break
             if attempt == 2:
                 raise OSError(
@@ -4922,10 +4963,13 @@ def _check_space(hub_file: Any, size: int | None, kept: int, destination: str) -
         pass
 
 
-def _matches(path: str, size: int | None, etag: str | None) -> bool:
+def _matches(
+    path: str, size: int | None, etag: str | None, read: Callable[[int], None] | None = None
+) -> bool:
     """Whether the file ``path`` is the one the hub names: its size, and
     its SHA-256 (a large file's ``etag``) or its git blob hash (a small
-    file's), where the ``etag`` is one of those."""
+    file's), where the ``etag`` is one of those; ``read`` is told the bytes
+    of each block hashed."""
     have = _size_of(path)
     if size is not None and have != size:
         return False
@@ -4940,6 +4984,8 @@ def _matches(path: str, size: int | None, etag: str | None) -> bool:
     with open(path, "rb") as fp:
         for block in iter(lambda: fp.read(8 * 1024 * 1024), b""):
             digest.update(block)
+            if read is not None:
+                read(len(block))
     return digest.hexdigest() == tag
 
 

@@ -2041,6 +2041,14 @@ def download_progress_said(event: dict[str, Any]) -> str:
         said += f", {_speed(event['bytesPerSecond'])}"
     if event.get("secondsLeft") is not None:
         said += f", {_duration(event['secondsLeft'])} left"
+    checking = event.get("checking")
+    if isinstance(checking, dict):
+        # A file continued from the last download, read whole for its hash
+        # before it becomes the cache's: no byte arrives meanwhile.
+        said += (
+            f"; checking {checking.get('name')} against its hash: "
+            f"{_size(checking.get('bytesChecked'))} of {_size(checking.get('bytes'))}"
+        )
     return said
 
 

@@ -2125,7 +2125,7 @@ host = "default"
 | `memory_mb`, `headroom_mb` | none, 2048 | the memory budget |
 | `residency` | `auto` | what the host does with its models between firings, the default of its models: `auto`, `firing` or `run` (see Residency) |
 | `load_timeout_s`, `cancel_grace_s`, `wait_timeout_s` | 900, 30, 3600 | the limits on a load (its downloads not counted), on a cancel, and on the wait for a model or a slot |
-| `download_stall_s` | 300 | a download (a pull, a run's download before a load, a LoRA's) with nothing received for that long is stopped; never bounded by its length (see Downloads) |
+| `download_stall_s` | 300 | a download (a pull, a run's download before a load, a LoRA's) with no figure of its progress rising for that long (bytes on disk, received, written, files done, bytes held to their hash) is stopped; never bounded by its length (see Downloads); 2 s or more, refused below |
 
 | `[models.<name>]` key | default | meaning |
 | --- | --- | --- |

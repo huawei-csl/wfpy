@@ -411,3 +411,27 @@ def snapshot_download(
     if dry_run:
         return _dry_run(repo_id, wanted, root, commit)
     return _fetch_files(repo_id, revision, wanted, root, commit, files, tqdm_class)
+
+
+if os.environ.get("WFPY_STUB_HUB_WITHOUT_BARS"):
+    # A huggingface_hub from before ``dry_run`` and ``tqdm_class``: no plan,
+    # no count of the bytes received or written, only the files on disk.
+    _snapshot_download_with_bars = snapshot_download
+
+    def snapshot_download(  # type: ignore[no-redef]
+        repo_id: str,
+        *,
+        revision: str | None = None,
+        token: Any = None,
+        local_files_only: bool = False,
+        allow_patterns: Any = None,
+        ignore_patterns: Any = None,
+    ) -> Any:
+        return _snapshot_download_with_bars(
+            repo_id,
+            revision=revision,
+            token=token,
+            local_files_only=local_files_only,
+            allow_patterns=allow_patterns,
+            ignore_patterns=ignore_patterns,
+        )

@@ -380,9 +380,25 @@ class _Claim:
 #: What of a ``downloading`` event says that the download moves: the bytes
 #: the host finds on disk under the repository's blobs (every hub: the host
 #: measures them itself), the bytes received from the server and the bytes
-#: written (where the hub says them), and the files done. A download whose
-#: every one stays the same for ``download_stall_s`` is stopped.
-_PROGRESS = ("bytes", "bytesReceived", "bytesDone", "filesDone")
+#: written (where the hub says them), the files done, and the bytes of
+#: continued files held to their hash (wfpy's own check, during which no
+#: byte arrives). The download moves when one of them is greater than at the
+#: event before (`_moved`); one whose figures only stay or fall for
+#: ``download_stall_s`` is stopped. A fall is no progress: a partial file
+#: removed. A rise below an earlier high is: a file fetched again from its
+#: start writes its bytes again (on a hub that says no bytes received, the
+#: disk's are all there is), and the bytes received only grow.
+_PROGRESS = ("bytes", "bytesReceived", "bytesDone", "filesDone", "bytesChecked")
+
+
+def _moved(before: tuple[Any, ...], now: tuple[Any, ...]) -> bool:
+    """Whether a figure of ``now`` is greater than the same of ``before``
+    (`_PROGRESS`); a figure an event does not give is no progress."""
+    return any(
+        (isinstance(new, (int, float)) and isinstance(old, (int, float)) and new > old)
+        or (isinstance(new, (int, float)) and new > 0 and old is None)
+        for old, new in zip(before, now)
+    )
 
 
 class _Pending:
@@ -425,7 +441,7 @@ class _Pending:
     ) -> None:
         with self.lock:
             if event == "downloading":
-                if not self.downloading or progress != self.progress:
+                if not self.downloading or _moved(self.progress, progress):
                     self.moved_at = time.monotonic()
                 self.progress = progress
                 self.downloading = True

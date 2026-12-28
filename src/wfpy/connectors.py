@@ -544,6 +544,12 @@ _OFFLOADS = ("none", "model", "sequential", "group")
 #: does not fit is refused. A host table's is the default of its models, and
 #: a model table's wins over it.
 RESIDENCIES = ("auto", "firing", "run")
+
+#: The least ``download_stall_s`` a host may have: twice the period of a
+#: download's ``downloading`` events (`_model_host.DOWNLOAD_REPORT_S`, 1 s),
+#: so that one event late is not taken for a stall. Below it every download
+#: would be stopped, however well it goes.
+DOWNLOAD_STALL_MIN_S = 2.0
 _FAKE_FAILS_AT = ("load", "generate")
 
 _NUMBER = (int, float)
@@ -781,6 +787,14 @@ class _Table:
             raise SettingRefused(f"{self.where(key)}: {key} must be greater than 0, not {value}")
         return value
 
+    def at_least(self, key: str, least: float, default: Any, unit: str) -> Any:
+        value = self.table.get(key, default)
+        if value is not None and value < least:
+            raise SettingRefused(
+                f"{self.where(key)}: {key} must be {least:g} {unit} or more, not {value}"
+            )
+        return value
+
     def not_negative(self, key: str, default: Any = None) -> Any:
         value = self.table.get(key, default)
         if value is not None and value < 0:
@@ -819,7 +833,9 @@ def load_hosts(
             env=tuple(sorted((str(k), str(v)) for k, v in env.items())),
             max_concurrent=read.positive("max_concurrent", 1),
             load_timeout_s=float(read.positive("load_timeout_s", 900.0)),
-            download_stall_s=float(read.positive("download_stall_s", 300.0)),
+            download_stall_s=float(
+                read.at_least("download_stall_s", DOWNLOAD_STALL_MIN_S, 300.0, "s")
+            ),
             cancel_grace_s=float(read.positive("cancel_grace_s", 30.0)),
             wait_timeout_s=float(read.positive("wait_timeout_s", 3600.0)),
             threads=read.positive("threads"),
