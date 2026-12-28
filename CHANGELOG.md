@@ -13,6 +13,26 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- A model a `local` generation agent names is a dependency of the workflow,
+  as an import is. `wfpy models needed <workflow>.py [--workflow NAME]
+  [--workspace DIR] [--json] [--sizes]` says each model and LoRA the
+  workflow's agents name, at every depth, checked as `models list --check`
+  checks one: its state, the agents that name it, whether a run may
+  download it and by what grant, and the command that fetches it; with
+  `--sizes`, what a model not in the cache would fetch, asked of the hub
+  (docs/model-downloads.md). `wfpy run` and `run()` ask the same before the
+  run starts: a model or a LoRA that is not here and that the run may not
+  download refuses the run before its folder is made (`ModelsMissing`, as
+  `Error:` and exit 1), with the command that fetches each, instead of a
+  first firing that fails minutes in; `--allow-missing-models`
+  (`run(allow_missing_models=True)`) starts it all the same. The check's
+  host is the run's, and the model's process it looked in is the one its
+  first load runs in. Where the library finds a model whole, its verdict is
+  noted in the cache (`wfpy-ready.<hex>.json`) and held to the disk by the
+  next check without the library: a run whose models are all there starts
+  no host for its check, and a model never fetched is refused without one.
+  The firing's own refusal says "Fetch it first" where it said "Download
+  it once".
 - The sidecar's `createNode` takes `definedIn: <file>`, the file of the
   definition meant (absolute, as `typeParameters` gives it), where two
   modules of the project define the name and the op was refused; refused
@@ -1160,6 +1180,15 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- An ACP agent runs on `agent-client-protocol` 1.1 and 1.2 alike. SDK 1.2
+  drops a notification the protocol names and wfpy's client does not
+  implement (`auth/status_update`, the new `quota/status_update`) itself,
+  where 1.1 refused it and wfpy's wrapper dropped it; a notification the SDK
+  has no route for is still dropped by the wrapper, with one warning line
+  that names it, on both. `quota/status_update` is now dropped without a
+  word on 1.1 as on 1.2. The test that held the SDK's refusal of
+  `auth/status_update` as its premise failed on 1.2; the tests now hold what
+  wfpy needs of either version, through the connection's own receive loop.
 - A run again at a step (`--at-step=N`) replayed a firing that no step
   holds where it should have fired it again with the code as it is: a
   top-level firing that ended as a stop at once wrote the trace, and a

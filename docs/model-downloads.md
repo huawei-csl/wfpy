@@ -3,8 +3,9 @@
 This is what wfpy says of a model's download to a program (an IDE): the
 fields of the host's `downloading` and `downloaded` events, which a run gives
 as `agent.generation.downloading` and `agent.generation.downloaded`; the
-lines of `wfpy models pull --json-lines`; and what `wfpy models list --check
---json` says of a download that did not finish. The protocol table of
+lines of `wfpy models pull --json-lines`; what `wfpy models list --check
+--json` says of a download that did not finish; and what `wfpy models needed
+--json` says a workflow needs. The protocol table of
 `docs/proposals/generation-agents.md` says the same.
 
 A field is added to these, never renamed or given another meaning; each line
@@ -158,3 +159,168 @@ same repository, or the model, has notes of its own, which neither its
 it kept. A note that
 does not read as one wfpy wrote (sizes that are not numbers, a path outside
 the model's folder) is no note. To go on, run `wfpy models pull NAME` again.
+
+## What a workflow needs: `wfpy models needed`
+
+```
+wfpy models needed <workflow>.py [--workflow NAME] [--workspace DIR] [--json] [--sizes]
+```
+
+A model an agent names is a dependency of the workflow, as an import is. The
+command builds the plan as `wfpy run` builds it, takes every `local`
+generation agent at every depth (nested workflows, the bodies of `if_` and
+`loop`, whether a firing reaches them or not) and every LoRA its
+`options["loras"]` names, resolves each as a run does (the tables of the
+workflow's project, or of `--workspace`), and checks each as `wfpy models
+list --check` checks one: its host, started once for the whole check, looks
+into its cache, in the model's own process. The fake engine and the
+`http-media` transport fetch nothing and are left out. Nothing is fetched;
+with `--sizes` the hub is asked what a model or a LoRA not in the cache would
+fetch (its dry run, in a download process that stops once the hub has
+answered): the network, and nothing else.
+
+The exit status is 0 where a run would start, 1 where it would be refused
+(`startsRun` false), 2 where the file gives no plan (it does not import, no
+workflow of that name): then nothing is written on stdout, and the reason on
+stderr as `Error: ...`. With `--json` the object below is written on stdout
+at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
+
+```json
+{"workflow": "flow", "file": "/abs/flow.py", "startsRun": false,
+ "needed": [
+  {"kind": "model", "name": "vega", "engine": "diffusers", "model": "segmind/Segmind-Vega",
+   "revision": null, "variant": "fp16", "dtype": "auto", "offload": "none",
+   "host": "default", "download": false, "file": "/abs/.wfpy/connectors.toml",
+   "state": "not-cached", "ready": false, "cached": false, "reason": "...",
+   "unfinished": {"startedAt": "...", "filesHave": 3, "filesTotal": 9,
+                  "bytesHave": 1200000000, "bytesTotal": 6900000000,
+                  "sizesUnknown": 0, "bytesKept": 40000000, "partialsKept": 1},
+   "agents": ["paint", "inner/paint"],
+   "mayDownload": {"allowed": false, "by": null, "file": null},
+   "pull": ["wfpy", "models", "pull", "vega", "--workspace", "/abs/project"],
+   "bytesTotal": null, "filesTotal": null}],
+ "missing": ["vega"],
+ "unread": []}
+```
+
+- `needed`: one entry per model as a run loads it (a model's table, its
+  revision and variant as the agent's options make them: two agents of one
+  model share an entry, an agent whose `revision` differs from its table's
+  has one of its own) and per LoRA on a host. An entry is the row `wfpy
+  models list --check --json` gives of the model or the LoRA, with the same
+  fields and states (`state`, `ready`, `cached`, `reason`, `unfinished`),
+  `revision` and `variant` being what the agents load, and:
+  - `kind`: `model` or `lora`; a LoRA's entry has `weightName`, and `host`,
+    the host of the model it is loaded into;
+  - `agents`: the instance paths of the agents that name it (`inner/paint`);
+  - `mayDownload`: whether a run may download it, and by what: `by`
+    `grant` (`download = true` in the user's connectors file, `file`),
+    `allow-model-download` (a run given `--allow-model-download`; said in a
+    run's own check only), or `null`. A folder or a file read where it is is
+    never downloaded;
+  - `pull`: the command that fetches it, as argv, run as it is: `wfpy
+    models pull NAME`, then `--revision R` where the agents ask a revision
+    their table does not, then `--workspace DIR`; for a LoRA `wfpy models
+    pull --lora NAME`, then `--host H` for a host other than `default`, then
+    `--workspace DIR` (null for a folder or a file read where it is). `DIR`
+    is the project's root as wfpy finds it from the workflow's file (the
+    folder that holds `.wfpy`, a `pyproject.toml` or a `.git`), where the
+    project's `connectors.toml` is, not the workflow's own folder, and the
+    workflow's folder where none is above it;
+  - `bytesTotal`, `filesTotal`: with `--sizes`, the whole of what the model
+    or the LoRA is (its files and their bytes, as the hub's dry run lists
+    them), for an entry not in the cache; `bytesTotal` null where a file's
+    size is unknown; both null without `--sizes`. An unfinished download
+    says its own in `unfinished`.
+- `missing`: the names of the entries that are not here (`state`
+  `not-cached`, an unfinished download included) and that a run may not
+  download: what refuses a run.
+- `unread`: an agent whose model or LoRA the reading cannot resolve before
+  the run (a host no `[hosts.*]` table declares, a LoRA name of no table,
+  folder or hub id, a model no table defines): `agent`, `model`, `reason`,
+  and `refusesRun`, true only for a model no table defines, which a run
+  refuses as it did before. Any other refuses nothing: its firing fails with
+  the same words.
+- `startsRun`: `missing` empty and no `unread` entry that refuses a run.
+
+A check that could not be made (no host starts, the host has not the
+engine's libraries, a host that does not answer within its bound) gives the
+entry the state `list --check` gives (`no-host`, `no-engine`, `unchecked`)
+and refuses nothing; nor does a model in the cache that the check refuses
+(`refused`): a run's firing says each as before.
+
+### The same before a run
+
+`wfpy run` and `run()` make the same check before the run starts, at the
+place where a model no table defines is refused: before the run's folder,
+its record or its line in `run-log.jsonl` is made. Only what the run may not
+download is asked (`--allow-model-download` and a grant hold nothing back:
+those download at the firing, as before), and a workflow with no such model
+starts no host. Where something is missing the run is refused, `Error:` and
+exit 1 under `wfpy run`, `wfpy._models_needed.ModelsMissing` (a
+`connectors.SettingRefused`) under `run()`:
+
+```
+Error: this run needs models that are not on this machine, and it may not download them:
+  model 'vega' (segmind/Segmind-Vega), for agents paint, inner/paint: not in the Hugging Face cache of host 'default'
+  lora 'ink' (org/ink-lora), for agent paint: a download that did not finish, 1.2 GB of 3.4 GB here
+Fetch them first:               wfpy models pull vega; wfpy models pull --lora ink
+Or let this run download them:  wfpy run flow.py --allow-model-download
+Or allow them on this machine:  download = true in [models.vega], [loras.ink] of ~/.config/wfpy/connectors.toml
+Or run without this check:      wfpy run flow.py --allow-missing-models (a firing that needs one fails as before)
+```
+
+The ways are the firing's, in its order: the pull of each, the run's leave,
+the grant of this machine's connectors file naming each table, and the run
+without the check. The check asks for every model and LoRA the workflow's
+agents name, as an import is asked for, whether or not a firing of this run
+will need it: an agent no token reaches, a branch not taken, a resume whose
+firings left need none (a run again at a step, or continued, is checked as
+a run is). `--allow-missing-models` is the way past it. A size is said only
+for a download that did not finish (a run never asks the hub). A pull is written with `--workspace` where the current folder reads
+other tables than the workflow's. `--allow-missing-models`
+(`run(allow_missing_models=True)`) starts the run all the same, for an agent
+that may never fire; the firing that needs a missing model then fails
+`not-cached` as before, in words of the same three lines. A resume is
+checked too.
+
+### The note of a model found whole
+
+The library decides whether a model is in the cache, whole, and its process
+takes seconds to start (PyTorch and diffusers imported). Where its look (a
+check, a pull's end, a load) finds a model or a LoRA whole, after the checks
+a pull makes, its process notes that verdict in the model's folder of the
+cache, beside a download's notes and written as they are (beside and
+renamed): `wfpy-ready.<hex>.json`, one for each ask (the revision and
+variant asked, a LoRA's file), with the commit it resolved to, the cache the
+library read, and the snapshot's files with their sizes and blobs. The next
+check holds the note to the disk with the standard library alone: the ref
+still names that commit (a commit asked is that commit), and every file is
+there at its size and points to its blob. Where it holds, the model is ready,
+and no host is started for it; where it does not (no note, another revision
+or variant, a file gone or of another size, a ref moved, a note that does not
+read as one), the library looks as before, in the model's own process, and
+its look writes the note again or removes it. A note says no more than the
+library's look: neither reads a file's bytes.
+
+wfpy reads the note before it starts a host, in the cache the host's
+environment names (the hub's own rule: `HF_HUB_CACHE`, `HF_HOME`,
+`XDG_CACHE_HOME`; the note records the cache the library read, and is read
+only where it is that one). A host whose interpreter is a wrapper that sets
+another cache is not seen through: there the firing says what is missing,
+as before this check. The host itself answers a model that has no folder in
+its cache at all without a worker or a library (not cached by any reading),
+after it has found its engine's packages. So a run whose models are all
+noted starts no host for its check (its host starts at its first firing), a
+refusal of a model never fetched costs a host's start and no import, and
+only what the note cannot say pays the library's import, once, in the
+process the model's load then uses. A cache this process cannot write keeps
+no note, and each check is the library's.
+
+The host the check started is the run's: its count of runs is the run's
+(`REGISTRY.run_started`, taken over by the run's body), and the model's
+process the check looked in is the one its first load runs in, warm. A
+refused run, or one interrupted before its body began, gives the count back,
+and its hosts end unless another run holds them. A Ctrl-C during the check
+is a stop before anything started (`wfpy: interrupted before the run
+started; nothing ran`).
