@@ -7266,10 +7266,8 @@ def test_a_part_at_a_dtype_its_class_does_not_take_refuses_the_run_before_any_we
 
     _publish(tmp_path, "org/vega")
     parts = 'dtype = { vae = "float32" }\n'
-    tables = (
-        f'[models.hub]\nmodel = "org/vega"\nvariant = "fp16"\n{parts}'
-        + _folder_model(tmp_path, "here", parts)
-    )
+    hub = f'[models.hub]\nmodel = "org/vega"\nvariant = "fp16"\n{parts}'
+    tables = hub + _folder_model(tmp_path, "here", parts)
     source = _project(tmp_path, stub_python, tables)
     for model in ("here", "hub"):
         with pytest.raises(ModelsMissing) as error:
