@@ -159,6 +159,17 @@ every model the workflow's agents name, whether or not a firing of this run
 will need it (an agent no token reaches, a branch not taken, a resume whose
 firings left need none); `--allow-missing-models` is the way past it.
 
+To choose such a model, `wfpy models search [WORDS] --task text-to-image`
+lists the hub's diffusers models for a task, most downloaded first, each
+with whether wfpy's engine runs its pipeline; `wfpy models inspect org/name`
+says whether this machine runs one: the commit to pin, the load's own checks
+of its files, its licence and whether it is gated, what a pull would fetch,
+the memory its weights take once loaded here, the options its call takes,
+its card (the publisher's text), and the `[models.*]` lines to write in
+`.wfpy/connectors.toml`. Neither fetches a weight or writes a file
+(`--json` for a program, docs/model-downloads.md). The shipped skill
+`wfpy-generation-models` leads a chat through both to a table and an agent.
+
 A video agent on the `local` transport makes one whole video for each of its
 output ports: an agent with an `.mp4` port and a `.gif` port runs the model
 twice, each time with all its steps. On a GV100 of 32 GB,
@@ -276,6 +287,7 @@ wfpy skills list                     # what is shipped
 wfpy skills install                  # link into ~/.claude/skills
 wfpy skills install --scope project  # or into <workspace>/.wf/skills
 wfpy skills path                     # the directory, to use as WF_SKILLS_ROOT
+wfpy skills path wfpy-agent-nodes    # one skill's SKILL.md, whole
 wfpy skills src/flow.py              # what a run of that workflow finds
 ```
 
@@ -285,6 +297,7 @@ wfpy skills src/flow.py              # what a run of that workflow finds
 | `wfpy-actor-authoring` | one node: a field with a default is state not a parameter, a returned dict is a port map, `File` ports need `ext=`, and a `Schedule` and a `Priority` say which action fires |
 | `wfpy-graph-composition` | wiring and nesting: boundary ports, output ports broadcast but input ports do not fan in, a loop must stop itself |
 | `wfpy-agent-nodes` | an agent in the graph: transport, the connector's model names, loading a skill and matching its inputs and outputs onto ports |
+| `wfpy-generation-models` | a picture or video model: finding one wfpy runs here with `wfpy models search` and `inspect`, its pinned `[models.*]` table, and its agent with only the options its call takes |
 
 `install`, `path` and `list` are taken in place of the workflow file of
 `wfpy skills <workflow.py>` ([below](#agent-skills-skillmd-draft)), which

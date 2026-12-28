@@ -37,9 +37,12 @@ import _wfpy_stub as stub
 
 from huggingface_hub.errors import (
     EntryNotFoundError,
+    GatedRepoError,
     IncompleteSnapshotError,
     LocalEntryNotFoundError,
+    RepositoryNotFoundError,
 )
+from huggingface_hub.hf_api import HfApi, ModelInfo  # noqa: F401 - the hub's own names
 
 __version__ = "2.8.0+stub"
 
@@ -256,11 +259,11 @@ def _remote(repo_id: str, token: Any) -> tuple[str, str, list[str]]:
         raise OSError("Cannot reach https://huggingface.co: [Errno 111] Connection refused")
     remote = os.path.join(stub.setting("REMOTE"), repo_id.replace("/", "--"))
     if not os.path.isdir(remote):
-        raise OSError(
+        raise RepositoryNotFoundError(
             f"404 Client Error: Repository Not Found for url: https://huggingface.co/api/models/{repo_id}"
         )
     if os.path.exists(os.path.join(remote, "gated")) and token != stub.setting("TOKEN"):
-        raise OSError(f"401 Client Error: Access to model {repo_id} is restricted")
+        raise GatedRepoError(f"401 Client Error: Access to model {repo_id} is restricted")
     root = os.path.join(remote, "files")
     files = sorted(
         os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/")
@@ -332,6 +335,7 @@ def hf_hub_download(
     filename: str,
     *,
     revision: str | None = None,
+    cache_dir: Any = None,
     token: Any = None,
     local_files_only: bool = False,
     tqdm_class: Any = None,
@@ -342,9 +346,11 @@ def hf_hub_download(
         model=repo_id,
         filename=filename,
         revision=revision,
+        cache_dir=None if cache_dir is None else str(cache_dir),
         token=token,
         local_files_only=local_files_only,
         dry_run=dry_run,
+        xet=os.environ.get("HF_HUB_DISABLE_XET", "").upper() not in {"1", "ON", "YES", "TRUE"},
     )
     stub.noise("look" if local_files_only else "fetch")
     if local_files_only:
@@ -358,9 +364,30 @@ def hf_hub_download(
                 "to False."
             )
         return path
+    from huggingface_hub import constants
+
+    if constants.HF_HUB_OFFLINE:
+        raise LocalEntryNotFoundError(
+            "Cannot find the requested files in the disk cache and outgoing traffic has been "
+            "disabled. To enable hf.co look-ups and downloads online, set 'local_files_only' "
+            "to False."
+        )
     root, commit, files = _remote(repo_id, token)
     if filename not in files:
         raise EntryNotFoundError(f"404 Client Error. Entry Not Found for url: {filename}")
+    if cache_dir is not None:
+        # A cache of the caller's: the file there, as the hub lays it out.
+        repo = os.path.join(str(cache_dir), "models--" + repo_id.replace("/", "--"))
+        target = os.path.join(repo, "snapshots", commit, filename)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.makedirs(os.path.join(repo, "refs"), exist_ok=True)
+        with builtins.open(os.path.join(repo, "refs", revision or "main"), "w") as fp:
+            fp.write(commit)
+        with builtins.open(os.path.join(root, filename), "rb") as src:
+            data = src.read()
+        with builtins.open(target, "wb") as out:
+            out.write(data)
+        return target
     if dry_run:
         return _dry_run(repo_id, [filename], root, commit)[0]
     snapshot = _fetch_files(

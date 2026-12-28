@@ -33,6 +33,46 @@ and Claude Code a turn as well.
   no host for its check, and a model never fetched is refused without one.
   The firing's own refusal says "Fetch it first" where it said "Download
   it once".
+- A model to make pictures or video is found from wfpy itself.
+  `wfpy models search [WORDS] --task TASK` lists the hub's diffusers models
+  for a task (`text-to-image`, `image-to-image`, `inpainting`,
+  `text-to-video`, `image-to-video`), most downloaded first, each with the
+  engine's verdict on the class the listing names (`candidate`, `refused`
+  with the load's words, or `unknown`). `wfpy models inspect REPO` says one
+  repository's facts and whether this machine runs it: the commit to pin,
+  the pipeline class, the load's own checks applied to its
+  `model_index.json` and its file list (weights that are not safetensors,
+  code of the model's own, a class neither diffusers nor transformers
+  defines, refused as a load refuses them), its licence (with its own name
+  and link where the card's metadata gives them) and whether it is gated,
+  its variants, what a pull would fetch (the hub's dry run), the
+  memory its weights take once loaded here, counted from each weight file's
+  safetensors header on the hub at the dtype a load takes (or from the
+  files' sizes, said rough, where the headers cannot be read), the options
+  of `options=` its call takes with how each is written (the schema of the
+  sidecar's `agentTransports`), its card marked as the publisher's text,
+  and the exact `[models.*]` lines to write. Neither fetches a weight nor
+  writes to the project; both ask a model host, in a process of their own,
+  with a bound on every wait (host requests `search` and `inspect`, error
+  codes `hub-unreachable` and `not-on-the-hub`). A gated model is read with
+  the token in the variable `--token-env` names, as a pull reads it, and
+  with none without it; `inspect` says what the person does to have
+  access. Every byte count of both is written beside it as the download
+  lines write a size. A repository the load refuses for its
+  `model_index.json` (none, not JSON, not an object) is refused with no
+  table, and one whose single file at its top is a LoRA's gets the
+  `[loras.*]` lines that name it. Every string the hub gave reaches a
+  terminal with its control characters shown and not sent, and the load's
+  own words show a model's names the same way. The JSON of both is documented in
+  docs/model-downloads.md.
+- A fifth shipped skill, `wfpy-generation-models`: the conversation that
+  finds such a model with `search` and `inspect`, shows a few with their
+  size, memory, licence and access, writes the table and the agent with
+  only the options its call takes, checks them with `wfpy plan` and `wfpy
+  models needed`, and ends with the command that fetches the model. It
+  never downloads and never runs. `wfpy-workflow-builder` and
+  `wfpy-agent-nodes` route to it. `wfpy skills path NAME` prints the path
+  of one shipped skill's `SKILL.md`.
 - The sidecar's `createNode` takes `definedIn: <file>`, the file of the
   definition meant (absolute, as `typeParameters` gives it), where two
   modules of the project define the name and the op was refused; refused

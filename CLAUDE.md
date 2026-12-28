@@ -49,7 +49,7 @@ src/wfpy/
 ├── connectors.py  The `[connectors.*]`, `[hosts.*]` and `[models.*]` tables of
 │                  the user's and the workspace's connectors.toml, key by key
 ├── skills.py      The Agent Skills wfpy ships (skills/*/SKILL.md, package data) and
-│                  `wfpy skills install|path|list`; `wfpy skills <file>` is cli.py's
+│                  `wfpy skills install|path [NAME]|list`; `wfpy skills <file>` is cli.py's
 ├── rewrite.py     RewriteEngine — sidecar rewrite ops + nested workflow export
 ├── sidecar.py     Sidecar runtime (nested workflow export + invocation)
 ├── sidecar_cli.py Sidecar CLI entry-point (wfpy-sidecar-op)
@@ -92,8 +92,15 @@ src/wfpy/
 │                              the model pool, the fake engine, the diffusers
 │                              engine (its libraries imported at first use),
 │                              the memory budget, the safety checks, and the
-│                              download process (`--download <host pid>`);
+│                              download process (`--download <host pid>`),
+│                              the hub's `search` and `inspect` (each in a
+│                              worker of its own, no weight fetched);
 │                              stdlib only
+├── _hub_models.py             `wfpy models search` and `inspect`: a model of the
+│                              hub asked of a host (its `search`/`inspect`
+│                              requests, `_model_host._hub_search`/`_hub_inspect`,
+│                              the load's checks on a file listing), the memory
+│                              verdict, the options its call takes, the table
 ├── _model_host_client.py      wfpy's side of a host: start, requests, cancel,
 │                              interrupt, host death, the bounds on every wait,
 │                              the registry counting runs

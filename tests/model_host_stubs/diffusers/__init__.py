@@ -797,6 +797,27 @@ class StubPipelineWithoutFactor(StableDiffusionXLPipeline):
         del self.vae_scale_factor, self.image_processor
 
 
+class StubPipelineWithoutNegative(StableDiffusionXLPipeline):
+    """A text-to-image pipeline whose call takes no negative prompt (as
+    FLUX's took none before its ``true_cfg_scale``), and no keyword it does
+    not name: an option the call does not take is refused at the call."""
+
+    def __call__(
+        self,
+        prompt: Any = None,
+        height: int | None = None,
+        width: int | None = None,
+        num_inference_steps: int = 50,
+        guidance_scale: float = 5.0,
+        num_images_per_prompt: int = 1,
+        generator: Any = None,
+        output_type: str = "pil",
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+    ) -> _Output:
+        return self._run(locals())
+
+
 class StubPipelineWithoutCallback(DiffusionPipeline):
     """A pipeline whose call cannot be stopped between its steps."""
 
@@ -811,17 +832,6 @@ class StubPipelineWithoutCallback(DiffusionPipeline):
         return self._run(locals())
 
 
-_TEXT2IMAGE = {
-    "StableDiffusionXLPipeline": StableDiffusionXLPipeline,
-    "StubPipelineWithoutCallback": StubPipelineWithoutCallback,
-    "StubPipelineWithoutFactor": StubPipelineWithoutFactor,
-}
-_FROM_PIPE = {
-    "AutoPipelineForImage2Image": {"StableDiffusionXLPipeline": StableDiffusionXLImg2ImgPipeline},
-    "AutoPipelineForInpainting": {"StableDiffusionXLPipeline": StableDiffusionXLInpaintPipeline},
-}
-
-
 class AutoPipelineForText2Image:
     @classmethod
     def from_pretrained(cls, pretrained_model_or_path: str, **kwargs: Any) -> DiffusionPipeline:
@@ -829,10 +839,13 @@ class AutoPipelineForText2Image:
         stub.noise("from_pretrained")
         with builtins.open(os.path.join(str(pretrained_model_or_path), "model_index.json")) as fp:
             index = json.load(fp)
-        name = index.get("_class_name")
-        pipeline = _TEXT2IMAGE.get(name)
-        if pipeline is None:
-            raise ValueError(f"AutoPipeline can't find a pipeline linked to {name} for None")
+        from diffusers.pipelines.auto_pipeline import (
+            AUTO_TEXT2IMAGE_PIPELINES_MAPPING,
+            _get_task_class,
+        )
+
+        # As diffusers': the class of the model's family, by its own look-up.
+        pipeline = _get_task_class(AUTO_TEXT2IMAGE_PIPELINES_MAPPING, index.get("_class_name"))
         # Its modules built as diffusers builds them (``stub.building``).
         with stub.building(str(pretrained_model_or_path)):
             time.sleep(stub.number("LOAD_S", 0))
@@ -847,9 +860,14 @@ class AutoPipelineForText2Image:
 
 def _from_pipe(auto: str, pipeline: Any) -> DiffusionPipeline:
     stub.record("from_pipe", auto=auto, source=type(pipeline).__name__)
-    made = _FROM_PIPE[auto].get(type(pipeline).__name__)
-    if made is None:
-        raise ValueError(f"AutoPipeline can't find a pipeline linked to {type(pipeline).__name__}")
+    from diffusers.pipelines import auto_pipeline
+
+    mapping = (
+        auto_pipeline.AUTO_IMAGE2IMAGE_PIPELINES_MAPPING
+        if auto == "AutoPipelineForImage2Image"
+        else auto_pipeline.AUTO_INPAINT_PIPELINES_MAPPING
+    )
+    made = auto_pipeline._get_task_class(mapping, type(pipeline).__name__)
     # As the real from_pipe: the components, and so the weights, are shared.
     other = made(pipeline.path, pipeline.dtype)
     other.vae, other._device, other._weights = pipeline.vae, pipeline._device, pipeline._weights

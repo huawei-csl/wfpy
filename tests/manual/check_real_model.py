@@ -155,10 +155,12 @@ ENGINE_ARGUMENTS = (
 )
 #: Names of the stand-ins with no real counterpart: an image pipeline that
 #: cannot be cancelled (HunyuanVideo15Pipeline is the video one), one that
-#: says no factor of its sides, and a video pipeline whose VAE cannot tile.
+#: says no factor of its sides, one whose call takes no negative prompt, and
+#: a video pipeline whose VAE cannot tile.
 STUB_ONLY = {
     "diffusers.StubPipelineWithoutCallback",
     "diffusers.StubPipelineWithoutFactor",
+    "diffusers.StubPipelineWithoutNegative",
     "diffusers.StubVideoPipelineWithoutTiling",
 }
 SKIPPED_METHODS = {"__init__", "__repr__", "__str__", "__enter__", "__exit__"}
@@ -386,6 +388,33 @@ def drift() -> int:
         ),
         ("return cls(**kwargs)", "huggingface_hub.utils.tqdm"),
         ("cached_folder = snapshot_download(", "diffusers.pipelines.pipeline_utils"),
+        # The model's model_index.json is fetched into the cache before the
+        # snapshot, so a dry run of the snapshot leaves it there
+        # (``_model_host._dry_look`` asks through a cache of its own).
+        ("config_file = hf_hub_download(", "diffusers.pipelines.pipeline_utils"),
+        # ``wfpy models search`` and ``inspect`` (``_model_host._form_verdict``):
+        # the class each auto pipeline makes is diffusers' own look-up, which
+        # the stand-in's ``auto_pipeline`` copies.
+        (
+            "def _get_task_class(mapping, pipeline_class_name, throw_error_if_not_exist: bool "
+            "= True):",
+            "diffusers.pipelines.auto_pipeline",
+        ),
+        (
+            "text_2_image_cls = _get_task_class(AUTO_TEXT2IMAGE_PIPELINES_MAPPING, "
+            "orig_class_name)",
+            "diffusers.pipelines.auto_pipeline",
+        ),
+        (
+            "image_2_image_cls = _get_task_class(AUTO_IMAGE2IMAGE_PIPELINES_MAPPING, "
+            "original_cls_name)",
+            "diffusers.pipelines.auto_pipeline",
+        ),
+        (
+            "inpainting_cls = _get_task_class(AUTO_INPAINT_PIPELINES_MAPPING, original_cls_name)",
+            "diffusers.pipelines.auto_pipeline",
+        ),
+        ('HF_HUB_OFFLINE = _is_true(os.environ.get("HF_HUB_OFFLINE")', "huggingface_hub.constants"),
         # Over plain HTTP as over Xet, each chunk received is fed into the
         # snapshot's bar of the bytes received (``bytesReceived``), which
         # grows its total past them; the stand-in's ``_Aggregated``.

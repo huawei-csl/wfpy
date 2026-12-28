@@ -268,7 +268,11 @@ def _pipeline(
         _safetensors(root / "unet" / "diffusion_pytorch_model.fp16.safetensors", unet_mb)
         _safetensors(root / "unet" / "diffusion_pytorch_model.safetensors", unet_mb * 2, "F32")
     else:
-        (root / "unet" / "diffusion_pytorch_model.bin").write_bytes(b"\x80\x04pickled")
+        # Weights of another kind: pickle's (``bin``), GGUF's, ONNX's.
+        name = {"gguf": "diffusion_pytorch_model.gguf", "onnx": "model.onnx"}.get(
+            unet, "diffusion_pytorch_model.bin"
+        )
+        (root / "unet" / name).write_bytes(b"\x80\x04pickled" if unet == "bin" else b"GGUF")
     _safetensors(root / "vae" / "diffusion_pytorch_model.fp16.safetensors", 1)
     _safetensors(root / "vae" / "diffusion_pytorch_model.safetensors", 2, "F32")
     _safetensors(root / "text_encoder" / "model.fp16.safetensors", 1)
@@ -2027,7 +2031,21 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
 @pytest.mark.parametrize(
     ("layout", "said"),
     [
-        ({"unet": "bin"}, "the weights of unet (diffusion_pytorch_model.bin) are not safetensors"),
+        (
+            {"unet": "bin"},
+            "the weights of unet (diffusion_pytorch_model.bin) are not safetensors, and wfpy "
+            "reads safetensors and no other kind, since only pickle reads them",
+        ),
+        (
+            {"unet": "gguf"},
+            "the weights of unet (diffusion_pytorch_model.gguf) are not safetensors but GGUF, "
+            "and wfpy reads safetensors and no other kind",
+        ),
+        (
+            {"unet": "onnx"},
+            "the weights of unet (model.onnx) are not safetensors but ONNX, and wfpy reads "
+            "safetensors and no other kind",
+        ),
         ({"cls": "MyOwnPipeline"}, "names the pipeline 'MyOwnPipeline', which diffusers"),
         (
             {"extra": {"refiner": ["my_code", "Refiner"]}},
@@ -2047,6 +2065,7 @@ def test_a_folder_wfpy_would_not_load_safely_is_refused(
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == "unsafe-model"
     assert said in str(err.value)
+    assert ("pickle" in str(err.value)) is (layout.get("unet") == "bin")
     assert _events(tmp_path, "from_pretrained") == []
 
 
@@ -5158,7 +5177,7 @@ def test_models_list_check_says_whether_each_model_would_load(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """In the cache and loadable; not in the cache; in the cache and refused
-    by the check a load runs (weights that only pickle reads, which the
+    by the check a load runs (weights that are not safetensors, which the
     library's look into the cache finds as it finds any); or not checked,
     since the host cannot start, or cannot run the engine."""
     _publish(tmp_path, "org/vega")

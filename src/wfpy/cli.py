@@ -815,6 +815,9 @@ def cmd_shipped_skills(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(2)
+    if command != "path" and args.skill:
+        print(f"Error: a skill's name goes with 'path', not with '{command}'", file=sys.stderr)
+        sys.exit(2)
 
     skills = shipped()
     if not skills:
@@ -822,6 +825,19 @@ def cmd_shipped_skills(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
     if command == "path":
+        if args.skill:
+            # One skill's SKILL.md, whole: a chat told to read it reads
+            # nothing beside it.
+            named = {skill.name: skill for skill in skills}.get(args.skill)
+            if named is None:
+                print(
+                    f"Error: wfpy ships no skill {args.skill!r}: "
+                    f"{', '.join(sorted(s.name for s in skills))}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(named.path / "SKILL.md")
+            return
         print(SKILLS_DIR)
         return
 
@@ -888,6 +904,9 @@ def cmd_models(args: argparse.Namespace) -> None:
         return
     if args.models_command == "needed":
         _models_needed(args)
+        return
+    if args.models_command in ("search", "inspect"):
+        _models_hub(args)
         return
 
     try:
@@ -1151,6 +1170,59 @@ class _PullJson:
 
     def failed(self, code: str, message: str) -> None:
         self.line("end", outcome="failed", code=code, message=message)
+
+
+def _models_hub(args: argparse.Namespace) -> None:
+    """``wfpy models search`` and ``inspect``: questions to the hub, asked of
+    a model host; an error that is the person's to act on (offline, no
+    network, no such repository, a bound passed) is one ``Error:`` line and
+    exit 1, a Ctrl-C ends as ``models pull``'s first stop does."""
+    import json as _json
+
+    from wfpy import _hub_models
+    from wfpy._validation_runtime import told_to_the_person
+
+    try:
+        if args.models_command == "search":
+            found = _hub_models.search(
+                args.words,
+                task=args.task,
+                limit=args.limit,
+                workspace=args.workspace,
+                host=args.host,
+            )
+            said = _hub_models.search_said
+        else:
+            found = _hub_models.inspect(
+                args.repo,
+                revision=args.revision,
+                variant=args.variant,
+                task=args.task,
+                workspace=args.workspace,
+                host=args.host,
+                token_env=args.token_env,
+            )
+            said = _hub_models.inspect_said
+    except KeyboardInterrupt:
+        print(f"interrupted: the {args.models_command} was stopped", file=sys.stderr)
+        _end_as_python_does(again_at_once=False)
+    except Exception as exc:
+        told = (
+            str(exc)
+            if isinstance(exc, _hub_models.HubQuestionRefused)
+            else told_to_the_person(exc)
+        )
+        if told is None:
+            raise
+        # The hub's words in it (an error of the hub's, a file's name) through
+        # the one door of the hub's text to a terminal.
+        print(f"Error: {_hub_models.shown(told, 2000)}", file=sys.stderr)
+        sys.exit(1)
+    if args.json:
+        print(_json.dumps(found, indent=1))
+        return
+    for line in said(found):
+        print(line)
 
 
 def _models_pull(args: argparse.Namespace) -> None:
@@ -1452,6 +1524,9 @@ def cmd_skills(args: argparse.Namespace) -> None:
     if args.file in SHIPPED_SKILLS_COMMANDS:
         cmd_shipped_skills(args)
         return
+    if args.skill:
+        print("Error: a skill's name goes with 'path', not with a workflow file", file=sys.stderr)
+        sys.exit(2)
     if args.scope or args.workspace or args.force:
         print(
             "Error: --scope, --workspace and --force go with 'install', not with a workflow file",
@@ -2065,6 +2140,81 @@ def main() -> None:
         "(docs/model-downloads.md)",
     )
     models_pull.set_defaults(func=cmd_models)
+    from wfpy._hub_models import TASKS as _HUB_TASKS
+
+    models_search = models_sub.add_parser(
+        "search",
+        help="List the hub's diffusers models for some words and a task, most downloaded first, "
+        "each with whether wfpy's engine runs it (asks the hub; downloads nothing)",
+        description="The Hugging Face hub's public listing of diffusers models for the words "
+        "and the task, most downloaded first. Each row says its pipeline class, licence and "
+        "whether it is gated, and wfpy's verdict: candidate (its pipeline is one the engine "
+        "runs for the task; 'inspect' checks the rest), refused (and why), or unknown. Asked "
+        "of a model host, as a run's model is; no weight is fetched, nothing is written "
+        "(docs/model-downloads.md).",
+    )
+    models_search.add_argument("words", nargs="*", help="Words the repository's name holds")
+    models_search.add_argument(
+        "--task",
+        default="text-to-image",
+        choices=_HUB_TASKS,
+        help="What the agent makes (default: text-to-image); image-to-image and inpainting "
+        "run on a text-to-image model",
+    )
+    models_search.add_argument(
+        "--limit", type=int, default=20, help="The most rows (default: 20, at most 100)"
+    )
+    models_search.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    models_search.add_argument(
+        "--host", default=None, help="The host that asks the hub (default: default)"
+    )
+    models_search.add_argument(
+        "--json", action="store_true", help="One JSON object instead of lines"
+    )
+    models_search.set_defaults(func=cmd_models)
+    models_inspect = models_sub.add_parser(
+        "inspect",
+        help="One hub model's facts: whether wfpy runs it, its size against this machine, its "
+        "options, its card, and the [models.*] table to write (downloads nothing)",
+        description="Asks the hub of one repository, by a model host, without fetching a "
+        "weight: the commit to pin, the pipeline class and wfpy's verdict by the load's own "
+        "checks of its model_index.json and files (safetensors only, no code of its own), "
+        "licence, gated or not, its variants, what a pull would fetch, a rough verdict on "
+        "this machine's memory, the options its call takes, its card (the publisher's text), "
+        "and the exact [models.*] lines for .wfpy/connectors.toml. Nothing is written "
+        "(docs/model-downloads.md).",
+    )
+    models_inspect.add_argument("repo", help="A hub repository, org/name")
+    models_inspect.add_argument(
+        "--revision", default=None, help="A branch, tag or commit (default: main)"
+    )
+    models_inspect.add_argument(
+        "--variant", default=None, help="The weights' variant a load would read (fp16)"
+    )
+    models_inspect.add_argument(
+        "--task",
+        default=None,
+        choices=_HUB_TASKS,
+        help="The form the verdict is for (default: the first the model runs)",
+    )
+    models_inspect.add_argument(
+        "--token-env",
+        default=None,
+        help="A variable of the host's environment that holds a hub token, for a gated "
+        "model, as a table's token_env (default: no token)",
+    )
+    models_inspect.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    models_inspect.add_argument(
+        "--host", default=None, help="The host that asks the hub (default: default)"
+    )
+    models_inspect.add_argument(
+        "--json", action="store_true", help="One JSON object instead of lines"
+    )
+    models_inspect.set_defaults(func=cmd_models)
 
     # ── skills ──
     skills_parser = subparsers.add_parser(
@@ -2080,8 +2230,15 @@ def main() -> None:
         metavar="file | install | path | list",
         help="Python file containing @workflow definitions (not loaded). "
         "install: link the skills wfpy ships where a tool looks for them. "
-        "path: print their directory, to use as WF_SKILLS_ROOT. "
+        "path: print their directory, to use as WF_SKILLS_ROOT, or with a skill's name "
+        "that skill's SKILL.md. "
         "list: say which skills wfpy ships",
+    )
+    skills_parser.add_argument(
+        "skill",
+        nargs="?",
+        default=None,
+        help="With path: a skill wfpy ships, whose SKILL.md is printed",
     )
     skills_parser.add_argument(
         "--json", action="store_true", help="With a file: one JSON object instead of a table"
