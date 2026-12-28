@@ -1158,15 +1158,38 @@ def test_a_shift_is_this_calls_under_the_key_its_scheduler_reads(
             "picture's size (mu), which the pipeline computes, and reads no shift",
         ),
         ("FlowMatchEulerDiscreteScheduler", {}, 0, "shift must be a number more than 0, not 0"),
+        # Beside a sampler the shift is read first, never dropped.
+        (
+            "EulerDiscreteScheduler",
+            {},
+            {"shift": 2.0, "sampler": "euler"},
+            "StableDiffusionXLPipeline takes no shift: it runs EulerDiscreteScheduler, which "
+            "reads no flow shift",
+        ),
+        # Branches its set_timesteps reads before use_flow_sigmas.
+        (
+            "UniPCMultistepScheduler",
+            {"use_flow_sigmas": True, "use_karras_sigmas": True},
+            2.0,
+            "its UniPCMultistepScheduler sets use_karras_sigmas, which its set_timesteps reads "
+            "before use_flow_sigmas, and then reads no flow_shift",
+        ),
+        (
+            "DPMSolverMultistepScheduler",
+            {"use_flow_sigmas": True, "use_lu_lambdas": True},
+            2.0,
+            "its DPMSolverMultistepScheduler sets use_lu_lambdas, which its set_timesteps reads "
+            "before use_flow_sigmas, and then reads no flow_shift",
+        ),
     ],
-    ids=["discrete", "no-flow-sigmas", "dynamic", "zero"],
+    ids=["discrete", "no-flow-sigmas", "dynamic", "zero", "beside-a-sampler", "karras", "lu"],
 )
 def test_a_shift_its_scheduler_does_not_read_is_refused_and_the_model_kept(
     tmp_path: Path,
     stub_python: str,
     scheduler: str,
     config: dict[str, Any],
-    shift: float,
+    shift: Any,
     says: str,
 ) -> None:
     folder = _pipeline(tmp_path / "models" / "m", extra={"scheduler": ["diffusers", scheduler]})
@@ -1174,7 +1197,7 @@ def test_a_shift_its_scheduler_does_not_read_is_refused_and_the_model_kept(
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_load(folder), timeout=60)
         refused = _generate(tmp_path, folder, 2)
-        refused["options"]["shift"] = shift
+        refused["options"].update(shift if isinstance(shift, dict) else {"shift": shift})
         with pytest.raises(ModelHostError) as error:
             host.request(refused, timeout=60)
         assert host.request(_load(folder), timeout=60)["loadMs"] == 0
@@ -7112,7 +7135,7 @@ def test_a_run_that_gives_a_model_a_reference_it_cannot_take_is_refused_before_i
                      allow_model_download=leave)  # fmt: skip
             said = str(error.value)
             assert said.startswith(
-                "this run gives a model a reference image it cannot take:\n"
+                "this run asks of a model what its load refuses before reading any weight:\n"
                 f"  agent a gives model '{model}' a reference: "
             ), said
             assert said.splitlines()[1].endswith(CANNOT_TAKE["t2v" if model == "wan" else "cog"])
@@ -7139,19 +7162,148 @@ def test_a_run_that_gives_a_model_a_reference_it_cannot_take_is_refused_before_i
     assert needed["refused"] == ["wan"] and needed["startsRun"] is False
     (row,) = needed["needed"]
     assert row["referenceFrom"] == ["a"] and row["state"] == "ready"
-    assert row["formsRefused"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
-    # `list --check`: a table is no agent, so it is said, and the status kept.
+    assert row["refusedAtLoad"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def _published_video(tmp_path: Path, model: str, **layout: Any) -> None:
+    repo = tmp_path / "hub" / model.replace("/", "--")
+    _video_pipeline(repo / "files", **layout)
+    (repo / "commit").write_text(COMMIT)
+
+
+def test_list_check_reads_what_a_load_refuses_with_no_process_of_a_model(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """``list --check`` over models whose notes hold, an image model, a video
+    model with no image-to-video form (CogVideoX-2b) and one with it (Wan
+    2.1 T2V), and a folder: each answered from its note or its folder with
+    the standard library, no model's process started (no library
+    imported); the Wan table says that a reference is refused at its load,
+    a table being no agent, and the status is kept."""
+    _publish(tmp_path, "org/vega")
+    _published_video(tmp_path, "org/cog")
+    _published_video(tmp_path, "org/wan-t2v", cls="WanPipeline", **WAN_T2V)
+    tables = (
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+        '[models.cog]\nmodel = "org/cog"\n[models.wan]\nmodel = "org/wan-t2v"\n'
+        + _video_model(tmp_path, "folder", cls="WanPipeline", **WAN_T2V)
+    )
+    source = _project(tmp_path, stub_python, tables)
+    for name in ("vega", "cog", "wan"):
+        assert _cli(monkeypatch, "models", "pull", name, "--workspace", source) == 0
+    capsys.readouterr()
+    imported = len(_events(tmp_path, "diffusers.imported"))
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
     rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
-    assert rows["wan"]["ready"] and rows["cog"]["ready"]
-    assert rows["wan"]["formsRefused"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
-    assert rows["cog"]["formsRefused"]["image-to-video"].endswith(CANNOT_TAKE["cog"])
-    assert rows["cog"]["reason"] == "a folder, loaded where it is"
+    assert len(_events(tmp_path, "diffusers.imported")) == imported
+    assert all(rows[n]["ready"] for n in rows), rows
+    assert "refusedAtLoad" not in rows["vega"] and "refusedAtLoad" not in rows["cog"]
+    for name in ("wan", "folder"):
+        assert rows[name]["refusedAtLoad"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
+    assert rows["folder"]["reason"] == "a folder, loaded where it is"
     assert _cli(monkeypatch, "models", "list", "--check") == 0
     out = capsys.readouterr().out
-    assert out.count("an agent that gives it a reference image is refused: ") == 2, out
-    assert len(_events(tmp_path, "from_pretrained")) == 1
+    said = "an agent that gives it a reference image is refused at its load: "
+    assert out.count(said) == 2, out
+
+
+def _moved_by(model: str) -> Any:
+    @agent(prompt="the cabin", transport="local", model=model,
+           options={"steps": 1, "frames": 9, "size": "64x48"})  # fmt: skip
+    class Animate:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Video = Port[File](direction="out", ext=".gif")
+
+    @workflow(inputs={"Reference": File}, outputs={"Video": File})
+    def moved() -> None:
+        a = Animate()
+        connect("Reference", a.Reference)
+        connect(a.Video, "Video")
+
+    return moved
+
+
+def test_a_reference_to_a_model_not_in_the_cache_is_refused_before_the_download(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A run that may download a model its agent gives a reference it
+    cannot take reads the hub's configs (as inspect does, no weight) and is
+    refused before the download; a run that may not download it is told
+    first that the model is missing, as before, and the hub is not asked."""
+    from wfpy._models_needed import ModelsMissing
+
+    _published_video(tmp_path, "org/wan-t2v", cls="WanPipeline", **WAN_T2V)
+    source = _project(tmp_path, stub_python, '[models.wan]\nmodel = "org/wan-t2v"\n')
+    picture = _picture(tmp_path, "cabin", 64, 48)
+    with pytest.raises(ModelsMissing) as error:
+        _run(_moved_by("wan"), tmp_path, source, {"Reference": picture},
+             allow_model_download=True)  # fmt: skip
+    said = str(error.value).splitlines()
+    assert said[0] == "this run asks of a model what its load refuses before reading any weight:"
+    assert said[1].startswith("  agent a gives model 'wan' a reference: ")
+    assert said[1].endswith(CANNOT_TAKE["t2v"])
+    assert not _snapshot(tmp_path, "org/wan-t2v").exists()
+    assert not _events(tmp_path, "from_pretrained")
+    with pytest.raises(ModelsMissing) as missing:
+        _run(_moved_by("wan"), tmp_path, source, {"Reference": picture})
+    said = str(missing.value)
+    assert said.startswith("this run needs models that are not on this machine"), said
+    assert "a reference" not in said
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_part_at_a_dtype_its_class_does_not_take_refuses_the_run_before_any_weight(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """A table whose dtype names a part its class does not cast to (an SDXL
+    VAE) is refused by the check before a run, in a folder and before a
+    download alike, by the load's words; `models needed` and `list --check`
+    say it."""
+    from wfpy._models_needed import ModelsMissing
+
+    _publish(tmp_path, "org/vega")
+    parts = 'dtype = { vae = "float32" }\n'
+    tables = (
+        f'[models.hub]\nmodel = "org/vega"\nvariant = "fp16"\n{parts}'
+        + _folder_model(tmp_path, "here", parts)
+    )
+    source = _project(tmp_path, stub_python, tables)
+    for model in ("here", "hub"):
+        with pytest.raises(ModelsMissing) as error:
+            _run(_flow(_illustrator(model)), tmp_path, source, allow_model_download=True)
+        said = str(error.value).splitlines()
+        assert said[1].startswith(f"  model '{model}', for i: "), said
+        assert "takes no dtype of its own for its vae" in said[1]
+    assert not _snapshot(tmp_path, "org/vega").exists()
+    assert not _events(tmp_path, "from_pretrained")
+    monkeypatch.chdir(Path(source).parent)
+    # 1: the hub's table is not in the cache; the folder's is, and its
+    # dtype is said, a table being no agent.
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+    rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
+    assert rows["here"]["ready"] and not rows["hub"]["ready"]
+    assert "takes no dtype of its own for its vae" in rows["here"]["refusedAtLoad"]["dtype"]
+
+
+def test_two_orders_of_the_same_dtype_parts_are_one_key(tmp_path: Path) -> None:
+    """A table's parts written in two orders are one load: one key."""
+    from wfpy import _generation_runtime as gen
+    from wfpy import connectors
+
+    keys = set()
+    for order in ('vae = "float32", image_encoder = "float32"',
+                  'image_encoder = "float32", vae = "float32"'):  # fmt: skip
+        root = tmp_path / str(len(keys)) / "project"
+        (root / ".wfpy").mkdir(parents=True)
+        (root / ".wfpy" / "connectors.toml").write_text(
+            f'[models.w]\nmodel = "org/w"\ndtype = {{ default = "float16", {order} }}\n'
+        )
+        table = connectors.load_models(str(root))["w"]
+        keys.add(gen._model_key(table, "video", None, None))
+    assert len(keys) == 1, keys
 
 
 def _animate(options: dict[str, Any]) -> Any:

@@ -687,6 +687,44 @@ def test_inspect_says_the_shift_its_scheduler_reads_and_wans_frames_rule(
     _nothing_in_the_cache(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("config", "verdict", "says"),
+    [
+        ({"flow_shift": None}, "unknown", "gives flow_shift as null, not a number"),
+        ({"flow_shift": "3.0"}, "unknown", 'gives flow_shift as "3.0", not a number'),
+        ({"flow_shift": [3]}, "unknown", "gives flow_shift as [3], not a number"),
+        ({"use_karras_sigmas": True}, "refused", "reads before use_flow_sigmas"),
+    ],
+    ids=["null", "string", "list", "karras"],
+)
+def test_inspect_says_a_strangers_shift_config_as_it_is(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config: dict[str, Any],
+    verdict: str,
+    says: str,
+) -> None:
+    """A scheduler config whose flow_shift is not a number is ``unknown``
+    with the reason, and one whose set_timesteps reads another branch first
+    (Karras) ``refused``; the text says each without failing."""
+    layout = dict(diffusers_tests.WAN_TI2V)
+    name, own = layout["scheduler"]
+    layout["scheduler"] = (name, {**own, **config})
+    _video(tmp_path, "org/odd", 9, cls="WanPipeline", **layout)
+    workspace = _workspace(tmp_path, stub_python)
+    status, said, err = _hub(
+        monkeypatch, capsys, "inspect", "org/odd", "--workspace", workspace, "--json"
+    )
+    assert status == 0, err
+    shift = said["options"]["shift"]
+    assert shift["verdict"] == verdict and says in shift["reason"], shift
+    status, lines, err = _hub(monkeypatch, capsys, "inspect", "org/odd", "--workspace", workspace)
+    assert status == 0, err
+    assert f"  shift: {verdict}, " in lines, lines
+
+
 def test_inspect_says_a_model_too_large_for_this_machine(
     tmp_path: Path,
     stub_python: str,

@@ -56,10 +56,13 @@ class Entry:
     host: Any = None
     #: The host's ``pull`` request, ``download`` false.
     request: dict[str, Any] | None = None
-    #: For a folder whose agents ask a form of it (a reference to a video
-    #: model): the ``pull`` that asks its host whether the model takes it,
-    #: read where it is (``_model_host``'s pull of a folder with ``forms``).
+    #: For a folder whose agents ask what its load refuses (a reference, a
+    #: dtype by part) and whose answer needs the library: the ``pull`` that
+    #: asks its host, read where it is (``_model_host``'s pull of a folder).
     folder_request: dict[str, Any] | None = None
+    #: What a load of it would be asked beyond the model: ``forms`` (an
+    #: agent gives it a reference), ``dtypeParts``; `refused_before_load`.
+    asks: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     @property
     def held_back(self) -> bool:
@@ -72,16 +75,18 @@ class Entry:
         return self.row.get("state") == NOT_HERE and self.held_back
 
     @property
-    def asks_a_form(self) -> bool:
-        """An agent of it gives a reference: its host is asked whether the
-        model takes one, whatever the run may download."""
-        return bool((self.request or self.folder_request or {}).get("forms"))
+    def asks_the_load(self) -> bool:
+        """Its agents ask what its load refuses before any weight is read (a
+        reference, a dtype by part): asked whatever the run may download."""
+        from wfpy._model_host import asks_the_load
+
+        return asks_the_load(self.asks)
 
     @property
-    def form_refused(self) -> bool:
-        """An agent gives it a reference it cannot take: what refuses a run
-        as a missing model does."""
-        return bool(self.row.get("formsRefused"))
+    def refused_at_load(self) -> bool:
+        """Its load would refuse what its agents ask: what refuses a run as
+        a missing model does."""
+        return bool(self.row.get("refusedAtLoad"))
 
 
 @dataclasses.dataclass
@@ -95,7 +100,7 @@ class Needed:
         return [e for e in self.entries if e.missing]
 
     def refused(self) -> list[Entry]:
-        return [e for e in self.entries if e.form_refused]
+        return [e for e in self.entries if e.refused_at_load]
 
     def starts_run(self) -> bool:
         return (
@@ -200,17 +205,22 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 )
             entry.row["agents"].append(instance)
             if forms:
-                # Asked of the cache with the model: a reference its model
-                # cannot take refuses the run as a missing model does.
                 entry.row.setdefault("referenceFrom", []).append(instance)
+                entry.asks["forms"] = sorted({*entry.asks.get("forms", []), *forms})
+            if table.dtype_parts:
+                entry.asks["dtypeParts"] = dict(table.dtype_parts)
+            if entry.asks_the_load:
+                # Asked with the model: what its load would refuse refuses
+                # the run as a missing model does.
+                entry.asks["name"] = table.name
                 if entry.request is None:
                     entry.host = resolved.host
                     entry.folder_request = {
                         "op": "pull", "engine": table.engine, "model": entry.row["model"],
-                        "download": False, "key": key, "forms": forms,
+                        "download": False, "key": key, **entry.asks,
                     }  # fmt: skip
                 else:
-                    entry.request["forms"] = sorted({*entry.request.get("forms", []), *forms})
+                    entry.request.update(entry.asks)
             for lora, _weight in found_loras:
                 lora_key = (resolved.host, lora.name, gen._lora_id(lora), lora.revision,
                             lora.weight_name)  # fmt: skip
@@ -384,12 +394,14 @@ def asked(pull: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         return _said("unchecked", str(exc))
     except (ValueError, RuntimeError, TimeoutError) as exc:
         return _said("unchecked", str(exc))
+    refused = reply.get("refusedAtLoad")
+    at_load = {"refusedAtLoad": dict(refused)} if isinstance(refused, dict) and refused else {}
+    if isinstance(reply.get("refusedUnread"), str):
+        # The hub's configs could not be read: no refusal on a check not made.
+        at_load["refusedUnread"] = reply["refusedUnread"]
     if reply.get("cached"):
-        said = _said("ready", "", True)
-        if isinstance(reply.get("formsRefused"), dict) and reply["formsRefused"]:
-            said["formsRefused"] = dict(reply["formsRefused"])
-        return said
-    checked = _said(NOT_HERE, str(reply.get("reason") or ""), False)
+        return {**_said("ready", "", True), **at_load}
+    checked = {**_said(NOT_HERE, str(reply.get("reason") or ""), False), **at_load}
     if isinstance(reply.get("unfinished"), dict):
         # A download of wfpy's began and did not finish: what the cache holds
         # of what it wanted (docs/model-downloads.md).
@@ -412,7 +424,19 @@ def check(
     fetch is asked of the hub (its ``dry_run``): the network. The hosts
     are started through the registry and left to its count of runs: the
     caller holds a count around this (``run_started``)."""
+    if sizes:
+        _look_on_the_hub(needed)
     ask_hosts(needed, look_here(needed, only_held_back=only_held_back), sizes, generations)
+
+
+def _look_on_the_hub(needed: Needed) -> None:
+    """A model not in the cache that its agents ask what its load refuses
+    of: asked of the hub's configs (``hubLook``, as ``inspect`` reads them,
+    no weight fetched), where the caller may ask the hub: a run that may
+    download it, ``models needed --sizes``."""
+    for entry in needed.entries:
+        if entry.request is not None and entry.asks_the_load and not entry.held_back:
+            entry.request["hubLook"] = True
 
 
 def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
@@ -425,7 +449,7 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
 
     left: list[Entry] = []
     for entry in needed.entries:
-        if only_held_back and not entry.held_back and not entry.asks_a_form:
+        if only_held_back and not entry.held_back and not entry.asks_the_load:
             continue
         row = entry.row
         if entry.request is None:
@@ -437,17 +461,36 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
             else:
                 state, reason = NOT_HERE, "a folder that does not exist"
             row.update(_said(state, reason, state != NOT_HERE))
-            if state == "ready" and entry.asks_a_form:
-                left.append(entry)
+            if state == "ready" and entry.folder_request is not None:
+                # What its load would refuse, read here where the standard
+                # library can (`_model_host.folder_refusals`), else by its host.
+                if not _refused_here(row, str(path), entry.folder_request):
+                    left.append(entry)
             continue
         environ = {**os.environ, **dict(getattr(entry.host, "env", None) or {})}
         cache = _model_host.hub_cache_of(environ)
-        # A form is the library's to say, in the model's own process.
-        if not entry.asks_a_form and _model_host.noted_ready(cache, entry.request) is not None:
+        noted = _model_host.noted_ready(cache, entry.request)
+        if noted is not None and (
+            not entry.asks_the_load or _refused_here(row, str(noted["path"]), entry.request)
+        ):
             row.update(_said("ready", "", True))
             continue
         left.append(entry)
     return left
+
+
+def _refused_here(row: dict[str, Any], folder: str, request: dict[str, Any]) -> bool:
+    """What a load of ``request`` would refuse, read from ``folder`` here
+    (`_model_host.folder_refusals`), put in ``row``; False where it needs
+    the library, and the host is to be asked."""
+    from wfpy import _model_host
+
+    refused = _model_host.folder_refusals(folder, request, _model_host._model_label(request))
+    if refused is None:
+        return False
+    if refused:
+        row["refusedAtLoad"] = refused
+    return True
 
 
 def ask_hosts(
@@ -477,11 +520,11 @@ def ask_hosts(
                 return _ask(request, spec, gens)
 
             said = asked(asked_of_its_host)
-            if said.get("formsRefused"):
-                row["formsRefused"] = said["formsRefused"]
+            if said.get("refusedAtLoad"):
+                row["refusedAtLoad"] = said["refusedAtLoad"]
             elif said["state"] != "ready":
-                # The form could not be asked: no refusal on a check not made.
-                row["formsUnchecked"] = said["reason"]
+                # Not asked: no refusal on a check not made.
+                row["refusedUnread"] = said["reason"]
             row["reason"] = reason
             continue
         request = {**entry.request, **({"sizes": True} if sizes else {})}
@@ -539,21 +582,10 @@ def refusal(needed: Needed, source: str) -> str:
     from wfpy import connectors
     from wfpy._generation_runtime import _BARE_KEY, _home_path, _shown_path
 
-    refused = []
-    for entry in needed.refused():
-        row = entry.row
-        for whom in row.get("referenceFrom") or row["agents"]:
-            for why in row["formsRefused"].values():
-                refused.append(f"  agent {whom} gives model '{row['name']}' a reference: {why}")
+    refused = _refused_lines(needed)
     if not needed.missing():
-        return "\n".join(
-            ["this run gives a model a reference image it cannot take:", *refused,
-             "Give that agent a model whose image-to-video form runs (wfpy models inspect "
-             "<org/name> --task image-to-video), or no image input"]
-        )  # fmt: skip
+        return "\n".join(refused)
     lines = ["this run needs models that are not on this machine, and it may not download them:"]
-    if refused:
-        lines = [*refused, *lines]
     pulls: list[str] = []
     grants: list[str] = []
     here = Path.cwd()
@@ -586,7 +618,37 @@ def refusal(needed: Needed, source: str) -> str:
         f"Or run without this check:      wfpy run {workflow} --allow-missing-models "
         "(a firing that needs one fails as before)"
     )
-    return "\n".join(lines)
+    # What is missing is said first; what the load would refuse after it,
+    # which no fetch and no leave changes.
+    return "\n".join([*lines, *refused])
+
+
+def _refused_lines(needed: Needed) -> list[str]:
+    """What a load of the run's models would refuse before any weight is
+    read, as the run's refusal says it: each agent that gives a model a
+    reference it cannot take, and each model whose table's dtype by part
+    its load refuses, with the load's words."""
+    lines: list[str] = []
+    for entry in needed.refused():
+        row = entry.row
+        refused = row["refusedAtLoad"]
+        if "image-to-video" in refused:
+            for whom in row.get("referenceFrom") or row["agents"]:
+                lines.append(
+                    f"  agent {whom} gives model '{row['name']}' a reference: "
+                    f"{refused['image-to-video']}"
+                )
+        if "dtype" in refused:
+            agents = ", ".join(row["agents"])
+            lines.append(f"  model '{row['name']}', for {agents}: {refused['dtype']}")
+    if not lines:
+        return []
+    return [
+        "this run asks of a model what its load refuses before reading any weight:",
+        *lines,
+        "Give such an agent a model that takes what it asks (wfpy models inspect <org/name> "
+        "--task image-to-video, --dtype PART=DTYPE), or change what it asks",
+    ]
 
 
 def _short_pull(argv: list[str], source: str, here: Path) -> list[str]:
@@ -670,6 +732,9 @@ def check_before_run(
     # With --allow-model-download only a folder or a file read where it is
     # is held back: it is looked at on this machine's disk, no host asked.
     needed = of_plan(plan, source or "", allow_model_download=allow_model_download)
+    # A model the run may download is read on the hub first, so that what
+    # its load refuses refuses the run before the download.
+    _look_on_the_hub(needed)
     left = look_here(needed, only_held_back=True)
     if left:
         # Counted by the hold's token, in one store: given back by the

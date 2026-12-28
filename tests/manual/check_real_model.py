@@ -765,6 +765,27 @@ def _shift_defaults_hold(host: Any) -> list[str]:
         for flag in ("use_dynamic_shifting", *(("use_flow_sigmas",) if sigmas else ())):
             if flag not in params or params[flag].default is not False:
                 said.append(f"{cls} no longer takes {flag} defaulting to False")
+    # The branches of `set_timesteps` read before use_flow_sigmas, each of
+    # which then reads no flow_shift (`_model_host.SHIFT_BEFORE`): the flags
+    # of the chain at the indent of its `elif self.config.use_flow_sigmas:`.
+    for cls, before in host.SHIFT_BEFORE.items():
+        lines = inspect.getsource(getattr(diffusers, cls).set_timesteps).splitlines()
+        branch = re.compile(r"^(\s*)(if|elif) self\.config\.(use_\w+):\s*$")
+        found = [(m.group(1), m.group(2), m.group(3)) for m in map(branch.match, lines) if m]
+        flow = [f for f in found if f[1:] == ("elif", "use_flow_sigmas")]
+        if len(flow) != 1:
+            said.append(f"{cls}.set_timesteps has no one `elif self.config.use_flow_sigmas:`")
+            continue
+        chain = [f[2] for f in found if f[0] == flow[0][0]]
+        read_first = tuple(chain[: chain.index("use_flow_sigmas")])
+        if sorted(read_first) != sorted(before):
+            said.append(
+                f"{cls}.set_timesteps reads {read_first} before use_flow_sigmas, not {before}"
+            )
+        params = inspect.signature(getattr(diffusers, cls).__init__).parameters
+        for flag in before:
+            if flag not in params or params[flag].default is not False:
+                said.append(f"{cls} no longer takes {flag} defaulting to False")
     return said
 
 

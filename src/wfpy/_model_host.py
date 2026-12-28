@@ -182,6 +182,12 @@ _EARLY_CANCELS = 256
 #: thousand by two thousand, which a test never needs, and a mistyped size
 #: would otherwise ask of the memory.
 _FAKE_MAX_PIXELS = 2048 * 2048
+#: The most frames the fake engine writes to a file: every frame asked is
+#: written, so that a later node may rely on the count, and a count past
+#: this is refused before the steps (more than any model's card asks).
+_FAKE_MAX_FRAMES = 1024
+#: A GIF's side is two bytes.
+_GIF_MAX_SIDE = 65535
 #: How often a download says how far it is (the event ``downloading``).
 DOWNLOAD_REPORT_S = 1.0
 #: How often a download process tells its host what it has written.
@@ -676,16 +682,28 @@ def _check_fake_output(output: dict[str, Any], options: dict[str, Any]) -> None:
             f"the fake engine writes .png and .gif files, and output port {port!r} asks for "
             f"{ext or 'no extension'}",
         )
+    frames = int(options.get("frames") or 8) if ext == ".gif" else 1
+    if frames > _FAKE_MAX_FRAMES:
+        raise HostError(
+            "bad-options",
+            f"the fake engine writes at most {_FAKE_MAX_FRAMES:,} frames to a file, each frame "
+            f"asked, and output port {port!r} asks for {frames:,}",
+        )
 
 
-def _written_size(width: int, height: int, frames: int) -> tuple[int, int]:
+def _written_size(
+    width: int, height: int, frames: int, side: int | None = None
+) -> tuple[int, int]:
     """The size the fake engine writes each frame at: the size asked where
     the file holds at most `_FAKE_MAX_PIXELS` (its frames counted
     together), else that size scaled down on both sides, at least 1 by 1;
     the frame count is always the one asked."""
-    if width * height * frames <= _FAKE_MAX_PIXELS:
+    scale = min(1.0, (_FAKE_MAX_PIXELS / (width * height * frames)) ** 0.5)
+    if side is not None:
+        # A GIF's side is two bytes.
+        scale = min(scale, side / max(width, height))
+    if scale >= 1.0:
         return width, height
-    scale = (_FAKE_MAX_PIXELS / (width * height * frames)) ** 0.5
     return max(1, int(width * scale)), max(1, int(height * scale))
 
 
@@ -755,10 +773,12 @@ def _write_fake(
     steps: int,
     references: dict[str, Any],
 ) -> dict[str, Any]:
+    options: dict[str, Any] = request.get("options") or {}
+    # Its bounds hold whatever calls it, not only the check before the steps.
+    _check_fake_output(output, options)
     path = str(output["path"])
     ext = os.path.splitext(path)[1].lower()
     seed = int(output["seed"])
-    options: dict[str, Any] = request.get("options") or {}
     facts = {
         "model": model,
         "prompt": request.get("prompt", ""),
@@ -782,7 +802,7 @@ def _write_fake(
         frames = int(options.get("frames") or 8)
         fps = int(options.get("fps") or 8)
         colours = [_colour(seed, index) for index in range(frames)]
-        written = _written_size(width, height, frames)
+        written = _written_size(width, height, frames, _GIF_MAX_SIDE)
         data = _gif(*written, colours, max(1, round(100 / fps)), text)
     else:  # pragma: no cover - refused before the steps (_check_fake_output)
         raise HostError("bad-options", f"the fake engine writes .png and .gif files, not {ext}")
@@ -1401,18 +1421,19 @@ class DiffusersEngine(Engine):
         label = _model_label(request)
         model = str(request.get("model") or "")
         if os.path.isabs(model):
-            if not request.get("forms") or request.get("download") or request.get("discard"):
+            if not asks_the_load(request) or request.get("download") or request.get("discard"):
                 raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
             # A check of the forms its agents ask (a run's check, `models
             # needed`), read where it is: nothing is fetched.
             if not os.path.isdir(model):
                 return {"cached": False, "reason": "a folder that does not exist"}
             said: dict[str, Any] = {"cached": True, "path": model}
-            try:
-                index = _model_index(model, label)
-                _check_reference(self._diffusers, request, model, index, label)
-            except HostError as exc:
-                said["formsRefused"] = {IMAGE_TO_VIDEO: exc.message}
+            index = _model_index(model, label)
+            refused = refused_before_load(
+                self._diffusers, request, index, lambda: _folder_configs(model, index), label
+            )
+            if refused:
+                said["refusedAtLoad"] = refused
             return said
         if request.get("discard"):
             return _discard(request, label)
@@ -1433,6 +1454,14 @@ class DiffusersEngine(Engine):
             unfinished = _unfinished(_hub_cache(), request)
             if unfinished is not None:
                 reply["unfinished"] = unfinished
+            if request.get("hubLook") and asks_the_load(request):
+                # A run that may download it: what its load would refuse,
+                # read from the hub's configs, no weight fetched.
+                looked = _hub_refusals(self, request, job, label)
+                if isinstance(looked, str):
+                    reply["refusedUnread"] = looked
+                elif looked:
+                    reply["refusedAtLoad"] = looked
             _dry_look(self, request, job)
             return reply
         index = _model_index(folder, label)
@@ -1450,11 +1479,13 @@ class DiffusersEngine(Engine):
             "downloaded": downloaded,
             "cache": _hub_cache(),
         }
-        try:
-            # The forms its agents ask of it (a reference), by the load's rule.
-            _check_reference(self._diffusers, request, folder, index, label)
-        except HostError as exc:
-            said["formsRefused"] = {IMAGE_TO_VIDEO: exc.message}
+        # What its load would refuse of the forms and dtypes its agents ask.
+        read = folder
+        refused = refused_before_load(
+            self._diffusers, request, index, lambda: _folder_configs(read, index), label
+        )
+        if refused:
+            said["refusedAtLoad"] = refused
         return said
 
     def _pull_lora(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
@@ -1652,7 +1683,11 @@ class DiffusersEngine(Engine):
         # A sampler of wfpy's table, or the model's own scheduler with the
         # shift asked: the one a flow-matching model refuses, the other is
         # refused by any other, so that at most one is made.
-        sampler = _sampler(self._diffusers, pipe, options) or _shifted(pipe, options)
+        # The shift first: it refuses every scheduler that is not flow
+        # matching, and `_sampler` every one that is, so at most one is made
+        # and neither option is dropped without a word.
+        shifted = _shifted(pipe, options)
+        sampler = _sampler(self._diffusers, pipe, options) or shifted
         # The LoRAs: each loaded into the model at its first call, kept,
         # turned on for this call at its weight, and off again after it.
         loras = list(request.get("loras") or [])
@@ -4133,7 +4168,7 @@ def _reference_refused(
     cache (a run's check before it starts, ``models needed``, ``list
     --check``) and ``inspect``. A config of another type raises
     `ConfigNotRead`."""
-    named = getattr(diffusers, name, None)
+    named = getattr(diffusers, name, None) if diffusers is not None else None
     if named is not None and "image" in _call_parameters(named):
         return None
     form = VIDEO_IMAGE_FORMS.get(name)
@@ -4177,6 +4212,64 @@ def _folder_configs(folder: str, index: dict[str, Any]) -> tuple[Any, list[Any],
             raise ConfigNotRead(f"its {component}/config.json is not a JSON object")
         read[component] = value
     return index, [read[c] for c in names], read["vae"]
+
+
+def asks_the_load(request: dict[str, Any]) -> bool:
+    """Whether a check's ``pull`` asks what a load of it would refuse before
+    any weight is read: a form (a reference) or a dtype by part."""
+    return bool(request.get("forms") or request.get("dtypeParts"))
+
+
+def refused_before_load(
+    diffusers: Any,
+    request: dict[str, Any],
+    index: dict[str, Any],
+    configs: Callable[[], tuple[Any, list[Any], Any]],
+    label: str,
+) -> dict[str, str] | None:
+    """What a load of ``request`` would refuse of the model whose
+    ``model_index.json`` is ``index``, before any weight is read, by the
+    load's own rules: a dtype by part (`_part_dtypes`), as ``dtype``, and a
+    reference its class cannot take (`_reference_refused`, on ``configs``),
+    as ``image-to-video``; each with the load's words. Without ``diffusers``
+    (the host's look or wfpy's, no library imported), None where the answer
+    needs the library: a reference asked of a class `VIDEO_IMAGE_FORMS` does
+    not name (with ``formsWhereNamed``, as ``list --check`` asks, such a
+    class is not asked). The standard library only."""
+    said: dict[str, str] = {}
+    name = str(index.get("_class_name"))
+    try:
+        _part_dtypes(request, "cpu", name, list(_components(index)), label)
+    except HostError as exc:
+        said["dtype"] = exc.message
+    if IMAGE_TO_VIDEO not in list(request.get("forms") or []):
+        return said
+    if name not in VIDEO_IMAGE_FORMS:
+        if request.get("formsWhereNamed"):
+            return said
+        if diffusers is None:
+            return None
+        named = getattr(diffusers, name, None)
+        if named is None or not _makes_frames(named):
+            return said  # not a video model: its kind is the load's to refuse
+    try:
+        why = _reference_refused(diffusers, name, configs)
+    except ConfigNotRead as exc:
+        why = f"its configs do not say whether its image-to-video form runs its weights: {exc}"
+    if why is not None:
+        said[IMAGE_TO_VIDEO] = _reference_refusal(label, name, why).message
+    return said
+
+
+def folder_refusals(folder: str, request: dict[str, Any], label: str) -> dict[str, str] | None:
+    """`refused_before_load` of a folder on this machine's disk (a folder a
+    table names, a model's snapshot in the cache), without the library;
+    None where it needs it, or where the folder has no index to read."""
+    try:
+        index = _model_index(folder, label)
+    except HostError:
+        return None
+    return refused_before_load(None, request, index, lambda: _folder_configs(folder, index), label)
 
 
 def _check_reference(
@@ -4708,6 +4801,19 @@ SHIFTS: dict[str, tuple[str, bool, tuple[str, str]]] = {
 }
 
 
+#: The flags of a scheduler's config that its ``set_timesteps`` reads before
+#: ``use_flow_sigmas``, each a branch that then reads no ``flow_shift``
+#: (diffusers 0.43.0; the drift check holds the order).
+SHIFT_BEFORE: dict[str, tuple[str, ...]] = {
+    "UniPCMultistepScheduler": (
+        "use_karras_sigmas", "use_exponential_sigmas", "use_beta_sigmas"
+    ),
+    "DPMSolverMultistepScheduler": (
+        "use_karras_sigmas", "use_lu_lambdas", "use_exponential_sigmas", "use_beta_sigmas"
+    ),
+}  # fmt: skip
+
+
 def _shift_refused(cls: str, config: Any) -> str | None:
     """Why a scheduler of the class ``cls`` and the configuration ``config``
     reads no ``shift`` (`SHIFTS`), or None where it reads one."""
@@ -4724,6 +4830,14 @@ def _shift_refused(cls: str, config: Any) -> str | None:
         return f"its {cls} has no configuration wfpy reads"
     if entry[1] and sigmas is not True:
         return f"it runs {cls} without use_flow_sigmas, which then reads no flow_shift"
+    # Read before use_flow_sigmas by `set_timesteps` (`SHIFT_BEFORE`), so
+    # that flow_shift is then not read.
+    before = [flag for flag in SHIFT_BEFORE.get(cls, ()) if config.get(flag) is True]
+    if before:
+        return (
+            f"its {cls} sets {' and '.join(before)}, which its set_timesteps reads before "
+            "use_flow_sigmas, and then reads no flow_shift"
+        )
     if dynamic is True:
         return (
             f"its {cls} sets use_dynamic_shifting: it shifts by the picture's size (mu), which "
@@ -6772,7 +6886,54 @@ def _hub_shift(
     if why is not None:
         return {"verdict": "refused", "class": cls, "reason": why}
     key = SHIFTS[cls][0]
-    return {"verdict": "takes", "class": cls, "key": key, "default": config.get(key, 1.0)}
+    default = config.get(key, 1.0)
+    if isinstance(default, bool) or not isinstance(default, (int, float)):
+        return {
+            "verdict": "unknown",
+            "class": cls,
+            "reason": f"its {path} gives {key} as {json.dumps(default)}, not a number",
+        }
+    return {"verdict": "takes", "class": cls, "key": key, "default": default}
+
+
+def _hub_refusals(
+    engine: Any, request: dict[str, Any], job: Job, label: str
+) -> dict[str, str] | str:
+    """`refused_before_load` of a model not in the cache, from its
+    repository's ``model_index.json`` and configs on the hub, as ``inspect``
+    reads them (no weight fetched); or why they were not read."""
+    hub = importlib.import_module("huggingface_hub")
+    _keep_off_xet()
+    model = str(request.get("model") or "")
+    revision = str(request.get("revision") or "") or None
+    try:
+        token = _hub_token(request, job.host, label)
+        info = _bounded(
+            lambda: hub.HfApi().model_info(
+                model, revision=revision, files_metadata=True, token=token, timeout=INFO_S
+            ),
+            INFO_S + 5,
+            "INFO_S",
+            model,
+        )
+        commit = str(getattr(info, "sha", "") or "") or revision or "main"
+        sizes = {
+            str(s.rfilename): getattr(s, "size", None)
+            for s in getattr(info, "siblings", None) or []
+        }
+        index = _hub_index(hub, model, commit, token, label)
+    except HostError as exc:
+        return f"the hub's files were not read: {exc.message}"
+    except Exception as exc:  # noqa: BLE001 - not read, said
+        return f"the hub's files were not read: {_first_line(exc)}"
+
+    def configs() -> tuple[Any, list[Any], Any]:
+        read = _hub_configs(hub, model, commit, token, index, sizes)
+        if isinstance(read, str):
+            raise ConfigNotRead(read)
+        return read
+
+    return refused_before_load(engine._diffusers, request, index, configs, label) or {}
 
 
 def _hub_index(hub: Any, model: str, revision: str, token: Any, label: str) -> dict[str, Any]:
@@ -8349,8 +8510,10 @@ class WorkerEngine(Engine):
         host = job.host
         label = str(request.get("name") or request.get("model") or "")
         key = str(request.get("key") or "")
-        if key and not request.get("download") and not request.get("discard"):
-            # A run's check (``wfpy models needed``, ``run()``). A note of the
+        listed = bool(request.get("formsWhereNamed"))
+        if (key or listed) and not request.get("download") and not request.get("discard"):
+            # A run's check (``wfpy models needed``, ``run()``), or ``list
+            # --check``'s (``formsWhereNamed``, no key). A note of the
             # library's verdict that holds, or no folder of the model in the
             # cache at all, answers it here: no worker, no library. A host
             # whose interpreter lacks the engine's packages says that first,
@@ -8360,11 +8523,23 @@ class WorkerEngine(Engine):
                 if missing:
                     raise HostError("engine-missing", _missing_message(host, missing))
                 cache = hub_cache_of(os.environ)
-                # A form asked of it (a reference) is the library's to say,
-                # and a folder is read where it is: both in the worker.
-                forms = bool(request.get("forms"))
+                # What its load would refuse (a form, a dtype by part) is
+                # read from the noted folder without the library where it
+                # can be (`refused_before_load`), else in the worker; a
+                # folder is read where it is.
+                asks = asks_the_load(request)
                 folder_read = os.path.isabs(str(request.get("model") or ""))
-                noted = None if forms else noted_ready(cache, request)
+                noted = noted_ready(cache, request)
+                if noted is not None and asks:
+                    refused = folder_refusals(str(noted["path"]), request, label)
+                    noted = None if refused is None else {
+                        **noted, **({"refusedAtLoad": refused} if refused else {})
+                    }  # fmt: skip
+                if folder_read and asks:
+                    refused = folder_refusals(str(request.get("model")), request, label)
+                    if refused is not None and os.path.isdir(str(request.get("model"))):
+                        return {"cached": True, "path": request.get("model"),
+                                **({"refusedAtLoad": refused} if refused else {})}  # fmt: skip
                 if noted is not None:
                     return {
                         "cached": True,
@@ -8374,16 +8549,27 @@ class WorkerEngine(Engine):
                         "noted": True,
                     }
                 folder = _repo_folder(cache, str(request.get("model") or ""))
-                if not folder_read and not request.get("sizes") and not os.path.isdir(folder):
+                hub_look = bool(request.get("hubLook")) and asks
+                if (
+                    not folder_read
+                    and not hub_look
+                    and not request.get("sizes")
+                    and not os.path.isdir(folder)
+                ):
                     return {
                         "cached": False,
                         "reason": f"the cache has no folder of it ({folder})",
                         "cache": cache,
                     }
-                only = None if request.get("sizes") or folder_read else _index_only(folder)
+                only = (
+                    None
+                    if request.get("sizes") or folder_read or hub_look
+                    else _index_only(folder)
+                )
                 if only is not None:
                     # As the library's look would say it (`_cached`).
                     return {"cached": False, "reason": only, "cache": cache}
+        if key and not request.get("download") and not request.get("discard"):
             # Else the library's look, in the model's own worker, which
             # stays, empty and warm, for its load.
             owned = host.worker_for(key, self.name, label, None)

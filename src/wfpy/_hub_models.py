@@ -18,6 +18,7 @@ login by themselves).
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -732,9 +733,12 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
                 lines.append(f"      {form['rule']}")
         shift = options.get("shift") or {}
         if shift.get("verdict") == "takes":
+            # A host's reply: a value of another type is said as JSON.
+            value = shift.get("default")
+            number = isinstance(value, (int, float)) and not isinstance(value, bool)
             lines.append(
                 f"  shift: its {shift['class']} reads it as {shift['key']}, "
-                f"{shift['default']:g} in its config"
+                f"{format(value, 'g') if number else json.dumps(value)} in its config"
             )
         elif shift.get("reason"):
             lines.append(f"  shift: {shift['verdict']}, {shift['reason']}")

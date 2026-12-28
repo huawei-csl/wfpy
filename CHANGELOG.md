@@ -18,7 +18,10 @@ and Claude Code a turn as well.
   720p), set under the key its scheduler's class reads (`shift` for
   `FlowMatchEulerDiscreteScheduler`, `flow_shift` for UniPC and DPM-Solver
   on flow sigmas) and put back after the call; refused by any other
-  scheduler and under `use_dynamic_shifting`. `wfpy models inspect` says
+  scheduler, under `use_dynamic_shifting`, and under a flag UniPC's or
+  DPM-Solver's `set_timesteps` reads before its flow sigmas (Karras,
+  exponential, beta, LU), and checked before a `sampler`, so that neither
+  is dropped without a word. `wfpy models inspect` says
   whether a model takes it, under which key and at what value
   (`options.shift`, from its scheduler's config on the hub), and Wan's
   frame rule (`4k + 1`) in `options.forms.frames.rule`; a run that asks
@@ -49,7 +52,10 @@ and Claude Code a turn as well.
   (Wan 2.1 T2V's transformer of 16 channels), before any weight is read:
   by a run's check before it starts (the agent named, as for a missing
   model), by the load and the estimate (from the folder's configs), and
-  said by `wfpy models needed` and `list --check`. One table gives both tasks
+  said by `wfpy models needed` and `list --check`; a model not in the
+  cache that the run may download is read on the hub first, as `inspect`
+  reads it. A table's dtype for a part its class does not cast to is
+  refused the same way, before a download. One table gives both tasks
   and one load serves both. `wfpy models inspect --task image-to-video`
   says it from the repository's configs, no weight fetched; a search row
   says `unknown`. A text-to-video model of a family with no such class
@@ -219,9 +225,10 @@ and Claude Code a turn as well.
   the agent's first firing and keeps for the run
   (docs/proposals/generation-agents.md). This part has the fake engine
   only, which writes a PNG or an animated GIF from the seed with the
-  standard library, at most 2048 by 2048 pixels a file (a call past it,
-  a real model's own size and frame count, is written with the frames
-  asked, each smaller, and its reply says what was asked); the diffusers
+  standard library, at most 2048 by 2048 pixels and 1,024 frames a file
+  (a call past the pixels, a real model's own size and frame count, is
+  written with the frames asked, each smaller, and its reply says what was
+  asked; past the frames it is refused); the diffusers
   engine is the second part (below). A workflow whose output ports ask for another extension
   (`.jpg`, `.webp`, `.mp4`) does not run on the fake engine: its firing
   fails with `bad-options`, naming the port.

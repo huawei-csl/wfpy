@@ -64,6 +64,8 @@ from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
 __version__ = "0.43.0+stub"
 
 stub.noise("import")
+# Each process that imports the library: a worker (the host imports none).
+stub.record("diffusers.imported")
 
 _WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".msgpack")
 
@@ -363,6 +365,9 @@ class DPMSolverMultistepScheduler(SchedulerMixin, ConfigMixin):
         "solver_order": 2,
         "algorithm_type": "dpmsolver++",
         "use_karras_sigmas": False,
+        "use_lu_lambdas": False,
+        "use_exponential_sigmas": False,
+        "use_beta_sigmas": False,
         "use_flow_sigmas": False,
         "flow_shift": 1.0,
         "use_dynamic_shifting": False,
@@ -375,6 +380,8 @@ class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
         **_COMMON,
         "solver_order": 2,
         "use_karras_sigmas": False,
+        "use_exponential_sigmas": False,
+        "use_beta_sigmas": False,
         "use_flow_sigmas": False,
         "flow_shift": 1.0,
         "use_dynamic_shifting": False,

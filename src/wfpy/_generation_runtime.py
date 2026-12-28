@@ -2399,7 +2399,7 @@ def pull_model(
     progress: Any = None,
     discard: bool = False,
     watch: Any = None,
-    forms: list[str] | None = None,
+    asks: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
     put in its host's cache (or, with ``download`` false, whether it is
@@ -2422,7 +2422,7 @@ def pull_model(
     if table.engine == "fake":
         return {"cached": True, "engine": "fake", "files": 0, "bytes": 0, "downloaded": False}
     model_id = _model_id(table)
-    if Path(model_id).is_absolute() and (download or discard or not forms):
+    if Path(model_id).is_absolute() and (download or discard or not asks):
         raise ValueError(
             f"model {name!r} is the folder {model_id}, which a run loads where it is: a folder is "
             "not pulled"
@@ -2443,7 +2443,7 @@ def pull_model(
             host,
             {
                 **_pull_request(table, revision, download and not discard),
-                **({"forms": list(forms)} if forms else {}),
+                **(asks or {}),
                 # ``--discard``: what an unfinished download kept removed
                 **({"discard": True} if discard else {}),
             },

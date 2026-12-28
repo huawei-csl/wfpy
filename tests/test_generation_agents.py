@@ -2664,6 +2664,47 @@ def test_the_fake_engine_takes_a_real_models_call_and_bounds_what_it_writes(
     assert "Error" not in json.dumps(record.get("error"))
 
 
+@pytest.mark.parametrize(
+    ("options", "says"),
+    [
+        ({"frames": 1025, "size": "16x16"},
+         "the fake engine writes at most 1,024 frames to a file, each frame asked, and output "
+         "port 'Video' asks for 1,025"),
+        ({"frames": 1024, "size": "8192x8192"}, None),
+    ],
+    ids=["frames", "the-most"],
+)  # fmt: skip
+def test_the_fake_engine_bounds_what_it_writes_in_every_dimension(
+    tmp_path: Path, options: dict[str, Any], says: str | None
+) -> None:
+    """A frame count past 1,024 is refused before the steps, in words, so
+    that every frame asked is written; the most it takes is written within
+    2048 by 2048 pixels in all."""
+
+    @agent(prompt="{in.Subject}", transport="local", model="fake", options=options)
+    class Clip:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Video = Port[File](direction="out", ext=".gif")
+
+    Subjects = _subjects("waves")
+
+    @workflow(outputs={"Video": File})
+    def flow() -> None:
+        s, c = Subjects(), Clip()
+        connect(s.Out, c.Subject)
+        connect(c.Video, "Video")
+
+    if says is not None:
+        with pytest.raises(ModelHostError) as err:
+            _run(flow, tmp_path, _project(tmp_path))
+        assert err.value.code == "bad-options" and says in str(err.value)
+        return
+    out = _run(flow, tmp_path, _project(tmp_path))
+    width, height = struct.unpack("<HH", Path(out["Video"][0]).read_bytes()[6:10])
+    assert width * height * 1024 <= 2048 * 2048 and _gif_frames(out["Video"][0]) == 1024
+
+
 # ── Review: the tables ──────────────────────────────────────────────────
 
 

@@ -284,15 +284,27 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     them), for an entry not in the cache; `bytesTotal` null where a file's
     size is unknown; both null without `--sizes`. An unfinished download
     says its own in `unfinished`.
-- `referenceFrom` and `formsRefused` (only where an agent gives the model a
-  reference image, a video agent with an image input): the agents that do,
-  and, where the model's class takes no image and its family's
+- `referenceFrom`: the agents that give the model a reference image (a
+  video agent with an image input).
+- `refusedAtLoad`: what the model's load would refuse before reading any
+  weight, by the load's own rules and words: `image-to-video` where an
+  agent gives it a reference its class takes not and its family's
   image-to-video form does not run its weights by its configs (Wan 2.1 T2V,
-  CogVideoX-2b), `{"image-to-video": "<why>"}`, said by the model's own
-  process from its configs, no weight read, whatever the run may download.
-  `wfpy models list --check` says `formsRefused` of each table too (a table
+  CogVideoX-2b), and `dtype` where its table's dtype names a part its class
+  does not cast to (an SDXL `vae`). Read from the model's folder on this
+  machine or in the cache (its note's folder with the standard library;
+  where the answer needs the library, a CogVideoX class, in the model's own
+  process), and, for a model not in the cache, from the hub's configs as
+  `inspect` reads them, no weight fetched, only where the reading may ask
+  the hub (a run's check where the run may download it, `--sizes`);
+  `refusedUnread` says why a look could not be made, and refuses nothing.
+  A run that may not download a model not here is told it is missing first,
+  as before; what the load refuses is said after what is missing. `wfpy
+  models list --check` says `refusedAtLoad` of each table (`image-to-video`
+  only for a class whose image-to-video form wfpy makes, so that every other
+  model is answered from its note, no model's process started; a table
   being no agent, it leaves `ready` and the status alone).
-- `refused`: the names of the entries with `formsRefused`: they refuse a
+- `refused`: the names of the entries with `refusedAtLoad`: they refuse a
   run as `missing` does, naming each agent.
 - `missing`: the names of the entries that are not here (`state`
   `not-cached`, an unfinished download included) and that a run may not
