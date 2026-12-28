@@ -72,7 +72,9 @@ and Claude Code a turn as well.
   models needed`, and ends with the command that fetches the model. It
   never downloads and never runs. `wfpy-workflow-builder` and
   `wfpy-agent-nodes` route to it. `wfpy skills path NAME` prints the path
-  of one shipped skill's `SKILL.md`.
+  of one shipped skill's `SKILL.md`. Its section "How wfpy runs the model"
+  says, before the agent is written, when the model loads, what a firing
+  makes, what two models on one machine cost, and the limits of each wait.
 - The sidecar's `createNode` takes `definedIn: <file>`, the file of the
   definition meant (absolute, as `typeParameters` gives it), where two
   modules of the project define the name and the op was refused; refused
