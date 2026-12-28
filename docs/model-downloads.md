@@ -197,7 +197,7 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
                   "sizesUnknown": 0, "bytesKept": 40000000, "partialsKept": 1},
    "agents": ["paint", "inner/paint"],
    "mayDownload": {"allowed": false, "by": null, "file": null},
-   "pull": ["wfpy", "models", "pull", "vega", "--workspace", "/abs"],
+   "pull": ["wfpy", "models", "pull", "vega", "--workspace", "/abs/project"],
    "bytesTotal": null, "filesTotal": null}],
  "missing": ["vega"],
  "unread": []}
@@ -222,7 +222,11 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     models pull NAME`, then `--revision R` where the agents ask a revision
     their table does not, then `--workspace DIR`; for a LoRA `wfpy models
     pull --lora NAME`, then `--host H` for a host other than `default`, then
-    `--workspace DIR` (null for a folder or a file read where it is);
+    `--workspace DIR` (null for a folder or a file read where it is). `DIR`
+    is the project's root as wfpy finds it from the workflow's file (the
+    folder that holds `.wfpy`, a `pyproject.toml` or a `.git`), where the
+    project's `connectors.toml` is, not the workflow's own folder, and the
+    workflow's folder where none is above it;
   - `bytesTotal`, `filesTotal`: with `--sizes`, the whole of what the model
     or the LoRA is (its files and their bytes, as the hub's dry run lists
     them), for an entry not in the cache; `bytesTotal` null where a file's

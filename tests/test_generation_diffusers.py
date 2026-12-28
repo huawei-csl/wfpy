@@ -2091,7 +2091,9 @@ def test_a_hub_model_with_code_of_its_own_is_refused(tmp_path: Path, stub_python
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == "unsafe-model"
     assert "it asks to run code of its own, which wfpy never does" in str(err.value)
-    assert _events(tmp_path, "download.files") == []
+    # diffusers reads the model's model_index.json first, fetched into the
+    # cache by the hub, and refuses before the snapshot: nothing else.
+    assert [e["files"] for e in _events(tmp_path, "download.files")] == [["model_index.json"]]
 
 
 def test_every_look_and_download_asks_for_safetensors_and_no_code(
@@ -2121,7 +2123,9 @@ def test_every_look_and_download_asks_for_safetensors_and_no_code(
     for entry in asked:
         assert entry["use_safetensors"] is True and entry["trust_remote_code"] is False
         assert entry["token"] is False and entry["variant"] == "fp16"
-    (fetched,) = _events(tmp_path, "download.files")
+    # model_index.json first (diffusers' own order), then the snapshot.
+    index, fetched = _events(tmp_path, "download.files")
+    assert index["files"] == ["model_index.json"]
     # The variant's weights only, and nothing that is not safetensors.
     weights = [name for name in fetched["files"] if name.endswith(".safetensors")]
     assert weights and all(".fp16." in name for name in weights)
@@ -2225,7 +2229,9 @@ def test_a_run_downloads_only_with_one_of_three_permissions(
     _run(flow, tmp_path, source, allow_model_download=route == "run")
     printed = capsys.readouterr().out
     downloads = _events(tmp_path, "download.files")
-    assert len(downloads) == 1
+    # model_index.json, then the snapshot's files.
+    assert [d["files"][:1] for d in downloads][:1] == [["model_index.json"]]
+    assert len(downloads) == 2
     if route == "pull":
         assert "downloading" not in printed
     else:
@@ -2263,9 +2269,13 @@ def test_a_long_download_says_how_far_it_is(
     assert whole > 3 * MIB
     # What it will fetch, said once the hub has answered (its dry run),
     # before the first byte; then how far it is; then its end.
-    assert f"i: downloading vega: 9 files, {gen._size(whole)}; {gen._size(whole)} to fetch" in (
-        printed
-    ), printed
+    # model_index.json is in the cache before the hub's dry run: diffusers
+    # fetched it first.
+    index = (_snapshot(tmp_path, "org/vega") / "model_index.json").stat().st_size
+    assert (
+        f"i: downloading vega: 9 files, {gen._size(whole)}; 1 of them, {gen._size(index)}, "
+        f"in the cache already; {gen._size(whole - index)} to fetch"
+    ) in printed, printed
     assert re.search(
         r"i: downloading vega: [\d,.]+ [KMG]B of [\d,.]+ [KMG]B \(\d+\.\d%\), \d of 9 files",
         printed,
@@ -2299,8 +2309,10 @@ def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
         stub_python,
         '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
         # Over HTTP the hub fetches a blob it has once: files of the same
-        # bytes are one fetch, so each is slower for the speed's 2 s.
-        WFPY_STUB_DOWNLOAD_S=0.8,
+        # bytes are one fetch, so each is slower for the speed's 2 s; and
+        # model_index.json is fetched before the plan, so its time is not
+        # in the window the speed is measured over.
+        WFPY_STUB_DOWNLOAD_S=1.2,
     )
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
@@ -2311,10 +2323,17 @@ def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
     assert (start["host"], start["model"]) == ("default", "org/vega")
     assert start["cache"] == str(tmp_path / "hf" / "hub")
     assert {line["event"] for line in progress} == {"progress"}
-    # The whole is known at the first progress line, before a byte is written.
+    # diffusers fetches model_index.json into the cache before the hub's
+    # dry run: a progress line before the plan says no plan, and the plan
+    # counts that file as in the cache already, done.
+    before = [line for line in progress if "filesTotal" not in line]
+    progress = progress[len(before) :]
+    assert all("filesTotal" in line for line in progress), progress
+    index = (_snapshot(tmp_path, "org/vega") / "model_index.json").stat().st_size
     first = progress[0]
-    assert (first["filesTotal"], first["filesCached"], first["bytesTotal"]) == (9, 0, whole)
-    assert (first["bytesDone"], first["sizesUnknown"], first["percent"]) == (0, 0, 0.0)
+    assert (first["filesTotal"], first["filesCached"], first["bytesTotal"]) == (9, 1, whole)
+    assert (first["bytesDone"], first["sizesUnknown"]) == (index, 0)
+    assert first["percent"] == math.floor(1000 * index / whole) / 10
     assert first["largestLeft"]["name"] == "unet/diffusion_pytorch_model.fp16.safetensors"
     done = [line["bytesDone"] for line in progress]
     assert done == sorted(done) and done[-1] <= whole
@@ -2348,7 +2367,8 @@ def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
     assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
     (again,) = _json_lines(capsys.readouterr().out)
     assert (again["event"], again["outcome"], again["downloaded"]) == ("end", "done", False)
-    assert len(_events(tmp_path, "download.files")) == 1
+    # model_index.json, then the snapshot: nothing more after.
+    assert len(_events(tmp_path, "download.files")) == 2
 
 
 def test_a_size_the_hub_does_not_give_makes_no_total(
@@ -2543,7 +2563,8 @@ def test_a_stopped_pull_is_listed_unfinished_and_the_next_pull_goes_on(
         while time.monotonic() < deadline:
             line = json.loads(_line(proc.stdout, "{", 60))
             seen.append(line)
-            if line["event"] == "progress" and line["filesDone"] >= 2:
+            # A line before the plan (model_index.json fetched first) has no count.
+            if line["event"] == "progress" and (line.get("filesDone") or 0) >= 2:
                 break
         proc.send_signal(signal.SIGINT)
         out, err = proc.communicate(timeout=60)
@@ -2618,7 +2639,8 @@ def test_a_pull_whose_reader_is_gone_stops_as_a_ctrl_c_does(
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             line = json.loads(_line(proc.stdout, "{", 60))
-            if line["event"] == "progress" and line["filesDone"] >= 2:
+            # A line before the plan (model_index.json fetched first) has no count.
+            if line["event"] == "progress" and (line.get("filesDone") or 0) >= 2:
                 break
         proc.stdout.close()
         proc.wait(timeout=60)
@@ -4612,7 +4634,10 @@ def test_models_list_check_says_whether_each_model_would_load(
     assert "in the cache, and refused: org/pickled: the weights of unet " in said
     assert "not checked: its host cannot run the diffusers engine: host 'bare'" in said
     assert "not checked: its host cannot start: model host 'lost' cannot start" in said
-    assert "not in the cache: Cannot find an appropriate cached snapshot" in said
+    # wfpy's words, as the fast path says them; never the hub's advice to
+    # its caller ("pass 'local_files_only=False'").
+    absent = tmp_path / "hf" / "hub" / "models--org--absent"
+    assert f"not in the cache: the cache has no folder of it ({absent})" in said, said
     # Only models that would load: the check passes.
     _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n')
     assert _cli(monkeypatch, "models", "list", "--check") == 0
@@ -4680,7 +4705,8 @@ def test_models_pull_downloads_once(
     assert re.search(r"vega: pulled: \d+ files, [\d,]+ MB, in ", printed)
     assert _cli(monkeypatch, "models", "pull", "vega") == 0
     assert "vega: in the cache already" in capsys.readouterr().out
-    assert len(_events(tmp_path, "download.files")) == 1
+    # One pull: model_index.json, then the snapshot (diffusers' order).
+    assert [len(e["files"]) > 1 for e in _events(tmp_path, "download.files")] == [False, True]
     assert _cli(monkeypatch, "models", "list", "--check") == 0
     assert "in the cache" in capsys.readouterr().out
 
@@ -8052,6 +8078,13 @@ def test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it(
     fetched from its start and said; a kept part that is not the file is
     fetched from its start once, and said."""
     _publish(tmp_path, "org/vega")
+    # diffusers fetches model_index.json before the snapshot, so the first
+    # file in flight is a component's config, and the stand-in's configs
+    # share their bytes (one blob, fetched once): each made a file of its
+    # own, so that the partial names one file.
+    for config in (tmp_path / "hub" / "org--vega" / "files").rglob("*.json"):
+        name = config.relative_to(tmp_path / "hub" / "org--vega" / "files").as_posix()
+        config.write_text(json.dumps({**json.loads(config.read_text()), "_file": name}))
     tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
     source = _project(tmp_path, stub_python, tables, download=True, WFPY_STUB_DOWNLOAD_S=20)
     script = tmp_path / "pull.py"

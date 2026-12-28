@@ -103,12 +103,18 @@ def _may_download(granted: bool, allow_model_download: bool) -> dict[str, Any]:
 
 
 def _workspace_flag(source: str) -> list[str]:
-    """``--workspace <the workflow's folder>``: the pull reads the tables
-    the run reads, from whatever folder it is run."""
+    """``--workspace <the project's root>``: the pull reads the tables the
+    run reads, from whatever folder it is run. The root as wfpy resolves it
+    (`connectors.workspace_root`, the folder whose ``.wfpy`` holds the
+    project's table), so that the line names the folder a person finds the
+    table in; the workflow's own folder where no folder above marks a root."""
+    from wfpy import connectors
+
     if not source:
         return []
     where = Path(source).resolve()
-    return ["--workspace", str(where if where.is_dir() else where.parent)]
+    folder = where if where.is_dir() else where.parent
+    return ["--workspace", str(connectors.workspace_root(folder) or folder)]
 
 
 def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Needed:
