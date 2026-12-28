@@ -56,7 +56,7 @@ from typing import Any
 
 import _wfpy_stub as stub
 import torch
-from huggingface_hub import _read, _repo, snapshot_download
+from huggingface_hub import _read, _repo, hf_hub_download, snapshot_download
 from PIL import Image
 
 from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
@@ -136,7 +136,14 @@ def _download(
         for folder, _dirs, names in os.walk(root)
         for name in names
     )
-    with builtins.open(os.path.join(root, "model_index.json"), encoding="utf-8") as fp:
+    # As diffusers 0.43 (``DiffusionPipeline.download``): the model's
+    # model_index.json fetched into the cache first, by the hub's
+    # ``hf_hub_download`` as bound at diffusers' import (none of wfpy's
+    # bars), before the snapshot's files are chosen; a dry run of the
+    # snapshot after it leaves it there. The drift check holds the order.
+    config_file = hf_hub_download(model, "model_index.json", revision=revision, token=token)
+    stub.gate("index-fetched")
+    with builtins.open(config_file, encoding="utf-8") as fp:
         pipeline = json.load(fp).get("_class_name")
     if isinstance(pipeline, list) and f"{pipeline[0]}.py" in files and not trust_remote_code:
         raise ValueError(
