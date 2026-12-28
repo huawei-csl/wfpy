@@ -21,6 +21,7 @@ See ``docs/proposals/resume.md``.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import hashlib
 import json
@@ -462,10 +463,14 @@ _TRACES: dict[str, tuple[tuple[int, int, int], list[dict[str, Any]]]] = {}
 
 
 def _light(steps: list[Any]) -> list[dict[str, Any]]:
-    """Of each of a trace's *steps*, what a resume reads of it: its actor
-    and its journal position."""
+    """Of each of a trace's *steps*, what a resume reads of it: its actor,
+    the actor's kind and its journal position."""
     return [
-        {"actorInstanceName": step.get("actorInstanceName"), "journalSeq": step.get("journalSeq")}
+        {
+            "actorInstanceName": step.get("actorInstanceName"),
+            "actorKind": step.get("actorKind"),
+            "journalSeq": step.get("journalSeq"),
+        }
         for step in steps
     ]
 
@@ -514,13 +519,18 @@ def entries_at_step(
     the trace puts after N. So an actor the trace shows replays its entries up
     to its own last step at or before N; an actor inside a nested workflow
     follows that workflow's steps (its path starts with the workflow's name).
-    An actor the trace never shows fires only inside an if or a loop, whose
-    firings run with nothing else in flight, so the cut-off of step N itself is
-    exact for it. A composite (a nested workflow, an ``if_``, a ``loop``) is
-    one step, at the end of its own firing: a firing that ended inside one
-    whose firing has no step (a stop at once cut a firing in it) is past every
-    step, fired again by a run again at any step, kept by a continuation
-    (`continuation`; the record's ``firingsEndedPastTheStep``).
+    An actor the trace never shows fires inside an if or a loop, or its
+    firings have no step: a top-level firing that ended as a stop at once
+    wrote the trace, a nested workflow whose own firing has no step. A firing
+    in an if or a loop is held by that control node's step, the first step
+    taken after its journal line, since a control node fires with nothing
+    else in flight; the others are held by no step (`_held_at`). A composite
+    (a nested workflow, an ``if_``, a ``loop``) is one step, at the end of its
+    own firing: a firing that ended inside one whose firing has no step (a
+    stop at once cut a firing in it), and a top-level firing whose step the
+    trace does not hold, is past every step, fired again by a run again at
+    any step, kept by a continuation (`continuation`; the record's
+    ``firingsEndedPastTheStep``).
     """
     if step < 0:
         raise ValueError(f"at_step must be 0 or more, not {step}")
@@ -565,19 +575,36 @@ def _held_at(
     steps: list[dict[str, Any]], step: int, entries: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """The firings of *entries* the trace's steps up to *step* hold, per
-    actor (`entries_at_step`); none at step 0."""
+    actor (`entries_at_step`); none at step 0.
+
+    A firing of an actor the trace shows is held up to that actor's own last
+    step at or before *step*. A firing of an actor the trace never shows is
+    held by the step of the control node it ran inside, or by none: the
+    first step taken after its journal line (a step's ``journalSeq`` is the
+    journal's length when it was taken; the steps are taken one at a time,
+    so their ``journalSeq`` never goes down). A control node fires with
+    nothing else in flight, so that first step is its own where the firing
+    ran in its body; any other first step, or none, is a firing whose own
+    step the trace does not hold (a top-level firing that ended as a stop
+    at once wrote the trace, a firing inside a nested workflow that has no
+    step), which no step holds."""
     if step == 0:
         return []
     traced = {entry["actorInstanceName"] for entry in steps}
     upto: dict[str, int] = {}
     for entry in steps[:step]:
         upto[entry["actorInstanceName"]] = int(entry["journalSeq"])
-    at_step = int(steps[step - 1]["journalSeq"])
+    taken_at = [int(entry["journalSeq"]) for entry in steps[:step]]
+
+    def held_by_a_control_step(seq: int) -> bool:
+        first = bisect.bisect_left(taken_at, seq)
+        return first < step and str(steps[first].get("actorKind", "")).startswith("control-")
 
     def due(entry: dict[str, Any]) -> bool:
         top = entry["actor"].split("/", 1)[0]
-        limit = upto.get(top, 0) if top in traced else at_step
-        return int(entry["seq"]) <= limit
+        if top in traced:
+            return int(entry["seq"]) <= upto.get(top, 0)
+        return held_by_a_control_step(int(entry["seq"]))
 
     return [entry for entry in entries if due(entry)]
 
