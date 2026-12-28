@@ -251,6 +251,7 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
    "pull": ["wfpy", "models", "pull", "vega", "--workspace", "/abs/project"],
    "bytesTotal": null, "filesTotal": null}],
  "missing": ["vega"],
+ "refused": [],
  "unread": []}
 ```
 
@@ -283,6 +284,16 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     them), for an entry not in the cache; `bytesTotal` null where a file's
     size is unknown; both null without `--sizes`. An unfinished download
     says its own in `unfinished`.
+- `referenceFrom` and `formsRefused` (only where an agent gives the model a
+  reference image, a video agent with an image input): the agents that do,
+  and, where the model's class takes no image and its family's
+  image-to-video form does not run its weights by its configs (Wan 2.1 T2V,
+  CogVideoX-2b), `{"image-to-video": "<why>"}`, said by the model's own
+  process from its configs, no weight read, whatever the run may download.
+  `wfpy models list --check` says `formsRefused` of each table too (a table
+  being no agent, it leaves `ready` and the status alone).
+- `refused`: the names of the entries with `formsRefused`: they refuse a
+  run as `missing` does, naming each agent.
 - `missing`: the names of the entries that are not here (`state`
   `not-cached`, an unfinished download included) and that a run may not
   download: what refuses a run.
@@ -292,7 +303,8 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   and `refusesRun`, true only for a model no table defines, which a run
   refuses as it did before. Any other refuses nothing: its firing fails with
   the same words.
-- `startsRun`: `missing` empty and no `unread` entry that refuses a run.
+- `startsRun`: `missing` and `refused` empty and no `unread` entry that
+  refuses a run.
 
 A check that could not be made (no host starts, the host has not the
 engine's libraries, a host that does not answer within its bound) gives the

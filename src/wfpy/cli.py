@@ -951,6 +951,8 @@ def cmd_models(args: argparse.Namespace) -> None:
         if "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        for why in (row.get("formsRefused") or {}).values():
+            print(f"{'':<47} an agent that gives it a reference image is refused: {why}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<47} {_unfinished_said(row['name'], row['unfinished'])}")
         print(f"{'':<47} {row['file']}")
@@ -1071,6 +1073,8 @@ def _needed_said(needed: Any) -> None:
             f"{row['kind']} {row['name']} ({row['model']}{revision}), host {row['host']}, "
             f"for {agents}: {said}" + (f": {row['reason']}" if row.get("reason") else "")
         )
+        for why in (row.get("formsRefused") or {}).values():
+            print(f"    refused for {', '.join(row.get('referenceFrom') or [])}: {why}")
         if isinstance(row.get("unfinished"), dict):
             print(f"    {_unfinished_said(row['name'], row['unfinished'])}")
         if row.get("filesTotal") is not None:
@@ -1450,14 +1454,25 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
 
         state, ready, reason = check_served(row["name"], workspace)
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
+    # The states of a host's answer (`_models_needed.asked`), as `wfpy
+    # models needed` says them too; and whether an agent that gives it a
+    # reference (a video model whose class takes no image) would be refused,
+    # by the load's rule: said, a table being no agent.
+    def ask() -> dict[str, Any]:
+        return pull_model(
+            row["name"], workspace=workspace, download=False, forms=["image-to-video"]
+        )
+
     folder = Path(str(row["model"]))
     if folder.is_absolute():
-        if folder.is_dir():
-            return said("ready", "a folder, loaded where it is", True)
-        return said("not-cached", "a folder that does not exist", False)
-    # The states of a host's answer (`_models_needed.asked`), as `wfpy
-    # models needed` says them too.
-    return asked(lambda: pull_model(row["name"], workspace=workspace, download=False))
+        if not folder.is_dir():
+            return said("not-cached", "a folder that does not exist", False)
+        found = said("ready", "a folder, loaded where it is", True)
+        answer = asked(ask)
+        if answer.get("formsRefused"):
+            found["formsRefused"] = answer["formsRefused"]
+        return found
+    return asked(ask)
 
 
 def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:

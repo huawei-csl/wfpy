@@ -7018,6 +7018,142 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
     assert not _events(tmp_path, "pipe.failed")
 
 
+#: What a load, an estimate and a check are told of an agent that gives
+#: its video model a reference (`_generation_runtime.load_forms`).
+REFERENCE = {"forms": ["image-to-video"]}
+#: The end of each refusal of a reference, the generation's words.
+CANNOT_TAKE = {
+    "t2v": "WanPipeline takes no image, which a reference image gives, and its transformer "
+    "takes 16 channels, and WanImageToVideoPipeline gives it 36: the latents, the first "
+    "frame's mask and the reference's latents (its model_index.json sets no expand_timesteps)",
+    "cog": "CogVideoXPipeline takes no image, which a reference image gives, and the engine "
+    "makes no image-to-video form of CogVideoXPipeline",
+}
+
+
+def test_a_reference_its_model_cannot_take_is_refused_before_any_weight_is_read(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A load and an estimate told that an agent gives the model a reference
+    ask the generation's rule of the folder's configs: Wan 2.1 T2V (16
+    channels) and CogVideoX-2b (no image-to-video form) are refused with no
+    weight read; Wan 2.2 TI2V loads, and so does the 1.3B for an agent of
+    text alone."""
+    folders = {
+        "t2v": _video_pipeline(tmp_path / "models" / "t2v", cls="WanPipeline", **WAN_T2V),
+        "cog": _video_pipeline(tmp_path / "models" / "cog"),
+        "ti2v": _video_pipeline(tmp_path / "models" / "ti2v", cls="WanPipeline", **WAN_TI2V),
+    }
+    refused: dict[str, ModelHostError] = {}
+    with _stub_host(tmp_path, stub_python) as host:
+        estimate = host.request(
+            {
+                "op": "estimate",
+                "models": [
+                    _video_load(f, key=name, name=name, **REFERENCE) for name, f in folders.items()
+                ],
+            },
+            timeout=60,
+        )
+        for name in ("t2v", "cog"):
+            with pytest.raises(ModelHostError) as error:
+                host.request(_video_load(folders[name], **REFERENCE), timeout=60)
+            refused[name] = error.value
+        host.request(_video_load(folders["ti2v"], **REFERENCE), timeout=60)
+        host.request(_video_load(folders["t2v"]), timeout=60)
+    assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [
+        str(folders["ti2v"]), str(folders["t2v"])
+    ]  # fmt: skip
+    for name, said in CANNOT_TAKE.items():
+        assert refused[name].code == "unsupported-pipeline"
+        assert str(refused[name]).endswith(said), refused[name]
+    t2v, cog, ti2v = estimate["models"]
+    assert t2v["weightsMb"] is None and t2v["why"].endswith(CANNOT_TAKE["t2v"])
+    assert cog["weightsMb"] is None and cog["why"].endswith(CANNOT_TAKE["cog"])
+    assert ti2v["weightsMb"] is not None
+
+
+def test_a_run_that_gives_a_model_a_reference_it_cannot_take_is_refused_before_it_starts(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """The check before a run knows each agent's roles: an agent that gives
+    Wan 2.1 T2V (in the cache) or CogVideoX-2b (a folder) a reference is
+    refused as a missing model is, before the run's folder is made and with
+    no weight read, whatever the run may download; ``models needed`` says
+    the same and exits 1, and ``list --check`` says it of each table."""
+    from wfpy._models_needed import ModelsMissing
+
+    t2v = tmp_path / "hub" / "org--wan-t2v"
+    _video_pipeline(t2v / "files", cls="WanPipeline", **WAN_T2V)
+    (t2v / "commit").write_text(COMMIT)
+    tables = '[models.wan]\nmodel = "org/wan-t2v"\n' + _video_model(tmp_path, "cog")
+    source = _project(tmp_path, stub_python, tables)
+    assert _cli(monkeypatch, "models", "pull", "wan", "--workspace", source) == 0
+    capsys.readouterr()
+    options = {"steps": 1, "frames": 9, "size": "64x48"}
+    picture = _picture(tmp_path, "cabin", 64, 48)
+    for model in ("wan", "cog"):
+
+        @agent(prompt="the cabin", transport="local", model=model, options=options)
+        class Animate:
+            class Ports:
+                Reference = Port[File](direction="in", ext=".png")
+                Video = Port[File](direction="out", ext=".gif")
+
+        @workflow(inputs={"Reference": File}, outputs={"Video": File})
+        def moved() -> None:
+            a = Animate()
+            connect("Reference", a.Reference)
+            connect(a.Video, "Video")
+
+        for leave in (False, True):
+            with pytest.raises(ModelsMissing) as error:
+                _run(moved, tmp_path, source, {"Reference": picture},
+                     allow_model_download=leave)  # fmt: skip
+            said = str(error.value)
+            assert said.startswith(
+                "this run gives a model a reference image it cannot take:\n"
+                f"  agent a gives model '{model}' a reference: "
+            ), said
+            assert said.splitlines()[1].endswith(CANNOT_TAKE["t2v" if model == "wan" else "cog"])
+        assert not (tmp_path / "out").exists()
+    # A text-to-video agent of the same model is no refusal.
+    assert _run(_video_flow(_director("wan", options=options)), tmp_path, source)["Video"]
+    assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [
+        str(_snapshot(tmp_path, "org/wan-t2v"))
+    ]
+    capsys.readouterr()
+    # `models needed` reads the same agents.
+    Path(source).write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        '@agent(prompt="the cabin", transport="local", model="wan")\n'
+        "class Animate:\n    class Ports:\n"
+        '        Reference = Port[File](direction="in", ext=".png")\n'
+        '        Video = Port[File](direction="out", ext=".gif")\n\n\n'
+        '@workflow(inputs={"Reference": File}, outputs={"Video": File})\n'
+        "def moved():\n    a = Animate()\n"
+        '    connect("Reference", a.Reference)\n    connect(a.Video, "Video")\n'
+    )
+    assert _cli(monkeypatch, "models", "needed", source, "--json") == 1
+    needed = json.loads(capsys.readouterr().out)
+    assert needed["refused"] == ["wan"] and needed["startsRun"] is False
+    (row,) = needed["needed"]
+    assert row["referenceFrom"] == ["a"] and row["state"] == "ready"
+    assert row["formsRefused"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
+    # `list --check`: a table is no agent, so it is said, and the status kept.
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
+    rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
+    assert rows["wan"]["ready"] and rows["cog"]["ready"]
+    assert rows["wan"]["formsRefused"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
+    assert rows["cog"]["formsRefused"]["image-to-video"].endswith(CANNOT_TAKE["cog"])
+    assert rows["cog"]["reason"] == "a folder, loaded where it is"
+    assert _cli(monkeypatch, "models", "list", "--check") == 0
+    out = capsys.readouterr().out
+    assert out.count("an agent that gives it a reference image is refused: ") == 2, out
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
 def _animate(options: dict[str, Any]) -> Any:
     @agent(prompt="the cabin, snow falling", transport="local", model="v", options=options)
     class Animate:

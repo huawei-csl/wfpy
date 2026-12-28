@@ -46,8 +46,10 @@ and Claude Code a turn as well.
   runs the weights (the
   pipeline config's `expand_timesteps`, the transformer's channels and
   `image_dim`); otherwise the reference is refused in words that say why
-  (Wan 2.1 T2V's transformer of 16 channels), at the generation, the model
-  loaded first. One table gives both tasks
+  (Wan 2.1 T2V's transformer of 16 channels), before any weight is read:
+  by a run's check before it starts (the agent named, as for a missing
+  model), by the load and the estimate (from the folder's configs), and
+  said by `wfpy models needed` and `list --check`. One table gives both tasks
   and one load serves both. `wfpy models inspect --task image-to-video`
   says it from the repository's configs, no weight fetched; a search row
   says `unknown`. A text-to-video model of a family with no such class

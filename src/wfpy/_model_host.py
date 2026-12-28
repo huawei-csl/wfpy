@@ -1391,9 +1391,22 @@ class DiffusersEngine(Engine):
         self._modules(job.host)
         if request.get("kind") == "lora":
             return self._pull_lora(request, job)
-        if os.path.isabs(str(request.get("model") or "")):
-            raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
         label = _model_label(request)
+        model = str(request.get("model") or "")
+        if os.path.isabs(model):
+            if not request.get("forms") or request.get("download") or request.get("discard"):
+                raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
+            # A check of the forms its agents ask (a run's check, `models
+            # needed`), read where it is: nothing is fetched.
+            if not os.path.isdir(model):
+                return {"cached": False, "reason": "a folder that does not exist"}
+            said: dict[str, Any] = {"cached": True, "path": model}
+            try:
+                index = _model_index(model, label)
+                _check_reference(self._diffusers, request, model, index, label)
+            except HostError as exc:
+                said["formsRefused"] = {IMAGE_TO_VIDEO: exc.message}
+            return said
         if request.get("discard"):
             return _discard(request, label)
         folder, why = self._cached(request)
@@ -1422,7 +1435,7 @@ class DiffusersEngine(Engine):
         # The library's verdict, for a look without it (`noted_ready`).
         _note_ready(_hub_cache(), request, folder)
         files, size = _folder_size(folder)
-        return {
+        said = {
             "cached": True,
             "path": folder,
             "files": files,
@@ -1430,6 +1443,12 @@ class DiffusersEngine(Engine):
             "downloaded": downloaded,
             "cache": _hub_cache(),
         }
+        try:
+            # The forms its agents ask of it (a reference), by the load's rule.
+            _check_reference(self._diffusers, request, folder, index, label)
+        except HostError as exc:
+            said["formsRefused"] = {IMAGE_TO_VIDEO: exc.message}
+        return said
 
     def _pull_lora(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
         if os.path.isabs(str(request.get("model") or "")):
@@ -1495,6 +1514,7 @@ class DiffusersEngine(Engine):
         # agent is told when it names a video pipeline (no weight read yet).
         named = getattr(diffusers, str(index.get("_class_name")))
         _check_kind(named, kind, label)
+        _check_reference(diffusers, request, folder, index, label)
         parts = _part_dtypes(request, device, named.__name__, components, label)
         _check_tokenizers(host, folder, index, label)
         if not os.path.isabs(str(request.get("model") or "")):
@@ -2140,6 +2160,7 @@ class DiffusersEngine(Engine):
                         "why": f"not in the host's Hugging Face cache ({why})",
                     }
             index = _model_index(str(folder), label)
+            _check_reference(self._diffusers, request, str(folder), index, label)
             dtype = _dtype_name(str(request.get("dtype") or "auto"), device)
             components = list(_components(index))
             parts = _part_dtypes(
@@ -4089,6 +4110,88 @@ def _image_form_refused(
     return None
 
 
+#: The form a request names (``forms``) for an agent that gives a video
+#: model a reference image.
+IMAGE_TO_VIDEO = "image-to-video"
+
+
+def _reference_refused(
+    diffusers: Any, name: str, configs: Callable[[], tuple[Any, list[Any], Any]]
+) -> str | None:
+    """The one rule of a reference given to a video model of the class
+    ``name``: None where its call takes an image, or where its family's
+    image-to-video class runs its weights by its configs (`configs`, read
+    only then: the loaded pipeline's, its folder's, or the hub's); else why
+    not. Asked by the generation, the load, the estimate, the check of the
+    cache (a run's check before it starts, ``models needed``, ``list
+    --check``) and ``inspect``. A config of another type raises
+    `ConfigNotRead`."""
+    named = getattr(diffusers, name, None)
+    if named is not None and "image" in _call_parameters(named):
+        return None
+    form = VIDEO_IMAGE_FORMS.get(name)
+    if form is None:
+        return f"the engine makes no image-to-video form of {name}"
+    return _image_form_refused(form, *configs())
+
+
+def _reference_refusal(label: str, name: str, why: str) -> HostError:
+    return HostError(
+        "unsupported-pipeline",
+        f"{label}: {name} takes no image, which a reference image gives, and {why}",
+    )
+
+
+def _folder_configs(folder: str, index: dict[str, Any]) -> tuple[Any, list[Any], Any]:
+    """The configs `_image_form_refused` reads, from a model's folder: its
+    ``model_index.json`` (read already), each transformer's ``config.json``
+    and the VAE's; no weight is read. One not there, or not a JSON object,
+    raises `ConfigNotRead`."""
+    names = []
+    for component in ("transformer", "transformer_2"):
+        entry = index.get(component)
+        if entry is None:
+            continue
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ConfigNotRead(
+                f"its model_index.json's {component} is not a [library, class] pair"
+            )
+        if entry[0] is not None:
+            names.append(component)
+    read: dict[str, Any] = {}
+    for component in [*names, "vae"]:
+        path = os.path.join(folder, component, "config.json")
+        try:
+            with open(path, encoding="utf-8") as fp:
+                value = json.load(fp)
+        except (OSError, ValueError) as exc:
+            raise ConfigNotRead(f"its {component}/config.json was not read: {exc}") from None
+        if not isinstance(value, dict):
+            raise ConfigNotRead(f"its {component}/config.json is not a JSON object")
+        read[component] = value
+    return index, [read[c] for c in names], read["vae"]
+
+
+def _check_reference(
+    diffusers: Any, request: dict[str, Any], folder: str, index: dict[str, Any], label: str
+) -> None:
+    """Refuse (``unsupported-pipeline``), before any weight is read, a load
+    or an estimate whose request names the image-to-video form (an agent
+    that gives a reference) of a video model the rule refuses."""
+    if IMAGE_TO_VIDEO not in list(request.get("forms") or []):
+        return
+    name = str(index.get("_class_name"))
+    named = getattr(diffusers, name, None)
+    if named is None or not _makes_frames(named):
+        return
+    try:
+        why = _reference_refused(diffusers, name, lambda: _folder_configs(folder, index))
+    except ConfigNotRead as exc:
+        why = f"its configs do not say whether its image-to-video form runs its weights: {exc}"
+    if why is not None:
+        raise _reference_refusal(label, name, why)
+
+
 def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:
     """The image-to-video form of a loaded text-to-video pipeline, made of
     its modules (shared, `_made_of_its_modules`), or ``unsupported-pipeline``
@@ -4097,14 +4200,11 @@ def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:
     name = type(pipe).__name__
     form = VIDEO_IMAGE_FORMS.get(name)
     try:
-        why = _image_form_why(name, form, pipe)
+        why = _reference_refused(diffusers, name, lambda: _pipe_configs(pipe))
     except ConfigNotRead as exc:
         why = f"its configs do not say whether {form} runs its weights: {exc}"
     if form is None or why is not None:
-        raise HostError(
-            "unsupported-pipeline",
-            f"{label}: {name} takes no image, which a reference image gives, and {why}",
-        )
+        raise _reference_refusal(label, name, why or f"no {form} is made of it")
     try:
         made = _made_of_its_modules(getattr(diffusers, form), pipe)
     except (TypeError, ValueError) as exc:
@@ -4114,21 +4214,16 @@ def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:
     return made
 
 
-def _image_form_why(name: str, form: str | None, pipe: Any) -> str | None:
-    """`_image_form_refused` of a loaded pipeline's configs."""
+def _pipe_configs(pipe: Any) -> tuple[Any, list[Any], Any]:
+    """The configs `_image_form_refused` reads, of a loaded pipeline."""
     return (
-        f"the engine makes no image-to-video form of {name}"
-        if form is None
-        else _image_form_refused(
-            form,
-            getattr(pipe, "config", {}),
-            [
-                getattr(t, "config", {})
-                for t in (getattr(pipe, "transformer", None), getattr(pipe, "transformer_2", None))
-                if t is not None
-            ],
-            getattr(getattr(pipe, "vae", None), "config", {}),
-        )
+        getattr(pipe, "config", {}),
+        [
+            getattr(t, "config", {})
+            for t in (getattr(pipe, "transformer", None), getattr(pipe, "transformer_2", None))
+            if t is not None
+        ],
+        getattr(getattr(pipe, "vae", None), "config", {}),
     )
 
 
@@ -6534,10 +6629,8 @@ def _form_verdict(
         elif form == "image-to-video" and "image" not in _call_parameters(named):
             made_of = VIDEO_IMAGE_FORMS.get(named.__name__)
             if made_of is None:
-                raise HostError(
-                    "unsupported-pipeline",
-                    f"{label}: {named.__name__} takes no image, which a reference image gives",
-                )
+                why = _reference_refused(diffusers, named.__name__, lambda: ({}, [], {}))
+                raise _reference_refusal(label, named.__name__, str(why))
             read = configs() if configs is not None else "inspect reads them"
             if isinstance(read, str):
                 return {
@@ -6547,7 +6640,8 @@ def _form_verdict(
                     "class": made_of,
                 }
             try:
-                why = _image_form_refused(made_of, *read)
+                configs_read = read
+                why = _reference_refused(diffusers, named.__name__, lambda: configs_read)
             except ConfigNotRead as exc:
                 return {
                     "verdict": "unknown",
@@ -6556,11 +6650,7 @@ def _form_verdict(
                     "class": made_of,
                 }
             if why is not None:
-                raise HostError(
-                    "unsupported-pipeline",
-                    f"{label}: {named.__name__} takes no image, which a reference image gives, "
-                    f"and {why}",
-                )
+                raise _reference_refusal(label, named.__name__, why)
             called = getattr(diffusers, made_of)
     except HostError as exc:
         return {"verdict": "refused", "code": exc.code, "reason": exc.message}
@@ -8263,7 +8353,11 @@ class WorkerEngine(Engine):
                 if missing:
                     raise HostError("engine-missing", _missing_message(host, missing))
                 cache = hub_cache_of(os.environ)
-                noted = noted_ready(cache, request)
+                # A form asked of it (a reference) is the library's to say,
+                # and a folder is read where it is: both in the worker.
+                forms = bool(request.get("forms"))
+                folder_read = os.path.isabs(str(request.get("model") or ""))
+                noted = None if forms else noted_ready(cache, request)
                 if noted is not None:
                     return {
                         "cached": True,
@@ -8273,13 +8367,13 @@ class WorkerEngine(Engine):
                         "noted": True,
                     }
                 folder = _repo_folder(cache, str(request.get("model") or ""))
-                if not request.get("sizes") and not os.path.isdir(folder):
+                if not folder_read and not request.get("sizes") and not os.path.isdir(folder):
                     return {
                         "cached": False,
                         "reason": f"the cache has no folder of it ({folder})",
                         "cache": cache,
                     }
-                only = None if request.get("sizes") else _index_only(folder)
+                only = None if request.get("sizes") or folder_read else _index_only(folder)
                 if only is not None:
                     # As the library's look would say it (`_cached`).
                     return {"cached": False, "reason": only, "cache": cache}
