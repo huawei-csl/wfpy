@@ -745,6 +745,75 @@ def _wan_defaults_hold(host: Any) -> list[str]:
         for name in (text_to_video, image_to_video):
             if not hasattr(diffusers, name):
                 said.append(f"diffusers has no {name}")
+    said += _image_form_made_as_from_pipe(host)
+    return said
+
+
+def _image_form_made_as_from_pipe(host: Any) -> list[str]:
+    """The engine makes the image-to-video form by its constructor
+    (`_model_host._made_of_its_modules`) because diffusers' own
+    ``DiffusionPipeline.from_pipe`` ends by casting the modules it shares
+    (the stand-in's from_pipe copies that cast), while the auto pipelines'
+    ``from_pipe`` of an image model's forms makes none. Held on tiny random
+    Wan modules on the CPU (nothing downloaded, no call): the form takes the
+    modules and the config values from_pipe would give it, and no module of
+    the loaded pipeline changes dtype; and the library's lines say so."""
+    import torch
+    from diffusers import (
+        AutoencoderKLWan,
+        FlowMatchEulerDiscreteScheduler,
+        WanImageToVideoPipeline,
+        WanPipeline,
+        WanTransformer3DModel,
+    )
+    from diffusers.pipelines import auto_pipeline, pipeline_utils
+    from transformers import UMT5Config, UMT5EncoderModel
+
+    said = []
+    source = inspect.getsource(pipeline_utils.DiffusionPipeline.from_pipe)
+    for text in ("or torch.float32", "new_pipeline.to(dtype=dtype)"):
+        if text not in source:
+            said.append(f"DiffusionPipeline.from_pipe no longer says {text!r}")
+    for auto in ("AutoPipelineForImage2Image", "AutoPipelineForInpainting"):
+        if ".to(" in inspect.getsource(getattr(auto_pipeline, auto).from_pipe):
+            said.append(f"{auto}.from_pipe now moves or casts its pipeline")
+    torch.manual_seed(0)
+    transformer = WanTransformer3DModel(
+        patch_size=(1, 2, 2), num_attention_heads=2, attention_head_dim=8, in_channels=4,
+        out_channels=4, text_dim=8, freq_dim=8, ffn_dim=8, num_layers=1,
+    )  # fmt: skip
+    vae = AutoencoderKLWan(
+        base_dim=8, z_dim=4, dim_mult=[1, 1], num_res_blocks=1, temperal_downsample=[False]
+    )
+    encoder = UMT5EncoderModel(
+        UMT5Config(d_model=8, num_layers=1, num_heads=1, d_kv=4, d_ff=8, vocab_size=32)
+    )
+    base = WanPipeline(
+        tokenizer=None, text_encoder=encoder, vae=vae,
+        scheduler=FlowMatchEulerDiscreteScheduler(), transformer=transformer,
+        expand_timesteps=True,
+    )  # fmt: skip
+    base.to(dtype=torch.float16)
+    # A load keeps the transformer's _keep_in_fp32_modules in float32.
+    transformer.scale_shift_table.data = transformer.scale_shift_table.data.float()
+
+    def dtypes() -> dict[str, Any]:
+        found = {n: getattr(base, n).dtype for n in ("transformer", "vae", "text_encoder")}
+        return {**found, "kept": transformer.scale_shift_table.dtype}
+
+    before = dtypes()
+    made = host._made_of_its_modules(WanImageToVideoPipeline, base)
+    if dtypes() != before:
+        said.append(f"the engine's image-to-video form changed the modules: {before} {dtypes()}")
+    if any(made.components[n] is not base.components[n] for n in base.components):
+        said.append("the engine's image-to-video form does not share every module")
+    library = WanImageToVideoPipeline.from_pipe(base)
+    ours = {k: v for k, v in made.config.items() if not k.startswith("_")}
+    theirs = {k: v for k, v in library.config.items() if not k.startswith("_")}
+    if ours != theirs:
+        said.append(f"the engine's form has the config {ours}, from_pipe's {theirs}")
+    if dtypes()["transformer"] != torch.float32:
+        said.append("DiffusionPipeline.from_pipe no longer casts the modules it shares")
     return said
 
 

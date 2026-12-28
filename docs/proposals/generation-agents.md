@@ -1220,7 +1220,7 @@ Each code comes with a message written for the person who reads the run's log:
 | `bad-options` | the pipeline refused the options before its first step (a size or frame count it does not take), and the pipeline's message is quoted; or the engine refused them before the call (a size that is not a multiple of the pipeline's factor, a `strength` that leaves no step, one LoRA file under two names of `loras`). The model is kept |
 | `engine-missing` | the engine's packages cannot be imported by the host's interpreter; or a package one model or one output needs is missing, said before the load or the first step: `sentencepiece` and `protobuf` for a tokenizer that is one SentencePiece file (the `local` extra), `imageio` and `imageio-ffmpeg`, or an ffmpeg they can find, for an `.mp4` (the `video` extra) (see Video) |
 | `device-unsupported` | the PyTorch build has no kernels for the device |
-| `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps, diffusers makes no pipeline of the form asked (text to image, image to image, inpainting), a video agent names an image model, or an image agent a video model (see Video) |
+| `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps, diffusers makes no pipeline of the form asked (text to image, image to image, inpainting), a video agent names an image model, or an image agent a video model, or a video agent gives a reference to a model whose class takes no image and whose family's image-to-video class cannot run its weights, by its configs, or that has no such class (see Video) |
 | `not-cached` | the model, or a LoRA's file (`lora` names it), is not in the cache, and the request did not allow a download |
 | `download-failed` | the download was allowed and failed (the network error is quoted) |
 | `unsafe-model` | the model has no safetensors weights for each of its parts, asks for code of its own, or names a pipeline or a component class that diffusers and transformers do not define (see Safety) |
@@ -3517,9 +3517,15 @@ video uses no image input. Image to video uses one, its `reference`, which is
 passed as the pipeline's `image`: a pipeline whose call requires an image
 (`CogVideoXImageToVideoPipeline`) refuses a request without one
 (`bad-options`). A pipeline whose call takes none is given a reference
-through its family's image-to-video class, made of its modules with
-`from_pipe` at the first such request (`VIDEO_IMAGE_FORMS`: `WanPipeline`
-to `WanImageToVideoPipeline`), where the model's configs say that class can
+through its family's image-to-video class, made of its modules by that
+class's constructor at the first such request (`VIDEO_IMAGE_FORMS`:
+`WanPipeline` to `WanImageToVideoPipeline`; `_made_of_its_modules`, with
+the modules and the config values diffusers' `DiffusionPipeline.from_pipe`
+would give it, not by `from_pipe`, whose last step casts the modules it
+shares with the loaded pipeline in place, to float32 where it is given no
+dtype, and with a dtype the parameters a load keeps in float32; the auto
+pipelines' `from_pipe`, which makes an image model's forms, casts nothing),
+where the model's configs say that class can
 run its weights (`_image_form_refused`, from diffusers 0.43.0's
 `pipeline_wan_i2v.py`): with the pipeline config's `expand_timesteps` (Wan
 2.2 TI2V 5B) the reference's latents take the first latent frame's place and
@@ -3527,9 +3533,14 @@ the transformer takes the VAE's `z_dim` channels as for text; without it the
 transformer is given `2 * z_dim + scale_factor_temporal` channels, which a
 text-to-video transformer (Wan 2.1 T2V, 16 channels) does not take, and a
 transformer with an `image_dim` needs an image encoder that a text-to-video
-repository has not. Otherwise, and for a family with no such class, the
-reference is refused (`unsupported-pipeline`) in words that say why, before
-any step. The model is one: the two forms share their modules, its key has
+repository has not; each transformer is held to it (Wan 2.2 A14B's
+`transformer_2` is given the same input), and a config value not of the
+type the library reads is not read (`inspect` says `unknown`, a generation
+refuses). Otherwise, and for a family with no such class, the reference is
+refused (`unsupported-pipeline`) in words that say why, at the generation,
+before any step: the model is loaded first, since the load is not told the
+agent gives a reference (`inspect` says it before any load, and a run's
+check of its models does not). The model is one: the two forms share their modules, its key has
 no form (two agents of one table, one of each task, share one load, as an
 image model's forms do), its memory figures are its load's, and `inspect`
 says the form's verdict from `model_index.json`, `transformer/config.json`

@@ -6485,6 +6485,7 @@ def _video_pipeline(
     transformer: dict[str, Any] | None = None,
     vae: dict[str, Any] | None = None,
     pipeline: dict[str, Any] | None = None,
+    transformer_2: dict[str, Any] | None = None,
 ) -> Path:
     """A video pipeline's folder as diffusers saves CogVideoX-2b's: a T5
     tokenizer of one SentencePiece file (``spiece``) and no tokenizer.json,
@@ -6522,6 +6523,13 @@ def _video_pipeline(
         (root / component / "config.json").write_text("{}")
     (root / "transformer" / "config.json").write_text(json.dumps(transformer or {}))
     (root / "vae" / "config.json").write_text(json.dumps(vae or {}))
+    if transformer_2 is not None:
+        # Wan 2.2 A14B's second transformer, of the steps past boundary_ratio.
+        index["transformer_2"] = ["diffusers", model]
+        (root / "model_index.json").write_text(json.dumps(index))
+        (root / "transformer_2").mkdir(exist_ok=True)
+        (root / "transformer_2" / "config.json").write_text(json.dumps(transformer_2))
+        _safetensors(root / "transformer_2" / "diffusion_pytorch_model.safetensors", 4)
     _safetensors(root / "transformer" / "diffusion_pytorch_model.safetensors", 4)
     _safetensors(root / "vae" / "diffusion_pytorch_model.safetensors", 1)
     _safetensors(root / "text_encoder" / "model.safetensors", 1)
@@ -6858,7 +6866,7 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
     tmp_path: Path, stub_python: str
 ) -> None:
     """WanPipeline's call takes no image; WanImageToVideoPipeline, made of
-    its modules with ``from_pipe`` once, runs the weights of a model whose
+    its modules by its constructor once, runs the weights of a model whose
     pipeline config sets expand_timesteps (Wan 2.2 TI2V): a reference goes
     to it, a prompt alone to the loaded class, one load for both. A model
     without it (Wan 2.1 T2V) is refused before any call, in words naming
@@ -6871,7 +6879,7 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
     picture = _picture(tmp_path, "first", 96, 64)
     refused: dict[str, ModelHostError] = {}
     with _stub_host(tmp_path, stub_python) as host:
-        host.request(_video_load(ti2v), timeout=60)
+        host.request(_video_load(ti2v, dtype="float16"), timeout=60)
         plain = _video_generate(tmp_path, ti2v, {"steps": 1, "size": "64x48", "frames": 9})
         first = host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
         host.request(plain, timeout=60)
@@ -6887,9 +6895,15 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
     assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [
         str(ti2v), str(t2v), str(embeds)
     ]  # fmt: skip
-    assert [(e["auto"], e["source"]) for e in _events(tmp_path, "from_pipe")] == [
-        ("WanImageToVideoPipeline", "WanPipeline")
-    ]
+    # Every module stays at the load's dtype through both forms' calls: the
+    # form is made by its constructor, not by diffusers' from_pipe, whose
+    # last step casts the modules it shares with the loaded pipeline (to
+    # float32, the weights doubled, and every later call at it).
+    half = {"vae": "torch.float16", "transformer": "torch.float16"}
+    assert [c["dtypes"] for c in _events(tmp_path, "pipe.call")][:4] == [half] * 4
+    assert not [e for e in _events(tmp_path, "pipe.to") if "dtype" in e]
+    assert not _events(tmp_path, "from_pipe")
+    assert [e["pipeline"] for e in _events(tmp_path, "pipe.made")] == ["WanImageToVideoPipeline"]
     calls = [(c["pipeline"], c["image"]) for c in _events(tmp_path, "pipe.call")]
     assert calls == [
         ("WanImageToVideoPipeline", [96, 64, "RGB"]),
@@ -6941,18 +6955,23 @@ def test_a_text_to_video_and_an_image_to_video_agent_of_one_table_share_one_load
 
     table = _video_model(tmp_path, cls="WanPipeline", **WAN_TI2V)
     picture = _picture(tmp_path, "cabin", 64, 48)
-    out = _run(both, tmp_path, _project(tmp_path, stub_python, table), {"Reference": picture})
+    source = _project(tmp_path, stub_python, table, WFPY_STUB_STEP_S=0.2)
+    out = _run(both, tmp_path, source, {"Reference": picture})
     assert out["Video"] and out["Moved"]
     assert len(_events(tmp_path, "from_pretrained")) == 1
-    assert [e["auto"] for e in _events(tmp_path, "from_pipe")] == ["WanImageToVideoPipeline"]
+    assert [e["pipeline"] for e in _events(tmp_path, "pipe.made")] == ["WanImageToVideoPipeline"]
     calls = sorted((c["pipeline"], c["image"]) for c in _events(tmp_path, "pipe.call"))
     assert calls == [("WanImageToVideoPipeline", [64, 48, "RGB"]), ("WanPipeline", None)]
+    # The two forms share the model's modules, so their calls take turns:
+    # each call's steps and decode end before the other call begins.
+    said = [e["event"] for e in _log(tmp_path) if e["event"] in ("pipe.call", "pipe.decoded")]
+    assert said == ["pipe.call", "pipe.decoded"] * 2
 
 
 def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -> None:
     """What the engine's rule refuses is what the stand-in (and the library
     it copies) fails on at its first step, and what it lets through runs:
-    the pipeline made by from_pipe and called without the engine's check."""
+    the pipeline made as the engine makes it, called without its check."""
     script = (
         "import json, sys\n"
         "import diffusers\n"
@@ -6962,7 +6981,7 @@ def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -
         "said = {}\n"
         "for name, folder in json.loads(sys.argv[1]).items():\n"
         "    pipe = diffusers.WanPipeline.from_pretrained(folder)\n"
-        "    made = diffusers.WanImageToVideoPipeline.from_pipe(pipe)\n"
+        "    made = h._made_of_its_modules(diffusers.WanImageToVideoPipeline, pipe)\n"
         "    why = h._image_form_refused('WanImageToVideoPipeline', pipe.config,\n"
         "        [pipe.transformer.config], pipe.vae.config)\n"
         "    try:\n"

@@ -3822,7 +3822,7 @@ def _frames_rule(pipe: Any) -> str | None:
 
 #: A video pipeline whose call takes no image, and the class of its family
 #: that makes a video from a reference out of the same modules
-#: (``from_pipe``), where the model's configs say that class can run its
+#: (`_made_of_its_modules`), where the model's configs say that class can run its
 #: weights (`_image_form_refused`). diffusers' auto mapping of image to
 #: video names Wan's ``wan-i2v``, not ``wan``, so its look-up does not join
 #: the two (``AUTO_IMAGE2VIDEO_PIPELINES_MAPPING``).
@@ -3852,6 +3852,19 @@ def _config_value(config: Any, key: str) -> Any:
     return WAN_CONFIG_DEFAULTS[key] if value is None and key != "image_dim" else value
 
 
+class ConfigNotRead(ValueError):
+    """A config value `_image_form_refused` reads that is not of the type
+    the library reads it as: ``inspect`` says it does not know, a
+    generation refuses the form."""
+
+
+def _config_number(config: Any, key: str, where: str) -> int:
+    value = _config_value(config, key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigNotRead(f"its {where} {key} is not a whole number ({value!r})")
+    return value
+
+
 def _image_form_refused(
     form: str, pipeline: Any, transformers: list[Any], vae: Any
 ) -> str | None:
@@ -3868,19 +3881,25 @@ def _image_form_refused(
     ``2 * z_dim + scale_factor_temporal`` channels, which a text-to-video
     transformer of ``z_dim`` does not take. A transformer with an
     ``image_dim`` is given the embeddings of an image encoder, which a
-    text-to-video model has not (``encode_image``)."""
+    text-to-video model has not (``encode_image``). Each transformer
+    (Wan 2.2 A14B's second, ``transformer_2``, is given the same input) is
+    held to it. A value not of the type the library reads raises
+    `ConfigNotRead`."""
     if form != "WanImageToVideoPipeline":
         return f"the engine knows no rule of {form}"
-    z_dim = int(_config_value(vae, "z_dim"))
-    expand = bool(_config_value(pipeline, "expand_timesteps"))
-    wanted = z_dim if expand else 2 * z_dim + int(_config_value(vae, "scale_factor_temporal"))
-    for transformer in transformers:
+    z_dim = _config_number(vae, "z_dim", "VAE's")
+    expand = _config_value(pipeline, "expand_timesteps")
+    if not isinstance(expand, bool):
+        raise ConfigNotRead("its model_index.json's expand_timesteps is not true or false")
+    wanted = z_dim if expand else 2 * z_dim + _config_number(vae, "scale_factor_temporal", "VAE's")
+    for number, transformer in enumerate(transformers):
+        which = "transformer" if number == 0 else f"transformer_{number + 1}"
         if _config_value(transformer, "image_dim") is not None:
             return (
-                "its transformer takes an image encoder's embeddings (image_dim), and the model "
+                f"its {which} takes an image encoder's embeddings (image_dim), and the model "
                 "has no image encoder"
             )
-        channels = int(_config_value(transformer, "in_channels"))
+        channels = _config_number(transformer, "in_channels", f"{which}'s")
         if channels != wanted:
             how = (
                 "the latents with the reference's in the first frame's place (expand_timesteps)"
@@ -3888,18 +3907,38 @@ def _image_form_refused(
                 else "the latents, the first frame's mask and the reference's latents "
                 "(its model_index.json sets no expand_timesteps)"
             )
-            return f"its transformer takes {channels} channels, and {form} gives it {wanted}: {how}"
+            return f"its {which} takes {channels} channels, and {form} gives it {wanted}: {how}"
     return None
 
 
 def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:
-    """The image-to-video form of a loaded text-to-video pipeline, made
-    with ``from_pipe`` (the modules shared), or ``unsupported-pipeline``
+    """The image-to-video form of a loaded text-to-video pipeline, made of
+    its modules (shared, `_made_of_its_modules`), or ``unsupported-pipeline``
     in words where the model's configs say its family's form cannot run
     its weights, or it has none."""
     name = type(pipe).__name__
     form = VIDEO_IMAGE_FORMS.get(name)
-    why = (
+    try:
+        why = _image_form_why(name, form, pipe)
+    except ConfigNotRead as exc:
+        why = f"its configs do not say whether {form} runs its weights: {exc}"
+    if form is None or why is not None:
+        raise HostError(
+            "unsupported-pipeline",
+            f"{label}: {name} takes no image, which a reference image gives, and {why}",
+        )
+    try:
+        made = _made_of_its_modules(getattr(diffusers, form), pipe)
+    except (TypeError, ValueError) as exc:
+        raise HostError(
+            "unsupported-pipeline", f"{label}: diffusers makes no {form} from {name}: {exc}"
+        ) from None
+    return made
+
+
+def _image_form_why(name: str, form: str | None, pipe: Any) -> str | None:
+    """`_image_form_refused` of a loaded pipeline's configs."""
+    return (
         f"the engine makes no image-to-video form of {name}"
         if form is None
         else _image_form_refused(
@@ -3913,18 +3952,36 @@ def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:
             getattr(getattr(pipe, "vae", None), "config", {}),
         )
     )
-    if form is None or why is not None:
-        raise HostError(
-            "unsupported-pipeline",
-            f"{label}: {name} takes no image, which a reference image gives, and {why}",
-        )
-    try:
-        made = getattr(diffusers, form).from_pipe(pipe)
-    except ValueError as exc:
-        raise HostError(
-            "unsupported-pipeline", f"{label}: diffusers makes no {form} from {name}: {exc}"
-        ) from None
-    return made
+
+
+def _made_of_its_modules(cls: Any, pipe: Any) -> Any:
+    """``cls`` made by its constructor of ``pipe``'s modules and of the
+    values of ``pipe``'s configuration its constructor takes, an optional
+    module ``pipe`` has not left at its default: what diffusers'
+    ``DiffusionPipeline.from_pipe`` passes the constructor, without that
+    method's last step, ``new_pipeline.to(dtype=dtype)``, which casts the
+    modules the two pipelines share in place, to float32 where no dtype is
+    given (a loaded float16 model's weights doubled), and with a dtype
+    given, the parameters a load keeps in float32 too. The auto pipelines'
+    ``from_pipe`` of an image model's forms makes no such cast."""
+    components = dict(getattr(pipe, "components", None) or {})
+    config = dict(getattr(pipe, "config", None) or {})
+    optional = set(getattr(cls, "_optional_components", None) or ())
+    given: dict[str, Any] = {}
+    for name, parameter in inspect.signature(cls.__init__).parameters.items():
+        if name == "self" or parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+            continue
+        if name in components:
+            given[name] = components[name]
+        elif name in optional:
+            continue
+        elif name in config:
+            given[name] = config[name]
+        elif f"_{name}" in config:
+            given[name] = config[f"_{name}"]
+        elif parameter.default is parameter.empty:
+            raise ValueError(f"{cls.__name__} needs {name}, which {type(pipe).__name__} has not")
+    return cls(**given)
 
 
 def _check_mp4_writer(host: Host) -> None:
@@ -6211,7 +6268,15 @@ def _form_verdict(
                     f"modules, runs its weights where its configs say so: {read}",
                     "class": made_of,
                 }
-            why = _image_form_refused(made_of, *read)
+            try:
+                why = _image_form_refused(made_of, *read)
+            except ConfigNotRead as exc:
+                return {
+                    "verdict": "unknown",
+                    "reason": f"{named.__name__} takes no image; {made_of}, made of its "
+                    f"modules, runs its weights where its configs say so, and {exc}",
+                    "class": made_of,
+                }
             if why is not None:
                 raise HostError(
                     "unsupported-pipeline",
@@ -6269,7 +6334,15 @@ def _hub_configs(
     ``model_index.json`` (read already), each transformer's ``config.json``
     and the VAE's, each read through a cache of its own as ``model_index.json``
     is; or why they were not read."""
-    names = [c for c in ("transformer", "transformer_2") if (index.get(c) or [None])[0]]
+    names = []
+    for component in ("transformer", "transformer_2"):
+        entry = index.get(component)
+        if entry is None:
+            continue
+        if not isinstance(entry, list) or len(entry) != 2:
+            return f"its model_index.json's {component} is not a [library, class] pair"
+        if entry[0] is not None:
+            names.append(component)
     read: dict[str, Any] = {}
     for component in [*names, "vae"]:
         path = f"{component}/config.json"

@@ -555,6 +555,53 @@ def test_inspect_says_image_to_video_of_a_text_to_video_model_from_its_configs(
     assert row["reason"].endswith("runs its weights where its configs say so: inspect reads them")
 
 
+@pytest.mark.parametrize(
+    ("layout", "verdict", "says"),
+    [
+        # Each transformer is given the same input: a second one of other
+        # channels is refused, naming it.
+        (
+            {**diffusers_tests.WAN_TI2V, "transformer_2": {"in_channels": 16}},
+            "refused",
+            "its transformer_2 takes 16 channels, and WanImageToVideoPipeline gives it 48",
+        ),
+        # A stranger's configs: not the types the library reads, not known.
+        (
+            {**diffusers_tests.WAN_TI2V, "vae": {"z_dim": "x"}},
+            "unknown",
+            "its VAE's z_dim is not a whole number ('x')",
+        ),
+        (
+            {**diffusers_tests.WAN_TI2V, "pipeline": {"transformer": 7}},
+            "unknown",
+            "its model_index.json's transformer is not a [library, class] pair",
+        ),
+    ],
+    ids=["second-transformer", "z-dim-not-a-number", "index-entry-not-a-list"],
+)
+def test_inspect_holds_every_transformer_and_a_strangers_config_to_the_rule(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    layout: dict[str, Any],
+    verdict: str,
+    says: str,
+) -> None:
+    _video(tmp_path, "org/wan", 9, cls="WanPipeline", **layout)
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, err = _hub(
+        monkeypatch, capsys, "inspect", "org/wan", "--task", "image-to-video", "--workspace",
+        workspace, "--json",
+    )  # fmt: skip
+    assert status == 0, err
+    form = found["forms"]["image-to-video"]
+    assert (found["verdict"], form["verdict"]) == (verdict, verdict)
+    assert says in form["reason"]
+    assert found["forms"]["text-to-video"]["verdict"] == "runs"
+    _nothing_in_the_cache(tmp_path)
+
+
 def test_inspect_says_a_model_too_large_for_this_machine(
     tmp_path: Path,
     stub_python: str,

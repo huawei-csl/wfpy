@@ -16,11 +16,14 @@ and Claude Code a turn as well.
 - Image to video from a text-to-video model whose configs allow it: a video
   agent with a reference on a model whose class takes no image (Wan 2.2 TI2V
   5B's `WanPipeline`) runs its family's image-to-video class
-  (`WanImageToVideoPipeline`), made of the loaded modules with `from_pipe`,
-  where the library's own code says that class runs the weights (the
+  (`WanImageToVideoPipeline`), made of the loaded modules by its
+  constructor (diffusers' `from_pipe` would cast them, the loaded model's
+  included, to float32), where the library's own code says that class
+  runs the weights (the
   pipeline config's `expand_timesteps`, the transformer's channels and
   `image_dim`); otherwise the reference is refused in words that say why
-  (Wan 2.1 T2V's transformer of 16 channels). One table gives both tasks
+  (Wan 2.1 T2V's transformer of 16 channels), at the generation, the model
+  loaded first. One table gives both tasks
   and one load serves both. `wfpy models inspect --task image-to-video`
   says it from the repository's configs, no weight fetched; a search row
   says `unknown`. A text-to-video model of a family with no such class
