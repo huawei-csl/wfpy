@@ -3123,6 +3123,65 @@ def test_a_stopped_file_goes_on_from_the_bytes_kept(tmp_path: Path) -> None:
     assert note["partials"] == []
 
 
+@pytest.mark.parametrize("hub", ["bars", "without-bars"])
+def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    hub: str,
+) -> None:
+    """A large file continued from a part kept is read whole for its hash
+    before it becomes a blob, and nothing arrives meanwhile: on a slow disk
+    (``WFPY_HASH_BYTES_PER_S``) the check takes twice ``download_stall_s``,
+    and the pull ends whole, with a hub that gives a plan and with one from
+    before ``dry_run`` and ``tqdm_class`` (``without-bars``), whose events
+    have no plan's fields and say the check all the same."""
+    _publish(tmp_path, "org/vega")
+    unet = tmp_path / "hub" / "org--vega" / "files" / "unet"
+    weights = unet / "diffusion_pytorch_model.fp16.safetensors"
+    with weights.open("ab") as fp:
+        fp.write(os.urandom(4 * MIB))
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    _project(tmp_path, stub_python, tables)
+    monkeypatch.chdir(tmp_path / "project")
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    capsys.readouterr()
+    # A download that stopped in that file: its blob and link gone, half of
+    # it in wfpy's partial file.
+    data = weights.read_bytes()
+    link = _snapshot(tmp_path, "org/vega") / "unet" / weights.name
+    blob = link.resolve()
+    assert blob.name == hashlib.sha256(data).hexdigest()
+    link.unlink()
+    blob.unlink()
+    Path(str(blob) + host_program.PARTIAL_SUFFIX).write_bytes(data[: len(data) // 2])
+    for note in blob.parent.parent.glob("wfpy-ready.*.json"):
+        note.unlink()
+    _project(
+        tmp_path,
+        stub_python,
+        tables,
+        host="download_stall_s = 2",
+        WFPY_HASH_BYTES_PER_S=MIB,
+        **({"WFPY_STUB_HUB_WITHOUT_BARS": "1"} if hub == "without-bars" else {}),
+    )
+    started = time.monotonic()
+    with _within(60, "a long hash check is progress, never a stall"):
+        status = _cli(monkeypatch, "models", "pull", "vega", "--json-lines")
+    took = time.monotonic() - started
+    lines = _json_lines(capsys.readouterr().out)
+    assert status == 0 and lines[-1]["outcome"] == "done", lines[-3:]
+    assert took > 2 * 2, took
+    assert blob.read_bytes() == data
+    checked = [line for line in lines if line["event"] == "progress" and line.get("checking")]
+    assert checked, lines
+    assert checked[-1]["checking"]["name"] == f"unet/{weights.name}"
+    assert checked[-1]["checking"]["bytes"] == len(data)
+    if hub == "without-bars":
+        assert all("filesTotal" not in line for line in lines if line["event"] == "progress")
+
+
 def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

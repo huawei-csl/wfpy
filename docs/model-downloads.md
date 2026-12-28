@@ -46,7 +46,10 @@ there at the same time is counted too), and `seconds` its time so far. The
 first event, which has `cache`, `model` and `revision`, says 0 of both. A
 LoRA's events add `lora` and `weightName`. Before the hub has answered (the
 first event), and with a huggingface_hub that has no `dry_run`, the fields of
-the table are absent, and `bytes` is the only figure; once they are there,
+the table are absent, and `bytes` is the only figure, but for `bytesChecked`
+and `checking`, which such a hub's events have too once wfpy has begun to
+hold a continued file to its hash (nothing arrives during it, and it is
+progress all the same); once they are there,
 `bytesDone` is the one that says how far the download is, and `bytes` can
 differ from it (it counts nothing that was on disk when the download
 began, the parts kept from a download before included, and it falls when a

@@ -182,6 +182,10 @@ _FAKE_MAX_PIXELS = 2048 * 2048
 DOWNLOAD_REPORT_S = 1.0
 #: How often a download process tells its host what it has written.
 DOWNLOAD_SAMPLE_S = 0.5
+#: The hash check of a continued file (`_matches`) reads 8 MiB at a time.
+#: ``WFPY_HASH_BYTES_PER_S`` reads it no faster than that, in blocks of a
+#: quarter of a second: a slow disk, for the tests of a long check.
+HASH_BLOCK = 8 * 1024 * 1024
 #: The window over which a download's speed is measured: the bytes written
 #: in its last seconds, not the mean since its start.
 RATE_WINDOW_S = 10.0
@@ -3987,11 +3991,21 @@ def _run_download(
         state = said.state
         if state is not None:
             rate.add(now, int(state.get("written") or 0))
+        checks = said.checks if state is None else None
         job.send(
             "downloading",
             bytes=max(0, _blob_bytes(blobs) - before),
             seconds=round(now - started, 1),
             **_progress_fields(state, rate.per_second(), rate.seen()),
+            # With no plan, the hash checks alone: progress all the same.
+            **(
+                {
+                    "bytesChecked": int(checks.get("checked") or 0),
+                    "checking": checks.get("checking"),
+                }
+                if checks
+                else {}
+            ),
             **of,
         )
 
@@ -4050,10 +4064,12 @@ def _run_download(
 class _DownloadSaid:
     """What a download process says on its stdout, read on a thread of its
     own: a ``progress`` line every ``DOWNLOAD_SAMPLE_S`` once it knows what
-    it will fetch (``state``, the last one), and its answer, the last line."""
+    it will fetch (``state``, the last one), where it does not a ``check``
+    line of its hash checks (``checks``), and its answer, the last line."""
 
     def __init__(self, stream: IO[bytes]) -> None:
         self.state: dict[str, Any] | None = None
+        self.checks: dict[str, Any] | None = None
         self.answer: dict[str, Any] = {}
         self._thread = threading.Thread(
             target=self._read, args=(stream,), name="download-said", daemon=True
@@ -4071,6 +4087,8 @@ class _DownloadSaid:
                     continue
                 if isinstance(line.get("progress"), dict):
                     self.state = line["progress"]
+                elif isinstance(line.get("check"), dict):
+                    self.checks = line["check"]
                 elif "ok" in line:
                     self.answer = line
         except (OSError, ValueError):
@@ -4471,6 +4489,7 @@ class _Tally:
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self._stopped = threading.Event()
         self._last: dict[str, Any] | None = None
+        self._last_checks: dict[str, Any] | None = None
         #: This download's partial files, by file name (`partial`): what
         #: its own note lists.
         self.partials: dict[str, dict[str, Any]] = {}
@@ -4634,7 +4653,19 @@ class _Tally:
 
     def _say(self) -> None:
         state = self.state()
-        if state is None or state == self._last:
+        if state is None:
+            # A hub that gives no plan: the hash check of a continued file
+            # is said all the same, since no byte arrives during it and the
+            # client counts it as progress (`bytesChecked`).
+            checks = self.checks()
+            if checks is not None and checks != self._last_checks:
+                self._last_checks = checks
+                try:
+                    self.send({"check": checks})
+                except (OSError, ValueError):
+                    pass
+            return
+        if state == self._last:
             return
         self._last = state
         self.note()
@@ -4694,6 +4725,17 @@ class _Tally:
     def checked_all(self) -> None:
         with self.lock:
             self.checking = None
+
+    def checks(self) -> dict[str, Any] | None:
+        """The hash checks so far (``checked``, ``checking``), or None before
+        the first: what is said of them where the hub gave no plan."""
+        with self.lock:
+            if not self.checked and self.checking is None:
+                return None
+            return {
+                "checked": self.checked,
+                "checking": dict(self.checking) if self.checking else None,
+            }
 
     def note(self, again: bool = False) -> None:
         """Write the note of this download in the model's folder of the
@@ -4981,11 +5023,15 @@ def _matches(
         digest.update(b"blob %d\0" % have)
     else:
         return True
+    rate = float(os.environ.get("WFPY_HASH_BYTES_PER_S") or 0)
+    size_of_block = max(1, int(rate / 4)) if rate > 0 else HASH_BLOCK
     with open(path, "rb") as fp:
-        for block in iter(lambda: fp.read(8 * 1024 * 1024), b""):
+        for block in iter(lambda: fp.read(size_of_block), b""):
             digest.update(block)
             if read is not None:
                 read(len(block))
+            if rate > 0:
+                time.sleep(len(block) / rate)
     return digest.hexdigest() == tag
 
 
