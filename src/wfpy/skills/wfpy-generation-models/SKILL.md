@@ -163,26 +163,27 @@ folder with `pyproject.toml` or `.git`; make `.wfpy/` if it is not there), as
 
 ## How wfpy runs the model
 
-- **The model loads at its first firing**, never at `wfpy plan`, and stays loaded while
-  it fits, until the run ends: the first firing pays for the load, the later ones do
-  not. Two agents whose `model=` names one table share one loaded model, and an agent
-  fired again and again fires that same model.
-- **A firing is one generation.** The prompt is the template filled from the text
-  inputs' tokens, or with no template those inputs in port order, joined by commas.
-  Each output port gets one file, of a seed of its own, in the run's folder; the token
-  on the port is its path.
-- **Two models may not fit together.** A load that does not fit releases the idle
-  model used least recently (`residency = "auto"`), which loads again at its next
-  firing. Before you recommend two models for one workflow, compare the sum of their
-  `memory.needBytes` with `memory.memoryBytes`, and say where it does not fit; a
-  generation takes more. The host's room (`memory_mb`, `headroom_mb`) is the person's
-  to set (step 5).
+- **The model loads at its first firing**, never at `wfpy plan`. Its `residency`, set by
+  the person in the model's or the host's table, says what follows: `auto` (the
+  default) keeps it loaded while it fits, so later firings pay no load; `firing`
+  releases it after each generation; `run` keeps it to the run's end and refuses a load
+  that does not fit beside it. Agents whose tables give the same model at the same
+  settings share one loaded model.
+- **A firing is one generation.** The prompt is the template, its placeholders filled;
+  where it names no text input, or there is none, the text inputs that the negative
+  prompt does not name follow in port order, joined by commas. Each output port gets
+  one file, of a seed of its own, in the run's folder; the token on the port is its
+  path.
+- **Two models may not fit together.** Give each model's `memory.reason`, and say that
+  whether two stay loaded together is decided at each load, by the memory free then.
+  Under `auto`, two that do not fit run by turns, each turn a load again.
 - **A model not on the machine refuses the run before it starts**, with the command that
   fetches it (step 7); a run downloads one only where the person allowed it.
-- **The first Ctrl-C cancels the generation in flight**, and no file is written for it;
-  the run resumed fires it again with the same prompt and seed.
+- **The first Ctrl-C cancels the generation in flight**, and its ports get no token; the
+  run resumed fires it again whole, with the same prompt and seeds.
 - **Each wait has a limit, named in its error:** `timeout_ms` for a generation,
-  `load_timeout_s` for a load, `download_stall_s` for a download that receives nothing.
+  `load_timeout_s` for a load, `wait_timeout_s` for a busy model or for room, and
+  `download_stall_s` for a download that receives nothing.
 
 ## 6. Write the agent
 
