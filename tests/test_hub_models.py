@@ -94,9 +94,6 @@ def _hub(monkeypatch: pytest.MonkeyPatch, capsys: Any, *argv: str) -> tuple[int,
 
 
 def _workspace(tmp_path: Path, python: str, models: str = "", **env: Any) -> str:
-    # The stand-in fetches model_index.json before the snapshot, as diffusers
-    # does: a dry look must leave no folder of the model behind.
-    env.setdefault("WFPY_STUB_CONFIG_FIRST", "1")
     source = _project(tmp_path, python, models, **env)
     return str(Path(source).parent)
 

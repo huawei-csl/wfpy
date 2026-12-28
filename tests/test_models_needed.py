@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -297,6 +298,13 @@ def test_a_run_that_needs_a_model_not_here_is_refused_before_it_starts(
         "Fetch them first:               wfpy models pull absent"
     ), said
     assert "Or let this run download them:  wfpy run " in said
+    # The ways the firing gives, in its order (`_generation_runtime._not_cached`).
+    lines = said.splitlines()
+    assert lines[3].startswith("Or let this run download them:  wfpy run "), lines
+    assert lines[4].startswith(
+        "Or allow them on this machine:  download = true in [models.absent] of "
+    ), lines
+    assert lines[5].startswith("Or run without this check:      wfpy run "), lines
     assert said.rstrip().endswith(
         "--allow-missing-models (a firing that needs one fails as before)"
     )
@@ -345,7 +353,8 @@ def test_a_run_whose_models_are_noted_ready_starts_no_host_for_its_check(
 
 
 @pytest.mark.parametrize(
-    "change", ["none", "no-note", "file-gone", "file-size", "ref-moved", "note-garbled"]
+    "change",
+    ["none", "no-note", "file-gone", "file-size", "other-blob", "ref-moved", "note-garbled"],
 )
 def test_a_note_that_does_not_hold_is_the_librarys_look_again(
     tmp_path: Path, stub_python: str, change: str
@@ -366,6 +375,14 @@ def test_a_note_that_does_not_hold_is_the_librarys_look_again(
     elif change == "file-size":
         target = (snapshot / weights).resolve()
         target.write_bytes(target.read_bytes() + b"\0")
+    elif change == "other-blob":
+        # The same name and size, another blob: the note does not hold.
+        link = snapshot / weights
+        blob = link.resolve()
+        other = blob.with_name("f" * 64)
+        other.write_bytes(bytes(b ^ 1 for b in blob.read_bytes()))
+        link.unlink()
+        link.symlink_to(os.path.relpath(other, link.parent))
     elif change == "ref-moved":
         (note.parent / "refs" / "main").write_text("0" * 40)
     elif change == "note-garbled":
@@ -383,11 +400,14 @@ def test_a_note_that_does_not_hold_is_the_librarys_look_again(
         assert entry.row["state"] == "ready" and looked == []
         return
     assert len(looked) == 1, looked
-    if change in ("no-note", "note-garbled", "file-size"):
-        # The library finds it whole (it reads no size): noted again.
+    if change in ("no-note", "note-garbled", "file-size", "other-blob"):
+        # The library finds it whole (it reads no size, no bytes): noted again.
         assert entry.row["state"] == "ready"
         (again,) = _ready_notes(tmp_path)
-        assert json.loads(again.read_text())["commit"] == written["commit"]
+        noted = json.loads(again.read_text())
+        assert noted["commit"] == written["commit"]
+        blobs = {f["path"]: f["blob"] for f in noted["files"]}
+        assert (blobs[weights] == "f" * 64) == (change == "other-blob")
     else:
         assert entry.row["state"] == "not-cached", entry.row
         assert _ready_notes(tmp_path) == []
@@ -423,7 +443,9 @@ def test_the_hubs_cache_is_found_by_its_own_rule() -> None:
     assert hub_cache_of({**home, "HF_HUB_CACHE": "${UNSET}/c"}) == "${UNSET}/c"
 
 
-@pytest.mark.parametrize("point", ["after-the-check", "the-runs-folder", "the-launch"])
+@pytest.mark.parametrize(
+    "point", ["at-the-count", "after-the-check", "the-runs-folder", "the-launch"]
+)
 def test_whatever_ends_run_before_its_body_gives_the_checks_host_back(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, point: str
 ) -> None:
@@ -439,7 +461,16 @@ def test_whatever_ends_run_before_its_body_gives_the_checks_host_back(
         note.unlink()  # the check asks the host
     out_dir = tmp_path / "out"
     expected: type[BaseException] = KeyboardInterrupt
-    if point == "after-the-check":
+    if point == "at-the-count":
+        # An interrupt as the count's store returns, before the host is asked.
+        counted = REGISTRY.run_started
+
+        def interrupted_at(token: object | None = None) -> None:
+            counted(token)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(REGISTRY, "run_started", interrupted_at)
+    elif point == "after-the-check":
 
         def interrupted(*_a: Any, **_k: Any) -> Any:
             raise KeyboardInterrupt
@@ -462,10 +493,114 @@ def test_whatever_ends_run_before_its_body_gives_the_checks_host_back(
             )
     finally:
         REGISTRY.on_start.remove(seen.append)
-    assert len(seen) == 1, "the check started no host"
-    assert REGISTRY._runs == 0
-    assert _gone_within([seen[0].pid], 20)
+    assert REGISTRY.runs() == 0
+    if point == "at-the-count":
+        assert seen == []
+    else:
+        assert len(seen) == 1, "the check started no host"
+        assert _gone_within([seen[0].pid], 20)
     assert REGISTRY.hosts() == []
+
+
+def test_a_resume_is_checked_as_a_run_and_run_anyway_by_its_leave(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Decided (pull request 159): the check reads the workflow's agents,
+    not what is left of a run, so a resume whose firings are all replayed is
+    refused where a model is gone; --allow-missing-models runs it."""
+    from wfpy import run
+
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    flow = _flow(_illustrator("vega"))
+    assert _run(flow, tmp_path, source)["Image"]
+    folder = tmp_path / "out" / "r"
+    steps = len(json.loads((folder / "run.wf-queues.json").read_text()).get("steps", []))
+    shutil.rmtree(tmp_path / "hf" / "hub" / "models--org--vega")
+    again = {"out_dir": str(tmp_path / "out"), "source_path": source}
+    with pytest.raises(ModelsMissing):
+        run(flow, run_id="r2", resume_from=str(folder), at_step=steps, **again)
+    assert not (tmp_path / "out" / "r2").exists()
+    out = run(
+        flow,
+        run_id="r3",
+        resume_from=str(folder),
+        at_step=steps,
+        allow_missing_models=True,
+        **again,
+    )
+    assert out["Image"]
+    assert REGISTRY.hosts() == []
+
+
+def test_two_variants_of_one_model_are_two_asks(tmp_path: Path, stub_python: str) -> None:
+    """The fp16 variant noted says nothing of the model without a variant:
+    the library is asked for that one."""
+    _publish(tmp_path, "org/vega")
+    tables = TABLES + '[models.plain]\nmodel = "org/vega"\n'
+    source = _project(tmp_path, stub_python, tables)
+    assert gen_pull(source, "vega")
+    (tmp_path / "stub.jsonl").unlink()
+    plan = _plan_of(_flow(_illustrator("vega"), _illustrator("plain")))
+    needed = _models_needed.of_plan(plan, source)
+    REGISTRY.run_started()
+    try:
+        _models_needed.check(needed, only_held_back=False)
+    finally:
+        REGISTRY.run_finished()
+    states = {e.row["name"]: e.row["state"] for e in needed.entries}
+    looked = [e for e in _log_of(tmp_path) if e["event"] == "download"]
+    assert states["vega"] == "ready" and len(looked) == 1, (states, looked)
+    assert states["plain"] == "not-cached", states
+
+
+def test_a_note_under_another_asks_name_is_no_note(tmp_path: Path, stub_python: str) -> None:
+    from wfpy import _model_host
+
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    (note,) = _ready_notes(tmp_path)
+    cache = str(tmp_path / "hf" / "hub")
+    fp16 = {"model": "org/vega", "variant": "fp16"}
+    plain = {"model": "org/vega"}
+    assert _model_host.noted_ready(cache, fp16) is not None
+    copied = Path(_model_host._ready_note_path(cache, plain))
+    copied.write_text(note.read_text())
+    assert _model_host.noted_ready(cache, plain) is None
+
+
+def test_no_note_is_written_where_the_ref_names_another_commit(
+    tmp_path: Path, stub_python: str
+) -> None:
+    from wfpy import _model_host
+
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    assert gen_pull(source, "vega")
+    (note,) = _ready_notes(tmp_path)
+    snapshot = note.parent / "snapshots" / json.loads(note.read_text())["commit"]
+    note.unlink()
+    (note.parent / "refs" / "main").write_text("0" * 40)
+    cache = str(tmp_path / "hf" / "hub")
+    _model_host._note_ready(cache, {"model": "org/vega", "variant": "fp16"}, str(snapshot))
+    assert _ready_notes(tmp_path) == []
+
+
+def test_a_refused_check_gives_its_count_back_itself(tmp_path: Path, stub_python: str) -> None:
+    """Without run()'s wrapper too: a refusal never leaves its count."""
+    source = _project(tmp_path, stub_python, TABLES)
+    hold = _models_needed.Hold()
+    with pytest.raises(ModelsMissing):
+        _models_needed.check_before_run(
+            _plan_of(_flow(_illustrator("absent"))),
+            source,
+            allow_model_download=False,
+            allow_missing_models=False,
+            hold=hold,
+        )
+    assert not hold.held() and REGISTRY.runs() == 0
 
 
 def test_a_run_with_its_models_here_takes_the_checks_host_warm(
@@ -732,3 +867,303 @@ def test_the_flows_of_this_file_use_connect(tmp_path: Path) -> None:
     exec(compile(FLOW_ELSEWHERE, "flow.py", "exec"), namespace)  # noqa: S102
     assert namespace["flow"]._wfpy_workflow.name == "flow"
     assert connect and workflow
+
+
+# ── The index fetched first (diffusers' own order) ──────────────────────
+
+_PULL_STOPPED = """
+import signal, sys
+signal.signal(signal.SIGINT, signal.default_int_handler)
+from wfpy import cli
+sys.argv = ["wfpy", "models", *sys.argv[1:]]
+cli.main()
+"""
+
+
+def _models_process(tmp_path: Path, source: str, *argv: str) -> subprocess.Popen[str]:
+    script = tmp_path / "models.py"
+    script.write_text(_PULL_STOPPED)
+    return subprocess.Popen(
+        [sys.executable, str(script), *argv],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+
+
+def _stopped_at(proc: subprocess.Popen[str], reached: Path) -> tuple[str, str]:
+    """``proc`` sent a SIGINT once the stand-in reached the gate *reached*:
+    its output."""
+    try:
+        deadline = time.monotonic() + 60
+        while not reached.exists():
+            assert proc.poll() is None, proc.communicate()
+            assert time.monotonic() < deadline, "the gate was not reached"
+            time.sleep(0.02)
+        proc.send_signal(signal.SIGINT)
+        return proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+
+
+def _dry_folders(tmp_path: Path) -> list[str]:
+    return sorted(p.name for p in (tmp_path / "tmp").glob("wfpy-dry-look-*"))
+
+
+def test_a_pull_stopped_after_the_index_leaves_a_folder_said_as_not_cached(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """diffusers fetches model_index.json before the snapshot: a pull stopped
+    there leaves a folder of the model with that file alone (its blob, its
+    snapshot link, its ref; no listing). ``list --check`` and ``models
+    needed`` say not-cached, with no ``unfinished`` (no download was
+    noted: the note is the snapshot's plan) and no ready note; a run is
+    refused before it starts, as not in the cache; ``--discard`` has
+    nothing to remove and leaves the index; the next pull makes it whole."""
+    _publish(tmp_path, "org/absent")
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    source = _flow_file(
+        tmp_path,
+        stub_python,
+        TABLES,
+        WFPY_STUB_GATE=str(gate),
+        WFPY_STUB_GATED="index-fetched",
+    )
+    (tmp_path / "config" / "wfpy" / "connectors.toml").write_text(
+        "[models.absent]\ndownload = true\n"
+    )
+    proc = _models_process(tmp_path, source, "pull", "absent")
+    _out, err = _stopped_at(proc, gate / "index-fetched.reached")
+    assert proc.returncode == -signal.SIGINT, err[-3000:]
+    repo = tmp_path / "hf" / "hub" / "models--org--absent"
+    assert [p.name for p in (repo / "snapshots").glob("*/*")] == ["model_index.json"]
+    assert len(list((repo / "blobs").iterdir())) == 1
+    assert not (repo / "trees").exists()
+    # No note: the download had no plan yet and no partial file.
+    assert not list(repo.glob("wfpy-*.json"))
+    (gate / "index-fetched.open").touch()
+    monkeypatch.chdir(Path(source).parent)
+    never = "the cache holds only its model_index.json, which diffusers fetches before the "
+    # The check's fast path (no worker) ...
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+    rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
+    assert rows["absent"]["state"] == "not-cached" and "unfinished" not in rows["absent"]
+    assert rows["absent"]["reason"].startswith(never), rows["absent"]
+    status, said, _ = _needed(monkeypatch, capsys, source, "--json")
+    assert status == 1
+    absent = {r["name"]: r for r in said["needed"]}["absent"]
+    assert absent["state"] == "not-cached" and "unfinished" not in absent
+    assert absent["reason"].startswith(never), absent
+    # ... and the library's look (``--sizes`` asks the worker), in the
+    # person's cache, where the index is one file of nine already there.
+    status, said, _ = _needed(monkeypatch, capsys, source, "--json", "--sizes")
+    assert status == 1
+    absent = {r["name"]: r for r in said["needed"]}["absent"]
+    assert absent["reason"].startswith(never), absent
+    assert absent["filesTotal"] == 9 and _dry_folders(tmp_path) == []
+    look = [e for e in _log_of(tmp_path) if e["event"] == "hub.dry_run"][-1]
+    assert look["repo"] == str(repo) and look["cached"] == ["model_index.json"]
+    (tmp_path / "config" / "wfpy" / "connectors.toml").write_text("")
+    with pytest.raises(ModelsMissing) as refused:
+        _run(_flow(_illustrator("absent")), tmp_path, source)
+    words = str(refused.value)
+    assert "model 'absent' (org/absent), for agent i: not in the Hugging Face cache" in words
+    assert "did not finish" not in words, words
+    assert _cli(monkeypatch, "models", "pull", "absent", "--discard") == 0
+    assert "nothing to remove" in capsys.readouterr().out
+    assert [p.name for p in (repo / "snapshots").glob("*/*")] == ["model_index.json"]
+    (tmp_path / "config" / "wfpy" / "connectors.toml").write_text(
+        "[models.absent]\ndownload = true\n"
+    )
+    assert _cli(monkeypatch, "models", "pull", "absent") == 0
+    capsys.readouterr()
+    assert list((repo / "snapshots").rglob("*.safetensors"))
+    assert list(repo.glob("wfpy-ready.*.json"))
+
+
+@pytest.mark.parametrize("folder", ["none", "unfinished"])
+def test_a_dry_look_asks_through_a_cache_of_its_own_only_where_the_model_has_no_folder(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: str,
+) -> None:
+    """A model with no folder in the cache is looked at through a cache of
+    the host's own, removed after, so no folder of it is left; one with a
+    folder (an unfinished pull) is looked at in the person's cache, and the
+    look says what is left of it."""
+    _publish(tmp_path, "org/absent")
+    _publish_lora(tmp_path, "org/style")
+    (tmp_path / "tmp").mkdir()
+    source = _flow_file(tmp_path, stub_python, TABLES, TMPDIR=str(tmp_path / "tmp"))
+    repo = tmp_path / "hf" / "hub" / "models--org--absent"
+    monkeypatch.chdir(Path(source).parent)
+    if folder == "unfinished":
+        (tmp_path / "config" / "wfpy" / "connectors.toml").write_text(
+            "[models.absent]\ndownload = true\n"
+        )
+        assert _cli(monkeypatch, "models", "pull", "absent") == 0
+        (tmp_path / "config" / "wfpy" / "connectors.toml").write_text("")
+        capsys.readouterr()
+        # One weight file gone, as a pull stopped before it leaves the folder.
+        (weights,) = [p for p in (repo / "snapshots").rglob("unet/*.safetensors")]
+        blob = weights.resolve()
+        weights.unlink()
+        blob.unlink()
+        for note in repo.glob("wfpy-ready.*.json"):
+            note.unlink()
+    status, said, err = _needed(monkeypatch, capsys, source, "--json", "--sizes")
+    assert status == 1, err
+    absent = {r["name"]: r for r in said["needed"]}["absent"]
+    assert absent["state"] == "not-cached" and absent["filesTotal"] == 9, absent
+    # The last look: a pull before it made one of its own.
+    look = [
+        e for e in _log_of(tmp_path) if e["event"] == "hub.dry_run" and e["model"] == "org/absent"
+    ][-1]
+    if folder == "none":
+        # Through a cache of its own: model_index.json, fetched there first,
+        # is what it holds; nothing of the model in the person's cache.
+        assert not repo.exists()
+        assert "/wfpy-dry-look-" in look["repo"], look
+        assert look["cached"] == ["model_index.json"]
+    else:
+        # In the person's cache: what is left is one file.
+        assert Path(look["repo"]) == repo
+        assert len(look["cached"]) == 8, look
+    assert _dry_folders(tmp_path) == []
+
+
+@pytest.mark.parametrize("end", ["ctrl-c", "download-killed"])
+def test_a_dry_looks_own_cache_is_removed_however_it_ends(
+    tmp_path: Path, stub_python: str, end: str
+) -> None:
+    """The cache of a dry look's own is removed when the look is stopped by
+    a Ctrl-C of ``models needed --sizes`` (the host's cancel), and when its
+    download process is killed (the look fails, the sizes unknown)."""
+    _publish(tmp_path, "org/absent")
+    _publish_lora(tmp_path, "org/style")
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    (tmp_path / "tmp").mkdir()
+    source = _flow_file(
+        tmp_path,
+        stub_python,
+        TABLES,
+        TMPDIR=str(tmp_path / "tmp"),
+        WFPY_STUB_GATE=str(gate),
+        WFPY_STUB_GATED="index-fetched",
+    )
+    proc = _models_process(tmp_path, source, "needed", source, "--json", "--sizes")
+    reached = gate / "index-fetched.reached"
+    if end == "ctrl-c":
+        _out, err = _stopped_at(proc, reached)
+        assert proc.returncode == -signal.SIGINT, err[-3000:]
+    else:
+        try:
+            deadline = time.monotonic() + 60
+            while not reached.exists():
+                assert proc.poll() is None, proc.communicate()
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            assert _dry_folders(tmp_path), "the look had no cache of its own"
+            (pid,) = {int(x) for x in reached.read_text().split()}
+            os.kill(pid, signal.SIGKILL)
+            out, err = proc.communicate(timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=30)
+        assert proc.returncode == 1, err[-3000:]
+        absent = {r["name"]: r for r in json.loads(out)["needed"]}["absent"]
+        assert absent["state"] == "not-cached" and absent["filesTotal"] is None
+    assert _dry_folders(tmp_path) == []
+    assert not (tmp_path / "hf" / "hub" / "models--org--absent").exists()
+
+
+def test_a_model_not_in_the_cache_is_said_in_wfpys_words_on_every_path(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A model never fetched is said in wfpy's words, the same whether the
+    check's fast path (no worker) or the library's look (``--sizes``) found
+    it so: never the hub's own text, advice to the code that called it
+    ("outgoing traffic has been disabled ... pass 'local_files_only=False'"),
+    in the JSON's ``reason`` (which the IDE's dialog shows), the line a
+    person reads, or the run's refusal."""
+    _publish(tmp_path, "org/absent")
+    source = _flow_file(tmp_path, stub_python)
+    folder = tmp_path / "hf" / "hub" / "models--org--absent"
+    said_so = f"the cache has no folder of it ({folder})"
+    reasons = []
+    for sizes in ((), ("--sizes",)):
+        status, said, err = _needed(monkeypatch, capsys, source, "--json", *sizes)
+        assert status == 1, err
+        reasons.append({r["name"]: r for r in said["needed"]}["absent"]["reason"])
+        status, text, err = _needed(monkeypatch, capsys, source, *sizes)
+        assert status == 1 and said_so in text, text
+        for words in ("local_files_only", "outgoing traffic", "Cannot find"):
+            assert words not in text + err, text
+    assert reasons == [said_so, said_so]
+    with pytest.raises(ModelsMissing) as refused:
+        _run(_flow(_illustrator("absent")), tmp_path, source)
+    assert "outgoing traffic" not in str(refused.value)
+    # A folder of the model with another revision only: said, in the
+    # model's words (the LoRA's look says the same of a LoRA).
+    snapshot = folder / "snapshots" / ("b" * 40)
+    snapshot.mkdir(parents=True)
+    (snapshot / "model_index.json").write_text("{}")
+    (folder / "refs").mkdir()
+    (folder / "refs" / "other").write_text("b" * 40)
+    status, said, err = _needed(monkeypatch, capsys, source, "--json", "--sizes")
+    reason = {r["name"]: r for r in said["needed"]}["absent"]["reason"]
+    assert reason == (
+        "it holds revision bbbbbbb of org/absent, not main: name the revision it holds in the "
+        "model's table, or pull this one"
+    ), reason
+
+
+def test_the_pull_line_names_the_projects_root_not_the_workflows_folder(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A workflow in ``<project>/src``, its table in
+    ``<project>/.wfpy/connectors.toml``: the pull's ``--workspace`` is the
+    project's root as wfpy finds it, in the argv (which an IDE passes on as
+    it is, the name before ``--workspace`` read) and in the printed line;
+    run as it is, from anywhere, it fetches the model."""
+    _publish(tmp_path, "org/absent")
+    first = _flow_file(tmp_path, stub_python)
+    root = Path(first).parent
+    source = root / "src" / "flow.py"
+    source.parent.mkdir()
+    source.write_text(Path(first).read_text())
+    Path(first).unlink()
+    status, said, err = _needed(monkeypatch, capsys, str(source), "--json")
+    assert status == 1, err
+    pull = {r["name"]: r for r in said["needed"]}["absent"]["pull"]
+    assert pull == ["wfpy", "models", "pull", "absent", "--workspace", str(root)]
+    assert pull[pull.index("--workspace") - 1] == "absent"
+    monkeypatch.chdir(tmp_path)
+    status, text, err = _needed(monkeypatch, capsys, str(source))
+    assert f"fetch it: wfpy models pull absent --workspace {root}\n" in text, text
+    (tmp_path / "config" / "wfpy" / "connectors.toml").write_text(
+        "[models.absent]\ndownload = true\n"
+    )
+    assert _cli(monkeypatch, *pull[1:]) == 0, capsys.readouterr()
+    capsys.readouterr()
+    status, said, err = _needed(monkeypatch, capsys, str(source), "--json")
+    assert {r["name"]: r for r in said["needed"]}["absent"]["state"] == "ready", said

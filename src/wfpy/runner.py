@@ -4585,8 +4585,9 @@ def run(
         # A model host lives while a run in this process does: the last run
         # to finish ends them (`_model_host_client`). The count the check
         # took before the run is this one.
-        if not check_hold.taken_over():
-            _model_host_client.REGISTRY.run_started()
+        counted = object()
+        if not _model_host_client.REGISTRY.take_over(check_hold.token, counted):
+            _model_host_client.REGISTRY.run_started(counted)
         try:
             outputs = execute_plan(
                 plan,
@@ -4606,7 +4607,7 @@ def run(
                     control.record_written = True
             raise
         finally:
-            _model_host_client.REGISTRY.run_finished()
+            _model_host_client.REGISTRY.run_finished(counted)
             if plan.journal is not None:
                 plan.journal.close()
             _restore_run_out_dir()

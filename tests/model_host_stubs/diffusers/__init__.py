@@ -56,7 +56,7 @@ from typing import Any
 
 import _wfpy_stub as stub
 import torch
-from huggingface_hub import _read, _repo, snapshot_download
+from huggingface_hub import _read, _repo, hf_hub_download, snapshot_download
 from PIL import Image
 
 from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
@@ -136,16 +136,13 @@ def _download(
         for folder, _dirs, names in os.walk(root)
         for name in names
     )
-    # diffusers 0.43 fetches the model's model_index.json into the cache
-    # first (``config_file = hf_hub_download(``, the hub's own progress
-    # bars, none of wfpy's), before the snapshot's files are chosen, so a
-    # dry run of the snapshot leaves it there. ``WFPY_STUB_CONFIG_FIRST=1``
-    # does so; without it the file is read where it is published, which the
-    # counts of the pull tests were written against.
-    if stub.setting("CONFIG_FIRST") == "1":
-        config_file = _config_first(model, revision, root, remote)
-    else:
-        config_file = os.path.join(root, "model_index.json")
+    # As diffusers 0.43 (``DiffusionPipeline.download``): the model's
+    # model_index.json fetched into the cache first, by the hub's
+    # ``hf_hub_download`` as bound at diffusers' import (none of wfpy's
+    # bars), before the snapshot's files are chosen; a dry run of the
+    # snapshot after it leaves it there. The drift check holds the order.
+    config_file = hf_hub_download(model, "model_index.json", revision=revision, token=token)
+    stub.gate("index-fetched")
     with builtins.open(config_file, encoding="utf-8") as fp:
         pipeline = json.load(fp).get("_class_name")
     if isinstance(pipeline, list) and f"{pipeline[0]}.py" in files and not trust_remote_code:
@@ -159,27 +156,6 @@ def _download(
     # As diffusers 0.43: the files chosen, then the hub's snapshot download
     # of them, by the name bound when diffusers was imported.
     return str(snapshot_download(model, revision=revision, token=token, allow_patterns=wanted))
-
-
-def _config_first(model: str, revision: str | None, root: str, remote: str) -> str:
-    """The model's model_index.json in the cache, as the hub's
-    ``hf_hub_download`` lays one file out (a ref, the file in the commit's
-    snapshot), with no listing of the repository (``trees``): a folder of
-    the model that holds no weights."""
-    commit = _read(os.path.join(remote, "commit")) or "0" * 40  # as the hub's _remote
-    repo = _repo(model)
-    target = os.path.join(repo, "snapshots", commit, "model_index.json")
-    if not os.path.exists(target):
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        os.makedirs(os.path.join(repo, "refs"), exist_ok=True)
-        if not revision:
-            with builtins.open(os.path.join(repo, "refs", "main"), "w", encoding="utf-8") as fp:
-                fp.write(commit)
-        with builtins.open(os.path.join(root, "model_index.json"), "rb") as src:
-            data = src.read()
-        with builtins.open(target, "wb") as out:
-            out.write(data)
-    return target
 
 
 def _cached(model: str, revision: str | None, variant: str | None) -> str:

@@ -25,11 +25,13 @@ from __future__ import annotations
 import contextvars
 import dataclasses
 import functools
+import json
 import os
 import shlex
 from pathlib import Path
 from typing import Any, Callable, ParamSpec, TypeVar
 
+from wfpy._model_host_client import REGISTRY
 from wfpy.connectors import SettingRefused
 
 #: The states of ``wfpy models list --check`` that say a model is not here:
@@ -101,12 +103,18 @@ def _may_download(granted: bool, allow_model_download: bool) -> dict[str, Any]:
 
 
 def _workspace_flag(source: str) -> list[str]:
-    """``--workspace <the workflow's folder>``: the pull reads the tables
-    the run reads, from whatever folder it is run."""
+    """``--workspace <the project's root>``: the pull reads the tables the
+    run reads, from whatever folder it is run. The root as wfpy resolves it
+    (`connectors.workspace_root`, the folder whose ``.wfpy`` holds the
+    project's table), so that the line names the folder a person finds the
+    table in; the workflow's own folder where no folder above marks a root."""
+    from wfpy import connectors
+
     if not source:
         return []
     where = Path(source).resolve()
-    return ["--workspace", str(where if where.is_dir() else where.parent)]
+    folder = where if where.is_dir() else where.parent
+    return ["--workspace", str(connectors.workspace_root(folder) or folder)]
 
 
 def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Needed:
@@ -458,10 +466,12 @@ def _size_said(entry: Entry) -> str:
 def refusal(needed: Needed, source: str) -> str:
     """The words of a run refused for what it needs: what is missing, with
     an unfinished download's size, and the one command that fetches each."""
-    from wfpy._generation_runtime import _shown_path
+    from wfpy import connectors
+    from wfpy._generation_runtime import _BARE_KEY, _home_path, _shown_path
 
     lines = ["this run needs models that are not on this machine, and it may not download them:"]
     pulls: list[str] = []
+    grants: list[str] = []
     here = Path.cwd()
     for entry in needed.missing():
         row = entry.row
@@ -475,13 +485,19 @@ def refusal(needed: Needed, source: str) -> str:
         )
         if row["pull"]:
             pulls.append(shlex.join(_short_pull(row["pull"], source, here)))
+            name = str(row["name"])
+            key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
+            grants.append(f"[{'models' if what == 'model' else 'loras'}.{key}]")
     workflow = _shown_path(str(source)) if source else "<workflow>.py"
     if pulls:
+        # The ways the firing's refusal gives (`_generation_runtime._not_cached`),
+        # in its order.
         lines.append(f"Fetch them first:               {'; '.join(pulls)}")
-        if any(e.row["pull"] for e in needed.missing()):
-            lines.append(
-                f"Or let this run download them:  wfpy run {workflow} --allow-model-download"
-            )
+        lines.append(f"Or let this run download them:  wfpy run {workflow} --allow-model-download")
+        lines.append(
+            f"Or allow them on this machine:  download = true in {', '.join(grants)} of "
+            f"{_home_path(connectors.user_file())}"
+        )
     lines.append(
         f"Or run without this check:      wfpy run {workflow} --allow-missing-models "
         "(a firing that needs one fails as before)"
@@ -504,26 +520,22 @@ def _short_pull(argv: list[str], source: str, here: Path) -> list[str]:
 
 class Hold:
     """The count of runs a run's check took for the hosts it started
-    (`REGISTRY.run_started`), warm for the run's first firings: taken over
-    by the run's body (`taken_over`), or given back (`give_back`) by
-    whatever ends ``run()`` before its body took it, which ends the hosts
-    unless another run holds them. Each side's step is one ``list.pop``:
-    exactly one of them has it, whichever thread runs first."""
+    (`REGISTRY.run_started(token)`), warm for the run's first firings:
+    taken over by the run's body (`REGISTRY.take_over`), or given back by
+    whatever ends ``run()`` before its body took it (`gives_back_the_check`).
+    The count is the token's entry in ``REGISTRY.run_tokens``: stored in one
+    step under the registry's guard, taken back by one ``dict.pop``, so that
+    exactly one side has it, and an interrupt anywhere leaves no count."""
 
     def __init__(self) -> None:
-        self.held: list[bool] = []
+        self.token = object()
 
-    def taken_over(self) -> bool:
-        try:
-            return self.held.pop()
-        except IndexError:
-            return False
+    def held(self) -> bool:
+        return self.token in REGISTRY.run_tokens
 
     def give_back(self) -> None:
-        if self.taken_over():
-            from wfpy._model_host_client import REGISTRY
-
-            REGISTRY.run_finished()
+        if REGISTRY.run_tokens.pop(self.token, False):
+            REGISTRY.close_if_idle()
 
 
 #: The run's `Hold`, set by `gives_back_the_check` for one call of ``run()``.
@@ -546,7 +558,9 @@ def gives_back_the_check(fn: Callable[_P, _R]) -> Callable[_P, _R]:
             return fn(*args, **kwargs)
         finally:
             HOLD.reset(token)
-            hold.give_back()
+            # Written here, one call into C (`Hold.give_back`).
+            if REGISTRY.run_tokens.pop(hold.token, False):
+                REGISTRY.close_if_idle()
 
     return run
 
@@ -574,13 +588,9 @@ def check_before_run(
     needed = of_plan(plan, source or "", allow_model_download=allow_model_download)
     left = look_here(needed, only_held_back=True)
     if left:
-        from wfpy._model_host_client import REGISTRY
-
-        # Taken before it is held, so that a give-back never lowers another
-        # run's count: an interrupt between the two leaves this count to
-        # the process's end (`REGISTRY.close_all`).
-        REGISTRY.run_started()
-        hold.held.append(True)
+        # Counted by the hold's token, in one store: given back by the
+        # wrapper of run() whatever ends it before its body took it.
+        REGISTRY.run_started(hold.token)
         try:
             ask_hosts(needed, left)
         except BaseException:
@@ -589,7 +599,7 @@ def check_before_run(
     if needed.missing():
         hold.give_back()
         raise ModelsMissing(refusal(needed, source or ""))
-    return bool(hold.held)
+    return hold.held()
 
 
 def needed_for(target: Any, source: str, *, allow_model_download: bool = False) -> Needed:

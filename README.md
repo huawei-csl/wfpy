@@ -154,7 +154,10 @@ docs/model-downloads.md). A run asks the same before it starts: one that
 needs a model that is not here, and that it may not download, is refused
 before its folder is made, with the command that fetches it;
 `--allow-model-download` lets the run download it at its firing, and
-`--allow-missing-models` starts the run all the same.
+`--allow-missing-models` starts the run all the same. The check asks for
+every model the workflow's agents name, whether or not a firing of this run
+will need it (an agent no token reaches, a branch not taken, a resume whose
+firings left need none); `--allow-missing-models` is the way past it.
 
 To choose such a model, `wfpy models search [WORDS] --task text-to-image`
 lists the hub's diffusers models for a task, most downloaded first, each

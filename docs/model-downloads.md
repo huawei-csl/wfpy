@@ -199,7 +199,7 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
                   "sizesUnknown": 0, "bytesKept": 40000000, "partialsKept": 1},
    "agents": ["paint", "inner/paint"],
    "mayDownload": {"allowed": false, "by": null, "file": null},
-   "pull": ["wfpy", "models", "pull", "vega", "--workspace", "/abs"],
+   "pull": ["wfpy", "models", "pull", "vega", "--workspace", "/abs/project"],
    "bytesTotal": null, "filesTotal": null}],
  "missing": ["vega"],
  "unread": []}
@@ -224,7 +224,11 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     models pull NAME`, then `--revision R` where the agents ask a revision
     their table does not, then `--workspace DIR`; for a LoRA `wfpy models
     pull --lora NAME`, then `--host H` for a host other than `default`, then
-    `--workspace DIR` (null for a folder or a file read where it is);
+    `--workspace DIR` (null for a folder or a file read where it is). `DIR`
+    is the project's root as wfpy finds it from the workflow's file (the
+    folder that holds `.wfpy`, a `pyproject.toml` or a `.git`), where the
+    project's `connectors.toml` is, not the workflow's own folder, and the
+    workflow's folder where none is above it;
   - `bytesTotal`, `filesTotal`: with `--sizes`, the whole of what the model
     or the LoRA is (its files and their bytes, as the hub's dry run lists
     them), for an entry not in the cache; `bytesTotal` null where a file's
@@ -264,11 +268,18 @@ Error: this run needs models that are not on this machine, and it may not downlo
   lora 'ink' (org/ink-lora), for agent paint: a download that did not finish, 1.2 GB of 3.4 GB here
 Fetch them first:               wfpy models pull vega; wfpy models pull --lora ink
 Or let this run download them:  wfpy run flow.py --allow-model-download
+Or allow them on this machine:  download = true in [models.vega], [loras.ink] of ~/.config/wfpy/connectors.toml
 Or run without this check:      wfpy run flow.py --allow-missing-models (a firing that needs one fails as before)
 ```
 
-A size is said only for a download that did not finish (a run never asks the
-hub). A pull is written with `--workspace` where the current folder reads
+The ways are the firing's, in its order: the pull of each, the run's leave,
+the grant of this machine's connectors file naming each table, and the run
+without the check. The check asks for every model and LoRA the workflow's
+agents name, as an import is asked for, whether or not a firing of this run
+will need it: an agent no token reaches, a branch not taken, a resume whose
+firings left need none (a run again at a step, or continued, is checked as
+a run is). `--allow-missing-models` is the way past it. A size is said only
+for a download that did not finish (a run never asks the hub). A pull is written with `--workspace` where the current folder reads
 other tables than the workflow's. `--allow-missing-models`
 (`run(allow_missing_models=True)`) starts the run all the same, for an agent
 that may never fire; the firing that needs a missing model then fails

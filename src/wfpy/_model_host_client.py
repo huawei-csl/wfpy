@@ -1534,6 +1534,12 @@ class HostRegistry:
         self._starting: dict[HostSpec, _Claim] = {}
         self._hosts: dict[HostSpec, ModelHost] = {}
         self._runs = 0
+        #: Runs counted by a token of their own (`run_started(token)`): the
+        #: run's check before it starts (`_models_needed.Hold`), whose
+        #: ``finally`` gives its count back by ``run_tokens.pop(token,
+        #: False)``, one call into C, wherever an interrupt landed, and then
+        #: `close_if_idle`; the run's body takes it over (`take_over`).
+        self.run_tokens: dict[object, bool] = {}
         #: Called with each host before it starts. The registry holds no host
         #: that has ended; a test that must see every host it started, ended
         #: or not, keeps them with a listener.
@@ -1593,18 +1599,46 @@ class HostRegistry:
         with self._guard:
             return list(self._hosts.values())
 
-    def run_started(self) -> None:
+    def run_started(self, token: object | None = None) -> None:
+        """A run in progress; with ``token``, counted by it (``run_tokens``):
+        the count is the one store under the guard."""
         with self._guard:
-            self._runs += 1
+            if token is None:
+                self._runs += 1
+            else:
+                self.run_tokens[token] = True
 
-    def run_finished(self) -> None:
+    def run_finished(self, token: object | None = None) -> None:
         """The last run in the process to finish ends every host. One that
         another run's end is closing already, or that is being killed, is
         left to it: a run that never had a host of its own, one interrupted
-        while it waited for that close, does not wait for it again."""
+        while it waited for that close, does not wait for it again. A
+        ``token`` that counts no run (given back already) changes nothing."""
+        if token is not None:
+            if not self.run_tokens.pop(token, False):
+                return
+        else:
+            with self._guard:
+                self._runs = max(0, self._runs - 1)
+        self.close_if_idle()
+
+    def take_over(self, token: object, by: object) -> bool:
+        """The count ``token`` holds, now ``by``'s; False where it was given
+        back first (``by`` then counts itself)."""
         with self._guard:
-            self._runs = max(0, self._runs - 1)
-            if self._runs:
+            if not self.run_tokens.pop(token, False):
+                return False
+            self.run_tokens[by] = True
+            return True
+
+    def runs(self) -> int:
+        with self._guard:
+            return self._runs + len(self.run_tokens)
+
+    def close_if_idle(self) -> None:
+        """Every host ended where no run is in progress."""
+        with self._guard:
+            if self._runs or self.run_tokens:
                 return
             hosts = self._closing(already=False)
         for host in hosts:
