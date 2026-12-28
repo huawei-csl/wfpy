@@ -2345,3 +2345,257 @@ class TestTheRunRecord:
         record = json.loads((tmp_path / "runs" / "r" / "run.wf-run.json").read_text())
         assert Path(record["cwd"]) == tmp_path
         assert Path(record["baseOutDir"]).resolve() == (tmp_path / "runs").resolve()
+
+
+# ── wfpy-generation-models, on the stand-in hub ────────────────────────────
+
+
+@pytest.fixture(scope="module")
+def stub_python(tmp_path_factory):
+    """An interpreter with the stand-in libraries, for a model host."""
+    from test_generation_diffusers import _venv
+
+    return _venv(tmp_path_factory.mktemp("stub-venv") / "venv", stubs=True)
+
+
+class TestGenerationModels:
+    """Each sentence of `wfpy-generation-models` that says what wfpy does,
+    on the stand-in hub and the stand-in libraries' host
+    (`tests/model_host_stubs`), as `tests/test_hub_models.py` runs them."""
+
+    @pytest.fixture(autouse=True)
+    def _a_machine_of_its_own(self, tmp_path, monkeypatch):
+        """The user's connectors file of this test, and no host left after
+        it."""
+        from wfpy._model_host_client import REGISTRY
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        monkeypatch.delenv("WFPY_MODEL_PYTHON", raising=False)
+        started: list[Any] = []
+        REGISTRY.on_start.append(started.append)
+        try:
+            yield
+        finally:
+            REGISTRY.on_start.remove(started.append)
+        left = [host for host in started if host.running()]
+        for host in left:
+            host.kill()
+        assert not left, "a model host outlived its test"
+
+    def test_search_drops_code_of_its_own_and_lists_text_to_image_models_for_a_form(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """`refused`: wfpy will not load it. For `image-to-image` the search lists
+        text-to-image models, and `class` is the pipeline the form makes."""
+        from test_hub_models import _hub, _image, _workspace
+
+        _image(tmp_path, "org/vega", 900)
+        _image(tmp_path, "org/vega-own", 90, code="pipeline.py", cls=["pipeline", "MyPipeline"])
+        workspace = _workspace(tmp_path, stub_python)
+        status, found, _ = _hub(
+            monkeypatch, capsys, "search", "vega", "--task", "image-to-image",
+            "--workspace", workspace, "--json",
+        )  # fmt: skip
+        assert status == 0
+        rows = {row["model"]: row for row in found["models"]}
+        assert rows["org/vega"]["listedAs"] == "text-to-image"
+        assert rows["org/vega"]["class"] == "StableDiffusionXLImg2ImgPipeline"
+        assert rows["org/vega-own"]["verdict"] == "refused"
+
+    def test_inspect_fetches_no_weight_pins_the_commit_and_takes_fp16(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """It fetches no weight; `revision` pins the commit `inspect` read;
+        `--variant fp16` is chosen where the repository has one; a variant it
+        has not is an `Error:` line."""
+        from test_generation_diffusers import COMMIT
+        from test_hub_models import _hub, _image, _nothing_in_the_cache, _video, _workspace
+
+        _image(tmp_path, "org/vega", 9)
+        _video(tmp_path, "org/clip", 9)
+        workspace = _workspace(tmp_path, stub_python)
+        status, found, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+        )
+        assert status == 0 and found["revision"] == COMMIT
+        assert f'revision = "{COMMIT}"\nvariant = "fp16"\n' in found["table"]["lines"]
+        # The weights, the memory and the fetch said are the variant's.
+        assert found["variant"] == "fp16"
+        unet = found["weights"]["components"]["unet"]["files"]
+        assert unet == ["diffusion_pytorch_model.fp16.safetensors"]
+        _nothing_in_the_cache(tmp_path)
+        status, out, err = _hub(
+            monkeypatch, capsys, "inspect", "org/clip", "--variant", "fp16", "--workspace",
+            workspace,
+        )  # fmt: skip
+        assert (status, out) == (1, "") and err.startswith("Error: ")
+
+    def test_the_memory_says_whether_it_is_from_the_headers_or_rough(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """`memory.from` is `headers` when counted from the weights' tensors, or
+        `sizes`: then `memory.rough` is true and `memory.roughWhy` says why."""
+        from test_hub_models import _hub, _image, _workspace
+
+        _image(tmp_path, "org/vega", 9)
+        for env, said in (({}, "headers"), ({"WFPY_STUB_HEADERS": "down"}, "sizes")):
+            workspace = _workspace(tmp_path, stub_python, **env)
+            _, found, _ = _hub(
+                monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+            )
+            memory = found["memory"]
+            assert memory["from"] == said and memory["rough"] is (said == "sizes")
+            assert bool(memory.get("roughWhy")) is (said == "sizes")
+
+    def test_download_true_in_a_projects_file_is_refused(self, tmp_path, stub_python):
+        """Never add `download = true`. In a project's file it is refused."""
+        from test_generation_diffusers import _project
+        from wfpy import connectors
+
+        source = _project(
+            tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\ndownload = true\n'
+        )
+        with pytest.raises(connectors.SettingRefused, match="download"):
+            connectors.load_models(Path(source).parent)
+
+    def test_a_hub_id_as_model_is_unpinned(self, tmp_path, stub_python, monkeypatch, capsys):
+        """A hub id in `model=` is loaded from `main` at each run, unpinned."""
+        from test_generation_diffusers import _cli
+        from test_hub_models import _image, _workspace
+
+        _image(tmp_path, "org/vega", 9)
+        workspace = Path(_workspace(tmp_path, stub_python))
+        flow = workspace / "paint.py"
+        flow.write_text(
+            "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+            '@agent(transport="local", model="org/vega")\n'
+            "class Paint:\n    class Ports:\n"
+            '        Prompt = Port[str](direction="in")\n'
+            '        Picture = Port[File](direction="out", ext=".png")\n\n\n'
+            '@workflow(inputs={"Prompt": str}, outputs={"Picture": File})\n'
+            "def paint() -> None:\n    p = Paint()\n"
+            '    connect("Prompt", p.Prompt)\n    connect(p.Picture, "Picture")\n'
+        )
+        assert _cli(monkeypatch, "models", "needed", str(flow), "--json") == 1
+        (row,) = json.loads(capsys.readouterr().out)["needed"]
+        assert (row["model"], row["revision"]) == ("org/vega", None)
+
+    def test_an_option_the_call_does_not_take_is_refused_at_each_firing(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """A key in `options.notTaken` fails every firing with `bad-options`,
+        after the model has loaded."""
+        from test_generation_diffusers import _flow, _illustrator, _project, _run
+        from test_hub_models import _hub, _image, _workspace
+        from wfpy._model_host_client import ModelHostError
+
+        _image(tmp_path, "org/plain", 9, cls="StubPipelineWithoutNegative")
+        workspace = _workspace(tmp_path, stub_python)
+        _, found, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/plain", "--workspace", workspace, "--json"
+        )
+        assert "negative_prompt" in found["options"]["notTaken"]
+        source = _project(tmp_path, stub_python, '[models.plain]\nmodel = "org/plain"\n')
+        maker = _illustrator("plain", options={"negative_prompt": "blurry"})
+        with pytest.raises(ModelHostError) as err:
+            _run(_flow(maker), tmp_path, source, allow_model_download=True)
+        assert err.value.code == "bad-options"
+        assert "StubPipelineWithoutNegative takes no negative_prompt" in str(err.value)
+
+    def test_models_needed_exits_1_and_prints_the_pull(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """`models needed` says `not in the cache` with its size and prints the
+        command that fetches it; it exits 1."""
+        from test_generation_diffusers import _cli
+        from test_hub_models import PAINT_FLOW, _image, _workspace
+
+        _image(tmp_path, "org/vega", 9)
+        workspace = Path(_workspace(tmp_path, stub_python))
+        tables = workspace / ".wfpy" / "connectors.toml"
+        tables.write_text(tables.read_text() + '[models.vega]\nmodel = "org/vega"\n')
+        (workspace / "paint.py").write_text(PAINT_FLOW)
+        status = _cli(monkeypatch, "models", "needed", str(workspace / "paint.py"), "--sizes")
+        out = capsys.readouterr().out
+        assert status == 1
+        assert "not in the cache" in out and "fetch it: wfpy models pull vega" in out
+
+    def test_a_pull_past_load_timeout_keeps_what_it_fetched_and_goes_on(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """A download is bounded by the host's `load_timeout_s`: a pull that
+        stops there keeps what it fetched, and the same command goes on."""
+        from test_generation_diffusers import _cli, _project, _publish
+
+        _publish(tmp_path, "org/vega")
+        tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+        source = _project(
+            tmp_path, stub_python, tables, host="load_timeout_s = 2", WFPY_STUB_DOWNLOAD_S=1
+        )
+        monkeypatch.chdir(Path(source).parent)
+        assert _cli(monkeypatch, "models", "pull", "vega") == 1
+        assert "load_timeout_s = 2 s" in capsys.readouterr().err
+        assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+        (row,) = json.loads(capsys.readouterr().out)["models"]
+        assert row["unfinished"]["filesHave"] > 0
+        source = _project(tmp_path, stub_python, tables)
+        assert _cli(monkeypatch, "models", "pull", "vega") == 0
+        assert "kept from the last download" in capsys.readouterr().out
+        assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
+
+    def test_no_token_is_sent_unless_token_env_names_it(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """wfpy sends no token unless a variable is named this way: the hub's
+        own login and `HF_TOKEN` alone are not read."""
+        from test_generation_diffusers import _log
+        from test_hub_models import _hub, _image, _workspace
+
+        _image(tmp_path, "org/vega", 9, gated=True)
+        workspace = _workspace(
+            tmp_path, stub_python, HF_TOKEN="hf_stand_in", WFPY_STUB_TOKEN="hf_stand_in"
+        )
+        _, found, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+        )
+        assert found["access"] == "refused" and len(found["accessSteps"]) == 4
+        _, found, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/vega", "--token-env", "HF_TOKEN",
+            "--workspace", workspace, "--json",
+        )  # fmt: skip
+        assert found["access"] == "granted"
+        tokens = [e["token"] for e in _log(tmp_path) if e["event"] == "hub.file"]
+        assert False in tokens and "hf_stand_in" in tokens
+
+    def test_inpainting_needs_each_image_input_named_by_its_role(self):
+        """Inpainting: two image inputs, each named with its role in
+        `options["roles"]`."""
+        with pytest.raises(TypeError, match="role"):
+
+            @agent(prompt="a red door", transport="local", model="m")
+            class Repaint:
+                class Ports:
+                    Picture = Port[File](direction="in", ext=".png")
+                    Mask = Port[File](direction="in", ext=".png")
+                    Image = Port[File](direction="out", ext=".png")
+
+        @agent(
+            prompt="a red door",
+            transport="local",
+            model="m",
+            options={"roles": {"Picture": "reference", "Mask": "mask"}},
+        )
+        class Repainted:
+            class Ports:
+                Picture = Port[File](direction="in", ext=".png")
+                Mask = Port[File](direction="in", ext=".png")
+                Image = Port[File](direction="out", ext=".png")
+
+    def test_skills_path_of_a_name_is_its_file(self, monkeypatch, capsys):
+        """`wfpy skills path <name>` prints the path of that skill's file."""
+        from wfpy.cli import main
+
+        monkeypatch.setattr(sys, "argv", ["wfpy", "skills", "path", "wfpy-generation-models"])
+        main()
+        path = Path(capsys.readouterr().out.strip())
+        assert path.name == "SKILL.md" and path.parent.name == "wfpy-generation-models"

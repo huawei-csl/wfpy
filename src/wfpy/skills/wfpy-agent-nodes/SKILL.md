@@ -28,6 +28,11 @@ class RepairAgent:
         Patched = Port[str](direction="out")
 ```
 
+**An agent that makes pictures or video is another kind**: `transport="local"` runs a
+diffusers model on this machine, and takes `options=` instead of a conversation. Which
+model, its `[models.*]` table and its options are `wfpy-generation-models`. The rest of
+this skill is about agents that converse.
+
 **State the transport, and make `acp` your project's default.** With `transport=` left
 out, wfpy calls a model API directly (`http`), which is not what a graph built to drive a
 coding agent wants. A project usually reads the transport from its configuration so that

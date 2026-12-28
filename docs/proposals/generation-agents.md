@@ -1072,6 +1072,7 @@ reads a `cancel` while a generation runs.
 | `{"op": "release"}` | drops the model, gives PyTorch's cache back, and stays | `memoryNow`, `figures` |
 | `{"op": "estimate", "request": <load request>}` | reads the model's files, without loading | the model's figures |
 | `{"op": "pull", "request": ...}`, `{"op": "lorasMissing", ...}`, `{"op": "fetchLoras", ...}` | a pull's check, and a LoRA's files, through the host's downloads | as the host's |
+| `{"op": "search", "request": ...}`, `{"op": "inspect", "request": ...}` | the host's `search` and `inspect`, in a process of their own that loads nothing and ends with them: the hub's library and diffusers imported, the hub asked, a dry look asked of the host's downloads (`ask` `download`, `dryRun`) | as the host's |
 | `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go; and, without `memory_mb`, before another model generates, for an idle process that kept the cache of its own last generation) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device`; on `mps`, once the process has asked for room, `free` null, `contextMb` 0, `contextFrom` `mps` and `device`, and no other figure (the room there is `memory_mb`'s, counted from the `figures` of each process's last load, generation or release), and `trim` is not read (the process gives its cache back after each generation and release); on the CPU, or a process that has asked for none, `freeMb` null, and `device` when `create` (the estimate's line names it) |
 | `{"op": "cancel", "target": ...}` | marks request `target` | none |
 | `{"op": "answer", "target": ..., ...}` | the host's answer to an `ask` | none |
@@ -1161,6 +1162,8 @@ that wfpy does not see (see Each model in a process of its own).
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
 | `{"op": "release", "key": ...}` | drops the model inside its process and empties PyTorch's cache there; the process stays, empty, for the model's next load | `released`, and `memoryNow` where the engine gives it: what PyTorch in the model's process holds of the device now |
 | `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "discard": ..., "kind": "lora", "weightName": ..., "key": ..., "sizes": ...}` | says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); with `discard` (a model's), removes what a download that did not finish kept and looks no further; with `key` (a model's load key, `wfpy models needed` and a run's check before it starts) and no `download`, is answered by the host alone where the note of the library's verdict holds (`noted` true; docs/model-downloads.md) or the cache has no folder of the model, and otherwise looks in the model's own process, which stays, empty and warm, for its load; with `sizes`, and the model or LoRA not in the cache, asks the hub what a download would fetch (a download process run with `dryRun`, which stops once the hub has said it, fetches nothing and writes no note) and says it in the event `planned` (the fields of `downloading` that say what a download fetches: `filesTotal`, `bytesTotal`, `sizesUnknown`, ...), none where the look fails; the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`, and `unfinished` (`filesTotal`, `filesHave`, `bytesTotal`, `bytesHave`, `sizesUnknown`, `partialsKept`, `bytesKept`, `startedAt`); with `discard`, `discarded` (that `unfinished`, or null) where the note of a download of wfpy's is beside it (see Downloads); `cache` |
+| `{"op": "search", "engine": "diffusers", "words": [...], "task": ..., "limit": ...}` | `wfpy models search`: the hub's listing of diffusers models for the words, under the task's pipeline tag (`HUB_TASKS`), most downloaded first, in a worker of its own; each with the engine's verdict on the class the listing names (`_form_verdict`: the load's checks of the class, and the class the auto pipelines make by diffusers' `_get_task_class`); no weight fetched, nothing written | `task`, `words`, `models` (docs/model-downloads.md) |
+| `{"op": "inspect", "engine": "diffusers", "model": ..., "revision": ..., "variant": ..., "preferVariant": ..., "tokenEnv": ...}` | `wfpy models inspect`: one repository's facts, its `model_index.json` and card read through a cache of their own (removed after), the load's checks applied to that index and the hub's file listing (`_check_listing`, `_check_tokenizers`), the host's device and memory, the weights' bytes once loaded from each file's safetensors header on the hub (`_header_bytes`, as a load counts them), a token given as a pull gives it (`tokenEnv`, else none), and what a pull would fetch, all for `variant`, else for `preferVariant` where the repository has it by the dry look of `sizes` (said in the event `planned`; through a cache of its own where the model has no folder in the host's cache), in a worker of its own; no weight fetched, nothing written | the repository's facts, `forms`, `checks`, `weights`, `machine`, `card` (docs/model-downloads.md) |
 
 The host answers every request at once, with its reply or with an event, so
 that wfpy can tell a host that works from one that does not answer. A `load`
@@ -1229,6 +1232,8 @@ Each code comes with a message written for the person who reads the run's log:
 | `in-flight` | `wfpy models pull NAME --discard` while a download of that model is fetching a file it kept a part of (the hub holds its `.locks` file lock of that file, read by `flock` without waiting): nothing is removed |
 | `blank-output` | a generation made an output of one colour, every pixel the same value (for a video, every frame of one colour): its numbers were likely not finite at the model's dtype, or a `sampler` or `extra` argument does not suit the model. Nothing is written, and the model is kept (see Engines) |
 | `released` | a generation's model was released while it waited for it (by the error of the generation before it), or between its load and its request (by the error, or for another model's room once the 30 s it was kept for the firing had passed): wfpy loads the model again and sends the generation again (see Engines) |
+| `hub-unreachable` | `search` or `inspect` could not ask the hub: `HF_HUB_OFFLINE` set for the host, no network, a timeout of the hub's library |
+| `not-on-the-hub` | `inspect` of a repository or a revision the hub has not (what it says of a private repository too) |
 | `failed` | any other exception: its type and message; the traceback goes to stderr. After a pipeline's, the model is released (see Engines) |
 
 A message the host cannot read gets `bad-request`, and the host goes on: one
@@ -4274,6 +4279,19 @@ in `tests/test_shipped_skill_claims.py`, on the fake engine:
   prompt;
 - a model that is not cached fails with the command that pulls it;
 - `skill=` on a generation agent is refused when the class is made.
+
+A fifth skill, `wfpy-generation-models`, is the conversation that chooses a
+model: it asks what is missing of the task, runs `wfpy models search` and
+`wfpy models inspect` (docs/model-downloads.md), shows a few models that run
+with their download, memory, licence and access, and on the person's word
+writes the `[models.*]` lines `inspect` gives and the agent, with only the
+options `inspect` says the call takes and the card's values named as the
+card's. It checks with `wfpy plan` and `wfpy models needed`, and ends with
+the command that fetches the model: it never downloads and never runs.
+`wfpy-workflow-builder` routes to it, and `wfpy-agent-nodes` points to it.
+Its sentences that say what wfpy does are held by
+`tests/test_shipped_skill_claims.py` (`TestGenerationModels`) on the
+stand-in hub.
 
 ### Examples
 

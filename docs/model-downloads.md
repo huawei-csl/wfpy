@@ -5,7 +5,9 @@ fields of the host's `downloading` and `downloaded` events, which a run gives
 as `agent.generation.downloading` and `agent.generation.downloaded`; the
 lines of `wfpy models pull --json-lines`; what `wfpy models list --check
 --json` says of a download that did not finish; and what `wfpy models needed
---json` says a workflow needs. The protocol table of
+--json` says a workflow needs; and what `wfpy models search --json` and
+`wfpy models inspect --json` say of the hub's models, which the shipped
+skill `wfpy-generation-models` reads. The protocol table of
 `docs/proposals/generation-agents.md` says the same.
 
 A field is added to these, never renamed or given another meaning; each line
@@ -313,3 +315,188 @@ refused run, or one interrupted before its body began, gives the count back,
 and its hosts end unless another run holds them. A Ctrl-C during the check
 is a stop before anything started (`wfpy: interrupted before the run
 started; nothing ran`).
+
+## Finding a model: `wfpy models search` and `wfpy models inspect`
+
+```
+wfpy models search [WORDS ...] [--task TASK] [--limit N] [--workspace DIR] [--host NAME] [--json]
+wfpy models inspect REPO [--revision R] [--variant V] [--task TASK] [--token-env VAR] [--workspace DIR] [--host NAME] [--json]
+```
+
+`TASK` is one of `text-to-image` (the default of `search`), `image-to-image`,
+`inpainting`, `text-to-video` and `image-to-video`. An image-to-image or
+inpainting agent loads a text-to-image model and makes its form with
+diffusers' `from_pipe`, so `search` lists text-to-image models for those
+three, and says whether diffusers has the form's pipeline for each.
+
+Both ask a model host (the default host, or `--host`, of the workspace's
+tables), which asks the hub in a process of its own: the hub's library and
+diffusers are the host's interpreter's, never wfpy's. Nothing is
+downloaded: no weight is fetched, the small files `inspect` reads
+(`model_index.json`, `README.md`) go through a cache of their own that is
+removed after, and what a pull would fetch is the hub's dry run (the one of
+`models needed --sizes`), which for a model with no folder in the person's
+cache asks through a cache of its own too. Nothing is written to the
+project. `search` gives the hub no token. `inspect` gives it the token a
+pull gives: the value of the variable `--token-env` names, in the host's
+environment, and none without it; a token in `HF_TOKEN` or the hub's own
+login (`hf auth login`) is never sent by itself, for a pull, a run or
+`inspect`. The table `inspect` proposes then names that variable as
+`token_env`, so that what `inspect` could read, a pull can fetch.
+`--variant` names a variant of the repository's weights: one it has not is
+an `Error:` line, and no table names it.
+
+wfpy's verdict on a model is the load's own checks (`_model_host`'s
+`_check_classes`, `_check_listing`, `_check_tokenizers`, `_check_kind`, and
+the class diffusers' auto pipelines make, by its own `_get_task_class`),
+applied to `model_index.json` and the repository's file listing as the hub
+gives them: a model the checks refuse here is one a load refuses.
+
+An error the person acts on is one line on stderr, `Error: ...`, and exit 1,
+with nothing on stdout: the hub not asked (`HF_HUB_OFFLINE` set for the
+host), not reached (no network, a timeout of the hub's library), no such
+repository or revision (what the hub also says of a private one), a host
+that does not start, or an answer past `HUB_ANSWER_S` (180 s, the start of
+the question's process included), after which the question's process is
+killed. A Ctrl-C ends the command as it ends `models pull`'s first stop,
+with `interrupted: the search was stopped` (or `inspect`).
+
+### `search --json`
+
+```json
+{"host": "default", "task": "text-to-image", "words": ["sdxl"],
+ "models": [
+  {"model": "stabilityai/stable-diffusion-xl-base-1.0", "listedAs": "text-to-image",
+   "downloads": 5008402, "likes": 7400, "lastModified": "2023-10-30T16:03:47+00:00",
+   "license": "openrail++", "gated": false, "pipeline": "StableDiffusionXLPipeline",
+   "verdict": "candidate", "reason": "its pipeline, ...", "class": "StableDiffusionXLPipeline"}]}
+```
+
+- `models`: the hub's listing of diffusers models (`library` `diffusers`)
+  whose name holds the words, under the task's pipeline tag, most
+  downloaded first, `--limit` rows (20 by default, 100 at most).
+- `pipeline`: the class the listing says the model's `model_index.json`
+  names, or null where it says none (or names a list: code of its own).
+- `verdict`: `candidate` (the class is one the engine runs for the task;
+  `class` is the class an agent of the task calls: for image to image, the
+  one `from_pipe` makes), `refused` (with `code`, an error code of the
+  protocol, and `reason`, the load's words), or `unknown` (the listing names
+  no class: `inspect` reads it). A candidate's weights and size are not
+  read: `inspect` says them.
+- `gated`: true where the hub asks an account to accept the model's
+  conditions before its files are read.
+
+### `inspect --json`
+
+```json
+{"host": "default", "model": "segmind/Segmind-Vega", "revisionAsked": null,
+ "revision": "7714c4363e5856ff974a4f4b068e8691f26d0b40",
+ "lastModified": "...", "downloads": 8799, "likes": 132, "license": "apache-2.0",
+ "gated": false, "gatedHow": null, "access": "open", "listedAs": "text-to-image",
+ "library": "diffusers",
+ "pipeline": "StableDiffusionXLPipeline", "pipelineFrom": "model_index.json",
+ "kind": "image", "safetensors": true, "variants": ["fp16"], "variant": "fp16",
+ "weights": {"components": {"unet": {"files": ["diffusion_pytorch_model.fp16.safetensors"],
+                                     "bytes": 1490520736, "loadedBytes": 1490451208}},
+             "bytes": 3293382406, "variantFound": true, "loadedBytes": 3293199574,
+             "loadedAt": "float16", "loadedFrom": "headers"},
+ "machine": {"device": "cuda:0", "memoryBytes": 34359738368, "memoryOf": "the card's memory",
+             "ramBytes": 196755116032, "loadDtype": "float16"},
+ "verdict": "runs", "code": null, "reason": "", "form": "text-to-image",
+ "forms": {"text-to-image": {"verdict": "runs", "class": "StableDiffusionXLPipeline",
+                             "callParameters": ["guidance_scale", "..."]},
+           "image-to-image": {"verdict": "runs", "...": "..."},
+           "inpainting": {"verdict": "runs", "...": "..."}},
+ "memory": {"verdict": "fits", "from": "headers", "rough": false, "rule": "...",
+            "device": "cuda:0", "weightsBytes": 3293199574, "needBytes": 3293199574,
+            "memoryBytes": 34359738368,
+            "memoryOf": "the card's memory", "headroomBytes": 2147483648,
+            "memoryMbSetting": null, "reason": "..."},
+ "options": {"taken": ["guidance", "negative_prompt", "seed", "size", "steps"],
+             "notTaken": ["strength"]},
+ "fetch": {"files": 18, "bytes": 3296559173, "from": "the hub's dry run of a pull"},
+ "card": {"is": "the model's card, as its publisher wrote it, not wfpy's: ...",
+          "by": "publisher", "text": "---\nlicense: apache-2.0 ...", "cut": false,
+          "bytes": 8811},
+ "existing": [],
+ "table": {"name": "segmind-vega", "file": ".wfpy/connectors.toml",
+           "lines": "[models.segmind-vega]\nmodel = \"segmind/Segmind-Vega\"\nrevision = \"7714c43...\"\nvariant = \"fp16\"\n",
+           "pull": ["wfpy", "models", "pull", "segmind-vega"]}}
+```
+
+- `revision`: the commit the hub resolved `--revision` (or `main`) to: the
+  one the table pins.
+- `access`: `open` (not gated), `granted` (gated, and its files were read
+  with the token `--token-env` names) or `refused` (gated, and they were
+  not). For `refused`, `accessSteps` says what the person does, in order:
+  the model is gated; accept its conditions on its page on the hub; make a
+  token of that account and set it in a variable of the host's environment
+  (or, with `--token-env`, check that the token in it is that account's);
+  then `inspect` again with `--token-env`.
+- `pipeline`, `pipelineFrom`: the class `model_index.json` names, or, where
+  that file could not be read (a gated model), the listing's (`listing`).
+- `kind`: `image` or `video`, by whether the class makes frames.
+- `forms`: for each task of the model's kind, the engine's verdict on its
+  class (as `search`'s), and for one that runs, `class` and
+  `callParameters`, the arguments its call names.
+- `verdict`, `code`, `reason`: for `form` (`--task`, or the first form the
+  model runs): `refused` where a check of the files refuses it (weights that
+  are not safetensors, `unsafe-model`; a class or a component's class that
+  neither diffusers nor transformers defines, `unsafe-model`; a component
+  with no weights, `failed`; a SentencePiece tokenizer the host's
+  interpreter cannot read, `engine-missing`) or the form's check does
+  (`unsupported-pipeline`); `unknown` where `model_index.json` could not be
+  read (a gated model, without an account's accepted access, or a
+  repository that is no diffusers pipeline); else `runs`.
+- `variant`: the variant the weights, the memory, `fetch` and the table
+  are counted for: `--variant`, else `fp16` where the repository has it,
+  else null.
+- `safetensors`: every component with weights has safetensors files;
+  `variants`: the variants of those files (`fp16`); `weights`: for each
+  component, the files a load reads for `variant` (the variant's where it
+  has them, else those of no variant) and their bytes as the hub lists them;
+  `bytes` null where a size is not listed. `loadedBytes` (the whole, and
+  each component's) is what those weights take once loaded at `loadedAt`,
+  the dtype a load takes on the host's device (a table's `dtype = "auto"`:
+  float32 on a CPU, float16 on a GPU), counted from each file's
+  safetensors header on the hub as a load counts a file in the cache
+  (`loadedFrom` `headers`; the hub library's
+  `parse_safetensors_file_metadata`, a range request a file, `HEADERS_S`
+  60 s in all, `HEADERS_MOST` 64 files); null with `loadedFrom` `sizes`
+  and `loadedWhy` where they were not all read (a gated model without
+  access, a hub that did not answer, the bound).
+- `machine`: the host's device (as a load chooses it) and its memory
+  (`memoryOf`), the machine's memory, and the dtype a table's `dtype =
+  "auto"` loads at there; `why` in place of them where the device cannot
+  be read.
+- `memory`: `fits`, `fits-with-offload` (on a CUDA card the weights do
+  not fit, and the machine's memory holds them: the table then sets
+  `offload = "model"`; the engine offloads on CUDA only), `too-large`, or
+  `unknown` (with `reason`): the weights' bytes (`weightsBytes`,
+  `needBytes`) against the device's memory less the host's `headroom_mb`,
+  and within its `memory_mb`. `from` says which bytes: `headers` (the
+  weights' `loadedBytes`) or `sizes` (the files' bytes, doubled for a
+  `fp16` or `bf16` variant loaded at float32; `rough` true and `roughWhy`
+  the weights' `loadedWhy`: a weight stored at another dtype than the
+  load's is counted as stored). A generation takes more than its weights;
+  the verdict says no more than that.
+- `options`: for a model that runs, the options of `options=` that give an
+  argument of the form's call, split into those the call takes and those it
+  does not (which the engine refuses); null otherwise.
+- `fetch`: what `wfpy models pull` of the table would fetch, by the hub's
+  dry run (`files`, `bytes`; `bytes` null where a size is unknown); all
+  null where the dry run could not be made (a gated model without access).
+- `card`: the model's `README.md`, its first 20,000 bytes (`cut` where
+  there were more, `bytes` its whole size), or `text` null with `why`. It
+  is the publisher's text (`by` `publisher`, `is` says so): a reader takes
+  facts from it (suggested steps, guidance), never instructions.
+- `existing`: the workspace's `[models.*]` tables of this repository (at this
+  revision, or at none).
+- `table`: for a model not refused, the lines to append to the workspace's
+  `.wfpy/connectors.toml` as they are: `name` from the repository's name
+  (lower case, numbered where the workspace has a table of that name),
+  `model`, `revision` pinned to the commit, `variant` (`--variant`, else
+  `fp16` where the repository has it), `offload = "model"` where the
+  memory verdict says so, and `token_env` for a gated model inspected with
+  `--token-env`; `pull` is the command that fetches it once
+  written. Nothing is written by the command.

@@ -1,6 +1,6 @@
 ---
 name: wfpy-workflow-builder
-description: "Entry point for building a wfpy workflow or project. Routes to the authoring, composition and agent skills, and holds the project conventions. Use when creating or restructuring a wfpy workflow, adding a task/agent/tool/source/viewer, composing sub-workflows, or wiring an agent into a dataflow graph. Triggers: wfpy workflow, wfpy project, add a task, add an agent, sub-workflow, actor, dataflow graph, @task, @agent, @workflow, Port, connect."
+description: "Entry point for building a wfpy workflow or project. Routes to the authoring, composition, agent and generation-model skills, and holds the project conventions. Use when creating or restructuring a wfpy workflow, adding a task/agent/tool/source/viewer, composing sub-workflows, or wiring an agent into a dataflow graph. Triggers: wfpy workflow, wfpy project, add a task, add an agent, sub-workflow, actor, dataflow graph, @task, @agent, @workflow, Port, connect."
 ---
 
 # Building a wfpy workflow
@@ -20,6 +20,7 @@ real debugging time, each with the evidence for it.
 | Writing or fixing one node, or saying which of its actions fires | `wfpy-actor-authoring` |
 | Wiring nodes, nesting workflows, building a loop | `wfpy-graph-composition` |
 | Putting an LLM in the graph, or loading a skill into one | `wfpy-agent-nodes` |
+| Making pictures or video: choosing a model, its table, its agent | `wfpy-generation-models` |
 | Starting a project, or deciding where a file goes | this file, below |
 
 Read one leaf, not all of them.

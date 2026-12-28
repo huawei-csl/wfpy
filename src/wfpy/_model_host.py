@@ -105,10 +105,12 @@ import math
 import os
 import queue
 import re
+import shutil
 import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -135,6 +137,8 @@ ERROR_CODES = (
     "blank-output",
     "lora-mismatch",
     "in-flight",
+    "hub-unreachable",
+    "not-on-the-hub",
     "failed",
 )
 
@@ -509,6 +513,11 @@ class Engine:
         """PyTorch and the device a room is read on, once the engine has
         imported it; (None, "") for an engine without device figures."""
         return None, ""
+
+    def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
+        """A question to the hub of models (``search``, ``inspect``): no
+        weight fetched, nothing written to the cache."""
+        raise HostError("bad-request", f"the {self.name} engine asks no hub")
 
 
 # ── The fake engine ──────────────────────────────────────────────────────
@@ -1424,15 +1433,7 @@ class DiffusersEngine(Engine):
         # The class the model names: a video agent loads it, and an image
         # agent is told when it names a video pipeline (no weight read yet).
         named = getattr(diffusers, str(index.get("_class_name")))
-        if kind == "video":
-            _check_cancellable(named, label)
-            _check_video_pipeline(named, label)
-        elif _makes_frames(named):
-            raise HostError(
-                "unsupported-pipeline",
-                f"{label}: it is a video model ({named.__name__}), and the agent's output ports "
-                "are images: give the agent video output ports (.mp4, .gif)",
-            )
+        _check_kind(named, kind, label)
         _check_tokenizers(host, folder, index, label)
         if not os.path.isabs(str(request.get("model") or "")):
             # The library's verdict, for a look without it (`noted_ready`).
@@ -2067,6 +2068,11 @@ class DiffusersEngine(Engine):
             return self._torch, self._device(host)
         except HostError:
             return None, ""
+
+    def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
+        if op == "search":
+            return _hub_search(self, request, job)
+        return _hub_inspect(self, request, job)
 
 
 def _missing_message(host: Host, missing: list[str]) -> str:
@@ -2827,15 +2833,34 @@ def _components(index: dict[str, Any]) -> dict[str, tuple[Any, Any]]:
     return found
 
 
+#: The files of each component of a model, by its folder's name: None for
+#: a component with no folder. A folder's on the disk (`_listing_of`), or a
+#: repository's on the hub (`_hub_listing`), so that one check reads both.
+Listing = Callable[[str], "list[str] | None"]
+
+
+def _listing_of(folder: str) -> Listing:
+    def names(component: str) -> list[str] | None:
+        try:
+            return os.listdir(os.path.join(folder, component))
+        except OSError:
+            return None
+
+    return names
+
+
+def _weights_among(names: list[str] | None) -> tuple[list[str], list[str]]:
+    """A component's safetensors files, and its weight files of other kinds."""
+    safe = sorted(n for n in names or [] if n.endswith(".safetensors"))
+    other = sorted(
+        n for n in names or [] if n.endswith(_WEIGHT_EXTS) and not n.endswith(".safetensors")
+    )
+    return safe, other
+
+
 def _weights_of(folder: str, component: str) -> tuple[list[str], list[str]]:
     """A component's safetensors files, and its weight files of other kinds."""
-    try:
-        names = os.listdir(os.path.join(folder, component))
-    except OSError:
-        return [], []
-    safe = sorted(n for n in names if n.endswith(".safetensors"))
-    other = sorted(n for n in names if n.endswith(_WEIGHT_EXTS) and not n.endswith(".safetensors"))
-    return safe, other
+    return _weights_among(_listing_of(folder)(component))
 
 
 def _is_model(folder: str, component: str) -> bool:
@@ -2848,11 +2873,16 @@ def _missing_weights(folder: str, index: dict[str, Any]) -> list[str]:
     """The components of the folder that are not all there: a folder that is
     missing, or a model's without a weight file. A download stopped before
     its end leaves such a folder."""
+    return _missing_among(_listing_of(folder), index)
+
+
+def _missing_among(listing: Listing, index: dict[str, Any]) -> list[str]:
     missing = []
     for component in _components(index):
-        if not os.path.isdir(os.path.join(folder, component)):
+        names = listing(component)
+        if names is None:
             missing.append(component)
-        elif _is_model(folder, component) and not any(_weights_of(folder, component)):
+        elif "config.json" in names and not any(_weights_among(names)):
             missing.append(component)
     return missing
 
@@ -2863,6 +2893,37 @@ def _check_folder(folder: str, index: dict[str, Any], label: str, diffusers: Any
     do not define, which only code of the model's own would, or one with
     weights that are not safetensors, which only pickle reads. A model whose
     parts are not all there is not loaded either. The components to load."""
+    return _check_listing(_listing_of(folder), index, label, diffusers, folder)
+
+
+def _check_listing(
+    listing: Listing, index: dict[str, Any], label: str, diffusers: Any, where: str
+) -> list[str]:
+    """`_check_folder` of a model's files as ``listing`` gives them: those of
+    a folder, or of a repository on the hub (``wfpy models inspect``), whose
+    weights are not fetched to be checked; ``where`` names it."""
+    components = _check_classes(index, label, diffusers)
+    unsafe = []
+    for component in components:
+        safe, other = _weights_among(listing(component))
+        if other and not safe:
+            unsafe.append(f"{component} ({', '.join(other)})")
+    if unsafe:
+        raise HostError(
+            "unsafe-model",
+            f"{label}: the weights of {'; '.join(unsafe)} are not safetensors, and wfpy reads no "
+            "other kind, since only pickle reads them",
+        )
+    missing = _missing_among(listing, index)
+    if missing:
+        raise HostError("failed", f"{label}: {where} lacks the weights of {', '.join(missing)}")
+    return list(components)
+
+
+def _check_classes(index: dict[str, Any], label: str, diffusers: Any) -> dict[str, tuple[Any, Any]]:
+    """The part of `_check_folder` that reads ``model_index.json`` alone:
+    the pipeline and each component a class that diffusers or transformers
+    defines (``unsafe-model``). The components."""
     pipeline = index.get("_class_name")
     version = getattr(diffusers, "__version__", "")
     if not isinstance(pipeline, str) or not isinstance(getattr(diffusers, pipeline, None), type):
@@ -2886,21 +2947,7 @@ def _check_folder(folder: str, index: dict[str, Any], label: str, diffusers: Any
                 "neither diffusers nor transformers defines; wfpy runs no code that comes with "
                 "a model (trust_remote_code is never set)",
             )
-    unsafe = []
-    for component in components:
-        safe, other = _weights_of(folder, component)
-        if other and not safe:
-            unsafe.append(f"{component} ({', '.join(other)})")
-    if unsafe:
-        raise HostError(
-            "unsafe-model",
-            f"{label}: the weights of {'; '.join(unsafe)} are not safetensors, and wfpy reads no "
-            "other kind, since only pickle reads them",
-        )
-    missing = _missing_weights(folder, index)
-    if missing:
-        raise HostError("failed", f"{label}: {folder} lacks the weights of {', '.join(missing)}")
-    return list(components)
+    return components
 
 
 def _pipeline_module(library: str) -> bool:
@@ -2929,12 +2976,16 @@ def _weights_mb(folder: str, components: list[str], variant: str | None, itemsiz
     total = 0
     for component in components:
         safe, _ = _weights_of(folder, component)
-        chosen = [n for n in safe if _variant_of(n) == variant] if variant else []
-        if not chosen:
-            chosen = [n for n in safe if _variant_of(n) is None]
-        for name in chosen:
+        for name in _chosen_weights(safe, variant):
             total += _tensor_bytes(os.path.join(folder, component, name), itemsize)
     return int(round(total / _MIB))
+
+
+def _chosen_weights(safe: list[str], variant: str | None) -> list[str]:
+    """The safetensors files of a component a load reads: the variant's,
+    where it has them, else those of no variant."""
+    chosen = [n for n in safe if _variant_of(n) == variant] if variant else []
+    return chosen or [n for n in safe if _variant_of(n) is None]
 
 
 def _safetensors_header(path: str) -> dict[str, Any]:
@@ -2971,18 +3022,25 @@ def _tensor_bytes(path: str, itemsize: int) -> int:
     element for the floating ones; the file's size where its header cannot
     be read."""
     try:
-        header = _safetensors_header(path)
-        total = 0
-        for tensor in header.values():
-            start, end = tensor["data_offsets"]
-            stored = _FLOAT_BYTES.get(tensor["dtype"])
-            total += (end - start) * itemsize // stored if stored else end - start
-        return int(total)
+        return _header_bytes(_safetensors_header(path), itemsize)
     except (OSError, ValueError, KeyError, TypeError, struct.error):
         try:
             return os.path.getsize(path)
         except OSError:
             return 0
+
+
+def _header_bytes(header: dict[str, Any], itemsize: int) -> int:
+    """The bytes of the tensors a safetensors header lists (``dtype``,
+    ``data_offsets``) once loaded at ``itemsize`` bytes an element for the
+    floating ones: what a load counts of a file in the cache and
+    ``inspect`` of a file on the hub."""
+    total = 0
+    for tensor in header.values():
+        start, end = tensor["data_offsets"]
+        stored = _FLOAT_BYTES.get(tensor["dtype"])
+        total += (end - start) * itemsize // stored if stored else end - start
+    return int(total)
 
 
 def _process_memory(torch: Any, device: str) -> tuple[int, int] | None:
@@ -3264,6 +3322,22 @@ def _makes_frames(pipe: Any) -> bool:
     return any(arg in params for arg in _FRAME_ARGUMENTS)
 
 
+def _check_kind(named: Any, kind: str, label: str) -> None:
+    """Refuse (``unsupported-pipeline``) the class a model names for an
+    agent of ``kind``: a video agent's must make frames, take a prompt and
+    be cancellable between its steps; an image agent's must not make
+    frames. A load's check, and ``wfpy models search`` and ``inspect``'s."""
+    if kind == "video":
+        _check_cancellable(named, label)
+        _check_video_pipeline(named, label)
+    elif _makes_frames(named):
+        raise HostError(
+            "unsupported-pipeline",
+            f"{label}: it is a video model ({named.__name__}), and the agent's output ports "
+            "are images: give the agent video output ports (.mp4, .gif)",
+        )
+
+
 def _check_video_pipeline(pipe: Any, label: str) -> None:
     """Refuse (``unsupported-pipeline``) a video agent's model whose pipeline
     makes images (its call takes no frame count), or takes no prompt."""
@@ -3291,19 +3365,21 @@ def _found(module: str) -> bool:
         return False
 
 
-def _check_tokenizers(host: Host, folder: str, index: dict[str, Any], label: str) -> None:
+def _check_tokenizers(
+    host: Host, folder: str, index: dict[str, Any], label: str, listing: Listing | None = None
+) -> None:
     """Refuse (``engine-missing``), before any weight is read, a model with a
     tokenizer that ships only a SentencePiece file (``spiece.model`` and no
     ``tokenizer.json``: T5's, as CogVideoX's) on an interpreter without the
     packages transformers reads such a file through. transformers would say
     that ``tiktoken`` is required, after a fallback it takes when it cannot
     read the file, which names neither of them."""
+    names_of = listing or _listing_of(folder)
     for component, (_library, cls) in _components(index).items():
         if "Tokenizer" not in str(cls):
             continue
-        try:
-            names = os.listdir(os.path.join(folder, component))
-        except OSError:
+        names = names_of(component)
+        if names is None:
             continue
         pieces = sorted(n for n in names if n.endswith(".model"))
         if "tokenizer.json" in names or not pieces:
@@ -4204,6 +4280,9 @@ def _run_download(
     # The hub's progress bars would fill the host's stderr with carriage
     # returns: the events say how far the download is instead.
     env = dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS="1")
+    if request.get("dryRun") and request.get("dryCache"):
+        # A dry look through a cache of its own (`_dry_look`).
+        env["HF_HUB_CACHE"] = str(request["dryCache"])
     proc = subprocess.Popen(
         [sys.executable, "-I", os.path.abspath(__file__), DOWNLOAD_ARG, str(os.getpid())],
         stdin=subprocess.PIPE,
@@ -4697,10 +4776,23 @@ def _dry_look(engine: Any, request: dict[str, Any], job: Job) -> None:
     and the pull's answer as it is."""
     if not request.get("sizes") or request.get("download"):
         return
+    # diffusers' look writes the model's model_index.json into the cache it
+    # asks through, which leaves a folder of the model that a check reads
+    # as a copy that lacks its weights: a model with no folder in the cache
+    # yet is asked through a cache of its own, removed after (nothing of it
+    # can be cached, so what it would fetch is the same).
+    own = None
+    if request.get("kind") != "lora" and not os.path.isdir(
+        _repo_folder(_hub_cache(), str(request.get("model") or ""))
+    ):
+        own = tempfile.mkdtemp(prefix="wfpy-dry-look-")
     try:
-        engine._download({**request, "dryRun": True}, job)
+        engine._download({**request, "dryRun": True, **({"dryCache": own} if own else {})}, job)
     except HostError:
         pass
+    finally:
+        if own is not None:
+            shutil.rmtree(own, ignore_errors=True)
 
 
 class _PlannedOnly(BaseException):
@@ -5519,6 +5611,570 @@ def _drop_pull_note(cache: str, request: dict[str, Any], any_revision: bool = Fa
     return busy
 
 
+# ── A model of the hub, asked about (``wfpy models search``, ``inspect``) ──
+#
+# What a person needs to choose a model before any weight is fetched: the
+# hub's listing, and one repository's facts, read by the hub's library in a
+# worker of their own, and the load's own checks (`_check_classes`,
+# `_check_listing`, `_check_tokenizers`, `_check_kind`, and the class that
+# ``AutoPipelineForText2Image`` and ``from_pipe`` would make, by diffusers'
+# own `_get_task_class`) applied to ``model_index.json`` and the
+# repository's file listing as the hub gives them. Nothing is written into
+# the person's cache here: a small file (``model_index.json``, the card) is
+# read through a cache of its own, removed after (`_hub_file`); what a pull
+# would fetch is the dry look of ``models needed --sizes`` (`_dry_look`), a
+# download process that fetches no weight. The token is the library's to
+# find, as for a download: wfpy gives none.
+
+#: The forms ``wfpy models search --task`` takes, each with the hub's
+#: pipeline tag its models are listed under and the kind of agent that runs
+#: it. An image-to-image or inpainting agent loads a text-to-image model and
+#: makes its form with ``from_pipe`` (`_FROM_PIPE`): its models are listed
+#: as text to image.
+HUB_TASKS = {
+    "text-to-image": ("text-to-image", "image"),
+    "image-to-image": ("text-to-image", "image"),
+    "inpainting": ("text-to-image", "image"),
+    "text-to-video": ("text-to-video", "video"),
+    "image-to-video": ("image-to-video", "video"),
+}
+#: The mapping of diffusers' ``auto_pipeline`` each auto pipeline of the
+#: engine makes its class by: ``AutoPipelineForText2Image.from_pretrained``
+#: for a load, and ``from_pipe`` of the others (`_FROM_PIPE`).
+_AUTO_MAPPINGS = {
+    "text-to-image": "AUTO_TEXT2IMAGE_PIPELINES_MAPPING",
+    "image-to-image": "AUTO_IMAGE2IMAGE_PIPELINES_MAPPING",
+    "inpainting": "AUTO_INPAINT_PIPELINES_MAPPING",
+}
+#: What an image agent of each form made by ``from_pipe`` is given.
+_FORM_INPUTS = {
+    "image-to-image": "a reference image",
+    "inpainting": "a reference image and a mask",
+}
+#: The bytes of a model's card ``inspect`` gives; the rest is cut.
+CARD_BYTES = 20_000
+#: The most rows a search gives.
+SEARCH_MOST = 100
+#: How long ``inspect`` reads the headers of a model's weight files on the
+#: hub, in all, and each; and the most files it reads. Past either, the
+#: memory is counted from the files' sizes, and says so.
+HEADERS_S = 60.0
+HEADER_S = 10.0
+HEADERS_MOST = 64
+#: What a search asks the hub of each model it lists.
+_LISTED = [
+    "downloads",
+    "likes",
+    "lastModified",
+    "gated",
+    "pipeline_tag",
+    "library_name",
+    "config",
+    "tags",
+]
+#: The names, in a hub error's classes, of a hub that could not be reached:
+#: httpx's (the hub's client) and the standard library's.
+_UNREACHED = (
+    "OfflineModeIsEnabled",
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "TimeoutException",
+    "NetworkError",
+    "TransportError",
+    "ConnectionError",
+    "TimeoutError",
+)
+
+
+def _class_names(exc: BaseException) -> list[str]:
+    return [cls.__name__ for cls in type(exc).__mro__]
+
+
+def _hub_token(request: dict[str, Any], host: Any, label: str) -> Any:
+    """The token ``inspect`` gives the hub, as a pull does: the value of the
+    variable ``tokenEnv`` names (``--token-env``, a table's ``token_env``),
+    else ``False``, none: a token in ``HF_TOKEN`` or the hub's token file is
+    never sent."""
+    token_env = request.get("tokenEnv")
+    if not token_env:
+        return False
+    value = os.environ.get(str(token_env))
+    if not value:
+        raise HostError(
+            "bad-options",
+            f"{label}: --token-env names {token_env}, which is not set in the environment of "
+            f"host '{host.name}': set it there (the environment wfpy runs in, or the host's "
+            f"env), or leave --token-env out",
+        )
+    return value
+
+
+def _hub_failure(exc: BaseException, what: str, host: Any) -> HostError:
+    """A question to the hub that failed, as an error the person reads in
+    one line: ``hub-unreachable`` (offline, no network, a timeout),
+    ``not-on-the-hub`` (no such repository or revision, which is what the
+    hub says of a private one too), else ``failed`` with the hub's words."""
+    names = _class_names(exc)
+    first = _first_line(exc)
+    if "OfflineModeIsEnabled" in names:
+        return HostError(
+            "hub-unreachable",
+            f"{what}: the hub is not asked, since HF_HUB_OFFLINE is set for host "
+            f"'{host.name}': unset it to ask the hub",
+        )
+    if "RevisionNotFoundError" in names:
+        return HostError("not-on-the-hub", f"{what}: the hub has no such revision ({first})")
+    if "RepositoryNotFoundError" in names:
+        return HostError(
+            "not-on-the-hub",
+            f"{what}: the hub has no such repository, or none this machine may see ({first})",
+        )
+    if any(name in _UNREACHED for name in names) or (
+        "LocalEntryNotFoundError" in names and exc.__cause__ is not None
+    ):
+        return HostError("hub-unreachable", f"{what}: the hub could not be reached: {first}")
+    return HostError("failed", f"{what}: the hub answered {type(exc).__name__}: {first}")
+
+
+def _auto_class(diffusers: Any, form: str, name: str) -> Any:
+    """The class diffusers' auto pipeline of ``form`` makes of a pipeline
+    of the class ``name``, by its own `_get_task_class`; None where it has
+    none (where the load, or ``from_pipe``, raises ValueError)."""
+    auto = importlib.import_module("diffusers.pipelines.auto_pipeline")
+    mapping = getattr(auto, _AUTO_MAPPINGS[form])
+    made = auto._get_task_class(mapping, name, False)
+    return made if isinstance(made, type) else None
+
+
+def _form_verdict(diffusers: Any, name: Any, form: str, label: str) -> dict[str, Any]:
+    """Whether the engine runs a pipeline of the class ``name`` for an agent
+    of ``form``, by the load's checks of the class (no weight read): the
+    class it would call, and its call's arguments, where it does."""
+    kind = HUB_TASKS[form][1]
+    try:
+        _check_classes({"_class_name": name}, label, diffusers)
+        named = getattr(diffusers, str(name))
+        _check_kind(named, kind, label)
+        called = named
+        if kind == "image":
+            made = _auto_class(diffusers, "text-to-image", named.__name__)
+            if made is None:
+                raise HostError(
+                    "unsupported-pipeline",
+                    f"{label}: diffusers has no text-to-image pipeline for it ({named.__name__})",
+                )
+            _check_cancellable(made, label)
+            called = made
+            if form != "text-to-image":
+                made = _auto_class(diffusers, form, called.__name__)
+                if made is None:
+                    raise HostError(
+                        "unsupported-pipeline",
+                        f"{label}: diffusers has no {form} pipeline for {called.__name__}, "
+                        f"which an agent with {_FORM_INPUTS[form]} makes of it",
+                    )
+                called = made
+        elif form == "image-to-video" and "image" not in _call_parameters(named):
+            raise HostError(
+                "unsupported-pipeline",
+                f"{label}: {named.__name__} takes no image, which a reference image gives",
+            )
+    except HostError as exc:
+        return {"verdict": "refused", "code": exc.code, "reason": exc.message}
+    params = _call_parameters(called)
+    taken = sorted(
+        arg
+        for arg, p in params.items()
+        if arg != "self" and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)
+    )
+    return {"verdict": "runs", "class": called.__name__, "callParameters": taken}
+
+
+def _hub_listing(files: list[str]) -> Listing:
+    """`Listing` of a repository's files as the hub lists them."""
+    folders: dict[str, list[str]] = {}
+    for path in files:
+        if "/" in path:
+            folder, name = path.split("/", 1)
+            if "/" not in name:
+                folders.setdefault(folder, []).append(name)
+
+    def names(component: str) -> list[str] | None:
+        return folders.get(component)
+
+    return names
+
+
+def _hub_file(
+    hub: Any, model: str, name: str, revision: str, most: int | None, token: Any
+) -> bytes:
+    """A small file of a repository, read through a cache of its own,
+    removed after: none of it is left in the person's cache, where a
+    model's folder with no weights would read as a model not whole."""
+    folder = tempfile.mkdtemp(prefix="wfpy-hub-")
+    try:
+        path = hub.hf_hub_download(
+            model, name, revision=revision, cache_dir=folder, token=token
+        )
+        with open(path, "rb") as fp:
+            return fp.read() if most is None else fp.read(most + 1)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _hub_loaded(
+    hub: Any,
+    model: str,
+    commit: str | None,
+    weights: dict[str, Any],
+    dtype: Any,
+    token: Any,
+    access: Any,
+) -> dict[str, Any]:
+    """``loadedBytes``: the bytes the weights take loaded at ``dtype``, from
+    the headers of the files a load reads, each read on the hub without its
+    weights (the hub library's ``parse_safetensors_file_metadata``) and
+    counted as a load counts a file in the cache (`_header_bytes`);
+    ``loadedFrom`` ``headers``. Where they cannot all be read within
+    ``HEADERS_S``, ``loadedBytes`` is null, ``loadedFrom`` ``sizes`` and
+    ``loadedWhy`` says why."""
+    def rough(why: str) -> dict[str, Any]:
+        return {"loadedBytes": None, "loadedAt": dtype, "loadedFrom": "sizes", "loadedWhy": why}
+
+    if not isinstance(dtype, str) or dtype not in _DTYPE_BYTES:
+        return rough("the host's device, and so the dtype a load takes, is not known")
+    if access == "refused":
+        return rough("the headers of a gated model's files are read only with access to it")
+    if not weights or not commit:
+        return rough("no weight file of the model is known")
+    files = [f"{c}/{n}" for c, w in weights.items() for n in w["files"]]
+    if len(files) > HEADERS_MOST:
+        return rough(f"{len(files)} weight files, more than the {HEADERS_MOST} inspect reads")
+    api = hub.HfApi()
+    deadline = time.monotonic() + HEADERS_S
+    total = 0
+    by_component: dict[str, int] = {}
+    for name in files:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return rough(f"the headers took longer than {HEADERS_S:g} s")
+        try:
+            meta = api.parse_safetensors_file_metadata(
+                model, name, revision=commit, token=token, timeout=min(HEADER_S, left)
+            )
+            header = {
+                key: {"dtype": t.dtype, "data_offsets": list(t.data_offsets)}
+                for key, t in meta.tensors.items()
+            }
+            size = _header_bytes(header, _DTYPE_BYTES[dtype])
+        except Exception as exc:  # noqa: BLE001 - the sizes, said why
+            return rough(f"the header of {name} was not read: {_first_line(exc)}")
+        total += size
+        component = name.split("/", 1)[0]
+        by_component[component] = by_component.get(component, 0) + size
+    for component, size in by_component.items():
+        weights[component]["loadedBytes"] = size
+    return {"loadedBytes": total, "loadedAt": dtype, "loadedFrom": "headers"}
+
+
+def _licence(info: Any) -> str | None:
+    card = getattr(info, "card_data", None)
+    said = getattr(card, "license", None) if card is not None else None
+    if isinstance(said, str) and said:
+        return said
+    for tag in getattr(info, "tags", None) or []:
+        if isinstance(tag, str) and tag.startswith("license:"):
+            return tag[len("license:") :]
+    return None
+
+
+def _when(value: Any) -> str | None:
+    if value is None:
+        return None
+    iso = getattr(value, "isoformat", None)
+    return str(iso() if callable(iso) else value)
+
+
+def _listed_class(info: Any) -> Any:
+    """The pipeline class the hub's listing says a model's
+    ``model_index.json`` names, or None where it says none."""
+    config = getattr(info, "config", None)
+    said = config.get("diffusers") if isinstance(config, dict) else None
+    return said.get("_class_name") if isinstance(said, dict) else None
+
+
+def _memory_of(torch: Any, device: str) -> tuple[int | None, str]:
+    """The memory a model's weights go in on ``device``, in bytes, and what
+    it is: a CUDA card's, the Mac's working set for MPS, the machine's."""
+    if device.startswith("cuda"):
+        return int(torch.cuda.mem_get_info(device)[1]), "the card's memory"
+    if device == "mps":
+        recommended = getattr(getattr(torch, "mps", None), "recommended_max_memory", None)
+        if callable(recommended):
+            return int(recommended()), "the Mac's recommended working set for MPS"
+    return _machine_memory(), "the machine's memory"
+
+
+def _machine_memory() -> int | None:
+    try:
+        return int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def _hub_search(engine: Any, request: dict[str, Any], job: Job) -> dict[str, Any]:
+    """``wfpy models search``: the hub's listing of diffusers models for
+    the words and the form, most downloaded first, each with the engine's
+    verdict on the class the listing names."""
+    _torch, diffusers = engine._modules(job.host)
+    hub = importlib.import_module("huggingface_hub")
+    form = str(request.get("task") or "text-to-image")
+    if form not in HUB_TASKS:
+        raise HostError("bad-request", f"task {form!r} is none of {', '.join(HUB_TASKS)}")
+    words = " ".join(str(w) for w in request.get("words") or []) or None
+    limit = max(1, min(int(request.get("limit") or 20), SEARCH_MOST))
+    try:
+        listed = list(
+            hub.HfApi().list_models(
+                filter="diffusers",
+                search=words,
+                pipeline_tag=HUB_TASKS[form][0],
+                sort="downloads",
+                limit=limit,
+                expand=_LISTED,
+                token=False,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - said in one line
+        raise _hub_failure(exc, "the hub's listing", job.host) from None
+    rows = []
+    for info in listed:
+        name = _listed_class(info)
+        label = str(getattr(info, "id", ""))
+        if name is None:
+            said: dict[str, Any] = {
+                "verdict": "unknown",
+                "reason": "the listing names no pipeline class: inspect reads its model_index.json",
+            }
+        else:
+            said = _form_verdict(diffusers, name, form, label)
+            if said["verdict"] == "runs":
+                said = {
+                    "verdict": "candidate",
+                    "reason": f"its pipeline, {name}, is one the engine runs for {form}: "
+                    "inspect checks its weights and its size",
+                    "class": said["class"],
+                }
+        gated = getattr(info, "gated", None)
+        rows.append(
+            {
+                "model": label,
+                "listedAs": getattr(info, "pipeline_tag", None),
+                "downloads": getattr(info, "downloads", None),
+                "likes": getattr(info, "likes", None),
+                "lastModified": _when(getattr(info, "last_modified", None)),
+                "license": _licence(info),
+                "gated": bool(gated),
+                "pipeline": name if isinstance(name, str) else None,
+                **said,
+            }
+        )
+    return {"task": form, "words": request.get("words") or [], "models": rows}
+
+
+def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, Any]:
+    """``wfpy models inspect``: one repository's facts, and the engine's
+    verdict on it, from its listing, its ``model_index.json`` and its card;
+    no weight is fetched."""
+    torch, diffusers = engine._modules(job.host)
+    hub = importlib.import_module("huggingface_hub")
+    model = str(request.get("model") or "")
+    revision = str(request.get("revision") or "") or None
+    variant = str(request.get("variant") or "") or None
+    label = model
+    token = _hub_token(request, job.host, label)
+    try:
+        info = hub.HfApi().model_info(
+            model, revision=revision, files_metadata=True, token=token
+        )
+    except Exception as exc:  # noqa: BLE001 - said in one line
+        raise _hub_failure(exc, model, job.host) from None
+    commit = str(getattr(info, "sha", "") or "") or None
+    sizes = {
+        str(s.rfilename): getattr(s, "size", None) for s in getattr(info, "siblings", None) or []
+    }
+    listing = _hub_listing(list(sizes))
+    gated = getattr(info, "gated", None)
+    reply: dict[str, Any] = {
+        "model": model,
+        "revisionAsked": revision,
+        "revision": commit,
+        "lastModified": _when(getattr(info, "last_modified", None)),
+        "downloads": getattr(info, "downloads", None),
+        "likes": getattr(info, "likes", None),
+        "license": _licence(info),
+        "gated": bool(gated),
+        "gatedHow": gated if isinstance(gated, str) else None,
+        # ``open``; for a gated model ``granted`` where its files were read
+        # with the token given, ``refused`` where they were not.
+        "access": "granted" if gated else "open",
+        "listedAs": getattr(info, "pipeline_tag", None),
+        "library": getattr(info, "library_name", None),
+    }
+    index: dict[str, Any] | None = None
+    index_why = ""
+    if "model_index.json" not in sizes:
+        index_why = "the repository has no model_index.json: it is not a diffusers pipeline"
+    else:
+        try:
+            read = json.loads(
+                _hub_file(hub, model, "model_index.json", commit or "main", None, token)
+            )
+            if isinstance(read, dict):
+                index = read
+            else:
+                index_why = "its model_index.json is not a JSON object"
+        except ValueError as exc:
+            index_why = f"its model_index.json is not JSON: {exc}"
+        except Exception as exc:  # noqa: BLE001 - gated, or the hub gone: said
+            if "GatedRepoError" in _class_names(exc):
+                index_why = (
+                    f"its files are read only with the token of an account that accepted its "
+                    f"conditions on the hub; the token in {request['tokenEnv']} was refused"
+                    if request.get("tokenEnv")
+                    else "its files are read only with the token of an account that accepted "
+                    "its conditions on the hub, and wfpy gave the hub none (--token-env)"
+                )
+                reply["access"] = "refused"
+            else:
+                raise _hub_failure(exc, model, job.host) from None
+    pipeline = index.get("_class_name") if index is not None else _listed_class(info)
+    reply["pipeline"] = pipeline if isinstance(pipeline, str) else None
+    reply["pipelineFrom"] = (
+        "model_index.json" if index is not None else ("listing" if pipeline is not None else None)
+    )
+    # The load's own checks of the files, without the weights.
+    checked: dict[str, Any] = {"verdict": "runs", "code": None, "reason": ""}
+    components: list[str] = []
+    if index is None:
+        checked = {"verdict": "unknown", "code": None, "reason": index_why}
+    else:
+        try:
+            components = _check_listing(listing, index, label, diffusers, "the repository")
+            _check_tokenizers(job.host, "", index, label, listing)
+        except HostError as exc:
+            checked = {"verdict": "refused", "code": exc.code, "reason": exc.message}
+    if index is None and isinstance(pipeline, str):
+        # What the class alone says, for a model whose files are not read.
+        try:
+            _check_classes({"_class_name": pipeline}, label, diffusers)
+        except HostError as exc:
+            checked = {"verdict": "refused", "code": exc.code, "reason": exc.message}
+    kind = None
+    forms: dict[str, Any] = {}
+    if isinstance(pipeline, str) or isinstance(pipeline, list):
+        named = getattr(diffusers, str(pipeline), None) if isinstance(pipeline, str) else None
+        kind = "video" if named is not None and _makes_frames(named) else "image"
+        for form, (_tag, of_kind) in HUB_TASKS.items():
+            if of_kind == kind:
+                forms[form] = _form_verdict(diffusers, pipeline, form, label)
+    reply["kind"] = kind
+    reply["forms"] = forms
+    reply["checks"] = checked
+    # Its weights: safetensors only, by component, and their variants.
+    safetensors = True
+    variants: set[str] = set()
+    weights: dict[str, Any] = {}
+    found: dict[str, list[str]] = {}
+    for component in components or sorted(
+        {p.split("/", 1)[0] for p in sizes if "/" in p and p.endswith(_WEIGHT_EXTS)}
+    ):
+        safe, other = _weights_among(listing(component))
+        if not safe and not other:
+            continue  # a scheduler, a tokenizer: no weights
+        if other and not safe:
+            safetensors = False
+        variants.update(v for v in (_variant_of(n) for n in safe) if v)
+        found[component] = safe
+    if variant is None and request.get("preferVariant") in variants:
+        # The variant a table names where the repository has it (fp16): the
+        # weights, the memory and the fetch said are that variant's.
+        variant = str(request["preferVariant"])
+    for component, safe in found.items():
+        chosen = _chosen_weights(safe, variant)
+        known = [sizes.get(f"{component}/{n}") for n in chosen]
+        weights[component] = {
+            "files": chosen,
+            "bytes": sum(int(b) for b in known if isinstance(b, int))
+            if all(isinstance(b, int) for b in known)
+            else None,
+        }
+    reply["safetensors"] = safetensors
+    reply["variants"] = sorted(variants)
+    reply["variant"] = variant
+    every = [w["bytes"] for w in weights.values()]
+    reply["weights"] = {
+        "components": weights,
+        "bytes": sum(every) if every and all(b is not None for b in every) else None,
+        "variantFound": variant is None or variant in variants,
+    }
+    # This machine: the host's device and its memory.
+    machine: dict[str, Any] = {"device": None, "memoryBytes": None, "memoryOf": None}
+    try:
+        device = engine._device(job.host)
+        total, of = _memory_of(torch, device)
+        machine.update(
+            device=device,
+            memoryBytes=total,
+            memoryOf=of,
+            ramBytes=_machine_memory(),
+            loadDtype=_dtype_name("auto", device),
+        )
+    except HostError as exc:
+        machine["why"] = exc.message
+    except Exception as exc:  # noqa: BLE001 - the memory unknown, said
+        machine["why"] = f"{type(exc).__name__}: {exc}"
+    reply["machine"] = machine
+    # The memory the weights take once loaded, at the dtype a load takes
+    # there (the table's ``auto``), from each file's header on the hub.
+    reply["weights"].update(
+        _hub_loaded(
+            hub, model, commit, weights, machine.get("loadDtype"), token, reply.get("access")
+        )
+    )
+    # The card: the publisher's text, cut.
+    card = None
+    if "README.md" in sizes:
+        try:
+            data = _hub_file(hub, model, "README.md", commit or "main", CARD_BYTES, token)
+            card = {
+                "text": data[:CARD_BYTES].decode("utf-8", "ignore"),
+                "cut": len(data) > CARD_BYTES,
+                "bytes": sizes.get("README.md"),
+            }
+        except Exception as exc:  # noqa: BLE001 - a card not read: said
+            card = {"text": None, "cut": False, "why": _first_line(exc)}
+    reply["card"] = card
+    if checked["verdict"] != "refused" and commit:
+        # What a pull would fetch, by the dry look of `models needed
+        # --sizes`: said as its ``planned`` event.
+        _dry_look(
+            engine,
+            {
+                "model": model,
+                "revision": commit,
+                "variant": variant,
+                "sizes": True,
+                "tokenEnv": request.get("tokenEnv"),
+            },
+            job,
+        )
+    return reply
+
+
 # ── The model's worker ───────────────────────────────────────────────────
 #
 # Each model of the host runs in a process of its own, the worker, which this
@@ -5898,6 +6554,8 @@ def _worker_run(
             result = engine.estimate(asked, whost)  # type: ignore[arg-type]
         elif op == "pull":
             result = engine.pull(asked, Job(whost, request))
+        elif op in ("search", "inspect"):
+            result = engine.hub(op, asked, Job(whost, request))
         elif op == "lorasMissing":
             result = {"missing": engine.loras_missing(asked, whost)}  # type: ignore[arg-type]
         elif op == "fetchLoras":
@@ -6624,6 +7282,25 @@ class WorkerEngine(Engine):
             host.end_worker(worker, "")
         return {k: v for k, v in reply.items() if k not in ("id", "ok")}
 
+    def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
+        # A worker of its own, which loads nothing and ends with the question.
+        host = job.host
+        label = str(request.get("model") or op)
+        worker = _Worker(host, f"{op}:{label}", self.name, label)
+        try:
+            reply = worker.call(
+                op,
+                {"request": request},
+                on_event=host.relay(job.cancel.id),
+                on_ask=lambda ask: host.answer_ask(ask, job, worker, None),
+                cancel=job.cancel,
+                kill_after=host.kill_after_cancel(LOAD_CANCEL_KILL_S),
+                what=op,
+            )
+        finally:
+            host.end_worker(worker, "")
+        return {k: v for k, v in reply.items() if k not in ("id", "ok")}
+
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
         worker = host.model_worker(str(request.get("key") or ""))
         if worker is None:
@@ -7119,7 +7796,7 @@ class Host:
                 return
             self.cancel(target)
             self.reply(rid)
-        elif op in ("load", "generate", "release", "pull", "estimate"):
+        elif op in ("load", "generate", "release", "pull", "estimate", "search", "inspect"):
             worker = threading.Thread(
                 target=self.run,
                 args=(op, rid, message),
@@ -7140,6 +7817,8 @@ class Host:
                 result = self.pull(rid, message)
             elif op == "estimate":
                 result = self.estimate(message)
+            elif op in ("search", "inspect"):
+                result = self.hub(op, rid, message)
             else:
                 result = self.release(message)
             self.reply(rid, **result)
@@ -8209,6 +8888,19 @@ class Host:
             # packages are imported.
             self.send({"id": rid, "event": "checking"})
             return engine.pull(message, Job(self, request))
+        finally:
+            self._end(rid)
+
+    def hub(self, op: str, rid: Any, message: dict[str, Any]) -> dict[str, Any]:
+        """``search`` and ``inspect``: a question to the hub of models, in a
+        worker of its own (the hub's library and diffusers are an engine's),
+        which a cancel kills."""
+        engine = ENGINES.get(str(message.get("engine") or "diffusers"))
+        if engine is None:
+            raise HostError("bad-request", f"no engine {message.get('engine')!r}")
+        request = self._begin(rid, str(message.get("model") or op), op)
+        try:
+            return engine.hub(op, message, Job(self, request))
         finally:
             self._end(rid)
 

@@ -124,6 +124,11 @@ STDERR_LINE_BYTES = 1000
 STDOUT_LINE_BYTES = 1 << 20
 #: How long a cancel may take to be written: past it the host reads nothing.
 CANCEL_WRITE_S = 5.0
+#: The time ``wfpy models search`` and ``inspect`` wait for their answer,
+#: the start of the question's process (its libraries imported) and the
+#: hub's answers included; past it the question is cancelled, its process
+#: killed.
+HUB_ANSWER_S = 180.0
 _CHUNK = 65536
 #: What stands for the middle of a line too long to keep.
 _CUT = b" [cut] "
@@ -2116,6 +2121,50 @@ def pull(
         if pending.interrupted and not pending.done:
             stopping.append(True)
             raise ModelHostInterrupted(_stop_load(host, rid, "the pull"))
+        return host.result(rid)
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            _load_interrupted(host, rid, generations, stopping)
+        raise
+    finally:
+        _drop(host, rid, generations)
+
+
+def ask_hub(
+    host: ModelHost,
+    request: dict[str, Any],
+    *,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    generations: Generations | None = None,
+) -> dict[str, Any]:
+    """A question to the hub of models (``search``, ``inspect``), asked in a
+    process of the host's that fetches no weight, within ``HUB_ANSWER_S``:
+    past it, or at an interrupt, the question is cancelled and its process
+    killed (`pull`'s ways)."""
+    rid = host.register(on_event)
+    stopping: list[bool] = []
+    what = f"wfpy models {request.get('op')}"
+    try:
+        if generations is not None:
+            generations.add(host, rid)
+            if host.interrupted(rid):
+                raise ModelHostInterrupted(f"{what} was interrupted before it was sent")
+        host.send(rid, request, timeout=HUB_ANSWER_S, limit=f"{HUB_ANSWER_S:g} s")
+        pending = host.wait_until(rid, lambda p: p.done or p.interrupted, HUB_ANSWER_S)
+        if not pending.done and not pending.interrupted:
+            stopping.append(True)
+            spec = host.spec
+            ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+            raise ModelHostTimeout(
+                f"the hub's answer took longer than {HUB_ANSWER_S:g} s, wfpy's bound on {what}; "
+                "the question was stopped"
+                + ("" if ended is not None else ", and the host with it")
+                + ". Nothing was fetched"
+            )
+        if pending.interrupted and not pending.done:
+            stopping.append(True)
+            host.cancel(rid, timeout=CANCEL_WRITE_S, limit=f"{CANCEL_WRITE_S:g} s")
+            raise ModelHostInterrupted(f"{what} was interrupted")
         return host.result(rid)
     except BaseException as exc:
         if not isinstance(exc, Exception):

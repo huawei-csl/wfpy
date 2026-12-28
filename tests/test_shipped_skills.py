@@ -23,6 +23,7 @@ EXPECTED = {
     "wfpy-actor-authoring",
     "wfpy-graph-composition",
     "wfpy-agent-nodes",
+    "wfpy-generation-models",
 }
 
 
@@ -228,6 +229,23 @@ class TestTheCommand:
         monkeypatch.setenv("WF_SKILLS_ROOT", out.strip())
         found = runtime._resolve_skill_dir("wfpy-agent-nodes", plan)
         assert found == SKILLS_DIR / "wfpy-agent-nodes"
+
+    @pytest.mark.parametrize("name", sorted(EXPECTED))
+    def test_path_of_one_skill_is_its_file_whole(self, name, monkeypatch, capsys):
+        """A chat told only "read the skill at `wfpy skills path <name>`" reads
+        one file: nothing it names beside itself is missing."""
+        code, out, _ = self.run(monkeypatch, capsys, "path", name)
+        assert code == 0
+        path = Path(out.strip())
+        assert path == SKILLS_DIR / name / "SKILL.md" and path.is_file()
+        assert sorted(p.name for p in path.parent.iterdir()) == ["SKILL.md"]
+
+    def test_path_of_a_skill_wfpy_does_not_ship_is_one_error(self, monkeypatch, capsys):
+        code, out, err = self.run(monkeypatch, capsys, "path", "wfpy-no-such-skill")
+        assert (code, out) == (1, "")
+        assert err.startswith("Error: wfpy ships no skill 'wfpy-no-such-skill': ")
+        code, _, err = self.run(monkeypatch, capsys, "list", "wfpy-agent-nodes")
+        assert code == 2 and "goes with 'path', not with 'list'" in err
 
     def test_install_for_the_user(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
