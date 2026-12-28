@@ -365,6 +365,7 @@ class DPMSolverMultistepScheduler(SchedulerMixin, ConfigMixin):
         "use_karras_sigmas": False,
         "use_flow_sigmas": False,
         "flow_shift": 1.0,
+        "use_dynamic_shifting": False,
     }
 
 
@@ -376,6 +377,7 @@ class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
         "use_karras_sigmas": False,
         "use_flow_sigmas": False,
         "flow_shift": 1.0,
+        "use_dynamic_shifting": False,
     }
 
 
@@ -388,7 +390,7 @@ class FlowMatchEulerDiscreteScheduler(SchedulerMixin, ConfigMixin):
     """FLUX's and Stable Diffusion 3's: it lists no other scheduler."""
 
     _compatibles: list[str] = []
-    _defaults = {"num_train_timesteps": 1000, "shift": 1.0}
+    _defaults = {"num_train_timesteps": 1000, "shift": 1.0, "use_dynamic_shifting": False}
 
 
 class EDMEulerScheduler(SchedulerMixin, ConfigMixin):
@@ -1216,6 +1218,7 @@ class _VideoPipeline(DiffusionPipeline):
             callback=call.get("callback_on_step_end") is not None,
             tiling=getattr(self.vae, "use_tiling", False),
             binned=[width, height] if resized else None,
+            scheduler=dict(self.scheduler.config) if self.scheduler is not None else None,
             dtypes=self._module_dtypes,
             dtype=repr(self.dtype),
             vae_dtype=repr(self.vae.dtype),

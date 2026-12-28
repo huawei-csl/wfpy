@@ -1106,6 +1106,83 @@ def test_a_flow_matching_model_takes_no_sampler_and_is_kept(
     assert (tmp_path / "a.png").is_file()
 
 
+@pytest.mark.parametrize(
+    ("scheduler", "config", "key"),
+    [
+        ("FlowMatchEulerDiscreteScheduler", {"shift": 3.0}, "shift"),
+        ("DPMSolverMultistepScheduler", _SANA_SCHEDULER, "flow_shift"),
+    ],
+)
+def test_a_shift_is_this_calls_under_the_key_its_scheduler_reads(
+    tmp_path: Path, stub_python: str, scheduler: str, config: dict[str, Any], key: str
+) -> None:
+    """``shift``: the model's own scheduler made again with the shift under
+    the key its class reads, for that call only; the next call has the
+    config's own."""
+    folder = _pipeline(tmp_path / "models" / "m", extra={"scheduler": ["diffusers", scheduler]})
+    (folder / "scheduler" / "scheduler_config.json").write_text(json.dumps(config))
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        shifted = _generate(tmp_path, folder, 2)
+        shifted["options"]["shift"] = 6
+        host.request(shifted, timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    first, second = (c["scheduler"] for c in _events(tmp_path, "pipe.call"))
+    assert (first["_class_name"], first[key], second[key]) == (scheduler, 6.0, config[key])
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "config", "shift", "says"),
+    [
+        (
+            "EulerDiscreteScheduler",
+            {},
+            2.0,
+            "StableDiffusionXLPipeline takes no shift: it runs EulerDiscreteScheduler, which "
+            "reads no flow shift; a shift is read by FlowMatchEulerDiscreteScheduler, and by "
+            "UniPCMultistepScheduler and DPMSolverMultistepScheduler with use_flow_sigmas; "
+            "remove options['shift']",
+        ),
+        (
+            "UniPCMultistepScheduler",
+            {},
+            2.0,
+            "it runs UniPCMultistepScheduler without use_flow_sigmas, which then reads no "
+            "flow_shift",
+        ),
+        (
+            "FlowMatchEulerDiscreteScheduler",
+            {"use_dynamic_shifting": True},
+            2.0,
+            "its FlowMatchEulerDiscreteScheduler sets use_dynamic_shifting: it shifts by the "
+            "picture's size (mu), which the pipeline computes, and reads no shift",
+        ),
+        ("FlowMatchEulerDiscreteScheduler", {}, 0, "shift must be a number more than 0, not 0"),
+    ],
+    ids=["discrete", "no-flow-sigmas", "dynamic", "zero"],
+)
+def test_a_shift_its_scheduler_does_not_read_is_refused_and_the_model_kept(
+    tmp_path: Path,
+    stub_python: str,
+    scheduler: str,
+    config: dict[str, Any],
+    shift: float,
+    says: str,
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m", extra={"scheduler": ["diffusers", scheduler]})
+    (folder / "scheduler" / "scheduler_config.json").write_text(json.dumps(config))
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        refused = _generate(tmp_path, folder, 2)
+        refused["options"]["shift"] = shift
+        with pytest.raises(ModelHostError) as error:
+            host.request(refused, timeout=60)
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+    assert error.value.code == "bad-options"
+    assert says in str(error.value)
+    assert not _events(tmp_path, "pipe.call")
+
+
 def test_an_image_of_one_colour_is_not_delivered_and_the_model_is_kept(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -6486,6 +6563,7 @@ def _video_pipeline(
     vae: dict[str, Any] | None = None,
     pipeline: dict[str, Any] | None = None,
     transformer_2: dict[str, Any] | None = None,
+    scheduler: tuple[str, dict[str, Any]] | None = None,
 ) -> Path:
     """A video pipeline's folder as diffusers saves CogVideoX-2b's: a T5
     tokenizer of one SentencePiece file (``spiece``) and no tokenizer.json,
@@ -6513,7 +6591,7 @@ def _video_pipeline(
         "vae": ["diffusers", vae_class],
         "text_encoder": ["transformers", "T5EncoderModel"],
         "tokenizer": ["transformers", "T5Tokenizer"],
-        "scheduler": ["diffusers", "CogVideoXDDIMScheduler"],
+        "scheduler": ["diffusers", (scheduler or ("CogVideoXDDIMScheduler", {}))[0]],
         **(pipeline or {}),
     }
     root.mkdir(parents=True, exist_ok=True)
@@ -6538,7 +6616,9 @@ def _video_pipeline(
     if tokenizer == "json":
         (root / "tokenizer" / "tokenizer.json").write_text("{}")
     (root / "scheduler").mkdir(exist_ok=True)
-    (root / "scheduler" / "scheduler_config.json").write_text("{}")
+    (root / "scheduler" / "scheduler_config.json").write_text(
+        json.dumps((scheduler or ("", {}))[1])
+    )
     return root
 
 
@@ -6647,15 +6727,23 @@ def test_a_frame_count_the_model_does_not_make_is_said(
 
 
 def test_a_frame_count_rule_is_said_only_where_it_holds(tmp_path: Path, stub_python: str) -> None:
-    """Wan rounds a count with a warning of its own, and wfpy holds no rule
-    of its VAE: the count asked and the count written, and no rule."""
+    """Wan rounds a count with a warning of its own, by its VAE's temporal
+    factor (`ROUNDS_FRAMES`): the count asked, the count written and the
+    rule. LTX's count is made as asked here, and no rule is said."""
     folder = _video_pipeline(tmp_path / "models" / "w", cls="WanPipeline")
+    ltx = _video_pipeline(tmp_path / "models" / "l", cls="LTXPipeline")
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_video_load(folder), timeout=60)
         options = {"steps": 1, "frames": 10, "size": "64x64"}
         reply = host.request(_video_generate(tmp_path, folder, options), timeout=60)
+        host.request(_video_load(ltx), timeout=60)
+        plain = host.request(
+            _video_generate(tmp_path, ltx, {"steps": 1, "frames": 9, "size": "64x64"}),
+            timeout=60,
+        )
     assert reply["framesAsked"] == 10 and reply["outputs"][0]["frames"] == 9
-    assert "framesRule" not in reply
+    assert reply["framesRule"].startswith("WanPipeline gives back as asked a count that is 4")
+    assert "framesRule" not in plain and "framesAsked" not in plain
 
 
 @pytest.mark.parametrize(
@@ -6847,15 +6935,20 @@ def test_image_to_video_takes_the_reference_as_its_first_frame(
     assert mask.value.code == "bad-options" and "not mask, reference" in str(mask.value)
 
 
+#: Wan's scheduler, as its repositories configure it: UniPC on flow sigmas,
+#: its shift read as flow_shift (5.0 for the 5B, 3.0 for the 1.3B).
+WAN_SCHEDULER = {"prediction_type": "flow_prediction", "use_flow_sigmas": True}
 #: Wan 2.2 TI2V 5B's configs, as its repository writes them: the pipeline's
 #: expand_timesteps, a transformer of 48 channels, a VAE of z_dim 48.
 WAN_TI2V = {
+    "scheduler": ("UniPCMultistepScheduler", {**WAN_SCHEDULER, "flow_shift": 5.0}),
     "pipeline": {"expand_timesteps": True, "boundary_ratio": None},
     "transformer": {"in_channels": 48, "out_channels": 48, "image_dim": None},
     "vae": {"z_dim": 48, "scale_factor_temporal": 4, "scale_factor_spatial": 16},
 }
 #: Wan 2.1 T2V 1.3B's: no expand_timesteps, 16 channels, z_dim 16.
 WAN_T2V = {
+    "scheduler": ("UniPCMultistepScheduler", {**WAN_SCHEDULER, "flow_shift": 3.0}),
     "pipeline": {"boundary_ratio": None, "expand_timesteps": False},
     "transformer": {"in_channels": 16, "out_channels": 16, "image_dim": None},
     "vae": {"z_dim": 16},
@@ -7053,6 +7146,32 @@ def test_a_blank_video_names_the_dtypes_in_force_and_the_parts_that_can_differ(
         '"float32" (or "bfloat16", where the device runs it) in [models.m], or only a part of '
         'it (vae), as in dtype = { default = "float16", vae = "float32" }. The model stays loaded'
     ) in str(blank.value)
+
+
+def test_a_video_shift_is_its_calls_and_wans_frames_rule_is_said(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Wan's UniPC on flow sigmas reads the shift as flow_shift: the calls of
+    one generation have it, the next generation the config's own (3.0).
+    A frame count Wan rounds is said with its rule."""
+    wan = _video_pipeline(tmp_path / "models" / "wan", cls="WanPipeline", **WAN_T2V)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(wan), timeout=60)
+        options = {"steps": 1, "size": "64x48", "frames": 8, "shift": 8.0}
+        shifted = host.request(
+            _video_generate(tmp_path, wan, options, exts=(".gif", ".gif")), timeout=60
+        )
+        host.request(_video_generate(tmp_path, wan, {"steps": 1, "size": "64x48"}), timeout=60)
+    calls = [c["scheduler"] for c in _events(tmp_path, "pipe.call")]
+    assert [(c["_class_name"], c["flow_shift"]) for c in calls] == [
+        ("UniPCMultistepScheduler", 8.0), ("UniPCMultistepScheduler", 8.0),
+        ("UniPCMultistepScheduler", 3.0),
+    ]  # fmt: skip
+    assert shifted["framesAsked"] == 8 and shifted["outputs"][0]["framesMade"] == 9
+    assert shifted["framesRule"] == (
+        "WanPipeline gives back as asked a count that is 4 times a whole number plus one "
+        "(1, 5, 9, 13, ..., 81), and makes n // 4 * 4 + 1 of any other"
+    )
 
 
 def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -> None:

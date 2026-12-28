@@ -265,8 +265,9 @@ def test_inspect_says_a_model_that_runs_and_the_table_to_write(
     assert all(e["revision"] == COMMIT and e["token"] is False for e in headers)
     assert (found["options"]["taken"], found["options"]["notTaken"]) == (
         ["guidance", "negative_prompt", "seed", "size", "steps"],
-        ["strength"],
+        ["shift", "strength"],
     )
+    assert found["options"]["shift"]["verdict"] == "refused"  # its EulerDiscreteScheduler
     card = found["card"]
     assert card["by"] == "publisher" and card["is"] == _hub_models.CARD_IS
     assert card["text"] == CARD and card["cut"] is False
@@ -647,6 +648,42 @@ def test_inspect_counts_the_weights_at_a_dtype_asked_and_says_which_parts_take_o
         monkeypatch, capsys, "inspect", "org/vega", "--dtype", "half", "--workspace", workspace
     )
     assert status == 1 and "--dtype 'half': the dtype is none of float16, bfloat16, float32" in err
+    _nothing_in_the_cache(tmp_path)
+
+
+def test_inspect_says_the_shift_its_scheduler_reads_and_wans_frames_rule(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """From the scheduler's config on the hub, no weight: Wan's UniPC on
+    flow sigmas takes ``shift`` as flow_shift (5.0 its own), CogVideoX's
+    scheduler reads none; Wan's frame rule from its VAE's config."""
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **diffusers_tests.WAN_TI2V)
+    _video(tmp_path, "org/cog", 9)
+    workspace = _workspace(tmp_path, stub_python)
+    said = {}
+    for model in ("org/ti2v", "org/cog"):
+        status, said[model], err = _hub(
+            monkeypatch, capsys, "inspect", model, "--workspace", workspace, "--json"
+        )
+        assert status == 0, err
+    wan, cog = said["org/ti2v"]["options"], said["org/cog"]["options"]
+    assert "shift" in wan["taken"] and "shift" not in wan["own"]
+    assert wan["shift"] == {
+        "verdict": "takes", "class": "UniPCMultistepScheduler", "key": "flow_shift",
+        "default": 5.0,
+    }  # fmt: skip
+    assert wan["forms"]["shift"]["type"] == "number"
+    assert wan["forms"]["frames"]["rule"] == (
+        "WanPipeline gives back as asked a count that is 4 times a whole number plus one "
+        "(1, 5, 9, 13, ..., 81), and makes n // 4 * 4 + 1 of any other"
+    )
+    assert "shift" in cog["notTaken"] and cog["shift"]["verdict"] == "refused"
+    assert "rule" not in cog["forms"]["frames"]
+    status, lines, _ = _hub(monkeypatch, capsys, "inspect", "org/ti2v", "--workspace", workspace)
+    assert "  shift: its UniPCMultistepScheduler reads it as flow_shift, 5 in its config" in lines
     _nothing_in_the_cache(tmp_path)
 
 

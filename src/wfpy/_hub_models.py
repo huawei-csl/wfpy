@@ -351,12 +351,20 @@ def _said_sizes(value: Any) -> Any:
     return said
 
 
-def options_taken(parameters: list[str], kind: str) -> dict[str, Any]:
+def options_taken(
+    parameters: list[str],
+    kind: str,
+    shift: dict[str, Any] | None = None,
+    frames_rule: str | None = None,
+) -> dict[str, Any]:
     """The options of ``_generation_runtime.OPTIONS`` that give an argument
     of a pipeline's call (``OWNED_ARGUMENTS``), split into those this call
     takes and those it does not: an option the call does not take is
     refused by the engine. ``fps`` is a video file's rate, taken whatever
-    the call takes."""
+    the call takes. ``shift`` is the scheduler's (the host's ``shift``:
+    taken where its verdict is ``takes``, not taken where ``refused``, in
+    neither list where not read), said in ``shift``; ``frames_rule`` the
+    frame counts a video comes back as, said in ``forms.frames.rule``."""
     from wfpy._generation_runtime import LOCAL_TRANSPORT, OPTIONS, OWNED_ARGUMENTS
 
     gives: dict[str, list[str]] = {}
@@ -377,13 +385,23 @@ def options_taken(parameters: list[str], kind: str) -> dict[str, Any]:
         else:
             ok = any(argument in parameters for argument in arguments)
         (taken if ok else not_taken).append(option)
-    own = agent_options(kind, set(gives) | set(taken) | set(not_taken))
-    return {
+    verdict = (shift or {}).get("verdict")
+    if verdict == "takes":
+        taken.append("shift")
+    elif verdict == "refused":
+        not_taken.append("shift")
+    own = agent_options(kind, set(gives) | set(taken) | set(not_taken) | {"shift"})
+    answer: dict[str, Any] = {
         "taken": sorted(taken),
         "notTaken": sorted(not_taken),
         "own": own,
         "forms": option_forms(sorted(taken) + own),
     }
+    if shift is not None:
+        answer["shift"] = shift
+    if frames_rule and "frames" in answer["forms"]:
+        answer["forms"]["frames"]["rule"] = frames_rule
+    return answer
 
 
 def _memory(reply: dict[str, Any], spec: Any) -> dict[str, Any]:
@@ -586,14 +604,22 @@ def inspect(
     name = table_name(model, set(tables))
     result: dict[str, Any] = {
         "host": spec.name,
-        **{k: v for k, v in reply.items() if k not in ("forms", "checks", "card")},
+        **{
+            k: v
+            for k, v in reply.items()
+            if k not in ("forms", "checks", "card", "shift", "framesRule")
+        },
         "verdict": verdict,
         "code": code,
         "reason": reason,
         "form": form,
         "forms": forms,
         "memory": memory,
-        "options": options_taken(parameters, kind) if verdict == "runs" else None,
+        "options": (
+            options_taken(parameters, kind, reply.get("shift"), reply.get("framesRule"))
+            if verdict == "runs"
+            else None
+        ),
         "fetch": fetch,
         "card": None,
         "existing": existing,
@@ -702,6 +728,16 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
         for option, form in (options.get("forms") or {}).items():
             if form.get("written"):
                 lines.append(f"    {option}: {form['written']}")
+            if form.get("rule"):
+                lines.append(f"      {form['rule']}")
+        shift = options.get("shift") or {}
+        if shift.get("verdict") == "takes":
+            lines.append(
+                f"  shift: its {shift['class']} reads it as {shift['key']}, "
+                f"{shift['default']:g} in its config"
+            )
+        elif shift.get("reason"):
+            lines.append(f"  shift: {shift['verdict']}, {shift['reason']}")
     if found.get("existing"):
         lines.append(f"  already a table of this workspace: {', '.join(found['existing'])}")
     top = found.get("topWeights")

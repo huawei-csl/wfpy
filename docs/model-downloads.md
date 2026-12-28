@@ -609,7 +609,16 @@ whole, escaped by JSON.
   which the table says). `forms`: for each option of `taken` and `own`, its
   entry of the schema the sidecar's `agentTransports` feature gives an
   editor (`type`, `kinds`, bounds and notes), `example`, a value its bounds
-  take, and `written`, how a value of it is written in `options=`.
+  take, and `written`, how a value of it is written in `options=`; for
+  `frames`, `rule`, the counts a video comes back as asked, where the
+  pipeline's code rounds the others and its VAE's config says by how much
+  (Wan's: `4k + 1`). `shift`: whether its scheduler reads `options["shift"]`,
+  from `scheduler/scheduler_config.json` on the hub: `verdict` `takes` with
+  `class`, `key` (`shift` or `flow_shift`) and `default`, the config's own
+  value (1.0, the library's, where it gives none), and `shift` in `taken`;
+  `refused` with `reason` (a scheduler that reads none, or that shifts by
+  the picture's size), `shift` in `notTaken`; `unknown` with `reason`
+  where the file was not read, in neither.
 - `fetch`: what `wfpy models pull` of the table would fetch, by the hub's
   dry run (`files`, `bytes`; `bytes` null where a size is unknown); all
   null where the dry run could not be made (a gated model without access).

@@ -675,6 +675,18 @@ def drift() -> int:
             "diffusers.pipelines.pipeline_utils",
         )
     )
+    # The flow shift each scheduler reads (_model_host.SHIFTS), and the frame
+    # count Wan's calls round (_model_host.ROUNDS_FRAMES).
+    copied += [(text, module) for _, _, (module, text) in host.SHIFTS.values()]
+    copied += [
+        (
+            "num_frames = num_frames // self.vae_scale_factor_temporal * "
+            "self.vae_scale_factor_temporal + 1",
+            f"diffusers.pipelines.wan.{module}",
+        )
+        for module in ("pipeline_wan", "pipeline_wan_i2v")
+    ]
+    differences += _shift_defaults_hold(host)
     for text, module_name in [*sources.items(), *copied]:
         checked += 1
         if text not in inspect.getsource(importlib.import_module(module_name)):
@@ -737,6 +749,23 @@ def drift() -> int:
     if not differences:
         print("  no difference")
     return len(differences)
+
+
+def _shift_defaults_hold(host: Any) -> list[str]:
+    """Each scheduler of `_model_host.SHIFTS` takes its key, defaulting to
+    1.0 (what inspect says where a config gives none), and its
+    ``use_flow_sigmas`` and ``use_dynamic_shifting``, as the engine reads."""
+    import diffusers
+
+    said = []
+    for cls, (key, sigmas, _) in host.SHIFTS.items():
+        params = inspect.signature(getattr(diffusers, cls).__init__).parameters
+        if key not in params or params[key].default != 1.0:
+            said.append(f"{cls} no longer takes {key} defaulting to 1.0")
+        for flag in ("use_dynamic_shifting", *(("use_flow_sigmas",) if sigmas else ())):
+            if flag not in params or params[flag].default is not False:
+                said.append(f"{cls} no longer takes {flag} defaulting to False")
+    return said
 
 
 def _wan_defaults_hold(host: Any) -> list[str]:

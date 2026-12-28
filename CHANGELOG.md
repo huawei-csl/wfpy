@@ -13,6 +13,16 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- `options["shift"]` on a `local` agent: the shift of a flow-matching
+  model's noise schedule for its calls (a card's "flow shift", Wan's 5.0 at
+  720p), set under the key its scheduler's class reads (`shift` for
+  `FlowMatchEulerDiscreteScheduler`, `flow_shift` for UniPC and DPM-Solver
+  on flow sigmas) and put back after the call; refused by any other
+  scheduler and under `use_dynamic_shifting`. `wfpy models inspect` says
+  whether a model takes it, under which key and at what value
+  (`options.shift`, from its scheduler's config on the hub), and Wan's
+  frame rule (`4k + 1`) in `options.forms.frames.rule`; a run that asks
+  Wan for another count says the rule beside the count made.
 - A dtype for a part: a `[models.*]` table's `dtype` may be a table by
   part, `dtype = { default = "bfloat16", vae = "float32" }`, as the Wan
   cards load their VAE (and the image-to-video one its image encoder).

@@ -890,11 +890,13 @@ _FROM_PIPE = {
 }
 #: The options the engine maps onto an image pipeline's call (``extra``: its
 #: arguments as written), and the sampler.
-_IMAGE_OPTIONS = ("size", "steps", "guidance", "strength", "sampler", "extra")
+_IMAGE_OPTIONS = ("size", "steps", "guidance", "strength", "sampler", "shift", "extra")
 #: The options the engine maps onto a video pipeline's call, the frame rate
 #: of the file, and the VAE's tiling of the call (on unless the agent turns
 #: it off). A video model takes no sampler of wfpy's table (``_NO_SAMPLER``).
-_VIDEO_OPTIONS = ("size", "steps", "guidance", "frames", "fps", "strength", "vae_tiling", "extra")
+_VIDEO_OPTIONS = (
+    "size", "steps", "guidance", "frames", "fps", "strength", "vae_tiling", "shift", "extra"
+)  # fmt: skip
 #: Why a video agent takes no ``sampler``: refused by the decorator as by the
 #: host, in these words.
 _NO_SAMPLER = (
@@ -1620,7 +1622,10 @@ class DiffusersEngine(Engine):
         call = _call_arguments(pipe, request, options, images, outputs, model.device, torch)
         _check_size(pipe, options)
         _check_strength(pipe, call, options)
-        sampler = _sampler(self._diffusers, pipe, options)
+        # A sampler of wfpy's table, or the model's own scheduler with the
+        # shift asked: the one a flow-matching model refuses, the other is
+        # refused by any other, so that at most one is made.
+        sampler = _sampler(self._diffusers, pipe, options) or _shifted(pipe, options)
         # The LoRAs: each loaded into the model at its first call, kept,
         # turned on for this call at its weight, and off again after it.
         loras = list(request.get("loras") or [])
@@ -1824,10 +1829,15 @@ class DiffusersEngine(Engine):
         count = len(outputs)
         written: list[dict[str, Any]] = []
         steps: Any = None
-        # The VAE's tiling is this call's: the load's state is back after it.
+        # The VAE's tiling and the shift's scheduler are this call's: the
+        # load's state is back after it.
         held = bool(getattr(vae, "use_tiling", False)) if tiles else False
+        shifted = _shifted(pipe, options)
+        own = pipe.scheduler if shifted is not None else None
         try:
             _set_tiling(vae, tiles, tiled, name)
+            if shifted is not None:
+                pipe.scheduler = shifted
             for index, (output, (call, fps, origin)) in enumerate(zip(outputs, calls)):
                 if cancel.cancelled.is_set():
                     # Between two ports, as at the end of a step.
@@ -1908,6 +1918,8 @@ class DiffusersEngine(Engine):
             raise
         finally:
             _set_tiling(vae, tiles, held, name)
+            if shifted is not None:
+                pipe.scheduler = own
         reply: dict[str, Any] = {
             "outputs": written,
             "steps": steps,
@@ -3945,6 +3957,9 @@ def _frames_rule(pipe: Any) -> str | None:
     tiled or not (measured on the VAE of diffusers 0.43.0). So 1, 8, 9, 16,
     17, ... come back as asked, and 5 gives 8, 10 gives 9, 13 gives 16."""
     vae = getattr(pipe, "vae", None)
+    wan = _wan_frames_rule(type(pipe).__name__, getattr(vae, "config", None) or {})
+    if wan is not None:
+        return wan
     if (
         type(vae).__name__ == "AutoencoderKLCogVideoX"
         and getattr(vae, "num_latent_frames_batch_size", None) == 2
@@ -3955,6 +3970,32 @@ def _frames_rule(pipe: Any) -> str | None:
             "more (1, 8, 9, 16, 17, ..., 48, 49), and changes any other"
         )
     return None
+
+
+#: The pipelines whose call rounds a frame count that is not ``t * k + 1``
+#: to ``n // t * t + 1``, ``t`` their VAE's ``scale_factor_temporal``
+#: (``pipeline_wan.py`` and ``pipeline_wan_i2v.py`` of diffusers 0.43.0,
+#: whose line the drift check holds); the VAE decodes ``k + 1`` latent
+#: frames to ``t * k + 1`` frames.
+ROUNDS_FRAMES = ("WanPipeline", "WanImageToVideoPipeline")
+
+
+def _wan_frames_rule(pipeline: str, vae: Any) -> str | None:
+    """`_frames_rule` of a pipeline of `ROUNDS_FRAMES`, from its VAE's
+    config alone (which ``inspect`` reads on the hub), or None."""
+    if pipeline not in ROUNDS_FRAMES:
+        return None
+    try:
+        t = _config_number(vae, "scale_factor_temporal", "VAE's")
+    except ConfigNotRead:
+        return None
+    if t < 1:
+        return None
+    counts = ", ".join(str(t * k + 1) for k in range(4))
+    return (
+        f"{pipeline} gives back as asked a count that is {t} times a whole number plus one "
+        f"({counts}, ..., {t * 20 + 1}), and makes n // {t} * {t} + 1 of any other"
+    )
 
 
 #: A video pipeline whose call takes no image, and the class of its family
@@ -4528,6 +4569,89 @@ def _sampler(diffusers: Any, pipe: Any, options: dict[str, Any]) -> Any:
             f"{', '.join(taken) or 'none'}",
         )
     return getattr(diffusers, entry[0]).from_config(own.config, **entry[1])
+
+
+#: The schedulers whose configuration a flow ``shift`` is read from, by
+#: class: the key it is read as, whether the scheduler reads it only with
+#: ``use_flow_sigmas`` true, and the library's line that reads it, which the
+#: drift check holds. A scheduler with ``use_dynamic_shifting`` shifts by the
+#: picture's size (``mu``, which the pipeline computes) and reads none.
+SHIFTS: dict[str, tuple[str, bool, tuple[str, str]]] = {
+    "FlowMatchEulerDiscreteScheduler": (
+        "shift",
+        False,
+        (
+            "diffusers.schedulers.scheduling_flow_match_euler_discrete",
+            "sigmas = self.shift * sigmas / (1 + (self.shift - 1) * sigmas)",
+        ),
+    ),
+    "UniPCMultistepScheduler": (
+        "flow_shift",
+        True,
+        (
+            "diffusers.schedulers.scheduling_unipc_multistep",
+            "sigmas = self.config.flow_shift * sigmas / (1 + (self.config.flow_shift - 1) * "
+            "sigmas)",
+        ),
+    ),
+    "DPMSolverMultistepScheduler": (
+        "flow_shift",
+        True,
+        (
+            "diffusers.schedulers.scheduling_dpmsolver_multistep",
+            "sigmas = np.flip(self.config.flow_shift * sigmas / (1 + (self.config.flow_shift - 1) "
+            "* sigmas))[:-1].copy()",
+        ),
+    ),
+}
+
+
+def _shift_refused(cls: str, config: Any) -> str | None:
+    """Why a scheduler of the class ``cls`` and the configuration ``config``
+    reads no ``shift`` (`SHIFTS`), or None where it reads one."""
+    entry = SHIFTS.get(cls)
+    if entry is None:
+        return (
+            f"it runs {cls}, which reads no flow shift; a shift is read by "
+            "FlowMatchEulerDiscreteScheduler, and by UniPCMultistepScheduler and "
+            "DPMSolverMultistepScheduler with use_flow_sigmas"
+        )
+    try:
+        sigmas, dynamic = config.get("use_flow_sigmas"), config.get("use_dynamic_shifting")
+    except AttributeError:
+        return f"its {cls} has no configuration wfpy reads"
+    if entry[1] and sigmas is not True:
+        return f"it runs {cls} without use_flow_sigmas, which then reads no flow_shift"
+    if dynamic is True:
+        return (
+            f"its {cls} sets use_dynamic_shifting: it shifts by the picture's size (mu), which "
+            "the pipeline computes, and reads no shift"
+        )
+    return None
+
+
+def _shifted(pipe: Any, options: dict[str, Any]) -> Any:
+    """The scheduler of ``options["shift"]`` for one call of ``pipe``, or
+    None without the option: the pipeline's own, made again from its
+    configuration with the shift under the key its class reads (`SHIFTS`).
+    Refused (``bad-options``), before any step, where the scheduler reads
+    none, and for a shift that is not more than 0."""
+    if options.get("shift") is None:
+        return None
+    value = options["shift"]
+    name = type(pipe).__name__
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        raise HostError("bad-options", f"shift must be a number more than 0, not {value!r}")
+    own: Any = getattr(pipe, "scheduler", None)
+    cls = type(own).__name__
+    why = (
+        _shift_refused(cls, getattr(own, "config", None) or {})
+        if own is not None
+        else "it has no scheduler"
+    )
+    if why is not None:
+        raise HostError("bad-options", f"{name} takes no shift: {why}; remove options['shift']")
+    return type(own).from_config(own.config, **{SHIFTS[cls][0]: float(value)})
 
 
 #: A scheduler that lists this one as compatible is of the discrete-time
@@ -6518,6 +6642,42 @@ def _hub_configs(
     return index, [read[c] for c in names], read["vae"]
 
 
+def _hub_shift(
+    hub: Any, model: str, revision: str, token: Any, index: dict[str, Any], sizes: dict[str, Any]
+) -> dict[str, Any]:
+    """Whether the repository's scheduler reads ``options["shift"]``, from its
+    ``scheduler/scheduler_config.json`` on the hub: ``takes`` with the key
+    its class reads and the value its config gives (the library's default,
+    1.0, where it gives none), ``refused`` with why, or ``unknown`` with
+    why it was not read."""
+    entry = index.get("scheduler")
+    if not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[1], str):
+        return {"verdict": "unknown", "reason": "its model_index.json names no scheduler class"}
+    cls = entry[1]
+    if cls not in SHIFTS:
+        return {"verdict": "refused", "class": cls, "reason": _shift_refused(cls, {})}
+    path = "scheduler/scheduler_config.json"
+    size = sizes.get(path)
+    if not isinstance(size, int) or size > HUB_FILE_MOST:
+        return {
+            "verdict": "unknown",
+            "class": cls,
+            "reason": f"its {path} is not listed within the HUB_FILE_MOST = {HUB_FILE_MOST} "
+            "bytes inspect fetches",
+        }
+    try:
+        config = json.loads(_hub_file(hub, model, path, revision, HUB_FILE_MOST, token))
+    except Exception as exc:  # noqa: BLE001 - not read, said
+        return {"verdict": "unknown", "class": cls, "reason": f"its {path} was not read: {exc}"}
+    if not isinstance(config, dict):
+        return {"verdict": "unknown", "class": cls, "reason": f"its {path} is not a JSON object"}
+    why = _shift_refused(cls, config)
+    if why is not None:
+        return {"verdict": "refused", "class": cls, "reason": why}
+    key = SHIFTS[cls][0]
+    return {"verdict": "takes", "class": cls, "key": key, "default": config.get(key, 1.0)}
+
+
 def _hub_index(hub: Any, model: str, revision: str, token: Any, label: str) -> dict[str, Any]:
     """A repository's ``model_index.json``, read as a load reads it
     (`_model_index`, its words), through a cache of its own, removed
@@ -6906,15 +7066,30 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
         configs: Callable[[], tuple[Any, list[Any], Any] | str] | None = None
         if index is not None and checked["verdict"] == "runs":
             read_index = index
-            configs = lambda: _hub_configs(  # noqa: E731
-                hub, model, commit or "main", token, read_index, sizes
-            )
+            once: list[tuple[Any, list[Any], Any] | str] = []
+
+            def configs() -> tuple[Any, list[Any], Any] | str:
+                # Read once, for the image-to-video form and the frames.
+                if not once:
+                    once.append(
+                        _hub_configs(hub, model, commit or "main", token, read_index, sizes)
+                    )
+                return once[0]
         for form, (_tag, of_kind) in HUB_TASKS.items():
             if of_kind == kind:
                 forms[form] = _form_verdict(diffusers, pipeline, form, label, configs)
     reply["kind"] = kind
     reply["forms"] = forms
     reply["checks"] = checked
+    if index is not None and checked["verdict"] == "runs" and kind is not None:
+        # The shift its scheduler reads (`SHIFTS`), from the scheduler's
+        # config on the hub, and the frame counts a video comes back as.
+        reply["shift"] = _hub_shift(hub, model, commit or "main", token, index, sizes)
+        if isinstance(pipeline, str) and pipeline in ROUNDS_FRAMES:
+            read = configs() if configs is not None else "not read"
+            rule = None if isinstance(read, str) else _wan_frames_rule(pipeline, read[2])
+            if rule is not None:
+                reply["framesRule"] = rule
     # Its weights: safetensors only, by component, and their variants.
     safetensors = True
     variants: set[str] = set()

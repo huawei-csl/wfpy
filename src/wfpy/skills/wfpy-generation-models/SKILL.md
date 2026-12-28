@@ -102,7 +102,13 @@ What to read:
   which no argument of the call gives (`roles`, `sampler`, `loras`, and for a video
   `vae_tiling`). `options.forms`: for each of `taken` and `own`, its type and bounds,
   and `written`, how its value is written in `options=`, with an example its bounds
-  take.
+  take; `options.forms.frames.rule`, where there is one, the frame counts the model
+  gives back as asked (Wan's `4k + 1`: write one of them). `options.shift`: whether
+  the scheduler reads a flow shift, under which key, and its own value.
+- **A card's flow shift is `options["shift"]`** (Wan's cards: 5.0 at 720p, 3.0 at
+  480p), written only where `options.shift.verdict` is `takes`, and only when the
+  card's value differs from `options.shift.default`. Elsewhere it is refused: leave it
+  out and say the card's setting is not one this model's scheduler reads.
 - `card.text`: the model's card, as its publisher wrote it (see Trust).
 - `table.lines`: the exact table to write. `existing`: tables of this project that
   already name the model.

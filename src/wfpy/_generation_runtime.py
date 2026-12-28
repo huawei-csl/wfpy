@@ -105,6 +105,9 @@ OPTIONS: dict[str, OptionRule] = {
     "revision": OptionRule("str", _LOCAL),
     "variant": OptionRule("str", _LOCAL),
     "sampler": OptionRule("sampler", _LOCAL, media=("image",)),
+    # A flow-matching scheduler's shift of its noise schedule, read under
+    # the key its class reads (``_model_host.SHIFTS``); more than 0.
+    "shift": OptionRule("number", _LOCAL, low=0),
     "loras": OptionRule("loras", _LOCAL, media=("image",)),
     "vae_tiling": OptionRule("bool", _LOCAL, media=("video",)),
     "quality": OptionRule("str", _HTTP),
