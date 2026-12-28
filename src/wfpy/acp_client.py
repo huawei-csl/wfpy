@@ -19,9 +19,40 @@ import pydantic
 from acp.client.connection import ClientSideConnection
 from acp.schema import AllowedOutcome, DeniedOutcome, TextContentBlock
 
+from wfpy._agent_text import AgentText
 from wfpy.connectors import DEFAULT_STUCK_RETRIES, DEFAULT_STUCK_TIMEOUT_MS
 
 logger = logging.getLogger(__name__)
+
+#: The door of a text that knows no secret: an agent's text in a line of
+#: the client's (a tool's title, an error the agent sent) is said through it
+#: all the same, its controls made visible and its length bound.
+_PLAIN = AgentText()
+
+
+class _SaidLog:
+    """The client's one way of saying a line: every line goes through
+    `AgentText`, since most carry an agent's text. A line with a text of an
+    agent that may hold a secret is said by the connection's `AgentText`
+    first (it knows the secrets), then here."""
+
+    def __init__(self, log: logging.Logger):
+        self._log = log
+
+    def debug(self, text: str) -> None:
+        self._log.debug(_PLAIN.said(text))
+
+    def info(self, text: str) -> None:
+        self._log.info(_PLAIN.said(text))
+
+    def warning(self, text: str) -> None:
+        self._log.warning(_PLAIN.said(text))
+
+    def error(self, text: str) -> None:
+        self._log.error(_PLAIN.said(text))
+
+
+_log = _SaidLog(logger)
 
 # Stuck detection configuration. The defaults live in `connectors`, which has no
 # optional dependency, so the CLI and the option resolution can name them without
@@ -157,10 +188,10 @@ class SimpleClient:
         attempt = retry.get("attempt", "?")
         text = f"The agent retries its model request (attempt {attempt}): {message}"
         if message in self._retry_errors:
-            logger.info(text)
+            _log.info(text)
         else:
             self._retry_errors.add(message)
-            logger.warning(text)
+            _log.warning(text)
 
     def _emit(self, event: dict[str, Any]) -> None:
         if self.on_event is None:
@@ -168,12 +199,12 @@ class SimpleClient:
         try:
             self.on_event(event)
         except Exception as exc:  # observation must never break the run
-            logger.debug(f"on_event sink failed: {exc}")
+            _log.debug(f"on_event sink failed: {exc}")
 
     def on_connect(self, conn):
         """Called when connection is established."""
         self.agent = conn
-        logger.info("Connected to agent")
+        _log.info("Connected to agent")
         
     async def session_update(self, session_id: str, update, **kwargs):
         """Called when agent sends a session update."""
@@ -187,19 +218,19 @@ class SimpleClient:
         if self.replaying:
             # History of a loaded session is none of this firing's: it is not
             # shown, not kept, and not left for the turn's monitor to count.
-            logger.debug(f"Replayed session update: {update_type}")
+            _log.debug(f"Replayed session update: {update_type}")
             return
-        logger.info(f"Session update type: {update_type}")
+        _log.info(f"Session update type: {update_type}")
         
         # Extract text from AgentMessageChunk
         if hasattr(update, 'sessionUpdate') and update.sessionUpdate == 'agent_message_chunk':
             if hasattr(update, 'content') and hasattr(update.content, 'type'):
                 content_type = update.content.type
-                logger.info(f"Message chunk content type: {content_type}")
+                _log.info(f"Message chunk content type: {content_type}")
                 if content_type == 'text' and hasattr(update.content, 'text'):
                     text = update.content.text
                     self.response_text += text
-                    logger.info(f"Accumulated text chunk ({len(text)} chars): {text[:200]}...")
+                    _log.info(f"Accumulated text chunk ({len(text)} chars): {text[:200]}...")
                     self._emit({"type": "agent.message.delta", "field": "text", "delta": text})
         elif hasattr(update, 'sessionUpdate') and update.sessionUpdate == 'agent_thought_chunk':
             # Reasoning / chain-of-thought stream (separate from the answer text).
@@ -213,10 +244,10 @@ class SimpleClient:
             # carry the tool's own name ("Write"), which is then the name
             # reported, for the call and for its updates alike.
             tool = self._tool_call(update)
-            logger.info(f"Tool call: {tool['name']}")
+            _log.info(f"Tool call: {tool['name']}")
             self._emit({"type": "agent.tool_call", **tool})
         elif hasattr(update, 'sessionUpdate') and update.sessionUpdate == 'tool_call_update':
-            logger.info("Tool call update")
+            _log.info("Tool call update")
             self._emit({"type": "agent.tool_call_update", **self._tool_call(update)})
         elif hasattr(update, 'sessionUpdate') and update.sessionUpdate == 'session_info_update':
             self._log_retry(update)
@@ -232,7 +263,7 @@ class SimpleClient:
         offered = [{"id": str(getattr(o, "option_id", None) or getattr(o, "optionId", "") or ""),
                     "kind": str(getattr(o, "kind", "") or ""),
                     "name": str(getattr(o, "name", "") or "")} for o in options or []]
-        logger.info(f"Permission requested: {title} options={[o['id'] for o in offered]}")
+        _log.info(f"Permission requested: {title} options={[o['id'] for o in offered]}")
         self._emit({"type": "agent.permission.requested", "title": title, "options": offered})
         await self.events.put({"session_id": session_id, "update": None,
                                "kwargs": {"permission": title}})
@@ -251,9 +282,9 @@ class SimpleClient:
         await self.events.put({"session_id": session_id, "update": None,
                                "kwargs": {"permission": title, "option": chosen}})
         if chosen is None:
-            logger.info(f"Permission cancelled: {title}")
+            _log.info(f"Permission cancelled: {title}")
             return RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
-        logger.info(f"Permission answered: {title} -> {chosen}")
+        _log.info(f"Permission answered: {title} -> {chosen}")
         return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", option_id=str(chosen)))
         
     def _refuse(self, method: str, warning: str) -> None:
@@ -275,7 +306,7 @@ class SimpleClient:
         an empty result, which is none of these either."""
         if method not in self._refused_methods:
             self._refused_methods.add(method)
-            logger.warning(warning)
+            _log.warning(warning)
         raise acp.RequestError.method_not_found(method)
 
     def _no_terminal(self, method: str) -> None:
@@ -324,9 +355,9 @@ class SimpleClient:
         knows to be routine is passed over quietly; another is still named,
         since it may be the agent saying something that matters."""
         if method in _ROUTINE_NOTIFICATIONS:
-            logger.debug(f"Extension notification ignored: {method}")
+            _log.debug(f"Extension notification ignored: {method}")
         else:
-            logger.warning(f"Extension notification not implemented: {method}")
+            _log.warning(f"Extension notification not implemented: {method}")
 
 
 _METHOD_NOT_FOUND = -32601
@@ -370,7 +401,7 @@ def _quota_detail(pool: dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
-def _say_quota(params: Any, said: dict[str, str]) -> None:
+def _say_quota(params: Any, said: dict[str, str], text: AgentText = _PLAIN) -> None:
     """Say a quota pool the agent reports as used up (`exhausted`) or
     otherwise not usable now: one warning line a pool and state, nothing for
     an `available` pool or one whose state the agent does not know. A pool
@@ -398,11 +429,11 @@ def _say_quota(params: Any, said: dict[str, str]) -> None:
         said[key] = state
         what = "used up" if state == "exhausted" else f"not available ({state})"
         detail = _quota_detail(pool)
-        logger.warning(f"The agent says its quota {_pool_name(pool)} is {what}"
-                       + (f": {detail}" if detail else ""))
+        _log.warning(text.said(f"The agent says its quota {_pool_name(pool)} is {what}"
+                               + (f": {detail}" if detail else "")))
 
 
-def _drop_unrouted_notifications(connection: Any) -> None:
+def _drop_unrouted_notifications(connection: Any, text: AgentText = _PLAIN) -> None:
     """Drop a notification the SDK has no route for, without its traceback.
 
     A notification has no reply, so a client that does not know one ignores
@@ -435,7 +466,7 @@ def _drop_unrouted_notifications(connection: Any) -> None:
     conn = getattr(connection, "_conn", None)
     handler = getattr(conn, "_handler", None)
     if handler is None:
-        logger.debug("The ACP SDK's connection has no handler to wrap; "
+        _log.debug("The ACP SDK's connection has no handler to wrap; "
                      "notifications it has no route for keep their traceback")
         return
     # The kinds of session update already named on this connection, and the
@@ -446,9 +477,9 @@ def _drop_unrouted_notifications(connection: Any) -> None:
     async def handle(method, params, is_notification):
         if is_notification and method == "quota/status_update":
             try:
-                _say_quota(params, pools_said)
+                _say_quota(params, pools_said, text)
             except Exception as exc:  # noqa: BLE001 - a report of the quota never fails a turn
-                logger.debug(f"A quota update not read: {exc}")
+                _log.debug(f"A quota update not read: {exc}")
             return None
         try:
             return await handler(method, params, is_notification)
@@ -458,7 +489,7 @@ def _drop_unrouted_notifications(connection: Any) -> None:
                 raise
             if kind not in unknown_kinds:
                 unknown_kinds.add(kind)
-                logger.warning(
+                _log.warning(
                     f"The agent sent a session update of a kind wfpy does not know: "
                     f"{kind} (ignored)"
                 )
@@ -471,9 +502,9 @@ def _drop_unrouted_notifications(connection: Any) -> None:
             if not unrouted:
                 raise
             if method in _ROUTINE_NOTIFICATIONS:
-                logger.debug(f"Notification ignored: {method}")
+                _log.debug(f"Notification ignored: {method}")
             else:
-                logger.warning(
+                _log.warning(
                     f"The agent sent a notification wfpy does not know: {method} (ignored)"
                 )
             return None
@@ -587,9 +618,10 @@ class ACPTurnError(RuntimeError):
         return str(self.error_name or "").startswith("provider.")
 
 
-def _turn_error(exc: Exception, model: Optional[str]) -> ACPTurnError:
+def _turn_error(exc: Exception, model: Optional[str],
+                text: AgentText = _PLAIN) -> ACPTurnError:
     """The error of a failed `session/prompt`, with the session's model and
-    the agent's name for the error."""
+    the agent's name for the error; the agent's words said by `text`."""
     data = getattr(exc, "data", None)
     name = data.get("errorName") if isinstance(data, dict) else None
     code = getattr(exc, "code", None)
@@ -598,7 +630,8 @@ def _turn_error(exc: Exception, model: Optional[str]) -> ACPTurnError:
         pools = _quota_refusal(data)
         reason = ("The agent refused the prompt: its quota is used up"
                   + (f": {pools}" if pools else "") + f" ({reason})")
-    return ACPTurnError(reason, model=model, error_name=str(name) if name else None,
+    return ACPTurnError(text.said(reason), model=model,
+                        error_name=str(name) if name else None,
                         code=code if isinstance(code, int) else None)
 
 #: Seconds of each step of an agent's end: its stdin closed, then SIGTERM,
@@ -618,8 +651,13 @@ class StderrTail:
     A pipe nobody reads fills: asyncio buffers twice the reader's limit
     (20 MB here), and past that the agent blocks on its next write to
     stderr, its turn silent until the stuck detector gives it up. Every byte
-    is read as it comes; the last `limit` are kept, from the start of a line
-    where one begins in them."""
+    is read as it comes; the last `limit` bytes are said (`text`), and
+    `MARGIN` more are kept before them, so that a secret the said part
+    begins inside is found whole and left out (`AgentText.tail`)."""
+
+    #: Bytes kept before the said part: a secret up to `MARGIN / WIDEST`
+    #: characters (512) that spans the cut is found whole.
+    MARGIN = 8192
 
     def __init__(self, limit: int = STDERR_TAIL_BYTES):
         self.limit = limit
@@ -629,8 +667,9 @@ class StderrTail:
     def feed(self, chunk: bytes) -> None:
         self.total += len(chunk)
         self._kept += chunk
-        if len(self._kept) > self.limit:
-            del self._kept[: len(self._kept) - self.limit]
+        room = self.limit + self.MARGIN
+        if len(self._kept) > room:
+            del self._kept[: len(self._kept) - room]
 
     async def read(self, stream: Any) -> None:
         """Read `stream` to its end."""
@@ -640,19 +679,17 @@ class StderrTail:
                 return
             self.feed(chunk)
 
-    def text(self) -> str:
-        """What is kept, as text; empty when the agent wrote nothing. A tail
-        cut from more says how many bytes came before it."""
-        kept = bytes(self._kept)
-        dropped = self.total - len(kept)
-        if dropped:
-            line_start = kept.find(b"\n")
-            if 0 <= line_start < len(kept) - 1:
-                dropped += line_start + 1
-                kept = kept[line_start + 1:]
-        text = kept.decode("utf-8", errors="replace").rstrip()
-        if dropped and text:
-            text = f"[{dropped} bytes before]\n{text}"
+    def text(self, said: Optional[AgentText] = None) -> str:
+        """The end of what the agent wrote, as `said` says it (masked, its
+        controls made visible, at most `limit` bytes, from a line start
+        where one begins); empty when it wrote nothing. A tail cut from more
+        says how many bytes came before it."""
+        raw = bytes(self._kept).decode("utf-8", errors="replace")
+        dropped_bytes = self.total - len(self._kept)
+        text, cut = (said or AgentText()).tail(raw, self.limit, cut_before=dropped_bytes)
+        before = dropped_bytes + len(raw[: cut - dropped_bytes].encode("utf-8"))
+        if before and text:
+            text = f"[{before} bytes before]\n{text}"
         return text
 
 
@@ -749,8 +786,11 @@ class ACPClient:
     def __init__(self, opencode_command: str = "opencode", env: dict[str, str] | None = None,
                  on_event: Optional[Callable[[dict[str, Any]], None]] = None,
                  agent_argv: Optional[list[str]] = None,
-                 on_permission: Optional[PermissionHandler] = None):
+                 on_permission: Optional[PermissionHandler] = None,
+                 said: Optional[AgentText] = None):
         self.opencode_command = opencode_command
+        # The door of the agent's text (`_agent_text`): its secrets known.
+        self.said = said or _PLAIN
         # The agent's command line: `agent_argv` verbatim (`claude-agent-acp`,
         # any agent speaking ACP over stdio), else opencode's `acp` subcommand.
         self.agent_argv = list(agent_argv) if agent_argv else [opencode_command, "acp"]
@@ -776,7 +816,7 @@ class ACPClient:
 
     async def start(self):
         """Start the opencode subprocess and initialize ACP connection."""
-        logger.info(f"Starting ACP agent subprocess: {' '.join(self.agent_argv)}")
+        _log.info(f"Starting ACP agent subprocess: {' '.join(self.agent_argv)}")
 
         # Create client implementation
         self.client = SimpleClient(on_event=self.on_event, on_permission=self.on_permission)
@@ -793,9 +833,9 @@ class ACPClient:
         
         # Enter the context manager
         self.connection, self.process = await self._context_manager.__aenter__()
-        _drop_unrouted_notifications(self.connection)
+        _drop_unrouted_notifications(self.connection, self.said)
 
-        logger.info("ACP subprocess started, initializing connection...")
+        _log.info("ACP subprocess started, initializing connection...")
         
         # Initialize the connection
         init = await self.connection.initialize(
@@ -806,25 +846,25 @@ class ACPClient:
         capabilities = getattr(init, "agent_capabilities", None) or getattr(init, "agentCapabilities", None)
         self.can_load_session = bool(getattr(capabilities, "load_session", False)
                                      or getattr(capabilities, "loadSession", False))
-        logger.info(f"ACP connection initialized successfully (load_session={self.can_load_session})")
+        _log.info(f"ACP connection initialized successfully (load_session={self.can_load_session})")
         
     async def stop(self):
         """Stop the opencode subprocess."""
         if self._context_manager:
-            logger.info("Closing ACP client connection")
+            _log.info("Closing ACP client connection")
             try:
                 await self._context_manager.__aexit__(None, None, None)
             except RuntimeError as e:
                 # Ignore "message queue already closed" errors - this is expected during shutdown
                 if "queue already closed" not in str(e).lower():
                     raise
-                logger.debug("Ignored queue closed error during shutdown")
+                _log.debug("Ignored queue closed error during shutdown")
             self._context_manager = None
             self.connection = None
             self.process = None
             self.client = None
             
-        logger.info("ACP client stopped")
+        _log.info("ACP client stopped")
         
     async def create_session(self, cwd: str = ".", title: Optional[str] = None,
                              mcp_servers: Optional[list[dict[str, Any]]] = None) -> str:
@@ -842,13 +882,13 @@ class ACPClient:
             raise RuntimeError("Client not started. Call start() first.")
             
         cwd = _session_cwd(cwd)
-        logger.info(f"Creating new session (cwd={cwd})")
+        _log.info(f"Creating new session (cwd={cwd})")
         
         response = await self.connection.new_session(cwd=cwd, mcp_servers=_mcp_servers(mcp_servers))
         self.last_session_response = response
         self.session_model = _current_model(response)
         session_id = response.session_id
-        logger.info(f"Session created: {session_id}"
+        _log.info(f"Session created: {session_id}"
                     + (f" (model {self.session_model})" if self.session_model else ""))
         
         return session_id
@@ -862,7 +902,7 @@ class ACPClient:
         if not self.connection:
             raise RuntimeError("Client not started. Call start() first.")
         cwd = _session_cwd(cwd)
-        logger.info(f"Loading session {session_id} (cwd={cwd})")
+        _log.info(f"Loading session {session_id} (cwd={cwd})")
         # The replayed history is not this firing's: neither its answer nor
         # what its observers are shown.
         self.client.replaying = True
@@ -873,7 +913,7 @@ class ACPClient:
             self.client.replaying = False
         self.client.response_text = ""
         self.session_model = _current_model(self.last_session_response)
-        logger.info(f"Session loaded: {session_id}"
+        _log.info(f"Session loaded: {session_id}"
                     + (f" (model {self.session_model})" if self.session_model else ""))
 
     async def configure_session(self, session_id: str, response: Any,
@@ -903,19 +943,19 @@ class ACPClient:
         if model:
             option = _session_option(options, "model")
             if option is None:
-                logger.warning(f"The agent offers no model option; model {model!r} not applied")
+                _log.warning(f"The agent offers no model option; model {model!r} not applied")
             else:
                 choices = _option_choices(option)
                 chosen = (_choose(choices, model)
                           or next((c for c in choices if str(getattr(c, "value", "")).lower()
                                    .startswith(model.strip().lower())), None))
                 if chosen is None:
-                    logger.warning(f"The agent's model option has no {model!r}; it offers "
+                    _log.warning(f"The agent's model option has no {model!r}; it offers "
                                    f"{[getattr(c, 'value', None) for c in choices]}")
                 else:
                     applied["model"], options = await self._set_option(session_id, option, chosen, options)
                     self.session_model = applied["model"]
-                    logger.info(f"Session model set to {applied['model']}")
+                    _log.info(f"Session model set to {applied['model']}")
         if mode:
             available = [str(getattr(m, "id", "")) for m in (getattr(modes, "available_modes", None) or [])]
             option = _session_option(options, "mode")
@@ -923,27 +963,27 @@ class ACPClient:
             legacy = next((m for m in available if m.lower() == mode.strip().lower()), None)
             if chosen is not None:
                 applied["mode"], options = await self._set_option(session_id, option, chosen, options)
-                logger.info(f"Session mode set to {applied['mode']}")
+                _log.info(f"Session mode set to {applied['mode']}")
             elif legacy is not None:
                 await self.connection.set_session_mode(session_id=session_id, mode_id=legacy)
                 applied["mode"] = legacy
-                logger.info(f"Session mode set to {legacy}")
+                _log.info(f"Session mode set to {legacy}")
             else:
                 offered = available or [getattr(c, "value", None) for c in _option_choices(option)]
-                logger.warning(f"The agent offers no mode {mode!r}; it offers {offered}")
+                _log.warning(f"The agent offers no mode {mode!r}; it offers {offered}")
         if effort:
             option = _session_option(options, "thought_level", by_id=False)
             if option is None:
-                logger.warning(f"The agent offers no reasoning level option; {effort!r} not applied")
+                _log.warning(f"The agent offers no reasoning level option; {effort!r} not applied")
             else:
                 choices = _option_choices(option)
                 chosen = _choose(choices, effort)
                 if chosen is None:
-                    logger.warning(f"The agent's reasoning level option has no {effort!r}; it offers "
+                    _log.warning(f"The agent's reasoning level option has no {effort!r}; it offers "
                                    f"{[getattr(c, 'value', None) for c in choices]}")
                 else:
                     applied["effort"], options = await self._set_option(session_id, option, chosen, options)
-                    logger.info(f"Session reasoning level set to {applied['effort']}")
+                    _log.info(f"Session reasoning level set to {applied['effort']}")
         return applied
 
     async def _set_option(self, session_id: str, option: Any, chosen: Any,
@@ -976,7 +1016,7 @@ class ACPClient:
         self.client.response_text = ""
         self.client.refused = []
             
-        logger.info(f"Sending prompt to session {session_id}: {prompt[:100]}...")
+        _log.info(f"Sending prompt to session {session_id}: {prompt[:100]}...")
         
         # One text content block, built from the schema's own model: the
         # `text_block` helper that used to build it was removed in SDK 1.0.
@@ -987,7 +1027,7 @@ class ACPClient:
             prompt=prompt_blocks,
         )
         
-        logger.info(f"Prompt completed with stop reason: {response.stopReason}")
+        _log.info(f"Prompt completed with stop reason: {response.stopReason}")
         
         # Return the stop reason, the accumulated text, and the permission
         # requests refused on the way
@@ -1007,11 +1047,11 @@ class ACPClient:
         if not self.connection:
             raise RuntimeError("Client not started. Call start() first.")
             
-        logger.info(f"Cancelling session {session_id}")
+        _log.info(f"Cancelling session {session_id}")
         
         await self.connection.cancel(session_id=session_id)
         
-        logger.info("Cancel notification sent")
+        _log.info("Cancel notification sent")
         
     async def stream_events(self, session_id: str) -> AsyncGenerator[dict[str, Any], None]:
         """
@@ -1029,7 +1069,7 @@ class ACPClient:
         if not self.client:
             raise RuntimeError("Client not started. Call start() first.")
             
-        logger.info(f"Starting event stream for session {session_id}")
+        _log.info(f"Starting event stream for session {session_id}")
         
         while True:
             try:
@@ -1043,7 +1083,7 @@ class ACPClient:
                 if event.get("session_id") == session_id:
                     update = event.get("update")
                     event_type = type(update).__name__
-                    logger.debug(f"Event received: {event_type}")
+                    _log.debug(f"Event received: {event_type}")
                     
                     yield event
                     
@@ -1054,7 +1094,7 @@ class ACPClient:
                 # Stream was cancelled
                 break
                 
-        logger.info(f"Event stream ended for session {session_id}")
+        _log.info(f"Event stream ended for session {session_id}")
 
 
 # How long a cancelled caller waits for its `session/cancel` to be written.
@@ -1098,7 +1138,7 @@ async def run_with_stuck_detection(
     Raises:
         TimeoutError: If silent for max_retries windows in a row
     """
-    logger.info(f"Starting prompt with stuck detection (timeout={stuck_timeout}s, max_retries={max_retries})")
+    _log.info(f"Starting prompt with stuck detection (timeout={stuck_timeout}s, max_retries={max_retries})")
     
     # Start the prompt task
     prompt_task = asyncio.create_task(
@@ -1123,7 +1163,7 @@ async def run_with_stuck_detection(
             # out in the same instant is not a stuck turn.
             await _stop_tasks(event_task)
             if not prompt_task.cancelled() and prompt_task.exception() is None:
-                logger.info("Prompt completed successfully")
+                _log.info("Prompt completed successfully")
             return prompt_task.result()
             
         # The monitor ended. Its exception is read here, or asyncio reports
@@ -1133,13 +1173,13 @@ async def run_with_stuck_detection(
         if monitor_error is not None and not isinstance(monitor_error, asyncio.TimeoutError):
             raise monitor_error
             
-        logger.error(f"Stuck after {max_retries} retries, cancelling")
+        _log.error(f"Stuck after {max_retries} retries, cancelling")
         await client.cancel(session_id)
         answer = _answer_of(prompt_task)
         if answer is not None:
             # The turn ended by itself while the cancel was on its way. Its
             # answer is the firing's: an agent that answered is not stuck.
-            logger.info("The turn ended with an answer while it was being cancelled")
+            _log.info("The turn ended with an answer while it was being cancelled")
             return answer
         await _stop_tasks(prompt_task)
         # Name the window as well as the count: an agent that is working
@@ -1160,7 +1200,7 @@ async def run_with_stuck_detection(
         # cancelled with it, on the agent's side too, and both tasks have
         # ended when the cancellation goes on up. They were left running,
         # for whoever closes the loop to cancel, and the agent was not told.
-        logger.info("The caller was cancelled, cancelling the turn")
+        _log.info("The caller was cancelled, cancelling the turn")
         telling: list["asyncio.Task[Any]"] = []
         try:
             if not prompt_task.done():
@@ -1177,7 +1217,7 @@ async def run_with_stuck_detection(
         raise
     except Exception as e:
         # The turn's own error (the agent failed the prompt) or the monitor's.
-        logger.error(f"The ACP turn failed: {e}")
+        _log.error(f"The ACP turn failed: {e}")
         # Shut both tasks down and read what each ended with, so that the
         # error above is the one the caller gets and asyncio has no exception
         # left to report as never retrieved.
@@ -1235,7 +1275,7 @@ async def _monitor_events(
         except asyncio.CancelledError:
             # Task was cancelled (prompt completed)
             getter.cancel()
-            logger.debug("Event monitor cancelled")
+            _log.debug("Event monitor cancelled")
             raise
 
         if ready:
@@ -1246,17 +1286,17 @@ async def _monitor_events(
             if event.get("session_id") == session_id:
                 update = event.get("update")
                 event_type = type(update).__name__
-                logger.debug(f"Monitor received event: {event_type}")
+                _log.debug(f"Monitor received event: {event_type}")
             continue
 
         getter.cancel()
         if getattr(client.client, "permission_pending", 0):
             # The agent is waiting for a permission answer, and so are we.
-            logger.info("Permission request pending, not stuck")
+            _log.info("Permission request pending, not stuck")
             continue
         # No event within timeout period - we're stuck!
         silent += 1
-        logger.warning(
+        _log.warning(
             f"No events for {stuck_timeout}s - stuck detected, retry {silent}/{max_windows}"
         )
         if silent >= max_windows:
@@ -1295,6 +1335,7 @@ async def invoke_opencode_acp(
     mcp_servers: list[dict[str, Any]] | None = None,
     effort: str | None = None,
     fresh_session_prompt: str | None = None,
+    secrets: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     High-level function to invoke opencode via ACP with stuck detection.
@@ -1320,6 +1361,8 @@ async def invoke_opencode_acp(
             `session_id` is given and cannot be resumed (the agent does not offer
             `session/load`, or the load fails): the new session knows nothing of
             the old one, so this prompt carries the conversation itself
+        secrets: The values to mask in the agent's text, by the name they are
+            said as (`_agent_text.secret_values`)
         
     Returns:
         Response from the agent
@@ -1328,10 +1371,12 @@ async def invoke_opencode_acp(
         TimeoutError: If silent for max_retries windows in a row
         RuntimeError: If ACP communication fails
     """
-    logger.info("Invoking opencode via ACP")
+    _log.info("Invoking opencode via ACP")
     
+    # The door of the agent's text for this call: the secrets it was given.
+    said = AgentText(secrets)
     client = ACPClient(opencode_command=opencode_command, env=env, on_event=on_event,
-                       agent_argv=agent_argv, on_permission=on_permission)
+                       agent_argv=agent_argv, on_permission=on_permission, said=said)
     # The reply, or the error the call ends with: each is given the tail of
     # the agent's stderr once the agent has ended (`stderr`, `agent_stderr`).
     response: dict[str, Any] | None = None
@@ -1351,12 +1396,12 @@ async def invoke_opencode_acp(
             try:
                 await client.load_session(session_id, cwd=cwd, mcp_servers=mcp_servers)
                 resumed = True
-                logger.info(f"Resumed session: {session_id}")
+                _log.info(f"Resumed session: {session_id}")
             except Exception as exc:  # noqa: BLE001 — a lost session is a fresh one, not a failed firing
-                logger.warning(f"Could not load session {session_id} ({exc}); creating a new one")
+                _log.warning(f"Could not load session {session_id} ({exc}); creating a new one")
                 session_id = await client.create_session(cwd=cwd, mcp_servers=mcp_servers)
         elif session_id:
-            logger.warning(f"The agent does not offer session/load; session {session_id} cannot be "
+            _log.warning(f"The agent does not offer session/load; session {session_id} cannot be "
                            "resumed in a new process, creating a new one")
             session_id = await client.create_session(cwd=cwd, mcp_servers=mcp_servers)
         else:
@@ -1377,9 +1422,9 @@ async def invoke_opencode_acp(
                 max_retries=max_retries,
             )
         except acp.RequestError as exc:
-            raise _turn_error(exc, getattr(client, "session_model", None)) from exc
+            raise _turn_error(exc, getattr(client, "session_model", None), said) from exc
         
-        logger.info("ACP invocation completed successfully")
+        _log.info("ACP invocation completed successfully")
         
         # Add session_id to response for session continuation
         response["session_id"] = session_id
@@ -1394,13 +1439,15 @@ async def invoke_opencode_acp(
         # Always stop the client
         await client.stop()
         tail = getattr(client, "stderr", None)
-        said = tail.text() if isinstance(tail, StderrTail) else ""
+        agent_stderr = tail.text(said) if isinstance(tail, StderrTail) else ""
         if response is not None:
-            response["stderr"] = said
+            response["stderr"] = agent_stderr
         if failure is not None:
-            # An attribute, so that the error keeps its type and its words;
-            # the caller says it where it says the error.
+            # Attributes, so that the error keeps its type and its words:
+            # the caller says `agent_said` where it says the error, never
+            # the error's own text, which is the agent's as it wrote it.
             try:
-                failure.agent_stderr = said  # type: ignore[attr-defined]
+                failure.agent_stderr = agent_stderr  # type: ignore[attr-defined]
+                failure.agent_said = said.said(failure)  # type: ignore[attr-defined]
             except AttributeError:
                 pass

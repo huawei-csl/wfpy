@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wfpy import _generation_runtime as gen
+from wfpy._agent_text import any_form
 from wfpy._stdio_runtime import say
 from wfpy.connectors import SettingRefused
 
@@ -1152,19 +1153,9 @@ def _shown(url: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))
 
 
-def _any_form(secret: str) -> re.Pattern[str]:
-    """A pattern of ``secret`` in any of the forms `_Said` names."""
-    parts = []
-    for char in secret:
-        forms = {re.escape(char), re.escape(json.dumps(char)[1:-1])}
-        forms.add("(?i:" + "".join(f"%{byte:02x}" for byte in char.encode("utf-8")) + ")")
-        forms.add(f"(?i:\\\\u{ord(char):04x})" if ord(char) < 0x10000 else re.escape(char))
-        if char == "/":
-            forms.add(re.escape("\\/"))
-        if char == " ":
-            forms.add(re.escape("+"))
-        parts.append("(?:" + "|".join(sorted(forms, key=len, reverse=True)) + ")")
-    return re.compile("".join(parts))
+#: A pattern of a secret in the forms `_Said` names: the one reading of a
+#: printed value, shared with the ACP client's door (`_agent_text`).
+_any_form = any_form
 
 
 class _Said:

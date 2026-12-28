@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import queue
-import re
 import shlex
 import subprocess
 import tempfile
@@ -1255,41 +1254,16 @@ def _acp_model_failed_message(
     )
 
 
-#: Names of environment variables whose values are taken for secrets, and
-#: masked in what an ACP agent wrote on stderr.
-_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE|SESSION", re.IGNORECASE)
+def _acp_failure_said(exc: BaseException) -> str:
+    """A failed ACP call's error as wfpy says it: through the call's
+    `AgentText` (`agent_said`), the error's text being the agent's own
+    words; through a door without secrets where the call gave none."""
+    said = getattr(exc, "agent_said", None)
+    if isinstance(said, str):
+        return said
+    from wfpy._agent_text import AgentText
 
-#: Values shorter than this are not masked: a secret is longer, and a short
-#: value (`1`, `true`, a port) would mask ordinary words of the text.
-_MASKED_AT_LEAST = 8
-
-
-def _acp_stderr_said(
-    text: Any, acp_env: dict[str, str], wf_env: Any, connector: Any
-) -> str:
-    """The tail of an ACP agent's stderr as wfpy says it, with the secrets
-    wfpy knows of masked: the value of each variable of the agent's
-    environment whose name says it is one (`_SECRET_NAME`), and each value
-    the workflow's `@config` env or the connector's table gave it, which
-    wfpy put there itself. Each is written as `<NAME>`. A secret the agent
-    read from its own configuration is not known to wfpy and is not masked;
-    the text goes only into the firing's error and its `--agent-debug`
-    record."""
-    said = str(text or "")
-    if not said:
-        return ""
-    given: dict[str, str] = {}
-    for source in (wf_env, getattr(connector, "env", None)):
-        if isinstance(source, dict):
-            given.update({str(k): str(v) for k, v in source.items()})
-    secrets = {name: value for name, value in acp_env.items() if _SECRET_NAME.search(name)}
-    secrets.update(given)
-    # The longest first: a value inside another is masked as the longer one.
-    for name, value in sorted(secrets.items(), key=lambda item: -len(str(item[1]))):
-        value = str(value)
-        if len(value) >= _MASKED_AT_LEAST and value in said:
-            said = said.replace(value, f"<{name}>")
-    return said
+    return AgentText().said(exc)
 
 
 def _with_agent_stderr(message: str, said: str) -> str:
@@ -1430,6 +1404,12 @@ def _invoke_agent_opencode_acp(
         logger.info(f"Setting model via OPENCODE_CONFIG_CONTENT: {chosen_model}")
     
     stuck_timeout_s, stuck_retries = _acp_stuck_policy(options, connector)
+    # What the agent's text is masked of (`_agent_text`): the values the
+    # workflow's and the connector's env give it, and the secrets of its
+    # environment by name.
+    from wfpy._agent_text import secret_values
+
+    secrets = secret_values(acp_env, wf_env, connector.env if connector is not None else None)
 
     debug_meta: dict[str, Any] = {
         "transport": "opencode-acp",
@@ -1489,11 +1469,12 @@ def _invoke_agent_opencode_acp(
                 mcp_servers=mcp_servers,
                 effort=session_effort,
                 fresh_session_prompt=full_fresh_session_prompt,
+                secrets=secrets,
             )
         )
         if ask_server is not None:
             debug_meta["acpQuestionsAsked"] = len(ask_server.calls)
-        agent_said = _acp_stderr_said(response.get("stderr"), acp_env, wf_env, connector)
+        agent_said = str(response.get("stderr") or "")
         if agent_said:
             debug_meta["stderr"] = agent_said
 
@@ -1548,11 +1529,12 @@ def _invoke_agent_opencode_acp(
     except Exception as acp_exc:
         # What the agent wrote on stderr last, its secrets masked: in the
         # error's text and, for `--agent-debug`, in the debug's `stderr`.
-        agent_said = _acp_stderr_said(getattr(acp_exc, "agent_stderr", ""), acp_env, wf_env,
-                                      connector)
+        # Both said by the call's `AgentText` (`_agent_text`).
+        agent_said = str(getattr(acp_exc, "agent_stderr", "") or "")
+        failure_said = _acp_failure_said(acp_exc)
         if agent_said:
             debug_meta["stderr"] = agent_said
-        debug_meta["acpError"] = _with_agent_stderr(str(acp_exc), agent_said)
+        debug_meta["acpError"] = _with_agent_stderr(failure_said, agent_said)
         failed_model = getattr(acp_exc, "model", None)
         if failed_model:
             debug_meta["acpSessionModel"] = failed_model
@@ -1576,7 +1558,7 @@ def _invoke_agent_opencode_acp(
             # would meet the same quota on the same account: no fallback,
             # and the error says it is the quota.
             message = _with_agent_stderr(
-                f"ACP agent '{shlex.join(agent_argv)}' failed: {acp_exc}", agent_said)
+                f"ACP agent '{shlex.join(agent_argv)}' failed: {failure_said}", agent_said)
             debug_meta["acpError"] = message
             debug_meta["acpQuotaExceeded"] = True
             logger.warning(message)
@@ -1585,12 +1567,12 @@ def _invoke_agent_opencode_acp(
             return "", firing_messages, RuntimeError(message), debug_meta
         if not _acp_agent_is_opencode(agent_argv, opencode_command, connector):
             # Not OpenCode: its CLI would answer as a different agent.
-            logger.warning(f"ACP invocation failed: {acp_exc}")
+            logger.warning(f"ACP invocation failed: {failure_said}")
             end_turn("error")
             err = RuntimeError(_with_agent_stderr(
-                f"ACP agent '{shlex.join(agent_argv)}' failed: {acp_exc}", agent_said))
+                f"ACP agent '{shlex.join(agent_argv)}' failed: {failure_said}", agent_said))
             return "", [{"role": "user", "content": payload_text}], err, debug_meta
-        logger.warning(f"ACP invocation failed: {acp_exc}. Falling back to CLI mode.")
+        logger.warning(f"ACP invocation failed: {failure_said}. Falling back to CLI mode.")
         debug_meta["acpFallbackToCli"] = True
 
         # Fall back to CLI mode, on the model the ACP session would have used.
@@ -1610,7 +1592,8 @@ def _invoke_agent_opencode_acp(
         end_turn("error" if cli_error is not None else "end_turn")
         if cli_error is not None:
             wrapped = RuntimeError(_with_agent_stderr(
-                f"ACP failed ({acp_exc}), and the OpenCode CLI it fell back to: {cli_error}",
+                f"ACP failed ({failure_said}), and the OpenCode CLI it fell back to: "
+                f"{cli_error}",
                 agent_said,
             ))
             wrapped.__cause__ = cli_error

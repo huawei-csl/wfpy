@@ -34,7 +34,8 @@ import pytest
 pytest.importorskip("acp")
 
 from wfpy import _agent_cli_runtime as rt
-from wfpy import acp_client
+from wfpy import _agent_text, acp_client
+from wfpy._agent_text import AgentText, secret_name, secret_values
 from wfpy.acp_client import SimpleClient, _drop_unrouted_notifications
 
 FAKE_AGENT = Path(__file__).resolve().parent / "fake_acp_agent.py"
@@ -500,9 +501,11 @@ class TestAQuotaThatRanOut:
                      "content": {"type": "text", "text": "an answer"}}),
             _LAST,
         ]
-        with caplog.at_level("INFO"):
+        with caplog.at_level("DEBUG"):
             client, _ = _through_the_connection(messages)
         assert client.response_text == "an answer"
+        # Read whole: no update was given up on.
+        assert not [r for r in caplog.records if "quota update not read" in r.getMessage()]
         assert _warnings(caplog) == [
             _SPENT_SAID,
             "The agent says its quota Plan usage is not available (unavailable): "
@@ -564,3 +567,182 @@ class TestAQuotaThatRanOut:
         assert said[0] == ("The agent says its quota Plan usage is used up: "
                            "5-hour limit exceeded, resets at 2026-12-28T03:00:00Z")
         assert said.count(said[0]) == 1
+
+
+# The review of the four faults: the mask of the stderr tail (F1), one door
+# for an agent's text (F2), the wait for the reader's end (F3).
+
+_KEY = "sk-ant-" + "Q" * 20 + "Z" * 20
+
+
+class TestWhichValuesAreSecrets:
+    @pytest.mark.parametrize("name", ["GITHUB_PAT", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                                      "DB_PASSWORD", "MYSQL_PWD", "NPM_TOKEN", "APIKEY",
+                                      "AWS_SECRET_ACCESS_KEY", "GH_ACCESSTOKEN", "SSH_AUTH_SOCK",
+                                      "DOCKER_PASS", "GOOGLE_CREDENTIALS", "session_cookie"])
+    def test_a_name_that_says_it_holds_one(self, name):
+        assert secret_name(name)
+
+    @pytest.mark.parametrize("name", ["PATH", "HOME", "PASSAGE", "AUTHOR", "KEYBOARD_LAYOUT",
+                                      "TERM", "LANG", "PYTHONPATH", "XDG_SESSION_TYPE",
+                                      "DBUS_SESSION_BUS_ADDRESS"])
+    def test_a_name_that_does_not(self, name):
+        assert not secret_name(name)
+
+    def test_short_values_and_words_are_not_masked(self):
+        found = secret_values({"GITHUB_PAT": "ghp_" + "a1" * 18, "DB_PASSWORD": "wonderful",
+                               "API_KEY": "1234567", "PATH": "/usr/local/bin:/usr/bin"},
+                              {"MODE": "fast", "ENDPOINT": "http://127.0.0.1:9/v1"})
+        assert found == {"GITHUB_PAT": "ghp_" + "a1" * 18, "ENDPOINT": "http://127.0.0.1:9/v1"}
+
+
+class TestTheFormsOfASecret:
+    """Held: as written, percent-encoded, JSON-escaped, a shell's backslash
+    before a character, a line break (written or escaped) between two
+    characters. Not held: base64, hex, any other encoding of the whole."""
+
+    @pytest.mark.parametrize("written", [
+        _KEY,
+        _KEY[:20] + "\n" + _KEY[20:],
+        _KEY[:20] + "\r\n" + _KEY[20:],
+        _KEY[:20] + "\\n" + _KEY[20:],
+        "".join(f"%{ord(c):02X}" for c in _KEY),
+        "".join(f"\\u{ord(c):04x}" for c in _KEY),
+        "".join("\\" + c for c in _KEY),
+    ], ids=["written", "newline", "crlf", "json-newline", "percent", "json-u", "shell"])
+    def test_each_form_is_masked(self, written):
+        said = AgentText({"ANTHROPIC_API_KEY": _KEY}).said(f"error: {written} refused")
+        assert said == "error: <ANTHROPIC_API_KEY> refused"
+
+
+class TestTheTailsCut:
+    @staticmethod
+    def _tail(stream: bytes) -> str:
+        tail = acp_client.StderrTail()
+        tail.feed(stream)
+        return tail.text(AgentText({"ANTHROPIC_API_KEY": _KEY}))
+
+    @pytest.mark.parametrize("inside", range(0, len(_KEY) + 1, 3))
+    def test_a_secret_across_the_cut_of_a_long_line_is_never_said(self, inside):
+        """One line longer than the tail, the cut at every place of the key."""
+        limit = acp_client.STDERR_TAIL_BYTES
+        stream = b"a" * 5000 + _KEY.encode() + b"b" * (limit - len(_KEY) + inside) + b"\n"
+        said = self._tail(stream)
+        for width in range(6, len(_KEY)):
+            assert _KEY[-width:] not in said and _KEY[:width] not in said
+
+    def test_a_secret_cut_from_its_start_by_the_kept_bytes_is_never_said(self):
+        room = acp_client.STDERR_TAIL_BYTES + acp_client.StderrTail.MARGIN
+        stream = b"x" * 100 + _KEY.encode() + b"y" * (room - 25) + b"\nlast\n"
+        said = self._tail(stream)
+        assert "ZZZZZ" not in said and said.endswith("last")
+
+    def test_the_end_of_a_long_secret_at_the_start_of_the_kept_bytes_is_never_said(self):
+        """The kept text begins inside a secret wider than the margin, and the
+        masks after it leave the rest short: the first `longest` characters of
+        what was kept are never said, so the secret's end is not either."""
+        secret = "€" * 300 + "k9" * 150
+        said = AgentText({"LONG_TOKEN": secret})
+        raw = secret[200:] + secret * 5 + "\n"
+        text, _ = said.tail(raw, acp_client.STDERR_TAIL_BYTES, cut_before=1)
+        assert all(secret[i:i + 6] not in text for i in range(len(secret) - 6))
+
+    @needs_proc
+    def test_through_a_firing(self, tmp_path, monkeypatch, unraisable):
+        log = tmp_path / "agent.jsonl"
+        monkeypatch.setenv("ANTHROPIC_API_KEY", _KEY)
+        line = "a" * 5000 + _KEY + "b" * (acp_client.STDERR_TAIL_BYTES - 40)
+        _, _, error, meta = _fire(log, "--die", line)
+        marker = "The agent's stderr ended with:\n"
+        for said in (str(error).split(marker)[1], meta["stderr"]):
+            assert "ZZZZZ" not in said and said.endswith("fatal: the agent gives up")
+        _nothing_left(log, unraisable)
+
+    @needs_proc
+    def test_a_github_pat_is_masked(self, tmp_path, monkeypatch, unraisable):
+        log = tmp_path / "agent.jsonl"
+        pat = "ghp_" + "Ab1" * 12
+        monkeypatch.setenv("GITHUB_PAT", pat)
+        _, _, error, meta = _fire(log, "--die", "push refused for " + pat[:20] + "\n" + pat[20:])
+        assert meta["stderr"] == "push refused for <GITHUB_PAT>\nfatal: the agent gives up"
+        _nothing_left(log, unraisable)
+
+
+_OSC52 = "\x1b]52;c;aGVsbG8=\x07"
+
+
+class TestTheAgentsTextIsShownNeverRun:
+    def test_controls_are_made_visible_and_newlines_and_tabs_kept(self):
+        said = AgentText().said("a\tb\nc" + _OSC52 + "\x9b2J\r")
+        assert said == "a\tb\nc\\x1b]52;c;aGVsbG8=\\x07\\x9b2J\\x0d"
+
+    def test_a_text_is_bound_in_bytes(self):
+        assert len(AgentText().said("é" * 10000).encode()) <= 4096
+
+    @needs_proc
+    def test_in_the_stderr_tail(self, tmp_path, unraisable):
+        log = tmp_path / "agent.jsonl"
+        _, _, error, meta = _fire(log, "--die", "look" + _OSC52)
+        # The agent's command line, which the error names, carries the text
+        # here: what the agent said is held.
+        marker = "The agent's stderr ended with:\n"
+        for text in (str(error).split(marker)[1], meta["stderr"],
+                     meta["acpError"].split(marker)[1]):
+            assert "\x1b" not in text and "\x07" not in text
+        assert "look\\x1b]52;c;aGVsbG8=\\x07" in meta["stderr"]
+        _nothing_left(log, unraisable)
+
+    def test_in_the_quota_warning(self, caplog):
+        pool = {"poolId": "p", "label": "Plan" + _OSC52, "state": "exhausted",
+                "description": "d" * 100000, "url": "https://x.invalid/" + _OSC52, "meters": []}
+        with caplog.at_level("INFO"):
+            _through_the_connection([_quota(pool), _LAST])
+        (said,) = _warnings(caplog)
+        assert said.startswith("The agent says its quota Plan\\x1b]52;c;aGVsbG8=\\x07 is used up")
+        assert "\x1b" not in said and len(said.encode()) <= 4096
+
+    def test_in_the_quota_refusal(self):
+        import acp
+
+        exc = acp.RequestError(-32003, "Quota exceeded" + _OSC52,
+                               {"pools": [{"poolId": "p", "label": "Plan" + _OSC52}]})
+        error = acp_client._turn_error(exc, None, AgentText())
+        assert "\x1b" not in str(error) and "\\x1b]52" in str(error)
+        assert error.quota_exceeded
+
+    def test_every_line_of_the_client_goes_through_the_door(self):
+        """The client logs through `_SaidLog` only, prints nothing; the ACP
+        firing says an error only by `_acp_failure_said` and the tail only as
+        the call's door said it."""
+        import ast
+
+        tree = ast.parse(Path(acp_client.__file__).read_text(encoding="utf-8"))
+        (door,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_SaidLog"]
+        inside = {id(n) for n in ast.walk(door)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and id(node) not in inside:
+                called = ast.unparse(node.func)
+                assert not called.startswith(("logger.", "print", "sys.std")), called
+                assert not called.startswith("logging.") or called == "logging.getLogger"
+        runtime = ast.parse(Path(rt.__file__).read_text(encoding="utf-8"))
+        (firing,) = [n for n in runtime.body
+                     if isinstance(n, ast.FunctionDef) and n.name == "_invoke_agent_opencode_acp"]
+        for node in ast.walk(firing):
+            if isinstance(node, ast.FormattedValue):
+                assert ast.unparse(node.value) != "acp_exc", ast.unparse(node)
+            if isinstance(node, ast.Call) and ast.unparse(node.func) in ("str", "repr", "format"):
+                assert [ast.unparse(a) for a in node.args][:1] != ["acp_exc"], ast.unparse(node)
+        assert _agent_text.AgentText is AgentText
+
+
+@needs_proc
+class TestTheReadersWait:
+    def test_the_agents_last_words_after_it_ended_are_in_the_tail(self, tmp_path, unraisable):
+        """A process the agent started writes its last line 0.5 s after the
+        agent exited: the reader, given its time to the end of the pipe,
+        has it; a reader cancelled at the agent's end would not."""
+        log = tmp_path / "agent.jsonl"
+        _, _, error, meta = _fire(log, "--late-line", "the model file is missing")
+        assert meta["stderr"] == "the model file is missing"
+        assert str(error).endswith("The agent's stderr ended with:\nthe model file is missing")
+        _nothing_left(log, unraisable)

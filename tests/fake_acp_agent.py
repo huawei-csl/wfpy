@@ -30,6 +30,9 @@ as an agent on an account at its limit would.
 `--leave-child DIR` starts, during the turn, a process that sleeps 30 s
 with its stderr, and writes its pid to DIR/child: the agent's stderr stays
 open after the agent has ended, as when an agent leaves a tool running.
+`--late-line TEXT` starts, during the turn, a process that writes TEXT to
+the agent's stderr 0.5 s later, and exits with status 3 at once: the agent's
+last words come after the agent has ended.
 `--facts 1` writes, as it starts, what it has of a terminal (its session,
 its group, its stdin, whether `/dev/tty` opens) as JSON where
 `tests/terminal_facts.py` writes it.
@@ -75,6 +78,7 @@ DIE = ""
 UNKNOWN_UPDATE = ""
 QUOTA = False
 LEAVE_CHILD = ""
+LATE_LINE = ""
 
 # The pool a `--quota` agent reports used up.
 SPENT_POOL = {
@@ -142,6 +146,15 @@ class FakeAgent:
         if DIE:
             os.write(2, DIE.encode() + b"\nfatal: the agent gives up\n")
             os._exit(3)
+        if LATE_LINE:
+            import subprocess
+            import sys
+
+            subprocess.Popen([sys.executable, "-c",
+                              "import os, sys, time; time.sleep(0.5); "
+                              "os.write(2, sys.argv[1].encode() + b'\\n')", LATE_LINE],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            os._exit(3)
         if LEAVE_CHILD:
             import subprocess
             import sys
@@ -184,7 +197,7 @@ class FakeAgent:
 
 def main() -> None:
     global LOG, LOAD, MODEL, UNREACHABLE, ECHO_ENV, HOLD, CANCEL
-    global STDERR_MB, DIE, UNKNOWN_UPDATE, QUOTA, LEAVE_CHILD
+    global STDERR_MB, DIE, UNKNOWN_UPDATE, QUOTA, LEAVE_CHILD, LATE_LINE
     parser = argparse.ArgumentParser()
     parser.add_argument("log")
     parser.add_argument("load", nargs="?", default="")
@@ -199,6 +212,7 @@ def main() -> None:
     parser.add_argument("--unknown-update", default="")
     parser.add_argument("--quota", action="store_true")
     parser.add_argument("--leave-child", default="")
+    parser.add_argument("--late-line", default="")
     args = parser.parse_args()
     if args.facts:
         import runpy
@@ -208,7 +222,7 @@ def main() -> None:
     UNREACHABLE, ECHO_ENV, HOLD = args.unreachable, args.echo_env, args.hold
     CANCEL = args.cancel
     STDERR_MB, DIE, UNKNOWN_UPDATE = args.stderr_mb, args.die, args.unknown_update
-    QUOTA, LEAVE_CHILD = args.quota, args.leave_child
+    QUOTA, LEAVE_CHILD, LATE_LINE = args.quota, args.leave_child, args.late_line
     if HOLD:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
     asyncio.run(run_agent(FakeAgent()))

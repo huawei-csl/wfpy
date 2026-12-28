@@ -103,6 +103,11 @@ src/wfpy/
 ├── _http_media_client.py      Its HTTP client (httpx, imported by a firing
 │                              only): the origin rule, the byte bounds, a
 │                              cancel that shuts the socket from any thread
+├── _agent_text.py             An agent's text as wfpy says it (an ACP agent's
+│                              stderr, errors, quota): the one door, `AgentText`
+│                              (secrets masked before any cut, controls shown as
+│                              `\xNN`, a byte bound), and the one rule of which
+│                              values are secrets (`secret_values`)
 ├── _graph_export.py           Graph JSON export (diagram IR serialization)
 ├── _graph_context.py          Shared _current_graph (breaks core↔graph cycle): a
 │                              module attribute held in a context variable, so

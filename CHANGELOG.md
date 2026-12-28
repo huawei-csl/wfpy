@@ -1164,10 +1164,18 @@ and Claude Code a turn as well.
   1.2. The agent's stderr was never read: asyncio kept 20 MB of it, and an
   agent that wrote more blocked on its next write, its turn silent until the
   stuck detector gave it up (five windows of 300 s by default). It is read
-  to its end, and its last 4 KB, the values of the secrets wfpy gave the
-  agent masked, are in the error of a firing that fails and in the
-  `stderr` of `--agent-debug`; the reader ends with the agent on every path,
-  an agent that left a process holding its stderr included. A
+  to its end, and its last 4 KB are in the error of a firing that fails and
+  in the `stderr` of `--agent-debug`; the reader ends with the agent on
+  every path, an agent that left a process holding its stderr included. An
+  agent's text on this path (that tail, its errors, what it says of its
+  quota, every line of the ACP client) goes through one door
+  (`_agent_text.AgentText`): the secrets masked before any cut (each value
+  of the workflow's and the connector's `env`, and of each variable whose
+  name has a part such as `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASS`,
+  `PAT`, `CREDENTIAL` or `AUTH`, from 8 characters and not a word), as
+  written, percent-encoded, JSON-escaped, after a shell's backslash or
+  split by a line break; its control characters shown as `\xNN`, never
+  run by the terminal; at most 4 KB. A
   `session/update` of a kind the SDK does not know was logged with its
   traceback each time; it is one warning line a kind. The terminal methods
   answered as if a terminal ran, and the answer to `terminal/output` did not
