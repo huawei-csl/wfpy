@@ -6968,6 +6968,93 @@ def test_a_text_to_video_and_an_image_to_video_agent_of_one_table_share_one_load
     assert said == ["pipe.call", "pipe.decoded"] * 2
 
 
+def test_a_part_at_a_dtype_of_its_own_is_loaded_where_the_pipeline_casts_to_it(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Wan's VAE in float32, the rest in float16: the load gives diffusers a
+    dtype by part with its default, the weights are counted at each part's
+    dtype, the reply says the parts, and the call decodes in float32. A part
+    the pipeline has not, a part its class does not cast to, and a part of
+    a class that casts to none (SDXL's VAE) are refused before any weight is
+    read, in words naming the parts that can."""
+    wan = _video_pipeline(tmp_path / "models" / "wan", cls="WanPipeline", **WAN_T2V)
+    xl = _pipeline(tmp_path / "models" / "xl")
+    refused: dict[str, ModelHostError] = {}
+    with _stub_host(tmp_path, stub_python) as host:
+        whole = host.request(_video_load(wan, dtype="float16"), timeout=60)
+        parted = host.request(
+            _video_load(wan, key="parted", dtype="float16", dtypeParts={"vae": "float32"}),
+            timeout=60,
+        )
+        request = _video_generate(tmp_path, wan, {"steps": 1, "size": "64x48", "frames": 5})
+        host.request({**request, "key": "parted"}, timeout=60)
+        for name, folder, load in (
+            ("absent", wan, _video_load(wan, key="a", dtypeParts={"image_encoder": "float32"})),
+            ("uncast", wan, _video_load(wan, key="b", dtypeParts={"text_encoder": "float32"})),
+            ("xl", xl, _load(xl, key="c", dtype="float16", dtypeParts={"vae": "float32"})),
+        ):
+            with pytest.raises(ModelHostError) as error:
+                host.request(load, timeout=60)
+            refused[name] = error.value
+    # Stored in float16: the VAE's 1 MiB is 2 at float32.
+    assert (whole["weightsMb"], parted["weightsMb"]) == (6, 7)
+    assert parted["dtype"] == "float16" and parted["dtypeParts"] == {"vae": "float32"}
+    loads = _events(tmp_path, "from_pretrained")
+    assert len(loads) == 2  # the refused ones read no weight
+    assert loads[1]["torch_dtype"] == {"default": "torch.float16", "vae": "torch.float32"}
+    (call,) = _events(tmp_path, "pipe.call")
+    assert (call["dtype"], call["vae_dtype"]) == ("torch.float16", "torch.float32")
+    assert {e.code for e in refused.values()} == {"bad-options"}
+    assert str(refused["absent"]).endswith(
+        "dtype names the part 'image_encoder', which its pipeline has not: its parts are "
+        "scheduler, text_encoder, tokenizer, transformer, vae"
+    )
+    assert (
+        "WanPipeline takes no dtype of its own for its text_encoder: its code does not cast "
+        "between that part and the next, so a part at another dtype fails at the first call or "
+        "is cast back, and of its parts only vae can have a dtype of its own. Give the model one "
+        'dtype instead (dtype = "float32", "bfloat16" or "float16" in [models.m])'
+    ) in str(refused["uncast"])
+    assert (
+        "StableDiffusionXLPipeline takes no dtype of its own for its vae: its code does not "
+        "cast between that part and the next, so a part at another dtype fails at the first call "
+        "or is cast back, and none of its parts can have a dtype of its own"
+    ) in str(refused["xl"])
+
+
+def test_a_tables_dtype_by_part_reaches_the_load_and_its_line(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table = 'dtype = { default = "float16", vae = "float32" }'
+    source = _project(
+        tmp_path, stub_python, _video_model(tmp_path, cls="WanPipeline", table=table, **WAN_T2V)
+    )
+    options = {"steps": 1, "frames": 5, "size": "64x48"}
+    _run(_video_flow(_director(exts=(".gif",), options=options), (".gif",)), tmp_path, source)
+    (load,) = _events(tmp_path, "from_pretrained")
+    assert load["torch_dtype"] == {"default": "torch.float16", "vae": "torch.float32"}
+    (call,) = _events(tmp_path, "pipe.call")
+    assert call["vae_dtype"] == "torch.float32"
+    assert "float16, vae at float32 on " in capsys.readouterr().out
+
+
+def test_a_blank_video_names_the_dtypes_in_force_and_the_parts_that_can_differ(
+    tmp_path: Path, stub_python: str
+) -> None:
+    wan = _video_pipeline(tmp_path / "models" / "wan", cls="WanPipeline", **WAN_T2V)
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_NONFINITE="overflow") as host:
+        host.request(_video_load(wan, dtype="float16", dtypeParts={"vae": "bfloat16"}), timeout=60)
+        request = _video_generate(tmp_path, wan, {"steps": 1, "size": "64x48", "frames": 5})
+        with pytest.raises(ModelHostError) as blank:
+            host.request({**request, "prompt": "overflow"}, timeout=60)
+    assert blank.value.code == "blank-output"
+    assert (
+        "the model's numbers were not finite at float16, vae at bfloat16; set dtype = "
+        '"float32" (or "bfloat16", where the device runs it) in [models.m], or only a part of '
+        'it (vae), as in dtype = { default = "float16", vae = "float32" }. The model stays loaded'
+    ) in str(blank.value)
+
+
 def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -> None:
     """What the engine's rule refuses is what the stand-in (and the library
     it copies) fails on at its first step, and what it lets through runs:

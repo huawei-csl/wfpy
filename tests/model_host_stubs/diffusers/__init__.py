@@ -1217,6 +1217,8 @@ class _VideoPipeline(DiffusionPipeline):
             tiling=getattr(self.vae, "use_tiling", False),
             binned=[width, height] if resized else None,
             dtypes=self._module_dtypes,
+            dtype=repr(self.dtype),
+            vae_dtype=repr(self.vae.dtype),
         )
         fails = stub.setting("VIDEO_FAILS")
         if not (fails and frames > stub.number("VIDEO_FAILS_ABOVE", 0)):
@@ -1698,10 +1700,18 @@ def _load(cls: Any, path: str, kwargs: dict[str, Any]) -> Any:
     stub.noise("from_pretrained")
     with builtins.open(os.path.join(path, "model_index.json")) as fp:
         index = json.load(fp)
+    # A dtype by part, as diffusers' from_pretrained reads it: each part at
+    # its own, a part the dict does not name at the default, and float32
+    # without a default (``dtype.get(name, dtype.get("default", torch.float32))``).
+    dtype = kwargs.get("torch_dtype")
+    parts = dtype if isinstance(dtype, dict) else {}
+    default = parts.get("default", torch.float32) if isinstance(dtype, dict) else dtype
     with stub.building(path):
         time.sleep(stub.number("LOAD_S", 0))
-        made = cls._from_folder(path, kwargs.get("torch_dtype"))
+        made = cls._from_folder(path, default)
     made._module_names = [k for k, v in index.items() if isinstance(v, list)]
+    if "vae" in parts:
+        made.vae.dtype = parts["vae"]
     # Its configuration: the values of model_index.json that are not modules.
     made.config = _FrozenDict(
         {k: v for k, v in index.items() if not isinstance(v, list) and not k.startswith("_")}

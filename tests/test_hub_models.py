@@ -602,6 +602,54 @@ def test_inspect_holds_every_transformer_and_a_strangers_config_to_the_rule(
     _nothing_in_the_cache(tmp_path)
 
 
+def test_inspect_counts_the_weights_at_a_dtype_asked_and_says_which_parts_take_one(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--dtype``: the weights counted at the dtype asked, a part's own
+    where it names one (as on another machine), and the table's lines say
+    it; ``partsWithDtype`` names the parts its pipeline takes a dtype for.
+    A part its class does not cast to is refused in the load's words."""
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **diffusers_tests.WAN_TI2V)
+    _image(tmp_path, "org/vega", 9)
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, err = _hub(
+        monkeypatch, capsys, "inspect", "org/ti2v", "--dtype", "float16", "--dtype",
+        "vae=float32", "--workspace", workspace, "--json",
+    )  # fmt: skip
+    assert status == 0, err
+    assert found["partsWithDtype"] == ["vae"]
+    weights = found["weights"]
+    assert (weights["loadedAt"], weights["loadedFrom"]) == ("float16, vae at float32", "headers")
+    assert weights["loadedAtParts"] == {"default": "float16", "vae": "float32"}
+    sizes = {c: w["loadedBytes"] for c, w in weights["components"].items()}
+    assert sizes == {"transformer": 4 << 20, "vae": 2 << 20, "text_encoder": 1 << 20}
+    assert weights["loadedBytes"] == 7 << 20
+    assert 'dtype = { default = "float16", vae = "float32" }\n' in found["table"]["lines"]
+    status, plain, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--dtype", "float32", "--workspace",
+        workspace, "--json",
+    )  # fmt: skip
+    assert status == 0 and plain["weights"]["loadedAt"] == "float32"
+    assert plain["partsWithDtype"] == [] and 'dtype = "float32"\n' in plain["table"]["lines"]
+    status, out, err = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--dtype", "vae=float32", "--workspace",
+        workspace,
+    )  # fmt: skip
+    assert status == 1 and out == ""
+    assert (
+        "StableDiffusionXLPipeline takes no dtype of its own for its vae: its code does not cast"
+    ) in err
+    assert "[models.vega]" in err
+    status, _, err = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--dtype", "half", "--workspace", workspace
+    )
+    assert status == 1 and "--dtype 'half': the dtype is none of float16, bfloat16, float32" in err
+    _nothing_in_the_cache(tmp_path)
+
+
 def test_inspect_says_a_model_too_large_for_this_machine(
     tmp_path: Path,
     stub_python: str,

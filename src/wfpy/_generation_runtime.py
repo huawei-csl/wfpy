@@ -1294,7 +1294,11 @@ def _model_key(table: ModelTable, medium: str, revision: Any, variant: Any) -> s
     """What makes two loaded models different. A call's options (prompt, size,
     steps, seed) are not in it: two agents that differ only by them share one."""
     fields = [table.engine, _model_id(table), revision, variant, table.dtype, medium]
-    return json.dumps([*fields, table.offload, table.vae_tiling, list(table.settings)], default=str)
+    fields += [table.offload, table.vae_tiling, list(table.settings)]
+    if table.dtype_parts:
+        # A part at a dtype of its own is another load (the weights differ).
+        fields.append([list(part) for part in table.dtype_parts])
+    return json.dumps(fields, default=str)
 
 
 def load_request(
@@ -1312,6 +1316,7 @@ def load_request(
         "revision": revision,
         "variant": variant,
         "dtype": table.dtype,
+        "dtypeParts": dict(table.dtype_parts),
         "kind": medium,
         "offload": table.offload,
         "vaeTiling": table.vae_tiling,
@@ -1837,7 +1842,9 @@ def invoke_generation(
             steps=reply.get("steps"),
             outputs=list(written.values()),
         )
-        for field in ("pipeline", "weightsMb", "device", "dtype", "offload", "packages"):
+        for field in (
+            "pipeline", "weightsMb", "device", "dtype", "dtypeParts", "offload", "packages"
+        ):
             if field in loaded:
                 debug_meta[field] = loaded[field]
         if "peakMb" in reply:
@@ -2258,7 +2265,11 @@ def _load_details(loaded: dict[str, Any]) -> str:
         details.append(str(loaded["pipeline"]))
     if loaded.get("device"):
         offload = loaded.get("offload")
-        placed = f"{loaded.get('dtype')} on {loaded['device']}"
+        parts = loaded.get("dtypeParts") or {}
+        dtypes = str(loaded.get("dtype")) + "".join(
+            f", {part} at {dtype}" for part, dtype in sorted(parts.items())
+        )
+        placed = f"{dtypes} on {loaded['device']}"
         details.append(placed + (f", offload {offload}" if offload not in (None, "none") else ""))
     if loaded.get("weightsMb"):
         details.append(f"{int(loaded['weightsMb']):,} MB of weights")
@@ -2535,6 +2546,7 @@ def model_tables(workspace: str) -> dict[str, Any]:
                 "revision": t.revision,
                 "variant": t.variant,
                 "dtype": t.dtype,
+                "dtypeParts": dict(t.dtype_parts),
                 "offload": t.offload,
                 "host": t.host,
                 "download": t.download,

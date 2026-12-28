@@ -216,6 +216,7 @@ def _model_entry(
         "revision": revision,
         "variant": variant,
         "dtype": table.dtype,
+        "dtypeParts": dict(table.dtype_parts),
         "offload": table.offload,
         "host": resolved.host.name,
         "download": table.download,

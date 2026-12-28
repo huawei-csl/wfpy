@@ -380,7 +380,7 @@ started; nothing ran`).
 
 ```
 wfpy models search [WORDS ...] [--task TASK] [--limit N] [--workspace DIR] [--host NAME] [--json]
-wfpy models inspect REPO [--revision R] [--variant V] [--task TASK] [--token-env VAR] [--workspace DIR] [--host NAME] [--json]
+wfpy models inspect REPO [--revision R] [--variant V] [--task TASK] [--token-env VAR] [--dtype D [--dtype PART=D ...]] [--workspace DIR] [--host NAME] [--json]
 ```
 
 `TASK` is one of `text-to-image` (the default of `search`), `image-to-image`,
@@ -568,7 +568,16 @@ whole, escaped by JSON.
   `bytes` null where a size is not listed. `loadedBytes` (the whole, and
   each component's) is what those weights take once loaded at `loadedAt`,
   the dtype a load takes on the host's device (a table's `dtype = "auto"`:
-  float32 on a CPU, float16 on a GPU), counted from each file's
+  float32 on a CPU, float16 on a GPU), or the one `--dtype` gives
+  (`float16`, `bfloat16`, `float32`; a part's as `--dtype vae=float32`,
+  refused in the load's words for a part its pipeline does not take a dtype
+  for; `loadedAt` then says `float16, vae at float32` and `loadedAtParts`
+  each part's): a dtype of another machine, whose weights are a fact of
+  the files, while `memory` stays this machine's; the table's `lines` then
+  say the `dtype` given. `partsWithDtype`: the parts of its pipeline a
+  table may load at a dtype of their own (`vae` for Wan's pipelines, also
+  `image_encoder` for Wan's image to video; none for every other), the
+  ones its code casts to (`PART_DTYPES`). Counted from each file's
   safetensors header on the hub as a load counts a file in the cache
   (`loadedFrom` `headers`; the hub library's
   `parse_safetensors_file_metadata`, a range request a file, `HEADERS_S`

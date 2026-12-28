@@ -121,12 +121,21 @@ def _table(
     variant: str | None,
     offload: bool,
     token_env: str | None = None,
+    dtype: str | None = None,
+    parts: dict[str, str] | None = None,
 ) -> str:
     lines = [f"[models.{name}]", f'model = "{model}"']
     if revision:
         lines.append(f'revision = "{revision}"')
     if variant:
         lines.append(f'variant = "{variant}"')
+    if parts:
+        named = {**({"default": dtype} if dtype else {}), **parts}
+        lines.append(
+            "dtype = { " + ", ".join(f'{part} = "{value}"' for part, value in named.items()) + " }"
+        )
+    elif dtype:
+        lines.append(f'dtype = "{dtype}"')
     if offload:
         lines.append('offload = "model"')
     if token_env:
@@ -458,6 +467,33 @@ def _memory(reply: dict[str, Any], spec: Any) -> dict[str, Any]:
     return said
 
 
+#: The dtypes ``--dtype`` takes: a load's, ``auto`` left out (it is what
+#: ``inspect`` counts without the option).
+DTYPES = ("float16", "bfloat16", "float32")
+
+
+def _dtype_asked(given: list[str]) -> tuple[str | None, dict[str, str]]:
+    """``--dtype``, each given once: a dtype, the model's (at most one), or
+    ``PART=DTYPE``, a part's."""
+    default: str | None = None
+    parts: dict[str, str] = {}
+    for entry in given:
+        part, _, value = entry.rpartition("=")
+        if value not in DTYPES:
+            raise HubQuestionRefused(
+                f"--dtype {entry!r}: the dtype is none of {', '.join(DTYPES)}"
+            )
+        if not part:
+            if default is not None:
+                raise HubQuestionRefused("--dtype gives the model's dtype twice")
+            default = value
+        elif not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) or part == "default":
+            raise HubQuestionRefused(f"--dtype {entry!r}: {part!r} is no part's name")
+        else:
+            parts[part] = value
+    return default, parts
+
+
 def _gb(count: int) -> str:
     from wfpy._generation_runtime import _size
 
@@ -473,15 +509,20 @@ def inspect(
     workspace: str = ".",
     host: str | None = None,
     token_env: str | None = None,
+    dtype: list[str] | None = None,
 ) -> dict[str, Any]:
     """``wfpy models inspect``: one repository's facts, the engine's verdict
     on it for ``task`` (or the first form it runs), this machine's memory,
     the options its call takes, its card, and the table to write. A gated
     model's files are read with the token in ``token_env`` (a variable of
     the host's environment), as a pull reads them, and with none without
-    it."""
+    it. ``dtype`` (``--dtype``): the dtype the weights are counted at, and
+    a part's (``vae=float32``), instead of the one a load takes here; the
+    table's lines say it."""
     from wfpy import connectors
 
+    default, parts = _dtype_asked(dtype or [])
+    taken_names = set(connectors.load_models(workspace))
     if not connectors.HUB_ID.fullmatch(model):
         raise HubQuestionRefused(f"{model!r} is not a hub repository (org/name)")
     if task is not None and task not in TASKS:
@@ -491,7 +532,8 @@ def inspect(
     reply, events, spec = _ask(
         {"op": "inspect", "engine": "diffusers", "model": model, "revision": revision,
          "variant": variant, "preferVariant": None if variant else "fp16",
-         "tokenEnv": token_env},
+         "tokenEnv": token_env, "dtype": default, "dtypeParts": parts,
+         "name": table_name(model, taken_names)},
         workspace,
         host,
     )  # fmt: skip
@@ -582,6 +624,8 @@ def inspect(
                 chosen_variant,
                 memory["verdict"] == "fits-with-offload",
                 token_env if reply.get("gated") else None,
+                default,
+                parts,
             ),
             "pull": ["wfpy", "models", "pull", name],
         }

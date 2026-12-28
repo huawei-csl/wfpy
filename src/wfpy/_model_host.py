@@ -1006,6 +1006,51 @@ _FLOAT_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 _DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2}
 _OFFLOADS = ("none", "model", "sequential", "group")
 _HEADER_LIMIT = 100 * _MIB
+#: The parts of a pipeline class that a table may load at a dtype of their
+#: own (``dtype = { default = "bfloat16", vae = "float32" }``), each with
+#: the lines of the libraries' code that cast what goes into that part to its
+#: dtype and what comes out of it to the next part's, as diffusers 0.43.0 and
+#: transformers 5.27.1 write them (module, line): only there does a part at
+#: another dtype run. diffusers gives each part its own dtype at the load
+#: (``dtype.get(name, dtype.get("default", torch.float32))``), but a
+#: pipeline that does not cast between its parts fails at the first call
+#: (SDXL's decode, on CUDA) or casts the part back (SDXL's on ``mps``). Every
+#: other class, and every other part of these, takes the model's one dtype.
+#: The drift check holds each line to the library.
+PART_DTYPES: dict[str, dict[str, tuple[tuple[str, str], ...]]] = {
+    "WanPipeline": {
+        "vae": (
+            (
+                "diffusers.pipelines.wan.pipeline_wan",
+                "latents = latents.to(get_module_execution_device(self.vae), dtype=self.vae.dtype)",
+            ),
+        ),
+    },
+    "WanImageToVideoPipeline": {
+        "vae": (
+            (
+                "diffusers.pipelines.wan.pipeline_wan_i2v",
+                "video_condition = video_condition.to(device=get_module_execution_device(self.vae)"
+                ", dtype=self.vae.dtype)",
+            ),
+            (
+                "diffusers.pipelines.wan.pipeline_wan_i2v",
+                "latents = latents.to(device=get_module_execution_device(self.vae), "
+                "dtype=self.vae.dtype)",
+            ),
+        ),
+        "image_encoder": (
+            (
+                "transformers.models.clip.modeling_clip",
+                "patch_embeds = self.patch_embedding(pixel_values.to(dtype=target_dtype))",
+            ),
+            (
+                "diffusers.pipelines.wan.pipeline_wan_i2v",
+                "image_embeds = image_embeds.to(transformer_dtype)",
+            ),
+        ),
+    },
+}
 
 
 class DiffusersModel:
@@ -1024,11 +1069,14 @@ class DiffusersModel:
         weights_mb: int,
         notes: list[str],
         kind: str = "image",
+        dtype_parts: dict[str, str] | None = None,
     ) -> None:
         self.host = host
         self.label = label
         self.device = device
         self.dtype = dtype
+        #: The parts the table loads at a dtype of their own (`PART_DTYPES`).
+        self.dtype_parts = dict(dtype_parts or {})
         self.offload = offload
         self.kind = kind
         #: The form of the pipeline loaded: the others are made from it.
@@ -1075,6 +1123,7 @@ class DiffusersModel:
             "weightsMb": self.weights_mb,
             "device": self.device,
             "dtype": self.dtype,
+            "dtypeParts": self.dtype_parts,
             "offload": self.offload,
             "packages": packages,
             "notes": self.notes,
@@ -1444,20 +1493,31 @@ class DiffusersEngine(Engine):
         # agent is told when it names a video pipeline (no weight read yet).
         named = getattr(diffusers, str(index.get("_class_name")))
         _check_kind(named, kind, label)
+        parts = _part_dtypes(request, device, named.__name__, components, label)
         _check_tokenizers(host, folder, index, label)
         if not os.path.isabs(str(request.get("model") or "")):
             # The library's verdict, for a look without it (`noted_ready`).
             _note_ready(_hub_cache(), request, folder)
         variant = str(request.get("variant") or "") or None
-        weights_mb = _weights_mb(folder, components, variant, _DTYPE_BYTES[dtype_name])
+        weights_mb = _weights_mb(
+            folder, components, variant, _DTYPE_BYTES[dtype_name], _part_bytes(parts)
+        )
         if offload == "none":
             # A model with an offload keeps its weights off the device. The
             # room is made, or the load refused, before any weight is read.
             host.make_room(job, weights_mb, torch=torch, device=device)
         if job.cancel.cancelled.is_set():
             raise Cancelled()
+        torch_dtype: Any = getattr(torch, dtype_name)
+        if parts:
+            # diffusers loads a part the dict does not name at float32: the
+            # default is always given.
+            torch_dtype = {
+                "default": torch_dtype,
+                **{part: getattr(torch, dtype) for part, dtype in parts.items()},
+            }
         kwargs: dict[str, Any] = {
-            "torch_dtype": getattr(torch, dtype_name),
+            "torch_dtype": torch_dtype,
             "use_safetensors": True,
             "local_files_only": True,
             "trust_remote_code": False,
@@ -1517,7 +1577,7 @@ class DiffusersEngine(Engine):
             _free_memory(torch, device)
             raise failed
         return DiffusersModel(
-            host, label, device, dtype_name, offload, pipe, weights_mb, notes, kind
+            host, label, device, dtype_name, offload, pipe, weights_mb, notes, kind, parts
         )
 
     def describe(self, model: Any) -> dict[str, Any]:
@@ -2069,11 +2129,20 @@ class DiffusersEngine(Engine):
                     }
             index = _model_index(str(folder), label)
             dtype = _dtype_name(str(request.get("dtype") or "auto"), device)
+            components = list(_components(index))
+            parts = _part_dtypes(
+                request, device, str(index.get("_class_name")), components, label
+            )
         except HostError as exc:
             return {"weightsMb": None, "why": exc.message}
         variant = str(request.get("variant") or "") or None
-        weights = _weights_mb(str(folder), list(_components(index)), variant, _DTYPE_BYTES[dtype])
-        return {"weightsMb": weights, "cached": True, "device": device, "dtype": dtype}
+        weights = _weights_mb(
+            str(folder), components, variant, _DTYPE_BYTES[dtype], _part_bytes(parts)
+        )
+        said = {"weightsMb": weights, "cached": True, "device": device, "dtype": dtype}
+        if parts:
+            said["dtypeParts"] = parts
+        return said
 
     def room_device(self, host: Host) -> tuple[Any, str]:
         if self._torch is None:
@@ -2133,6 +2202,61 @@ def _has_kernels(arches: list[str], major: int, minor: int) -> bool:
         if match.group(1) == "compute" and value <= major * 10 + minor:
             return True
     return False
+
+
+def _part_refusal(pipeline: str, part: str, name: str) -> str:
+    """Why ``part`` of a pipeline of the class ``pipeline`` takes no dtype
+    of its own (`PART_DTYPES`), and what the table writes instead."""
+    takes = sorted(PART_DTYPES.get(pipeline, {}))
+    can = (
+        f"of its parts only {', '.join(takes)} can have a dtype of its own"
+        if takes
+        else "none of its parts can have a dtype of its own"
+    )
+    return (
+        f"{pipeline} takes no dtype of its own for its {part}: its code does not cast between "
+        f"that part and the next, so a part at another dtype fails at the first call or is cast "
+        f"back, and {can}. Give the model one dtype instead (dtype = \"float32\", "
+        f'"bfloat16" or "float16" in [models.{name}])'
+    )
+
+
+def _part_dtypes(
+    request: dict[str, Any],
+    device: str,
+    pipeline: str,
+    components: list[str] | None,
+    label: str,
+) -> dict[str, str]:
+    """The dtype of each part the table's ``dtype`` names beside its
+    ``default`` (``dtypeParts``), resolved for ``device``; refused
+    (``bad-options``), before any weight is read, for a part the pipeline
+    has not (``components``, where known) or one its class does not cast to
+    (`PART_DTYPES`)."""
+    parts = request.get("dtypeParts") or {}
+    if not isinstance(parts, dict):
+        raise HostError("bad-request", "dtypeParts is not an object")
+    name = str(request.get("name") or request.get("model") or "")
+    resolved: dict[str, str] = {}
+    for part, value in sorted(parts.items()):
+        if components is not None and part not in components:
+            raise HostError(
+                "bad-options",
+                f"{label}: dtype names the part {part!r}, which its pipeline has not: its parts "
+                f"are {', '.join(sorted(components))}",
+            )
+        if part not in PART_DTYPES.get(pipeline, {}):
+            raise HostError("bad-options", f"{label}: {_part_refusal(pipeline, part, name)}")
+        resolved[part] = _dtype_name(str(value), device)
+    return resolved
+
+
+def _dtype_said(default: str, parts: dict[str, str]) -> str:
+    """A model's dtypes as the run's lines say them: ``float16``, or
+    ``bfloat16, vae at float32``."""
+    if not parts:
+        return default
+    return default + "".join(f", {part} at {dtype}" for part, dtype in sorted(parts.items()))
 
 
 def _dtype_name(dtype: str, device: str) -> str:
@@ -3076,15 +3200,28 @@ def _variant_of(name: str) -> str | None:
     return parts[1] if len(parts) > 1 else None
 
 
-def _weights_mb(folder: str, components: list[str], variant: str | None, itemsize: int) -> int:
+def _weights_mb(
+    folder: str,
+    components: list[str],
+    variant: str | None,
+    itemsize: int,
+    parts: dict[str, int] | None = None,
+) -> int:
     """The memory the weights a load reads take once loaded, in MiB: their
-    tensors' sizes, from each safetensors header, at the loaded dtype."""
+    tensors' sizes, from each safetensors header, at the loaded dtype, a
+    part's own where ``parts`` gives it (its bytes an element)."""
     total = 0
     for component in components:
         safe, _ = _weights_of(folder, component)
+        size = (parts or {}).get(component, itemsize)
         for name in _chosen_weights(safe, variant):
-            total += _tensor_bytes(os.path.join(folder, component, name), itemsize)
+            total += _tensor_bytes(os.path.join(folder, component, name), size)
     return int(round(total / _MIB))
+
+
+def _part_bytes(parts: dict[str, str]) -> dict[str, int]:
+    """The bytes an element of each part's dtype."""
+    return {part: _DTYPE_BYTES[dtype] for part, dtype in parts.items()}
 
 
 def _chosen_weights(safe: list[str], variant: str | None) -> list[str]:
@@ -4238,6 +4375,22 @@ _WARNINGS_LOCK = threading.Lock()
 _WARNINGS_HELD: list[int] = []
 
 
+def _dtype_of(model: Any) -> str:
+    """A loaded model's dtypes, said (`_dtype_said`)."""
+    return _dtype_said(str(model.dtype), dict(getattr(model, "dtype_parts", None) or {}))
+
+
+def _parts_hint(model: Any, pipeline: str) -> str:
+    """Where the pipeline takes a dtype for a part (`PART_DTYPES`), the
+    part a blank output's words can name: the model's one dtype is the cure
+    otherwise."""
+    takes = sorted(PART_DTYPES.get(pipeline, {}))
+    if not takes:
+        return ""
+    example = f'dtype = {{ default = "{model.dtype}", {takes[-1]} = "float32" }}'
+    return f", or only a part of it ({', '.join(takes)}), as in {example}"
+
+
 def _check_not_blank(
     image: Any, output: dict[str, Any], options: dict[str, Any], model: Any, pipeline: str
 ) -> None:
@@ -4257,9 +4410,9 @@ def _check_not_blank(
         "blank-output",
         f"{pipeline} made an image of one colour for output {output.get('port')!r} (every pixel "
         f"{value}), and it was not delivered. Either the model's numbers were not finite at "
-        f'{model.dtype}: set dtype = "float32" (or "bfloat16", where the device runs it) '
-        f"in [models.{table}]; or {suits} does not suit the model: remove it. The model stays "
-        "loaded",
+        f'{_dtype_of(model)}: set dtype = "float32" (or "bfloat16", where the device runs it) '
+        f"in [models.{table}]{_parts_hint(model, pipeline)}; or {suits} does not suit the "
+        "model: remove it. The model stays loaded",
     )
 
 
@@ -4319,8 +4472,9 @@ def _check_not_blank_video(
         "blank-output",
         f"{name} made a video whose {len(frames)} frames are each of one colour for output "
         f"{output.get('port')!r} (the first every pixel {value}), and it was not delivered: the "
-        f'model\'s numbers were not finite at {model.dtype}; set dtype = "float32" (or '
-        f'"bfloat16", where the device runs it) in [models.{table}]. The model stays loaded',
+        f"model's numbers were not finite at {_dtype_of(model)}; set dtype = \"float32\" (or "
+        f'"bfloat16", where the device runs it) in [models.{table}]{_parts_hint(model, name)}. '
+        "The model stays loaded",
     )
 
 
@@ -6427,16 +6581,21 @@ def _hub_loaded(
     dtype: Any,
     token: Any,
     access: Any,
+    parts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """``loadedBytes``: the bytes the weights take loaded at ``dtype``, from
+    """``loadedBytes``: the bytes the weights take loaded at ``dtype`` (a
+    part's own where ``parts`` gives it), from
     the headers of the files a load reads, each read on the hub without its
     weights (the hub library's ``parse_safetensors_file_metadata``) and
     counted as a load counts a file in the cache (`_header_bytes`);
     ``loadedFrom`` ``headers``. Where they cannot all be read within
     ``HEADERS_S``, ``loadedBytes`` is null, ``loadedFrom`` ``sizes`` and
     ``loadedWhy`` says why."""
+    parts = parts or {}
+    at = _dtype_said(dtype, parts) if isinstance(dtype, str) else dtype
+
     def rough(why: str) -> dict[str, Any]:
-        return {"loadedBytes": None, "loadedAt": dtype, "loadedFrom": "sizes", "loadedWhy": why}
+        return {"loadedBytes": None, "loadedAt": at, "loadedFrom": "sizes", "loadedWhy": why}
 
     if not isinstance(dtype, str) or dtype not in _DTYPE_BYTES:
         return rough("the host's device, and so the dtype a load takes, is not known")
@@ -6463,15 +6622,18 @@ def _hub_loaded(
                 key: {"dtype": t.dtype, "data_offsets": list(t.data_offsets)}
                 for key, t in meta.tensors.items()
             }
-            size = _header_bytes(header, _DTYPE_BYTES[dtype])
+            component = name.split("/", 1)[0]
+            size = _header_bytes(header, _DTYPE_BYTES[parts.get(component, dtype)])
         except Exception as exc:  # noqa: BLE001 - the sizes, said why
             return rough(f"the header of {name} was not read: {_first_line(exc)}")
         total += size
-        component = name.split("/", 1)[0]
         by_component[component] = by_component.get(component, 0) + size
     for component, size in by_component.items():
         weights[component]["loadedBytes"] = size
-    return {"loadedBytes": total, "loadedAt": dtype, "loadedFrom": "headers"}
+    said: dict[str, Any] = {"loadedBytes": total, "loadedAt": at, "loadedFrom": "headers"}
+    if parts:
+        said["loadedAtParts"] = {"default": dtype, **parts}
+    return said
 
 
 def _licence_named(info: Any, model: str, revision: str) -> dict[str, Any]:
@@ -6808,12 +6970,22 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
     except Exception as exc:  # noqa: BLE001 - the memory unknown, said
         machine["why"] = f"{type(exc).__name__}: {exc}"
     reply["machine"] = machine
+    # The parts of its pipeline a table may give a dtype of their own
+    # (`PART_DTYPES`), among those it has.
+    takes = PART_DTYPES.get(str(pipeline), {}) if isinstance(pipeline, str) else {}
+    reply["partsWithDtype"] = [p for p in sorted(takes) if not components or p in components]
     # The memory the weights take once loaded, at the dtype a load takes
-    # there (the table's ``auto``), from each file's header on the hub.
+    # there (the table's ``auto``), or at the dtype asked (``--dtype``),
+    # from each file's header on the hub.
+    dtype = request.get("dtype") or machine.get("loadDtype")
+    parts: dict[str, str] = {}
+    if request.get("dtypeParts"):
+        parts = _part_dtypes(
+            request, str(machine.get("device") or "cpu"), str(pipeline),
+            components or None, label,
+        )  # fmt: skip
     reply["weights"].update(
-        _hub_loaded(
-            hub, model, commit, weights, machine.get("loadDtype"), token, reply.get("access")
-        )
+        _hub_loaded(hub, model, commit, weights, dtype, token, reply.get("access"), parts)
     )
     # The card: the publisher's text, cut.
     card = None

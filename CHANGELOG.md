@@ -13,6 +13,20 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- A dtype for a part: a `[models.*]` table's `dtype` may be a table by
+  part, `dtype = { default = "bfloat16", vae = "float32" }`, as the Wan
+  cards load their VAE (and the image-to-video one its image encoder).
+  Taken only for a pipeline class and part whose code casts to that part's
+  dtype (`WanPipeline`'s `vae`; `WanImageToVideoPipeline`'s `vae` and
+  `image_encoder`), each held to the library's line by the drift check;
+  every other part, SDXL's VAE among them (its decode does not cast, so a
+  float32 VAE fails on CUDA and is cast back on `mps`), is refused before
+  any weight is read, naming the parts that can. A workspace overrides the
+  user's file part by part. The parts are in the model's key, the weights
+  are counted at each part's dtype, and the load's line says them.
+  `wfpy models inspect --dtype float16 [--dtype vae=float32]` counts the
+  weights at the dtype of another machine and writes it in the table's
+  lines; `partsWithDtype` says which parts take one.
 - Image to video from a text-to-video model whose configs allow it: a video
   agent with a reference on a model whose class takes no image (Wan 2.2 TI2V
   5B's `WanPipeline`) runs its family's image-to-video class

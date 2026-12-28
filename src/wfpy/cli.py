@@ -1201,6 +1201,7 @@ def _models_hub(args: argparse.Namespace) -> None:
                 workspace=args.workspace,
                 host=args.host,
                 token_env=args.token_env,
+                dtype=args.dtype,
             )
             said = _hub_models.inspect_said
     except KeyboardInterrupt:
@@ -2204,6 +2205,14 @@ def main() -> None:
         default=None,
         help="A variable of the host's environment that holds a hub token, for a gated "
         "model, as a table's token_env (default: no token)",
+    )
+    models_inspect.add_argument(
+        "--dtype",
+        action="append",
+        default=None,
+        help="The dtype the weights are counted at and the table says (float16, bfloat16, "
+        "float32), or a part's (vae=float32), as on another machine; may be given for each "
+        "part (default: the dtype a load takes here)",
     )
     models_inspect.add_argument(
         "--workspace", default=".", help="A path inside the workspace (default: .)"

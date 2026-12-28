@@ -2897,6 +2897,32 @@ class TestGenerationModels:
             tmp_path / "run", stub_python
         )
 
+    def test_a_part_at_another_dtype_is_written_only_where_parts_with_dtype_names_it(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """`dtype = { vae = "float32" }` only for a part `partsWithDtype` names;
+        another part is refused before the load; `inspect --dtype` counts the
+        weights at those dtypes and writes the line."""
+        import test_generation_diffusers as gd
+        from test_hub_models import _hub, _image, _video, _workspace
+
+        _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **gd.WAN_TI2V)
+        _image(tmp_path, "org/vega", 9)
+        workspace = _workspace(tmp_path, stub_python)
+        status, found, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/ti2v", "--dtype", "float16", "--dtype",
+            "vae=float32", "--workspace", workspace, "--json",
+        )  # fmt: skip
+        assert status == 0 and found["partsWithDtype"] == ["vae"]
+        assert 'dtype = { default = "float16", vae = "float32" }' in found["table"]["lines"]
+        status, vega, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+        )
+        assert status == 0 and vega["partsWithDtype"] == []
+        gd.test_a_part_at_a_dtype_of_its_own_is_loaded_where_the_pipeline_casts_to_it(
+            tmp_path / "load", stub_python
+        )
+
     def test_an_mp4_needs_the_video_extra(self, tmp_path, stub_python):
         """`.mp4` needs `wfpy[video]`: without it a firing is refused before
         its first step, naming the extra."""

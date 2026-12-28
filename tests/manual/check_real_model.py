@@ -659,6 +659,22 @@ def drift() -> int:
             "diffusers.schedulers.scheduling_lcm",
         ),
     ]
+    # The parts a table may give a dtype of their own: the lines that cast
+    # to each part's dtype (_model_host.PART_DTYPES), and diffusers' load of
+    # a dtype by part, float32 for a part a dict without a default leaves out.
+    copied += [
+        (text, module)
+        for parts in host.PART_DTYPES.values()
+        for lines in parts.values()
+        for module, text in lines
+    ]
+    copied.append(
+        (
+            'dtype.get(name, dtype.get("default", torch.float32)) if isinstance(dtype, dict) '
+            "else dtype",
+            "diffusers.pipelines.pipeline_utils",
+        )
+    )
     for text, module_name in [*sources.items(), *copied]:
         checked += 1
         if text not in inspect.getsource(importlib.import_module(module_name)):
