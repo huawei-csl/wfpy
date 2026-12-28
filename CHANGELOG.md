@@ -219,7 +219,9 @@ and Claude Code a turn as well.
   the agent's first firing and keeps for the run
   (docs/proposals/generation-agents.md). This part has the fake engine
   only, which writes a PNG or an animated GIF from the seed with the
-  standard library, at most 2048 by 2048 pixels a file; the diffusers
+  standard library, at most 2048 by 2048 pixels a file (a call past it,
+  a real model's own size and frame count, is written with the frames
+  asked, each smaller, and its reply says what was asked); the diffusers
   engine is the second part (below). A workflow whose output ports ask for another extension
   (`.jpg`, `.webp`, `.mp4`) does not run on the fake engine: its firing
   fails with `bad-options`, naming the port.

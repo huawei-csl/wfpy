@@ -2626,11 +2626,42 @@ def test_the_fake_engine_writes_png_and_gif_only(tmp_path: Path) -> None:
     assert "writes .png and .gif files, and output port 'Image' asks for .jpg" in str(err.value)
 
 
-def test_the_fake_engine_has_a_pixel_cap(tmp_path: Path) -> None:
-    flow = _flow(_illustrator(options={"size": "4096x4096"}))
-    with pytest.raises(ModelHostError, match="at most 4,194,304 pixels") as err:
-        _run(flow, tmp_path, _project(tmp_path))
-    assert "output port 'Image' asks for 4096x4096" in str(err.value)
+def test_the_fake_engine_takes_a_real_models_call_and_bounds_what_it_writes(
+    tmp_path: Path,
+) -> None:
+    """A size and a frame count a real model is called at (Wan 2.1 1.3B's
+    832x480 with 81 frames, an image at 4096x4096) run on the fake engine:
+    the frames asked are written, each smaller where the file would hold
+    more than 2048 by 2048 pixels, and the reply says what was asked, as
+    the real engine's does. A size within the bound is written as asked."""
+
+    @agent(prompt="{in.Subject}", transport="local", model="fake",
+           options={"frames": 81, "size": "832x480"})  # fmt: skip
+    class Clip:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Video = Port[File](direction="out", ext=".gif")
+
+    Subjects = _subjects("waves")
+
+    @workflow(outputs={"Video": File, "Image": File, "Small": File})
+    def flow() -> None:
+        s = Subjects()
+        c, i, j = Clip(), _illustrator(options={"size": "4096x4096"})(), _illustrator()()
+        for node in (c, i, j):
+            connect(s.Out, node.Subject)
+        connect(c.Video, "Video")
+        connect(i.Image, "Image")
+        connect(j.Image, "Small")
+
+    out = _run(flow, tmp_path, _project(tmp_path))
+    assert _gif_frames(out["Video"][0]) == 81
+    width, height = struct.unpack("<HH", Path(out["Video"][0]).read_bytes()[6:10])
+    assert width * height * 81 <= 2048 * 2048 and (width, height) == (299, 172)
+    assert _png_facts(out["Image"][0])["size"] == (2048, 2048)
+    assert _png_facts(out["Small"][0])["size"] == (64, 64)
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    assert "Error" not in json.dumps(record.get("error"))
 
 
 # ── Review: the tables ──────────────────────────────────────────────────

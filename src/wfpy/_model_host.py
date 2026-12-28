@@ -676,15 +676,17 @@ def _check_fake_output(output: dict[str, Any], options: dict[str, Any]) -> None:
             f"the fake engine writes .png and .gif files, and output port {port!r} asks for "
             f"{ext or 'no extension'}",
         )
-    width, height = _size(options, (64, 64) if ext == ".png" else (32, 32))
-    frames = int(options.get("frames") or 8) if ext == ".gif" else 1
-    if width * height * frames > _FAKE_MAX_PIXELS:
-        each = f" by {frames} frames" if ext == ".gif" else ""
-        raise HostError(
-            "bad-options",
-            f"the fake engine writes at most {_FAKE_MAX_PIXELS:,} pixels to a file (2048 by "
-            f"2048); output port {port!r} asks for {width}x{height}{each}",
-        )
+
+
+def _written_size(width: int, height: int, frames: int) -> tuple[int, int]:
+    """The size the fake engine writes each frame at: the size asked where
+    the file holds at most `_FAKE_MAX_PIXELS` (its frames counted
+    together), else that size scaled down on both sides, at least 1 by 1;
+    the frame count is always the one asked."""
+    if width * height * frames <= _FAKE_MAX_PIXELS:
+        return width, height
+    scale = (_FAKE_MAX_PIXELS / (width * height * frames)) ** 0.5
+    return max(1, int(width * scale)), max(1, int(height * scale))
 
 
 def _block(ms: int, cancel: Request | None, *, ignore_cancel: bool) -> None:
@@ -768,16 +770,20 @@ def _write_fake(
         **(request.get("parameters") or {}),
     }
     text = json.dumps(facts, sort_keys=True)
+    # The size and the frames asked are said as the real engine says them;
+    # past `_FAKE_MAX_PIXELS` each frame is written smaller (`_written_size`).
     if ext == ".png":
         width, height = _size(options, (64, 64))
-        data = _png(width, height, _colour(seed, 0), text)
         frames = 1
+        written = _written_size(width, height, frames)
+        data = _png(*written, _colour(seed, 0), text)
     elif ext == ".gif":
         width, height = _size(options, (32, 32))
         frames = int(options.get("frames") or 8)
         fps = int(options.get("fps") or 8)
         colours = [_colour(seed, index) for index in range(frames)]
-        data = _gif(width, height, colours, max(1, round(100 / fps)), text)
+        written = _written_size(width, height, frames)
+        data = _gif(*written, colours, max(1, round(100 / fps)), text)
     else:  # pragma: no cover - refused before the steps (_check_fake_output)
         raise HostError("bad-options", f"the fake engine writes .png and .gif files, not {ext}")
     with open(path, "wb") as fp:
@@ -788,6 +794,7 @@ def _write_fake(
         "width": width,
         "height": height,
         "frames": frames,
+        **({"written": list(written)} if written != (width, height) else {}),
     }
 
 

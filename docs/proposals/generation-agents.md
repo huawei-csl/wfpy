@@ -2825,8 +2825,15 @@ says that this variable forbids the download.
     ports ask for another extension (`.jpg`, `.webp`, `.mp4`), which the
     decorator accepts, does not run on the fake engine. Its firing fails with
     `bad-options`, which names the port and the two extensions, before any
-    step. A file is at most 2048 by 2048 pixels (a GIF's frames counted
-    together), refused the same way.
+    step. It takes every size and frame count, as the real engine does, and
+    bounds what it writes: a file holds at most 2048 by 2048 pixels (a GIF's
+    frames counted together), so a call past that (Wan 2.1 1.3B's 832x480
+    with 81 frames) is written with the frames asked, each scaled down on both
+    sides (299x172 there). The reply's `width`, `height` and `frames` and the
+    run's line say what was asked, as the real engine's; `written` gives the
+    size each frame was written at, where it differs. A later node may rely
+    on a file's kind and its frame count, and on a picture's size within the
+    bound; not on a frame's size past it.
   - It runs in a host started with wfpy's own interpreter. The test suite can
     therefore test the process, the protocol, cancelling, the death of a host
     and the seeds on every Python version in CI, with nothing installed.
