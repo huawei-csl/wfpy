@@ -3516,8 +3516,25 @@ Video Diffusion, which makes a video of an image alone) is refused with
 video uses no image input. Image to video uses one, its `reference`, which is
 passed as the pipeline's `image`: a pipeline whose call requires an image
 (`CogVideoXImageToVideoPipeline`) refuses a request without one
-(`bad-options`), and one whose call takes none refuses a reference. A mask is
-refused on a video agent.
+(`bad-options`). A pipeline whose call takes none is given a reference
+through its family's image-to-video class, made of its modules with
+`from_pipe` at the first such request (`VIDEO_IMAGE_FORMS`: `WanPipeline`
+to `WanImageToVideoPipeline`), where the model's configs say that class can
+run its weights (`_image_form_refused`, from diffusers 0.43.0's
+`pipeline_wan_i2v.py`): with the pipeline config's `expand_timesteps` (Wan
+2.2 TI2V 5B) the reference's latents take the first latent frame's place and
+the transformer takes the VAE's `z_dim` channels as for text; without it the
+transformer is given `2 * z_dim + scale_factor_temporal` channels, which a
+text-to-video transformer (Wan 2.1 T2V, 16 channels) does not take, and a
+transformer with an `image_dim` needs an image encoder that a text-to-video
+repository has not. Otherwise, and for a family with no such class, the
+reference is refused (`unsupported-pipeline`) in words that say why, before
+any step. The model is one: the two forms share their modules, its key has
+no form (two agents of one table, one of each task, share one load, as an
+image model's forms do), its memory figures are its load's, and `inspect`
+says the form's verdict from `model_index.json`, `transformer/config.json`
+and `vae/config.json` read on the hub, no weight fetched (a search's row,
+which reads no config, says `unknown`). A mask is refused on a video agent.
 
 **Image to video has not run on a real model.** It is built to the
 pipelines' signatures and tested on the stand-ins only: no permissively

@@ -570,6 +570,36 @@ def drift() -> int:
             'export_to_video(video, "output.mp4", fps=24)',
             "diffusers.pipelines.motif_video.pipeline_motif_video",
         ),
+        # Wan's image to video made of a WanPipeline's modules
+        # (_model_host._image_form_refused, the stand-in's
+        # WanImageToVideoPipeline): the condition in the first frame's place
+        # with expand_timesteps, the latents, the mask and the condition
+        # together without, and the image encoder for a transformer with an
+        # image_dim; from_pipe carries the pipeline's config values over.
+        *(
+            (text, "diffusers.pipelines.wan.pipeline_wan_i2v")
+            for text in (
+                "latent_model_input = (1 - first_frame_mask) * condition + first_frame_mask * "
+                "latents",
+                "latent_model_input = torch.cat([latents, condition], dim=1)"
+                ".to(transformer_dtype)",
+                "return latents, torch.concat([mask_lat_size, latent_condition], dim=1)",
+                "mask_lat_size = mask_lat_size.view(batch_size, -1, "
+                "self.vae_scale_factor_temporal, latent_height, latent_width)",
+                "if self.transformer is not None and "
+                "self.transformer.config.image_dim is not None:",
+                '_optional_components = ["transformer", "transformer_2", "image_encoder", '
+                '"image_processor"]',
+            )
+        ),
+        (
+            "self.register_to_config(expand_timesteps=expand_timesteps)",
+            "diffusers.pipelines.wan.pipeline_wan",
+        ),
+        (
+            "k in optional_kwargs and k not in passed_pipe_kwargs",
+            "diffusers.pipelines.pipeline_utils",
+        ),
         # Pillow keeps a GIF frame's time in hundredths of a second, and
         # merges a frame equal to the one before it.
         ('duration = int(im.encoderinfo["duration"] / 10)', "PIL.GifImagePlugin"),
@@ -633,6 +663,8 @@ def drift() -> int:
         checked += 1
         if text not in inspect.getsource(importlib.import_module(module_name)):
             differences.append(f"{module_name} no longer says {text!r}")
+    checked += 1
+    differences += _wan_defaults_hold(host)
     checked += 2
     differences += _download_progress_holds()
     differences += _hub_cache_rule_holds()
@@ -689,6 +721,31 @@ def drift() -> int:
     if not differences:
         print("  no difference")
     return len(differences)
+
+
+def _wan_defaults_hold(host: Any) -> list[str]:
+    """The defaults `_model_host.WAN_CONFIG_DEFAULTS` gives a config that
+    leaves a value out, against the library's ``__init__`` of each, and
+    the image-to-video class of each family `VIDEO_IMAGE_FORMS` names."""
+    import diffusers
+
+    owners = {
+        "in_channels": diffusers.WanTransformer3DModel,
+        "image_dim": diffusers.WanTransformer3DModel,
+        "z_dim": diffusers.AutoencoderKLWan,
+        "scale_factor_temporal": diffusers.AutoencoderKLWan,
+        "expand_timesteps": diffusers.WanImageToVideoPipeline,
+    }
+    said = []
+    for key, value in host.WAN_CONFIG_DEFAULTS.items():
+        real = inspect.signature(owners[key].__init__).parameters[key].default
+        if real != value:
+            said.append(f"{owners[key].__name__}'s {key} defaults to {real!r}, not {value!r}")
+    for text_to_video, image_to_video in host.VIDEO_IMAGE_FORMS.items():
+        for name in (text_to_video, image_to_video):
+            if not hasattr(diffusers, name):
+                said.append(f"diffusers has no {name}")
+    return said
 
 
 def _index_first_holds() -> list[str]:

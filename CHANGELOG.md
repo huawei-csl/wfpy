@@ -13,6 +13,18 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- Image to video from a text-to-video model whose configs allow it: a video
+  agent with a reference on a model whose class takes no image (Wan 2.2 TI2V
+  5B's `WanPipeline`) runs its family's image-to-video class
+  (`WanImageToVideoPipeline`), made of the loaded modules with `from_pipe`,
+  where the library's own code says that class runs the weights (the
+  pipeline config's `expand_timesteps`, the transformer's channels and
+  `image_dim`); otherwise the reference is refused in words that say why
+  (Wan 2.1 T2V's transformer of 16 channels). One table gives both tasks
+  and one load serves both. `wfpy models inspect --task image-to-video`
+  says it from the repository's configs, no weight fetched; a search row
+  says `unknown`. A text-to-video model of a family with no such class
+  given a reference is now `unsupported-pipeline`, not `bad-options`.
 - A model a `local` generation agent names is a dependency of the workflow,
   as an import is. `wfpy models needed <workflow>.py [--workflow NAME]
   [--workspace DIR] [--json] [--sizes]` says each model and LoRA the

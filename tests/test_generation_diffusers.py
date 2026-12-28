@@ -6483,10 +6483,14 @@ def _video_pipeline(
     cls: str = "CogVideoXPipeline",
     tokenizer: str = "spiece",
     transformer: dict[str, Any] | None = None,
+    vae: dict[str, Any] | None = None,
+    pipeline: dict[str, Any] | None = None,
 ) -> Path:
     """A video pipeline's folder as diffusers saves CogVideoX-2b's: a T5
     tokenizer of one SentencePiece file (``spiece``) and no tokenizer.json,
-    or one with it (``json``); the components of the class ``cls``."""
+    or one with it (``json``); the components of the class ``cls``; the
+    transformer's and the VAE's configs, and the pipeline's own values of
+    its model_index.json (``expand_timesteps``)."""
     family = {
         "CogVideoXPipeline": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
         "CogVideoXImageToVideoPipeline": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
@@ -6500,15 +6504,16 @@ def _video_pipeline(
             "UNetSpatioTemporalConditionModel",
         ),
     }
-    vae, model = family[cls]
+    vae_class, model = family[cls]
     index = {
         "_class_name": cls,
         "_diffusers_version": "0.43.0",
         "transformer": ["diffusers", model],
-        "vae": ["diffusers", vae],
+        "vae": ["diffusers", vae_class],
         "text_encoder": ["transformers", "T5EncoderModel"],
         "tokenizer": ["transformers", "T5Tokenizer"],
         "scheduler": ["diffusers", "CogVideoXDDIMScheduler"],
+        **(pipeline or {}),
     }
     root.mkdir(parents=True, exist_ok=True)
     (root / "model_index.json").write_text(json.dumps(index))
@@ -6516,6 +6521,7 @@ def _video_pipeline(
         (root / component).mkdir(exist_ok=True)
         (root / component / "config.json").write_text("{}")
     (root / "transformer" / "config.json").write_text(json.dumps(transformer or {}))
+    (root / "vae" / "config.json").write_text(json.dumps(vae or {}))
     _safetensors(root / "transformer" / "diffusion_pytorch_model.safetensors", 4)
     _safetensors(root / "vae" / "diffusion_pytorch_model.safetensors", 1)
     _safetensors(root / "text_encoder" / "model.safetensors", 1)
@@ -6804,7 +6810,7 @@ def test_image_to_video_takes_the_reference_as_its_first_frame(
 ) -> None:
     """A pipeline whose call takes an image is given the reference; one
     that requires it refuses a request without it, and a text-to-video
-    pipeline refuses a reference."""
+    pipeline of a family with no image-to-video form refuses a reference."""
     i2v = _video_pipeline(tmp_path / "models" / "i2v", cls="CogVideoXImageToVideoPipeline")
     t2v = _video_pipeline(tmp_path / "models" / "t2v")
     picture = _picture(tmp_path, "first", 96, 64)
@@ -6825,11 +6831,174 @@ def test_image_to_video_takes_the_reference_as_its_first_frame(
     assert call["image"] == [96, 64, "RGB"]
     assert needs.value.code == "bad-options"
     assert "CogVideoXImageToVideoPipeline makes a video from an image" in str(needs.value)
-    assert takes_none.value.code == "bad-options"
-    assert "CogVideoXPipeline takes no image, which a reference image gives" in str(
-        takes_none.value
+    assert takes_none.value.code == "unsupported-pipeline"
+    assert str(takes_none.value).endswith(
+        "CogVideoXPipeline takes no image, which a reference image gives, and the engine makes "
+        "no image-to-video form of CogVideoXPipeline"
     )
     assert mask.value.code == "bad-options" and "not mask, reference" in str(mask.value)
+
+
+#: Wan 2.2 TI2V 5B's configs, as its repository writes them: the pipeline's
+#: expand_timesteps, a transformer of 48 channels, a VAE of z_dim 48.
+WAN_TI2V = {
+    "pipeline": {"expand_timesteps": True, "boundary_ratio": None},
+    "transformer": {"in_channels": 48, "out_channels": 48, "image_dim": None},
+    "vae": {"z_dim": 48, "scale_factor_temporal": 4, "scale_factor_spatial": 16},
+}
+#: Wan 2.1 T2V 1.3B's: no expand_timesteps, 16 channels, z_dim 16.
+WAN_T2V = {
+    "pipeline": {"boundary_ratio": None, "expand_timesteps": False},
+    "transformer": {"in_channels": 16, "out_channels": 16, "image_dim": None},
+    "vae": {"z_dim": 16},
+}
+
+
+def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """WanPipeline's call takes no image; WanImageToVideoPipeline, made of
+    its modules with ``from_pipe`` once, runs the weights of a model whose
+    pipeline config sets expand_timesteps (Wan 2.2 TI2V): a reference goes
+    to it, a prompt alone to the loaded class, one load for both. A model
+    without it (Wan 2.1 T2V) is refused before any call, in words naming
+    its channels, and keeps making text to video; so is one whose
+    transformer takes an image encoder's embeddings."""
+    ti2v = _video_pipeline(tmp_path / "models" / "ti2v", cls="WanPipeline", **WAN_TI2V)
+    t2v = _video_pipeline(tmp_path / "models" / "t2v", cls="WanPipeline", **WAN_T2V)
+    encoder = {**WAN_TI2V, "transformer": {"in_channels": 48, "image_dim": 1280}}
+    embeds = _video_pipeline(tmp_path / "models" / "embeds", cls="WanPipeline", **encoder)
+    picture = _picture(tmp_path, "first", 96, 64)
+    refused: dict[str, ModelHostError] = {}
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(ti2v), timeout=60)
+        plain = _video_generate(tmp_path, ti2v, {"steps": 1, "size": "64x48", "frames": 9})
+        first = host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
+        host.request(plain, timeout=60)
+        host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
+        for folder in (t2v, embeds):
+            host.request(_video_load(folder), timeout=60)
+            request = _video_generate(tmp_path, folder, {"steps": 1, "size": "64x48"})
+            with pytest.raises(ModelHostError) as error:
+                host.request({**request, "inputs": {"reference": picture}}, timeout=60)
+            refused[folder.name] = error.value
+            host.request(request, timeout=60)
+    assert first["pipeline"] == "WanImageToVideoPipeline"
+    assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [
+        str(ti2v), str(t2v), str(embeds)
+    ]  # fmt: skip
+    assert [(e["auto"], e["source"]) for e in _events(tmp_path, "from_pipe")] == [
+        ("WanImageToVideoPipeline", "WanPipeline")
+    ]
+    calls = [(c["pipeline"], c["image"]) for c in _events(tmp_path, "pipe.call")]
+    assert calls == [
+        ("WanImageToVideoPipeline", [96, 64, "RGB"]),
+        ("WanPipeline", None),
+        ("WanImageToVideoPipeline", [96, 64, "RGB"]),
+        ("WanPipeline", None),
+        ("WanPipeline", None),
+    ]
+    assert [e["expand_timesteps"] for e in _events(tmp_path, "pipe.image_form")] == [True, True]
+    assert refused["t2v"].code == "unsupported-pipeline"
+    assert str(refused["t2v"]).endswith(
+        "WanPipeline takes no image, which a reference image gives, and its transformer takes "
+        "16 channels, and WanImageToVideoPipeline gives it 36: the latents, the first frame's "
+        "mask and the reference's latents (its model_index.json sets no expand_timesteps)"
+    )
+    assert refused["embeds"].code == "unsupported-pipeline"
+    assert "its transformer takes an image encoder's embeddings (image_dim), and the model has no "
+    "image encoder" in str(refused["embeds"])
+    assert not _events(tmp_path, "pipe.failed")
+
+
+def _animate(options: dict[str, Any]) -> Any:
+    @agent(prompt="the cabin, snow falling", transport="local", model="v", options=options)
+    class Animate:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Video = Port[File](direction="out", ext=".gif")
+
+    return Animate
+
+
+def test_a_text_to_video_and_an_image_to_video_agent_of_one_table_share_one_load(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """One table of Wan 2.2 TI2V, an agent of each task: one load, the
+    image-to-video form made of its modules for the agent with a
+    reference."""
+    options = {"steps": 1, "frames": 9, "size": "64x48"}
+    film, animate = _director(exts=(".gif",), options=options), _animate(options)
+    Subjects = _subjects("waves on a shore")
+
+    @workflow(inputs={"Reference": File}, outputs={"Video": File, "Moved": File})
+    def both() -> None:
+        s, f, a = Subjects(), film(), animate()
+        connect(s.Out, f.Subject)
+        connect("Reference", a.Reference)
+        connect(f.Video, "Video")
+        connect(a.Video, "Moved")
+
+    table = _video_model(tmp_path, cls="WanPipeline", **WAN_TI2V)
+    picture = _picture(tmp_path, "cabin", 64, 48)
+    out = _run(both, tmp_path, _project(tmp_path, stub_python, table), {"Reference": picture})
+    assert out["Video"] and out["Moved"]
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+    assert [e["auto"] for e in _events(tmp_path, "from_pipe")] == ["WanImageToVideoPipeline"]
+    calls = sorted((c["pipeline"], c["image"]) for c in _events(tmp_path, "pipe.call"))
+    assert calls == [("WanImageToVideoPipeline", [64, 48, "RGB"]), ("WanPipeline", None)]
+
+
+def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -> None:
+    """What the engine's rule refuses is what the stand-in (and the library
+    it copies) fails on at its first step, and what it lets through runs:
+    the pipeline made by from_pipe and called without the engine's check."""
+    script = (
+        "import json, sys\n"
+        "import diffusers\n"
+        "sys.path.insert(0, sys.argv[2])\n"
+        "import _model_host as h\n"
+        "from PIL import Image\n"
+        "said = {}\n"
+        "for name, folder in json.loads(sys.argv[1]).items():\n"
+        "    pipe = diffusers.WanPipeline.from_pretrained(folder)\n"
+        "    made = diffusers.WanImageToVideoPipeline.from_pipe(pipe)\n"
+        "    why = h._image_form_refused('WanImageToVideoPipeline', pipe.config,\n"
+        "        [pipe.transformer.config], pipe.vae.config)\n"
+        "    try:\n"
+        "        made(image=Image.new('RGB', (64, 48)), prompt='p', height=48, width=64,\n"
+        "             num_frames=5, num_inference_steps=1)\n"
+        "        ran = True\n"
+        "    except Exception:\n"
+        "        ran = False\n"
+        "    said[name] = [why is None, ran]\n"
+        "print(json.dumps(said))\n"
+    )
+    cases = {
+        "ti2v": WAN_TI2V,
+        "t2v": WAN_T2V,
+        "concat": {"transformer": {"in_channels": 36}, "vae": {"z_dim": 16}},
+        "embeds": {**WAN_TI2V, "transformer": {"in_channels": 48, "image_dim": 1280}},
+        "wide": {**WAN_TI2V, "transformer": {"in_channels": 16}},
+    }
+    folders = {
+        name: str(_video_pipeline(tmp_path / name, cls="WanPipeline", **layout))
+        for name, layout in cases.items()
+    }
+    env = {**_child_env(tmp_path), "WFPY_STUB_LOG": str(tmp_path / "stub.jsonl")}
+    done = subprocess.run(
+        [stub_python, "-c", script, json.dumps(folders), str(Path(host_program.__file__).parent)],
+        capture_output=True, text=True, env=env, timeout=60, check=False,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr
+    said = json.loads(done.stdout.strip().splitlines()[-1])
+    assert said == {
+        "ti2v": [True, True],
+        "t2v": [False, False],
+        "concat": [True, True],
+        "embeds": [False, False],
+        "wide": [False, False],
+    }
 
 
 def test_an_mp4_needs_the_video_extra_and_is_refused_before_a_step(

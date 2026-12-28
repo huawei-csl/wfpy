@@ -176,9 +176,11 @@ twice, each time with all its steps. On a GV100 of 32 GB,
 `zai-org/CogVideoX-2b` (the repository once named `THUDM/CogVideoX-2b`, a name
 that still redirects to it) made its default of 49 frames at 720x480 in 50
 steps in about seven minutes. Image to video (a reference image as
-the first frame) is built for pipelines that take one, and tested only on
-stand-ins: it has not run on a real model, because no permissively licensed
-checkpoint that this GPU can run was approved for the tests.
+the first frame) is built for pipelines that take one, and for a
+text-to-video model whose configs let its family's image-to-video class run
+its weights (Wan 2.2 TI2V 5B, one table for both tasks, one load), and tested
+only on stand-ins: it has not run on a real model, because no permissively
+licensed checkpoint that this GPU can run was approved for the tests.
 
 A video agent's VAE decodes in tiles unless its options say `vae_tiling:
 false`; the model table's `vae_tiling = false` has no effect on it. The decode

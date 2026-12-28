@@ -2864,6 +2864,39 @@ class TestGenerationModels:
             with pytest.raises(TypeError, match="strength"):
                 changed(strength)
 
+    def test_a_text_to_video_model_whose_configs_allow_it_gives_both_tasks_on_one_load(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """Where `inspect --task image-to-video` says `runs` and the form's
+        class is not the repository's `pipeline`, one table gives both tasks
+        and the two agents share one loaded model; a search for
+        `image-to-video` lists only what the hub files under that task, and
+        a search row that depends on the configs is `unknown`."""
+        import test_generation_diffusers as gd
+        from test_hub_models import _hub, _video, _workspace
+
+        _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **gd.WAN_TI2V)
+        _video(tmp_path, "org/listed", 5, cls="WanPipeline", tag="image-to-video")
+        workspace = _workspace(tmp_path, stub_python)
+        status, found, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/ti2v", "--task", "image-to-video",
+            "--workspace", workspace, "--json",
+        )  # fmt: skip
+        assert status == 0 and found["verdict"] == "runs"
+        assert found["pipeline"] == "WanPipeline"
+        assert found["forms"]["image-to-video"]["class"] == "WanImageToVideoPipeline"
+        status, listed, _ = _hub(
+            monkeypatch, capsys, "search", "--task", "image-to-video", "--workspace",
+            workspace, "--json",
+        )  # fmt: skip
+        assert status == 0
+        assert [(r["model"], r["verdict"]) for r in listed["models"]] == [
+            ("org/listed", "unknown")
+        ]
+        gd.test_a_text_to_video_and_an_image_to_video_agent_of_one_table_share_one_load(
+            tmp_path / "run", stub_python
+        )
+
     def test_an_mp4_needs_the_video_extra(self, tmp_path, stub_python):
         """`.mp4` needs `wfpy[video]`: without it a firing is refused before
         its first step, naming the extra."""

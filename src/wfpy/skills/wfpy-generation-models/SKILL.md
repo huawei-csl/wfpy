@@ -57,7 +57,8 @@ Run it in the project folder. Each row has a `verdict`:
 - `refused`: wfpy will not load it (`code`, `reason`), a repository with no
   `model_index.json` among them (a LoRA, a model in one file). Drop it. Do not look for
   a way around the reason.
-- `unknown`: the listing names no class. Inspect it if it is otherwise what they want.
+- `unknown`: the listing names no class, or the task depends on the model's configs,
+  which a search does not read. Inspect it if it is otherwise what they want.
 
 Rows come most downloaded first, which is not best first. `gated` true means the hub
 asks an account to accept the model's conditions before its files can be read.
@@ -231,6 +232,13 @@ class Illustrate:
   `{"Picture": "reference", "Mask": "mask"}` for ports `Picture` and `Mask`.
 - **Video**: `frames` and `fps` as the card gives them. Too few steps give a nearly
   blank video, and nothing catches it.
+- **Image to video from a text-to-video model.** Where `inspect --task image-to-video`
+  says `runs` and its `forms["image-to-video"].class` is not the `pipeline` the
+  repository names (Wan 2.2 TI2V: `WanPipeline`, run as `WanImageToVideoPipeline`), one
+  table gives both tasks: an agent with an image input makes video from it, an agent
+  without one makes video from text, and the two share one loaded model. A search for
+  `image-to-video` lists only the models the hub files under that task: search
+  `text-to-video` too, and inspect each for `image-to-video`.
 - **`seed` is the person's, not the card's.** wfpy derives each firing's seed from it
   (0 when it is left out), the agent's place in the graph and the firing's number: the
   same workflow gives the same seeds at every run, and each firing its own. Another

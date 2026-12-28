@@ -472,6 +472,22 @@ class DiffusionPipeline:
     ) -> DiffusionPipeline:
         return AutoPipelineForText2Image.from_pretrained(pretrained_model_name_or_path, **kwargs)
 
+    @classmethod
+    def from_pipe(cls, pipeline: Any, **kwargs: Any) -> Any:
+        """As diffusers': a pipeline of ``cls`` whose modules are
+        ``pipeline``'s, the configuration values ``cls`` takes carried over,
+        an optional module ``pipeline`` has not None."""
+        stub.record("from_pipe", auto=cls.__name__, source=type(pipeline).__name__)
+        made = cls.__new__(cls)
+        made.__dict__.update(pipeline.__dict__)
+        taken = dict(getattr(cls(), "config", None) or {})
+        carried = dict(getattr(pipeline, "config", None) or {})
+        made.config = _FrozenDict({k: carried.get(k, v) for k, v in taken.items()})
+        for optional in ("image_encoder", "transformer_2"):
+            if not hasattr(made, optional):
+                setattr(made, optional, None)
+        return made
+
     def to(self, *args: Any, **kwargs: Any) -> DiffusionPipeline:
         device = args[0] if args else kwargs.get("device")
         stub.record("pipe.to", pipeline=type(self).__name__, device=str(device))
@@ -1088,6 +1104,13 @@ class _VideoPipeline(DiffusionPipeline):
         super().__init__(path, dtype)
         del self.unet, self.vae_scale_factor, self.image_processor
         self.vae = self._vae(self.dtype)
+        # Its VAE's configuration, from the folder's vae/config.json.
+        values: dict[str, Any] = {"force_upcast": False}
+        vae_config = os.path.join(path, "vae", "config.json")
+        if os.path.exists(vae_config):
+            with builtins.open(vae_config, encoding="utf-8") as fp:
+                values.update(json.load(fp))
+        self.vae.config = _FrozenDict(values)
         self.transformer = self._transformer(path)
         self.vae_scale_factor_spatial = self._spatial
         self.vae_scale_factor_temporal = self._temporal
@@ -1317,6 +1340,80 @@ class WanPipeline(_VideoPipeline):
         return self._video(call, max(num_frames, 1), width, height)
 
 
+class WanImageToVideoPipeline(_VideoPipeline):
+    """Wan's image to video, as diffusers 0.43.0's: made of a WanPipeline's
+    modules by ``from_pipe`` (its pipeline config's ``expand_timesteps``
+    carried over), its optional image encoder None. A transformer with an
+    ``image_dim`` is given the image encoder's embeddings (``encode_image``,
+    which fails without one), and its first step gives the transformer
+    ``z_dim`` channels with ``expand_timesteps``, ``2 * z_dim +
+    scale_factor_temporal`` without, which a transformer of other
+    ``in_channels`` refuses (a RuntimeError of its patch embedding)."""
+
+    _vae = AutoencoderKLWan
+    _transformer = WanTransformer3DModel
+    _checked = 16
+
+    def __init__(self, path: str = "", dtype: Any = None) -> None:
+        super().__init__(path, dtype)
+        self.transformer_2: Any = None
+        self.image_encoder: Any = None
+        self.config = _FrozenDict({"expand_timesteps": False, "boundary_ratio": None})
+
+    @property
+    def do_classifier_free_guidance(self) -> bool:
+        return self._guidance_scale > 1.0
+
+    def __call__(
+        self,
+        image: Any,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int = 480,
+        width: int = 832,
+        num_frames: int = 81,
+        num_inference_steps: int = 50,
+        guidance_scale: float = 5.0,
+        guidance_scale_2: float | None = None,
+        num_videos_per_prompt: int | None = 1,
+        generator: Any = None,
+        latents: Any = None,
+        prompt_embeds: Any = None,
+        negative_prompt_embeds: Any = None,
+        image_embeds: Any = None,
+        last_image: Any = None,
+        output_type: str | None = "np",
+        return_dict: bool = True,
+        attention_kwargs: Any = None,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        max_sequence_length: int = 512,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
+        config = self.transformer.config
+        if config.get("image_dim") is not None and image_embeds is None:
+            if self.image_encoder is None:
+                raise AttributeError("'NoneType' object has no attribute 'parameters'")
+        vae = self.vae.config
+        z_dim = int(vae.get("z_dim", 16))
+        expand = bool(self.config.get("expand_timesteps"))
+        given = z_dim if expand else 2 * z_dim + int(vae.get("scale_factor_temporal", 4))
+        channels = int(config.get("in_channels", 16))
+        if channels != given:
+            stub.record("pipe.failed", at="first step", given=given, channels=channels)
+            raise RuntimeError(
+                f"Given groups=1, weight of size [5120, {channels}, 1, 2, 2], expected input"
+                f"[2, {given}, 21, 60, 104] to have {channels} channels, but got {given} "
+                "channels instead"
+            )
+        if num_frames % self.vae_scale_factor_temporal != 1:
+            stub.record("pipe.warning", text="`num_frames - 1` has to be divisible by 4")
+            num_frames = num_frames // self.vae_scale_factor_temporal * self._temporal + 1
+        stub.record("pipe.image_form", expand_timesteps=expand)
+        return self._video(call, max(num_frames, 1), width, height)
+
+
 class LTXPipeline(_VideoPipeline):
     """LTX's factors are its VAE's compression ratios: the pipeline has no
     ``vae_scale_factor_spatial``, and its video processor holds the 32."""
@@ -1526,6 +1623,10 @@ def _load(cls: Any, path: str, kwargs: dict[str, Any]) -> Any:
     with stub.building(path):
         time.sleep(stub.number("LOAD_S", 0))
         made = cls(path, kwargs.get("torch_dtype"))
+    # Its configuration: the values of model_index.json that are not modules.
+    made.config = _FrozenDict(
+        {k: v for k, v in index.items() if not isinstance(v, list) and not k.startswith("_")}
+    )
     scheduler = index.get("scheduler") or [None, None]
     if scheduler[1] in globals():
         config = os.path.join(path, "scheduler", "scheduler_config.json")
