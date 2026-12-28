@@ -38,11 +38,21 @@ From then on every `downloading` event (one a second) carries:
 | `bytesChecked` | int | the bytes of files continued from a download that did not finish that wfpy has read to hold them to their hash, all files together: such a file is read whole once its last byte is there, before it becomes the cache's, and no byte arrives meanwhile (about 200 s for 20 GB on a disk of 100 MB/s) |
 | `checking` | object or null | `{"name": ..., "bytes": ..., "bytesChecked": ...}`: the file being held to its hash now and how much of it is read; null when none is |
 
-Before the hub has answered (the first event, which has `cache`), and with a
-huggingface_hub that has no `dry_run`, these fields are absent: the event
-then has only what it had before, `bytes` (what the model's folder holds on
-disk) and `seconds`. A reader shows a figure only where its field is there
-and not null; wfpy never invents a total.
+Every `downloading` event has `bytes` and `seconds`, as before these fields
+were added: `bytes` is what the download has added on disk under the
+repository's blobs folder since it began (whole files and partial ones,
+measured by the host whatever the hub says, so another process writing
+there at the same time is counted too), and `seconds` its time so far. The
+first event, which has `cache`, `model` and `revision`, says 0 of both. A
+LoRA's events add `lora` and `weightName`. Before the hub has answered (the
+first event), and with a huggingface_hub that has no `dry_run`, the fields of
+the table are absent, and `bytes` is the only figure; once they are there,
+`bytesDone` is the one that says how far the download is, and `bytes` can
+differ from it (it counts nothing that was on disk when the download
+began, the parts kept from a download before included, and it falls when a
+partial file is removed to be fetched again). A reader shows a
+figure only where its field is there and not null; wfpy never invents a
+total.
 
 `downloaded` adds `filesTotal`, `filesCached`, `bytesTotal`, `bytesCached`,
 `bytesKept`, `bytesDone`, `bytesPerSecond` (the mean over the whole download) and
@@ -76,7 +86,8 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
     has ended, which the next pull goes on from (null where no download
     began);
   - `"discarded"`: `wfpy models pull NAME --discard` only, which
-    downloads nothing: `partials` and `bytesKept`, what it removed;
+    downloads nothing: `partialsKept` and `bytesKept`, the partial files
+    and their bytes it removed (0 and 0 where there was nothing);
   - `"failed"`: `code` (one of the host's error codes, as
     `download-failed`, `not-cached`, `unsafe-model`, or `refused` for what
     wfpy refuses before a host is asked) and `message`; exit status 1, or

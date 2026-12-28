@@ -2347,6 +2347,83 @@ def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
     assert len(_events(tmp_path, "download.files")) == 1
 
 
+def _end_fields_documented() -> dict[str, set[str]]:
+    """Each ``end`` outcome of ``--json-lines`` and the fields
+    docs/model-downloads.md names for it (its backquoted names, a value's
+    words in parentheses left out)."""
+    text = (Path(__file__).resolve().parent.parent / "docs" / "model-downloads.md").read_text()
+    part = text[text.index('- `{"event": "end", "outcome": ...}`') :]
+    part = part[: part.index("\n\nA process that ends")]
+    said: dict[str, set[str]] = {}
+    for outcome, body in re.findall(r'- `"(\w+)"`: (.*?)(?=\n  - `"|\Z)', part, re.S):
+        body = re.sub(r"\([^()]*\)", "", body.replace("\n", " "))
+        said[outcome] = set(re.findall(r"`([A-Za-z]+)`", body))
+    return said
+
+
+def test_each_end_of_a_json_lines_pull_writes_the_fields_the_document_names(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """docs/model-downloads.md held to the writer: each outcome of a real
+    ``wfpy models pull --json-lines`` (a download, a model whole already, a
+    Ctrl-C, ``--discard``, a refusal) writes the fields the document names
+    for it, and none it does not name."""
+    documented = _end_fields_documented()
+    assert set(documented) == {"done", "stopped", "discarded", "failed"}, documented
+    common = {"v", "event", "name", "kind", "outcome"}
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        WFPY_STUB_DOWNLOAD_S=1.5,
+    )
+    # Stopped: a Ctrl-C once the download is under way.
+    script = tmp_path / "pull.py"
+    script.write_text(_PULL_JSON)
+    proc = subprocess.Popen(
+        [sys.executable, str(script)],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None
+        while json.loads(_line(proc.stdout, "{", 60)).get("filesDone") is None:
+            pass
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    ends = {"stopped": _json_lines(out)[-1]}
+    monkeypatch.chdir(Path(source).parent)
+
+    def end(*argv: str) -> dict[str, Any]:
+        _cli(monkeypatch, "models", "pull", *argv, "--json-lines")
+        return dict(_json_lines(capsys.readouterr().out)[-1])
+
+    ends["discarded"] = end("vega", "--discard")
+    _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n')
+    ends["done"] = end("vega")
+    whole = end("vega")
+    ends["failed"] = end("vega", "--host", "other")
+    for outcome, line in ends.items():
+        assert line["outcome"] == outcome, (outcome, line)
+        assert set(line) - common == documented[outcome], (outcome, line)
+    # A model whole already: the end of a download less what only a
+    # download has (the document's "for a download").
+    assert whole["downloaded"] is False
+    assert set(whole) - common == {"downloaded", "path", "files", "bytes"}
+
+
 def test_a_size_the_hub_does_not_give_makes_no_total(
     tmp_path: Path,
     stub_python: str,
