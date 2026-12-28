@@ -1160,6 +1160,15 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- An ACP agent runs on `agent-client-protocol` 1.1 and 1.2 alike. SDK 1.2
+  drops a notification the protocol names and wfpy's client does not
+  implement (`auth/status_update`, the new `quota/status_update`) itself,
+  where 1.1 refused it and wfpy's wrapper dropped it; a notification the SDK
+  has no route for is still dropped by the wrapper, with one warning line
+  that names it, on both. `quota/status_update` is now dropped without a
+  word on 1.1 as on 1.2. The test that held the SDK's refusal of
+  `auth/status_update` as its premise failed on 1.2; the tests now hold what
+  wfpy needs of either version, through the connection's own receive loop.
 - An edit of a file that does not parse ("Add to Diagram" on a file drawn
   as a partial graph, and every other op of the sidecar's edits) answered
   `internal_error` with the parser's text. It is refused with

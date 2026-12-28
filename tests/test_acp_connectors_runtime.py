@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import asyncio
+import logging
 import os
 import types
 
@@ -450,10 +451,17 @@ class TestNotificationsTheSdkDoesNotKnow:
 
         _drop_unrouted_notifications(types.SimpleNamespace())
 
+    # A method no version of the protocol names, and two the protocol names
+    # that wfpy's client does not implement: SDK 1.1 refuses those two (it
+    # has no route for `quota/status_update`, and none implemented for
+    # `auth/status_update`), SDK 1.2 drops them itself.
+    UNKNOWN = "wfpy/never_heard_of"
+    UNIMPLEMENTED = ("auth/status_update", "quota/status_update")
+
     def test_the_sdks_own_connection_is_the_one_wrapped(self):
-        """Against the SDK itself: its router has no route for the method, and
-        its connection keeps the handler where the wrapper looks for it. When
-        an SDK release moves either, this is the test that says so."""
+        """Against the SDK itself: its router refuses a method it has no route
+        for, and its connection keeps the handler where the wrapper looks for
+        it. When an SDK release moves either, this is the test that says so."""
         import acp
         from acp.client.connection import ClientSideConnection
 
@@ -471,12 +479,87 @@ class TestNotificationsTheSdkDoesNotKnow:
 
         async def drive():
             connection = ClientSideConnection(SimpleClient(), Transport(), listening=False)
+            # The premise, on every version: the wrapper has work to do.
             with pytest.raises(acp.RequestError, match="Method not found"):
-                await connection._conn._handler("auth/status_update", {}, True)
+                await connection._conn._handler(self.UNKNOWN, {}, True)
             _drop_unrouted_notifications(connection)
-            assert await connection._conn._handler("auth/status_update", {}, True) is None
+            # Whether the SDK refuses one the protocol names or drops it, the
+            # wrapped handler answers each with nothing.
+            for method in (self.UNKNOWN, *self.UNIMPLEMENTED):
+                assert await connection._conn._handler(method, {}, True) is None, method
 
         asyncio.run(drive())
+
+    def test_the_connection_reads_them_through_the_wrapper(self, caplog):
+        """Through the connection's own receive loop, as an agent's lines
+        arrive: the notifications wfpy does not handle fail nothing and log
+        no traceback, the one it handles still reaches the client, and an
+        unknown request still gets its error. The same on every SDK version:
+        what the SDK drops itself and what the wrapper drops look alike."""
+        from acp.client.connection import ClientSideConnection
+
+        from wfpy.acp_client import SimpleClient, _drop_unrouted_notifications
+
+        class Transport:
+            def __init__(self):
+                self.inbox = asyncio.Queue()
+                self.replies = {}
+                self.replied = asyncio.Event()
+
+            async def send(self, message):
+                if "id" in message and "method" not in message:
+                    self.replies[message["id"]] = message
+                    if len(self.replies) == 2:
+                        self.replied.set()
+
+            async def receive(self):
+                return await self.inbox.get()
+
+            async def close(self):
+                pass
+
+        def notification(method, params):
+            return {"jsonrpc": "2.0", "method": method, "params": params}
+
+        async def drive():
+            transport = Transport()
+            client = SimpleClient()
+            connection = ClientSideConnection(client, transport)
+            _drop_unrouted_notifications(connection)
+            for method in (self.UNKNOWN, *self.UNIMPLEMENTED, "_auth/status_update"):
+                transport.inbox.put_nowait(notification(method, {}))
+            transport.inbox.put_nowait(notification("session/update", {
+                "sessionId": "s",
+                "update": {"sessionUpdate": "agent_message_chunk",
+                           "content": {"type": "text", "text": "an answer"}},
+            }))
+            # Two requests last. A notification is handled to its end in one
+            # step of the loop, and a reply takes several: the replies are
+            # sent after the notifications before them were handled.
+            permission = {
+                "sessionId": "s",
+                "toolCall": {"toolCallId": "c", "title": "Run ls"},
+                "options": [{"optionId": "o", "kind": "allow_once", "name": "Allow"}],
+            }
+            for request_id, method, params in ((1, "wfpy/never_heard_of_either", {}),
+                                               (2, "session/request_permission", permission)):
+                transport.inbox.put_nowait(
+                    {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+                )
+            await asyncio.wait_for(transport.replied.wait(), timeout=10)
+            await connection.close()
+            return client, transport.replies
+
+        with caplog.at_level("INFO"):
+            client, replies = asyncio.run(drive())
+        assert client.response_text == "an answer"
+        assert replies[1]["error"]["code"] == -32601
+        assert replies[2]["result"] == {"outcome": {"outcome": "selected", "optionId": "o"}}
+        said = [(r.levelname, r.getMessage())
+                for r in caplog.records if r.levelno >= logging.WARNING]
+        unknown = f"The agent sent a notification wfpy does not know: {self.UNKNOWN} (ignored)"
+        assert said == [("WARNING", unknown)]
+        assert not [r for r in caplog.records if r.exc_info]
 
 
 class TestWhenAcpFails:
