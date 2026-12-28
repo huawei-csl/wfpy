@@ -2101,7 +2101,10 @@ class _DownloadLines:
 
     def event(self, event: dict[str, Any]) -> None:
         """A download's event: of the model, or of the LoRA its ``lora``
-        names, whose download comes after the model's."""
+        names, whose download comes after the model's. A dry look's
+        (``dryRun``) fetches nothing and is not said."""
+        if event.get("dryRun"):
+            return
         kind = event.get("event")
         lora = self.loras.get(str(event.get("lora"))) if event.get("lora") else None
         named = lora.name if lora is not None else self.table.name

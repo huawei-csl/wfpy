@@ -38,6 +38,7 @@ From then on every `downloading` event (one a second) carries:
 | `restarted` | list | `{"name": ..., "why": ...}` for each file that could not go on and was fetched from its start (its part kept did not match the hub's size or hash, or the file changed on the server), in order |
 | `bytesChecked` | int | the bytes of files continued from a download that did not finish that wfpy has read to hold them to their hash, all files together: such a file is read whole once its last byte is there, before it becomes the cache's, and no byte arrives meanwhile (about 200 s for 20 GB on a disk of 100 MB/s) |
 | `checking` | object or null | `{"name": ..., "bytes": ..., "bytesChecked": ...}`: the file being held to its hash now and how much of it is read; null when none is |
+| `dryRun` | true, or absent | present only on the events of a dry look (`wfpy models needed --sizes`), which fetches nothing; a reader of a download's progress passes them by |
 
 Every `downloading` event has `bytes` and `seconds`, as before these fields
 were added: `bytes` is what the download has added on disk under the
@@ -221,7 +222,11 @@ into its cache, in the model's own process. The fake engine and the
 `http-media` transport fetch nothing and are left out. Nothing is fetched;
 with `--sizes` the hub is asked what a model or a LoRA not in the cache would
 fetch (its dry run, in a download process that stops once the hub has
-answered): the network, and nothing else.
+answered): the network, and nothing else. The host's events of such a look
+(`downloading`, `planned`, then `downloaded` with `bytes` 0) carry
+`dryRun: true`: no line of a download is written for them, and the look is
+bounded as a check is (`load_timeout_s`), never by `download_stall_s`, since
+it fetches nothing.
 
 The exit status is 0 where a run would start, 1 where it would be refused
 (`startsRun` false), 2 where the file gives no plan (it does not import, no

@@ -9278,3 +9278,13 @@ def test_a_lora_found_whole_drops_its_stale_note_alone(
     for other, request in _ONE_REPOSITORY.items():
         noted = host_program._pull_notes(cache, request, any_revision=True)
         assert bool(noted) == (other != which), other
+
+
+def test_a_dry_looks_events_enter_no_download_state() -> None:
+    """A dry look's ``downloading`` (``dryRun``) leaves the request out of
+    the download state: it is bounded as a check, by ``load_timeout_s``."""
+    pending = _client_module._Pending(None)
+    pending.mark(event="downloading", progress=(0, None, None, None, None), dry=True)
+    assert not pending.downloading and pending.last == "downloading"
+    pending.mark(event="downloading", progress=(0, None, None, None, None))
+    assert pending.downloading

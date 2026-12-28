@@ -438,9 +438,10 @@ class _Pending:
         done: bool = False,
         interrupted: bool = False,
         progress: tuple[Any, ...] = (),
+        dry: bool = False,
     ) -> None:
         with self.lock:
-            if event == "downloading":
+            if event == "downloading" and not dry:
                 if not self.downloading or _moved(self.progress, progress):
                     self.moved_at = time.monotonic()
                 self.progress = progress
@@ -1182,7 +1183,9 @@ class ModelHost:
             progress = (
                 tuple(message.get(key) for key in _PROGRESS) if event == "downloading" else ()
             )
-            pending.mark(event=event, progress=progress)
+            # A dry look (``models needed --sizes``) fetches nothing: no
+            # download state, its request bounded as a check.
+            pending.mark(event=event, progress=progress, dry=bool(message.get("dryRun")))
             if pending.on_event is not None:
                 try:
                     pending.on_event(message)

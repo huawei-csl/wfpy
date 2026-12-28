@@ -4240,6 +4240,11 @@ def _run_download(
         if request.get("kind") == "lora"
         else {}
     )
+    # A dry look's events say so (``dryRun``): it fetches nothing, so the
+    # client bounds it as the check it is (``load_timeout_s``), never by a
+    # download's progress, and a reader of a download's lines passes it by.
+    if request.get("dryRun"):
+        of = {**of, "dryRun": True}
     job.send(
         "downloading",
         model=request.get("model"),
@@ -4344,6 +4349,13 @@ def _run_download(
         job.send(
             "planned",
             **(_progress_fields(look, None) if isinstance(look, dict) else {}),
+            **of,
+        )
+        # Its end, as every ``downloading`` has one: nothing fetched.
+        job.send(
+            "downloaded",
+            bytes=0,
+            seconds=round(time.monotonic() - started, 1),
             **of,
         )
         return
