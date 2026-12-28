@@ -161,6 +161,30 @@ folder with `pyproject.toml` or `.git`; make `.wfpy/` if it is not there), as
   only in the machine's memory, and `token_env` for a gated model inspected with a
   token. The host, its device and its limits belong to the machine, not to the model.
 
+## How wfpy runs the model
+
+- **The model loads at its first firing**, never at `wfpy plan`. Its `residency`, set by
+  the person in the model's or the host's table, says what follows: `auto` (the
+  default) keeps it loaded while it fits, so later firings pay no load; `firing`
+  releases it after each generation; `run` keeps it to the run's end and refuses a load
+  that does not fit beside it. Agents whose tables give the same model at the same
+  settings share one loaded model.
+- **A firing is one generation.** The prompt is the template, its placeholders filled;
+  where it names no text input, or there is none, the text inputs that the negative
+  prompt does not name follow in port order, joined by commas. Each output port gets
+  one file, of a seed of its own, in the run's folder; the token on the port is its
+  path.
+- **Two models may not fit together.** Give each model's `memory.reason`, and say that
+  whether two stay loaded together is decided at each load, by the memory free then.
+  Under `auto`, two that do not fit run by turns, each turn a load again.
+- **A model not on the machine refuses the run before it starts**, with the command that
+  fetches it (step 7); a run downloads one only where the person allowed it.
+- **The first Ctrl-C cancels the generation in flight**, and its ports get no token; the
+  run resumed fires it again whole, with the same prompt and seeds.
+- **Each wait has a limit, named in its error:** `timeout_ms` for a generation,
+  `load_timeout_s` for a load, `wait_timeout_s` for a busy model or for room, and
+  `download_stall_s` for a download that receives nothing.
+
 ## 6. Write the agent
 
 Put the class where the project's layout puts agents (`wfpy-workflow-builder`):

@@ -2437,7 +2437,9 @@ class TestGenerationModels:
         self, tmp_path, stub_python, monkeypatch, capsys
     ):
         """`memory.from` is `headers` when counted from the weights' tensors, or
-        `sizes`: then `memory.rough` is true and `memory.roughWhy` says why."""
+        `sizes`: then `memory.rough` is true and `memory.roughWhy` says why.
+        `memory.reason` says what the weights take, against the host's room."""
+        from test_generation_diffusers import _project
         from test_hub_models import _hub, _image, _workspace
 
         _image(tmp_path, "org/vega", 9)
@@ -2449,6 +2451,22 @@ class TestGenerationModels:
             memory = found["memory"]
             assert memory["from"] == said and memory["rough"] is (said == "sizes")
             assert bool(memory.get("roughWhy")) is (said == "sizes")
+        # `memory.reason`, which the chat gives for each model, says what the
+        # weights take; its verdict counts the host's headroom_mb and memory_mb.
+        workspace = _workspace(tmp_path, stub_python)
+        _, found, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+        )
+        memory = found["memory"]
+        assert memory["verdict"] == "fits"
+        assert memory["reason"].startswith("the weights take about "), memory["reason"]
+        room_mb = (memory["memoryBytes"] - memory["needBytes"]) // 2**20
+        for host in (f"headroom_mb = {room_mb + 1}", "memory_mb = 1"):
+            workspace = str(Path(_project(tmp_path, stub_python, "", host=host)).parent)
+            _, found, _ = _hub(
+                monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+            )
+            assert found["memory"]["verdict"] != "fits", (host, found["memory"])
 
     def test_download_true_in_a_projects_file_is_refused(self, tmp_path, stub_python):
         """Never add `download = true`. In a project's file it is refused."""
@@ -2915,6 +2933,257 @@ class TestGenerationModels:
         assert facts["attempt"] == 1
         assert facts["seed"] == gen.firing_seed(0, "i", 0, 1, "Image")
         assert facts["seed"] != gen.firing_seed(0, "i", 0, 0, "Image")
+
+    # ── How wfpy runs the model ─────────────────────────────────────────
+
+    def test_the_model_loads_at_its_first_firing_once_for_two_agents_on_one_table(
+        self, tmp_path, capfd
+    ):
+        """The model loads at its first firing, never at `wfpy plan`; under
+        `auto` later firings pay no load. Agents whose tables give the same
+        model at the same settings share one loaded model."""
+        import test_generation_agents as agents
+        from wfpy._model_host_client import REGISTRY
+        from wfpy.runner import build_plan
+
+        source = agents._project(
+            tmp_path,
+            '[models.shared]\nengine = "fake"\nmodel = "m"\n'
+            '[models.twin]\nengine = "fake"\nmodel = "m"\n',
+        )  # fmt: skip
+        First = agents._illustrator(model="shared")
+        Second = agents._illustrator(model="twin", prompt="{in.Subject}, ink")
+        Subjects = agents._subjects("a fox", "a hare", "an owl")
+        Nothing = agents._subjects()
+
+        @workflow(outputs={"A": File, "B": File})
+        def flow():
+            s, a, b = Subjects(), First(), Second()
+            connect(s.Out, a.Subject)
+            connect(s.Out, b.Subject)
+            connect(a.Image, "A")
+            connect(b.Image, "B")
+
+        @workflow(outputs={"Image": File})
+        def idle():
+            s, i = Nothing(), First()
+            connect(s.Out, i.Subject)
+            connect(i.Image, "Image")
+
+        hosts: list[Any] = []
+        REGISTRY.on_start.append(hosts.append)
+        try:
+            build_plan(_build_workflow_graph(flow._wfpy_workflow))  # what `wfpy plan` builds
+            assert hosts == []
+            assert agents._run(idle, tmp_path, source, "idle") == {"Image": None}
+            assert hosts == []  # an agent that never fires loads nothing
+            out = agents._run(flow, tmp_path, source, "both")
+        finally:
+            REGISTRY.on_start.remove(hosts.append)
+        assert {port: len(files) for port, files in out.items()} == {"A": 3, "B": 3}
+        assert len(re.findall(r"loaded (shared|twin) in", capfd.readouterr().out)) == 1
+        assert len(hosts) == 1 and not hosts[0].running()  # ended with the run
+
+    def test_a_firing_fills_its_prompt_and_puts_one_file_of_its_own_seed_on_each_port(
+        self, tmp_path
+    ):
+        """The prompt is the template, its placeholders filled; where it names
+        no text input, or there is none, the text inputs that the negative
+        prompt does not name follow in port order, joined by commas. Each
+        output port gets one file, of a seed of its own, in the run's folder;
+        the token on the port is its path."""
+        import test_generation_agents as agents
+
+        source = agents._project(tmp_path)
+
+        @agent(prompt="{in.Subject}, watercolor", transport="local", model="fake:test")
+        class Pair:
+            class Ports:
+                Subject = Port[str](direction="in")
+                Left = Port[File](direction="out", ext=".png")
+                Right = Port[File](direction="out", ext=".png")
+
+        Subjects = agents._subjects("a fox")
+
+        @workflow(outputs={"Left": File, "Right": File})
+        def flow():
+            s, p = Subjects(), Pair()
+            connect(s.Out, p.Subject)
+            connect(p.Left, "Left")
+            connect(p.Right, "Right")
+
+        out = agents._run(flow, tmp_path, source, "pair")
+        (left,), (right,) = out["Left"], out["Right"]
+        facts = [agents._png_facts(path) for path in (left, right)]
+        assert [f["prompt"] for f in facts] == ["a fox, watercolor"] * 2
+        assert facts[0]["seed"] != facts[1]["seed"]
+        run_folder = (tmp_path / "out" / "pair").resolve()
+        for path in (left, right):
+            assert Path(path).is_file() and Path(path).resolve().is_relative_to(run_folder)
+        untemplated = agents._untemplated_flow(agents._untemplated(prompt=""))
+        out = agents._run(untemplated, tmp_path, source, "untemplated")
+        assert agents._prompts(out) == ["a hill 1, a fox 1", "a hill 2, a fox 2"]
+        # A template that names no input: the inputs after it, but those the
+        # negative prompt names.
+        styled = agents._untemplated(prompt="watercolor", options={"negative_prompt": "{in.Place}"})
+        out = agents._run(agents._untemplated_flow(styled), tmp_path, source, "styled")
+        assert agents._prompts(out) == ["watercolor, a fox 1", "watercolor, a fox 2"]
+
+    def test_residency_says_what_follows_a_load_and_auto_releases_the_least_recent(
+        self, tmp_path, capsys
+    ):
+        """`auto` keeps a model loaded while it fits, and a load that does not
+        fit releases the idle model used least recently: two that do not fit
+        run by turns, each turn a load again. `firing` releases it after each
+        generation; `run` keeps it and refuses a load that does not fit beside
+        it."""
+        import test_model_residency as residency
+        from wfpy._model_host_client import ModelHostError
+
+        load, generate = residency._load, residency._generate
+        with residency._host("lru", memory_mb=1400) as host:  # room for two
+            for key in ("a", "b"):
+                host.request(load(key), timeout=30)
+            host.request(generate(tmp_path, "b", "b1"), timeout=30)
+            host.request(generate(tmp_path, "a", "a1"), timeout=30)  # b: least recent
+            reply = host.request(load("c"), timeout=30)
+            assert [made["name"] for made in reply["madeRoom"]] == ["b"]
+            assert host.request(load("a"), timeout=30)["loadMs"] == 0
+        with residency._host("each", memory_mb=4000) as host:
+            host.request(load("a", residency="firing"), timeout=30)
+            done = host.request(generate(tmp_path, "a", "a1"), timeout=30)
+            assert done["releasedAfter"]["name"] == "a"
+        with residency._host("kept", memory_mb=1000) as host:
+            host.request(load("a", residency="run"), timeout=30)
+            host.request(generate(tmp_path, "a", "a1"), timeout=30)
+            with pytest.raises(ModelHostError) as refused:
+                host.request(load("b"), timeout=30)
+            assert refused.value.code == "no-memory"
+        # Through a run: two that do not fit take turns, each a load again.
+        source = residency._project(tmp_path, residency._tables(1000, "auto"))
+        out = run(
+            residency._two_models(2), out_dir=str(tmp_path / "out"), run_id="r",
+            source_path=source,
+        )  # fmt: skip
+        assert {port: len(files) for port, files in out.items()} == {"A": 2, "B": 2}
+        text = capsys.readouterr().out
+        assert re.search(r"released (a|b) to make room for (a|b)", text), text
+        assert re.search(r"loaded (a|b) again in \d+ ms", text), text
+
+    def test_a_model_not_here_refuses_the_run_and_one_allowed_is_downloaded(
+        self, tmp_path, stub_python
+    ):
+        """A model not on the machine refuses the run before it starts, with
+        the command that fetches it; a run downloads one only where the person
+        allowed it."""
+        from test_generation_diffusers import _flow, _illustrator, _project, _publish, _run
+        from wfpy._models_needed import ModelsMissing
+
+        _publish(tmp_path, "org/vega")
+        source = _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\n')
+        flow = _flow(_illustrator("vega"))
+        with pytest.raises(ModelsMissing) as refused:
+            _run(flow, tmp_path, source)
+        assert "Fetch them first:               wfpy models pull vega" in str(refused.value)
+        assert not (tmp_path / "out").exists()
+        out = _run(flow, tmp_path, source, allow_model_download=True)
+        assert Path(out["Image"][0]).is_file()
+
+    def test_the_first_ctrl_c_cancels_the_generation_and_a_resume_fires_it_alike(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """The first Ctrl-C cancels the generation in flight, and its ports get
+        no token; the run resumed fires it again whole, with the same prompt
+        and seeds."""
+        import threading
+
+        import test_generation_agents as agents
+        from wfpy import _generation_runtime as gen
+        from wfpy import _stop_runtime
+        from wfpy._model_host_client import REGISTRY
+
+        tables = tmp_path / "project" / ".wfpy" / "connectors.toml"
+        source = agents._project(tmp_path, '[models.slow]\nengine = "fake"\nstep_ms = 50\n')
+        made: list[Any] = []
+        first_init = _stop_runtime.StopRequest.__init__
+
+        def recorded(request):
+            first_init(request)
+            made.append(request)
+
+        monkeypatch.setattr(_stop_runtime.StopRequest, "__init__", recorded)
+        hosts: list[Any] = []
+
+        def ctrl_c():
+            deadline = time.monotonic() + 60
+            while not hosts and time.monotonic() < deadline:
+                time.sleep(0.01)
+            hosts[0].wait_for_event("started", 1, timeout=60)
+            made[-1].request()  # what the Ctrl-C's handler does
+
+        flow = agents._flow(agents._illustrator(model="slow", options={"steps": 2000}))
+        REGISTRY.on_start.append(hosts.append)
+        pressing = threading.Thread(target=ctrl_c, daemon=True)
+        pressing.start()
+        try:
+            with pytest.raises(wfpy.RunStopped):
+                agents._run(flow, tmp_path, source, "stopped")
+        finally:
+            REGISTRY.on_start.remove(hosts.append)
+        pressing.join(30)
+        assert "i stopped on fire #0 by the run's stop (Ctrl-C)" in capsys.readouterr().out
+        assert not list((tmp_path / "out" / "stopped").rglob("*.png"))
+        stopped = tmp_path / "out" / "stopped"
+        record = json.loads((stopped / "run.wf-run.json").read_text())
+        assert not record.get("outputs"), record.get("outputs")
+        steps = json.loads((stopped / "run.wf-queues.json").read_text())["steps"]
+        assert not [step for step in steps if step["actorInstanceName"] == "i"]
+        tables.write_text('[models.slow]\nengine = "fake"\nstep_ms = 1\n')
+        out = agents._run(
+            flow, tmp_path, source, "resumed", resume_from=str(tmp_path / "out" / "stopped")
+        )
+        facts = agents._png_facts(out["Image"][0])
+        assert facts["prompt"] == "a fox, watercolor"
+        assert facts["seed"] == gen.firing_seed(0, "i", 0, 0, "Image")
+
+    def test_each_wait_has_a_limit_named_in_its_error(self, tmp_path):
+        """`timeout_ms` for a generation, `load_timeout_s` for a load,
+        `wait_timeout_s` for a busy model or for room (and `download_stall_s`
+        for a download that receives nothing, in
+        `test_a_download_has_no_limit_on_its_length_and_a_stalled_pull_goes_on`)."""
+        import test_generation_agents as agents
+        from wfpy._model_host_client import ModelHostTimeout
+
+        source = agents._project(
+            tmp_path,
+            '[hosts.default]\nload_timeout_s = 0.5\n'
+            '[models.slow]\nengine = "fake"\nstep_ms = 100\n'
+            '[models.heavy]\nengine = "fake"\nload_ms = 30000\n',
+        )  # fmt: skip
+        slow = agents._illustrator(model="slow", timeout_ms=300, options={"steps": 10_000})
+        with pytest.raises(ModelHostTimeout, match="timeout_ms = 300"):
+            agents._run(agents._flow(slow), tmp_path, source, "slow")
+        heavy = agents._illustrator(model="heavy", timeout_ms=60_000)
+        with pytest.raises(ModelHostTimeout, match="load_timeout_s = 0.5 s"):
+            agents._run(agents._flow(heavy), tmp_path, source, "heavy")
+        # Two firings of one model at once: the second waits for it.
+        Path(source).parent.joinpath(".wfpy", "connectors.toml").write_text(
+            '[hosts.default]\nwait_timeout_s = 0.5\n'
+            '[models.busy]\nengine = "fake"\nstep_ms = 100\n'
+        )  # fmt: skip
+        Busy = agents._illustrator(model="busy", options={"steps": 30})
+        Subjects = agents._subjects("a fox")
+
+        @workflow(outputs={"A": File, "B": File})
+        def both():
+            s, a, b = Subjects(), Busy(), Busy()
+            connect(s.Out, a.Subject)
+            connect(s.Out, b.Subject)
+            connect(a.Image, "A")
+            connect(b.Image, "B")
+
+        with pytest.raises(ModelHostTimeout, match="waited longer than wait_timeout_s = 0.5 s"):
+            agents._run(both, tmp_path, source, "busy")
 
     def test_skills_path_of_a_name_is_its_file(self, monkeypatch, capsys):
         """`wfpy skills path <name>` prints the path of that skill's file."""
