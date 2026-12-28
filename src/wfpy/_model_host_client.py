@@ -187,7 +187,11 @@ class HostSpec:
     device: str = "auto"
     env: tuple[tuple[str, str], ...] = ()
     max_concurrent: int = 1
+    #: A load's own time: the time it spends downloading is not counted.
     load_timeout_s: float = 900.0
+    #: A download is stopped when nothing of it has moved for that long
+    #: (`_PROGRESS`), never for its length.
+    download_stall_s: float = 300.0
     cancel_grace_s: float = 30.0
     wait_timeout_s: float = 3600.0
     #: The diffusers engine's: PyTorch's CPU threads, and a load's memory budget.
@@ -373,6 +377,30 @@ class _Claim:
         return bool(self.held)
 
 
+#: What of a ``downloading`` event says that the download moves: the bytes
+#: the host finds on disk under the repository's blobs (every hub: the host
+#: measures them itself), the bytes received from the server and the bytes
+#: written (where the hub says them), the files done, and the bytes of
+#: continued files held to their hash (wfpy's own check, during which no
+#: byte arrives). The download moves when one of them is greater than at the
+#: event before (`_moved`); one whose figures only stay or fall for
+#: ``download_stall_s`` is stopped. A fall is no progress: a partial file
+#: removed. A rise below an earlier high is: a file fetched again from its
+#: start writes its bytes again (on a hub that says no bytes received, the
+#: disk's are all there is), and the bytes received only grow.
+_PROGRESS = ("bytes", "bytesReceived", "bytesDone", "filesDone", "bytesChecked")
+
+
+def _moved(before: tuple[Any, ...], now: tuple[Any, ...]) -> bool:
+    """Whether a figure of ``now`` is greater than the same of ``before``
+    (`_PROGRESS`); a figure an event does not give is no progress."""
+    return any(
+        (isinstance(new, (int, float)) and isinstance(old, (int, float)) and new > old)
+        or (isinstance(new, (int, float)) and new > 0 and old is None)
+        for old, new in zip(before, now)
+    )
+
+
 class _Pending:
     """A request in flight: its events, its reply, and who waits on them."""
 
@@ -394,9 +422,32 @@ class _Pending:
         self.sent = False
         self.reply: dict[str, Any] | None = None
         self.error: BaseException | None = None
+        #: A download of it is under way: a ``downloading`` event came, and
+        #: no ``downloaded`` after it (a load can download its model, then
+        #: each LoRA it names).
+        self.downloading = False
+        #: What the last ``downloading`` event said of its progress
+        #: (`_PROGRESS`), and when it last changed, or the download began.
+        self.progress: tuple[Any, ...] = ()
+        self.moved_at = 0.0
 
-    def mark(self, *, event: str = "", done: bool = False, interrupted: bool = False) -> None:
+    def mark(
+        self,
+        *,
+        event: str = "",
+        done: bool = False,
+        interrupted: bool = False,
+        progress: tuple[Any, ...] = (),
+        dry: bool = False,
+    ) -> None:
         with self.lock:
+            if event == "downloading" and not dry:
+                if not self.downloading or _moved(self.progress, progress):
+                    self.moved_at = time.monotonic()
+                self.progress = progress
+                self.downloading = True
+            elif event == "downloaded":
+                self.downloading = False
             if event:
                 self.events.add(event)
                 self.last = event
@@ -1128,7 +1179,13 @@ class ModelHost:
         with self._guard:
             pending = self._pending.get(rid) if isinstance(rid, int) else None
         if pending is not None:
-            pending.mark(event=str(message.get("event")))
+            event = str(message.get("event"))
+            progress = (
+                tuple(message.get(key) for key in _PROGRESS) if event == "downloading" else ()
+            )
+            # A dry look (``models needed --sizes``) fetches nothing: no
+            # download state, its request bounded as a check.
+            pending.mark(event=event, progress=progress, dry=bool(message.get("dryRun")))
             if pending.on_event is not None:
                 try:
                     pending.on_event(message)
@@ -1969,8 +2026,9 @@ def _generate_once(
 
 def _wait_loaded(host: ModelHost, rid: int, pending: _Pending, stopping: list[bool]) -> _Pending:
     """The load ``rid`` from its first event to its end: ``load_timeout_s``
-    of loading in all, and each wait for room (from ``waiting`` to the next
-    ``loading``) ``wait_timeout_s``. Past either the load is stopped."""
+    of loading in all, its downloads not counted (`_loaded_or_past`), and
+    each wait for room (from ``waiting`` to the next ``loading``)
+    ``wait_timeout_s``. Past either the load is stopped."""
     spec = host.spec
     left = spec.load_timeout_s
     while not pending.done and not pending.interrupted:
@@ -1989,15 +2047,50 @@ def _wait_loaded(host: ModelHost, rid: int, pending: _Pending, stopping: list[bo
                     + ("" if ended is not None else "; the host was stopped")
                 )
             continue
+        pending, left = _loaded_or_past(
+            host, rid, lambda p: p.done or p.last == "waiting", left, stopping
+        )
+    return pending
+
+
+def _loaded_or_past(
+    host: ModelHost,
+    rid: int,
+    ready: Callable[[_Pending], bool],
+    left: float,
+    stopping: list[bool],
+) -> tuple[_Pending, float]:
+    """Request ``rid`` (a load or a pull) once ``ready`` holds of it or it is
+    interrupted, and what is left of ``left``, its ``load_timeout_s``.
+
+    The time it spends downloading is not counted against ``left``: a
+    download is bounded by its progress, never by its length, and stopped
+    once nothing of it has moved for ``download_stall_s`` (`_stalled`). The
+    rest of its time is, and past it the request is stopped
+    (`_past_load_timeout`). The main thread waits here (``wfpy models
+    pull``): each wait is `ModelHost.wait_until`'s, and the state is read
+    without a lock."""
+    spec = host.spec
+    pending = host.wait_until(rid, lambda p: True, 0)
+    while not (ready(pending) or pending.interrupted):
+        if pending.downloading:
+            bound = pending.moved_at + spec.download_stall_s - time.monotonic()
+            if bound <= 0:
+                stopping.append(True)
+                _stalled(host, rid)
+            pending = host.wait_until(
+                rid, lambda p: ready(p) or p.interrupted or not p.downloading, bound
+            )
+            continue
         began = time.monotonic()
         pending = host.wait_until(
-            rid, lambda p: p.done or p.interrupted or p.last == "waiting", max(0.0, left)
+            rid, lambda p: ready(p) or p.interrupted or p.downloading, max(0.0, left)
         )
         left -= time.monotonic() - began
-        if not (pending.done or pending.interrupted or pending.last == "waiting"):
+        if not (ready(pending) or pending.interrupted or pending.downloading):
             stopping.append(True)
             _past_load_timeout(host, rid)
-    return pending
+    return pending, left
 
 
 def estimate(
@@ -2039,36 +2132,38 @@ def estimate(
 
 
 def _downloading(host: ModelHost, rid: int) -> bool:
-    """Whether request ``rid`` is downloading its model: its host said that
-    the download began, and has not said that it ended."""
+    """Whether request ``rid`` is downloading: its host said that a download
+    began, and has not said that it ended."""
     with host._guard:
         pending = host._pending.get(rid)
     if pending is None:
         return False
     with pending.lock:
-        return (
-            "downloading" in pending.events
-            and "downloaded" not in pending.events
-            and not pending.done
-        )
+        return pending.downloading and not pending.done
+
+
+def _stalled(host: ModelHost, rid: int) -> None:
+    """A download of load or pull ``rid`` that has not moved for
+    ``download_stall_s`` (`_PROGRESS`): it is cancelled, and the host kept if
+    it answers within the grace. What it fetched is kept, and the next pull
+    goes on from it."""
+    spec = host.spec
+    ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+    raise ModelHostTimeout(
+        f"the download received nothing for {spec.limit('download_stall_s')}; it was stopped"
+        + ("" if ended is not None else ", and the host with it")
+        + ". The files it completed stay in the cache, with what it had of the files in "
+        "flight: pull the model again (wfpy models pull) and the download goes on from them"
+    )
 
 
 def _past_load_timeout(host: ModelHost, rid: int) -> None:
-    """A load or a pull past ``load_timeout_s``: it is cancelled, and the
-    host kept if it answers within the grace. A download ends at once; a
+    """A load or a pull past ``load_timeout_s``, its downloads not counted:
+    it is cancelled, and the host kept if it answers within the grace. A
     load in the library, which cannot be stopped, ends with the model's own
     process, which the host kills, and nothing else."""
     spec = host.spec
     limit = spec.limit("load_timeout_s")
-    if _downloading(host, rid):
-        ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
-        raise ModelHostTimeout(
-            f"the download took longer than {limit}, which counts a download and the load "
-            "after it; the download was stopped"
-            + ("" if ended is not None else ", and the host with it")
-            + ". The files it completed stay in the cache, with what it had of the files in flight,"
-            " and a later download goes on from them"
-        )
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
     raise ModelHostTimeout(
         f"loading took longer than {limit}; "
@@ -2126,9 +2221,11 @@ def pull(
 ) -> dict[str, Any]:
     """Whether a model is in its host's cache, after a download when
     ``request["download"]`` (``wfpy models pull`` and ``list --check``).
-    Bounded by the host's ``load_timeout_s`` from the request; an interrupt,
-    from another thread (``generations``) or in this one, stops a download
-    as a run's does."""
+    Bounded by the host's ``load_timeout_s`` from the request, the time it
+    spends downloading not counted, and its download by
+    ``download_stall_s`` without progress (`_loaded_or_past`); an
+    interrupt, from another thread (``generations``) or in this one, stops a
+    download as a run's does."""
     spec = host.spec
     rid = host.register(on_event)
     stopping: list[bool] = []
@@ -2143,10 +2240,7 @@ def pull(
             timeout=spec.load_timeout_s,
             limit=spec.limit("load_timeout_s"),
         )
-        pending = host.wait_until(rid, lambda p: p.done or p.interrupted, spec.load_timeout_s)
-        if not pending.done and not pending.interrupted:
-            stopping.append(True)
-            _past_load_timeout(host, rid)
+        pending, _ = _loaded_or_past(host, rid, lambda p: p.done, spec.load_timeout_s, stopping)
         if pending.interrupted and not pending.done:
             stopping.append(True)
             raise ModelHostInterrupted(_stop_load(host, rid, "the pull"))

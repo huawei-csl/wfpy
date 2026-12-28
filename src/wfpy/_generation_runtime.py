@@ -1190,6 +1190,7 @@ def _host_spec(host: connectors.HostTable) -> HostSpec:
         env=host.env,
         max_concurrent=host.max_concurrent,
         load_timeout_s=host.load_timeout_s,
+        download_stall_s=host.download_stall_s,
         cancel_grace_s=host.cancel_grace_s,
         wait_timeout_s=host.wait_timeout_s,
         threads=host.threads,
@@ -2040,6 +2041,14 @@ def download_progress_said(event: dict[str, Any]) -> str:
         said += f", {_speed(event['bytesPerSecond'])}"
     if event.get("secondsLeft") is not None:
         said += f", {_duration(event['secondsLeft'])} left"
+    checking = event.get("checking")
+    if isinstance(checking, dict):
+        # A file continued from the last download, read whole for its hash
+        # before it becomes the cache's: no byte arrives meanwhile.
+        said += (
+            f"; checking {checking.get('name')} against its hash: "
+            f"{_size(checking.get('bytesChecked'))} of {_size(checking.get('bytes'))}"
+        )
     return said
 
 
@@ -2092,7 +2101,10 @@ class _DownloadLines:
 
     def event(self, event: dict[str, Any]) -> None:
         """A download's event: of the model, or of the LoRA its ``lora``
-        names, whose download comes after the model's."""
+        names, whose download comes after the model's. A dry look's
+        (``dryRun``) fetches nothing and is not said."""
+        if event.get("dryRun"):
+            return
         kind = event.get("event")
         lora = self.loras.get(str(event.get("lora"))) if event.get("lora") else None
         named = lora.name if lora is not None else self.table.name

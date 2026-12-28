@@ -1201,6 +1201,16 @@ and Claude Code a turn as well.
   held only by the step of the control node it ran in, the first step taken
   after its journal line; any other is past every step: the record names
   it, a run again fires it again and the continuation keeps it.
+- A download is bounded by its progress, never by its length. A pull of a
+  33 GB model (`image-turbo`, 18 files) that was receiving well was stopped
+  at 900 s: `load_timeout_s` counted a download and the load after it, and a
+  person had to pull three or four times to get the model. A download (a
+  pull, a run's download before a load, a LoRA's) is now stopped only when
+  nothing of it has arrived for `download_stall_s`, a new limit of a host's
+  table (300 s by default), named in the message with the file that set it;
+  the message says to pull again, which goes on from what was kept.
+  `load_timeout_s` counts a load alone, the time it spent downloading not
+  counted, as the host's `loadMs` already left it out.
 - An edit of a file that does not parse ("Add to Diagram" on a file drawn
   as a partial graph, and every other op of the sidecar's edits) answered
   `internal_error` with the parser's text. It is refused with
