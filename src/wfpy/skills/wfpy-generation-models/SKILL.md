@@ -254,8 +254,9 @@ since a run would be refused until the model is here. That is expected.
 
 Then tell the person the download's size and the one command, the `wfpy models pull`
 line that `models needed` printed (`pull` in its JSON). Or that the wfpy IDE offers the download at the workflow's first run. A download, by
-`pull` or by a run, is bounded by the host's `load_timeout_s`, 900 s by default: a
-pull that stops there keeps what it fetched, and the same command goes on from it.
+`pull` or by a run, has no limit on its length: it is stopped only when nothing of it
+arrives for the host's `download_stall_s`, 300 s by default, and a pull that stops
+keeps what it fetched, and the same command goes on from it.
 
 ## Trust
 

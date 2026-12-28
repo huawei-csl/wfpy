@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -2522,26 +2523,50 @@ class TestGenerationModels:
         assert status == 1
         assert "not in the cache" in out and "fetch it: wfpy models pull vega" in out
 
-    def test_a_pull_past_load_timeout_keeps_what_it_fetched_and_goes_on(
+    def test_a_download_has_no_limit_on_its_length_and_a_stalled_pull_goes_on(
         self, tmp_path, stub_python, monkeypatch, capsys
     ):
-        """A download is bounded by the host's `load_timeout_s`: a pull that
-        stops there keeps what it fetched, and the same command goes on."""
+        """A download has no limit on its length: it is stopped only when
+        nothing of it arrives for the host's `download_stall_s`, and a pull
+        that stops keeps what it fetched, and the same command goes on."""
         from test_generation_diffusers import _cli, _project, _publish
 
         _publish(tmp_path, "org/vega")
         tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+        # Longer than load_timeout_s and download_stall_s together: it ends whole.
         source = _project(
-            tmp_path, stub_python, tables, host="load_timeout_s = 2", WFPY_STUB_DOWNLOAD_S=1
+            tmp_path,
+            stub_python,
+            tables,
+            host="load_timeout_s = 1\ndownload_stall_s = 2",
+            WFPY_STUB_DOWNLOAD_S=0.8,
         )
         monkeypatch.chdir(Path(source).parent)
-        assert _cli(monkeypatch, "models", "pull", "vega") == 1
-        assert "load_timeout_s = 2 s" in capsys.readouterr().err
+        started = time.monotonic()
+        assert _cli(monkeypatch, "models", "pull", "vega") == 0, capsys.readouterr().err
+        assert time.monotonic() - started > 1 + 2
+        capsys.readouterr()
+        # Another model, whose hub sends nothing after its first piece:
+        # stopped at download_stall_s, what it fetched kept.
+        _publish(tmp_path, "org/vega2")
+        gate = tmp_path / "gate"
+        gate.mkdir()
+        tables = '[models.vega2]\nmodel = "org/vega2"\nvariant = "fp16"\n'
+        source = _project(
+            tmp_path,
+            stub_python,
+            tables,
+            host="download_stall_s = 2",
+            WFPY_STUB_GATE=str(gate),
+            WFPY_STUB_GATED="download-piece",
+        )
+        assert _cli(monkeypatch, "models", "pull", "vega2") == 1
+        assert "received nothing for download_stall_s = 2 s" in capsys.readouterr().err
         assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
         (row,) = json.loads(capsys.readouterr().out)["models"]
-        assert row["unfinished"]["filesHave"] > 0
-        source = _project(tmp_path, stub_python, tables)
-        assert _cli(monkeypatch, "models", "pull", "vega") == 0
+        assert row["unfinished"]["bytesKept"] > 0, row
+        (gate / "download-piece.open").touch()
+        assert _cli(monkeypatch, "models", "pull", "vega2") == 0
         assert "kept from the last download" in capsys.readouterr().out
         assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
 
