@@ -1167,3 +1167,44 @@ def test_the_pull_line_names_the_projects_root_not_the_workflows_folder(
     capsys.readouterr()
     status, said, err = _needed(monkeypatch, capsys, str(source), "--json")
     assert {r["name"]: r for r in said["needed"]}["absent"]["state"] == "ready", said
+
+
+def test_a_dry_look_held_past_download_stall_s_answers_its_sizes(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A dry look (``models needed --sizes``) fetches nothing: its events say
+    ``dryRun``, the client keeps it out of the download state, so a hub slow
+    to give its plan (held 4 s here, twice ``download_stall_s``) is never
+    stopped as a download that received nothing; the look answers its
+    sizes, and no line of a download is written."""
+    _publish(tmp_path, "org/absent")
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    source = _flow_file(
+        tmp_path,
+        stub_python,
+        TABLES,
+        host="download_stall_s = 2",
+        WFPY_STUB_GATE=str(gate),
+        WFPY_STUB_GATED="index-fetched",
+    )
+    proc = _models_process(tmp_path, source, "needed", source, "--json", "--sizes")
+    try:
+        reached = gate / "index-fetched.reached"
+        deadline = time.monotonic() + 60
+        while not reached.exists():
+            assert proc.poll() is None, proc.communicate()
+            assert time.monotonic() < deadline, "the dry look never reached the hub"
+            time.sleep(0.02)
+        time.sleep(4)
+        (gate / "index-fetched.open").touch()
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    assert proc.returncode == 1, err[-3000:]
+    assert "download_stall_s" not in out + err and "received nothing" not in out + err, err
+    assert "downloading" not in err, err[-3000:]
+    absent = {r["name"]: r for r in json.loads(out)["needed"]}["absent"]
+    assert absent["state"] == "not-cached" and absent["filesTotal"] == 9, absent

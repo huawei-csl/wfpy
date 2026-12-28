@@ -186,6 +186,10 @@ _FAKE_MAX_PIXELS = 2048 * 2048
 DOWNLOAD_REPORT_S = 1.0
 #: How often a download process tells its host what it has written.
 DOWNLOAD_SAMPLE_S = 0.5
+#: The hash check of a continued file (`_matches`) reads 8 MiB at a time.
+#: ``WFPY_HASH_BYTES_PER_S`` reads it no faster than that, in blocks of a
+#: quarter of a second: a slow disk, for the tests of a long check.
+HASH_BLOCK = 8 * 1024 * 1024
 #: The window over which a download's speed is measured: the bytes written
 #: in its last seconds, not the mean since its start.
 RATE_WINDOW_S = 10.0
@@ -4357,6 +4361,11 @@ def _run_download(
         if request.get("kind") == "lora"
         else {}
     )
+    # A dry look's events say so (``dryRun``): it fetches nothing, so the
+    # client bounds it as the check it is (``load_timeout_s``), never by a
+    # download's progress, and a reader of a download's lines passes it by.
+    if request.get("dryRun"):
+        of = {**of, "dryRun": True}
     job.send(
         "downloading",
         model=request.get("model"),
@@ -4395,11 +4404,21 @@ def _run_download(
         state = said.state
         if state is not None:
             rate.add(now, int(state.get("written") or 0))
+        checks = said.checks if state is None else None
         job.send(
             "downloading",
             bytes=max(0, _blob_bytes(blobs) - before),
             seconds=round(now - started, 1),
             **_progress_fields(state, rate.per_second(), rate.seen()),
+            # With no plan, the hash checks alone: progress all the same.
+            **(
+                {
+                    "bytesChecked": int(checks.get("checked") or 0),
+                    "checking": checks.get("checking"),
+                }
+                if checks
+                else {}
+            ),
             **of,
         )
 
@@ -4453,6 +4472,13 @@ def _run_download(
             **(_progress_fields(look, None) if isinstance(look, dict) else {}),
             **of,
         )
+        # Its end, as every ``downloading`` has one: nothing fetched.
+        job.send(
+            "downloaded",
+            bytes=0,
+            seconds=round(time.monotonic() - started, 1),
+            **of,
+        )
         return
     seconds = time.monotonic() - started
     job.send(
@@ -4468,10 +4494,12 @@ def _run_download(
 class _DownloadSaid:
     """What a download process says on its stdout, read on a thread of its
     own: a ``progress`` line every ``DOWNLOAD_SAMPLE_S`` once it knows what
-    it will fetch (``state``, the last one), and its answer, the last line."""
+    it will fetch (``state``, the last one), where it does not a ``check``
+    line of its hash checks (``checks``), and its answer, the last line."""
 
     def __init__(self, stream: IO[bytes]) -> None:
         self.state: dict[str, Any] | None = None
+        self.checks: dict[str, Any] | None = None
         self.answer: dict[str, Any] = {}
         self._thread = threading.Thread(
             target=self._read, args=(stream,), name="download-said", daemon=True
@@ -4489,6 +4517,8 @@ class _DownloadSaid:
                     continue
                 if isinstance(line.get("progress"), dict):
                     self.state = line["progress"]
+                elif isinstance(line.get("check"), dict):
+                    self.checks = line["check"]
                 elif "ok" in line:
                     self.answer = line
         except (OSError, ValueError):
@@ -4569,6 +4599,9 @@ def _progress_fields(
         "partialsKept": int(state.get("partialsKept") or 0),
         "bytesInFlight": int(state.get("inFlight") or 0),
         "restarted": list(state.get("restarted") or []),
+        # A continued file held to its hash: no byte arrives meanwhile.
+        "bytesChecked": int(state.get("checked") or 0),
+        "checking": state.get("checking"),
     }
 
 
@@ -4929,6 +4962,7 @@ class _Tally:
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self._stopped = threading.Event()
         self._last: dict[str, Any] | None = None
+        self._last_checks: dict[str, Any] | None = None
         #: This download's partial files, by file name (`partial`): what
         #: its own note lists.
         self.partials: dict[str, dict[str, Any]] = {}
@@ -4950,6 +4984,11 @@ class _Tally:
         #: A dry look (``wfpy models needed --sizes``): the plan, and no
         #: byte fetched nor note written after it.
         self.dry = bool(request.get("dryRun"))
+        #: The bytes of continued files held to their hash so far (`_matches`),
+        #: all files together, and the file being held now: a long check
+        #: at the end of a large file is said, and is progress.
+        self.checked = 0
+        self.checking: dict[str, Any] | None = None
 
     def planned(self, download: Callable[..., Any]) -> Callable[..., Any]:
         """``download`` (the hub's ``snapshot_download`` or
@@ -5100,7 +5139,19 @@ class _Tally:
 
     def _say(self) -> None:
         state = self.state()
-        if state is None or state == self._last:
+        if state is None:
+            # A hub that gives no plan: the hash check of a continued file
+            # is said all the same, since no byte arrives during it and the
+            # client counts it as progress (`bytesChecked`).
+            checks = self.checks()
+            if checks is not None and checks != self._last_checks:
+                self._last_checks = checks
+                try:
+                    self.send({"check": checks})
+                except (OSError, ValueError):
+                    pass
+            return
+        if state == self._last:
             return
         self._last = state
         self.note()
@@ -5119,6 +5170,8 @@ class _Tally:
             kept = {name: n for name, n in self.kept.items() if n}
             restarted = list(self.restarted)
             in_flight = [entry["path"] for entry in self.partials.values()]
+            checked = self.checked
+            checking = dict(self.checking) if self.checking else None
         left = [f for f in files if not f["cached"] and not os.path.lexists(f["path"])]
         largest = max(left, key=lambda f: f["bytes"] or -1, default=None)
         return {
@@ -5137,7 +5190,38 @@ class _Tally:
             "largestLeft": (
                 {"name": largest["name"], "bytes": largest["bytes"]} if largest else None
             ),
+            "checked": checked,
+            "checking": checking,
         }
+
+    def check(self, name: str, size: int) -> Callable[[int], None]:
+        """A continued file ``name`` of ``size`` bytes being held to its hash:
+        the count `_matches` calls after each block it read."""
+        with self.lock:
+            self.checking = {"name": name, "bytes": size, "bytesChecked": 0}
+
+        def read(n: int) -> None:
+            with self.lock:
+                self.checked += n
+                if self.checking is not None:
+                    self.checking["bytesChecked"] += n
+
+        return read
+
+    def checked_all(self) -> None:
+        with self.lock:
+            self.checking = None
+
+    def checks(self) -> dict[str, Any] | None:
+        """The hash checks so far (``checked``, ``checking``), or None before
+        the first: what is said of them where the hub gave no plan."""
+        with self.lock:
+            if not self.checked and self.checking is None:
+                return None
+            return {
+                "checked": self.checked,
+                "checking": dict(self.checking) if self.checking else None,
+            }
 
     def note(self, again: bool = False) -> None:
         """Write the note of this download in the model's folder of the
@@ -5330,7 +5414,18 @@ def _continued(
                         "the server sent the whole file, not the bytes after the part kept: "
                         "fetched from its start",
                     )
-            if not went_on or _matches(partial, expected_size, etag):
+            if not went_on:
+                break
+            # The whole file is read for its hash, a long time for a large
+            # one: said, so that a download stopped by no byte arriving is
+            # not stopped for it (`_progress_fields`' ``bytesChecked``).
+            try:
+                same = _matches(
+                    partial, expected_size, etag, tally.check(filename, _size_of(partial))
+                )
+            finally:
+                tally.checked_all()
+            if same:
                 break
             if attempt == 2:
                 raise OSError(
@@ -5410,10 +5505,13 @@ def _check_space(hub_file: Any, size: int | None, kept: int, destination: str) -
         pass
 
 
-def _matches(path: str, size: int | None, etag: str | None) -> bool:
+def _matches(
+    path: str, size: int | None, etag: str | None, read: Callable[[int], None] | None = None
+) -> bool:
     """Whether the file ``path`` is the one the hub names: its size, and
     its SHA-256 (a large file's ``etag``) or its git blob hash (a small
-    file's), where the ``etag`` is one of those."""
+    file's), where the ``etag`` is one of those; ``read`` is told the bytes
+    of each block hashed."""
     have = _size_of(path)
     if size is not None and have != size:
         return False
@@ -5425,9 +5523,15 @@ def _matches(path: str, size: int | None, etag: str | None) -> bool:
         digest.update(b"blob %d\0" % have)
     else:
         return True
+    rate = float(os.environ.get("WFPY_HASH_BYTES_PER_S") or 0)
+    size_of_block = max(1, int(rate / 4)) if rate > 0 else HASH_BLOCK
     with open(path, "rb") as fp:
-        for block in iter(lambda: fp.read(8 * 1024 * 1024), b""):
+        for block in iter(lambda: fp.read(size_of_block), b""):
             digest.update(block)
+            if read is not None:
+                read(len(block))
+            if rate > 0:
+                time.sleep(len(block) / rate)
     return digest.hexdigest() == tag
 
 

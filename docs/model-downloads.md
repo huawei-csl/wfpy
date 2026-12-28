@@ -38,12 +38,28 @@ From then on every `downloading` event (one a second) carries:
 | `partialsKept` | int | the files those bytes are of |
 | `bytesInFlight` | int | the bytes the files in flight hold now in wfpy's partial files, the kept ones included: what a stop at this moment would keep |
 | `restarted` | list | `{"name": ..., "why": ...}` for each file that could not go on and was fetched from its start (its part kept did not match the hub's size or hash, or the file changed on the server), in order |
+| `bytesChecked` | int | the bytes of files continued from a download that did not finish that wfpy has read to hold them to their hash, all files together: such a file is read whole once its last byte is there, before it becomes the cache's, and no byte arrives meanwhile (about 200 s for 20 GB on a disk of 100 MB/s) |
+| `checking` | object or null | `{"name": ..., "bytes": ..., "bytesChecked": ...}`: the file being held to its hash now and how much of it is read; null when none is |
+| `dryRun` | true, or absent | present only on the events of a dry look (`wfpy models needed --sizes`), which fetches nothing; a reader of a download's progress passes them by |
 
-Before the hub has answered (the first event, which has `cache`), and with a
-huggingface_hub that has no `dry_run`, these fields are absent: the event
-then has only what it had before, `bytes` (what the model's folder holds on
-disk) and `seconds`. A reader shows a figure only where its field is there
-and not null; wfpy never invents a total.
+Every `downloading` event has `bytes` and `seconds`, as before these fields
+were added: `bytes` is what the download has added on disk under the
+repository's blobs folder since it began (whole files and partial ones,
+measured by the host whatever the hub says, so another process writing
+there at the same time is counted too), and `seconds` its time so far. The
+first event, which has `cache`, `model` and `revision`, says 0 of both. A
+LoRA's events add `lora` and `weightName`. Before the hub has answered (the
+first event), and with a huggingface_hub that has no `dry_run`, the fields of
+the table are absent, and `bytes` is the only figure, but for `bytesChecked`
+and `checking`, which such a hub's events have too once wfpy has begun to
+hold a continued file to its hash (nothing arrives during it, and it is
+progress all the same); once they are there,
+`bytesDone` is the one that says how far the download is, and `bytes` can
+differ from it (it counts nothing that was on disk when the download
+began, the parts kept from a download before included, and it falls when a
+partial file is removed to be fetched again). A reader shows a
+figure only where its field is there and not null; wfpy never invents a
+total.
 
 `downloaded` adds `filesTotal`, `filesCached`, `bytesTotal`, `bytesCached`,
 `bytesKept`, `bytesDone`, `bytesPerSecond` (the mean over the whole download) and
@@ -77,7 +93,8 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
     has ended, which the next pull goes on from (null where no download
     began);
   - `"discarded"`: `wfpy models pull NAME --discard` only, which
-    downloads nothing: `partials` and `bytesKept`, what it removed;
+    downloads nothing: `partialsKept` and `bytesKept`, the partial files
+    and their bytes it removed (0 and 0 where there was nothing);
   - `"failed"`: `code` (one of the host's error codes, as
     `download-failed`, `not-cached`, `unsafe-model`, or `refused` for what
     wfpy refuses before a host is asked) and `message`; exit status 1, or
@@ -91,6 +108,34 @@ ends the download and removes its partial files, says
 `wfpy: the pull stopped: the reader of its lines is gone` on stderr, and the
 process ends by SIGINT; the lines after it, its `end` too, go nowhere. A
 reader that goes away after the `end` changes nothing.
+
+## How long a download may take
+
+A download is bounded by its progress, never by its length: a pull, a run's
+download before a load and a LoRA's all go on for as long as they receive,
+and wfpy stops one only when nothing of it has moved for `download_stall_s`
+of its host (`[hosts.<name>]`, 300 s by default; the hub's own read timeout
+and retries come first). What moves is read from the host's `downloading`
+events, one a second: the bytes on disk under the repository's blobs (which
+the host measures whatever the hub), the bytes received and written where
+the hub says them, the files done, and `bytesChecked` (wfpy's hash check of
+a continued file, during which nothing arrives). The download has moved when
+one of them is greater than at the event before: a figure that falls (a
+partial file removed) is no progress, and one that climbs again below an
+earlier high (a file fetched again from its start) is. `download_stall_s`
+must be 2 s or more (twice the period of the events): a file that sets less
+is refused. A value under the hub's own read timeout (about 10 s) stops a
+download that the hub would have retried. The message names the limit and
+the file that set it, and says to pull again, which goes on from what was
+kept (below):
+
+```text
+the download received nothing for download_stall_s = 300 s of host 'default', wfpy's default; it was stopped. The files it completed stay in the cache, with what it had of the files in flight: pull the model again (wfpy models pull) and the download goes on from them
+```
+
+A load's `load_timeout_s` (900 s) counts the load alone: a run whose load
+downloads first has the download under its stall bound, then the load under
+`load_timeout_s`.
 
 ## A download that did not finish
 
@@ -179,7 +224,11 @@ into its cache, in the model's own process. The fake engine and the
 `http-media` transport fetch nothing and are left out. Nothing is fetched;
 with `--sizes` the hub is asked what a model or a LoRA not in the cache would
 fetch (its dry run, in a download process that stops once the hub has
-answered): the network, and nothing else.
+answered): the network, and nothing else. The host's events of such a look
+(`downloading`, `planned`, then `downloaded` with `bytes` 0) carry
+`dryRun: true`: no line of a download is written for them, and the look is
+bounded as a check is (`load_timeout_s`), never by `download_stall_s`, since
+it fetches nothing.
 
 The exit status is 0 where a run would start, 1 where it would be refused
 (`startsRun` false), 2 where the file gives no plan (it does not import, no

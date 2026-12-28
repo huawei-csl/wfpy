@@ -1126,6 +1126,8 @@ class _PullJson:
             signal.raise_signal(signal.SIGINT)
 
     def event(self, event: dict[str, Any]) -> None:
+        if event.get("dryRun"):
+            return  # a dry look fetches nothing: no line
         kind = event.get("event")
         fields = {k: v for k, v in event.items() if k not in ("id", "event", "lora")}
         if kind == "downloading" and event.get("cache") is not None:

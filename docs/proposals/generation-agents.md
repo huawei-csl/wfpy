@@ -1161,7 +1161,7 @@ that wfpy does not see (see Each model in a process of its own).
 | `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}], "firing": ...}` | waits for the model's lock and a slot on the device, and, without its `firing`'s token, behind a load that waits for its model's room; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can; a video with one call for each output, the step events counted across them, and a cancel taken at the end of a step or between two outputs); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames, and for a video `fps`, `seed`, `framesMade` (the frames the pipeline made; `frames` is the file's, a GIF's read back), `fileFps` (a GIF's rate when its frame time does not give `fps`), `fpsFrom` (`agent`, `call`, `family` or `wfpy`) and `ms` (the port's own call and write)), for a video `vaeTiling` (whether its VAE tiled), `framesAsked` when the frames made are not `options.frames`, and `framesRule` where a rule holds for every count, and `notes`, `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it, in the model's own process, for a model without an offload; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `othersMb` (what the host's other model processes held, counted against `memory_mb`), `freeMb` for the headroom, `device`, `message`); `releasedAfter` (`name`, `weightsMb`, `idleS`, `residency`, and `callMb` and `memoryNow` where the engine gives them) for a model released after its firing (`residency = "firing"`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
 | `{"op": "release", "key": ...}` | drops the model inside its process and empties PyTorch's cache there; the process stays, empty, for the model's next load | `released`, and `memoryNow` where the engine gives it: what PyTorch in the model's process holds of the device now |
-| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "discard": ..., "kind": "lora", "weightName": ..., "key": ..., "sizes": ...}` | says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); with `discard` (a model's), removes what a download that did not finish kept and looks no further; with `key` (a model's load key, `wfpy models needed` and a run's check before it starts) and no `download`, is answered by the host alone where the note of the library's verdict holds (`noted` true; docs/model-downloads.md) or the cache has no folder of the model, and otherwise looks in the model's own process, which stays, empty and warm, for its load; with `sizes`, and the model or LoRA not in the cache, asks the hub what a download would fetch (a download process run with `dryRun`, which stops once the hub has said it, fetches nothing and writes no note) and says it in the event `planned` (the fields of `downloading` that say what a download fetches: `filesTotal`, `bytesTotal`, `sizesUnknown`, ...), none where the look fails; the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`, and `unfinished` (`filesTotal`, `filesHave`, `bytesTotal`, `bytesHave`, `sizesUnknown`, `partialsKept`, `bytesKept`, `startedAt`); with `discard`, `discarded` (that `unfinished`, or null) where the note of a download of wfpy's is beside it (see Downloads); `cache` |
+| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "discard": ..., "kind": "lora", "weightName": ..., "key": ..., "sizes": ...}` | says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); with `discard` (a model's), removes what a download that did not finish kept and looks no further; with `key` (a model's load key, `wfpy models needed` and a run's check before it starts) and no `download`, is answered by the host alone where the note of the library's verdict holds (`noted` true; docs/model-downloads.md) or the cache has no folder of the model, and otherwise looks in the model's own process, which stays, empty and warm, for its load; with `sizes`, and the model or LoRA not in the cache, asks the hub what a download would fetch (a download process run with `dryRun`, which stops once the hub has said it, fetches nothing and writes no note) and says it in the event `planned` (the fields of `downloading` that say what a download fetches: `filesTotal`, `bytesTotal`, `sizesUnknown`, ...), none where the look fails, then `downloaded` with `bytes` 0, each of the look's events with `dryRun` true (no download state in the client: the look is bounded by `load_timeout_s`, not `download_stall_s`); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`, and `unfinished` (`filesTotal`, `filesHave`, `bytesTotal`, `bytesHave`, `sizesUnknown`, `partialsKept`, `bytesKept`, `startedAt`); with `discard`, `discarded` (that `unfinished`, or null) where the note of a download of wfpy's is beside it (see Downloads); `cache` |
 | `{"op": "search", "engine": "diffusers", "words": [...], "task": ..., "limit": ...}` | `wfpy models search`: the hub's listing of diffusers models for the words, under the task's pipeline tag (`HUB_TASKS`), most downloaded first, in a worker of its own; each with the engine's verdict on the class the listing names (`_form_verdict`: the load's checks of the class, and the class the auto pipelines make by diffusers' `_get_task_class`); no weight fetched, nothing written | `task`, `words`, `models` (docs/model-downloads.md) |
 | `{"op": "inspect", "engine": "diffusers", "model": ..., "revision": ..., "variant": ..., "preferVariant": ..., "tokenEnv": ...}` | `wfpy models inspect`: one repository's facts, its `model_index.json` and card read through a cache of their own (removed after), the load's checks applied to that index and the hub's file listing (`_check_listing`, `_check_tokenizers`), the host's device and memory, the weights' bytes once loaded from each file's safetensors header on the hub (`_header_bytes`, as a load counts them), a token given as a pull gives it (`tokenEnv`, else none), and what a pull would fetch, all for `variant`, else for `preferVariant` where the repository has it by the dry look of `sizes` (said in the event `planned`; through a cache of its own where the model has no folder in the host's cache), in a worker of its own; no weight fetched, nothing written | the repository's facts, `forms`, `checks`, `weights`, `machine`, `card` (docs/model-downloads.md) |
 
@@ -1291,9 +1291,10 @@ that has not answered a request by then. Ending a host does not wait on it
 either: `close` takes the lock of the writes for at most 10 s, and kills the
 host when it cannot.
 
-Two waits are not counted against `timeout_ms`, and the message at their
-limit names it (`load_timeout_s`, `wait_timeout_s`). The message of each of
-the three limits of a host's table (these two and `cancel_grace_s`) gives
+Three waits are not counted against `timeout_ms`, and the message at their
+limit names it (`load_timeout_s`, `download_stall_s`, `wait_timeout_s`). The
+message of each of the four limits of a host's table (these three and
+`cancel_grace_s`) gives
 its value, its host, and the file that set it, or says that it is wfpy's
 default:
 
@@ -1314,7 +1315,8 @@ wait_timeout_s = 60 s of host 'default', set in
   start of that process: an interpreter that imports the engine's
   libraries, said apart as `startMs` (4.6 to 5.1 s on the GV100, many
   times that from a cold disk). It is limited by `load_timeout_s` in the
-  host's table (900 by default), and the message at the limit names the file that set it. The
+  host's table (900 by default), the time it spends downloading not
+  counted, and the message at the limit names the file that set it. The
   library's load cannot be cancelled, because `from_pretrained` offers no
   hook, so the host kills the model's process of a load that runs past its
   limit, and keeps its other models: the message ends "the model's process
@@ -2127,7 +2129,8 @@ host = "default"
 | `max_concurrent` | 1 | generations at once on the device |
 | `memory_mb`, `headroom_mb` | none, 2048 | the memory budget |
 | `residency` | `auto` | what the host does with its models between firings, the default of its models: `auto`, `firing` or `run` (see Residency) |
-| `load_timeout_s`, `cancel_grace_s`, `wait_timeout_s` | 900, 30, 3600 | the limits on a load, on a cancel, and on the wait for a model or a slot |
+| `load_timeout_s`, `cancel_grace_s`, `wait_timeout_s` | 900, 30, 3600 | the limits on a load (its downloads not counted), on a cancel, and on the wait for a model or a slot |
+| `download_stall_s` | 300 | a download (a pull, a run's download before a load, a LoRA's) with no figure of its progress rising for that long (bytes on disk, received, written, files done, bytes held to their hash) is stopped; never bounded by its length (see Downloads); 2 s or more, refused below |
 
 | `[models.<name>]` key | default | meaning |
 | --- | --- | --- |
@@ -2378,7 +2381,7 @@ download, and only if its path still names the file the process holds (the
 same device and inode as the descriptor's): the process can hold open a
 link to any file, and in a sandbox with a mount namespace of its own, the
 path `/proc` gives can name another file. It ends its downloads so on a cancel,
-past `load_timeout_s`, and when it ends itself by the end of its stdin or its
+past `download_stall_s`, and when it ends itself by the end of its stdin or its
 parent gone, before it exits, within 3 s in all (`DOWNLOAD_END_S`): a run
 that a Ctrl-C ends closes its host right after the cancel, which it does not
 wait for, and the host must not exit first. The first version of the engine
@@ -2590,8 +2593,21 @@ how far it is (on a terminal, one line rewritten in place; elsewhere every
 own interpreter (`<python> -I _model_host.py --download <host's pid>`) and
 which writes nothing but its answer on its stdout; what the hub prints goes to
 the host's stderr. A cancel kills that process at once, so the host keeps
-every model it holds, and removes its partial files (above). The download counts within the load's `load_timeout_s`
-(see Timeouts and cancel), and a Ctrl-C cancels it. The process is in the
+every model it holds, and removes its partial files (above). A download is
+bounded by its progress, never by its length: the client stops it once
+nothing of it has moved for `download_stall_s` (300 s by default), read from
+its `downloading` events, one a second (`DOWNLOAD_REPORT_S`): the bytes the
+host finds on disk under the repository's blobs (`bytes`, which the host
+measures itself, whatever the hub), the bytes received and the bytes written
+where the hub says them (`bytesReceived`, `bytesDone`), and the files done.
+A hub that says neither is bounded by the bytes on disk, and a host that
+sends no event at all by the same bound: no event is no progress. The hub's
+own read timeout and retries come first; this bound is for a download that
+hangs past them. Its message says to pull again, which goes on from what is
+kept. The time a load spends downloading is not counted against its
+`load_timeout_s` (the host's `loadMs` leaves it out too, `Job.download_s`):
+a load that downloads first is the download under its stall bound, then the
+load under `load_timeout_s`. A Ctrl-C cancels it. The process is in the
 host's process group, which wfpy ends when it kills the host, and it watches
 the host as the host watches wfpy: it ends within a second of the host's end
 when no one is left to end the group (a wfpy killed outright). It compares its
@@ -2744,7 +2760,8 @@ says that this variable forbids the download.
     all who waited) and sends the generation again, `RELOADS_AT_MOST` (2)
     times at most for one generation; past that it fails, saying how many
     times the model was released under it. Each load is bounded by
-    `load_timeout_s` from its `loading` event, each wait by
+    `load_timeout_s` from its `loading` event (its downloads by
+    `download_stall_s` instead), each wait by
     `wait_timeout_s`, and the generation's time is counted against
     `timeout_ms` across the attempts; an interrupt stops each wait. The
     run's log says that the model was released and is loaded again. A

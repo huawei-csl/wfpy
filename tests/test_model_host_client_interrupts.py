@@ -481,6 +481,57 @@ class _WaitLoaded(_Case):
         return ""
 
 
+class _Downloading(client._Pending):
+    """A request whose download moves (its progress said at each look), then
+    ends, then whose load ends, one step a few looks."""
+
+    def __init__(self) -> None:
+        self.looks = 0
+        super().__init__(None)
+        self.events = {"loading", "downloading"}
+        self.reply = {"ok": True}
+
+    @property  # type: ignore[override]
+    def downloading(self) -> bool:
+        self.looks += 1
+        return self.looks <= 3
+
+    @downloading.setter
+    def downloading(self, value: bool) -> None:
+        pass
+
+    @property  # type: ignore[override]
+    def moved_at(self) -> float:
+        return time.monotonic()
+
+    @moved_at.setter
+    def moved_at(self, value: float) -> None:
+        pass
+
+    @property  # type: ignore[override]
+    def done(self) -> bool:
+        return self.looks > 5
+
+    @done.setter
+    def done(self, value: bool) -> None:
+        pass
+
+
+class _WaitDownloaded(_WaitLoaded):
+    """``_loaded_or_past`` (a load's, and ``models pull``'s): a download under
+    its stall bound, then the rest under ``load_timeout_s``."""
+
+    def setup(self) -> None:
+        super().setup()
+        self.pending = _Downloading()
+        self.host._pending[self.rid] = self.pending
+
+    def check(self) -> str:
+        if not _in_thread(lambda: client._Pending.mark(self.pending, event="downloaded")):
+            return "the reader's mark is blocked: a lock was left held"
+        return ""
+
+
 class _Estimate(_Write):
     """``estimate``: the run's question to a host before its first load, its
     line written and its reply waited for."""
@@ -594,6 +645,7 @@ CASES: dict[str, Callable[[], _Case]] = {
     "write behind another": _WriteBehind,
     "close": _Close,
     "load waiting for room": _WaitLoaded,
+    "load downloading": _WaitDownloaded,
     "estimate": _Estimate,
     "local models": _LocalModels,
     "question": _Question,

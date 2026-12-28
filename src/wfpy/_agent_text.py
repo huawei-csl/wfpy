@@ -1,0 +1,165 @@
+"""Text an agent wrote, as wfpy says it on a console, in an error or a record.
+
+An agent's text (an ACP agent's stderr, its errors, what it says of its
+quota, a server's reply) is the agent's to choose: it may hold a secret wfpy
+gave it, and it may hold a terminal's escapes (`ESC ] 52` writes the
+clipboard of the terminal that shows it). `AgentText` is the one door it goes
+through: the secrets it knows masked in every form `any_form` reads, before
+any cut; the control characters but newline and tab made visible
+(`\\x1b`); and a bound in bytes.
+
+Which values are secrets is one rule (`secret_values`): every value a
+workflow's or a connector's own `env` table gives (as the graph export
+withholds an MCP server's `env`: "its values are often secrets"), and the
+value of each variable of the agent's environment whose name says it holds
+one (`secret_name`), from `SECRET_FLOOR` characters on, unless it is a
+word.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from typing import Any
+
+#: The parts of an environment variable's name that say its value is a
+#: secret: `GITHUB_PAT`, `OPENAI_API_KEY`, `DB_PASSWORD`, `NPM_TOKEN`,
+#: `AWS_SECRET_ACCESS_KEY`, `SSH_AUTH_SOCK`, `SESSION_COOKIE` (not
+#: `XDG_SESSION_TYPE`). A name is read in parts split at
+#: anything but a letter or a digit, so `PATH` is no `PAT` and `PASSAGE` no
+#: `PASS`; a part that ends with `KEY` or `TOKEN` counts too (`APIKEY`,
+#: `ACCESSTOKEN`).
+SECRET_PARTS = frozenset({
+    "KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS",
+    "PWD", "PAT", "CREDENTIAL", "CREDENTIALS", "AUTH", "COOKIE", "COOKIES",
+})
+
+#: A value shorter than this is not masked, nor one that is a word (letters
+#: of one case alone): a short value (`1`, `true`, a port) or a word would
+#: mask the ordinary text it also appears in.
+SECRET_FLOOR = 8
+
+
+def secret_name(name: str) -> bool:
+    """Whether an environment variable's name says its value is a secret."""
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", name.upper()) if p]
+    return any(p in SECRET_PARTS or p.endswith(("KEY", "TOKEN")) for p in parts)
+
+
+def _maskable(value: str) -> bool:
+    return (len(value) >= SECRET_FLOOR and not value.isspace()
+            and not re.fullmatch(r"[a-z]+|[A-Z]+", value))
+
+
+def secret_values(environment: Mapping[str, str], *given: Any) -> dict[str, str]:
+    """The secrets of an agent's environment, by name: each value of the
+    `given` tables (a workflow's `@config` env, a connector's `env`), and
+    each value of `environment` whose name `secret_name` takes."""
+    found: dict[str, str] = {}
+    for table in given:
+        if isinstance(table, Mapping):
+            found.update({str(k): str(v) for k, v in table.items() if _maskable(str(v))})
+    for name, value in environment.items():
+        if name not in found and secret_name(str(name)) and _maskable(str(value)):
+            found[str(name)] = str(value)
+    return found
+
+
+#: What may stand between two characters of a value a program printed: a
+#: line break as written (`\n`, `\r\n`) or escaped as JSON writes it (`\\n`).
+_BREAK = r"(?:\r?\n|(?:\\r)?\\n)?"
+
+
+def any_form(secret: str, *, breaks: bool = False) -> re.Pattern[str]:
+    """A pattern of `secret` in the forms a program prints a value in: each
+    character as written, percent-encoded (either case of hex, `+` for a
+    space), JSON-escaped (`\\/`, `\\uXXXX`, `\\"`), mixed as an encoder
+    mixes them; with `breaks`, also preceded by a shell's backslash and with
+    a line break between any two characters (a long value wrapped). Not
+    read: base64, hex, or any other encoding of the whole value."""
+    parts = []
+    for char in secret:
+        forms = {re.escape(char), re.escape(json.dumps(char)[1:-1])}
+        forms.add("(?i:" + "".join(f"%{byte:02x}" for byte in char.encode("utf-8")) + ")")
+        forms.add(f"(?i:\\\\u{ord(char):04x})" if ord(char) < 0x10000 else re.escape(char))
+        if char == "/":
+            forms.add(re.escape("\\/"))
+        if char == " ":
+            forms.add(re.escape("+"))
+        if breaks:
+            forms.add(re.escape("\\" + char))
+        parts.append("(?:" + "|".join(sorted(forms, key=len, reverse=True)) + ")")
+    return re.compile((_BREAK if breaks else "").join(parts))
+
+
+#: The most characters one character of a secret is written as in
+#: `any_form(..., breaks=True)`: percent-encoded, four bytes of UTF-8
+#: (`%F0%9F%98%80`, 12), after a line break escaped (`\\r\\n`, 4).
+WIDEST = 16
+
+#: Control characters a console acts on: C0 but tab and newline, DEL, C1.
+_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def visible(text: str) -> str:
+    """`text` with each control character but newline and tab written as
+    `\\xNN`: an escape sequence is shown, never run."""
+    return _CONTROLS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
+def _cut_bytes(text: str, limit: int, *, keep_end: bool) -> str:
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    if keep_end:
+        return data[len(data) - limit:].decode("utf-8", errors="ignore")
+    return data[:limit].decode("utf-8", errors="ignore")
+
+
+class AgentText:
+    """The one door of an agent's text: see the module's docstring."""
+
+    def __init__(self, secrets: Mapping[str, str] | None = None):
+        self._hidden: list[tuple[re.Pattern[str], str]] = []
+        self.longest = 0
+        for name, value in (secrets or {}).items():
+            if value:
+                self._hidden.append((any_form(value, breaks=True), f"<{name}>"))
+                self.longest = max(self.longest, WIDEST * len(value))
+        # The longest first: a secret inside another goes after it.
+        self._hidden.sort(key=lambda item: -len(item[0].pattern))
+
+    def _masked(self, text: str) -> str:
+        for pattern, shown in self._hidden:
+            text = pattern.sub(shown, text)
+        return text
+
+    def said(self, text: Any, limit: int = 4096) -> str:
+        """`text` masked, made visible, and its first `limit` bytes."""
+        return _cut_bytes(visible(self._masked(str(text))), limit, keep_end=False)
+
+    def tail(self, raw: str, limit: int, *, cut_before: int = 0) -> tuple[str, int]:
+        """The end of `raw` as it is said, at most `limit` bytes, and how
+        many characters of `raw` came before it.
+
+        `raw` may begin inside a secret (`cut_before` characters of the
+        stream were dropped before it): its first `longest` characters are
+        never said, so the end of a secret that began before them is not
+        said either. The cut moves forward past each secret that spans it,
+        and to the start of a line where one begins after it; every secret
+        after the cut is whole and masked."""
+        cut = max(len(raw) - limit, self.longest if cut_before else 0, 0)
+        start = max(0, cut - self.longest)
+        while start < cut:
+            for pattern, _shown in self._hidden:
+                found = pattern.match(raw, start)
+                if found:
+                    cut = max(cut, found.end())
+            start += 1
+        if cut:
+            line_start = raw.find("\n", cut)
+            if 0 <= line_start < len(raw) - 1:
+                cut = line_start + 1
+        said = visible(self._masked(raw[cut:])).rstrip()
+        return _cut_bytes(said, limit, keep_end=True), cut + cut_before

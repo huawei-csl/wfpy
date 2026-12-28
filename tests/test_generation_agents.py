@@ -2465,6 +2465,9 @@ def test_the_workspace_overrides_the_user_file_key_by_key(tmp_path: Path) -> Non
         ('[hosts.gpu]\ndevcie = "cuda"\n', "", "user.toml: [hosts.gpu] has no key 'devcie'"),
         ("", "[hosts.gpu]\nmax_concurrent = true\n", "ws.toml: [hosts.gpu]: max_concurrent must"),
         ("[hosts.gpu]\ncancel_grace_s = 0\n", "", "cancel_grace_s must be greater than 0"),
+        # Under twice the period of a download's events, every download stops.
+        ("", "[hosts.gpu]\ndownload_stall_s = 1.5\n", "download_stall_s must be 2 s or more"),
+        ("[hosts.gpu]\ndownload_stall_s = 0\n", "", "user.toml: [hosts.gpu]: download_stall_s"),
         ("[models.m]\nstep_ms = 5\n", "", "has no key 'step_ms'"),
         ('[models.m]\nengine = "torch"\n', "", "engine must be one of diffusers, fake"),
         ('[models.m]\nengine = "fake"\n', '[models.m]\nfail_at = "save"\n', "ws.toml: [models.m]"),

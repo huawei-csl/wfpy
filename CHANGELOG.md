@@ -1220,6 +1220,64 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- Four faults of the ACP client, the same on `agent-client-protocol` 1.1 and
+  1.2. The agent's stderr was never read: asyncio kept 20 MB of it, and an
+  agent that wrote more blocked on its next write, its turn silent until the
+  stuck detector gave it up (five windows of 300 s by default). It is read
+  to its end, and its last 4 KB are in the error of a firing that fails and
+  in the `stderr` of `--agent-debug`; the reader ends with the agent on
+  every path, an agent that left a process holding its stderr included. An
+  agent's text on this path (that tail, its errors, what it says of its
+  quota, every line of the ACP client) goes through one door
+  (`_agent_text.AgentText`): the secrets masked before any cut (each value
+  of the workflow's and the connector's `env`, and of each variable whose
+  name has a part such as `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASS`,
+  `PAT`, `CREDENTIAL` or `AUTH`, from 8 characters and not a word), as
+  written, percent-encoded, JSON-escaped, after a shell's backslash or
+  split by a line break; its control characters shown as `\xNN`, never
+  run by the terminal; at most 4 KB. A
+  `session/update` of a kind the SDK does not know was logged with its
+  traceback each time; it is one warning line a kind. The terminal methods
+  answered as if a terminal ran, and the answer to `terminal/output` did not
+  validate; wfpy advertises no terminal, so each is refused as a method not
+  found. The file system methods, which read and wrote any path from wfpy's
+  process though wfpy advertises no file system, and the extension requests,
+  answered `{}` as if they existed, are refused the same way. A quota pool
+  the agent reports used up (`quota/status_update`) was said nowhere; it is
+  one warning line a pool and state, and a prompt the agent refuses as
+  `Quota exceeded` says it is the quota and is not tried again on the
+  OpenCode CLI.
+- An ACP agent runs on `agent-client-protocol` 1.1 and 1.2 alike. SDK 1.2
+  drops a notification the protocol names and wfpy's client does not
+  implement (`auth/status_update`, the new `quota/status_update`) itself,
+  where 1.1 refused it and wfpy's wrapper dropped it; a notification the SDK
+  has no route for is still dropped by the wrapper, with one warning line
+  that names it, on both. `quota/status_update` is now dropped without a
+  word on 1.1 as on 1.2. The test that held the SDK's refusal of
+  `auth/status_update` as its premise failed on 1.2; the tests now hold what
+  wfpy needs of either version, through the connection's own receive loop.
+- A run again at a step (`--at-step=N`) replayed a firing that no step
+  holds where it should have fired it again with the code as it is: a
+  top-level firing that ended as a stop at once wrote the trace, and a
+  firing inside a nested workflow whose own firing has no step. Such a
+  firing was taken for one in the body of an `if_` or a `loop` and held by
+  the step's journal position, so the same stopped run gave a different run
+  again depending on which thread wrote its journal line first, and its
+  record left `firingsEndedPastTheStep` out in one of the two orders (CI,
+  once, on Python 3.12). A firing of an actor the trace never shows is now
+  held only by the step of the control node it ran in, the first step taken
+  after its journal line; any other is past every step: the record names
+  it, a run again fires it again and the continuation keeps it.
+- A download is bounded by its progress, never by its length. A pull of a
+  33 GB model (`image-turbo`, 18 files) that was receiving well was stopped
+  at 900 s: `load_timeout_s` counted a download and the load after it, and a
+  person had to pull three or four times to get the model. A download (a
+  pull, a run's download before a load, a LoRA's) is now stopped only when
+  nothing of it has arrived for `download_stall_s`, a new limit of a host's
+  table (300 s by default), named in the message with the file that set it;
+  the message says to pull again, which goes on from what was kept.
+  `load_timeout_s` counts a load alone, the time it spent downloading not
+  counted, as the host's `loadMs` already left it out.
 - An edit of a file that does not parse ("Add to Diagram" on a file drawn
   as a partial graph, and every other op of the sidecar's edits) answered
   `internal_error` with the parser's text. It is refused with

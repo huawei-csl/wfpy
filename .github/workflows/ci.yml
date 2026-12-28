@@ -81,6 +81,7 @@ jobs:
           tests/test_agent_tool_policy.py
           tests/test_agent_binary_file_inputs.py
           tests/test_run_interrupts.py
+          tests/test_acp_client_faults.py
           -q
 
   typecheck:

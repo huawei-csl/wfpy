@@ -1254,6 +1254,26 @@ def _acp_model_failed_message(
     )
 
 
+def _acp_failure_said(exc: BaseException) -> str:
+    """A failed ACP call's error as wfpy says it: through the call's
+    `AgentText` (`agent_said`), the error's text being the agent's own
+    words; through a door without secrets where the call gave none."""
+    said = getattr(exc, "agent_said", None)
+    if isinstance(said, str):
+        return said
+    from wfpy._agent_text import AgentText
+
+    return AgentText().said(exc)
+
+
+def _with_agent_stderr(message: str, said: str) -> str:
+    """A failed ACP firing's message, with what the agent wrote on stderr
+    last under it."""
+    if not said:
+        return message
+    return f"{message}\nThe agent's stderr ended with:\n{said}"
+
+
 def _invoke_agent_opencode_acp(
     spec: AgentSpec,
     payload_text: str,
@@ -1384,6 +1404,12 @@ def _invoke_agent_opencode_acp(
         logger.info(f"Setting model via OPENCODE_CONFIG_CONTENT: {chosen_model}")
     
     stuck_timeout_s, stuck_retries = _acp_stuck_policy(options, connector)
+    # What the agent's text is masked of (`_agent_text`): the values the
+    # workflow's and the connector's env give it, and the secrets of its
+    # environment by name.
+    from wfpy._agent_text import secret_values
+
+    secrets = secret_values(acp_env, wf_env, connector.env if connector is not None else None)
 
     debug_meta: dict[str, Any] = {
         "transport": "opencode-acp",
@@ -1443,10 +1469,14 @@ def _invoke_agent_opencode_acp(
                 mcp_servers=mcp_servers,
                 effort=session_effort,
                 fresh_session_prompt=full_fresh_session_prompt,
+                secrets=secrets,
             )
         )
         if ask_server is not None:
             debug_meta["acpQuestionsAsked"] = len(ask_server.calls)
+        agent_said = str(response.get("stderr") or "")
+        if agent_said:
+            debug_meta["stderr"] = agent_said
 
         # Extract response text
         response_text = response.get("text", "")
@@ -1497,7 +1527,14 @@ def _invoke_agent_opencode_acp(
         return response_text, firing_messages, None, debug_meta
         
     except Exception as acp_exc:
-        debug_meta["acpError"] = str(acp_exc)
+        # What the agent wrote on stderr last, its secrets masked: in the
+        # error's text and, for `--agent-debug`, in the debug's `stderr`.
+        # Both said by the call's `AgentText` (`_agent_text`).
+        agent_said = str(getattr(acp_exc, "agent_stderr", "") or "")
+        failure_said = _acp_failure_said(acp_exc)
+        if agent_said:
+            debug_meta["stderr"] = agent_said
+        debug_meta["acpError"] = _with_agent_stderr(failure_said, agent_said)
         failed_model = getattr(acp_exc, "model", None)
         if failed_model:
             debug_meta["acpSessionModel"] = failed_model
@@ -1506,23 +1543,36 @@ def _invoke_agent_opencode_acp(
             # failed, after a minute of its own retries). The CLI would call
             # the same model, through the same provider, and fail the same
             # way: its "exit code 1" was all the firing then said.
-            message = _acp_model_failed_message(
+            message = _with_agent_stderr(_acp_model_failed_message(
                 agent_argv, acp_exc, chosen_model or _opencode_config_model(acp_env),
                 bool(chosen_model), connector.name if connector else None,
                 command_given=_acp_command_given(options),
-            )
+            ), agent_said)
             debug_meta["acpError"] = message
+            logger.warning(message)
+            end_turn("error")
+            firing_messages = [{"role": "user", "content": payload_text}]
+            return "", firing_messages, RuntimeError(message), debug_meta
+        if getattr(acp_exc, "quota_exceeded", False):
+            # The agent refused the turn for a quota that is used up. Its CLI
+            # would meet the same quota on the same account: no fallback,
+            # and the error says it is the quota.
+            message = _with_agent_stderr(
+                f"ACP agent '{shlex.join(agent_argv)}' failed: {failure_said}", agent_said)
+            debug_meta["acpError"] = message
+            debug_meta["acpQuotaExceeded"] = True
             logger.warning(message)
             end_turn("error")
             firing_messages = [{"role": "user", "content": payload_text}]
             return "", firing_messages, RuntimeError(message), debug_meta
         if not _acp_agent_is_opencode(agent_argv, opencode_command, connector):
             # Not OpenCode: its CLI would answer as a different agent.
-            logger.warning(f"ACP invocation failed: {acp_exc}")
+            logger.warning(f"ACP invocation failed: {failure_said}")
             end_turn("error")
-            err = RuntimeError(f"ACP agent '{shlex.join(agent_argv)}' failed: {acp_exc}")
+            err = RuntimeError(_with_agent_stderr(
+                f"ACP agent '{shlex.join(agent_argv)}' failed: {failure_said}", agent_said))
             return "", [{"role": "user", "content": payload_text}], err, debug_meta
-        logger.warning(f"ACP invocation failed: {acp_exc}. Falling back to CLI mode.")
+        logger.warning(f"ACP invocation failed: {failure_said}. Falling back to CLI mode.")
         debug_meta["acpFallbackToCli"] = True
 
         # Fall back to CLI mode, on the model the ACP session would have used.
@@ -1541,9 +1591,11 @@ def _invoke_agent_opencode_acp(
         cli_meta = {**debug_meta, **cli_meta}
         end_turn("error" if cli_error is not None else "end_turn")
         if cli_error is not None:
-            wrapped = RuntimeError(
-                f"ACP failed ({acp_exc}), and the OpenCode CLI it fell back to: {cli_error}"
-            )
+            wrapped = RuntimeError(_with_agent_stderr(
+                f"ACP failed ({failure_said}), and the OpenCode CLI it fell back to: "
+                f"{cli_error}",
+                agent_said,
+            ))
             wrapped.__cause__ = cli_error
             cli_error = wrapped
         return text, messages, cli_error, cli_meta
