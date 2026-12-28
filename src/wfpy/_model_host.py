@@ -8530,6 +8530,16 @@ class WorkerEngine(Engine):
                 asks = asks_the_load(request)
                 folder_read = os.path.isabs(str(request.get("model") or ""))
                 noted = noted_ready(cache, request)
+                if noted is not None and request.get("kind") != "lora":
+                    # A tokenizer this interpreter cannot read is said as the
+                    # worker would (the note is the library's verdict in
+                    # another interpreter, maybe); the standard library only.
+                    try:
+                        noted_index = _model_index(str(noted["path"]), label)
+                    except HostError:
+                        noted = None
+                    else:
+                        _check_tokenizers(host, str(noted["path"]), noted_index, label)
                 if noted is not None and asks:
                     refused = folder_refusals(str(noted["path"]), request, label)
                     noted = None if refused is None else {
