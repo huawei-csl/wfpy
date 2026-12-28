@@ -13,6 +13,26 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- A model a `local` generation agent names is a dependency of the workflow,
+  as an import is. `wfpy models needed <workflow>.py [--workflow NAME]
+  [--workspace DIR] [--json] [--sizes]` says each model and LoRA the
+  workflow's agents name, at every depth, checked as `models list --check`
+  checks one: its state, the agents that name it, whether a run may
+  download it and by what grant, and the command that fetches it; with
+  `--sizes`, what a model not in the cache would fetch, asked of the hub
+  (docs/model-downloads.md). `wfpy run` and `run()` ask the same before the
+  run starts: a model or a LoRA that is not here and that the run may not
+  download refuses the run before its folder is made (`ModelsMissing`, as
+  `Error:` and exit 1), with the command that fetches each, instead of a
+  first firing that fails minutes in; `--allow-missing-models`
+  (`run(allow_missing_models=True)`) starts it all the same. The check's
+  host is the run's, and the model's process it looked in is the one its
+  first load runs in. Where the library finds a model whole, its verdict is
+  noted in the cache (`wfpy-ready.<hex>.json`) and held to the disk by the
+  next check without the library: a run whose models are all there starts
+  no host for its check, and a model never fetched is refused without one.
+  The firing's own refusal says "Fetch it first" where it said "Download
+  it once".
 - The sidecar's `createNode` takes `definedIn: <file>`, the file of the
   definition meant (absolute, as `typeParameters` gives it), where two
   modules of the project define the name and the op was refused; refused
@@ -1196,6 +1216,28 @@ and Claude Code a turn as well.
   word on 1.1 as on 1.2. The test that held the SDK's refusal of
   `auth/status_update` as its premise failed on 1.2; the tests now hold what
   wfpy needs of either version, through the connection's own receive loop.
+- A run again at a step (`--at-step=N`) replayed a firing that no step
+  holds where it should have fired it again with the code as it is: a
+  top-level firing that ended as a stop at once wrote the trace, and a
+  firing inside a nested workflow whose own firing has no step. Such a
+  firing was taken for one in the body of an `if_` or a `loop` and held by
+  the step's journal position, so the same stopped run gave a different run
+  again depending on which thread wrote its journal line first, and its
+  record left `firingsEndedPastTheStep` out in one of the two orders (CI,
+  once, on Python 3.12). A firing of an actor the trace never shows is now
+  held only by the step of the control node it ran in, the first step taken
+  after its journal line; any other is past every step: the record names
+  it, a run again fires it again and the continuation keeps it.
+- A download is bounded by its progress, never by its length. A pull of a
+  33 GB model (`image-turbo`, 18 files) that was receiving well was stopped
+  at 900 s: `load_timeout_s` counted a download and the load after it, and a
+  person had to pull three or four times to get the model. A download (a
+  pull, a run's download before a load, a LoRA's) is now stopped only when
+  nothing of it has arrived for `download_stall_s`, a new limit of a host's
+  table (300 s by default), named in the message with the file that set it;
+  the message says to pull again, which goes on from what was kept.
+  `load_timeout_s` counts a load alone, the time it spent downloading not
+  counted, as the host's `loadMs` already left it out.
 - An edit of a file that does not parse ("Add to Diagram" on a file drawn
   as a partial graph, and every other op of the sidecar's edits) answered
   `internal_error` with the parser's text. It is refused with

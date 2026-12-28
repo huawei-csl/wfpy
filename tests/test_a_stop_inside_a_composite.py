@@ -31,6 +31,7 @@ from typing import Any
 
 import pytest
 
+import wfpy
 from wfpy import Port, action, agent, connect, context, guard, if_, loop, run, task, workflow
 
 
@@ -143,6 +144,39 @@ def one_level() -> None:
     connect(a.Out, i.In)
     connect(i.Out, c.In)
     connect(c.Out, "Out")
+
+
+@task
+class S:
+    """Beside a nested workflow: it ends once the journal holds the line of
+    ``i/b``, the firing inside ``i`` that ends first, so its step is taken
+    after that line (read from the run's journal, no sleep)."""
+
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, x: str) -> str:
+        journal = wfpy.run_out_dir() / "run.wf-journal.jsonl"
+        while '"actor": "i/b"' not in journal.read_text(encoding="utf-8"):
+            time.sleep(0.02)
+        _count("S")  # `h` holds once this is counted (WF_TEST_WAIT)
+        return f"{x} s"
+
+
+@workflow(inputs={"In": str}, outputs={"Out": str, "Side": str}, max_workers=2)
+def beside() -> None:
+    a = A()
+    i = chain()
+    c = C()
+    s = S()
+    connect("In", a.In)
+    connect(a.Out, i.In)
+    connect(i.Out, c.In)
+    connect(c.Out, "Out")
+    connect("In", s.In)
+    connect(s.Out, "Side")
 
 
 @workflow(inputs={"In": str}, outputs={"Out": str})
@@ -493,6 +527,50 @@ def test_a_firing_that_ended_inside_a_cut_composite_does_not_fire_again(
     at_start, from_start = runs.again(_at_step(command, 0), "at-start")
     assert at_start == Counter(dict.fromkeys(fired, 1)), at_start
     assert from_start["outputs"] == outputs
+
+
+def test_a_firing_inside_a_cut_nested_workflow_is_past_a_step_taken_after_it(
+    tmp_path: Path,
+) -> None:
+    """A top-level firing beside the nested workflow (``s``) takes its step
+    after the journal line of ``i/b``, a firing inside ``i``, and the stop at
+    once then cuts ``i/h``: ``i`` has no step, so no step holds ``i/b``. Its
+    line comes before the step of ``s``, and the rule for an actor the trace
+    never shows held it at that step (the cut-off of the step itself), so a
+    run again at the step replayed it with its old output. Now it is past
+    the step: the record names it, a run again at the step fires it again,
+    and the continuation keeps it."""
+    runs = _Runs(tmp_path)
+    first, stopped = runs.first("stop", "beside", ["-i", "In=hi"], {"WF_TEST_WAIT": "B M E S"})
+    assert first.returncode == -2, first.stderr
+    record, trace = runs.record("stopped"), runs.trace("stopped")
+    error = record["error"]
+    assert [f["instance"] for f in error["firingsLeftRunning"]] == ["i/h"]
+    steps = [(s["actorInstanceName"], s["journalSeq"]) for s in trace["steps"]]
+    _, entries = _journal(runs.root / "stopped")
+    b_seq = next(e["seq"] for e in entries if e["actor"] == "i/b")
+    # The order the test is about: the step of `s` taken after the line of `i/b`.
+    assert [name for name, _ in steps] == ["a", "s"] and steps[1][1] >= b_seq, (steps, b_seq)
+    step = error["resumableAtStep"]
+    assert step == 2, error
+    past = sorted(instance for instance, _ in _past(record))
+    assert past == ["i/b", "i/e", "i/m"], error
+    line, command = _resume_line(first.stderr)
+    # The continuation keeps every firing that ended: only the cut one runs.
+    resumed, again = runs.again(command, "continued")
+    assert resumed == Counter({"H": 1, "C": 1}), resumed
+    assert again["outputs"] == {"Out": ["m e h c"], "Side": ["hi s"]}
+    # Run again at the step: `a` and `s` replayed, everything inside `i`
+    # fired again, `i/b` included.
+    at_step, rerun = runs.again(_at_step(command, step), "at-step")
+    assert at_step == Counter({"B": 1, "M": 1, "E": 1, "H": 1, "C": 1}), at_step
+    assert rerun["outputs"] == {"Out": ["m e h c"], "Side": ["hi s"]}
+
+
+def _journal(run_dir: Path) -> tuple[Any, list[dict[str, Any]]]:
+    from wfpy import _journal_runtime
+
+    return _journal_runtime.load_journal(run_dir)
 
 
 def _edit_rows(runs: _Runs, command: list[str], step: int, old: str) -> dict[str, Any]:

@@ -606,6 +606,9 @@ def drift() -> int:
             differences.append(f"{module_name} no longer says {text!r}")
     checked += 2
     differences += _download_progress_holds()
+    differences += _hub_cache_rule_holds()
+    checked += 1
+    differences += _index_first_holds()
     # torch's words for a module of meta tensors moved to a device, which
     # the stand-ins' ``building`` raises for a build inside another's.
     stub_spec = importlib.util.spec_from_file_location("wfpy_stub_helper", STUBS / "_wfpy_stub.py")
@@ -657,6 +660,71 @@ def drift() -> int:
     if not differences:
         print("  no difference")
     return len(differences)
+
+
+def _index_first_holds() -> list[str]:
+    """The order of a model's download that the stand-in diffusers copies:
+    ``DiffusionPipeline.download`` fetches the model's ``model_index.json``
+    into the cache by the hub's ``hf_hub_download`` (bound at diffusers'
+    import) before its ``snapshot_download``, so a dry run of the snapshot
+    after it leaves a folder of the model; the hub writes the commit's file
+    listing (``trees``) in a snapshot's download only, never in a dry run
+    nor in ``hf_hub_download``. Read from the libraries' own source."""
+    import huggingface_hub._snapshot_download as snapshot_module
+    import huggingface_hub.file_download as file_module
+    from diffusers.pipelines import pipeline_utils
+
+    differences: list[str] = []
+    download = inspect.getsource(pipeline_utils.DiffusionPipeline.download)
+    first = download.find("config_file = hf_hub_download(")
+    then = download.find("cached_folder = snapshot_download(")
+    if first < 0 or then < 0 or first > then:
+        differences.append(
+            "DiffusionPipeline.download no longer fetches model_index.json by hf_hub_download "
+            "before its snapshot_download"
+        )
+    if getattr(pipeline_utils, "hf_hub_download", None) is not file_module.hf_hub_download:
+        differences.append("diffusers' pipeline_utils no longer binds the hub's hf_hub_download")
+    if "if not dry_run:\n                    write_tree_cache(" not in inspect.getsource(
+        snapshot_module
+    ):
+        differences.append("snapshot_download no longer writes its listing only outside a dry run")
+    if "write_tree_cache" in inspect.getsource(file_module):
+        differences.append("hf_hub_download's module now writes a repository's listing")
+    return differences
+
+
+def _hub_cache_rule_holds() -> list[str]:
+    """``_model_host.hub_cache_of``, the hub's rule for its cache read
+    without importing it (the host's look at a note, and wfpy's before it
+    starts a host), against ``huggingface_hub.constants.HF_HUB_CACHE`` in a
+    process of each environment."""
+    host = _host_module()
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "HUGGINGFACE_"))}
+    base.pop("XDG_CACHE_HOME", None)
+    cases = [
+        {},
+        {"XDG_CACHE_HOME": "/x"},
+        {"HF_HOME": "~/hf"},
+        {"HF_HOME": "$WFPY_D/hf", "WFPY_D": "/d"},
+        {"HF_HOME": "${WFPY_UNSET}/hf"},
+        {"HUGGINGFACE_HUB_CACHE": "/old"},
+        {"HUGGINGFACE_HUB_CACHE": "/old", "HF_HUB_CACHE": "/c"},
+        {"HF_HUB_CACHE": "~/c", "HF_HOME": "/h"},
+        {"XDG_CACHE_HOME": ""},
+    ]
+    differences: list[str] = []
+    for case in cases:
+        env = {**base, **case}
+        hub = subprocess.run(
+            [sys.executable, "-I", "-c",
+             "from huggingface_hub import constants; print(constants.HF_HUB_CACHE)"],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout.strip()  # fmt: skip
+        ours = host.hub_cache_of(env)
+        if ours != hub:
+            differences.append(f"hub_cache_of({case}) is {ours!r}, the hub's {hub!r}")
+    return differences
 
 
 def _download_progress_holds() -> list[str]:

@@ -791,6 +791,7 @@ def _run_from_cli(
         resume_from=getattr(args, "resume_from", None),
         at_step=getattr(args, "at_step", None),
         allow_model_download=getattr(args, "allow_model_download", False),
+        allow_missing_models=getattr(args, "allow_missing_models", False),
     )
     return outputs
 
@@ -885,6 +886,9 @@ def cmd_models(args: argparse.Namespace) -> None:
     if args.models_command == "pull":
         _models_pull(args)
         return
+    if args.models_command == "needed":
+        _models_needed(args)
+        return
 
     try:
         tables = model_tables(args.workspace)
@@ -969,6 +973,106 @@ def cmd_models(args: argparse.Namespace) -> None:
         sys.exit(status)
 
 
+def _models_needed(args: argparse.Namespace) -> None:
+    """``wfpy models needed <workflow>.py``: the models and LoRAs the
+    workflow's local generation agents name, at every depth, each checked
+    as ``list --check`` checks one; exit 1 where a run would be refused for
+    one, 2 where the file gives no plan (nothing on stdout then)."""
+    import json as _json
+
+    from wfpy import _models_needed
+    from wfpy._model_host_client import REGISTRY
+
+    def no_plan(message: str) -> NoReturn:
+        print(f"Error: {message}", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        module = _load_module(args.file)
+    except Exception as exc:  # noqa: BLE001 - said as the reason, exit 2
+        no_plan(str(exc) or type(exc).__name__)
+    workflows = _find_workflows(module)
+    if not workflows:
+        no_plan(f"no @workflow found in {args.file}")
+    if args.workflow:
+        target = workflows.get(args.workflow)
+        if target is None:
+            no_plan(f"workflow {args.workflow!r} not found. Available: {', '.join(workflows)}")
+    else:
+        target = _default_workflow(module, workflows)
+        if target is None:
+            no_plan(
+                f"Multiple workflows found: {', '.join(workflows)}. Use --workflow to select one."
+            )
+    source = args.workspace or str(Path(args.file).resolve())
+    try:
+        needed = _models_needed.needed_for(target, source)
+    except Exception as exc:  # noqa: BLE001 - a graph that cannot be built: exit 2
+        no_plan(str(exc) or type(exc).__name__)
+    needed.file = str(Path(args.file).resolve())
+    try:
+        # A folder on the disk, and a model whose note of the library's
+        # verdict holds, are said without a host.
+        left = _models_needed.look_here(needed, only_held_back=False)
+        if left:
+            # One count of runs for the rest: its hosts are started once,
+            # and end with it (`atexit` closes them after a Ctrl-C).
+            REGISTRY.run_started()
+            _models_needed.ask_hosts(needed, left, sizes=args.sizes)
+            REGISTRY.run_finished()
+    except KeyboardInterrupt:
+        print("interrupted: the check was stopped", file=sys.stderr)
+        _end_as_python_does(again_at_once=False)
+    status = 0 if needed.starts_run() else 1
+    if args.json:
+        print(_json.dumps(needed.as_json(), indent=1))
+        if status:
+            sys.exit(status)
+        return
+    _needed_said(needed)
+    if status:
+        sys.exit(status)
+
+
+def _needed_said(needed: Any) -> None:
+    """``wfpy models needed`` as lines for a person."""
+    from wfpy._generation_runtime import _size
+
+    if not needed.entries and not needed.unread:
+        print(f"{needed.workflow}: no local generation agent needs a model to fetch")
+    for entry in needed.entries:
+        row = entry.row
+        revision = f" at {str(row['revision'])[:7]}" if row.get("revision") else ""
+        agents = ", ".join(row["agents"])
+        local = entry.request is None
+        said = (_FOUND_SAID if local and row["kind"] == "lora" else _CHECK_SAID).get(
+            str(row.get("state")), str(row.get("state"))
+        )
+        print(
+            f"{row['kind']} {row['name']} ({row['model']}{revision}), host {row['host']}, "
+            f"for {agents}: {said}" + (f": {row['reason']}" if row.get("reason") else "")
+        )
+        if isinstance(row.get("unfinished"), dict):
+            print(f"    {_unfinished_said(row['name'], row['unfinished'])}")
+        if row.get("filesTotal") is not None:
+            size = _size(row["bytesTotal"]) if row.get("bytesTotal") is not None else "size unknown"
+            print(f"    the whole: {row['filesTotal']} files, {size}")
+        may = row["mayDownload"]
+        if not row.get("ready"):
+            if may["allowed"]:
+                print(f"    a run may download it ({may['by']}: {may['file']})")
+            elif row["pull"]:
+                print(f"    fetch it: {shlex.join(row['pull'])}")
+    for unread in needed.unread:
+        refuses = " (a run is refused)" if unread.get("refusesRun") else ""
+        print(f"agent {unread['agent']}: model {unread['model']} not read{refuses}: "
+              f"{unread['reason']}")  # fmt: skip
+    if needed.starts_run():
+        print("a run starts: nothing it needs is missing, or it may download what is")
+    else:
+        print("a run is refused before it starts: see above")
+
+
 class _PullJson:
     """The lines of ``wfpy models pull --json-lines``: one JSON object a
     line on stdout, nothing else there (``docs/model-downloads.md``)."""
@@ -1003,6 +1107,8 @@ class _PullJson:
             signal.raise_signal(signal.SIGINT)
 
     def event(self, event: dict[str, Any]) -> None:
+        if event.get("dryRun"):
+            return  # a dry look fetches nothing: no line
         kind = event.get("event")
         fields = {k: v for k, v in event.items() if k not in ("id", "event", "lora")}
         if kind == "downloading" and event.get("cache") is not None:
@@ -1259,7 +1365,7 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     (safetensors only, no code of the model's own). ``state`` is a key of
     ``_CHECK_SAID``; ``ready`` whether a run would load it."""
     from wfpy._generation_runtime import pull_model
-    from wfpy._model_host_client import ModelHostDied, ModelHostError, ModelHostStartError
+    from wfpy._models_needed import asked
 
     def said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
         return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
@@ -1276,26 +1382,9 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
         if folder.is_dir():
             return said("ready", "a folder, loaded where it is", True)
         return said("not-cached", "a folder that does not exist", False)
-    try:
-        reply = pull_model(row["name"], workspace=workspace, download=False)
-    except (ModelHostStartError, ModelHostDied) as exc:
-        return said("no-host", str(exc))
-    except ModelHostError as exc:
-        if exc.code == "unsafe-model":
-            return said("refused", str(exc), True)
-        if exc.code == "engine-missing":
-            return said("no-engine", str(exc))
-        return said("unchecked", str(exc))
-    except (ValueError, RuntimeError, TimeoutError) as exc:
-        return said("unchecked", str(exc))
-    if reply.get("cached"):
-        return said("ready", "", True)
-    checked = said("not-cached", str(reply.get("reason") or ""), False)
-    if isinstance(reply.get("unfinished"), dict):
-        # A download of wfpy's began and did not finish: what the cache holds
-        # of what it wanted (docs/model-downloads.md).
-        checked["unfinished"] = reply["unfinished"]
-    return checked
+    # The states of a host's answer (`_models_needed.asked`), as `wfpy
+    # models needed` says them too.
+    return asked(lambda: pull_model(row["name"], workspace=workspace, download=False))
 
 
 def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
@@ -1324,28 +1413,10 @@ def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
 
 
 def _lora_on_disk(path: Path, weight_name: Any) -> tuple[str, str]:
-    """The state of a LoRA read where it is, as a host would choose its
-    file (``_model_host._lora_in``): the file is found, not read."""
-    unread = "its file is found, and read only by a run"
-    if path.is_file():
-        if path.suffix != ".safetensors":
-            return "refused", "not a .safetensors file, and wfpy reads no other kind"
-        return "ready", f"a .safetensors file; {unread}"
-    if not path.is_dir():
-        return "not-cached", "no such folder or file on this machine"
-    if weight_name:
-        if (path / str(weight_name)).is_file():
-            return "ready", f"a folder holding {weight_name}; {unread}"
-        return "not-cached", f"the folder holds no file {weight_name}"
-    top = sorted(p.name for p in path.glob("*.safetensors") if p.is_file())
-    if len(top) == 1:
-        return "ready", f"a folder holding one .safetensors file, {top[0]}; {unread}"
-    if top:
-        return "refused", (
-            f"the folder holds {len(top)} .safetensors files at its top ({', '.join(top)}): "
-            "name the LoRA's with weight_name"
-        )
-    return "refused", "the folder holds no .safetensors file at its top"
+    """The state of a LoRA read where it is (`_models_needed.lora_on_disk`)."""
+    from wfpy._models_needed import lora_on_disk
+
+    return lora_on_disk(path, weight_name)
 
 
 def _lora_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
@@ -1353,34 +1424,14 @@ def _lora_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     host `wfpy models pull --lora` fills (``_generation_runtime.lora_host``):
     the states of ``_model_check``."""
     from wfpy._generation_runtime import pull_lora
-    from wfpy._model_host_client import ModelHostDied, ModelHostError, ModelHostStartError
-
-    def said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
-        return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
+    from wfpy._models_needed import asked
 
     path = Path(str(row["model"]))
     if path.is_absolute():
         state, reason = _lora_on_disk(path, row.get("weightName"))
-        return said(state, reason, state != "not-cached")
-    try:
-        reply = pull_lora(row["name"], workspace=workspace, download=False)
-    except (ModelHostStartError, ModelHostDied) as exc:
-        return said("no-host", str(exc))
-    except ModelHostError as exc:
-        if exc.code == "unsafe-model":
-            return said("refused", str(exc), True)
-        if exc.code == "engine-missing":
-            return said("no-engine", str(exc))
-        return said("unchecked", str(exc))
-    except (ValueError, RuntimeError, TimeoutError) as exc:
-        return said("unchecked", str(exc))
-    if reply.get("cached"):
-        return said("ready", "", True)
-    checked = said("not-cached", str(reply.get("reason") or ""), False)
-    if isinstance(reply.get("unfinished"), dict):
-        # A LoRA's download of wfpy's that did not finish, as a model's.
-        checked["unfinished"] = reply["unfinished"]
-    return checked
+        return {"state": state, "ready": state == "ready", "cached": state != "not-cached",
+                "reason": reason}  # fmt: skip
+    return asked(lambda: pull_lora(row["name"], workspace=workspace, download=False))
 
 
 def cmd_skills(args: argparse.Namespace) -> None:
@@ -1877,6 +1928,14 @@ def main() -> None:
         "token_env). Without it a model must be in the cache: `wfpy models pull`, or "
         "download = true in its [models.*] table",
     )
+    run_parser.add_argument(
+        "--allow-missing-models",
+        action="store_true",
+        help="Start the run even where a model or a LoRA its generation agents name is not "
+        "in its host's cache and the run may not download it (`wfpy models needed` says "
+        "which): a firing that needs one fails as before. Without it such a run is refused "
+        "before it starts",
+    )
     run_parser.add_argument("--verbose", "-v", action="store_true", help="Verbose logging")
     # The parser goes with the arguments: the line that resumes a stopped run
     # gives the options it read (`_resume_options`).
@@ -1939,6 +1998,35 @@ def main() -> None:
         "--json", action="store_true", help="One JSON object instead of tables"
     )
     models_list.set_defaults(func=cmd_models)
+    models_needed = models_sub.add_parser(
+        "needed",
+        help="What a workflow's generation agents need that is not on this machine: each "
+        "model and LoRA, checked in its host's cache",
+        description="The models and LoRAs the local generation agents of a workflow name, at "
+        "every depth, resolved as a run resolves them and checked as 'list --check' checks "
+        "one (starts their hosts): whether each is in its host's cache, whether a run may "
+        "download it, and the command that fetches it. The exit status is 1 where a run would "
+        "be refused for one (docs/model-downloads.md).",
+    )
+    models_needed.add_argument("file", help="Python file containing @workflow definitions")
+    models_needed.add_argument(
+        "--workflow", default=None, help="The workflow to read (as wfpy run's --workflow)"
+    )
+    models_needed.add_argument(
+        "--workspace",
+        default=None,
+        help="A path inside the workspace whose tables are read (default: the workflow's file)",
+    )
+    models_needed.add_argument(
+        "--json", action="store_true", help="One JSON object instead of lines"
+    )
+    models_needed.add_argument(
+        "--sizes",
+        action="store_true",
+        help="Also ask the hub what a model or a LoRA not in the cache would fetch (the "
+        "network); without it a size never fetched is unknown",
+    )
+    models_needed.set_defaults(func=cmd_models)
     models_pull = models_sub.add_parser(
         "pull",
         help="Download a model or a LoRA into its host's Hugging Face cache, as a run would "

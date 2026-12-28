@@ -146,6 +146,19 @@ adds the diffusers engine of a generation agent on the `local` transport. The
 files; a `.gif` needs the `local` extra alone. Install both for video:
 `pip install "wfpy[local,video]"`.
 
+A model a `local` generation agent names is a dependency of the workflow, as
+an import is. `wfpy models needed flow.py` says each model and LoRA the
+workflow's agents name, at every depth, whether it is in its host's cache,
+and the command that fetches it (`--json` for a program,
+docs/model-downloads.md). A run asks the same before it starts: one that
+needs a model that is not here, and that it may not download, is refused
+before its folder is made, with the command that fetches it;
+`--allow-model-download` lets the run download it at its firing, and
+`--allow-missing-models` starts the run all the same. The check asks for
+every model the workflow's agents name, whether or not a firing of this run
+will need it (an agent no token reaches, a branch not taken, a resume whose
+firings left need none); `--allow-missing-models` is the way past it.
+
 A video agent on the `local` transport makes one whole video for each of its
 output ports: an agent with an `.mp4` port and a `.gif` port runs the model
 twice, each time with all its steps. On a GV100 of 32 GB,
@@ -224,6 +237,12 @@ There, make an environment of Python 3.11 or newer with PyTorch and
 `imageio imageio-ffmpeg` for video (wfpy need not be
 installed in it), and name its interpreter in `[hosts.<name>] python` of
 `connectors.toml`: the model host runs on that interpreter, and wfpy on 3.10.
+
+A model's download (`wfpy models pull`, or a run allowed to download) is
+bounded by its progress, never by its length: it is stopped only when
+nothing of it has arrived for `download_stall_s` of its host (300 s by
+default), and a pull again goes on from what it kept. A model's load is
+bounded by `load_timeout_s` (900 s), the time spent downloading not counted.
 
 An agent on the `acp` transport needs one thing more, which `pip` does not
 install: a connector, the command wfpy spawns. Most are Node.js packages; they

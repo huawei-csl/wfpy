@@ -266,6 +266,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     from wfpy._generation_runtime import UnknownModel
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host import ERROR_CODES
+    from wfpy._models_needed import ModelsMissing
     from wfpy._validation_runtime import FileGone, refused
     from wfpy.connectors import Refusal, SettingRefused
 
@@ -274,6 +275,21 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         "a connectors file's setting": (SettingRefused("residency must be ..."), True),
         "a model no table defines, before the run": (Refusal("agent 'p' (P): ..."), True),
         "a model no table defines, at a firing": (UnknownModel("model 'm' is no ..."), True),
+        "a model not here that the run may not download, before the run": (
+            ModelsMissing(
+                "this run needs models that are not on this machine, and it may not "
+                "download them:\n"
+                "  model 'vega' (org/vega), for agent paint: not in the Hugging Face cache "
+                "of host 'default'\n"
+                "Fetch them first:               wfpy models pull vega\n"
+                "Or let this run download them:  wfpy run flow.py --allow-model-download\n"
+                "Or allow them on this machine:  download = true in [models.vega] of "
+                "~/.config/wfpy/connectors.toml\n"
+                "Or run without this check:      wfpy run flow.py --allow-missing-models "
+                "(a firing that needs one fails as before)"
+            ),
+            True,
+        ),
         "a host that died": (client.ModelHostDied("it died"), True),
         "a host past a bound": (client.ModelHostTimeout("past load_timeout_s"), True),
         "a host that could not start": (client.ModelHostStartError("no python"), True),
@@ -296,6 +312,7 @@ _TOLD_ROWS = [
     "a connectors file's setting",
     "a model no table defines, before the run",
     "a model no table defines, at a firing",
+    "a model not here that the run may not download, before the run",
     "a host that died",
     "a host past a bound",
     "a host that could not start",

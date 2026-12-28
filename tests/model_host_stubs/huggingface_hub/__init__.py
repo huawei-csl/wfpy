@@ -131,11 +131,14 @@ def _size(root: str, name: str) -> int | None:
 def _dry_run(repo_id: str, wanted: list[str], root: str, commit: str) -> list[DryRunFileInfo]:
     repo = _repo(repo_id)
     infos = []
+    held = []
     for name in wanted:
         pointer = os.path.join(repo, "snapshots", commit, name)
         cached = os.path.exists(pointer)
+        if cached:
+            held.append(name)
         infos.append(DryRunFileInfo(commit, _size(root, name), name, pointer, cached, not cached))
-    stub.record("hub.dry_run", model=repo_id, files=wanted)
+    stub.record("hub.dry_run", model=repo_id, files=wanted, repo=repo, cached=held)
     return infos
 
 
@@ -278,13 +281,19 @@ def _fetch_files(
     single: bool = False,
 ) -> str:
     repo = _repo(repo_id)
-    for folder in ("refs", "trees", "blobs", os.path.join("snapshots", commit)):
+    for folder in ("refs", "blobs", os.path.join("snapshots", commit)):
         os.makedirs(os.path.join(repo, folder), exist_ok=True)
     if not revision:
         with builtins.open(os.path.join(repo, "refs", "main"), "w", encoding="utf-8") as fp:
             fp.write(commit)
-    with builtins.open(os.path.join(repo, "trees", f"{commit}.json"), "w", encoding="utf-8") as fp:
-        json.dump(files, fp)
+    if not single:
+        # The commit's file listing is the snapshot's (huggingface_hub 2.8's
+        # ``write_tree_cache``, which ``hf_hub_download`` never calls).
+        os.makedirs(os.path.join(repo, "trees"), exist_ok=True)
+        with builtins.open(
+            os.path.join(repo, "trees", f"{commit}.json"), "w", encoding="utf-8"
+        ) as fp:
+            json.dump(files, fp)
     stub.record("download.files", model=repo_id, files=wanted)
     per_file = stub.number("DOWNLOAD_S", 0)
     if not single:
@@ -411,3 +420,27 @@ def snapshot_download(
     if dry_run:
         return _dry_run(repo_id, wanted, root, commit)
     return _fetch_files(repo_id, revision, wanted, root, commit, files, tqdm_class)
+
+
+if os.environ.get("WFPY_STUB_HUB_WITHOUT_BARS"):
+    # A huggingface_hub from before ``dry_run`` and ``tqdm_class``: no plan,
+    # no count of the bytes received or written, only the files on disk.
+    _snapshot_download_with_bars = snapshot_download
+
+    def snapshot_download(  # type: ignore[no-redef]
+        repo_id: str,
+        *,
+        revision: str | None = None,
+        token: Any = None,
+        local_files_only: bool = False,
+        allow_patterns: Any = None,
+        ignore_patterns: Any = None,
+    ) -> Any:
+        return _snapshot_download_with_bars(
+            repo_id,
+            revision=revision,
+            token=token,
+            local_files_only=local_files_only,
+            allow_patterns=allow_patterns,
+            ignore_patterns=ignore_patterns,
+        )

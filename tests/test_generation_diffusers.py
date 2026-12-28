@@ -2091,7 +2091,9 @@ def test_a_hub_model_with_code_of_its_own_is_refused(tmp_path: Path, stub_python
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == "unsafe-model"
     assert "it asks to run code of its own, which wfpy never does" in str(err.value)
-    assert _events(tmp_path, "download.files") == []
+    # diffusers reads the model's model_index.json first, fetched into the
+    # cache by the hub, and refuses before the snapshot: nothing else.
+    assert [e["files"] for e in _events(tmp_path, "download.files")] == [["model_index.json"]]
 
 
 def test_every_look_and_download_asks_for_safetensors_and_no_code(
@@ -2121,7 +2123,9 @@ def test_every_look_and_download_asks_for_safetensors_and_no_code(
     for entry in asked:
         assert entry["use_safetensors"] is True and entry["trust_remote_code"] is False
         assert entry["token"] is False and entry["variant"] == "fp16"
-    (fetched,) = _events(tmp_path, "download.files")
+    # model_index.json first (diffusers' own order), then the snapshot.
+    index, fetched = _events(tmp_path, "download.files")
+    assert index["files"] == ["model_index.json"]
     # The variant's weights only, and nothing that is not safetensors.
     weights = [name for name in fetched["files"] if name.endswith(".safetensors")]
     assert weights and all(".fp16." in name for name in weights)
@@ -2201,8 +2205,14 @@ def test_a_run_downloads_only_with_one_of_three_permissions(
         assert reply["files"] > 0 and reply["path"] == str(_snapshot(tmp_path, "org/vega"))
     flow = _flow(_illustrator("vega"))
     if route == "none":
-        with pytest.raises(ModelHostError) as err:
+        # Refused before the run starts (`_models_needed`); started all the
+        # same, its firing says the three ways.
+        from wfpy._models_needed import ModelsMissing
+
+        with pytest.raises(ModelsMissing):
             _run(flow, tmp_path, source)
+        with pytest.raises(ModelHostError) as err:
+            _run(flow, tmp_path, source, allow_missing_models=True)
         message = str(err.value)
         assert err.value.code == "not-cached"
         assert (
@@ -2219,7 +2229,9 @@ def test_a_run_downloads_only_with_one_of_three_permissions(
     _run(flow, tmp_path, source, allow_model_download=route == "run")
     printed = capsys.readouterr().out
     downloads = _events(tmp_path, "download.files")
-    assert len(downloads) == 1
+    # model_index.json, then the snapshot's files.
+    assert [d["files"][:1] for d in downloads][:1] == [["model_index.json"]]
+    assert len(downloads) == 2
     if route == "pull":
         assert "downloading" not in printed
     else:
@@ -2257,9 +2269,13 @@ def test_a_long_download_says_how_far_it_is(
     assert whole > 3 * MIB
     # What it will fetch, said once the hub has answered (its dry run),
     # before the first byte; then how far it is; then its end.
-    assert f"i: downloading vega: 9 files, {gen._size(whole)}; {gen._size(whole)} to fetch" in (
-        printed
-    ), printed
+    # model_index.json is in the cache before the hub's dry run: diffusers
+    # fetched it first.
+    index = (_snapshot(tmp_path, "org/vega") / "model_index.json").stat().st_size
+    assert (
+        f"i: downloading vega: 9 files, {gen._size(whole)}; 1 of them, {gen._size(index)}, "
+        f"in the cache already; {gen._size(whole - index)} to fetch"
+    ) in printed, printed
     assert re.search(
         r"i: downloading vega: [\d,.]+ [KMG]B of [\d,.]+ [KMG]B \(\d+\.\d%\), \d of 9 files",
         printed,
@@ -2293,8 +2309,10 @@ def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
         stub_python,
         '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
         # Over HTTP the hub fetches a blob it has once: files of the same
-        # bytes are one fetch, so each is slower for the speed's 2 s.
-        WFPY_STUB_DOWNLOAD_S=0.8,
+        # bytes are one fetch, so each is slower for the speed's 2 s; and
+        # model_index.json is fetched before the plan, so its time is not
+        # in the window the speed is measured over.
+        WFPY_STUB_DOWNLOAD_S=1.2,
     )
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
@@ -2305,11 +2323,20 @@ def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
     assert (start["host"], start["model"]) == ("default", "org/vega")
     assert start["cache"] == str(tmp_path / "hf" / "hub")
     assert {line["event"] for line in progress} == {"progress"}
-    # The whole is known at the first progress line, before a byte is written.
+    # diffusers fetches model_index.json into the cache before the hub's
+    # dry run: a progress line before the plan says no plan, and the plan
+    # counts that file as in the cache already, done.
+    before = [line for line in progress if "filesTotal" not in line]
+    progress = progress[len(before) :]
+    assert all("filesTotal" in line for line in progress), progress
+    index = (_snapshot(tmp_path, "org/vega") / "model_index.json").stat().st_size
     first = progress[0]
-    assert (first["filesTotal"], first["filesCached"], first["bytesTotal"]) == (9, 0, whole)
-    assert (first["bytesDone"], first["sizesUnknown"], first["percent"]) == (0, 0, 0.0)
+    assert (first["filesTotal"], first["filesCached"], first["bytesTotal"]) == (9, 1, whole)
+    assert (first["bytesDone"], first["sizesUnknown"]) == (index, 0)
+    assert first["percent"] == math.floor(1000 * index / whole) / 10
     assert first["largestLeft"]["name"] == "unet/diffusion_pytorch_model.fp16.safetensors"
+    # Nothing continued, nothing held to its hash.
+    assert (first["bytesChecked"], first["checking"]) == (0, None)
     done = [line["bytesDone"] for line in progress]
     assert done == sorted(done) and done[-1] <= whole
     assert any(line["bytesPerSecond"] for line in progress), progress
@@ -2342,7 +2369,85 @@ def test_a_pull_says_what_it_will_fetch_and_how_far_it_is(
     assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
     (again,) = _json_lines(capsys.readouterr().out)
     assert (again["event"], again["outcome"], again["downloaded"]) == ("end", "done", False)
-    assert len(_events(tmp_path, "download.files")) == 1
+    # model_index.json, then the snapshot: nothing more after.
+    assert len(_events(tmp_path, "download.files")) == 2
+
+
+def _end_fields_documented() -> dict[str, set[str]]:
+    """Each ``end`` outcome of ``--json-lines`` and the fields
+    docs/model-downloads.md names for it (its backquoted names, a value's
+    words in parentheses left out)."""
+    text = (Path(__file__).resolve().parent.parent / "docs" / "model-downloads.md").read_text()
+    part = text[text.index('- `{"event": "end", "outcome": ...}`') :]
+    part = part[: part.index("\n\nA process that ends")]
+    said: dict[str, set[str]] = {}
+    for outcome, body in re.findall(r'- `"(\w+)"`: (.*?)(?=\n  - `"|\Z)', part, re.S):
+        body = re.sub(r"\([^()]*\)", "", body.replace("\n", " "))
+        said[outcome] = set(re.findall(r"`([A-Za-z]+)`", body))
+    return said
+
+
+def test_each_end_of_a_json_lines_pull_writes_the_fields_the_document_names(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """docs/model-downloads.md held to the writer: each outcome of a real
+    ``wfpy models pull --json-lines`` (a download, a model whole already, a
+    Ctrl-C, ``--discard``, a refusal) writes the fields the document names
+    for it, and none it does not name."""
+    documented = _end_fields_documented()
+    assert set(documented) == {"done", "stopped", "discarded", "failed"}, documented
+    common = {"v", "event", "name", "kind", "outcome"}
+    _publish(tmp_path, "org/vega")
+    source = _project(
+        tmp_path,
+        stub_python,
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n',
+        WFPY_STUB_DOWNLOAD_S=1.5,
+    )
+    # Stopped: a Ctrl-C once the download is under way.
+    script = tmp_path / "pull.py"
+    script.write_text(_PULL_JSON)
+    proc = subprocess.Popen(
+        [sys.executable, str(script)],
+        cwd=str(Path(source).parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None
+        while json.loads(_line(proc.stdout, "{", 60)).get("filesDone") is None:
+            pass
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+    ends = {"stopped": _json_lines(out)[-1]}
+    monkeypatch.chdir(Path(source).parent)
+
+    def end(*argv: str) -> dict[str, Any]:
+        _cli(monkeypatch, "models", "pull", *argv, "--json-lines")
+        return dict(_json_lines(capsys.readouterr().out)[-1])
+
+    ends["discarded"] = end("vega", "--discard")
+    _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n')
+    ends["done"] = end("vega")
+    whole = end("vega")
+    ends["failed"] = end("vega", "--host", "other")
+    for outcome, line in ends.items():
+        assert line["outcome"] == outcome, (outcome, line)
+        assert set(line) - common == documented[outcome], (outcome, line)
+    # A model whole already: the end of a download less what only a
+    # download has (the document's "for a download").
+    assert whole["downloaded"] is False
+    assert set(whole) - common == {"downloaded", "path", "files", "bytes"}
 
 
 def test_a_size_the_hub_does_not_give_makes_no_total(
@@ -2537,7 +2642,8 @@ def test_a_stopped_pull_is_listed_unfinished_and_the_next_pull_goes_on(
         while time.monotonic() < deadline:
             line = json.loads(_line(proc.stdout, "{", 60))
             seen.append(line)
-            if line["event"] == "progress" and line["filesDone"] >= 2:
+            # A line before the plan (model_index.json fetched first) has no count.
+            if line["event"] == "progress" and (line.get("filesDone") or 0) >= 2:
                 break
         proc.send_signal(signal.SIGINT)
         out, err = proc.communicate(timeout=60)
@@ -2612,7 +2718,8 @@ def test_a_pull_whose_reader_is_gone_stops_as_a_ctrl_c_does(
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             line = json.loads(_line(proc.stdout, "{", 60))
-            if line["event"] == "progress" and line["filesDone"] >= 2:
+            # A line before the plan (model_index.json fetched first) has no count.
+            if line["event"] == "progress" and (line.get("filesDone") or 0) >= 2:
                 break
         proc.stdout.close()
         proc.wait(timeout=60)
@@ -3044,6 +3151,109 @@ def test_a_stopped_file_goes_on_from_the_bytes_kept(tmp_path: Path) -> None:
     assert note["partials"] == []
 
 
+@pytest.mark.parametrize("hub", ["bars", "without-bars"])
+def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    hub: str,
+) -> None:
+    """A large file continued from a part kept is read whole for its hash
+    before it becomes a blob, and nothing arrives meanwhile: on a slow disk
+    (``WFPY_HASH_BYTES_PER_S``) the check takes twice ``download_stall_s``,
+    and the pull ends whole, with a hub that gives a plan and with one from
+    before ``dry_run`` and ``tqdm_class`` (``without-bars``), whose events
+    have no plan's fields and say the check all the same."""
+    _publish(tmp_path, "org/vega")
+    unet = tmp_path / "hub" / "org--vega" / "files" / "unet"
+    weights = unet / "diffusion_pytorch_model.fp16.safetensors"
+    with weights.open("ab") as fp:
+        fp.write(os.urandom(4 * MIB))
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    _project(tmp_path, stub_python, tables)
+    monkeypatch.chdir(tmp_path / "project")
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    capsys.readouterr()
+    # A download that stopped in that file: its blob and link gone, half of
+    # it in wfpy's partial file.
+    data = weights.read_bytes()
+    link = _snapshot(tmp_path, "org/vega") / "unet" / weights.name
+    blob = link.resolve()
+    assert blob.name == hashlib.sha256(data).hexdigest()
+    link.unlink()
+    blob.unlink()
+    Path(str(blob) + host_program.PARTIAL_SUFFIX).write_bytes(data[: len(data) // 2])
+    for note in blob.parent.parent.glob("wfpy-ready.*.json"):
+        note.unlink()
+    _project(
+        tmp_path,
+        stub_python,
+        tables,
+        host="download_stall_s = 2",
+        WFPY_HASH_BYTES_PER_S=MIB,
+        **({"WFPY_STUB_HUB_WITHOUT_BARS": "1"} if hub == "without-bars" else {}),
+    )
+    started = time.monotonic()
+    with _within(60, "a long hash check is progress, never a stall"):
+        status = _cli(monkeypatch, "models", "pull", "vega", "--json-lines")
+    took = time.monotonic() - started
+    lines = _json_lines(capsys.readouterr().out)
+    assert status == 0 and lines[-1]["outcome"] == "done", lines[-3:]
+    assert took > 2 * 2, took
+    assert blob.read_bytes() == data
+    checked = [line for line in lines if line["event"] == "progress" and line.get("checking")]
+    assert checked, lines
+    assert checked[-1]["checking"]["name"] == f"unet/{weights.name}"
+    assert checked[-1]["checking"]["bytes"] == len(data)
+    if hub == "without-bars":
+        assert all("filesTotal" not in line for line in lines if line["event"] == "progress")
+
+
+def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file continued from a download that did not finish is read whole
+    for its hash before it becomes a blob, and no byte arrives meanwhile:
+    the tally says the file and the bytes read (``checking``, and
+    ``bytesChecked`` for all files), which the events carry, the stall
+    bound reads as progress and the person's line says."""
+    data = os.urandom(300_000)
+    download, _calls, tally, folder = _continuing(tmp_path, data, fail_at=180_000)
+    blob, tag = _blob_of(folder, data)
+    args = dict(
+        incomplete_path=Path(str(blob) + ".incomplete"), destination_path=blob,
+        url_to_download="u", headers={}, expected_size=len(data), filename="a.safetensors",
+        force_download=False, etag=tag, xet_file_data=None,
+    )  # fmt: skip
+    with pytest.raises(OSError, match="dropped"):
+        download(**args)
+    seen: list[dict[str, Any]] = []
+    matches = host_program._matches
+
+    def watched(path: str, size: Any, etag: Any, read: Any = None) -> bool:
+        def counted(n: int) -> None:
+            read(n)
+            seen.append(dict(tally.state() or {}))
+
+        return matches(path, size, etag, counted)
+
+    monkeypatch.setattr(host_program, "_matches", watched)
+    download(**args)
+    assert blob.read_bytes() == data
+    checking = {"name": "a.safetensors", "bytes": len(data), "bytesChecked": len(data)}
+    assert seen and seen[-1]["checking"] == checking and seen[-1]["checked"] == len(data)
+    # Over: no file being checked, the bytes checked kept.
+    after = tally.state()
+    assert after is not None and (after["checking"], after["checked"]) == (None, len(data))
+    fields = host_program._progress_fields(seen[-1], None)
+    assert (fields["bytesChecked"], fields["checking"]) == (len(data), checking)
+    assert host_program._progress_fields(after, None)["checking"] is None
+    said = gen.download_progress_said(fields)
+    size = gen._size(len(data))
+    assert said.endswith(f"; checking a.safetensors against its hash: {size} of {size}"), said
+
+
 def test_a_kept_part_that_is_not_the_file_is_fetched_again_once(tmp_path: Path) -> None:
     """A partial file that went on and is not the file the hub names (a
     byte changed on disk) is fetched again from its start, once, and said;
@@ -3187,63 +3397,442 @@ def _incomplete(tmp_path: Path, model: str) -> list[str]:
     return sorted(p.name for p in (repo / "blobs").glob("*.incomplete"))
 
 
+@contextlib.contextmanager
+def _within(seconds: float, what: str, *gates: Path) -> Iterator[None]:
+    """A row's own bound on wall time: past ``seconds`` the stand-ins'
+    ``gates`` are opened and this process is sent a SIGINT (the run's stop,
+    the pull's Ctrl-C), so that a regression that would wait for ever fails
+    within seconds, saying ``what`` should have held, never by a job's
+    timeout."""
+    guard = threading.Lock()
+    state = {"done": False, "fired": False}
+
+    def fire() -> None:
+        with guard:
+            if state["done"]:
+                return
+            state["fired"] = True
+        for gate in gates:
+            for reached in gate.glob("*.reached"):
+                reached.with_suffix(".open").touch()
+        os.kill(os.getpid(), signal.SIGINT)
+
+    timer = threading.Timer(seconds, fire)
+    timer.daemon = True
+    started = time.monotonic()
+    timer.start()
+    try:
+        yield
+    except BaseException:
+        if state["fired"]:
+            pytest.fail(f"not over within {seconds} s: {what}", pytrace=False)
+        raise
+    finally:
+        with guard:
+            state["done"] = True
+        timer.cancel()
+    if state["fired"]:
+        pytest.fail(
+            f"not over within {seconds} s ({time.monotonic() - started:.1f} s): {what}",
+            pytrace=False,
+        )
+
+
+def _download_by(
+    by: str,
+    tmp_path: Path,
+    source: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flow: Any = None,
+) -> tuple[Any, str]:
+    """A run's download before its load (``run``, with leave to download), or
+    ``wfpy models pull vega`` (``pull``): what it gave, and the text of its
+    error, or none."""
+    if by == "run":
+        try:
+            return _run(flow or _flow(_illustrator("vega")), tmp_path, source), ""
+        except (ModelHostTimeout, ModelHostError) as exc:
+            return None, str(exc)
+    monkeypatch.chdir(Path(source).parent)
+    code = _cli(monkeypatch, "models", "pull", "vega")
+    said = capsys.readouterr()
+    return code, (said.err if code else "")
+
+
 @_READS_OPEN_FILES
-def test_a_download_past_load_timeout_is_stopped_and_leaves_no_whole_model(
+@pytest.mark.parametrize("by", ["run", "pull"])
+def test_a_download_that_stalls_is_stopped_and_the_next_goes_on_from_it(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    by: str,
+) -> None:
+    """A download is bounded by its progress, never by its length: one that
+    receives nothing for ``download_stall_s`` (the stand-in hub held after
+    the first piece of its first file) is stopped, its message names the
+    limit and the file that set it and says to pull again; the hub's partial
+    files are removed, wfpy's kept, and the next download goes on from it."""
+    _publish(tmp_path, "org/vega")
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    source = _project(
+        tmp_path,
+        stub_python,
+        tables,
+        host="download_stall_s = 2",
+        download=True,
+        WFPY_STUB_GATE=str(gate),
+        WFPY_STUB_GATED="download-piece",
+    )
+    started = time.monotonic()
+    with _within(30, "a download that receives nothing is stopped at download_stall_s", gate):
+        _gave, message = _download_by(by, tmp_path, source, monkeypatch, capsys)
+    took = time.monotonic() - started
+    assert (gate / "download-piece.reached").exists()
+    connectors_file = Path(source).parent / ".wfpy" / "connectors.toml"
+    assert (
+        f"the download received nothing for download_stall_s = 2 s of host 'default', set in "
+        f"{connectors_file}; it was stopped."
+    ) in message, message
+    assert "pull the model again (wfpy models pull)" in message
+    assert "load_timeout_s" not in message and "and the host with it" not in message
+    assert took < 2 + 20
+    assert _incomplete(tmp_path, "org/vega") == []
+    kept = _wfpy_partials(tmp_path, "org/vega")
+    assert kept and all(kept.values()), kept
+    assert _no_whole_weights(tmp_path, "org/vega")
+    # The next one, its hub let go, goes on from the byte kept.
+    (gate / "download-piece.open").touch()
+    with _within(60, "the next download goes on and ends"):
+        gave, message = _download_by(by, tmp_path, source, monkeypatch, capsys)
+    assert not message, message
+    assert not _no_whole_weights(tmp_path, "org/vega")
+    if by == "run":
+        assert Path(gave["Image"][0]).is_file()
+    assert any(e["resume_size"] > 0 for e in _events(tmp_path, "hub.http_get"))
+
+
+@pytest.mark.parametrize("by", ["run", "pull"])
+def test_a_download_longer_than_load_timeout_s_that_keeps_receiving_ends_whole(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    by: str,
+) -> None:
+    """``load_timeout_s`` counts a load alone: a download that takes several
+    times as long and keeps receiving ends whole (the 33 GB model stopped
+    at 900 s, its continuation the only way through)."""
+    _publish(tmp_path, "org/vega")
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    # 1.2 s for each file fetched: the download takes 6 s at least.
+    source = _project(
+        tmp_path,
+        stub_python,
+        tables,
+        host="load_timeout_s = 1.5",
+        download=True,
+        WFPY_STUB_DOWNLOAD_S=1.2,
+    )
+    started = time.monotonic()
+    with _within(60, "a download that receives ends whole, its load after it"):
+        gave, message = _download_by(by, tmp_path, source, monkeypatch, capsys)
+    assert time.monotonic() - started > 3 * 1.5
+    assert not message, message
+    assert not _no_whole_weights(tmp_path, "org/vega")
+    if by == "run":
+        assert Path(gave["Image"][0]).is_file()
+    else:
+        assert gave == 0
+
+
+@pytest.mark.parametrize("by", ["run", "pull"])
+@pytest.mark.parametrize("hub", ["bars", "without-bars"])
+def test_a_download_longer_than_download_stall_s_that_keeps_receiving_ends_whole(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    by: str,
+    hub: str,
+) -> None:
+    """Progress pushes the stall bound back: a download three times as long
+    as ``download_stall_s`` that keeps receiving ends whole. A hub that says
+    what it received (``bars``), and one from before ``tqdm_class`` that says
+    nothing, whose download moves only by the bytes the host finds on disk
+    (``without-bars``)."""
+    _publish(tmp_path, "org/vega")
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    # 1.2 s for each file fetched: the download takes 6 s at least.
+    source = _project(
+        tmp_path,
+        stub_python,
+        tables,
+        host="download_stall_s = 2",
+        download=True,
+        WFPY_STUB_DOWNLOAD_S=1.2,
+        **({"WFPY_STUB_HUB_WITHOUT_BARS": "1"} if hub == "without-bars" else {}),
+    )
+    started = time.monotonic()
+    with _within(60, "a download that receives is never stopped for its length"):
+        gave, message = _download_by(by, tmp_path, source, monkeypatch, capsys)
+    assert time.monotonic() - started > 2 * 2
+    assert not message, message
+    assert not _no_whole_weights(tmp_path, "org/vega")
+    if by == "run":
+        assert Path(gave["Image"][0]).is_file()
+    else:
+        assert gave == 0
+    if hub == "without-bars":
+        # The hub was asked no plan and given no bars: the events said the
+        # bytes on disk alone.
+        assert _events(tmp_path, "hub.dry_run") == []
+        assert any(not e["local_files_only"] for e in _events(tmp_path, "hub.snapshot"))
+
+
+def test_a_single_file_longer_than_download_stall_s_ends_whole(
     tmp_path: Path, stub_python: str
 ) -> None:
+    """A file that takes three times ``download_stall_s`` (a LoRA's one
+    file, its files done 0 until its end) moves by its bytes: it ends whole."""
+    _publish_lora(tmp_path, "org/style")
+    source = _project(
+        tmp_path,
+        stub_python,
+        _folder_model(tmp_path) + '[loras.style]\nmodel = "org/style"\n',
+        host="download_stall_s = 2",
+        WFPY_STUB_DOWNLOAD_S=6,
+    )
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.write_text("[loras.style]\ndownload = true\n")
+    started = time.monotonic()
+    with _within(60, "a file that receives is never stopped for its length"):
+        out = _run(
+            _flow(_illustrator(options={"steps": 2, "loras": {"style": 1}})), tmp_path, source
+        )
+    assert time.monotonic() - started > 6
+    assert Path(out["Image"][0]).is_file()
+
+
+def test_download_stall_s_is_at_least_twice_the_period_of_the_events() -> None:
+    from wfpy import connectors
+
+    assert connectors.DOWNLOAD_STALL_MIN_S >= 2 * host_program.DOWNLOAD_REPORT_S
+
+
+_FIGURES = ("bytes", "bytesReceived", "bytesDone", "filesDone", "bytesChecked")
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "moved"),
+    [
+        # Nothing rose: a stall, whatever fell.
+        ((100, 50, 100, 1, 0), (100, 50, 100, 1, 0), False),
+        ((100, 50, 100, 1, 0), (40, 50, 40, 1, 0), False),
+        # The bytes received rose, the disk's did not (Xet writes a file
+        # once its pieces are there).
+        ((100, 50, 100, 1, 0), (100, 60, 100, 1, 0), True),
+        # A file fetched again from its start: the disk's bytes fell, then
+        # climb below their high; each rise is progress.
+        ((40, None, 40, 1, 0), (70, None, 70, 1, 0), True),
+        # A hub that says nothing but the bytes on disk.
+        ((100, None, None, None, None), (100, None, None, None, None), False),
+        ((100, None, None, None, None), (120, None, None, None, None), True),
+        # A file done; bytes held to their hash, no byte arriving.
+        ((100, 50, 100, 1, 0), (100, 50, 100, 2, 0), True),
+        ((100, 50, 100, 1, 0), (100, 50, 100, 1, 8 * MIB), True),
+        # A figure that appears.
+        ((0, None, None, None, None), (0, 10, None, None, None), True),
+    ],
+)
+def test_a_download_moves_when_a_figure_rises(
+    before: tuple[Any, ...], after: tuple[Any, ...], moved: bool
+) -> None:
+    """Two ``downloading`` events, read as the client reads them (the
+    figures `_PROGRESS` names): bytes on disk, received, done, files done,
+    bytes held to their hash; a rise of one is progress, a fall is not, and
+    a rise below an earlier high is (a healthy refetch)."""
+    pending = _client_module._Pending(None)
+
+    def event(figures: tuple[Any, ...]) -> tuple[Any, ...]:
+        message = {"event": "downloading", **dict(zip(_FIGURES, figures))}
+        return tuple(message.get(key) for key in _client_module._PROGRESS)
+
+    pending.mark(event="downloading", progress=event(before))
+    began = pending.moved_at
+    time.sleep(0.01)
+    pending.mark(event="downloading", progress=event(after))
+    assert (pending.moved_at > began) is moved
+
+
+_STILL = """
+from wfpy import File, Port, agent, connect, workflow
+
+
+@agent(prompt="a lighthouse", transport="local", model="vega", timeout_ms=600_000)
+class Still:
+    class Ports:
+        Image = Port[File](direction="out", ext=".png")
+
+
+@workflow(outputs={"Image": File})
+def flow():
+    s = Still()
+    connect(s.Image, "Image")
+"""
+
+
+def _wfpy_run(tmp_path: Path, source: str, run_id: str) -> subprocess.CompletedProcess[str]:
+    """``wfpy run <source> --allow-model-download`` in a process of its own,
+    which a download bounded by its progress ends within 90 s here."""
+    Path(source).write_text(_STILL)
+    try:
+        return _wfpy_run_once(tmp_path, source, run_id)
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(
+            f"wfpy run not over within {exc.timeout} s: a download is bounded by its "
+            f"progress (download_stall_s), its load by load_timeout_s; stderr: "
+            f"{(exc.stderr or b'')[-2000:]!r}",
+            pytrace=False,
+        )
+
+
+def _wfpy_run_once(tmp_path: Path, source: str, run_id: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import signal; signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "from wfpy.cli import main; main()",
+            "run",
+            source,
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--run-id",
+            run_id,
+            "--allow-model-download",
+        ],
+        cwd=str(Path(source).parent),
+        env=_child_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+
+
+@_READS_OPEN_FILES
+@pytest.mark.parametrize("how", ["receives", "stalls"])
+def test_wfpy_run_allowed_to_download_is_bounded_by_the_downloads_progress(
+    tmp_path: Path, stub_python: str, how: str
+) -> None:
+    """``wfpy run --allow-model-download`` as a process: a download longer
+    than ``load_timeout_s`` that keeps receiving ends whole and the run gives
+    its picture; one that stalls ends the run with the message as ``Error:``,
+    wfpy's partial kept, and the next run goes on from it."""
+    _publish(tmp_path, "org/vega")
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    if how == "receives":
+        source = _project(
+            tmp_path, stub_python, tables, host="load_timeout_s = 1.5", WFPY_STUB_DOWNLOAD_S=1.2
+        )
+    else:
+        source = _project(
+            tmp_path,
+            stub_python,
+            tables,
+            host="download_stall_s = 2",
+            WFPY_STUB_GATE=str(gate),
+            WFPY_STUB_GATED="download-piece",
+        )
+    started = time.monotonic()
+    done = _wfpy_run(tmp_path, source, "first")
+    took = time.monotonic() - started
+    assert "Traceback" not in done.stderr, done.stderr[-3000:]
+    if how == "receives":
+        assert done.returncode == 0, done.stderr[-3000:]
+        assert took > 3 * 1.5
+        assert list((tmp_path / "out" / "first").rglob("*.png"))
+        assert not _no_whole_weights(tmp_path, "org/vega")
+        return
+    assert done.returncode == 1, done.stderr[-3000:]
+    connectors_file = Path(source).parent / ".wfpy" / "connectors.toml"
+    (said,) = [line for line in done.stderr.splitlines() if line.startswith("Error: ")]
+    assert (
+        f"the download received nothing for download_stall_s = 2 s of host 'default', set in "
+        f"{connectors_file}; it was stopped." in said
+    ), said
+    assert "pull the model again (wfpy models pull)" in said
+    assert took < 2 + 30
+    kept = _wfpy_partials(tmp_path, "org/vega")
+    assert kept and all(kept.values()), kept
+    assert _incomplete(tmp_path, "org/vega") == []
+    # The next run, its hub let go, goes on from the byte kept.
+    (gate / "download-piece.open").touch()
+    again = _wfpy_run(tmp_path, source, "second")
+    assert again.returncode == 0, again.stderr[-3000:]
+    assert list((tmp_path / "out" / "second").rglob("*.png"))
+    assert any(e["resume_size"] > 0 for e in _events(tmp_path, "hub.http_get"))
+
+
+def test_a_download_then_a_slow_load_is_bounded_from_the_downloads_end(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A load that downloads first: the download under its stall bound, the
+    load under ``load_timeout_s``, the download's time not counted in it."""
     _publish(tmp_path, "org/vega")
     tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
     source = _project(
         tmp_path,
         stub_python,
         tables,
-        host="load_timeout_s = 2",
+        host="load_timeout_s = 3",
         download=True,
-        WFPY_STUB_DOWNLOAD_S=1,
+        WFPY_STUB_DOWNLOAD_S=1.2,
+        WFPY_STUB_LOAD_S=120,
     )
-    children: list[int] = []
-
-    def watch(host: ModelHost) -> None:
-        def look() -> None:
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline and not children:
-                if host.wait_for_event("downloading", 1, timeout=0.05):
-                    children.extend(_children(host.pid))
-
-        threading.Thread(target=look, daemon=True).start()
-
-    REGISTRY.on_start.append(watch)
     started = time.monotonic()
-    try:
-        with pytest.raises(ModelHostTimeout) as err:
-            _run(_flow(_illustrator("vega")), tmp_path, source)
-    finally:
-        REGISTRY.on_start.remove(watch)
-    took = time.monotonic() - started
-    message = str(err.value)
-    connectors_file = Path(source).parent / ".wfpy" / "connectors.toml"
-    assert (
-        f"the download took longer than load_timeout_s = 2 s of host 'default', set in "
-        f"{connectors_file}, which counts a download and the load after it"
-    ) in message
-    assert "the download was stopped." in message and "and the host with it" not in message
-    assert took < 2 + 20
-    assert children and _gone_within(children, 10), "the download process outlived its cancel"
-    # The hub's files are renamed once whole, and the partial file of the one
-    # in progress is removed: the cache's listing of the commit says the rest
-    # is missing.
-    assert _incomplete(tmp_path, "org/vega") == []
-    snapshot = _snapshot(tmp_path, "org/vega")
-    assert not (snapshot / "unet" / "diffusion_pytorch_model.fp16.safetensors").exists()
-    # A run that may not download finds no model; one that may, completes it.
-    source = _project(tmp_path, stub_python, tables)
-    with pytest.raises(ModelHostError) as later:
+    with (
+        _within(60, "a load after a download is bounded by load_timeout_s"),
+        pytest.raises(ModelHostTimeout) as err,
+    ):
         _run(_flow(_illustrator("vega")), tmp_path, source)
-    assert later.value.code == "not-cached"
-    assert "is incomplete" in str(later.value) or "lacks the weights" in str(later.value)
-    source = _project(tmp_path, stub_python, tables, download=True)
-    out = _run(_flow(_illustrator("vega")), tmp_path, source)
+    took = time.monotonic() - started
+    assert "loading took longer than load_timeout_s = 3 s" in str(err.value), err.value
+    assert "the model's process was stopped, and the host kept" in str(err.value)
+    # The download ended whole (6 s, past the load's limit), then the load
+    # had its limit.
+    assert not _no_whole_weights(tmp_path, "org/vega")
+    assert 6 + 1 < took < 6 + 3 + 20
+
+
+def test_a_lora_download_longer_than_load_timeout_s_that_keeps_receiving_ends_whole(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A run's LoRA fetch is a download of its load: bounded by its progress,
+    not by ``load_timeout_s``."""
+    _publish_lora(tmp_path, "org/style")
+    source = _project(
+        tmp_path,
+        stub_python,
+        _folder_model(tmp_path) + '[loras.style]\nmodel = "org/style"\n',
+        host="load_timeout_s = 1",
+        WFPY_STUB_DOWNLOAD_S=3,
+    )
+    user = tmp_path / "config" / "wfpy" / "connectors.toml"
+    user.write_text("[loras.style]\ndownload = true\n")
+    started = time.monotonic()
+    with _within(60, "a LoRA's download is bounded by its progress, not load_timeout_s"):
+        out = _run(
+            _flow(_illustrator(options={"steps": 2, "loras": {"style": 1}})), tmp_path, source
+        )
+    assert time.monotonic() - started > 3
     assert Path(out["Image"][0]).is_file()
+    assert len(_events(tmp_path, "pipe.load_lora")) == 1
 
 
 def test_a_cache_without_a_file_listing_is_checked_by_its_weights(
@@ -3258,8 +3847,12 @@ def test_a_cache_without_a_file_listing_is_checked_by_its_weights(
     refs.mkdir()
     (refs / "main").write_text(COMMIT)
     source = _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\n')
-    with pytest.raises(ModelHostError) as err:
+    from wfpy._models_needed import ModelsMissing
+
+    with pytest.raises(ModelsMissing):
         _run(_flow(_illustrator("vega")), tmp_path, source)
+    with pytest.raises(ModelHostError) as err:
+        _run(_flow(_illustrator("vega")), tmp_path, source, allow_missing_models=True)
     assert err.value.code == "not-cached"
     assert "the copy in the cache lacks the weights of unet" in str(err.value)
 
@@ -3636,13 +4229,13 @@ def test_ctrl_c_during_models_pull_stops_the_download(
     tmp_path: Path, host_python: str, on_system: str, stopping: str
 ) -> None:
     """In the waiting thread's own wait. A Ctrl-C cancels the download. One
-    while a download past load_timeout_s is being stopped (the host stopped,
+    while a download stalled past download_stall_s is being stopped (the host stopped,
     so that its grace of 60 s would run out) kills the host at once, with
     its process group; a second one, after a first that cancelled the
     download of a stopped host, comes in the close of the host, which kills
     it once its wait ends. The partial file goes with the host each time."""
     _publish(tmp_path, "org/vega")
-    timeout = "\nload_timeout_s = 3" if stopping == "past-load-timeout" else ""
+    timeout = "\ndownload_stall_s = 3" if stopping == "past-load-timeout" else ""
     limits = "cancel_grace_s = 60" + timeout
     source = _project(
         tmp_path,
@@ -3687,7 +4280,7 @@ def test_ctrl_c_during_models_pull_stops_the_download(
             os.kill(host_pid, signal.SIGSTOP)
             if stopping == "second-ctrl-c":
                 proc.send_signal(signal.SIGINT)
-            # The cancel is written (at load_timeout_s, or by the first
+            # The cancel is written (at download_stall_s, or by the first
             # Ctrl-C), and its grace begins.
             _line(proc.stdout, "cancel written", 30)
         sent = time.monotonic()
@@ -4600,7 +5193,10 @@ def test_models_list_check_says_whether_each_model_would_load(
     assert "in the cache, and refused: org/pickled: the weights of unet " in said
     assert "not checked: its host cannot run the diffusers engine: host 'bare'" in said
     assert "not checked: its host cannot start: model host 'lost' cannot start" in said
-    assert "not in the cache: Cannot find an appropriate cached snapshot" in said
+    # wfpy's words, as the fast path says them; never the hub's advice to
+    # its caller ("pass 'local_files_only=False'").
+    absent = tmp_path / "hf" / "hub" / "models--org--absent"
+    assert f"not in the cache: the cache has no folder of it ({absent})" in said, said
     # Only models that would load: the check passes.
     _project(tmp_path, stub_python, '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n')
     assert _cli(monkeypatch, "models", "list", "--check") == 0
@@ -4668,7 +5264,8 @@ def test_models_pull_downloads_once(
     assert re.search(r"vega: pulled: \d+ files, [\d,]+ MB, in ", printed)
     assert _cli(monkeypatch, "models", "pull", "vega") == 0
     assert "vega: in the cache already" in capsys.readouterr().out
-    assert len(_events(tmp_path, "download.files")) == 1
+    # One pull: model_index.json, then the snapshot (diffusers' order).
+    assert [len(e["files"]) > 1 for e in _events(tmp_path, "download.files")] == [False, True]
     assert _cli(monkeypatch, "models", "list", "--check") == 0
     assert "in the cache" in capsys.readouterr().out
 
@@ -4827,7 +5424,7 @@ def test_not_cached_names_the_three_ways_to_allow_the_download(tmp_path: Path) -
     lines = str(err.value).splitlines()
     assert err.value.code == "not-cached"
     assert lines[0].startswith("i: model 'm' (m) is not in the Hugging Face cache")
-    assert lines[1].split() == ["Download", "it", "once:", "wfpy", "models", "pull", "m"]
+    assert lines[1].split() == ["Fetch", "it", "first:", "wfpy", "models", "pull", "m"]
     assert lines[2].split()[:6] == ["Or", "let", "this", "run", "download", "it:"]
     assert lines[2].endswith(f"{Path(source).name} --allow-model-download")
     # The user's file, the one that can allow it.
@@ -5331,8 +5928,14 @@ def test_a_lora_not_in_the_cache_is_not_downloaded_without_leave(
     source = _project(
         tmp_path, stub_python, _folder_model(tmp_path) + '[loras.style]\nmodel = "org/style"\n'
     )
-    with pytest.raises(ModelHostError) as err:
+    from wfpy._models_needed import ModelsMissing
+
+    with pytest.raises(ModelsMissing) as refused:
         _run(_flow(_illustrator(options={"loras": {"style": 1}})), tmp_path, source)
+    assert "  lora 'style' (org/style), for agent i: " in str(refused.value)
+    with pytest.raises(ModelHostError) as err:
+        flow = _flow(_illustrator(options={"loras": {"style": 1}}))
+        _run(flow, tmp_path, source, allow_missing_models=True)
     assert err.value.code == "not-cached" and err.value.lora == "style"
     message = str(err.value)
     assert "LoRA 'style' (org/style) is not in the Hugging Face cache of host 'default'" in message
@@ -8034,6 +8637,13 @@ def test_a_stopped_pull_keeps_wfpys_partial_and_the_next_goes_on_from_it(
     fetched from its start and said; a kept part that is not the file is
     fetched from its start once, and said."""
     _publish(tmp_path, "org/vega")
+    # diffusers fetches model_index.json before the snapshot, so the first
+    # file in flight is a component's config, and the stand-in's configs
+    # share their bytes (one blob, fetched once): each made a file of its
+    # own, so that the partial names one file.
+    for config in (tmp_path / "hub" / "org--vega" / "files").rglob("*.json"):
+        name = config.relative_to(tmp_path / "hub" / "org--vega" / "files").as_posix()
+        config.write_text(json.dumps({**json.loads(config.read_text()), "_file": name}))
     tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
     source = _project(tmp_path, stub_python, tables, download=True, WFPY_STUB_DOWNLOAD_S=20)
     script = tmp_path / "pull.py"
@@ -8668,3 +9278,13 @@ def test_a_lora_found_whole_drops_its_stale_note_alone(
     for other, request in _ONE_REPOSITORY.items():
         noted = host_program._pull_notes(cache, request, any_revision=True)
         assert bool(noted) == (other != which), other
+
+
+def test_a_dry_looks_events_enter_no_download_state() -> None:
+    """A dry look's ``downloading`` (``dryRun``) leaves the request out of
+    the download state: it is bounded as a check, by ``load_timeout_s``."""
+    pending = _client_module._Pending(None)
+    pending.mark(event="downloading", progress=(0, None, None, None, None), dry=True)
+    assert not pending.downloading and pending.last == "downloading"
+    pending.mark(event="downloading", progress=(0, None, None, None, None))
+    assert pending.downloading

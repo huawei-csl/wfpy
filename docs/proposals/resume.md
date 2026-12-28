@@ -321,8 +321,14 @@ between a firing's entry and its step):
   before N;
 - an actor inside a nested workflow (path `child/leaf`) follows that
   workflow's steps;
-- an actor the trace never shows fires only inside an if or a loop, which run
-  with nothing else in flight, so the cut-off of step N is exact for it.
+- an actor the trace never shows fired inside an if or a loop, or its
+  firings have no step (a top-level firing that ended as a stop at once
+  wrote the trace, a nested workflow whose own firing has no step). A control
+  node fires with nothing else in flight, so a firing in its body is held by
+  the control node's step, the first step taken after its journal line; a
+  firing whose first step after is another's, or that has none, is held by
+  no step and is past every step. The steps are taken one at a time, so
+  their `journalSeq` never goes down.
 
 Each trace step carries `journalSeq`, the journal's length when it was
 recorded, and `replayed: true` when the firing was replayed.

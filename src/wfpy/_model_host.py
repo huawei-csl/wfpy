@@ -105,10 +105,12 @@ import math
 import os
 import queue
 import re
+import shutil
 import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -182,6 +184,10 @@ _FAKE_MAX_PIXELS = 2048 * 2048
 DOWNLOAD_REPORT_S = 1.0
 #: How often a download process tells its host what it has written.
 DOWNLOAD_SAMPLE_S = 0.5
+#: The hash check of a continued file (`_matches`) reads 8 MiB at a time.
+#: ``WFPY_HASH_BYTES_PER_S`` reads it no faster than that, in blocks of a
+#: quarter of a second: a slow disk, for the tests of a long check.
+HASH_BLOCK = 8 * 1024 * 1024
 #: The window over which a download's speed is measured: the bytes written
 #: in its last seconds, not the mean since its start.
 RATE_WINDOW_S = 10.0
@@ -1187,16 +1193,20 @@ class DiffusersEngine(Engine):
                 )
             )
         except Exception as exc:  # noqa: BLE001 - not cached, or not safe: said either way
+            _drop_ready_note(_hub_cache(), request)
             code, message = _download_failure(exc)
             if code == "unsafe-model":
                 raise HostError(code, f"{_model_label(request)}: {message}") from None
-            return None, _first_line(exc)
+            return None, _not_cached_said(exc, request)
         try:
             missing = _missing_weights(folder, _model_index(folder, _model_label(request)))
         except HostError as exc:
+            _drop_ready_note(_hub_cache(), request)
             return None, exc.message
         if missing:
-            return None, f"the copy in the cache lacks the weights of {', '.join(missing)}"
+            _drop_ready_note(_hub_cache(), request)
+            only = _index_only(_repo_folder(_hub_cache(), str(request.get("model"))))
+            return None, only or f"the copy in the cache lacks the weights of {', '.join(missing)}"
         # Whole: a note of a download that did not finish is no longer true.
         _drop_pull_note(_hub_cache(), request)
         return folder, ""
@@ -1277,8 +1287,10 @@ class DiffusersEngine(Engine):
                 model, revision=revision, local_files_only=True, token=False, **_LORA_PATTERNS
             )
         except Exception as exc:  # noqa: BLE001 - not in the cache: said by the caller
+            _drop_ready_note(_hub_cache(), {**lora, "kind": "lora"})
             return None, _not_cached_why(exc, model, revision)
         if not _top_safetensors(str(folder)):
+            _drop_ready_note(_hub_cache(), {**lora, "kind": "lora"})
             return None, "the copy in the cache holds no .safetensors file at its top"
         # Whole: a note of a download of it that did not finish is no longer true.
         _drop_pull_note(_hub_cache(), {**lora, "kind": "lora"})
@@ -1338,11 +1350,14 @@ class DiffusersEngine(Engine):
             unfinished = _unfinished(_hub_cache(), request)
             if unfinished is not None:
                 reply["unfinished"] = unfinished
+            _dry_look(self, request, job)
             return reply
         index = _model_index(folder, label)
         _check_folder(folder, index, label, self._diffusers)
         # A tokenizer this host cannot read is said by the check too.
         _check_tokenizers(job.host, folder, index, label)
+        # The library's verdict, for a look without it (`noted_ready`).
+        _note_ready(_hub_cache(), request, folder)
         files, size = _folder_size(folder)
         return {
             "cached": True,
@@ -1376,7 +1391,9 @@ class DiffusersEngine(Engine):
             unfinished = _unfinished(_hub_cache(), {**request, "kind": "lora"})
             if unfinished is not None:
                 reply["unfinished"] = unfinished
+            _dry_look(self, {**request, "kind": "lora"}, job)
             return reply
+        _note_ready(_hub_cache(), {**request, "kind": "lora"}, path)
         return {
             "cached": True,
             "path": path,
@@ -1424,6 +1441,9 @@ class DiffusersEngine(Engine):
                 "are images: give the agent video output ports (.mp4, .gif)",
             )
         _check_tokenizers(host, folder, index, label)
+        if not os.path.isabs(str(request.get("model") or "")):
+            # The library's verdict, for a look without it (`noted_ready`).
+            _note_ready(_hub_cache(), request, folder)
         variant = str(request.get("variant") or "") or None
         weights_mb = _weights_mb(folder, components, variant, _DTYPE_BYTES[dtype_name])
         if offload == "none":
@@ -2178,7 +2198,28 @@ def _lora_label(lora: dict[str, Any]) -> str:
     return f"{label}, {weight}" if weight else label
 
 
-def _not_cached_why(exc: BaseException, model: str, revision: Any) -> str:
+def _not_cached_said(exc: BaseException, request: dict[str, Any]) -> str:
+    """Why a model is not in the cache, in wfpy's words, the same as the
+    check's fast path where the library found it so: the hub's own text
+    ("outgoing traffic has been disabled ... pass 'local_files_only=False'")
+    is advice to the code that called it, which a person cannot follow.
+    An error of another kind (a name the hub refuses) is said as it is."""
+    model = str(request.get("model") or "")
+    if not isinstance(exc, FileNotFoundError):
+        return f"{type(exc).__name__}: {_first_line(exc)}"
+    incomplete = re.search(r"\bis incomplete: (.+)", _first_line(exc))
+    if incomplete:
+        # The hub's listing of the snapshot names files it lacks (its
+        # ``IncompleteSnapshotError``): a download that did not finish.
+        return f"the copy in the cache is incomplete: {incomplete.group(1)}"
+    folder = _repo_folder(_hub_cache(), model)
+    if not os.path.isdir(folder):
+        return f"the cache has no folder of it ({folder})"
+    other = _not_cached_why(exc, model, request.get("revision"), "model's")
+    return other or f"the cache has no copy of this revision of it ({folder})"
+
+
+def _not_cached_why(exc: BaseException, model: str, revision: Any, whose: str = "LoRA's") -> str:
     """What a message adds to "not in the cache" for a LoRA the hub's look
     into its cache did not find: nothing when the cache has no copy of its
     repository (the hub's own words say only that it looked offline), the
@@ -2205,7 +2246,7 @@ def _not_cached_why(exc: BaseException, model: str, revision: Any) -> str:
     wanted = str(revision)[:7] if revision else "main"
     return (
         f"it holds revision {held} of {model}, not {wanted}: name the revision it holds in "
-        "the LoRA's table, or pull this one"
+        f"the {whose} table, or pull this one"
     )
 
 
@@ -2280,6 +2321,251 @@ def _hub_cache() -> str:
 
 def _repo_folder(cache: str, model: str) -> str:
     return os.path.join(cache, "models--" + model.replace("/", "--"))
+
+
+def _index_only(folder: str) -> str | None:
+    """Why the model is not in the cache, where its folder holds only what
+    diffusers fetches before the snapshot (its ``model_index.json``, in a
+    snapshot or more) and no note of a download that did not finish: a pull
+    stopped before the hub's plan, or a look of another program. None
+    otherwise, the library's look then saying it."""
+    snapshots = os.path.join(folder, "snapshots")
+    try:
+        if any(n.startswith(PULL_NOTE[: -len(".json")]) for n in os.listdir(folder)):
+            return None
+        revisions = os.listdir(snapshots)
+    except OSError:
+        return None
+    held = []
+    for revision in revisions:
+        for root, _dirs, names in os.walk(os.path.join(snapshots, revision)):
+            held += [os.path.join(root, n) for n in names]
+    if not held or any(os.path.basename(p) != "model_index.json" for p in held):
+        return None
+    return (
+        f"the cache holds only its model_index.json, which diffusers fetches before the "
+        f"model's files ({folder}): the model was never fetched"
+    )
+
+
+# ── The note of a model found whole ──────────────────────────────────────
+#
+# The library decides whether a model or a LoRA is in the cache, whole (its
+# look with ``local_files_only``: `DiffusersEngine._cached`, `_lora_file`),
+# and its process takes seconds to import. Where it finds one whole, at a
+# check, at a pull's end or at a load, after the checks a pull makes
+# (`_check_folder`, `_check_tokenizers`), its worker notes that verdict in
+# the model's folder of the cache (``wfpy-ready.<hex>.json``, beside the
+# pull's notes and written as they are, beside and renamed): what was asked
+# (its revision, variant, a LoRA's file), the commit it resolved to, the
+# cache the library read, and the files of the snapshot with their sizes
+# and blobs. `noted_ready`, the standard library only, holds the note to the
+# disk: the ref names that commit still, every file is there at its size and
+# points to its blob. Where it holds, the model is ready without the
+# library (the host answers a check's ``pull`` without a worker, and wfpy
+# reads it before it starts a host, `_models_needed`); where it does not,
+# the library looks again, and its look writes the note again or removes
+# it. A note says no more than the library's look said: the files' bytes
+# are no more read than by ``local_files_only``.
+
+#: The note's name, before its ``.<hex>.json``.
+READY_NOTE = "wfpy-ready"
+
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def hub_cache_of(environ: Any) -> str:
+    """The Hugging Face cache a process of ``environ`` reads, by the hub's
+    own rule (``huggingface_hub.constants``: ``HF_HUB_CACHE``, the older
+    ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``XDG_CACHE_HOME``, each read as
+    ``os.getenv`` reads it, ``~`` and ``$VAR`` expanded), without importing
+    it; ``check_real_model.py --drift`` holds it to the hub's value."""
+
+    def expanded(path: str) -> str:
+        if path.startswith("~") and (path == "~" or path[1] == os.sep):
+            home = environ.get("HOME")
+            path = (home if home is not None else os.path.expanduser("~")) + path[1:]
+
+        def var(match: re.Match[str]) -> str:
+            name = match.group(1) or match.group(2)
+            value = environ.get(name)
+            return match.group(0) if value is None else value
+
+        return re.sub(r"\$(?:(\w+)|\{([^}]*)\})", var, path, flags=re.ASCII)
+
+    default_home = os.path.join(expanded("~"), ".cache")
+    home = expanded(
+        environ.get(
+            "HF_HOME", os.path.join(environ.get("XDG_CACHE_HOME", default_home), "huggingface")
+        )
+    )
+    legacy = environ.get("HUGGINGFACE_HUB_CACHE", os.path.join(home, "hub"))
+    return expanded(environ.get("HF_HUB_CACHE", legacy))
+
+
+def _ready_ask(request: dict[str, Any]) -> dict[str, Any]:
+    """What a look was asked: the note is the verdict of that ask only."""
+    lora = request.get("kind") == "lora"
+    ask: dict[str, Any] = {
+        "kind": "lora" if lora else "model",
+        "model": str(request.get("model") or ""),
+        "revision": request.get("revision") or None,
+        "variant": None if lora else request.get("variant") or None,
+    }
+    if lora:
+        ask["weightName"] = request.get("weightName") or None
+    return ask
+
+
+def _ready_note_path(cache: str, request: dict[str, Any]) -> str:
+    ask = _ready_ask(request)
+    digest = hashlib.sha256(json.dumps(ask, sort_keys=True).encode()).hexdigest()[:16]
+    return os.path.join(_repo_folder(cache, ask["model"]), f"{READY_NOTE}.{digest}.json")
+
+
+def _ref_of(ask: dict[str, Any]) -> str | None:
+    """The ref whose file names the commit, or None for a commit asked."""
+    revision = ask.get("revision")
+    if revision is None:
+        return "main"
+    return None if _COMMIT.fullmatch(str(revision)) else str(revision)
+
+
+def _note_ready(cache: str, request: dict[str, Any], found: str) -> None:
+    """Note what the library found whole: ``found`` is the snapshot's
+    folder of a model, or a LoRA's file in it. Nothing is noted for a
+    folder outside the cache's snapshots, a ref that names another commit,
+    or a cache this process cannot write (the next look is the library's)."""
+    ask = _ready_ask(request)
+    repo = _repo_folder(cache, ask["model"])
+    lora = ask["kind"] == "lora"
+    snapshot = os.path.dirname(found) if lora else found
+    commit = os.path.basename(snapshot)
+    try:
+        inside = os.path.samefile(os.path.dirname(snapshot), os.path.join(repo, "snapshots"))
+    except OSError:
+        inside = False
+    if not inside or not _COMMIT.fullmatch(commit):
+        return
+    ref = _ref_of(ask)
+    if ref is None:
+        if ask["revision"] != commit:
+            return
+    elif _read_ref(repo, ref) != commit:
+        return
+    paths = (
+        [found]
+        if lora
+        else [
+            os.path.join(root, name)
+            for root, _dirs, names in os.walk(snapshot, followlinks=True)
+            for name in names
+        ]
+    )
+    files: list[dict[str, Any]] = []
+    try:
+        for path in sorted(paths):
+            blob = os.path.basename(os.readlink(path)) if os.path.islink(path) else None
+            files.append(
+                {
+                    "path": os.path.relpath(path, snapshot),
+                    "size": os.stat(path).st_size,
+                    "blob": blob,
+                }
+            )
+    except OSError:
+        return
+    if not files:
+        return
+    note = {
+        "v": 1,
+        "ask": ask,
+        "commit": commit,
+        "cache": cache,
+        "files": files,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    target = _ready_note_path(cache, request)
+    beside = os.path.join(repo, f".{os.path.basename(target)}.{os.getpid()}.tmp")
+    try:
+        with open(beside, "w", encoding="utf-8") as fp:
+            json.dump(note, fp)
+        os.replace(beside, target)
+    except OSError:
+        _unlink(beside)
+
+
+def _drop_ready_note(cache: str, request: dict[str, Any]) -> None:
+    """The library found it not whole: its note, if any, is no longer true."""
+    _unlink(_ready_note_path(cache, request))
+
+
+def _read_ref(repo: str, ref: str) -> str | None:
+    try:
+        with open(os.path.join(repo, "refs", ref), encoding="utf-8") as fp:
+            return fp.read().strip()
+    except (OSError, ValueError):
+        return None
+
+
+def noted_ready(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
+    """The model or the LoRA ``request`` asks for, ready by its note held to
+    the disk (see above): ``path`` (a model's snapshot, a LoRA's file),
+    ``files``, ``bytes``; or None, and the library is to look. The standard
+    library only: wfpy reads it too, before it starts a host."""
+    ask = _ready_ask(request)
+    if not ask["model"] or os.path.isabs(ask["model"]):
+        return None
+    try:
+        with open(_ready_note_path(cache, request), encoding="utf-8") as fp:
+            note = json.load(fp)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(note, dict) or note.get("v") != 1 or note.get("ask") != ask:
+        return None
+    commit, files, noted_cache = note.get("commit"), note.get("files"), note.get("cache")
+    if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
+        return None
+    if not isinstance(noted_cache, str) or not isinstance(files, list) or not files:
+        return None
+    try:
+        if not os.path.samefile(noted_cache, cache):
+            return None
+    except OSError:
+        return None
+    repo = _repo_folder(cache, ask["model"])
+    ref = _ref_of(ask)
+    if (ask["revision"] != commit) if ref is None else (_read_ref(repo, ref) != commit):
+        return None
+    snapshot = os.path.join(repo, "snapshots", commit)
+    total = 0
+    for entry in files:
+        if not isinstance(entry, dict):
+            return None
+        rel, size, blob = entry.get("path"), entry.get("size"), entry.get("blob")
+        if not isinstance(rel, str) or not rel or os.path.isabs(rel):
+            return None
+        if ".." in rel.split(os.sep) or type(size) is not int or size < 0:
+            return None
+        if blob is not None and not isinstance(blob, str):
+            return None
+        path = os.path.join(snapshot, rel)
+        try:
+            if os.stat(path).st_size != size:
+                return None
+            if blob is not None and (
+                not os.path.islink(path) or os.path.basename(os.readlink(path)) != blob
+            ):
+                return None
+        except OSError:
+            return None
+        total += size
+    first = os.path.join(snapshot, files[0]["path"])
+    return {
+        "path": first if ask["kind"] == "lora" else snapshot,
+        "files": len(files),
+        "bytes": total,
+    }
 
 
 def _blob_bytes(folder: str) -> int:
@@ -3954,6 +4240,11 @@ def _run_download(
         if request.get("kind") == "lora"
         else {}
     )
+    # A dry look's events say so (``dryRun``): it fetches nothing, so the
+    # client bounds it as the check it is (``load_timeout_s``), never by a
+    # download's progress, and a reader of a download's lines passes it by.
+    if request.get("dryRun"):
+        of = {**of, "dryRun": True}
     job.send(
         "downloading",
         model=request.get("model"),
@@ -3971,13 +4262,18 @@ def _run_download(
     # The hub's progress bars would fill the host's stderr with carriage
     # returns: the events say how far the download is instead.
     env = dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS="1")
+    if request.get("dryRun") and request.get("dryCache"):
+        # A dry look through a cache of its own (`_dry_look`).
+        env["HF_HUB_CACHE"] = str(request["dryCache"])
     proc = subprocess.Popen(
         [sys.executable, "-I", os.path.abspath(__file__), DOWNLOAD_ARG, str(os.getpid())],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         env=env,
     )
-    download = _Download(proc, cache)
+    download = _Download(
+        proc, cache, scratch=str(request["dryCache"]) if request.get("dryCache") else None
+    )
     assert proc.stdout is not None
     said = _DownloadSaid(proc.stdout)
     rate = _Rate()
@@ -3987,17 +4283,27 @@ def _run_download(
         state = said.state
         if state is not None:
             rate.add(now, int(state.get("written") or 0))
+        checks = said.checks if state is None else None
         job.send(
             "downloading",
             bytes=max(0, _blob_bytes(blobs) - before),
             seconds=round(now - started, 1),
             **_progress_fields(state, rate.per_second(), rate.seen()),
+            # With no plan, the hash checks alone: progress all the same.
+            **(
+                {
+                    "bytesChecked": int(checks.get("checked") or 0),
+                    "checking": checks.get("checking"),
+                }
+                if checks
+                else {}
+            ),
             **of,
         )
 
     try:
         assert proc.stdin is not None
-        fields = ("model", "revision", "variant", "tokenEnv", "kind", "weightName")
+        fields = ("model", "revision", "variant", "tokenEnv", "kind", "weightName", "dryRun")
         try:
             proc.stdin.write(json.dumps({k: request.get(k) for k in fields}).encode("utf-8"))
             proc.stdin.close()
@@ -4036,6 +4342,23 @@ def _run_download(
             ),
             lora=of.get("lora"),
         )
+    if request.get("dryRun"):
+        # A dry look (``wfpy models needed --sizes``): what a download would
+        # fetch, said once; nothing was fetched.
+        look = answer.get("planned")
+        job.send(
+            "planned",
+            **(_progress_fields(look, None) if isinstance(look, dict) else {}),
+            **of,
+        )
+        # Its end, as every ``downloading`` has one: nothing fetched.
+        job.send(
+            "downloaded",
+            bytes=0,
+            seconds=round(time.monotonic() - started, 1),
+            **of,
+        )
+        return
     seconds = time.monotonic() - started
     job.send(
         "downloaded",
@@ -4050,10 +4373,12 @@ def _run_download(
 class _DownloadSaid:
     """What a download process says on its stdout, read on a thread of its
     own: a ``progress`` line every ``DOWNLOAD_SAMPLE_S`` once it knows what
-    it will fetch (``state``, the last one), and its answer, the last line."""
+    it will fetch (``state``, the last one), where it does not a ``check``
+    line of its hash checks (``checks``), and its answer, the last line."""
 
     def __init__(self, stream: IO[bytes]) -> None:
         self.state: dict[str, Any] | None = None
+        self.checks: dict[str, Any] | None = None
         self.answer: dict[str, Any] = {}
         self._thread = threading.Thread(
             target=self._read, args=(stream,), name="download-said", daemon=True
@@ -4071,6 +4396,8 @@ class _DownloadSaid:
                     continue
                 if isinstance(line.get("progress"), dict):
                     self.state = line["progress"]
+                elif isinstance(line.get("check"), dict):
+                    self.checks = line["check"]
                 elif "ok" in line:
                     self.answer = line
         except (OSError, ValueError):
@@ -4151,6 +4478,9 @@ def _progress_fields(
         "partialsKept": int(state.get("partialsKept") or 0),
         "bytesInFlight": int(state.get("inFlight") or 0),
         "restarted": list(state.get("restarted") or []),
+        # A continued file held to its hash: no byte arrives meanwhile.
+        "bytesChecked": int(state.get("checked") or 0),
+        "checking": state.get("checking"),
     }
 
 
@@ -4181,11 +4511,16 @@ class _Download:
     (``_end_downloads``), whichever comes first. A host that ends leaves no
     download to be killed with its process group, which would leave the
     partial file of each file in progress for good (the hub never reuses
-    one's name)."""
+    one's name). A dry look's cache of its own (``scratch``, `_dry_look`)
+    is removed with it: the host's end, which a Ctrl-C of ``models needed
+    --sizes`` brings at once, ends the look's thread with the process."""
 
-    def __init__(self, proc: subprocess.Popen[bytes], cache: str) -> None:
+    def __init__(
+        self, proc: subprocess.Popen[bytes], cache: str, scratch: str | None = None
+    ) -> None:
         self.proc = proc
         self.cache = cache
+        self.scratch = scratch
         self._lock = threading.Lock()
         self._ended = False
         with _DOWNLOADS_GUARD:
@@ -4203,6 +4538,8 @@ class _Download:
             if not self._ended:
                 self._ended = True
                 _stop_download(self.proc, timeout, self.cache)
+                if self.scratch:
+                    shutil.rmtree(self.scratch, ignore_errors=True)
         finally:
             self._lock.release()
             with _DOWNLOADS_GUARD:
@@ -4424,6 +4761,9 @@ def _download_main(host: int) -> None:
                 str(request.get("model")), **_hub_kwargs(request, token=token)
             )
         answer: dict[str, Any] = {"ok": True, "path": str(path)}
+    except _PlannedOnly:
+        # A dry look: what the download would fetch, and nothing fetched.
+        answer = {"ok": True, "path": "", "planned": tally.state() if tally else None}
     except BaseException as exc:  # noqa: BLE001 - said to the host, whatever it is
         traceback.print_exc()
         code, message = _download_failure(exc)
@@ -4441,6 +4781,39 @@ def _download_main(host: int) -> None:
         pass  # the host is gone: no one reads the answer
     sys.stderr.flush()
     os._exit(0)
+
+
+def _dry_look(engine: Any, request: dict[str, Any], job: Job) -> None:
+    """With ``sizes`` (``wfpy models needed --sizes``), what a download of a
+    model or a LoRA not in the cache would fetch, asked of the hub by a
+    download process that stops once the hub has said it (``dryRun``) and
+    said as a ``planned`` event; a look that fails leaves the sizes unknown,
+    and the pull's answer as it is."""
+    if not request.get("sizes") or request.get("download"):
+        return
+    # diffusers' look writes the model's model_index.json into the cache it
+    # asks through, which leaves a folder of the model that a check reads
+    # as a copy that lacks its weights: a model with no folder in the cache
+    # yet is asked through a cache of its own, removed after (nothing of it
+    # can be cached, so what it would fetch is the same).
+    own = None
+    if request.get("kind") != "lora" and not os.path.isdir(
+        _repo_folder(_hub_cache(), str(request.get("model") or ""))
+    ):
+        own = tempfile.mkdtemp(prefix="wfpy-dry-look-")
+    try:
+        engine._download({**request, "dryRun": True, **({"dryCache": own} if own else {})}, job)
+    except HostError:
+        pass
+    finally:
+        if own is not None:
+            shutil.rmtree(own, ignore_errors=True)
+
+
+class _PlannedOnly(BaseException):
+    """A dry look's end, once the hub has said what it would fetch (or that
+    it cannot say): a ``BaseException``, so that no library's ``except
+    Exception`` goes on to the download."""
 
 
 class _Tally:
@@ -4468,6 +4841,7 @@ class _Tally:
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self._stopped = threading.Event()
         self._last: dict[str, Any] | None = None
+        self._last_checks: dict[str, Any] | None = None
         #: This download's partial files, by file name (`partial`): what
         #: its own note lists.
         self.partials: dict[str, dict[str, Any]] = {}
@@ -4486,6 +4860,14 @@ class _Tally:
         #: The kept bytes the bars were given as their start (``initial``).
         self.resumed = 0
         self.restarted: list[dict[str, str]] = []
+        #: A dry look (``wfpy models needed --sizes``): the plan, and no
+        #: byte fetched nor note written after it.
+        self.dry = bool(request.get("dryRun"))
+        #: The bytes of continued files held to their hash so far (`_matches`),
+        #: all files together, and the file being held now: a long check
+        #: at the end of a large file is said, and is progress.
+        self.checked = 0
+        self.checking: dict[str, Any] | None = None
 
     def planned(self, download: Callable[..., Any]) -> Callable[..., Any]:
         """``download`` (the hub's ``snapshot_download`` or
@@ -4495,8 +4877,16 @@ class _Tally:
         try:
             parameters = inspect.signature(download).parameters
         except (TypeError, ValueError):
-            return download
+            parameters = {}  # type: ignore[assignment]
         if "dry_run" not in parameters or "tqdm_class" not in parameters:
+            if self.dry:
+                # A hub that cannot be asked: a dry look fetches nothing.
+                def unasked(*args: Any, **kwargs: Any) -> Any:
+                    if kwargs.get("local_files_only"):
+                        return download(*args, **kwargs)
+                    raise _PlannedOnly()
+
+                return unasked
             return download
 
         def planned_download(*args: Any, **kwargs: Any) -> Any:
@@ -4508,6 +4898,8 @@ class _Tally:
                 plan = None
             if plan is not None:
                 self.plan(plan if isinstance(plan, list) else [plan])
+            if self.dry:
+                raise _PlannedOnly()  # what it would fetch, or None: unknown
             return download(*args, **{**kwargs, "tqdm_class": self.bar})
 
         planned_download.__wrapped__ = download  # type: ignore[attr-defined]
@@ -4626,7 +5018,19 @@ class _Tally:
 
     def _say(self) -> None:
         state = self.state()
-        if state is None or state == self._last:
+        if state is None:
+            # A hub that gives no plan: the hash check of a continued file
+            # is said all the same, since no byte arrives during it and the
+            # client counts it as progress (`bytesChecked`).
+            checks = self.checks()
+            if checks is not None and checks != self._last_checks:
+                self._last_checks = checks
+                try:
+                    self.send({"check": checks})
+                except (OSError, ValueError):
+                    pass
+            return
+        if state == self._last:
             return
         self._last = state
         self.note()
@@ -4645,6 +5049,8 @@ class _Tally:
             kept = {name: n for name, n in self.kept.items() if n}
             restarted = list(self.restarted)
             in_flight = [entry["path"] for entry in self.partials.values()]
+            checked = self.checked
+            checking = dict(self.checking) if self.checking else None
         left = [f for f in files if not f["cached"] and not os.path.lexists(f["path"])]
         largest = max(left, key=lambda f: f["bytes"] or -1, default=None)
         return {
@@ -4663,7 +5069,38 @@ class _Tally:
             "largestLeft": (
                 {"name": largest["name"], "bytes": largest["bytes"]} if largest else None
             ),
+            "checked": checked,
+            "checking": checking,
         }
+
+    def check(self, name: str, size: int) -> Callable[[int], None]:
+        """A continued file ``name`` of ``size`` bytes being held to its hash:
+        the count `_matches` calls after each block it read."""
+        with self.lock:
+            self.checking = {"name": name, "bytes": size, "bytesChecked": 0}
+
+        def read(n: int) -> None:
+            with self.lock:
+                self.checked += n
+                if self.checking is not None:
+                    self.checking["bytesChecked"] += n
+
+        return read
+
+    def checked_all(self) -> None:
+        with self.lock:
+            self.checking = None
+
+    def checks(self) -> dict[str, Any] | None:
+        """The hash checks so far (``checked``, ``checking``), or None before
+        the first: what is said of them where the hub gave no plan."""
+        with self.lock:
+            if not self.checked and self.checking is None:
+                return None
+            return {
+                "checked": self.checked,
+                "checking": dict(self.checking) if self.checking else None,
+            }
 
     def note(self, again: bool = False) -> None:
         """Write the note of this download in the model's folder of the
@@ -4671,10 +5108,24 @@ class _Tally:
         file), and ``again`` when its partial files change: a model's, never
         a LoRA's. Written beside and renamed; a note that cannot be written
         leaves the download as it is."""
-        if (self.noted and not again) or not self.cache:
+        if (self.noted and not again) or not self.cache or self.dry:
             return
         folder = _repo_folder(self.cache, str(self.request.get("model")))
         if not os.path.isdir(folder):
+            return
+        with self.lock:
+            # diffusers fetches the model's model_index.json before the
+            # snapshot's plan: a folder that holds only it is not a download
+            # that did not finish, and a note with no plan and no partial
+            # file would make it one ("0 MB of 0 MB here").
+            nothing = not self.files and not self.partials
+        if nothing:
+            if self.noted:
+                try:
+                    os.unlink(os.path.join(folder, self.note_name))
+                except OSError:
+                    pass
+                self.noted = False
             return
         self.noted = True
         with self.lock:
@@ -4842,7 +5293,18 @@ def _continued(
                         "the server sent the whole file, not the bytes after the part kept: "
                         "fetched from its start",
                     )
-            if not went_on or _matches(partial, expected_size, etag):
+            if not went_on:
+                break
+            # The whole file is read for its hash, a long time for a large
+            # one: said, so that a download stopped by no byte arriving is
+            # not stopped for it (`_progress_fields`' ``bytesChecked``).
+            try:
+                same = _matches(
+                    partial, expected_size, etag, tally.check(filename, _size_of(partial))
+                )
+            finally:
+                tally.checked_all()
+            if same:
                 break
             if attempt == 2:
                 raise OSError(
@@ -4922,10 +5384,13 @@ def _check_space(hub_file: Any, size: int | None, kept: int, destination: str) -
         pass
 
 
-def _matches(path: str, size: int | None, etag: str | None) -> bool:
+def _matches(
+    path: str, size: int | None, etag: str | None, read: Callable[[int], None] | None = None
+) -> bool:
     """Whether the file ``path`` is the one the hub names: its size, and
     its SHA-256 (a large file's ``etag``) or its git blob hash (a small
-    file's), where the ``etag`` is one of those."""
+    file's), where the ``etag`` is one of those; ``read`` is told the bytes
+    of each block hashed."""
     have = _size_of(path)
     if size is not None and have != size:
         return False
@@ -4937,9 +5402,15 @@ def _matches(path: str, size: int | None, etag: str | None) -> bool:
         digest.update(b"blob %d\0" % have)
     else:
         return True
+    rate = float(os.environ.get("WFPY_HASH_BYTES_PER_S") or 0)
+    size_of_block = max(1, int(rate / 4)) if rate > 0 else HASH_BLOCK
     with open(path, "rb") as fp:
-        for block in iter(lambda: fp.read(8 * 1024 * 1024), b""):
+        for block in iter(lambda: fp.read(size_of_block), b""):
             digest.update(block)
+            if read is not None:
+                read(len(block))
+            if rate > 0:
+                time.sleep(len(block) / rate)
     return digest.hexdigest() == tag
 
 
@@ -6285,6 +6756,54 @@ class WorkerEngine(Engine):
     def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
         host = job.host
         label = str(request.get("name") or request.get("model") or "")
+        key = str(request.get("key") or "")
+        if key and not request.get("download") and not request.get("discard"):
+            # A run's check (``wfpy models needed``, ``run()``). A note of the
+            # library's verdict that holds, or no folder of the model in the
+            # cache at all, answers it here: no worker, no library. A host
+            # whose interpreter lacks the engine's packages says that first,
+            # as the worker would (their specs found, nothing imported).
+            if self.name == "diffusers":
+                missing = [dist for module, dist in _DIFFUSERS_NEEDS if not _found(module)]
+                if missing:
+                    raise HostError("engine-missing", _missing_message(host, missing))
+                cache = hub_cache_of(os.environ)
+                noted = noted_ready(cache, request)
+                if noted is not None:
+                    return {
+                        "cached": True,
+                        **noted,
+                        "downloaded": False,
+                        "cache": cache,
+                        "noted": True,
+                    }
+                folder = _repo_folder(cache, str(request.get("model") or ""))
+                if not request.get("sizes") and not os.path.isdir(folder):
+                    return {
+                        "cached": False,
+                        "reason": f"the cache has no folder of it ({folder})",
+                        "cache": cache,
+                    }
+                only = None if request.get("sizes") else _index_only(folder)
+                if only is not None:
+                    # As the library's look would say it (`_cached`).
+                    return {"cached": False, "reason": only, "cache": cache}
+            # Else the library's look, in the model's own worker, which
+            # stays, empty and warm, for its load.
+            owned = host.worker_for(key, self.name, label, None)
+            try:
+                reply = owned.call(
+                    "pull",
+                    {"request": request},
+                    on_event=host.relay(job.cancel.id),
+                    on_ask=lambda ask: host.answer_ask(ask, job, owned, None),
+                    cancel=job.cancel,
+                    kill_after=host.kill_after_cancel(LOAD_CANCEL_KILL_S),
+                    what="pull",
+                )
+            finally:
+                host.unclaim(owned)
+            return {k: v for k, v in reply.items() if k not in ("id", "ok")}
         # A worker of its own, which loads nothing and ends with the pull.
         worker = _Worker(host, f"pull:{request.get('model')}", self.name, label)
         try:
