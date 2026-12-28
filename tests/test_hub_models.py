@@ -316,7 +316,12 @@ def _hub_models_card_bytes() -> int:
 @pytest.mark.parametrize(
     ("layout", "code", "words"),
     [
-        ({"unet": "bin"}, "unsafe-model", "are not safetensors"),
+        ({"unet": "bin"}, "unsafe-model", "are not safetensors, and wfpy reads safetensors "
+         "and no other kind, since only pickle reads them"),
+        ({"unet": "gguf"}, "unsafe-model", "are not safetensors but GGUF, and wfpy reads "
+         "safetensors and no other kind"),
+        ({"unet": "onnx"}, "unsafe-model", "are not safetensors but ONNX, and wfpy reads "
+         "safetensors and no other kind"),
         (
             {"code": "pipeline.py", "cls": ["pipeline", "MyPipeline"]},
             "unsafe-model",
@@ -325,7 +330,7 @@ def _hub_models_card_bytes() -> int:
         ({"cls": "NoSuchPipeline"}, "unsafe-model", "which diffusers 0.43.0+stub does not define"),
         ({"cls": "StubPipelineWithoutCallback"}, "unsupported-pipeline", "callback_on_step_end"),
     ],
-    ids=["pickle", "custom-pipeline", "unknown-class", "not-cancellable"],
+    ids=["pickle", "gguf", "onnx", "custom-pipeline", "unknown-class", "not-cancellable"],
 )
 def test_inspect_refuses_what_a_load_refuses_and_proposes_no_table(
     tmp_path: Path,
@@ -345,8 +350,10 @@ def test_inspect_refuses_what_a_load_refuses_and_proposes_no_table(
     assert (found["verdict"], found["code"]) == ("refused", code), found["reason"]
     assert words in found["reason"]
     assert found["table"] is None and found["options"] is None
-    if layout.get("unet") == "bin":
+    if layout.get("unet") in ("bin", "gguf", "onnx"):
         assert found["safetensors"] is False
+        # Pickle is the reason only for pickle's files.
+        assert ("pickle" in found["reason"]) is (layout["unet"] == "bin")
     _nothing_in_the_cache(tmp_path)
 
 

@@ -2953,7 +2953,8 @@ def _check_folder(folder: str, index: dict[str, Any], label: str, diffusers: Any
     """Refuse a model wfpy would not load as it is (``unsafe-model``): one
     whose pipeline or components are classes that diffusers and transformers
     do not define, which only code of the model's own would, or one with
-    weights that are not safetensors, which only pickle reads. A model whose
+    weights that are not safetensors (`_not_safetensors`: pickle's, which
+    can run code, or another kind wfpy does not read). A model whose
     parts are not all there is not loaded either. The components to load."""
     return _check_listing(_listing_of(folder), index, label, diffusers, folder)
 
@@ -2966,15 +2967,17 @@ def _check_listing(
     weights are not fetched to be checked; ``where`` names it."""
     components = _check_classes(index, label, diffusers)
     unsafe = []
+    files: list[str] = []
     for component in components:
         safe, other = _weights_among(listing(component))
         if other and not safe:
             unsafe.append(f"{_plain(component)} ({', '.join(_plain(o) for o in other)})")
+            files += other
     if unsafe:
         raise HostError(
             "unsafe-model",
-            f"{label}: the weights of {'; '.join(unsafe)} are not safetensors, and wfpy reads no "
-            "other kind, since only pickle reads them",
+            f"{label}: the weights of {'; '.join(unsafe)} are not safetensors"
+            + _not_safetensors(files),
         )
     missing = _missing_among(listing, index)
     if missing:
@@ -2982,6 +2985,32 @@ def _check_listing(
             "failed", f"{label}: {where} lacks the weights of {', '.join(map(_plain, missing))}"
         )
     return list(components)
+
+
+#: The weight files only pickle reads (PyTorch's, and a pickle file), by
+#: their extension; and the other kinds a weight file's extension names.
+_PICKLE_EXTS = (".bin", ".pt", ".pth", ".ckpt", ".pkl")
+_OTHER_KINDS = {".gguf": "GGUF", ".onnx": "ONNX", ".msgpack": "Flax", ".h5": "Keras HDF5"}
+
+
+def _not_safetensors(files: list[str]) -> str:
+    """Why weights that are not safetensors are refused, from what they
+    are: pickle's, which can run code as it reads them; or another kind,
+    named where the extension says it, which wfpy does not read either."""
+    pickled = [f for f in files if f.endswith(_PICKLE_EXTS)]
+    kinds = sorted(
+        {kind for f in files for ext, kind in _OTHER_KINDS.items() if f.endswith(ext)}
+    )
+    said = ", and wfpy reads safetensors and no other kind"
+    if kinds:
+        said = f" but {' and '.join(kinds)}" + said
+    if pickled:
+        said += (
+            ", since only pickle reads them"
+            if len(pickled) == len(files)
+            else f"; only pickle reads {', '.join(map(_plain, pickled))}"
+        )
+    return said
 
 
 def _check_classes(index: dict[str, Any], label: str, diffusers: Any) -> dict[str, tuple[Any, Any]]:

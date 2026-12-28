@@ -2559,7 +2559,8 @@ copy in its cache, and each model is said to be:
 
 - in the cache;
 - in the cache, and refused, with the reason (`unsafe-model`: weights that
-  only pickle reads, or a class of the model's own). diffusers' own look
+  are not safetensors, pickle's or another kind, or a class of the model's
+  own). diffusers' own look
   into the cache refuses nothing there, so the check is the engine's;
 - not in the cache, with the hub's reason (a copy whose download did not
   end is not in it);
