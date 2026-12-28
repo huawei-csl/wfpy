@@ -350,6 +350,7 @@ def hf_hub_download(
         token=token,
         local_files_only=local_files_only,
         dry_run=dry_run,
+        xet=os.environ.get("HF_HUB_DISABLE_XET", "").upper() not in {"1", "ON", "YES", "TRUE"},
     )
     stub.noise("look" if local_files_only else "fetch")
     if local_files_only:

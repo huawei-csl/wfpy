@@ -58,7 +58,12 @@ and Claude Code a turn as well.
   the token in the variable `--token-env` names, as a pull reads it, and
   with none without it; `inspect` says what the person does to have
   access. Every byte count of both is written beside it as the download
-  lines write a size. The JSON of both is documented in
+  lines write a size. A repository the load refuses for its
+  `model_index.json` (none, not JSON, not an object) is refused with no
+  table, and one whose single file at its top is a LoRA's gets the
+  `[loras.*]` lines that name it. Every string the hub gave reaches a
+  terminal with its control characters shown and not sent, and the load's
+  own words show a model's names the same way. The JSON of both is documented in
   docs/model-downloads.md.
 - A fifth shipped skill, `wfpy-generation-models`: the conversation that
   finds such a model with `search` and `inspect`, shows a few with their

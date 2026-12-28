@@ -1209,7 +1209,8 @@ class DiffusersEngine(Engine):
         if missing:
             _drop_ready_note(_hub_cache(), request)
             only = _index_only(_repo_folder(_hub_cache(), str(request.get("model"))))
-            return None, only or f"the copy in the cache lacks the weights of {', '.join(missing)}"
+            lacks = ", ".join(map(_plain, missing))
+            return None, only or f"the copy in the cache lacks the weights of {lacks}"
         # Whole: a note of a download that did not finish is no longer true.
         _drop_pull_note(_hub_cache(), request)
         return folder, ""
@@ -2854,16 +2855,30 @@ def _last_json(out: bytes) -> dict[str, Any]:
     return {}
 
 
-def _model_index(folder: str, label: str) -> dict[str, Any]:
+def _plain(text: Any) -> str:
+    """A name a model's files give (a class, a library, a component, a file
+    name), as an error says it: as written where every character prints,
+    else with its escapes shown (``repr``), so that no control sequence of
+    a publisher's reaches a terminal through wfpy's words."""
+    text = str(text)
+    return text if text.isprintable() else repr(text)
+
+
+def _model_index(folder: str, label: str, where: str | None = None) -> dict[str, Any]:
+    """A model's ``model_index.json``, refused (``failed``) where none can be
+    read or it is not an object; ``where`` names the folder in the words
+    (``inspect`` reads a repository's through a folder of its own)."""
+    where = where or folder
     try:
         with open(os.path.join(folder, "model_index.json"), encoding="utf-8") as fp:
             index = json.load(fp)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
+        why = "it nests deeper than JSON is read" if isinstance(exc, RecursionError) else exc
         raise HostError(
-            "failed", f"{label}: no model_index.json can be read in {folder}: {exc}"
+            "failed", f"{label}: no model_index.json can be read in {where}: {why}"
         ) from None
     if not isinstance(index, dict):
-        raise HostError("failed", f"{label}: the model_index.json in {folder} is not an object")
+        raise HostError("failed", f"{label}: the model_index.json in {where} is not an object")
     return index
 
 
@@ -2954,7 +2969,7 @@ def _check_listing(
     for component in components:
         safe, other = _weights_among(listing(component))
         if other and not safe:
-            unsafe.append(f"{component} ({', '.join(other)})")
+            unsafe.append(f"{_plain(component)} ({', '.join(_plain(o) for o in other)})")
     if unsafe:
         raise HostError(
             "unsafe-model",
@@ -2963,7 +2978,9 @@ def _check_listing(
         )
     missing = _missing_among(listing, index)
     if missing:
-        raise HostError("failed", f"{label}: {where} lacks the weights of {', '.join(missing)}")
+        raise HostError(
+            "failed", f"{label}: {where} lacks the weights of {', '.join(map(_plain, missing))}"
+        )
     return list(components)
 
 
@@ -2990,7 +3007,8 @@ def _check_classes(index: dict[str, Any], label: str, diffusers: Any) -> dict[st
         ):
             raise HostError(
                 "unsafe-model",
-                f"{label}: its model_index.json names {library}.{cls} for {component}, which "
+                f"{label}: its model_index.json names {_plain(f'{library}.{cls}')} for "
+                f"{_plain(component)}, which "
                 "neither diffusers nor transformers defines; wfpy runs no code that comes with "
                 "a model (trust_remote_code is never set)",
             )
@@ -5723,8 +5741,20 @@ _FORM_INPUTS = {
 }
 #: The bytes of a model's card ``inspect`` gives; the rest is cut.
 CARD_BYTES = 20_000
+#: The most bytes of a card, or of a ``model_index.json``, ``inspect``
+#: fetches, by the size the hub lists: a larger one is not fetched.
+HUB_FILE_MOST = 1_000_000
 #: The most rows a search gives.
 SEARCH_MOST = 100
+#: How long the hub's listing (``search``) and its facts of one repository
+#: (``inspect``) are waited for, each.
+LISTING_S = 30.0
+INFO_S = 30.0
+#: The most weight files at the top of a repository with no
+#: ``model_index.json`` whose header ``inspect`` reads to tell a LoRA.
+LORA_FILES_MOST = 8
+#: A variant's name as ``inspect`` says it, from a weight file's name.
+_VARIANT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 #: How long ``inspect`` reads the headers of a model's weight files on the
 #: hub, in all, and each; and the most files it reads. Past either, the
 #: memory is counted from the files' sizes, and says so.
@@ -5734,6 +5764,7 @@ HEADERS_MOST = 64
 #: What a search asks the hub of each model it lists.
 _LISTED = [
     "cardData",
+    "siblings",
     "downloads",
     "likes",
     "lastModified",
@@ -5808,6 +5839,64 @@ def _hub_failure(exc: BaseException, what: str, host: Any) -> HostError:
     ):
         return HostError("hub-unreachable", f"{what}: the hub could not be reached: {first}")
     return HostError("failed", f"{what}: the hub answered {type(exc).__name__}: {first}")
+
+
+def _bounded(call: Callable[[], Any], seconds: float, bound: str, what: str) -> Any:
+    """``call()``, waited for ``seconds`` at most, on a thread of its own:
+    the hub library's listing takes no timeout. Past it, ``hub-unreachable``
+    naming the bound; the thread is left to the question's process, which
+    ends with the question."""
+    done: dict[str, Any] = {}
+    ended = threading.Event()
+
+    def run() -> None:
+        try:
+            done["value"] = call()
+        except BaseException as exc:  # noqa: BLE001 - raised on the caller's thread
+            done["error"] = exc
+        finally:
+            ended.set()
+
+    threading.Thread(target=run, name=f"wfpy-hub-{bound}", daemon=True).start()
+    if not ended.wait(seconds):
+        raise HostError(
+            "hub-unreachable", f"{what}: the hub did not answer within {bound} = {seconds:g} s"
+        )
+    if "error" in done:
+        raise done["error"]
+    return done.get("value")
+
+
+def _keep_off_xet() -> None:
+    """A question's reads over plain HTTP: the Xet downloader's chunk cache
+    is in the person's ``HF_HOME``, and nothing of a search or an inspect
+    is left there. Set before the hub's library is imported in the
+    question's process, and on its constants where it was."""
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+    constants = sys.modules.get("huggingface_hub.constants")
+    if constants is not None and hasattr(constants, "HF_HUB_DISABLE_XET"):
+        setattr(constants, "HF_HUB_DISABLE_XET", True)  # noqa: B010 - the library's module
+
+
+def _sibling_names(info: Any) -> list[str] | None:
+    """The files the hub lists of a repository, or None where it gave no
+    list."""
+    siblings = getattr(info, "siblings", None)
+    if siblings is None:
+        return None
+    names = []
+    for sibling in siblings:
+        name = sibling.get("rfilename") if isinstance(sibling, dict) else None
+        name = name or getattr(sibling, "rfilename", None)
+        if isinstance(name, str):
+            names.append(name)
+    return names
+
+
+def _no_index(label: str) -> str:
+    """The load's words for a repository with no ``model_index.json``
+    (`_model_index`)."""
+    return f"{label}: no model_index.json can be read in the repository: it has none"
 
 
 def _auto_class(diffusers: Any, form: str, name: str) -> Any:
@@ -5896,6 +5985,61 @@ def _hub_file(
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def _hub_index(hub: Any, model: str, revision: str, token: Any, label: str) -> dict[str, Any]:
+    """A repository's ``model_index.json``, read as a load reads it
+    (`_model_index`, its words), through a cache of its own, removed
+    after."""
+    folder = tempfile.mkdtemp(prefix="wfpy-hub-")
+    try:
+        path = hub.hf_hub_download(
+            model, "model_index.json", revision=revision, cache_dir=folder, token=token
+        )
+        return _model_index(os.path.dirname(path), label, "the repository")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _top_weights(
+    hub: Any, model: str, commit: str | None, sizes: dict[str, Any], token: Any, access: Any
+) -> dict[str, Any] | None:
+    """For a repository with no ``model_index.json``, its safetensors files
+    at its top, and whether they are a LoRA's: a file whose header names a
+    LoRA's layers (`_DOWN_KEYS`, as a load counts them) is one; ``lora``
+    null where the headers were not read. ``weightName`` where exactly one
+    file is a LoRA's: the file a ``[loras.*]`` table names."""
+    files = sorted(n for n in sizes if "/" not in n and n.endswith(".safetensors"))
+    if not files:
+        return None
+    said: dict[str, Any] = {"files": files, "lora": None, "loraFiles": [], "weightName": None}
+    if access == "refused" or not commit:
+        said["why"] = "the headers of a gated model's files are read only with access to it"
+        return said
+    if len(files) > LORA_FILES_MOST:
+        said["why"] = f"{len(files)} files, more than the {LORA_FILES_MOST} inspect reads"
+        return said
+    api = hub.HfApi()
+    lora_files = []
+    for name in files:
+        try:
+            meta = api.parse_safetensors_file_metadata(
+                model, name, revision=commit, token=token, timeout=HEADER_S
+            )
+        except Exception as exc:  # noqa: BLE001 - not read, said
+            said["why"] = f"the header of {_plain(name)} was not read: {_first_line(exc)}"
+            return said
+        if any(str(key).endswith(_DOWN_KEYS) for key in meta.tensors):
+            lora_files.append(name)
+    said["lora"] = bool(lora_files)
+    said["loraFiles"] = lora_files
+    if len(lora_files) == 1:
+        said["weightName"] = lora_files[0]
+    elif lora_files:
+        said["why"] = "more than one file of LoRA weights: a [loras.*] table names one of them"
+    else:
+        said["why"] = "no file's header names a LoRA's layers: a model in one file, not loaded"
+    return said
+
+
 def _hub_loaded(
     hub: Any,
     model: str,
@@ -5955,15 +6099,19 @@ def _licence_named(info: Any, model: str, revision: str) -> dict[str, Any]:
     """The licence's own name and link, where the card's metadata gives
     them (``license_name``, ``license_link``): what a licence the hub calls
     ``other`` is. A link to a file of the repository is made the file's
-    address on the hub."""
+    address on the hub; a link is kept only where it is http or https."""
     card = getattr(info, "card_data", None)
     name = getattr(card, "license_name", None) if card is not None else None
     link = getattr(card, "license_link", None) if card is not None else None
-    if isinstance(link, str) and link and "://" not in link and model:
+    if isinstance(link, str) and link and "://" not in link and ":" not in link and model:
         link = f"https://huggingface.co/{model}/blob/{revision}/{link.lstrip('./')}"
+    if not (isinstance(link, str) and re.fullmatch(r"https?://[!-~]+", link)):
+        link = None  # a file, a script, anything but a web page: not said
     return {
         "licenseName": name if isinstance(name, str) and name else None,
-        "licenseLink": link if isinstance(link, str) and link else None,
+        "licenseLink": link,
+        # Both are the card's metadata: the publisher's word, as the card is.
+        "licenseBy": "publisher",
     }
 
 
@@ -6016,33 +6164,51 @@ def _hub_search(engine: Any, request: dict[str, Any], job: Job) -> dict[str, Any
     """``wfpy models search``: the hub's listing of diffusers models for
     the words and the form, most downloaded first, each with the engine's
     verdict on the class the listing names."""
+    _keep_off_xet()
     _torch, diffusers = engine._modules(job.host)
     hub = importlib.import_module("huggingface_hub")
+    _keep_off_xet()
     form = str(request.get("task") or "text-to-image")
     if form not in HUB_TASKS:
         raise HostError("bad-request", f"task {form!r} is none of {', '.join(HUB_TASKS)}")
     words = " ".join(str(w) for w in request.get("words") or []) or None
     limit = max(1, min(int(request.get("limit") or 20), SEARCH_MOST))
     try:
-        listed = list(
-            hub.HfApi().list_models(
-                filter="diffusers",
-                search=words,
-                pipeline_tag=HUB_TASKS[form][0],
-                sort="downloads",
-                limit=limit,
-                expand=_LISTED,
-                token=False,
-            )
+        listed = _bounded(
+            lambda: list(
+                hub.HfApi().list_models(
+                    filter="diffusers",
+                    search=words,
+                    pipeline_tag=HUB_TASKS[form][0],
+                    sort="downloads",
+                    limit=limit,
+                    expand=_LISTED,
+                    token=False,
+                )
+            ),
+            LISTING_S,
+            "LISTING_S",
+            "the hub's listing",
         )
+    except HostError:
+        raise
     except Exception as exc:  # noqa: BLE001 - said in one line
         raise _hub_failure(exc, "the hub's listing", job.host) from None
     rows = []
     for info in listed:
         name = _listed_class(info)
         label = str(getattr(info, "id", ""))
-        if name is None:
+        files = _sibling_names(info)
+        if files is not None and "model_index.json" not in files:
+            # What inspect says of it, from the listing's files: the load's
+            # refusal of a repository with no model_index.json.
             said: dict[str, Any] = {
+                "verdict": "refused",
+                "code": "failed",
+                "reason": _no_index(label),
+            }
+        elif name is None:
+            said = {
                 "verdict": "unknown",
                 "reason": "the listing names no pipeline class: inspect reads its model_index.json",
             }
@@ -6077,18 +6243,31 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
     """``wfpy models inspect``: one repository's facts, and the engine's
     verdict on it, from its listing, its ``model_index.json`` and its card;
     no weight is fetched."""
+    _keep_off_xet()
     torch, diffusers = engine._modules(job.host)
     hub = importlib.import_module("huggingface_hub")
+    _keep_off_xet()
     model = str(request.get("model") or "")
     revision = str(request.get("revision") or "") or None
     variant = str(request.get("variant") or "") or None
     label = model
     token = _hub_token(request, job.host, label)
     try:
-        info = hub.HfApi().model_info(
-            model, revision=revision, files_metadata=True, token=token
+        info = _bounded(
+            lambda: hub.HfApi().model_info(
+                model, revision=revision, files_metadata=True, token=token, timeout=INFO_S
+            ),
+            INFO_S + 5,
+            "INFO_S",
+            model,
         )
+    except HostError:
+        raise
     except Exception as exc:  # noqa: BLE001 - said in one line
+        if any("Timeout" in name for name in _class_names(exc)):
+            raise HostError(
+                "hub-unreachable", f"{model}: the hub did not answer within INFO_S = {INFO_S:g} s"
+            ) from None
         raise _hub_failure(exc, model, job.host) from None
     commit = str(getattr(info, "sha", "") or "") or None
     sizes = {
@@ -6115,19 +6294,25 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
     }
     index: dict[str, Any] | None = None
     index_why = ""
+    # A repository the load refuses for its model_index.json: none, one that
+    # is not JSON or not an object (`_model_index`, the load's words).
+    index_refused: HostError | None = None
+    index_size = sizes.get("model_index.json")
     if "model_index.json" not in sizes:
-        index_why = "the repository has no model_index.json: it is not a diffusers pipeline"
+        index_refused = HostError("failed", _no_index(label))
+    elif not isinstance(index_size, int) or index_size > HUB_FILE_MOST:
+        index_why = (
+            f"its model_index.json is {index_size} bytes, more than the HUB_FILE_MOST = "
+            f"{HUB_FILE_MOST} inspect fetches"
+            if isinstance(index_size, int)
+            else "the hub lists no size of its model_index.json, which inspect fetches only "
+            "within HUB_FILE_MOST"
+        )
     else:
         try:
-            read = json.loads(
-                _hub_file(hub, model, "model_index.json", commit or "main", None, token)
-            )
-            if isinstance(read, dict):
-                index = read
-            else:
-                index_why = "its model_index.json is not a JSON object"
-        except ValueError as exc:
-            index_why = f"its model_index.json is not JSON: {exc}"
+            index = _hub_index(hub, model, commit or "main", token, label)
+        except HostError as exc:
+            index_refused = exc
         except Exception as exc:  # noqa: BLE001 - gated, or the hub gone: said
             if "GatedRepoError" in _class_names(exc):
                 index_why = (
@@ -6148,7 +6333,17 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
     # The load's own checks of the files, without the weights.
     checked: dict[str, Any] = {"verdict": "runs", "code": None, "reason": ""}
     components: list[str] = []
-    if index is None:
+    if index_refused is not None:
+        checked = {
+            "verdict": "refused",
+            "code": index_refused.code,
+            "reason": index_refused.message,
+        }
+        if "model_index.json" not in sizes:
+            top = _top_weights(hub, model, commit, sizes, token, reply.get("access"))
+            if top is not None:
+                reply["topWeights"] = top
+    elif index is None:
         checked = {"verdict": "unknown", "code": None, "reason": index_why}
     else:
         try:
@@ -6156,7 +6351,7 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
             _check_tokenizers(job.host, "", index, label, listing)
         except HostError as exc:
             checked = {"verdict": "refused", "code": exc.code, "reason": exc.message}
-    if index is None and isinstance(pipeline, str):
+    if index is None and index_refused is None and isinstance(pipeline, str):
         # What the class alone says, for a model whose files are not read.
         try:
             _check_classes({"_class_name": pipeline}, label, diffusers)
@@ -6186,7 +6381,8 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
             continue  # a scheduler, a tokenizer: no weights
         if other and not safe:
             safetensors = False
-        variants.update(v for v in (_variant_of(n) for n in safe) if v)
+        named = (_variant_of(n) for n in safe)
+        variants.update(v for v in named if v and _VARIANT_NAME.fullmatch(v))
         found[component] = safe
     if variant is None and request.get("preferVariant") in variants:
         # The variant a table names where the repository has it (fp16): the
@@ -6236,7 +6432,19 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
     )
     # The card: the publisher's text, cut.
     card = None
-    if "README.md" in sizes:
+    card_size = sizes.get("README.md")
+    if "README.md" in sizes and (not isinstance(card_size, int) or card_size > HUB_FILE_MOST):
+        card = {
+            "text": None,
+            "cut": False,
+            "bytes": card_size,
+            "why": f"the card is {card_size} bytes, more than the HUB_FILE_MOST = {HUB_FILE_MOST} "
+            "inspect fetches"
+            if isinstance(card_size, int)
+            else "the hub lists no size of the card, which inspect fetches only within "
+            "HUB_FILE_MOST",
+        }
+    elif "README.md" in sizes:
         try:
             data = _hub_file(hub, model, "README.md", commit or "main", CARD_BYTES, token)
             card = {

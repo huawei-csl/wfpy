@@ -134,6 +134,32 @@ def _table(
     return "\n".join(lines) + "\n"
 
 
+def _lora_table(model: str, top: dict[str, Any], revision: Any, taken: set[str]) -> Any:
+    """The ``[loras.*]`` table of a repository whose one file at its top is
+    a LoRA's (``topWeights``: its header names a LoRA's layers), or None
+    where that cannot be said: no such file, or a name a table would not
+    hold as written."""
+    weight = top.get("weightName")
+    if not (
+        top.get("lora")
+        and isinstance(weight, str)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.safetensors", weight)
+        and isinstance(revision, str)
+        and re.fullmatch(r"[0-9a-f]{40}", revision)
+    ):
+        return None
+    name = table_name(model, taken)
+    lines = [f"[loras.{name}]", f'model = "{model}"', f'revision = "{revision}"',
+             f'weight_name = "{weight}"']  # fmt: skip
+    return {
+        "name": name,
+        "file": ".wfpy/connectors.toml",
+        "lines": "\n".join(lines) + "\n",
+        "use": f'options={{"loras": {{"{name}": 1.0}}}} on an agent of a model it was made for',
+        "pull": ["wfpy", "models", "pull", "--lora", name],
+    }
+
+
 def access_steps(model: str, host: str, token_env: str | None) -> list[str]:
     """What the person does for a gated model whose files were not read,
     in order. wfpy gives the hub a token only where ``token_env`` names its
@@ -166,22 +192,56 @@ def access_steps(model: str, host: str, token_env: str | None) -> list[str]:
 
 #: How a value of each type of the options' schema
 #: (`_generation_runtime._option_schema`, the sidecar's ``agentTransports``)
-#: is written in ``options=``.
-_WRITTEN = {
-    "int": "an integer, 25",
-    "number": "a number, 7.5",
-    "str": 'a string, "blurry, low quality"',
+#: is said in words; the example beside it is each option's own (`_example`).
+_TYPE_WORDS = {
+    "int": "an integer",
+    "number": "a number",
+    "str": "a string",
     "bool": "True or False",
-    "size": 'a string "WIDTHxHEIGHT", "1024x1024"',
-    "roles": 'a dict of input ports to roles, {"Picture": "reference", "Mask": "mask"}',
-    "table": 'a dict of names to numbers, {"style": 0.8}',
+    "size": 'a string "WIDTHxHEIGHT"',
+    "roles": "a dict of input ports to roles",
 }
+
+
+def _example(entry: dict[str, Any]) -> Any:
+    """A value of an option's schema entry that its own bounds take."""
+    kind = entry.get("type")
+    low, high = entry.get("min"), entry.get("max")
+    if kind in ("int", "number"):
+        value: Any = 25 if kind == "int" else 7.5
+        if high is not None and value > high:
+            value = high if kind == "int" else round(float(low or 0) + (high - (low or 0)) * 0.6, 2)
+        if low is not None and value < low:
+            value = low
+        return value
+    if kind == "str":
+        values = entry.get("values")
+        return values[0] if values else "blurry, low quality"
+    if kind == "bool":
+        return True
+    if kind == "size":
+        return "1024x1024"
+    if kind == "roles":
+        return {"Picture": "reference", "Mask": "mask"}
+    if entry.get("keys") == "lora":
+        return {"style": 0.8}
+    return {"eta": 0.5}
+
+
+def _python(value: Any) -> str:
+    """A value as Python writes it in ``options=``."""
+    if isinstance(value, bool):
+        return repr(value)
+    import json
+
+    return json.dumps(value)
 
 
 def option_forms(options: list[str]) -> dict[str, dict[str, Any]]:
     """Each option's entry of the local transport's schema (its ``type``,
-    bounds and notes, as the sidecar's ``agentTransports`` gives it), and
-    ``written``: how a value of it is written in ``options=``."""
+    bounds and notes, as the sidecar's ``agentTransports`` gives it), with
+    ``example``, a value its bounds take, and ``written``, how a value of it
+    is written in ``options=``."""
     from wfpy._generation_runtime import LOCAL_TRANSPORT, _option_schema
 
     schema = _option_schema(LOCAL_TRANSPORT)
@@ -189,9 +249,78 @@ def option_forms(options: list[str]) -> dict[str, dict[str, Any]]:
     for option in options:
         entry = dict(schema.get(option) or {})
         if entry:
-            entry["written"] = _WRITTEN.get(str(entry.get("type")))
+            example = _example(entry)
+            if entry.get("type") == "table":
+                words = (
+                    "a dict of LoRA names to weights"
+                    if entry.get("keys") == "lora"
+                    else "a dict of the pipeline call's own arguments"
+                )
+            else:
+                words = _TYPE_WORDS.get(str(entry.get("type")), "a value")
+            entry["example"] = example
+            entry["written"] = f"{words}, {_python(example)}"
             forms[option] = entry
     return forms
+
+
+def agent_options(kind: str, call_options: set[str]) -> list[str]:
+    """The options of the schema an agent of ``kind`` takes that give no
+    argument of a pipeline's call (``roles``, ``sampler``, ``loras``,
+    ``vae_tiling``, ``extra``): the agent's own, whatever the call takes."""
+    from wfpy._generation_runtime import LOCAL_TRANSPORT, _option_schema
+
+    return sorted(
+        option
+        for option, entry in _option_schema(LOCAL_TRANSPORT).items()
+        if kind in entry.get("kinds", ())
+        and option not in call_options
+        and option not in _THE_TABLES
+    )
+
+
+#: Options an agent may give that the ``[models.*]`` table ``inspect``
+#: writes says already: not offered as the agent's own.
+_THE_TABLES = ("revision", "variant")
+
+
+#: The most bytes of a string from the hub a line says (`shown`).
+SHOWN_MOST = 400
+
+
+def shown(text: Any, most: int = SHOWN_MOST) -> str:
+    """A string the hub gave (a publisher's: a class, a licence, a link, a
+    file name, an error of the hub's), as a line for a person says it: every
+    character that does not print (a control character, an escape, a
+    direction override) shown as its escape and not sent, and at most
+    ``most`` bytes of UTF-8, cut with ``...``. The one door of the hub's
+    text to the terminal; ``--json`` keeps the text whole, escaped by
+    JSON."""
+    said = "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+        for ch in str(text)
+    )
+    data = said.encode("utf-8")
+    if len(data) <= most:
+        return said
+    return data[: most - 3].decode("utf-8", "ignore") + "..."
+
+
+def _shown_all(value: Any) -> Any:
+    """Every string of an answer through `shown`; a table's ``lines``, wfpy's
+    own, line by line."""
+    if isinstance(value, dict):
+        return {
+            k: "\n".join(shown(line) for line in v.split("\n"))
+            if k == "lines" and isinstance(v, str)
+            else _shown_all(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_shown_all(v) for v in value]
+    if isinstance(value, str):
+        return shown(value)
+    return value
 
 
 def _said_sizes(value: Any) -> Any:
@@ -239,10 +368,12 @@ def options_taken(parameters: list[str], kind: str) -> dict[str, Any]:
         else:
             ok = any(argument in parameters for argument in arguments)
         (taken if ok else not_taken).append(option)
+    own = agent_options(kind, set(gives) | set(taken) | set(not_taken))
     return {
         "taken": sorted(taken),
         "notTaken": sorted(not_taken),
-        "forms": option_forms(sorted(taken)),
+        "own": own,
+        "forms": option_forms(sorted(taken) + own),
     }
 
 
@@ -261,13 +392,20 @@ def _memory(reply: dict[str, Any], spec: Any) -> dict[str, Any]:
     weights = found.get("loadedBytes") if headers else found.get("bytes")
     memory = machine.get("memoryBytes")
     device = str(machine.get("device") or "")
+    # The device's total memory, not what is free now: a load counts what is
+    # free then (and what the host's own models hold), which what else runs
+    # on the device at the run decides, and inspect cannot know.
+    total = (
+        "against the device's total memory, less the host's headroom_mb and within its "
+        "memory_mb (a load counts what is free then, which other programs on the device change)"
+    )
     rule = (
         f"the weights' tensors at {found.get('loadedAt')}, as a load counts them, from each "
-        "file's header on the hub; a generation takes more than its weights"
+        f"file's header on the hub, {total}; a generation takes more than its weights"
         if headers
-        else "rough: the weight files' bytes against the memory, doubled for an fp16 or bf16 "
-        "variant loaded at float32; a weight stored at another dtype than the load's is "
-        "counted as stored, and a generation takes more than its weights"
+        else "rough: the weight files' bytes, doubled for an fp16 or bf16 variant loaded at "
+        f"float32, {total}; a weight stored at another dtype than the load's is counted as "
+        "stored, and a generation takes more than its weights"
     )
     said: dict[str, Any] = {
         "verdict": "unknown",
@@ -302,19 +440,21 @@ def _memory(reply: dict[str, Any], spec: Any) -> dict[str, Any]:
         room = min(room, int(float(spec.memory_mb) * 1024 * 1024))
     if need <= room:
         said["verdict"] = "fits"
-        said["reason"] = f"the weights take about {_gb(need)} of {_gb(memory)} on {device}"
+        said["reason"] = f"the weights take about {_gb(need)} of {_gb(memory)} in all on {device}"
         return said
     ram = machine.get("ramBytes")
     if device.startswith("cuda") and isinstance(ram, int) and need <= ram - said["headroomBytes"]:
         said["verdict"] = "fits-with-offload"
         said["reason"] = (
-            f"the weights, about {_gb(need)}, do not fit in {_gb(memory)} on {device}; with "
+            f"the weights, about {_gb(need)}, do not fit in {_gb(memory)} in all on {device}; with "
             f'offload = "model" they stay in the machine\'s {_gb(ram)}, and the card holds one '
             "part of the model at a time, slower"
         )
         return said
     said["verdict"] = "too-large"
-    said["reason"] = f"the weights, about {_gb(need)}, do not fit in {_gb(memory)} on {device}"
+    said["reason"] = (
+        f"the weights, about {_gb(need)}, do not fit in {_gb(memory)} in all on {device}"
+    )
     return said
 
 
@@ -416,6 +556,15 @@ def inspect(
     }
     if reply.get("access") == "refused":
         result["accessSteps"] = access_steps(model, spec.name, token_env)
+    top = reply.get("topWeights")
+    if isinstance(top, dict):
+        # A repository with no model_index.json, refused as a model: where its
+        # one file at its top is a LoRA's, the [loras.*] table that names it.
+        lora = _lora_table(
+            model, top, reply.get("revision"), set(connectors.load_loras(workspace))
+        )
+        if lora is not None:
+            result["loraTable"] = lora
     card = reply.get("card")
     if isinstance(card, dict):
         result["card"] = {"is": CARD_IS, "by": "publisher", **card}
@@ -450,6 +599,7 @@ def _licence_said(found: dict[str, Any]) -> str:
 
 def search_said(found: dict[str, Any]) -> list[str]:
     """``wfpy models search`` as lines for a person."""
+    found = _shown_all(found)
     rows = found.get("models") or []
     lines = [
         f"{len(rows)} diffusers model{'s' if len(rows) != 1 else ''} for {found.get('task')} "
@@ -472,6 +622,7 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
     """``wfpy models inspect`` as lines for a person."""
     from wfpy._generation_runtime import _size
 
+    found = _shown_all(found)
     lines = [f"{found['model']} at {str(found.get('revision') or '?')[:7]}: {found['verdict']}"
              + (f" ({found['reason']})" if found.get("reason") else "")]  # fmt: skip
     lines.append(
@@ -499,12 +650,22 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
     options = found.get("options")
     if options:
         lines.append(f"  options its call takes: {', '.join(options['taken']) or 'none'}")
+        own = ", ".join(options.get("own") or []) or "none"
+        lines.append(f"  options of the agent's own: {own}")
         for option, form in (options.get("forms") or {}).items():
             if form.get("written"):
                 lines.append(f"    {option}: {form['written']}")
     if found.get("existing"):
         lines.append(f"  already a table of this workspace: {', '.join(found['existing'])}")
-    table = found.get("table")
+    top = found.get("topWeights")
+    if top:
+        lines.append(
+            f"  weights at its top: {', '.join(top.get('files') or [])}; "
+            + ("a LoRA's" if top.get("lora") else "no LoRA's" if top.get("lora") is False
+               else "not known whether a LoRA's")
+            + (f" ({top['why']})" if top.get("why") else "")
+        )  # fmt: skip
+    table = found.get("loraTable") or found.get("table")
     if table:
         lines.append(f"  the table for {table['file']}:")
         lines += [f"    {line}" for line in table["lines"].splitlines()]

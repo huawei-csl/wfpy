@@ -1212,7 +1212,9 @@ def _models_hub(args: argparse.Namespace) -> None:
         )
         if told is None:
             raise
-        print(f"Error: {told}", file=sys.stderr)
+        # The hub's words in it (an error of the hub's, a file's name) through
+        # the one door of the hub's text to a terminal.
+        print(f"Error: {_hub_models.shown(told, 2000)}", file=sys.stderr)
         sys.exit(1)
     if args.json:
         print(_json.dumps(found, indent=1))

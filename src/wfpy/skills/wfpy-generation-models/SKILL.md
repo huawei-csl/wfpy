@@ -54,8 +54,9 @@ Run it in the project folder. Each row has a `verdict`:
 - `candidate`: the class the hub's listing names is one wfpy's engine runs for the
   task. The listing is the publisher's word, not a check of the files: inspect it
   before you propose it.
-- `refused`: wfpy will not load it (`code`, `reason`). Drop it. Do not look for a way
-  around the reason.
+- `refused`: wfpy will not load it (`code`, `reason`), a repository with no
+  `model_index.json` among them (a LoRA, a model in one file). Drop it. Do not look for
+  a way around the reason.
 - `unknown`: the listing names no class. Inspect it if it is otherwise what they want.
 
 Rows come most downloaded first, which is not best first. `gated` true means the hub
@@ -78,8 +79,13 @@ Each takes 10 to 30 seconds. It reads the repository's file list, its
 `model_index.json`, each weight file's header and its card, and fetches no weight.
 What to read:
 
-- `verdict`: `runs`, `refused` (with `code` and `reason`, in the words a load would
-  say) or `unknown` (with `reason`: the files could not be read).
+- `verdict`: `runs`; `refused` (with `code` and `reason`, in the words a load would
+  say), which has no `table`; or `unknown` (with `reason`: what inspect could not read,
+  a gated model's files without access or a `model_index.json` past its bound).
+- `loraTable`: a repository with no `model_index.json` whose one file at its top is a
+  LoRA's, by its header. A LoRA is no model of its own: name it to the person as one,
+  and write its `lines` only when they want it on a model it was made for (its card
+  says which), with `loras` in that agent's options.
 - `machine.device`: where the model would run here (`cuda:0`, `mps`, `cpu`).
 - `fetch.bytes`: what a pull downloads. `null` where the hub could not say.
 - `memory.verdict`: `fits`, `fits-with-offload`, `too-large` or `unknown`, for this
@@ -88,11 +94,14 @@ What to read:
   sizes: then `memory.rough` is true and `memory.roughWhy` says why. Say "rough" when
   it is. Neither counts what a generation adds.
 - `license` as the hub gives it, and where the card's metadata names it, `licenseName`
-  and `licenseLink` (a hub's `other` is often a licence of the publisher's own).
-  `gated`, `access`.
+  and `licenseLink` (a hub's `other` is often a licence of the publisher's own). Both
+  are the publisher's word (`licenseBy`), as the card is. `gated`, `access`.
 - `options.taken`: the options of `options=` that the form's call takes.
-  `options.notTaken`: those it does not take. `options.forms`: for each taken option,
-  its type and bounds, and `written`, how its value is written in `options=`.
+  `options.notTaken`: those it does not take. `options.own`: the agent's own options,
+  which no argument of the call gives (`roles`, `sampler`, `loras`, and for a video
+  `vae_tiling`). `options.forms`: for each of `taken` and `own`, its type and bounds,
+  and `written`, how its value is written in `options=`, with an example its bounds
+  take.
 - `card.text`: the model's card, as its publisher wrote it (see Trust).
 - `table.lines`: the exact table to write. `existing`: tables of this project that
   already name the model.
@@ -176,8 +185,10 @@ class Illustrate:
 
 - **`model=` is the table's name, never the hub id.** A hub id there is loaded from
   `main` at each run, unpinned.
-- **Only options in `options.taken`, each written as `options.forms` says.** A key in
-  `options.notTaken` fails every firing with `bad-options`, after the model has loaded.
+- **Only options in `options.taken` or `options.own`, each written as `options.forms`
+  says.** A key in `options.notTaken` fails every firing with `bad-options`, after the
+  model has loaded. Of the agent's own, write `roles` where Inpainting below says, and
+  the others only where the card or the person asks for them.
 - **Take each value from the card, and say so.** Write the value the card gives and a
   comment naming it as the card's. Leave a key out where the card says nothing: the
   pipeline's own default applies.

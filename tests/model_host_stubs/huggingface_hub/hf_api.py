@@ -150,9 +150,12 @@ def _facts(repo_id: str, files_metadata: bool) -> dict[str, Any]:
         pass
     try:
         with builtins.open(os.path.join(root, "model_index.json"), encoding="utf-8") as fp:
-            facts["config"] = {"diffusers": {"_class_name": json.load(fp).get("_class_name")}}
+            # What the listing says, where a test wrote it, else the file's.
+            facts.setdefault(
+                "config", {"diffusers": {"_class_name": json.load(fp).get("_class_name")}}
+            )
         facts.setdefault("library_name", "diffusers")
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError, AttributeError):
         pass
     if os.path.exists(os.path.join(folder, "gated")):
         facts["gated"] = "manual"
@@ -199,6 +202,8 @@ class HfApi:
             sort=sort,
             limit=limit,
             expand=expand,
+            token=token,
+            xet=not constants.HF_HUB_DISABLE_XET,
         )
         _ask("https://huggingface.co/api/models")
         wanted = [filter] if isinstance(filter, str) else list(filter or [])
@@ -217,7 +222,8 @@ class HfApi:
             key = {"downloads": "downloads", "likes": "likes"}.get(sort, sort)
             found.sort(key=lambda facts: facts.get(key) or 0, reverse=True)
         for facts in found[: limit or None]:
-            facts.pop("siblings", None)
+            if not expand or "siblings" not in expand:
+                facts.pop("siblings", None)
             if expand is not None:
                 # The hub answers the fields asked for, and the id.
                 facts = {k: v for k, v in facts.items() if k == "id" or k in expand}
@@ -234,7 +240,13 @@ class HfApi:
         token: Any = None,
     ) -> ModelInfo:
         stub.record(
-            "hub.model_info", model=repo_id, revision=revision, files_metadata=files_metadata
+            "hub.model_info",
+            model=repo_id,
+            revision=revision,
+            files_metadata=files_metadata,
+            token=token,
+            timeout=timeout,
+            xet=not constants.HF_HUB_DISABLE_XET,
         )
         _ask(f"https://huggingface.co/api/models/{repo_id}")
         if repo_id not in _repositories():
@@ -260,7 +272,15 @@ class HfApi:
         token: Any = None,
         timeout: float | None = 10,
     ) -> SafetensorsFileMetadata:
-        stub.record("hub.header", model=repo_id, filename=filename, revision=revision, token=token)
+        stub.record(
+            "hub.header",
+            model=repo_id,
+            filename=filename,
+            revision=revision,
+            token=token,
+            timeout=timeout,
+            xet=not constants.HF_HUB_DISABLE_XET,
+        )
         _ask(f"https://huggingface.co/{repo_id}/resolve/{revision or 'main'}/{filename}")
         if stub.setting("HEADERS") == "down":
             raise httpx2.ConnectError("[Errno 111] Connection refused")

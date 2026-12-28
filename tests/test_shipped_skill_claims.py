@@ -2617,7 +2617,7 @@ class TestGenerationModels:
         assert (found["license"], found["licenseName"]) == ("other", "vega-community")
         assert found["licenseLink"] == "https://example.org/vega-licence"
         forms = found["options"]["forms"]
-        assert set(forms) == set(found["options"]["taken"])
+        assert set(forms) == set(found["options"]["taken"]) | set(found["options"]["own"])
         assert forms["steps"]["type"] == "int" and forms["steps"]["min"] == 1
         assert all(form["written"] for form in forms.values())
         assert found["fetch"]["bytesSaid"] == _size(found["fetch"]["bytes"])
@@ -2683,11 +2683,213 @@ class TestGenerationModels:
         (workspace / "src" / "agents" / "illustrate.py").write_text(agent_code)
         (workspace / "src" / "illustrate.py").write_text(flow_code)
         flow = str(workspace / "src" / "illustrate.py")
-        assert _cli(monkeypatch, "plan", flow) == 0
-        capsys.readouterr()
+        assert _cli(monkeypatch, "plan", flow, "--format", "graph") == 0
+        graph = json.loads(capsys.readouterr().out)
+
+        def agents_of(value):
+            if isinstance(value, dict):
+                if isinstance(value.get("agent"), dict) and "model" in value["agent"]:
+                    yield value["agent"]
+                for item in value.values():
+                    yield from agents_of(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from agents_of(item)
+
+        assert [a["model"] for a in agents_of(graph)] == ["segmind-vega"]
         assert _cli(monkeypatch, "models", "needed", flow, "--json") == 1
         (row,) = json.loads(capsys.readouterr().out)["needed"]
         assert (row["name"], row["model"]) == ("segmind-vega", "org/vega")
+
+    def test_search_rows_most_downloaded_first_unknown_without_a_class_and_gated(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """`unknown`: the listing names no class. Rows come most downloaded
+        first. `gated` true means the hub asks an account to accept the
+        model's conditions."""
+        from test_generation_diffusers import _publish
+        from test_hub_models import _hub, _image, _listed, _workspace
+
+        _image(tmp_path, "org/vega-a", 50)
+        _image(tmp_path, "org/vega-b", 900)
+        _publish(tmp_path, "org/vega-gated", gated=True)
+        _listed(tmp_path, "org/vega-gated", downloads=10, pipeline_tag="text-to-image",
+                tags=["diffusers"])  # fmt: skip
+        _image(tmp_path, "org/vega-plain", 5)
+        _listed(tmp_path, "org/vega-plain", downloads=5, pipeline_tag="text-to-image",
+                tags=["diffusers"], config=None)  # fmt: skip
+        workspace = _workspace(tmp_path, stub_python)
+        _, found, _ = _hub(
+            monkeypatch, capsys, "search", "vega", "--workspace", workspace, "--json"
+        )
+        rows = found["models"]
+        assert [r["model"] for r in rows] == [
+            "org/vega-b", "org/vega-a", "org/vega-gated", "org/vega-plain",
+        ]  # fmt: skip
+        by = {r["model"]: r for r in rows}
+        assert by["org/vega-plain"]["verdict"] == "unknown"
+        assert by["org/vega-gated"]["gated"] is True and by["org/vega-a"]["gated"] is False
+
+    def test_inspect_says_refusals_in_the_loads_words_and_unknown_for_what_it_could_not_read(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """`refused` in the words a load would say, with no `table`; `unknown`
+        for a gated model's files without access; `fetch.bytes` null where
+        the hub could not say; `existing`; the card `"by": "publisher"`."""
+        from test_generation_diffusers import COMMIT, _publish
+        from test_hub_models import _hub, _image, _workspace
+        from wfpy import _model_host
+
+        _image(tmp_path, "org/vega", 9)
+        (tmp_path / "hub" / "org--odd" / "files").mkdir(parents=True)
+        (tmp_path / "hub" / "org--odd" / "files" / "README.md").write_text("odd\n")
+        (tmp_path / "hub" / "org--odd" / "commit").write_text(COMMIT)
+        _publish(tmp_path, "org/shut", gated=True)
+        workspace = _workspace(
+            tmp_path, stub_python,
+            WFPY_STUB_NO_SIZE="unet/diffusion_pytorch_model.fp16.safetensors",
+        )  # fmt: skip
+        _, odd, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/odd", "--workspace", workspace, "--json"
+        )
+        folder = tmp_path / "empty"
+        folder.mkdir()
+        with pytest.raises(_model_host.HostError) as load:
+            _model_host._model_index(str(folder), "org/odd", "the repository")
+        assert (odd["verdict"], odd["table"]) == ("refused", None)
+        assert odd["reason"].split(": ")[:2] == load.value.message.split(": ")[:2]
+        _, shut, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/shut", "--workspace", workspace, "--json"
+        )
+        assert (shut["verdict"], shut["access"]) == ("unknown", "refused")
+        tables = Path(workspace) / ".wfpy" / "connectors.toml"
+        tables.write_text(tables.read_text() + '[models.mine]\nmodel = "org/vega"\n')
+        _, vega, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+        )
+        assert vega["fetch"]["bytes"] is None and vega["existing"] == ["mine"]
+        assert vega["card"]["by"] == "publisher"
+
+    def test_inspect_adds_offload_and_token_env_and_nothing_else(self):
+        """`inspect` adds `offload = "model"` where the weights fit only in the
+        machine's memory, and `token_env` for a gated model inspected with
+        a token."""
+        from test_hub_models import GIB, _reply, _spec
+        from wfpy import _hub_models
+
+        memory = _hub_models._memory(_reply("cuda:0", 12 * GIB, 20 * GIB), _spec())
+        assert memory["verdict"] == "fits-with-offload"
+        lines = _hub_models._table("m", "org/m", "a" * 40, "fp16", True, "MY_TOKEN")
+        assert lines == (
+            '[models.m]\nmodel = "org/m"\nrevision = "' + "a" * 40 + '"\nvariant = "fp16"\n'
+            'offload = "model"\ntoken_env = "MY_TOKEN"\n'
+        )
+
+    def test_the_output_ports_extension_is_the_format_and_image_to_image_takes_a_reference(
+        self,
+    ):
+        """`.png`, `.jpg`, `.webp` for an image; `.mp4` or `.gif` for a video.
+        Image to image: one `File` input with an image extension is the
+        reference; `strength` is from 0 to 1."""
+        for ext in (".png", ".jpg", ".webp", ".mp4", ".gif"):
+
+            @agent(prompt="a lighthouse", transport="local", model="m")
+            class Paint:
+                class Ports:
+                    Image = Port[File](direction="out", ext=ext)
+
+        with pytest.raises(TypeError):
+
+            @agent(prompt="a lighthouse", transport="local", model="m")
+            class Wrong:
+                class Ports:
+                    Image = Port[File](direction="out", ext=".txt")
+
+        def changed(strength: float) -> Any:
+            @agent(prompt="{in.Subject}", transport="local", model="m",
+                   options={"strength": strength})  # fmt: skip
+            class Change:
+                class Ports:
+                    Subject = Port[str](direction="in")
+                    Picture = Port[File](direction="in", ext=".png")
+                    Image = Port[File](direction="out", ext=".png")
+
+            return Change
+
+        changed(0.0), changed(1.0)
+        for strength in (-0.1, 1.5):
+            with pytest.raises(TypeError, match="strength"):
+                changed(strength)
+
+    def test_an_mp4_needs_the_video_extra(self, tmp_path, stub_python):
+        """`.mp4` needs `wfpy[video]`: without it a firing is refused before
+        its first step, naming the extra."""
+        from test_generation_diffusers import (
+            _events,
+            _stub_host,
+            _venv,
+            _video_generate,
+            _video_load,
+            _video_pipeline,
+        )
+        from wfpy._model_host_client import ModelHostError
+
+        no_video = _venv(tmp_path / "no-video" / "venv", stubs=True, video=False)
+        folder = _video_pipeline(tmp_path / "models" / "v")
+        with _stub_host(tmp_path, no_video) as host:
+            host.request(_video_load(folder), timeout=60)
+            with pytest.raises(ModelHostError) as missing:
+                host.request(_video_generate(tmp_path, folder, {"steps": 1}), timeout=60)
+        assert missing.value.code == "engine-missing"
+        assert "install wfpy[video] in it" in str(missing.value)
+        assert _events(tmp_path, "pipe.call") == []
+
+    def test_every_options_example_is_a_value_its_own_bounds_take(self):
+        """`options.forms` gives each option an example its bounds take: each
+        is taken by the decorator, on an agent of a kind the option is for."""
+        from wfpy import _generation_runtime as gen
+        from wfpy import _hub_models
+
+        schema = gen.agent_transports()["transports"]["local"]["options"]
+        forms = _hub_models.option_forms(sorted(schema))
+        assert set(forms) == set(schema)
+        for option, form in forms.items():
+            ext = ".png" if "image" in form["kinds"] else ".mp4"
+            example = form["example"]
+            if option == "roles":
+                ports = {"Picture": ".png", "Mask": ".png"}
+            elif form.get("needsRole"):
+                ports = {"Picture": ".png"}
+            else:
+                ports = {}
+            namespace = {name: Port[File](direction="in", ext=e) for name, e in ports.items()}
+            namespace["Subject"] = Port[str](direction="in")
+            namespace["Out"] = Port[File](direction="out", ext=ext)
+            made = type("Ports", (), namespace)
+            agent(prompt="{in.Subject}", transport="local", model="m",
+                  options={option: example})(type(f"A_{option}", (), {"Ports": made}))  # fmt: skip
+            assert form["written"].endswith(
+                repr(example) if isinstance(example, bool) else json.dumps(example)
+            )
+        assert 0 <= forms["strength"]["example"] <= 1
+
+    def test_a_validator_that_fails_fires_the_generation_again_with_a_new_seed(
+        self, tmp_path, monkeypatch, capfd
+    ):
+        """A validator of kind `cmd` that fails fires the generation again
+        with a new seed."""
+        import test_generation_agents as agents
+        from wfpy import _generation_runtime as gen
+
+        source = agents._project(tmp_path)
+        validators = [{"cmd": sys.executable, "args": ["-c", agents._REJECT_ATTEMPT_0, "{file}"],
+                       "max_repair_attempts": 2}]  # fmt: skip
+        flow = agents._flow(agents._illustrator(output_validators=validators))
+        out = agents._run(flow, tmp_path, source)
+        facts = agents._png_facts(out["Image"][0])
+        assert facts["attempt"] == 1
+        assert facts["seed"] == gen.firing_seed(0, "i", 0, 1, "Image")
+        assert facts["seed"] != gen.firing_seed(0, "i", 0, 0, "Image")
 
     def test_skills_path_of_a_name_is_its_file(self, monkeypatch, capsys):
         """`wfpy skills path <name>` prints the path of that skill's file."""

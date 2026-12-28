@@ -42,6 +42,7 @@ from wfpy import _hub_models, _model_host_client
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environment's bin/python")
 
 stub_python = diffusers_tests.stub_python
+no_sentencepiece_python = diffusers_tests.no_sentencepiece_python
 _no_model_host_left = diffusers_tests._no_model_host_left
 _no_host_interpreter_from_the_tester = diffusers_tests._no_host_interpreter_from_the_tester
 _user_connectors_file = diffusers_tests._user_connectors_file
@@ -132,9 +133,11 @@ def test_search_lists_the_hubs_models_most_used_first_with_the_engines_verdict(
     _image(tmp_path, "org/vega-lite", 50)
     _image(tmp_path, "org/vega-custom", 400, code="pipeline.py", cls=["pipeline", "MyPipeline"])
     _image(tmp_path, "org/vega-mystery", 10, cls="NoSuchPipeline")
+    # A listing that names no class, of a repository with a model_index.json.
     _listed(tmp_path, "org/vega-unread", downloads=5, pipeline_tag="text-to-image",
-            library_name="diffusers", tags=["diffusers"])  # fmt: skip
+            library_name="diffusers", tags=["diffusers"], config=None)  # fmt: skip
     (tmp_path / "hub" / "org--vega-unread" / "files").mkdir()
+    (tmp_path / "hub" / "org--vega-unread" / "files" / "model_index.json").write_text("{}")
     _image(tmp_path, "org/vega-gated", 300, gated=True)
     _video(tmp_path, "org/vega-video", 2000)
     workspace = _workspace(tmp_path, stub_python)
@@ -677,9 +680,11 @@ def test_each_option_taken_says_its_form_from_the_schema_editors_read() -> None:
          "height", "generator"], "image",
     )  # fmt: skip
     forms = taken["forms"]
-    assert set(forms) == set(taken["taken"])
+    assert set(forms) == set(taken["taken"]) | set(taken["own"])
     for option, form in forms.items():
-        assert {k: v for k, v in form.items() if k != "written"} == schema[option]
+        assert {k: v for k, v in form.items() if k not in ("written", "example")} == schema[
+            option
+        ]
         assert form["written"]
     assert forms["size"]["written"].startswith('a string "WIDTHxHEIGHT"')
     assert forms["steps"]["min"] == 1 and forms["guidance"]["type"] == "number"
@@ -793,3 +798,492 @@ def test_a_dry_look_leaves_no_folder_of_the_model_that_a_check_would_read(
     listed = json.loads(capsys.readouterr().out)
     (vega,) = [r for r in listed["models"] if r["name"] == "vega"]
     assert vega["state"] == "not-cached" and "lacks the weights" not in vega["reason"]
+
+
+# ── The review of pull request 164 ──────────────────────────────────────
+
+ESCAPES = "\x1b]0;PWNED\x07\x1b[2J\u202e"
+
+
+def test_the_hubs_text_reaches_a_terminal_only_through_its_door(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A publisher's strings (the listing's class, the licence, its name and
+    link, a component's library and class, a file's name) reach a terminal
+    with every character that does not print shown as its escape; the JSON
+    keeps them whole."""
+    _image(tmp_path, "org/evil", 9, extra={"refiner": [f"my{ESCAPES}", f"Ref{ESCAPES}"]})
+    _listed(
+        tmp_path, "org/evil", downloads=9, pipeline_tag="text-to-image",
+        config={"diffusers": {"_class_name": f"Evil{ESCAPES}"}},
+        cardData={"license": f"other{ESCAPES}", "license_name": f"n{ESCAPES}",
+                  "license_link": f"https://x.example/{ESCAPES}"},
+    )  # fmt: skip
+    workspace = _workspace(tmp_path, stub_python)
+    for argv in (("search", "evil"), ("inspect", "org/evil")):
+        status, out, err = _hub(monkeypatch, capsys, *argv, "--workspace", workspace)
+        assert status == 0, err
+        assert not any(ch in out for ch in "\x1b\x07\u202e"), out
+        assert "\\x1b]0;PWNED\\x07" in out
+    status, found, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/evil", "--workspace", workspace, "--json"
+    )
+    assert found["license"] == f"other{ESCAPES}" and found["verdict"] == "refused"
+    assert "\x1b" not in found["reason"] and "'my\\x1b" in found["reason"]
+
+
+def test_the_loads_words_show_a_models_names_with_their_escapes() -> None:
+    """`_check_classes` is the load's: a downloaded folder's names reach a
+    run's error line in the same words."""
+    import types
+
+    from wfpy import _model_host
+
+    diffusers = types.SimpleNamespace(StableDiffusionXLPipeline=type("P", (), {}))
+    index = {"_class_name": "StableDiffusionXLPipeline", f"x{ESCAPES}": [f"m{ESCAPES}", "C"]}
+    with pytest.raises(_model_host.HostError) as err:
+        _model_host._check_classes(index, "m", diffusers)
+    assert not any(ch in err.value.message for ch in "\x1b\x07\u202e")
+    assert "'m\\x1b]0;PWNED" in err.value.message
+    # A name that prints is said as written, as before.
+    with pytest.raises(_model_host.HostError) as err:
+        _model_host._check_classes(
+            {"_class_name": "StableDiffusionXLPipeline", "r": ["my_code", "R"]}, "m", diffusers
+        )
+    assert "names my_code.R for r," in err.value.message
+
+
+def test_every_line_of_the_hub_commands_is_said_through_the_door() -> None:
+    """Each function that makes a person's lines of an answer passes the
+    whole answer through `_shown_all` first, and the error line goes
+    through `shown`: a new line cannot say the hub's text another way."""
+    import ast
+    import inspect as inspect_module
+
+    from wfpy import cli
+
+    tree = ast.parse(inspect_module.getsource(_hub_models))
+    said = [f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name.endswith("_said")]
+    assert {f.name for f in said} >= {"search_said", "inspect_said", "_licence_said"}
+    for function in said:
+        if function.name.startswith("_"):
+            continue  # called with what a door has already passed
+        first = [s for s in function.body if not isinstance(s, (ast.Expr, ast.ImportFrom))][0]
+        assert ast.unparse(first) == "found = _shown_all(found)", function.name
+    callers = [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_licence_said"
+    ]  # fmt: skip
+    assert callers and all(ast.unparse(n.args[0]) in ("row", "found") for n in callers)
+    source = inspect_module.getsource(cli._models_hub)
+    assert 'print(f"Error: {_hub_models.shown(told, 2000)}"' in source
+    assert source.count("print(") == 4  # the stop, the error, the JSON, the lines
+
+
+def test_shown_cuts_at_its_bytes_and_shows_every_character_that_does_not_print() -> None:
+    assert _hub_models.shown("a\x1b[2Jb\x9bc\u202ed\te") == "a\\x1b[2Jb\\x9bc\\u202ed\\te"
+    cut = _hub_models.shown("é" * 1000, 100)
+    assert len(cut.encode()) <= 100 and cut.endswith("...")
+
+
+@pytest.mark.parametrize(
+    "case", ["no-index", "not-json", "not-an-object", "deep", "lora", "one-file"]
+)
+def test_a_repository_the_load_refuses_for_its_index_is_refused_without_a_models_table(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """No model_index.json, or one that is not JSON or not an object: the
+    load's refusal in its words, and no [models.*] table. A repository whose
+    one file at its top is a LoRA's (by its header) gets the [loras.*] table
+    that names it; one whose file is not gets none."""
+    from test_generation_diffusers import _lora
+
+    files = tmp_path / "hub" / "org--odd" / "files"
+    files.mkdir(parents=True)
+    (files.parent / "commit").write_text(COMMIT)
+    (files / "README.md").write_text("odd\n")
+    index = {
+        "not-json": "{not json",
+        "not-an-object": "[1, 2]",
+        "deep": "[" * 100_000 + "]" * 100_000,
+    }.get(case)
+    if index is not None:
+        (files / "model_index.json").write_text(index)
+    if case == "lora":
+        _lora(files / "pytorch_lora_weights.safetensors")
+    if case == "one-file":
+        _safetensors(files / "model.safetensors", 1)
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, err = _hub(
+        monkeypatch, capsys, "inspect", "org/odd", "--workspace", workspace, "--json"
+    )
+    assert status == 0, err
+    assert (found["verdict"], found["code"], found["table"]) == ("refused", "failed", None)
+    words = {
+        "not-json": "no model_index.json can be read in the repository: ",
+        "not-an-object": "the model_index.json in the repository is not an object",
+        "deep": "no model_index.json can be read in the repository: it nests deeper",
+    }.get(case, "no model_index.json can be read in the repository: it has none")
+    assert found["reason"].startswith(f"org/odd: {words}")
+    top = found.get("topWeights")
+    if case == "lora":
+        assert (top["lora"], top["weightName"]) == (True, "pytorch_lora_weights.safetensors")
+        lora = found["loraTable"]
+        assert lora["lines"] == (
+            f'[loras.odd]\nmodel = "org/odd"\nrevision = "{COMMIT}"\n'
+            'weight_name = "pytorch_lora_weights.safetensors"\n'
+        )
+        tables = Path(workspace) / ".wfpy" / "connectors.toml"
+        tables.write_text(tables.read_text() + lora["lines"])
+        from wfpy import connectors
+
+        read = connectors.load_loras(workspace)["odd"]
+        assert (read.model, read.revision, read.weight_name) == (
+            "org/odd", COMMIT, "pytorch_lora_weights.safetensors",
+        )  # fmt: skip
+    elif case == "one-file":
+        assert (top["lora"], top["weightName"]) == (False, None) and "loraTable" not in found
+    else:
+        assert top is None and "loraTable" not in found
+    _nothing_in_the_cache(tmp_path)
+
+
+def test_search_refuses_a_row_whose_listed_files_have_no_index(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from test_generation_diffusers import _lora
+
+    _image(tmp_path, "org/vega", 9)
+    files = tmp_path / "hub" / "org--vega-lora" / "files"
+    files.mkdir(parents=True)
+    _lora(files / "pytorch_lora_weights.safetensors")
+    _listed(tmp_path, "org/vega-lora", downloads=5, pipeline_tag="text-to-image",
+            library_name="diffusers", tags=["diffusers", "lora"])  # fmt: skip
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, _ = _hub(
+        monkeypatch, capsys, "search", "vega", "--workspace", workspace, "--json"
+    )
+    assert status == 0
+    rows = {row["model"]: row for row in found["models"]}
+    assert rows["org/vega"]["verdict"] == "candidate"
+    lora = rows["org/vega-lora"]
+    assert (lora["verdict"], lora["code"]) == ("refused", "failed")
+    assert lora["reason"] == (
+        "org/vega-lora: no model_index.json can be read in the repository: it has none"
+    )
+    (listed,) = [e for e in _log(tmp_path) if e["event"] == "hub.list"]
+    assert "siblings" in listed["expand"]
+
+
+def test_no_token_goes_to_any_hub_call_unless_named_and_then_only_its_value(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _image(tmp_path, "org/vega", 9)
+    workspace = _workspace(tmp_path, stub_python)
+    monkeypatch.setenv("HF_TOKEN", "hf_from_the_login")
+    monkeypatch.setenv("MY_HUB_TOKEN", "hf_named")
+    assert _hub(monkeypatch, capsys, "search", "vega", "--workspace", workspace)[0] == 0
+    assert _hub(monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace)[0] == 0
+    calls = [e for e in _log(tmp_path) if e["event"] in ("hub.list", "hub.model_info",
+                                                         "hub.header", "hub.file")]  # fmt: skip
+    assert {e["event"] for e in calls} >= {"hub.list", "hub.model_info", "hub.header", "hub.file"}
+    assert all(e.get("token") in (False, None) for e in calls), calls
+    assert [e["token"] for e in calls if e["event"] in ("hub.list", "hub.model_info")] == [
+        False, False,
+    ]  # fmt: skip
+    (tmp_path / "stub.jsonl").unlink()
+    status, _, err = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--token-env", "MY_HUB_TOKEN",
+        "--workspace", workspace,
+    )  # fmt: skip
+    assert status == 0, err
+    named = [e for e in _log(tmp_path) if e["event"] in ("hub.model_info", "hub.header")]
+    assert named and all(e["token"] == "hf_named" for e in named)
+    downloads = [e for e in _log(tmp_path) if e["event"] == "hub.file"]
+    assert all(e["token"] in ("hf_named", None) for e in downloads)
+
+
+@pytest.mark.parametrize("name", ['A"B', "1ST", "A B", "A-B", "A\nB"])
+def test_a_token_env_that_is_not_a_variables_name_is_refused(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+) -> None:
+    """The check keeps ``token_env = "..."`` of the table valid TOML."""
+    workspace = _workspace(tmp_path, stub_python)
+    status, out, err = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--token-env", name, "--workspace",
+        workspace,
+    )  # fmt: skip
+    assert (status, out) == (1, "") and "is not the name of a variable" in err
+    assert not _log(tmp_path)
+
+
+def test_a_search_or_an_inspect_keeps_off_xet_and_bounds_its_hub_calls(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from wfpy import _model_host
+
+    _image(tmp_path, "org/vega", 9)
+    workspace = _workspace(tmp_path, stub_python)
+    assert _hub(monkeypatch, capsys, "search", "vega", "--workspace", workspace)[0] == 0
+    assert _hub(monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace)[0] == 0
+    hub_calls = [e for e in _log(tmp_path) if e["event"].startswith("hub.") and "xet" in e]
+    assert hub_calls and all(e["xet"] is False for e in hub_calls)
+    (info,) = [e for e in _log(tmp_path) if e["event"] == "hub.model_info"]
+    assert info["timeout"] == _model_host.INFO_S
+    headers = [e for e in _log(tmp_path) if e["event"] == "hub.header"]
+    assert headers and all(0 < e["timeout"] <= _model_host.HEADER_S for e in headers)
+    hf = tmp_path / "hf"
+    assert not any(p.name == "xet" for p in hf.rglob("*")) if hf.exists() else True
+    _nothing_in_the_cache(tmp_path)
+
+
+def test_a_card_or_an_index_past_its_bound_is_not_fetched(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from wfpy import _model_host
+
+    _image(tmp_path, "org/vega", 9, card="x" * (_model_host.HUB_FILE_MOST + 1))
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+    )
+    assert status == 0 and found["card"]["text"] is None
+    assert "HUB_FILE_MOST" in found["card"]["why"]
+    # Inspect's own reads (through its folder `wfpy-hub-*`), not the dry look's.
+    fetched = [
+        e["filename"] for e in _log(tmp_path)
+        if e["event"] == "hub.file" and "wfpy-hub-" in str(e.get("cache_dir"))
+    ]  # fmt: skip
+    assert "README.md" not in fetched and "model_index.json" in fetched
+    index = tmp_path / "hub" / "org--vega" / "files" / "model_index.json"
+    index.write_text(index.read_text() + " " * _model_host.HUB_FILE_MOST)
+    (tmp_path / "stub.jsonl").unlink()
+    status, found, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+    )
+    assert (status, found["verdict"]) == (0, "unknown") and "HUB_FILE_MOST" in found["reason"]
+    fetched = [
+        e["filename"] for e in _log(tmp_path)
+        if e["event"] == "hub.file" and "wfpy-hub-" in str(e.get("cache_dir"))
+    ]  # fmt: skip
+    assert fetched == []  # the card past its bound still, the index past its own
+
+
+def test_a_limit_below_one_is_refused_and_a_search_gives_at_most_its_rows(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    workspace = _workspace(tmp_path, stub_python)
+    status, out, err = _hub(
+        monkeypatch, capsys, "search", "--limit", "0", "--workspace", workspace
+    )
+    assert (status, out) == (1, "") and "--limit" in err
+
+
+class _FakeHub:
+    """The hub library's names `_hub_search` and `_hub_loaded` call, run in
+    this process: each call recorded, each waiting ``wait`` seconds."""
+
+    def __init__(self, wait: float = 0.0) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.wait = wait
+
+    def HfApi(self) -> Any:  # noqa: N802 - the library's name
+        return self
+
+    def list_models(self, **kwargs: Any) -> list[Any]:
+        self.calls.append(kwargs)
+        time.sleep(self.wait)
+        return []
+
+    def parse_safetensors_file_metadata(self, model: str, name: str, **kwargs: Any) -> Any:
+        import types
+
+        self.calls.append({"name": name, **kwargs})
+        time.sleep(self.wait)
+        tensor = types.SimpleNamespace(dtype="F16", data_offsets=(0, 2))
+        return types.SimpleNamespace(tensors={"w": tensor})
+
+
+def _in_process_search(monkeypatch: pytest.MonkeyPatch, hub: _FakeHub, limit: int) -> Any:
+    import types
+
+    from wfpy import _model_host
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setenv("HF_HUB_DISABLE_XET", "1")
+    engine = types.SimpleNamespace(_modules=lambda host: (None, types.SimpleNamespace()))
+    job = types.SimpleNamespace(host=types.SimpleNamespace(name="default"))
+    return _model_host._hub_search(engine, {"task": "text-to-image", "limit": limit}, job)
+
+
+def test_a_search_asks_for_at_most_its_rows_and_waits_for_the_listing_at_most_its_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wfpy import _model_host
+
+    hub = _FakeHub()
+    _in_process_search(monkeypatch, hub, 500)
+    assert hub.calls[0]["limit"] == _model_host.SEARCH_MOST
+    assert hub.calls[0]["token"] is False
+    monkeypatch.setattr(_model_host, "LISTING_S", 0.05)
+    with pytest.raises(_model_host.HostError) as err:
+        _in_process_search(monkeypatch, _FakeHub(wait=2.0), 5)
+    assert err.value.code == "hub-unreachable"
+    assert "did not answer within LISTING_S = 0.05 s" in err.value.message
+
+
+def test_the_headers_are_read_within_their_count_their_deadline_and_each_ones_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wfpy import _model_host
+
+    def weights(count: int) -> dict[str, Any]:
+        return {"unet": {"files": [f"w{i}.safetensors" for i in range(count)], "bytes": 2}}
+
+    hub = _FakeHub()
+    said = _model_host._hub_loaded(
+        hub, "org/m", COMMIT, weights(_model_host.HEADERS_MOST + 1), "float16", False, "open"
+    )
+    assert said["loadedFrom"] == "sizes" and hub.calls == []
+    assert f"more than the {_model_host.HEADERS_MOST} inspect reads" in said["loadedWhy"]
+    said = _model_host._hub_loaded(hub, "org/m", COMMIT, weights(3), "float16", False, "open")
+    assert said["loadedFrom"] == "headers"
+    assert all(0 < c["timeout"] <= _model_host.HEADER_S for c in hub.calls)
+    monkeypatch.setattr(_model_host, "HEADERS_S", 0.2)
+    slow = _FakeHub(wait=0.15)
+    said = _model_host._hub_loaded(slow, "org/m", COMMIT, weights(5), "float16", False, "open")
+    assert said["loadedFrom"] == "sizes" and "longer than 0.2 s" in said["loadedWhy"]
+    assert len(slow.calls) < 5 and all(c["timeout"] <= 0.2 for c in slow.calls)
+
+
+def test_inspect_refuses_a_sentencepiece_tokenizer_the_hosts_python_cannot_read(
+    tmp_path: Path,
+    no_sentencepiece_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "hub" / "org--clip"
+    _video_pipeline(repo / "files", cls="CogVideoXPipeline", tokenizer="spiece")
+    (repo / "commit").write_text(COMMIT)
+    _listed(tmp_path, "org/clip", downloads=1, pipeline_tag="text-to-video",
+            tags=["diffusers"])  # fmt: skip
+    workspace = _workspace(tmp_path, no_sentencepiece_python)
+    status, found, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/clip", "--workspace", workspace, "--json"
+    )
+    assert (status, found["verdict"], found["code"]) == (0, "refused", "engine-missing")
+    assert found["table"] is None
+
+
+@pytest.mark.parametrize(
+    ("link", "said"),
+    [
+        ("LICENSE.md", f"https://huggingface.co/org/m/blob/{COMMIT}/LICENSE.md"),
+        ("../../LICENSE", f"https://huggingface.co/org/m/blob/{COMMIT}/LICENSE"),
+        ("https://example.org/licence", "https://example.org/licence"),
+        ("http://example.org/licence", "http://example.org/licence"),
+        ("file:///etc/passwd", None),
+        ("javascript:alert(1)", None),
+        ("ftp://example.org/licence", None),
+        ("https://example.org/\x1b]0;x\x07", None),
+        ("https://example.org/a b", None),
+    ],
+)
+def test_a_licence_link_is_kept_only_as_a_web_page_and_said_the_publishers(
+    link: str, said: str | None
+) -> None:
+    import types
+
+    from wfpy import _model_host
+
+    info = types.SimpleNamespace(
+        card_data=types.SimpleNamespace(license_name="n", license_link=link)
+    )
+    named = _model_host._licence_named(info, "org/m", COMMIT)
+    assert named == {"licenseName": "n", "licenseLink": said, "licenseBy": "publisher"}
+
+
+GIB = 1024**3
+
+
+def _spec(headroom_mb: float = 0, memory_mb: float | None = None) -> Any:
+    import types
+
+    return types.SimpleNamespace(headroom_mb=headroom_mb, memory_mb=memory_mb)
+
+
+def _reply(
+    device: str,
+    memory: int,
+    weights: int,
+    *,
+    headers: bool = True,
+    variant: str | None = None,
+    load: str = "float16",
+    ram: int = 64 * GIB,
+) -> Any:
+    return {
+        "variant": variant,
+        "machine": {"device": device, "memoryBytes": memory, "ramBytes": ram, "loadDtype": load},
+        "weights": {
+            "bytes": weights,
+            "loadedBytes": weights if headers else None,
+            "loadedFrom": "headers" if headers else "sizes",
+            "loadedAt": load,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("reply", "spec", "verdict"),
+    [
+        # The headroom is taken from the memory.
+        (_reply("cuda:0", 10 * GIB, 9 * GIB, ram=4 * GIB), _spec(), "fits"),
+        (_reply("cuda:0", 10 * GIB, 9 * GIB, ram=4 * GIB), _spec(2048), "too-large"),
+        # memory_mb caps the room.
+        (_reply("cuda:0", 32 * GIB, 5 * GIB, ram=4 * GIB), _spec(memory_mb=4096), "too-large"),
+        (_reply("cuda:0", 32 * GIB, 3 * GIB, ram=4 * GIB), _spec(memory_mb=4096), "fits"),
+        # From the files' sizes, an fp16 variant loaded at float32 is doubled.
+        (_reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float32"),
+         _spec(), "too-large"),  # fmt: skip
+        (_reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float16"),
+         _spec(), "fits"),  # fmt: skip
+        (_reply("cpu", 10 * GIB, 6 * GIB, headers=True, variant="fp16", load="float32"),
+         _spec(), "fits"),  # fmt: skip
+        # Offload on CUDA only: on mps the machine's memory does not hold it.
+        (_reply("mps", 12 * GIB, 20 * GIB), _spec(), "too-large"),
+        (_reply("cuda:0", 12 * GIB, 20 * GIB), _spec(), "fits-with-offload"),
+    ],
+)
+def test_the_memory_verdict_at_its_edges(reply: Any, spec: Any, verdict: str) -> None:
+    said = _hub_models._memory(reply, spec)
+    assert said["verdict"] == verdict, said
+    assert "total memory" in said["rule"]
+    table = _hub_models._table("m", "org/m", COMMIT, None, verdict == "fits-with-offload")
+    assert ('offload = "model"' in table) is (verdict == "fits-with-offload")

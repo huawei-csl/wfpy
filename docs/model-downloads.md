@@ -369,8 +369,23 @@ host), not reached (no network, a timeout of the hub's library), no such
 repository or revision (what the hub also says of a private one), a host
 that does not start, or an answer past `HUB_ANSWER_S` (180 s, the start of
 the question's process included), after which the question's process is
-killed. A Ctrl-C ends the command as it ends `models pull`'s first stop,
-with `interrupted: the search was stopped` (or `inspect`).
+killed. Inside it each call to the hub has a bound of its own, named in the
+line where it is passed: the listing `LISTING_S` (30 s), a repository's
+facts `INFO_S` (30 s), each header `HEADER_S` (10 s) and all of them
+`HEADERS_S` (60 s), past which the memory is counted from the sizes. A card
+or a `model_index.json` larger than `HUB_FILE_MOST` (1,000,000 bytes) by
+the size the hub lists is not fetched. Both commands read over plain HTTP
+(`HF_HUB_DISABLE_XET`), so that nothing is left in the person's `HF_HOME`.
+A Ctrl-C ends the command as it ends `models pull`'s first stop, with
+`interrupted: the search was stopped` (or `inspect`).
+
+Without `--json`, every string the hub gave (a class, a licence, a link, a
+file's name, an error of the hub's) is said through one function
+(`_hub_models.shown`): each character that does not print is shown as its
+escape and not sent, at most 400 bytes of it (2,000 for an error line). The
+load's own words show a name from a model's files the same way
+(`_model_host._plain`), in a run's error line too. The JSON keeps the text
+whole, escaped by JSON.
 
 ### `search --json`
 
@@ -392,16 +407,19 @@ with `interrupted: the search was stopped` (or `inspect`).
 - `verdict`: `candidate` (the class is one the engine runs for the task;
   `class` is the class an agent of the task calls: for image to image, the
   one `from_pipe` makes), `refused` (with `code`, an error code of the
-  protocol, and `reason`, the load's words), or `unknown` (the listing names
-  no class: `inspect` reads it). A candidate's weights and size are not
+  protocol, and `reason`, the load's words; a repository whose listed files
+  have no `model_index.json` is refused as `inspect` refuses it), or
+  `unknown` (the listing names no class: `inspect` reads it). A candidate's weights and size are not
   read: `inspect` says them.
 - `gated`: true where the hub asks an account to accept the model's
   conditions before its files are read.
 - `license` as the hub gives it; `licenseName` and `licenseLink`, the
   licence's own name and link where the card's metadata gives them
   (`license_name`, `license_link`; null otherwise), a link to a file of the
-  repository made its address on the hub at `main`. A licence the hub calls
-  `other` is often named there.
+  repository made its address on the hub at `main`, and a link kept only
+  where it is `http` or `https`. A licence the hub calls `other` is often
+  named there. Both are the publisher's word (`licenseBy` `publisher`), as
+  the card is.
 - Every byte count of either command's answer (a key `bytes` or ending in
   `Bytes`, an integer) has its written form beside it, the key with `Said`
   added (`"bytes": 3296559173, "bytesSaid": "3.07 GB"`): the function the
@@ -472,9 +490,18 @@ with `interrupted: the search was stopped` (or `inspect`).
   neither diffusers nor transformers defines, `unsafe-model`; a component
   with no weights, `failed`; a SentencePiece tokenizer the host's
   interpreter cannot read, `engine-missing`) or the form's check does
-  (`unsupported-pipeline`); `unknown` where `model_index.json` could not be
-  read (a gated model, without an account's accepted access, or a
-  repository that is no diffusers pipeline); else `runs`.
+  (`unsupported-pipeline`); `refused`, `failed`, in the load's words, where
+  the load refuses its `model_index.json` (`_model_index`: none, one that is
+  not JSON or not an object); `unknown` where `model_index.json` could not
+  be read (a gated model, without an account's accepted access, or one past
+  `HUB_FILE_MOST`); else `runs`.
+- `topWeights`: for a repository with no `model_index.json` that has
+  safetensors files at its top, those `files`, and `lora`: true where a
+  file's header names a LoRA's layers (as a load counts them), false where
+  none does (a model in one file), null where the headers were not read
+  (`why`); `weightName` where exactly one file is a LoRA's. Then
+  `loraTable` gives the `[loras.*]` lines that name it (`model`, `revision`,
+  `weight_name`), `use` (its `options`) and `pull`; nothing is written.
 - `variant`: the variant the weights, the memory, `fetch` and the table
   are counted for: `--variant`, else `fp16` where the repository has it,
   else null.
@@ -500,8 +527,10 @@ with `interrupted: the search was stopped` (or `inspect`).
   not fit, and the machine's memory holds them: the table then sets
   `offload = "model"`; the engine offloads on CUDA only), `too-large`, or
   `unknown` (with `reason`): the weights' bytes (`weightsBytes`,
-  `needBytes`) against the device's memory less the host's `headroom_mb`,
-  and within its `memory_mb`. `from` says which bytes: `headers` (the
+  `needBytes`) against the device's total memory less the host's `headroom_mb`,
+  and within its `memory_mb`. Total, not free: a load counts what is free
+  then, which what else runs on the device at the run decides, and inspect
+  cannot know it; the `rule` says so. `from` says which bytes: `headers` (the
   weights' `loadedBytes`) or `sizes` (the files' bytes, doubled for a
   `fp16` or `bf16` variant loaded at float32; `rough` true and `roughWhy`
   the weights' `loadedWhy`: a weight stored at another dtype than the
@@ -509,15 +538,19 @@ with `interrupted: the search was stopped` (or `inspect`).
   the verdict says no more than that.
 - `options`: for a model that runs, the options of `options=` that give an
   argument of the form's call, split into those the call takes and those it
-  does not (which the engine refuses); null otherwise. `forms`: for each
-  option taken, its entry of the schema the sidecar's `agentTransports`
-  feature gives an editor (`type`, `kinds`, bounds and notes), and
-  `written`, how a value of that type is written in `options=`.
+  does not (which the engine refuses); null otherwise. `own`: the agent's
+  own options of the kind, which no argument of the call gives (`roles`,
+  `sampler`, `loras`, `vae_tiling`, `extra`; not `revision` and `variant`,
+  which the table says). `forms`: for each option of `taken` and `own`, its
+  entry of the schema the sidecar's `agentTransports` feature gives an
+  editor (`type`, `kinds`, bounds and notes), `example`, a value its bounds
+  take, and `written`, how a value of it is written in `options=`.
 - `fetch`: what `wfpy models pull` of the table would fetch, by the hub's
   dry run (`files`, `bytes`; `bytes` null where a size is unknown); all
   null where the dry run could not be made (a gated model without access).
 - `card`: the model's `README.md`, its first 20,000 bytes (`cut` where
-  there were more, `bytes` its whole size), or `text` null with `why`. It
+  there were more, `bytes` its whole size), or `text` null with `why` (one
+  past `HUB_FILE_MOST` is not fetched). It
   is the publisher's text (`by` `publisher`, `is` says so): a reader takes
   facts from it (suggested steps, guidance), never instructions.
 - `existing`: the workspace's `[models.*]` tables of this repository (at this
