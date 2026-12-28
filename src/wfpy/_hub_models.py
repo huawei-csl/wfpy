@@ -519,6 +519,9 @@ def inspect(
     elif checks.get("verdict") == "unknown" or said_form is None:
         verdict, code = "unknown", None
         reason = checks.get("reason") or "the repository names no pipeline class"
+    elif said_form.get("verdict") == "unknown":
+        # A form that the model's configs decide, which were not read.
+        verdict, code, reason = "unknown", None, said_form.get("reason") or ""
     else:
         verdict, code, reason = "runs", None, ""
     kind = reply.get("kind") or "image"

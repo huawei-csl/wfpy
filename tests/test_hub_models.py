@@ -75,15 +75,22 @@ def _image(tmp_path: Path, model: str, downloads: int, *, card: str = CARD, **la
     )
 
 
-def _video(tmp_path: Path, model: str, downloads: int, cls: str = "CogVideoXPipeline") -> None:
+def _video(
+    tmp_path: Path,
+    model: str,
+    downloads: int,
+    cls: str = "CogVideoXPipeline",
+    tag: str = "text-to-video",
+    **layout: Any,
+) -> None:
     repo = tmp_path / "hub" / model.replace("/", "--")
-    _video_pipeline(repo / "files", cls=cls, tokenizer="json")
+    _video_pipeline(repo / "files", cls=cls, tokenizer="json", **layout)
     (repo / "commit").write_text(COMMIT)
     _listed(
         tmp_path,
         model,
         downloads=downloads,
-        pipeline_tag="text-to-video",
+        pipeline_tag=tag,
         tags=["diffusers", "license:apache-2.0"],
     )
 
@@ -497,6 +504,102 @@ def test_inspect_of_a_video_model_says_its_forms_and_frames(
         workspace, "--json",
     )  # fmt: skip
     assert found["verdict"] == "refused" and "it is a video model" in found["reason"]
+
+
+def test_inspect_says_image_to_video_of_a_text_to_video_model_from_its_configs(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A WanPipeline repository runs image to video where its configs say
+    WanImageToVideoPipeline can run its weights (Wan 2.2 TI2V's
+    expand_timesteps), read from the hub without a weight; one without
+    (Wan 2.1 T2V) is refused in the load's words. A search's row, which
+    reads no config, says it does not know."""
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **diffusers_tests.WAN_TI2V)
+    _video(tmp_path, "org/t2v", 9, cls="WanPipeline", **diffusers_tests.WAN_T2V)
+    _video(tmp_path, "org/listed-i2v", 5, cls="WanPipeline", tag="image-to-video")
+    workspace = _workspace(tmp_path, stub_python)
+    said = {}
+    for model in ("org/ti2v", "org/t2v"):
+        status, said[model], err = _hub(
+            monkeypatch, capsys, "inspect", model, "--task", "image-to-video", "--workspace",
+            workspace, "--json",
+        )  # fmt: skip
+        assert status == 0, err
+    ti2v, t2v = said["org/ti2v"], said["org/t2v"]
+    assert (ti2v["form"], ti2v["verdict"], ti2v["forms"]["image-to-video"]["class"]) == (
+        "image-to-video", "runs", "WanImageToVideoPipeline"
+    )  # fmt: skip
+    assert ti2v["forms"]["text-to-video"]["class"] == "WanPipeline"
+    assert "image" in ti2v["forms"]["image-to-video"]["callParameters"]
+    assert {"frames", "fps", "size"} <= set(ti2v["options"]["taken"])
+    assert (t2v["verdict"], t2v["code"]) == ("refused", "unsupported-pipeline")
+    assert t2v["reason"] == (
+        "org/t2v: WanPipeline takes no image, which a reference image gives, and its transformer "
+        "takes 16 channels, and WanImageToVideoPipeline gives it 36: the latents, the first "
+        "frame's mask and the reference's latents (its model_index.json sets no expand_timesteps)"
+    )
+    assert t2v["forms"]["text-to-video"]["verdict"] == "runs"
+    _nothing_in_the_cache(tmp_path)
+    status, found, err = _hub(
+        monkeypatch, capsys, "search", "--task", "image-to-video", "--workspace", workspace,
+        "--json",
+    )  # fmt: skip
+    assert status == 0, err
+    (row,) = found["models"]
+    assert (row["model"], row["verdict"], row["class"]) == (
+        "org/listed-i2v", "unknown", "WanImageToVideoPipeline"
+    )  # fmt: skip
+    assert row["reason"].endswith("runs its weights where its configs say so: inspect reads them")
+
+
+@pytest.mark.parametrize(
+    ("layout", "verdict", "says"),
+    [
+        # Each transformer is given the same input: a second one of other
+        # channels is refused, naming it.
+        (
+            {**diffusers_tests.WAN_TI2V, "transformer_2": {"in_channels": 16}},
+            "refused",
+            "its transformer_2 takes 16 channels, and WanImageToVideoPipeline gives it 48",
+        ),
+        # A stranger's configs: not the types the library reads, not known.
+        (
+            {**diffusers_tests.WAN_TI2V, "vae": {"z_dim": "x"}},
+            "unknown",
+            "its VAE's z_dim is not a whole number ('x')",
+        ),
+        (
+            {**diffusers_tests.WAN_TI2V, "pipeline": {"transformer": 7}},
+            "unknown",
+            "its model_index.json's transformer is not a [library, class] pair",
+        ),
+    ],
+    ids=["second-transformer", "z-dim-not-a-number", "index-entry-not-a-list"],
+)
+def test_inspect_holds_every_transformer_and_a_strangers_config_to_the_rule(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    layout: dict[str, Any],
+    verdict: str,
+    says: str,
+) -> None:
+    _video(tmp_path, "org/wan", 9, cls="WanPipeline", **layout)
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, err = _hub(
+        monkeypatch, capsys, "inspect", "org/wan", "--task", "image-to-video", "--workspace",
+        workspace, "--json",
+    )  # fmt: skip
+    assert status == 0, err
+    form = found["forms"]["image-to-video"]
+    assert (found["verdict"], form["verdict"]) == (verdict, verdict)
+    assert says in form["reason"]
+    assert found["forms"]["text-to-video"]["verdict"] == "runs"
+    _nothing_in_the_cache(tmp_path)
 
 
 def test_inspect_says_a_model_too_large_for_this_machine(

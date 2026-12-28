@@ -28,7 +28,9 @@ AUTO_INPAINT_PIPELINES_MAPPING = OrderedDict(
 AUTO_TEXT2VIDEO_PIPELINES_MAPPING = OrderedDict(
     [("cogvideox", _d.CogVideoXPipeline), ("wan", _d.WanPipeline), ("ltx", _d.LTXPipeline)]
 )
-AUTO_IMAGE2VIDEO_PIPELINES_MAPPING = OrderedDict([("cogvideox", _d.CogVideoXImageToVideoPipeline)])
+AUTO_IMAGE2VIDEO_PIPELINES_MAPPING = OrderedDict(
+    [("cogvideox", _d.CogVideoXImageToVideoPipeline), ("wan-i2v", _d.WanImageToVideoPipeline)]
+)
 SUPPORTED_TASKS_MAPPINGS = [
     AUTO_TEXT2IMAGE_PIPELINES_MAPPING,
     AUTO_IMAGE2IMAGE_PIPELINES_MAPPING,

@@ -387,7 +387,14 @@ wfpy models inspect REPO [--revision R] [--variant V] [--task TASK] [--token-env
 `inpainting`, `text-to-video` and `image-to-video`. An image-to-image or
 inpainting agent loads a text-to-image model and makes its form with
 diffusers' `from_pipe`, so `search` lists text-to-image models for those
-three, and says whether diffusers has the form's pipeline for each.
+three, and says whether diffusers has the form's pipeline for each. A
+text-to-video model runs image to video where its family has an
+image-to-video class and its configs say that class can run its weights
+(Wan 2.2 TI2V's `WanPipeline`, run as `WanImageToVideoPipeline`): `inspect`
+reads them (`transformer/config.json`, `vae/config.json`, no weight) and
+names the class in `forms["image-to-video"].class`; a search's row, which
+reads no config, says `unknown`, and `search --task image-to-video` lists
+only the models the hub files under that task.
 
 Both ask a model host (the default host, or `--host`, of the workspace's
 tables), which asks the hub in a process of its own: the hub's library and

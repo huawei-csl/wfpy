@@ -472,10 +472,64 @@ class DiffusionPipeline:
     ) -> DiffusionPipeline:
         return AutoPipelineForText2Image.from_pretrained(pretrained_model_name_or_path, **kwargs)
 
+    @classmethod
+    def from_pipe(cls, pipeline: Any, **kwargs: Any) -> Any:
+        """As diffusers': a pipeline of ``cls`` whose modules are
+        ``pipeline``'s, the configuration values ``cls`` takes carried over,
+        an optional module ``pipeline`` has not None."""
+        stub.record("from_pipe", auto=cls.__name__, source=type(pipeline).__name__)
+        made = cls.__new__(cls)
+        made.__dict__.update(pipeline.__dict__)
+        taken = dict(getattr(cls(), "config", None) or {})
+        carried = dict(getattr(pipeline, "config", None) or {})
+        made.config = _FrozenDict({k: carried.get(k, v) for k, v in taken.items()})
+        for optional in ("image_encoder", "transformer_2"):
+            if not hasattr(made, optional):
+                setattr(made, optional, None)
+        # Its last step, as 0.43.0's: ``dtype = ... or torch.float32`` and
+        # ``new_pipeline.to(dtype=dtype)``, which casts the modules the two
+        # pipelines share in place.
+        made.to(dtype=kwargs.get("dtype") or torch.float32)
+        return made
+
+    @property
+    def components(self) -> dict[str, Any]:
+        """As diffusers': the modules its folder's model_index.json names,
+        each the pipeline's own (None for one it has not)."""
+        names = getattr(self, "_module_names", None) or ("vae", "transformer", "scheduler")
+        return {name: getattr(self, name, None) for name in names}
+
+    @classmethod
+    def _from_folder(cls, path: str, dtype: Any) -> Any:
+        """The pipeline ``_load`` makes of a model's folder."""
+        return cls(path, dtype)
+
+    def _modules(self) -> list[Any]:
+        return [m for m in (getattr(self, n, None) for n in ("vae", "transformer")) if m]
+
+    @property
+    def _module_dtypes(self) -> dict[str, str]:
+        """Each module's dtype, as the call records it."""
+        return {
+            name: repr(getattr(getattr(self, name), "dtype", None))
+            for name in ("vae", "transformer")
+            if getattr(self, name, None) is not None
+        }
+
     def to(self, *args: Any, **kwargs: Any) -> DiffusionPipeline:
         device = args[0] if args else kwargs.get("device")
+        if device is None and "dtype" in kwargs:
+            # A cast: diffusers' ``to(dtype=...)`` runs ``module.to(...)`` on
+            # every module, the modules another pipeline shares included.
+            stub.record("pipe.to", pipeline=type(self).__name__, dtype=repr(kwargs["dtype"]))
+            for module in self._modules():
+                module.dtype = kwargs["dtype"]
+            self.dtype = kwargs["dtype"]
+            return self
         stub.record("pipe.to", pipeline=type(self).__name__, device=str(device))
         self._device = str(device)
+        for module in self._modules():
+            module._device = self._device
         if self._device.startswith("cuda"):
             self._weights = torch.cuda._Memory(stub.number("WEIGHTS_MB", 0))
             self._weights.owner = self
@@ -490,10 +544,14 @@ class DiffusionPipeline:
     def enable_model_cpu_offload(self, gpu_id: int | None = None, device: Any = None) -> None:
         stub.record("pipe.offload", kind="model", device=str(device))
         self._device = str(device)
+        for module in self._modules():
+            module._device = self._device
 
     def enable_sequential_cpu_offload(self, gpu_id: int | None = None, device: Any = None) -> None:
         stub.record("pipe.offload", kind="sequential", device=str(device))
         self._device = str(device)
+        for module in self._modules():
+            module._device = self._device
 
     def enable_group_offload(
         self,
@@ -510,6 +568,8 @@ class DiffusionPipeline:
     ) -> None:
         stub.record("pipe.offload", kind="group", device=str(onload_device), type=offload_type)
         self._device = str(onload_device)
+        for module in self._modules():
+            module._device = self._device
 
     def set_progress_bar_config(self, **kwargs: Any) -> None:
         stub.record("pipe.progress_bar", pipeline=type(self).__name__, **kwargs)
@@ -1027,6 +1087,7 @@ class _Transformer3D:
             with builtins.open(path, encoding="utf-8") as fp:
                 values.update(json.load(fp))
         self.config = _TransformerConfig(values)
+        self.dtype: Any = None
 
 
 class AutoencoderKLTemporalDecoder(_VideoVae):
@@ -1088,7 +1149,15 @@ class _VideoPipeline(DiffusionPipeline):
         super().__init__(path, dtype)
         del self.unet, self.vae_scale_factor, self.image_processor
         self.vae = self._vae(self.dtype)
+        # Its VAE's configuration, from the folder's vae/config.json.
+        values: dict[str, Any] = {"force_upcast": False}
+        vae_config = os.path.join(path, "vae", "config.json")
+        if os.path.exists(vae_config):
+            with builtins.open(vae_config, encoding="utf-8") as fp:
+                values.update(json.load(fp))
+        self.vae.config = _FrozenDict(values)
         self.transformer = self._transformer(path)
+        self.transformer.dtype = self.dtype
         self.vae_scale_factor_spatial = self._spatial
         self.vae_scale_factor_temporal = self._temporal
         self.video_processor = VideoProcessor(vae_scale_factor=self._spatial)
@@ -1147,6 +1216,7 @@ class _VideoPipeline(DiffusionPipeline):
             callback=call.get("callback_on_step_end") is not None,
             tiling=getattr(self.vae, "use_tiling", False),
             binned=[width, height] if resized else None,
+            dtypes=self._module_dtypes,
         )
         fails = stub.setting("VIDEO_FAILS")
         if not (fails and frames > stub.number("VIDEO_FAILS_ABOVE", 0)):
@@ -1314,6 +1384,111 @@ class WanPipeline(_VideoPipeline):
         if num_frames % self.vae_scale_factor_temporal != 1:
             stub.record("pipe.warning", text="`num_frames - 1` has to be divisible by 4")
             num_frames = num_frames // self.vae_scale_factor_temporal * self._temporal + 1
+        return self._video(call, max(num_frames, 1), width, height)
+
+
+class WanImageToVideoPipeline(_VideoPipeline):
+    """Wan's image to video, as diffusers 0.43.0's: made by its constructor
+    of a WanPipeline's modules and its config's ``expand_timesteps`` and
+    ``boundary_ratio``, its optional image encoder None; its device and
+    dtype are its modules'. A transformer with an
+    ``image_dim`` is given the image encoder's embeddings (``encode_image``,
+    which fails without one), and its first step gives the transformer
+    ``z_dim`` channels with ``expand_timesteps``, ``2 * z_dim +
+    scale_factor_temporal`` without, which a transformer of other
+    ``in_channels`` refuses (a RuntimeError of its patch embedding)."""
+
+    _vae = AutoencoderKLWan
+    _transformer = WanTransformer3DModel
+    _checked = 16
+
+    def __init__(
+        self,
+        tokenizer: Any = None,
+        text_encoder: Any = None,
+        vae: Any = None,
+        scheduler: Any = None,
+        image_processor: Any = None,
+        image_encoder: Any = None,
+        transformer: Any = None,
+        transformer_2: Any = None,
+        boundary_ratio: float | None = None,
+        expand_timesteps: bool = False,
+    ) -> None:
+        super().__init__("", getattr(transformer, "dtype", None))
+        stub.record("pipe.made", pipeline=type(self).__name__, by="constructor")
+        if vae is not None:
+            self.vae = vae
+        if transformer is not None:
+            self.transformer = transformer
+            self._device = getattr(transformer, "_device", None)
+        self.tokenizer, self.text_encoder, self.scheduler = tokenizer, text_encoder, scheduler
+        self.transformer_2 = transformer_2
+        self.image_encoder = image_encoder
+        self.image_processor = image_processor
+        self.config = _FrozenDict(
+            {"expand_timesteps": expand_timesteps, "boundary_ratio": boundary_ratio}
+        )
+
+    @classmethod
+    def _from_folder(cls, path: str, dtype: Any) -> Any:
+        made = cls.__new__(cls)
+        _VideoPipeline.__init__(made, path, dtype)
+        made.transformer_2 = None
+        made.image_encoder = None
+        return made
+
+    @property
+    def do_classifier_free_guidance(self) -> bool:
+        return self._guidance_scale > 1.0
+
+    def __call__(
+        self,
+        image: Any,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int = 480,
+        width: int = 832,
+        num_frames: int = 81,
+        num_inference_steps: int = 50,
+        guidance_scale: float = 5.0,
+        guidance_scale_2: float | None = None,
+        num_videos_per_prompt: int | None = 1,
+        generator: Any = None,
+        latents: Any = None,
+        prompt_embeds: Any = None,
+        negative_prompt_embeds: Any = None,
+        image_embeds: Any = None,
+        last_image: Any = None,
+        output_type: str | None = "np",
+        return_dict: bool = True,
+        attention_kwargs: Any = None,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        max_sequence_length: int = 512,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
+        config = self.transformer.config
+        if config.get("image_dim") is not None and image_embeds is None:
+            if self.image_encoder is None:
+                raise AttributeError("'NoneType' object has no attribute 'parameters'")
+        vae = self.vae.config
+        z_dim = int(vae.get("z_dim", 16))
+        expand = bool(self.config.get("expand_timesteps"))
+        given = z_dim if expand else 2 * z_dim + int(vae.get("scale_factor_temporal", 4))
+        channels = int(config.get("in_channels", 16))
+        if channels != given:
+            stub.record("pipe.failed", at="first step", given=given, channels=channels)
+            raise RuntimeError(
+                f"Given groups=1, weight of size [5120, {channels}, 1, 2, 2], expected input"
+                f"[2, {given}, 21, 60, 104] to have {channels} channels, but got {given} "
+                "channels instead"
+            )
+        if num_frames % self.vae_scale_factor_temporal != 1:
+            stub.record("pipe.warning", text="`num_frames - 1` has to be divisible by 4")
+            num_frames = num_frames // self.vae_scale_factor_temporal * self._temporal + 1
+        stub.record("pipe.image_form", expand_timesteps=expand)
         return self._video(call, max(num_frames, 1), width, height)
 
 
@@ -1525,7 +1700,12 @@ def _load(cls: Any, path: str, kwargs: dict[str, Any]) -> Any:
         index = json.load(fp)
     with stub.building(path):
         time.sleep(stub.number("LOAD_S", 0))
-        made = cls(path, kwargs.get("torch_dtype"))
+        made = cls._from_folder(path, kwargs.get("torch_dtype"))
+    made._module_names = [k for k, v in index.items() if isinstance(v, list)]
+    # Its configuration: the values of model_index.json that are not modules.
+    made.config = _FrozenDict(
+        {k: v for k, v in index.items() if not isinstance(v, list) and not k.startswith("_")}
+    )
     scheduler = index.get("scheduler") or [None, None]
     if scheduler[1] in globals():
         config = os.path.join(path, "scheduler", "scheduler_config.json")
