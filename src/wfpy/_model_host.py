@@ -5663,6 +5663,7 @@ HEADER_S = 10.0
 HEADERS_MOST = 64
 #: What a search asks the hub of each model it lists.
 _LISTED = [
+    "cardData",
     "downloads",
     "likes",
     "lastModified",
@@ -5880,6 +5881,22 @@ def _hub_loaded(
     return {"loadedBytes": total, "loadedAt": dtype, "loadedFrom": "headers"}
 
 
+def _licence_named(info: Any, model: str, revision: str) -> dict[str, Any]:
+    """The licence's own name and link, where the card's metadata gives
+    them (``license_name``, ``license_link``): what a licence the hub calls
+    ``other`` is. A link to a file of the repository is made the file's
+    address on the hub."""
+    card = getattr(info, "card_data", None)
+    name = getattr(card, "license_name", None) if card is not None else None
+    link = getattr(card, "license_link", None) if card is not None else None
+    if isinstance(link, str) and link and "://" not in link and model:
+        link = f"https://huggingface.co/{model}/blob/{revision}/{link.lstrip('./')}"
+    return {
+        "licenseName": name if isinstance(name, str) and name else None,
+        "licenseLink": link if isinstance(link, str) and link else None,
+    }
+
+
 def _licence(info: Any) -> str | None:
     card = getattr(info, "card_data", None)
     said = getattr(card, "license", None) if card is not None else None
@@ -5977,6 +5994,7 @@ def _hub_search(engine: Any, request: dict[str, Any], job: Job) -> dict[str, Any
                 "likes": getattr(info, "likes", None),
                 "lastModified": _when(getattr(info, "last_modified", None)),
                 "license": _licence(info),
+                **_licence_named(info, str(getattr(info, "id", "") or ""), "main"),
                 "gated": bool(gated),
                 "pipeline": name if isinstance(name, str) else None,
                 **said,
@@ -6016,6 +6034,7 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
         "downloads": getattr(info, "downloads", None),
         "likes": getattr(info, "likes", None),
         "license": _licence(info),
+        **_licence_named(info, model, commit or "main"),
         "gated": bool(gated),
         "gatedHow": gated if isinstance(gated, str) else None,
         # ``open``; for a gated model ``granted`` where its files were read

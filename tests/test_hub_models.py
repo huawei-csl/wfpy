@@ -255,10 +255,10 @@ def test_inspect_says_a_model_that_runs_and_the_table_to_write(
     headers = [e for e in _log(tmp_path) if e["event"] == "hub.header"]
     assert sorted(e["filename"] for e in headers) == sorted(f"{c}/{n}" for c, n in chosen)
     assert all(e["revision"] == COMMIT and e["token"] is False for e in headers)
-    assert found["options"] == {
-        "taken": ["guidance", "negative_prompt", "seed", "size", "steps"],
-        "notTaken": ["strength"],
-    }
+    assert (found["options"]["taken"], found["options"]["notTaken"]) == (
+        ["guidance", "negative_prompt", "seed", "size", "steps"],
+        ["strength"],
+    )
     card = found["card"]
     assert card["by"] == "publisher" and card["is"] == _hub_models.CARD_IS
     assert card["text"] == CARD and card["cut"] is False
@@ -660,12 +660,82 @@ def test_options_are_the_engines_by_the_calls_arguments() -> None:
     image = _hub_models.options_taken(
         ["prompt", "num_inference_steps", "strength", "generator"], "image"
     )
-    assert image == {
-        "taken": ["seed", "steps", "strength"],
-        "notTaken": ["guidance", "negative_prompt", "size"],
-    }
+    assert (image["taken"], image["notTaken"]) == (
+        ["seed", "steps", "strength"],
+        ["guidance", "negative_prompt", "size"],
+    )
     video = _hub_models.options_taken(["prompt", "num_frames", "width", "height"], "video")
     assert video["taken"] == ["fps", "frames", "size"]
+
+
+def test_each_option_taken_says_its_form_from_the_schema_editors_read() -> None:
+    """The form of each option is the sidecar's ``agentTransports`` entry
+    (one schema), with how a value is written; the written value is one
+    the decorator takes."""
+    from wfpy import _generation_runtime as gen
+
+    schema = gen.agent_transports()["transports"]["local"]["options"]
+    taken = _hub_models.options_taken(
+        ["prompt", "num_inference_steps", "guidance_scale", "negative_prompt", "width",
+         "height", "generator"], "image",
+    )  # fmt: skip
+    forms = taken["forms"]
+    assert set(forms) == set(taken["taken"])
+    for option, form in forms.items():
+        assert {k: v for k, v in form.items() if k != "written"} == schema[option]
+        assert form["written"]
+    assert forms["size"]["written"].startswith('a string "WIDTHxHEIGHT"')
+    assert forms["steps"]["min"] == 1 and forms["guidance"]["type"] == "number"
+
+
+def test_every_byte_count_has_its_written_form_by_the_download_lines_function() -> None:
+    from wfpy._generation_runtime import _size
+
+    said = _hub_models._said_sizes(
+        {"bytes": 32_849_215_488, "weights": {"loadedBytes": 700, "components": [{"bytes": 3}]},
+         "memory": {"memoryBytes": None, "verdict": "fits"}}
+    )  # fmt: skip
+    assert said["bytesSaid"] == _size(32_849_215_488) == "30.59 GB"
+    assert said["weights"]["loadedBytesSaid"] == _size(700)
+    assert said["weights"]["components"][0]["bytesSaid"] == _size(3)
+    assert "memoryBytesSaid" not in said["memory"]
+
+
+def test_a_licence_the_hub_calls_other_says_its_own_name_and_link(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _image(tmp_path, "org/vega", 900)
+    _listed(
+        tmp_path, "org/vega", downloads=900, pipeline_tag="text-to-image", tags=["diffusers"],
+        cardData={"license": "other", "license_name": "vega-community",
+                  "license_link": "LICENSE.md"},
+    )  # fmt: skip
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, err = _hub(
+        monkeypatch, capsys, "search", "--task", "text-to-image", "--workspace", workspace,
+        "--json",
+    )  # fmt: skip
+    assert status == 0, err
+    (row,) = found["models"]
+    assert (row["license"], row["licenseName"]) == ("other", "vega-community")
+    assert row["licenseLink"] == "https://huggingface.co/org/vega/blob/main/LICENSE.md"
+    status, found, err = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+    )
+    assert status == 0, err
+    assert (found["license"], found["licenseName"]) == ("other", "vega-community")
+    assert found["licenseLink"] == f"https://huggingface.co/org/vega/blob/{COMMIT}/LICENSE.md"
+    assert found["fetch"]["bytesSaid"] and found["memory"]["weightsBytesSaid"]
+    status, said, err = _hub(monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace)
+    assert status == 0, err
+    assert (
+        f"licence other (vega-community) https://huggingface.co/org/vega/blob/{COMMIT}/LICENSE.md"
+        in said
+    )
+    assert '    size: a string "WIDTHxHEIGHT", "1024x1024"' in said
 
 
 def test_a_pipeline_folder_of_this_file_is_a_diffusers_one(tmp_path: Path) -> None:

@@ -368,7 +368,8 @@ with `interrupted: the search was stopped` (or `inspect`).
  "models": [
   {"model": "stabilityai/stable-diffusion-xl-base-1.0", "listedAs": "text-to-image",
    "downloads": 5008402, "likes": 7400, "lastModified": "2023-10-30T16:03:47+00:00",
-   "license": "openrail++", "gated": false, "pipeline": "StableDiffusionXLPipeline",
+   "license": "openrail++", "licenseName": null, "licenseLink": null, "gated": false,
+   "pipeline": "StableDiffusionXLPipeline",
    "verdict": "candidate", "reason": "its pipeline, ...", "class": "StableDiffusionXLPipeline"}]}
 ```
 
@@ -385,6 +386,16 @@ with `interrupted: the search was stopped` (or `inspect`).
   read: `inspect` says them.
 - `gated`: true where the hub asks an account to accept the model's
   conditions before its files are read.
+- `license` as the hub gives it; `licenseName` and `licenseLink`, the
+  licence's own name and link where the card's metadata gives them
+  (`license_name`, `license_link`; null otherwise), a link to a file of the
+  repository made its address on the hub at `main`. A licence the hub calls
+  `other` is often named there.
+- Every byte count of either command's answer (a key `bytes` or ending in
+  `Bytes`, an integer) has its written form beside it, the key with `Said`
+  added (`"bytes": 3296559173, "bytesSaid": "3.07 GB"`): the function the
+  download lines and `wfpy models needed` write a size with, so that a
+  reader quotes one figure for one size.
 
 ### `inspect --json`
 
@@ -392,7 +403,7 @@ with `interrupted: the search was stopped` (or `inspect`).
 {"host": "default", "model": "segmind/Segmind-Vega", "revisionAsked": null,
  "revision": "7714c4363e5856ff974a4f4b068e8691f26d0b40",
  "lastModified": "...", "downloads": 8799, "likes": 132, "license": "apache-2.0",
- "gated": false, "gatedHow": null, "access": "open", "listedAs": "text-to-image",
+ "licenseName": null, "licenseLink": null, "gated": false, "gatedHow": null, "access": "open", "listedAs": "text-to-image",
  "library": "diffusers",
  "pipeline": "StableDiffusionXLPipeline", "pipelineFrom": "model_index.json",
  "kind": "image", "safetensors": true, "variants": ["fp16"], "variant": "fp16",
@@ -413,8 +424,11 @@ with `interrupted: the search was stopped` (or `inspect`).
             "memoryOf": "the card's memory", "headroomBytes": 2147483648,
             "memoryMbSetting": null, "reason": "..."},
  "options": {"taken": ["guidance", "negative_prompt", "seed", "size", "steps"],
-             "notTaken": ["strength"]},
- "fetch": {"files": 18, "bytes": 3296559173, "from": "the hub's dry run of a pull"},
+             "notTaken": ["strength"],
+             "forms": {"steps": {"type": "int", "kinds": ["image", "video"], "min": 1,
+                                 "written": "an integer, 25"}, "...": "..."}},
+ "fetch": {"files": 18, "bytes": 3296559173, "bytesSaid": "3.07 GB",
+           "from": "the hub's dry run of a pull"},
  "card": {"is": "the model's card, as its publisher wrote it, not wfpy's: ...",
           "by": "publisher", "text": "---\nlicense: apache-2.0 ...", "cut": false,
           "bytes": 8811},
@@ -426,6 +440,8 @@ with `interrupted: the search was stopped` (or `inspect`).
 
 - `revision`: the commit the hub resolved `--revision` (or `main`) to: the
   one the table pins.
+- `license`, `licenseName`, `licenseLink` as `search`'s, a link to a file
+  of the repository made its address at `revision`.
 - `access`: `open` (not gated), `granted` (gated, and its files were read
   with the token `--token-env` names) or `refused` (gated, and they were
   not). For `refused`, `accessSteps` says what the person does, in order:
@@ -482,7 +498,10 @@ with `interrupted: the search was stopped` (or `inspect`).
   the verdict says no more than that.
 - `options`: for a model that runs, the options of `options=` that give an
   argument of the form's call, split into those the call takes and those it
-  does not (which the engine refuses); null otherwise.
+  does not (which the engine refuses); null otherwise. `forms`: for each
+  option taken, its entry of the schema the sidecar's `agentTransports`
+  feature gives an editor (`type`, `kinds`, bounds and notes), and
+  `written`, how a value of that type is written in `options=`.
 - `fetch`: what `wfpy models pull` of the table would fetch, by the hub's
   dry run (`files`, `bytes`; `bytes` null where a size is unknown); all
   null where the dry run could not be made (a gated model without access).

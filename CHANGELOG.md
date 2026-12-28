@@ -43,19 +43,23 @@ and Claude Code a turn as well.
   the pipeline class, the load's own checks applied to its
   `model_index.json` and its file list (weights that are not safetensors,
   code of the model's own, a class neither diffusers nor transformers
-  defines, refused as a load refuses them), its licence and whether it is
-  gated, its variants, what a pull would fetch (the hub's dry run), the
+  defines, refused as a load refuses them), its licence (with its own name
+  and link where the card's metadata gives them) and whether it is gated,
+  its variants, what a pull would fetch (the hub's dry run), the
   memory its weights take once loaded here, counted from each weight file's
   safetensors header on the hub at the dtype a load takes (or from the
   files' sizes, said rough, where the headers cannot be read), the options
-  of `options=` its call takes, its card marked as the publisher's text,
+  of `options=` its call takes with how each is written (the schema of the
+  sidecar's `agentTransports`), its card marked as the publisher's text,
   and the exact `[models.*]` lines to write. Neither fetches a weight nor
   writes to the project; both ask a model host, in a process of their own,
   with a bound on every wait (host requests `search` and `inspect`, error
   codes `hub-unreachable` and `not-on-the-hub`). A gated model is read with
   the token in the variable `--token-env` names, as a pull reads it, and
   with none without it; `inspect` says what the person does to have
-  access. The JSON of both is documented in docs/model-downloads.md.
+  access. Every byte count of both is written beside it as the download
+  lines write a size. The JSON of both is documented in
+  docs/model-downloads.md.
 - A fifth shipped skill, `wfpy-generation-models`: the conversation that
   finds such a model with `search` and `inspect`, shows a few with their
   size, memory, licence and access, writes the table and the agent with

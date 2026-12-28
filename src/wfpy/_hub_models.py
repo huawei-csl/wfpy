@@ -99,7 +99,8 @@ def search(
         workspace,
         host,
     )  # fmt: skip
-    return {"host": spec.name, **reply}
+    said: dict[str, Any] = _said_sizes({"host": spec.name, **reply})
+    return said
 
 
 def table_name(model: str, taken: set[str] | None = None) -> str:
@@ -163,7 +164,56 @@ def access_steps(model: str, host: str, token_env: str | None) -> list[str]:
     return steps
 
 
-def options_taken(parameters: list[str], kind: str) -> dict[str, list[str]]:
+#: How a value of each type of the options' schema
+#: (`_generation_runtime._option_schema`, the sidecar's ``agentTransports``)
+#: is written in ``options=``.
+_WRITTEN = {
+    "int": "an integer, 25",
+    "number": "a number, 7.5",
+    "str": 'a string, "blurry, low quality"',
+    "bool": "True or False",
+    "size": 'a string "WIDTHxHEIGHT", "1024x1024"',
+    "roles": 'a dict of input ports to roles, {"Picture": "reference", "Mask": "mask"}',
+    "table": 'a dict of names to numbers, {"style": 0.8}',
+}
+
+
+def option_forms(options: list[str]) -> dict[str, dict[str, Any]]:
+    """Each option's entry of the local transport's schema (its ``type``,
+    bounds and notes, as the sidecar's ``agentTransports`` gives it), and
+    ``written``: how a value of it is written in ``options=``."""
+    from wfpy._generation_runtime import LOCAL_TRANSPORT, _option_schema
+
+    schema = _option_schema(LOCAL_TRANSPORT)
+    forms: dict[str, dict[str, Any]] = {}
+    for option in options:
+        entry = dict(schema.get(option) or {})
+        if entry:
+            entry["written"] = _WRITTEN.get(str(entry.get("type")))
+            forms[option] = entry
+    return forms
+
+
+def _said_sizes(value: Any) -> Any:
+    """Each byte count (a key ``bytes`` or ending in ``Bytes``) with its
+    written form beside it (``<key>Said``), by the function the download
+    lines and ``wfpy models needed`` use (`_generation_runtime._size`):
+    one figure for one size, never a second computed from the bytes."""
+    from wfpy._generation_runtime import _size
+
+    if isinstance(value, list):
+        return [_said_sizes(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    said: dict[str, Any] = {}
+    for key, item in value.items():
+        said[key] = _said_sizes(item)
+        if (key == "bytes" or key.endswith("Bytes")) and isinstance(item, int):
+            said[f"{key}Said"] = _size(item)
+    return said
+
+
+def options_taken(parameters: list[str], kind: str) -> dict[str, Any]:
     """The options of ``_generation_runtime.OPTIONS`` that give an argument
     of a pipeline's call (``OWNED_ARGUMENTS``), split into those this call
     takes and those it does not: an option the call does not take is
@@ -189,7 +239,11 @@ def options_taken(parameters: list[str], kind: str) -> dict[str, list[str]]:
         else:
             ok = any(argument in parameters for argument in arguments)
         (taken if ok else not_taken).append(option)
-    return {"taken": sorted(taken), "notTaken": sorted(not_taken)}
+    return {
+        "taken": sorted(taken),
+        "notTaken": sorted(not_taken),
+        "forms": option_forms(sorted(taken)),
+    }
 
 
 def _memory(reply: dict[str, Any], spec: Any) -> dict[str, Any]:
@@ -379,7 +433,19 @@ def inspect(
             ),
             "pull": ["wfpy", "models", "pull", name],
         }
-    return result
+    said: dict[str, Any] = _said_sizes(result)
+    return said
+
+
+def _licence_said(found: dict[str, Any]) -> str:
+    """The licence as the hub gives it, with its own name and link where
+    the card's metadata has them."""
+    said = str(found.get("license") or "no licence said")
+    if found.get("licenseName"):
+        said += f" ({found['licenseName']})"
+    if found.get("licenseLink"):
+        said += f" {found['licenseLink']}"
+    return said
 
 
 def search_said(found: dict[str, Any]) -> list[str]:
@@ -391,7 +457,7 @@ def search_said(found: dict[str, Any]) -> list[str]:
     ]
     for row in rows:
         gated = ", gated" if row.get("gated") else ""
-        licence = row.get("license") or "no licence said"
+        licence = _licence_said(row)
         lines.append(
             f"  {row['model']}  {row['verdict']}  {row.get('pipeline') or '-'}  "
             f"{row.get('downloads') or 0:,} downloads, {licence}{gated}"
@@ -410,7 +476,7 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
              + (f" ({found['reason']})" if found.get("reason") else "")]  # fmt: skip
     lines.append(
         f"  pipeline {found.get('pipeline') or '-'}, {found.get('kind') or '-'}, form "
-        f"{found.get('form') or '-'}; licence {found.get('license') or 'not said'}"
+        f"{found.get('form') or '-'}; licence {_licence_said(found)}"
         + ("; gated" if found.get("gated") else "")
     )
     for number, step in enumerate(found.get("accessSteps") or [], 1):
@@ -433,6 +499,9 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
     options = found.get("options")
     if options:
         lines.append(f"  options its call takes: {', '.join(options['taken']) or 'none'}")
+        for option, form in (options.get("forms") or {}).items():
+            if form.get("written"):
+                lines.append(f"    {option}: {form['written']}")
     if found.get("existing"):
         lines.append(f"  already a table of this workspace: {', '.join(found['existing'])}")
     table = found.get("table")

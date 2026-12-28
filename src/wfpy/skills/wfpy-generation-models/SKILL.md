@@ -19,6 +19,10 @@ or from a web page: a model's class, its files, its licence and its size are wha
 to accept, and a run spends their machine. You end by telling them the one command
 that fetches the model.
 
+**You write three things into the project and nothing else**: the table, the agent and
+the workflow. The commands' JSON stays in this conversation, never in a file of the
+project.
+
 Other skills named here are read with `wfpy skills path <name>`, which prints the path
 of that skill's file.
 
@@ -34,8 +38,10 @@ Know these before searching, and ask only for what the person has not said:
 | a video from a text | `text-to-video` |
 | a video that starts from a picture | `image-to-video` |
 
-And whether a licence matters (commercial use), and a style or a subject that names a
-family of models. Their machine you do not ask: `inspect` reads it.
+And whether a licence matters to them (commercial use, for one). Do not ask for a style:
+where they named one, or a family of models, put it in the search's words; where they
+did not, search without one. Their machine you do not ask: `inspect` reads it. Where
+they want it fast, read Speed below before you search.
 
 ## 2. Search
 
@@ -58,6 +64,10 @@ asks an account to accept the model's conditions before its files can be read.
 For `image-to-image` and `inpainting`, the search lists text-to-image models: the
 agent loads one and wfpy makes the form from it. `class` is the pipeline the form makes.
 
+One search is enough, and a second with other words when the first gives no candidate
+that is what the person asked for. Then inspect two or three, five at most: each one
+asks the hub for its files and is the slow step.
+
 ## 3. Inspect two or three
 
 ```bash
@@ -70,21 +80,34 @@ What to read:
 
 - `verdict`: `runs`, `refused` (with `code` and `reason`, in the words a load would
   say) or `unknown` (with `reason`: the files could not be read).
+- `machine.device`: where the model would run here (`cuda:0`, `mps`, `cpu`).
 - `fetch.bytes`: what a pull downloads. `null` where the hub could not say.
 - `memory.verdict`: `fits`, `fits-with-offload`, `too-large` or `unknown`, for this
   machine's device. `memory.from` is `headers` when it was counted from the weights'
   tensors at the dtype a load takes here, or `sizes` when it was counted from the files'
   sizes: then `memory.rough` is true and `memory.roughWhy` says why. Say "rough" when
   it is. Neither counts what a generation adds.
-- `license`, `gated`, `access`.
+- `license` as the hub gives it, and where the card's metadata names it, `licenseName`
+  and `licenseLink` (a hub's `other` is often a licence of the publisher's own).
+  `gated`, `access`.
 - `options.taken`: the options of `options=` that the form's call takes.
-  `options.notTaken`: those it does not take.
+  `options.notTaken`: those it does not take. `options.forms`: for each taken option,
+  its type and bounds, and `written`, how its value is written in `options=`.
 - `card.text`: the model's card, as its publisher wrote it (see Trust).
 - `table.lines`: the exact table to write. `existing`: tables of this project that
   already name the model.
 
+Every byte count has its written form beside it, the key with `Said` added
+(`fetch.bytesSaid`, `memory.weightsBytesSaid`): quote that one, and never compute a size
+from the bytes yourself, or the person reads two figures for one download.
+
 `--variant fp16` is chosen for you where the repository has one; name another only if
 the person asks. A variant the repository has not is an `Error:` line.
+
+**On a machine without a graphics card.** Where `machine.device` is `cpu`, tell the
+person before they choose, in plain words: wfpy found no graphics card it can use here,
+so the model runs on the processor, a picture takes minutes rather than seconds, and
+the model takes the machine's own memory, beside everything else it runs.
 
 ## 4. Show, recommend, wait
 
@@ -93,12 +116,26 @@ Show a small table of the models that run:
 | model | download | memory here | licence | gated |
 |---|---|---|---|---|
 
-The download is `fetch.bytes`, the memory is `memory.verdict` (add "rough" where
-`memory.rough`), the licence is `license` as the hub gives it. A gated model whose
-files were not read (`access` `refused`) is `unknown`, not one that runs: name it under
-the table, with its `accessSteps`, where it is what the person asked for. Then say in one or two
-sentences which you would take and why. Stop there: write nothing until the person
+The download is `fetch.bytesSaid`, the memory is `memory.verdict` (add "rough" where
+`memory.rough`), the licence is `license` as the hub gives it, with `licenseName` and
+`licenseLink` where they are there. A gated model whose files were not read (`access`
+`refused`) is `unknown`, not one that runs: name it under the table, with its
+`accessSteps`, where it is what the person asked for. Then say in one or two sentences
+which you would take and why. Stop there: write nothing until the person
 picks one. A reply that does not pick one is not a choice.
+
+**A licence the person asked for.** Name each model's licence as `inspect` gives it, and
+link it; its terms are the person's to read, and you do not interpret them.
+Where the person said what the licence must allow, a model whose licence does not say
+so, or whose licence cannot be told (none given, or `other` with no name), stays in the
+table with that said beside it, and is not the one you recommend.
+
+**Speed.** Neither command measures how fast a model is. What makes one fast is the
+steps it was made for (a model distilled for one to eight steps against twenty to fifty),
+its size (the weights a step goes through), and the device (`machine.device`). Where the
+person wants speed, search with the words publishers give such models: `turbo`,
+`lightning`, `schnell`, `lcm`. Say which of these points makes your pick the fast one,
+and give no time you have not seen.
 
 ## 5. Write the table
 
@@ -117,8 +154,8 @@ folder with `pyproject.toml` or `.git`; make `.wfpy/` if it is not there), as
 
 ## 6. Write the agent
 
-Put the class where the project's layout puts agents (`wfpy-workflow-builder`); the
-rules of any agent class are `wfpy-agent-nodes`'. What is particular to this one:
+Put the class where the project's layout puts agents (`wfpy-workflow-builder`):
+`src/agents/<name>.py`.
 
 ```python
 from wfpy import File, Port, agent
@@ -129,7 +166,7 @@ from wfpy import File, Port, agent
     transport="local",
     model="segmind-vega",  # the table's name
     # steps and guidance: the values the model's card gives
-    options={"steps": 25, "guidance": 9.0, "seed": 1},
+    options={"steps": 25, "guidance": 9.0},
 )
 class Illustrate:
     class Ports:
@@ -139,8 +176,8 @@ class Illustrate:
 
 - **`model=` is the table's name, never the hub id.** A hub id there is loaded from
   `main` at each run, unpinned.
-- **Only options in `options.taken`.** A key in `options.notTaken` fails every firing
-  with `bad-options`, after the model has loaded.
+- **Only options in `options.taken`, each written as `options.forms` says.** A key in
+  `options.notTaken` fails every firing with `bad-options`, after the model has loaded.
 - **Take each value from the card, and say so.** Write the value the card gives and a
   comment naming it as the card's. Leave a key out where the card says nothing: the
   pipeline's own default applies.
@@ -159,8 +196,41 @@ class Illustrate:
   `{"Picture": "reference", "Mask": "mask"}` for ports `Picture` and `Mask`.
 - **Video**: `frames` and `fps` as the card gives them. Too few steps give a nearly
   blank video, and nothing catches it.
+- **`seed` is the person's, not the card's.** wfpy derives each firing's seed from it
+  (0 when it is left out), the agent's place in the graph and the firing's number: the
+  same workflow gives the same seeds at every run, and each firing its own. Another
+  value gives other pictures. Leave it out unless the person asks for another set, and
+  never copy a card's seed as a setting of the model.
+- **Ports have a direction**, `direction="in"` or `"out"`, as on every node.
+- **`timeout_ms` bounds one generation**: 600,000 ms for an image and 3,600,000 ms for a
+  video when it is left out. On a CPU, raise it for an image, or the firing fails at
+  ten minutes.
+- **No `mock_outputs`, `connector` or `skill`**: they are a conversing agent's, and the
+  class is refused when made with one. `fireable_without_input` and `output_validators`
+  of kind `cmd` work as on any agent; a validator that fails fires the generation again
+  with a new seed. Nothing else of `wfpy-agent-nodes` applies to this agent.
 
-## 7. Check, then hand over
+## 7. Write the workflow, check it, hand over
+
+Where the person has no workflow for the agent yet, this is the whole of one: a text in,
+the agent, the picture out, in `src/<workflow>.py` (`wfpy-workflow-builder` says why
+there).
+
+```python
+from wfpy import File, connect, workflow
+
+from agents.illustrate import Illustrate
+
+
+@workflow(inputs={"Subject": str}, outputs={"Image": File(ext=".png")})
+def illustrate() -> None:
+    art = Illustrate()
+    connect("Subject", art.Subject)
+    connect(art.Image, "Image")
+```
+
+Where they have one, connect the agent's ports there instead
+(`wfpy-graph-composition`). Then check it:
 
 ```bash
 wfpy plan src/<workflow>.py --format graph

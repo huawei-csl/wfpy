@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ from typing import Any
 
 import pytest
 
+import wfpy
 from wfpy import (
     File,
     Port,
@@ -2590,6 +2592,102 @@ class TestGenerationModels:
                 Picture = Port[File](direction="in", ext=".png")
                 Mask = Port[File](direction="in", ext=".png")
                 Image = Port[File](direction="out", ext=".png")
+
+    def test_inspect_says_the_device_the_licence_the_option_forms_and_each_size_written(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """`machine.device`; `licenseName` and `licenseLink` where the card's
+        metadata names the licence; `options.forms`, each taken option's type,
+        bounds and `written`; every byte count with its written form, the key
+        with `Said` added."""
+        from test_hub_models import _hub, _image, _listed, _workspace
+        from wfpy._generation_runtime import _size
+
+        _image(tmp_path, "org/vega", 9)
+        _listed(
+            tmp_path, "org/vega", downloads=9, pipeline_tag="text-to-image",
+            cardData={"license": "other", "license_name": "vega-community",
+                      "license_link": "https://example.org/vega-licence"},
+        )  # fmt: skip
+        workspace = _workspace(tmp_path, stub_python)
+        status, found, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/vega", "--workspace", workspace, "--json"
+        )
+        assert status == 0 and found["machine"]["device"] == "cuda:0"
+        assert (found["license"], found["licenseName"]) == ("other", "vega-community")
+        assert found["licenseLink"] == "https://example.org/vega-licence"
+        forms = found["options"]["forms"]
+        assert set(forms) == set(found["options"]["taken"])
+        assert forms["steps"]["type"] == "int" and forms["steps"]["min"] == 1
+        assert all(form["written"] for form in forms.values())
+        assert found["fetch"]["bytesSaid"] == _size(found["fetch"]["bytes"])
+        assert found["memory"]["weightsBytesSaid"] == _size(found["memory"]["weightsBytes"])
+
+    def test_the_seed_is_derived_from_the_option_the_place_and_the_firing(self):
+        """wfpy derives each firing's seed from `seed` (0 when it is left out),
+        the agent's place in the graph and the firing's number: the same
+        seeds at every run, each firing its own; another value gives others;
+        a validator that fails fires again with a new seed."""
+        from wfpy._generation_runtime import firing_seed
+
+        first = firing_seed(0, "illustrate", 0, 0, "Image")
+        assert first == firing_seed(0, "illustrate", 0, 0, "Image")
+        assert first != firing_seed(0, "illustrate", 1, 0, "Image")
+        assert first != firing_seed(1, "illustrate", 0, 0, "Image")
+        assert first != firing_seed(0, "illustrate", 0, 1, "Image")
+        assert first != firing_seed(0, "other/illustrate", 0, 0, "Image")
+        source = Path(wfpy.__file__).with_name("_generation_runtime.py").read_text()
+        assert 'base = int(options.get("seed", 0))' in source
+
+    def test_a_generation_agents_timeout_and_its_refused_fields(self):
+        """`timeout_ms` bounds one generation, 600,000 ms for an image and
+        3,600,000 ms for a video when it is left out; `mock_outputs`,
+        `connector` and `skill` refuse the class; `fireable_without_input`
+        works as on any agent."""
+
+        def made(ext: str = ".png", **kwargs: Any) -> Any:
+            @agent(prompt="a lighthouse", transport="local", model="m", **kwargs)
+            class Paint:
+                class Ports:
+                    Image = Port[File](direction="out", ext=ext)
+
+            return Paint
+
+        assert made()._wfpy_meta.agent_spec.timeout_ms == 600_000
+        assert made(".mp4")._wfpy_meta.agent_spec.timeout_ms == 3_600_000
+        assert made(timeout_ms=1_800_000)._wfpy_meta.agent_spec.timeout_ms == 1_800_000
+        assert made(fireable_without_input=2)._wfpy_meta.agent_spec.fireable_without_input == 2
+        for refused in ({"mock_outputs": {"Image": "x"}}, {"connector": "claude"},
+                        {"skill": "s"}):  # fmt: skip
+            with pytest.raises(TypeError):
+                made(**refused)
+
+    def test_the_skills_agent_and_workflow_plan_and_name_their_model(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """The agent and the workflow of the skill, as written there, in the
+        layout it gives: the workflow plans and `models needed` names the
+        table."""
+        from test_generation_diffusers import _cli
+        from test_hub_models import _image, _workspace
+
+        text = (Path(wfpy.__file__).parent / "skills" / "wfpy-generation-models" / "SKILL.md")
+        blocks = re.findall(r"```python\n(.*?)```", text.read_text(), re.S)
+        agent_code = next(b for b in blocks if "class Illustrate" in b)
+        flow_code = next(b for b in blocks if "@workflow" in b)
+        _image(tmp_path, "org/vega", 9)
+        workspace = Path(_workspace(tmp_path, stub_python))
+        tables = workspace / ".wfpy" / "connectors.toml"
+        tables.write_text(tables.read_text() + '[models.segmind-vega]\nmodel = "org/vega"\n')
+        (workspace / "src" / "agents").mkdir(parents=True)
+        (workspace / "src" / "agents" / "illustrate.py").write_text(agent_code)
+        (workspace / "src" / "illustrate.py").write_text(flow_code)
+        flow = str(workspace / "src" / "illustrate.py")
+        assert _cli(monkeypatch, "plan", flow) == 0
+        capsys.readouterr()
+        assert _cli(monkeypatch, "models", "needed", flow, "--json") == 1
+        (row,) = json.loads(capsys.readouterr().out)["needed"]
+        assert (row["name"], row["model"]) == ("segmind-vega", "org/vega")
 
     def test_skills_path_of_a_name_is_its_file(self, monkeypatch, capsys):
         """`wfpy skills path <name>` prints the path of that skill's file."""

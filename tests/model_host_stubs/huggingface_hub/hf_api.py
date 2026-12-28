@@ -89,6 +89,8 @@ class SafetensorsFileMetadata:
 class ModelCardData:
     def __init__(self, **kwargs: Any) -> None:
         self.license = kwargs.get("license")
+        self.license_name = kwargs.get("license_name")
+        self.license_link = kwargs.get("license_link")
         self._data = kwargs
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -216,6 +218,9 @@ class HfApi:
             found.sort(key=lambda facts: facts.get(key) or 0, reverse=True)
         for facts in found[: limit or None]:
             facts.pop("siblings", None)
+            if expand is not None:
+                # The hub answers the fields asked for, and the id.
+                facts = {k: v for k, v in facts.items() if k == "id" or k in expand}
             yield ModelInfo(**facts)
 
     def model_info(

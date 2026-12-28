@@ -30,8 +30,10 @@ class RepairAgent:
 
 **An agent that makes pictures or video is another kind**: `transport="local"` runs a
 diffusers model on this machine, and takes `options=` instead of a conversation. Which
-model, its `[models.*]` table and its options are `wfpy-generation-models`. The rest of
-this skill is about agents that converse.
+model, its `[models.*]` table, its options and the agent's rules are
+`wfpy-generation-models`, whole. The rest of this skill is about agents that converse:
+`mock_outputs`, `connector` and `skill` are refused on a generation agent when its class
+is made, and of this skill only "An agent with no input port fires once" applies to it.
 
 **State the transport, and make `acp` your project's default.** With `transport=` left
 out, wfpy calls a model API directly (`http`), which is not what a graph built to drive a
