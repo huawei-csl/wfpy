@@ -2673,7 +2673,9 @@ def test_a_stopped_pull_is_listed_unfinished_and_the_next_pull_goes_on(
     # The next pull fetches the rest: what was whole is in the cache already.
     assert _cli(monkeypatch, "models", "pull", "vega", "--json-lines") == 0
     lines = _json_lines(capsys.readouterr().out)
-    plan = next(line for line in lines if line["event"] == "progress")
+    # A line before the plan (model_index.json fetched first) has no count.
+    planned = (line for line in lines if line["event"] == "progress" and "filesCached" in line)
+    plan = next(planned)
     assert (plan["filesCached"], plan["bytesCached"]) == (
         len(have),
         unfinished["bytesHave"],
