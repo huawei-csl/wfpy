@@ -1789,8 +1789,7 @@ def test_a_picture_with_no_text_is_for_the_engine_to_take() -> None:
 
     assert _unfit(Restyle, _engines.fake()) == []
     assert _unfit(Restyle) == [
-        "Agent 'i' gives its model no text, and the engine 'diffusers' needs one to make "
-        "pictures.",
+        "Agent 'i' gives its model no text, and 'm' needs one to make pictures.",
         "  Write a prompt for 'i', or give it a text input.",
     ]
 
@@ -2441,7 +2440,19 @@ def test_a_binary_file_on_a_text_input_fails_the_firing(
 
 
 def test_a_gif_on_a_gif_port_is_told_what_makes_an_image_input(tmp_path: Path) -> None:
-    @agent(prompt="the same scene, animated", transport="local", model="fake")
+    """Where its engine takes no video, as the driver. The fake engine takes
+    one, and a .gif is a video to it."""
+    source = _project(
+        tmp_path,
+        '[engines.still]\npath = "engines/still"\n[models.still]\nengine = "still"\nmodel = "x"\n',
+    )
+    still = Path(source).with_name("engines") / "still"
+    shutil.copytree(Path(str(fake_engine.code.__file__)).parent, still)
+    data = (still / "engine.toml").read_text()
+    assert data.count(', "video", "sound"]') == 3
+    (still / "engine.toml").write_text(data.replace(', "video", "sound"]', "]"))
+
+    @agent(prompt="the same scene, animated", transport="local", model="still")
     class FromGif:
         class Ports:
             Clip = Port[File](direction="in", ext=".gif")
@@ -2455,7 +2466,7 @@ def test_a_gif_on_a_gif_port_is_told_what_makes_an_image_input(tmp_path: Path) -
             {"Clip": str(clip)},
             out_dir=str(tmp_path / "out"),
             run_id="r",
-            source_path=_project(tmp_path),
+            source_path=source,
         )
     assert (
         "its file is binary (image/gif): its port's extension, .gif, is not one of an image "
