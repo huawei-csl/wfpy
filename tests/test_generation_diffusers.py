@@ -113,13 +113,14 @@ def _venv(
     peft: bool = True,
     video: bool = True,
     sentencepiece: bool = True,
+    ftfy: bool = True,
 ) -> str:
     """A virtual environment of the interpreter that runs the tests, with
     no package; with ``stubs``, a ``.pth`` file puts the stand-ins on its
     path (a host runs with ``-I``, which reads no PYTHONPATH), peft's too
     unless ``peft`` is false, imageio's and imageio-ffmpeg's (the ``video``
     extra) unless ``video`` is, sentencepiece's and protobuf's unless
-    ``sentencepiece`` is."""
+    ``sentencepiece`` is, ftfy's unless ``ftfy`` is."""
     subprocess.run(
         [sys.executable, "-m", "venv", "--without-pip", str(folder)],
         check=True,
@@ -138,6 +139,7 @@ def _venv(
         paths = [str(STUBS)] + ([str(STUBS / "_peft")] if peft else [])
         paths += [str(STUBS / "_video")] if video else []
         paths += [str(STUBS / "_sentencepiece")] if sentencepiece else []
+        paths += [str(STUBS / "_ftfy")] if ftfy else []
         Path(site, "wfpy_model_host_stubs.pth").write_text("".join(f"{p}\n" for p in paths))
     return str(python)
 
@@ -217,6 +219,12 @@ def no_sentencepiece_python(tmp_path_factory: pytest.TempPathFactory) -> str:
     """The stand-ins without sentencepiece and protobuf."""
     folder = tmp_path_factory.mktemp("no-sentencepiece-venv") / "venv"
     return _venv(folder, stubs=True, sentencepiece=False)
+
+
+@pytest.fixture(scope="module")
+def no_ftfy_python(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """The stand-ins without ftfy."""
+    return _venv(tmp_path_factory.mktemp("no-ftfy-venv") / "venv", stubs=True, ftfy=False)
 
 
 @pytest.fixture(scope="module")
@@ -6598,6 +6606,7 @@ def _video_pipeline(
         "CogVideoXImageToVideoPipeline": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
         "StubVideoPipelineWithoutTiling": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
         "WanPipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
+        "WanImageToVideoPipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
         "LTXPipeline": ("AutoencoderKLLTXVideo", "LTXVideoTransformer3DModel"),
         "SanaVideoPipeline": ("AutoencoderKLWan", "SanaVideoTransformer3DModel"),
         "HunyuanVideo15Pipeline": ("AutoencoderKLCogVideoX", "HunyuanVideo15Transformer3DModel"),
@@ -7253,6 +7262,140 @@ def test_a_reference_to_a_model_not_in_the_cache_is_refused_before_the_download(
     assert said.startswith("this run needs models that are not on this machine"), said
     assert "a reference" not in said
     assert not (tmp_path / "out").exists()
+
+
+#: The words of a load whose class calls ftfy unguarded on a host without it.
+NO_FTFY = "WanImageToVideoPipeline calls ftfy at every prompt, outside diffusers' check"
+
+
+def test_a_package_a_class_calls_unguarded_is_said_before_any_weight(
+    tmp_path: Path,
+    stub_python: str,
+    no_ftfy_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+) -> None:
+    """Wan's image-to-video class calls ftfy at every prompt without
+    diffusers' check (`CLASS_PACKAGES`): on a host without it, a load that
+    makes that class (an agent that gives Wan 2.2 TI2V a reference, a
+    model of that class) is refused (``engine-missing``) before any weight
+    is read, with the line that installs it, and so are the check before a
+    run, ``models needed`` and ``list --check``, the class's own package
+    under ``packages`` and its form's under ``image-to-video``; a text
+    agent of the same model, and a host with ftfy, load. The stand-in fails
+    at its first prompt as the library does."""
+    from wfpy._models_needed import ModelsMissing
+
+    ti2v = _video_pipeline(tmp_path / "models" / "w", cls="WanPipeline", **WAN_TI2V)
+    i2v = _video_pipeline(tmp_path / "models" / "i", cls="WanImageToVideoPipeline", **WAN_TI2V)
+    with _stub_host(tmp_path, no_ftfy_python) as host:
+        for folder, fields in ((ti2v, REFERENCE), (i2v, {})):
+            with pytest.raises(ModelHostError) as error:
+                host.request(_video_load(folder, **fields), timeout=60)
+            assert error.value.code == "engine-missing"
+            said = str(error.value)
+            assert NO_FTFY in said and "would load and fail at its first prompt" in said, said
+            assert f"Install wfpy[local] in it (or {no_ftfy_python} -m pip install ftfy" in said
+        host.request(_video_load(ti2v), timeout=60)
+    assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [str(ti2v)]
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(ti2v, **REFERENCE), timeout=60)
+    # The stand-in is the library's: without ftfy its first prompt fails.
+    script = (
+        "import diffusers\n"
+        "p = diffusers.WanImageToVideoPipeline.__call__\n"
+        "try:\n    p(None, image=None, prompt='x')\n"
+        "except NameError as e:\n    print('NameError', e)\n"
+        "except Exception as e:\n    print(type(e).__name__)\n"
+    )
+    ran = subprocess.run(
+        [no_ftfy_python, "-I", "-c", script], capture_output=True, text=True, timeout=120,
+        env={**os.environ, "WFPY_STUB_LOG": str(tmp_path / "stub.jsonl")},
+    )  # fmt: skip
+    assert "NameError name 'ftfy' is not defined" in ran.stdout, ran.stdout + ran.stderr
+    # The check before a run, `models needed` and `list --check`.
+    tables = (
+        f'[models.w]\nmodel = {json.dumps(str(ti2v))}\n'
+        f'[models.i]\nmodel = {json.dumps(str(i2v))}\n'
+    )
+    source = _project(tmp_path, no_ftfy_python, tables)
+    picture = _picture(tmp_path, "cabin", 64, 48)
+    with pytest.raises(ModelsMissing) as missing:
+        _run(_moved_by("w"), tmp_path, source, {"Reference": picture})
+    lines = str(missing.value).splitlines()
+    assert lines[1].startswith("  agent a gives model 'w' a reference: ") and NO_FTFY in lines[1]
+    assert not (tmp_path / "out").exists()
+    assert _run(_video_flow(_director("w", options={"steps": 1, "frames": 9, "size": "64x48"})),
+                tmp_path, source)["Video"]  # fmt: skip
+    Path(source).write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        '@agent(prompt="the cabin", transport="local", model="w")\n'
+        "class Animate:\n    class Ports:\n"
+        '        Reference = Port[File](direction="in", ext=".png")\n'
+        '        Video = Port[File](direction="out", ext=".gif")\n\n\n'
+        '@workflow(inputs={"Reference": File}, outputs={"Video": File})\n'
+        "def moved():\n    a = Animate()\n"
+        '    connect("Reference", a.Reference)\n    connect(a.Video, "Video")\n'
+    )
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "needed", source, "--json") == 1
+    needed = json.loads(capsys.readouterr().out)
+    (row,) = needed["needed"]
+    assert needed["refused"] == ["w"] and NO_FTFY in row["refusedAtLoad"]["image-to-video"]
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
+    rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
+    assert NO_FTFY in rows["w"]["refusedAtLoad"]["image-to-video"]
+    assert NO_FTFY in rows["i"]["refusedAtLoad"]["packages"]
+    assert _cli(monkeypatch, "models", "list", "--check") == 0
+    out = capsys.readouterr().out
+    assert "every agent of it is refused at its load: i: " in out, out
+    # A host with ftfy says nothing of it.
+    _project(tmp_path, stub_python, tables)
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
+    rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
+    assert "refusedAtLoad" not in rows["w"] and "refusedAtLoad" not in rows["i"]
+
+
+def test_models_needed_says_the_runs_answer_with_sizes_and_unread_without(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """A model not in the cache that the run may download, given a
+    reference its load refuses: the run is refused before the download;
+    ``models needed --sizes`` reads the hub as the run does and says the
+    same (``startsRun`` false, exit 1), and without ``--sizes``, which asks
+    the hub nothing, it says ``refusedUnread``, not a start it cannot know."""
+    from wfpy._models_needed import ModelsMissing
+
+    _published_video(tmp_path, "org/wan-t2v", cls="WanPipeline", **WAN_T2V)
+    source = _project(tmp_path, stub_python, '[models.wan]\nmodel = "org/wan-t2v"\n',
+                      download=True)  # fmt: skip
+    picture = _picture(tmp_path, "cabin", 64, 48)
+    with pytest.raises(ModelsMissing) as error:
+        _run(_moved_by("wan"), tmp_path, source, {"Reference": picture})
+    assert str(error.value).splitlines()[1].endswith(CANNOT_TAKE["t2v"])
+    Path(source).write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        '@agent(prompt="the cabin", transport="local", model="wan")\n'
+        "class Animate:\n    class Ports:\n"
+        '        Reference = Port[File](direction="in", ext=".png")\n'
+        '        Video = Port[File](direction="out", ext=".gif")\n\n\n'
+        '@workflow(inputs={"Reference": File}, outputs={"Video": File})\n'
+        "def moved():\n    a = Animate()\n"
+        '    connect("Reference", a.Reference)\n    connect(a.Video, "Video")\n'
+    )
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "needed", source, "--json", "--sizes") == 1
+    sized = json.loads(capsys.readouterr().out)
+    (row,) = sized["needed"]
+    assert sized["startsRun"] is False and sized["refused"] == ["wan"]
+    assert row["refusedAtLoad"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
+    assert _cli(monkeypatch, "models", "needed", source, "--json") == 0
+    plain = json.loads(capsys.readouterr().out)
+    (row,) = plain["needed"]
+    assert "refusedAtLoad" not in row and "--sizes" in row["refusedUnread"]
+    assert not _snapshot(tmp_path, "org/wan-t2v").exists()
+    assert not _events(tmp_path, "from_pretrained")
 
 
 def test_a_part_at_a_dtype_its_class_does_not_take_refuses_the_run_before_any_weight(

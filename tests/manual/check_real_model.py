@@ -171,10 +171,10 @@ def _stub_modules() -> Iterator[tuple[str, Path]]:
         if path.name == "_wfpy_stub.py":
             continue
         parts = list(path.relative_to(STUBS).with_suffix("").parts)
-        if parts[0] in ("_peft", "_video", "_sentencepiece"):
+        if parts[0] in ("_peft", "_video", "_sentencepiece", "_ftfy"):
             # Folders of packages a test can leave off a host's path: peft,
             # the video extra's imageio and imageio-ffmpeg, sentencepiece
-            # and protobuf.
+            # and protobuf, ftfy.
             parts.pop(0)
         if parts[-1] == "__init__":
             parts.pop()
@@ -693,6 +693,8 @@ def drift() -> int:
             differences.append(f"{module_name} no longer says {text!r}")
     checked += 1
     differences += _wan_defaults_hold(host)
+    checked += 1
+    differences += _unguarded_packages_hold(host)
     checked += 2
     differences += _download_progress_holds()
     differences += _hub_cache_rule_holds()
@@ -786,6 +788,106 @@ def _shift_defaults_hold(host: Any) -> list[str]:
         for flag in before:
             if flag not in params or params[flag].default is not False:
                 said.append(f"{cls} no longer takes {flag} defaulting to False")
+    return said
+
+
+#: Classes whose module uses a guarded import outside its guard where no
+#: call wfpy makes reaches it, with why: not entries of `CLASS_PACKAGES`.
+_UNGUARDED_OFF_WFPYS_CALL = {
+    # ``draw_kps`` (cv2) runs only for a ``kps_cond`` the call is given,
+    # which wfpy never gives.
+    "ConsisIDPipeline": ("cv2",),
+}
+
+
+def _is_guard(test: ast.AST) -> bool:
+    """Whether ``test`` calls one of diffusers' ``is_<name>_available()``."""
+    return any(
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id.startswith("is_")
+        and n.func.id.endswith("_available")
+        for n in ast.walk(test)
+    )
+
+
+def _unguarded_packages(path: Path) -> dict[str, set[str]]:
+    """The packages each pipeline class of a module of diffusers needs
+    beyond the engine's: the module imports a name only under ``if
+    is_<name>_available():``, and a module-level function or a helper class
+    (not a pipeline class's own method: Sana's and PixArt's ``_clean_caption``
+    is guarded by its caller) uses it outside such a guard. Each pipeline
+    class of the module (a class whose name ends ``Pipeline``) gets them:
+    its prompt goes through the module's helpers. ``torch_xla`` and the
+    engine's own packages are left out."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    guarded: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.If) and _is_guard(node.test):
+            for sub in node.body:
+                if isinstance(sub, ast.Import):
+                    for alias in sub.names:
+                        local = (alias.asname or alias.name).split(".")[0]
+                        guarded[local] = alias.name.split(".")[0]
+                elif isinstance(sub, ast.ImportFrom) and sub.level == 0 and sub.module:
+                    for alias in sub.names:
+                        guarded[alias.asname or alias.name] = sub.module.split(".")[0]
+    found: set[str] = set()
+
+    def visit(node: ast.AST, inside: bool, guards: bool) -> None:
+        if isinstance(node, ast.If) and _is_guard(node.test):
+            for child in node.body:
+                visit(child, inside, True)
+            for child in node.orelse:
+                visit(child, inside, guards)
+            return
+        if (
+            inside
+            and not guards
+            and isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in guarded
+        ):
+            found.add(guarded[node.id])
+        for child in ast.iter_child_nodes(node):
+            visit(child, inside, guards)
+
+    pipelines = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit(node, True, False)
+        elif isinstance(node, ast.ClassDef):
+            if node.name.endswith("Pipeline"):
+                pipelines.append(node.name)
+            else:
+                visit(node, True, False)
+    found -= {"torch_xla", "torch", "diffusers", "transformers", "accelerate"}
+    return {name: set(found) for name in pipelines} if found else {}
+
+
+def _unguarded_packages_hold(host: Any) -> list[str]:
+    """`_model_host.CLASS_PACKAGES` against the library: each class of
+    diffusers' pipelines whose module's helpers use a guarded import
+    unguarded (`_unguarded_packages`) is an entry with those packages,
+    unless `_UNGUARDED_OFF_WFPYS_CALL` says why not, and each entry is such
+    a class."""
+    import diffusers
+
+    root = Path(diffusers.__file__).parent / "pipelines"
+    library: dict[str, set[str]] = {}
+    for path in sorted(root.rglob("pipeline_*.py")):
+        library.update(_unguarded_packages(path))
+    for name, packages in _UNGUARDED_OFF_WFPYS_CALL.items():
+        if library.get(name) == set(packages):
+            library.pop(name)
+    table = {name: {module for module, _ in needs} for name, needs in host.CLASS_PACKAGES.items()}
+    said = []
+    for name in sorted(set(library) | set(table)):
+        if library.get(name) != table.get(name):
+            said.append(
+                f"{name} uses {sorted(library.get(name, ()))} outside diffusers' guard, and "
+                f"CLASS_PACKAGES says {sorted(table.get(name, ()))}"
+            )
     return said
 
 

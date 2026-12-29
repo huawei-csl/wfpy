@@ -1995,7 +1995,8 @@ def _at_bound(tmp_path: Path, key: str, value: Any) -> dict[str, Any]:
         (key, bound)
         for key, said in _LOCAL["options"].items()
         for bound in ("min", "max")
-        if bound in said
+        # A bound said exclusive (`minExclusive`) is refused itself.
+        if bound in said and not (bound == "min" and said.get("minExclusive"))
     ],
 )
 def test_an_option_at_a_bound_the_feature_says_is_taken_by_a_run(

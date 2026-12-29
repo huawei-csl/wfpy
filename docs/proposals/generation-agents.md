@@ -3083,8 +3083,13 @@ on the GPU:
 
 A host on another interpreter does not need wfpy installed. Its environment
 needs PyTorch, then `diffusers transformers accelerate safetensors Pillow
-sentencepiece protobuf` (and `imageio imageio-ffmpeg` for MP4). The README lists these under the
-transport.
+sentencepiece protobuf ftfy` (and `imageio imageio-ffmpeg` for MP4). The README lists these under the
+transport. `ftfy` is a package some pipeline classes call at every prompt
+without diffusers' check that it is installed (`_model_host.CLASS_PACKAGES`,
+held to the library by the drift check): a host without it is told before
+the load, by the check before a run, `models needed`, `list --check`,
+`inspect` (`packages`) and the load itself (`engine-missing`), with the
+line that installs it.
 
 ### Safety
 
@@ -4287,7 +4292,8 @@ of them mean nothing (see The decorator).
     pull request 5, and both kinds are `available` from it), which an
     editor does not offer; and `options`, each key it takes with its
     `type` (`bool` for `vae_tiling`), the `kinds` it is for, its bounds
-    (`min`, `max`, `maxSide`, `multipleOf`) and notes (`default`, the value
+    (`min`, `max`, `maxSide`, `multipleOf`; `minExclusive: true` where `min`
+    itself is refused, which `shift` gives: more than 0) and notes (`default`, the value
     in force when the agent gives none, which `vae_tiling` gives as `true`;
     an option for one kind says the default of that kind, so no default
     depends on the kind; `template`, `needsRole`, the

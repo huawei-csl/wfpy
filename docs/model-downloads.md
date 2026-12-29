@@ -291,13 +291,28 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   agent gives it a reference its class takes not and its family's
   image-to-video form does not run its weights by its configs (Wan 2.1 T2V,
   CogVideoX-2b), and `dtype` where its table's dtype names a part its class
-  does not cast to (an SDXL `vae`). Read from the model's folder on this
+  does not cast to (an SDXL `vae`), and `packages` where a class the load
+  makes calls a package outside diffusers' check that it is installed and
+  the host's interpreter lacks it (`_model_host.CLASS_PACKAGES`: Wan's
+  image-to-video, VACE, video-to-video and Animate classes, SkyReels-V2's,
+  Helios's, ChronoEdit's, Lucy's and PRX's call `ftfy` at every prompt;
+  such a model would load whole and fail at its first prompt), with the
+  line that installs it; a package of the image-to-video form alone is said
+  under `image-to-video`, an agent that gives no reference being no
+  refusal. The packages are the host's interpreter's to say, so a model of
+  such a class is asked of its host even where its note holds. Read from the model's folder on this
   machine or in the cache (its note's folder with the standard library;
   where the answer needs the library, a CogVideoX class, in the model's own
   process), and, for a model not in the cache, from the hub's configs as
   `inspect` reads them, no weight fetched, only where the reading may ask
-  the hub (a run's check where the run may download it, `--sizes`);
+  the hub: a run's check where the run may download it (for a model its
+  agents ask a reference or a dtype of), and `--sizes` (for every model
+  not here: its index and, where asked, its configs);
   `refusedUnread` says why a look could not be made, and refuses nothing.
+  Without `--sizes` the command asks the hub nothing, so a model not here
+  that a run may download and whose load is asked something says
+  `refusedUnread` (the hub was not asked): the run's own check reads the
+  hub and may refuse it, which `--sizes` says before the run.
   A run that may not download a model not here is told it is missing first,
   as before; what the load refuses is said after what is missing. `wfpy
   models list --check` says `refusedAtLoad` of each table (`image-to-video`

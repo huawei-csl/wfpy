@@ -89,6 +89,8 @@ class OptionRule:
     media: tuple[str, ...] = _MEDIA
     low: float | None = None
     high: float | None = None
+    #: ``low`` itself refused: a value must be more than it.
+    low_exclusive: bool = False
 
 
 #: The keys of ``options=``, by transport and medium (the proposal's table).
@@ -107,7 +109,7 @@ OPTIONS: dict[str, OptionRule] = {
     "sampler": OptionRule("sampler", _LOCAL, media=("image",)),
     # A flow-matching scheduler's shift of its noise schedule, read under
     # the key its class reads (``_model_host.SHIFTS``); more than 0.
-    "shift": OptionRule("number", _LOCAL, low=0),
+    "shift": OptionRule("number", _LOCAL, low=0, low_exclusive=True),
     "loras": OptionRule("loras", _LOCAL, media=("image",)),
     "vae_tiling": OptionRule("bool", _LOCAL, media=("video",)),
     "quality": OptionRule("str", _HTTP),
@@ -323,6 +325,10 @@ def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
                 entry["default"] = DEFAULT_API
         if rule.low is not None:
             entry["min"] = rule.low
+            if rule.low_exclusive:
+                # The bound itself refused (shift's 0): an editor that reads
+                # only `min` takes 0, which the decorator refuses in words.
+                entry["minExclusive"] = True
         if rule.high is not None:
             entry["max"] = rule.high
         if rule.kind == "size":
@@ -720,6 +726,8 @@ def _check_value(where: str, key: str, rule: OptionRule, value: Any) -> None:
     elif rule.kind == "loras":
         _check_loras(where, value)
         return
+    if rule.low is not None and rule.low_exclusive and value <= rule.low:
+        raise wrong(f"more than {rule.low:g}")
     if rule.low is not None and value < rule.low:
         raise wrong(f"at least {rule.low:g}")
     if rule.high is not None and value > rule.high:

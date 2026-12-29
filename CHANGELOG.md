@@ -1273,6 +1273,27 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A package a pipeline class calls at every prompt outside diffusers'
+  check that it is installed is said before the load. Wan's image-to-video
+  class (and VACE's, video-to-video's, Animate's, SkyReels-V2's, Helios's,
+  ChronoEdit's, Lucy's and PRX's) calls `ftfy` unguarded, where
+  `WanPipeline` guards it: a host without it loaded Wan 2.2 TI2V-5B whole
+  (71.5 s, 21.7 GB) and failed at its first prompt with `NameError: name
+  'ftfy' is not defined`, the model released as untrusted. The table
+  (`_model_host.CLASS_PACKAGES`) is held to the library's unguarded uses by
+  the drift check; the load refuses it (`engine-missing`) before any
+  weight, with the line that installs it, and so do the check before a
+  run, `wfpy models needed`, `wfpy models list --check` (`refusedAtLoad`'s
+  `packages`, or `image-to-video` for the form's need alone) and `wfpy
+  models inspect` (`packages`: each class, its form, the package and
+  whether the host has it). `ftfy` is in `wfpy[local]`.
+- `wfpy models needed --sizes` asks the hub what a load of a model not
+  here would refuse, as a run that may download it does: it said
+  `startsRun: true` where `wfpy run` was refused. Without `--sizes`, which
+  asks the hub nothing, such a model says `refusedUnread`.
+- `options["shift"] = 0` is refused where the class is made ("more than
+  0", as the proposal says), not at the firing; `agentTransports` says
+  `minExclusive: true` beside `min`.
 - Four faults of the ACP client, the same on `agent-client-protocol` 1.1 and
   1.2. The agent's stderr was never read: asyncio kept 20 MB of it, and an
   agent that wrote more blocked on its next write, its turn silent until the

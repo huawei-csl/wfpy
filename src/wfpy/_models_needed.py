@@ -221,6 +221,15 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                     }  # fmt: skip
                 else:
                     entry.request.update(entry.asks)
+            elif entry.request is None and entry.folder_request is None:
+                # A folder no agent asks a form or a dtype of: its host is
+                # asked only where a class of it calls a package unguarded,
+                # which only its host's interpreter can say (`_refused_here`).
+                entry.host = resolved.host
+                entry.folder_request = {
+                    "op": "pull", "engine": table.engine, "model": entry.row["model"],
+                    "download": False, "key": key, "name": table.name,
+                }  # fmt: skip
             for lora, _weight in found_loras:
                 lora_key = (resolved.host, lora.name, gen._lora_id(lora), lora.revision,
                             lora.weight_name)  # fmt: skip
@@ -425,18 +434,46 @@ def check(
     are started through the registry and left to its count of runs: the
     caller holds a count around this (``run_started``)."""
     if sizes:
-        _look_on_the_hub(needed)
+        _look_on_the_hub(needed, every=True)
     ask_hosts(needed, look_here(needed, only_held_back=only_held_back), sizes, generations)
 
 
-def _look_on_the_hub(needed: Needed) -> None:
+def _look_on_the_hub(needed: Needed, *, every: bool = False) -> None:
     """A model not in the cache that its agents ask what its load refuses
-    of: asked of the hub's configs (``hubLook``, as ``inspect`` reads them,
-    no weight fetched), where the caller may ask the hub: a run that may
-    download it, ``models needed --sizes``."""
+    of (with ``every``, every model, a package its class calls unguarded
+    being a refusal of any load): asked of the hub's index and configs
+    (``hubLook``, as ``inspect`` reads them, no weight fetched), where the
+    caller may ask the hub: a run that may download it, ``models needed
+    --sizes`` (``every``)."""
     for entry in needed.entries:
-        if entry.request is not None and entry.asks_the_load and not entry.held_back:
+        if (
+            entry.request is not None
+            and entry.row["kind"] == "model"
+            and (every or entry.asks_the_load)
+            and not entry.held_back
+        ):
             entry.request["hubLook"] = True
+
+
+def hub_not_asked(needed: Needed) -> None:
+    """``models needed`` without ``--sizes`` asks the hub nothing: a model
+    not here that a run may download, and whose load is asked something
+    (a reference, a dtype by part), is said ``refusedUnread``, since the
+    run's own check reads the hub's configs of it and may refuse it."""
+    for entry in needed.entries:
+        row = entry.row
+        if (
+            entry.request is not None
+            and entry.asks_the_load
+            and not entry.held_back
+            and row.get("state") == NOT_HERE
+            and not row.get("refusedAtLoad")
+            and "refusedUnread" not in row
+        ):
+            row["refusedUnread"] = (
+                "the hub was not asked (wfpy models needed --sizes asks it, as a run that may "
+                "download the model does before the download)"
+            )
 
 
 def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
@@ -470,9 +507,9 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
         environ = {**os.environ, **dict(getattr(entry.host, "env", None) or {})}
         cache = _model_host.hub_cache_of(environ)
         noted = _model_host.noted_ready(cache, entry.request)
-        if noted is not None and (
-            not entry.asks_the_load or _refused_here(row, str(noted["path"]), entry.request)
-        ):
+        # Read of every noted model, asked or not: a package a class of it
+        # calls unguarded is its host's interpreter's to say (`_refused_here`).
+        if noted is not None and _refused_here(row, str(noted["path"]), entry.request):
             row.update(_said("ready", "", True))
             continue
         left.append(entry)
@@ -482,7 +519,8 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
 def _refused_here(row: dict[str, Any], folder: str, request: dict[str, Any]) -> bool:
     """What a load of ``request`` would refuse, read from ``folder`` here
     (`_model_host.folder_refusals`), put in ``row``; False where it needs
-    the library, and the host is to be asked."""
+    the library or the host's interpreter (a class that calls a package
+    unguarded, `_model_host.CLASS_PACKAGES`), and the host is to be asked."""
     from wfpy import _model_host
 
     refused = _model_host.folder_refusals(folder, request, _model_host._model_label(request))
@@ -638,16 +676,28 @@ def _refused_lines(needed: Needed) -> list[str]:
                     f"  agent {whom} gives model '{row['name']}' a reference: "
                     f"{refused['image-to-video']}"
                 )
-        if "dtype" in refused:
-            agents = ", ".join(row["agents"])
-            lines.append(f"  model '{row['name']}', for {agents}: {refused['dtype']}")
+        for what in ("dtype", "packages"):
+            if what in refused:
+                agents = ", ".join(row["agents"])
+                lines.append(f"  model '{row['name']}', for {agents}: {refused[what]}")
     if not lines:
         return []
+    asked = any(
+        what in e.row["refusedAtLoad"]
+        for e in needed.refused()
+        for what in ("image-to-video", "dtype")
+    )
     return [
         "this run asks of a model what its load refuses before reading any weight:",
         *lines,
-        "Give such an agent a model that takes what it asks (wfpy models inspect <org/name> "
-        "--task image-to-video, --dtype PART=DTYPE), or change what it asks",
+        *(
+            [
+                "Give such an agent a model that takes what it asks (wfpy models inspect "
+                "<org/name> --task image-to-video, --dtype PART=DTYPE), or change what it asks"
+            ]
+            if asked
+            else []
+        ),
     ]
 
 

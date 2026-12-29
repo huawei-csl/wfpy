@@ -1421,16 +1421,22 @@ class DiffusersEngine(Engine):
         label = _model_label(request)
         model = str(request.get("model") or "")
         if os.path.isabs(model):
-            if not asks_the_load(request) or request.get("download") or request.get("discard"):
+            if request.get("download") or request.get("discard"):
                 raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
-            # A check of the forms its agents ask (a run's check, `models
-            # needed`), read where it is: nothing is fetched.
+            # A check of the forms its agents ask, and of the packages its
+            # classes call (a run's check, `models needed`), read where it
+            # is: nothing is fetched.
             if not os.path.isdir(model):
                 return {"cached": False, "reason": "a folder that does not exist"}
             said: dict[str, Any] = {"cached": True, "path": model}
             index = _model_index(model, label)
             refused = refused_before_load(
-                self._diffusers, request, index, lambda: _folder_configs(model, index), label
+                self._diffusers,
+                request,
+                index,
+                lambda: _folder_configs(model, index),
+                label,
+                job.host.name,
             )
             if refused:
                 said["refusedAtLoad"] = refused
@@ -1454,9 +1460,10 @@ class DiffusersEngine(Engine):
             unfinished = _unfinished(_hub_cache(), request)
             if unfinished is not None:
                 reply["unfinished"] = unfinished
-            if request.get("hubLook") and asks_the_load(request):
-                # A run that may download it: what its load would refuse,
-                # read from the hub's configs, no weight fetched.
+            if request.get("hubLook"):
+                # A run that may download it (``models needed --sizes``):
+                # what its load would refuse, read from the hub's index and
+                # configs, no weight fetched.
                 looked = _hub_refusals(self, request, job, label)
                 if isinstance(looked, str):
                     reply["refusedUnread"] = looked
@@ -1482,7 +1489,12 @@ class DiffusersEngine(Engine):
         # What its load would refuse of the forms and dtypes its agents ask.
         read = folder
         refused = refused_before_load(
-            self._diffusers, request, index, lambda: _folder_configs(read, index), label
+            self._diffusers,
+            request,
+            index,
+            lambda: _folder_configs(read, index),
+            label,
+            job.host.name,
         )
         if refused:
             said["refusedAtLoad"] = refused
@@ -1553,6 +1565,7 @@ class DiffusersEngine(Engine):
         named = getattr(diffusers, str(index.get("_class_name")))
         _check_kind(named, kind, label)
         _check_reference(diffusers, request, folder, index, label)
+        _check_packages(host, request, named.__name__, label)
         parts = _part_dtypes(request, device, named.__name__, components, label)
         _check_tokenizers(host, folder, index, label)
         if not os.path.isabs(str(request.get("model") or "")):
@@ -2203,6 +2216,7 @@ class DiffusersEngine(Engine):
                     }
             index = _model_index(str(folder), label)
             _check_reference(self._diffusers, request, str(folder), index, label)
+            _check_packages(host, request, str(index.get("_class_name")), label)
             dtype = _dtype_name(str(request.get("dtype") or "auto"), device)
             components = list(_components(index))
             parts = _part_dtypes(
@@ -4068,6 +4082,90 @@ def _wan_frames_rule(pipeline: str, vae: Any) -> str | None:
 #: video names Wan's ``wan-i2v``, not ``wan``, so its look-up does not join
 #: the two (``AUTO_IMAGE2VIDEO_PIPELINES_MAPPING``).
 VIDEO_IMAGE_FORMS = {"WanPipeline": "WanImageToVideoPipeline"}
+#: The packages a pipeline class uses outside diffusers' guard of them, as
+#: (module, distribution) pairs: its module imports the package only where
+#: it is installed (``if is_ftfy_available(): import ftfy``), and a function
+#: of the module the class calls for every prompt uses it unguarded, so a
+#: host without it loads the whole model and then fails at its first
+#: prompt (``NameError: name 'ftfy' is not defined``; Wan 2.2's
+#: ``WanImageToVideoPipeline``, where ``WanPipeline`` guards the same call).
+#: The drift check holds each entry to the library's unguarded use and
+#: every such class of the library to an entry
+#: (``tests/manual/check_real_model.py``, ``_unguarded_packages``).
+CLASS_PACKAGES: dict[str, tuple[tuple[str, str], ...]] = {
+    name: (("ftfy", "ftfy"),)
+    for name in (
+        "ChronoEditPipeline",
+        "HeliosPipeline",
+        "HeliosPyramidPipeline",
+        "LucyEditPipeline",
+        "PRXPipeline",
+        "PRXPixelPipeline",
+        "SkyReelsV2DiffusionForcingImageToVideoPipeline",
+        "SkyReelsV2DiffusionForcingPipeline",
+        "SkyReelsV2DiffusionForcingVideoToVideoPipeline",
+        "SkyReelsV2ImageToVideoPipeline",
+        "SkyReelsV2Pipeline",
+        "WanAnimatePipeline",
+        "WanImageToVideoPipeline",
+        "WanVACEPipeline",
+        "WanVideoToVideoPipeline",
+    )
+}
+
+
+def _classes_loaded(request: dict[str, Any], name: str) -> list[str]:
+    """The pipeline classes a load of ``request`` makes of a model whose
+    class is ``name``: its own, and its image-to-video form where an agent
+    gives it a reference."""
+    forms = list(request.get("forms") or [])
+    if IMAGE_TO_VIDEO in forms and name in VIDEO_IMAGE_FORMS:
+        return [name, VIDEO_IMAGE_FORMS[name]]
+    return [name]
+
+
+def packages_needed(request: dict[str, Any], name: str) -> list[dict[str, str]]:
+    """What the classes a load of ``request`` makes of a model of the class
+    ``name`` need beyond the engine's packages (`CLASS_PACKAGES`): one
+    ``{"class", "module", "package"}`` each."""
+    return [
+        {"class": cls, "module": module, "package": dist}
+        for cls in _classes_loaded(request, name)
+        for module, dist in CLASS_PACKAGES.get(cls, ())
+    ]
+
+
+def packages_refused(classes: list[str], label: str, host_name: str) -> str | None:
+    """Why a load that makes ``classes`` on this interpreter, host
+    ``host_name``'s, would fail at its first prompt for a package one of
+    them calls unguarded (`CLASS_PACKAGES`), with the line that installs it;
+    None where nothing is missing. The standard library only."""
+    missing = [
+        {"class": cls, "package": dist}
+        for cls in classes
+        for module, dist in CLASS_PACKAGES.get(cls, ())
+        if not _found(module)
+    ]
+    if not missing:
+        return None
+    dists = sorted({n["package"] for n in missing})
+    classes = sorted({n["class"] for n in missing})
+    are = "is" if len(dists) == 1 else "are"
+    return (
+        f"{label}: {' and '.join(classes)} calls {' and '.join(dists)} at every prompt, "
+        f"outside diffusers' check that it is installed, and {' and '.join(dists)} {are} "
+        f"not installed for the interpreter of host '{host_name}' ({sys.executable}): the "
+        "model would load and fail at its first prompt. Install wfpy[local] in it (or "
+        f"{sys.executable} -m pip install {' '.join(dists)}, where wfpy is not installed)"
+    )
+
+
+def _check_packages(host: Host, request: dict[str, Any], name: str, label: str) -> None:
+    """Refuse (``engine-missing``), before any weight is read, a load or an
+    estimate whose classes call a package this interpreter lacks."""
+    said = packages_refused(_classes_loaded(request, name), label, host.name)
+    if said is not None:
+        raise HostError("engine-missing", said)
 #: The defaults of the configs `_image_form_refused` reads, as diffusers
 #: 0.43.0 writes them (``WanTransformer3DModel.__init__``'s ``in_channels``
 #: and ``image_dim``, ``AutoencoderKLWan.__init__``'s ``z_dim`` and
@@ -4226,22 +4324,35 @@ def refused_before_load(
     index: dict[str, Any],
     configs: Callable[[], tuple[Any, list[Any], Any]],
     label: str,
+    host_name: str | None = None,
 ) -> dict[str, str] | None:
     """What a load of ``request`` would refuse of the model whose
     ``model_index.json`` is ``index``, before any weight is read, by the
-    load's own rules: a dtype by part (`_part_dtypes`), as ``dtype``, and a
+    load's own rules: a dtype by part (`_part_dtypes`), as ``dtype``, a
     reference its class cannot take (`_reference_refused`, on ``configs``),
-    as ``image-to-video``; each with the load's words. Without ``diffusers``
-    (the host's look or wfpy's, no library imported), None where the answer
-    needs the library: a reference asked of a class `VIDEO_IMAGE_FORMS` does
-    not name (with ``formsWhereNamed``, as ``list --check`` asks, such a
-    class is not asked). The standard library only."""
+    as ``image-to-video``, and a package a class it makes calls unguarded
+    and this interpreter lacks (`packages_refused`), as ``packages``; each
+    with the load's words. ``host_name`` is the host's whose interpreter
+    this is; without it (wfpy's own look), None where a class needs a
+    package, which only the host's interpreter can say. Without
+    ``diffusers`` (the host's look or wfpy's, no library imported), None
+    where the answer needs the library: a reference asked of a class
+    `VIDEO_IMAGE_FORMS` does not name (with ``formsWhereNamed``, as ``list
+    --check`` asks, such a class is not asked). The standard library only."""
     said: dict[str, str] = {}
     name = str(index.get("_class_name"))
     try:
         _part_dtypes(request, "cpu", name, list(_components(index)), label)
     except HostError as exc:
         said["dtype"] = exc.message
+    if packages_needed(request, name):
+        if host_name is None:
+            return None
+        # The model's own class: every load of it; its image-to-video form,
+        # an agent that gives it a reference (below).
+        lacking = packages_refused([name], label, host_name)
+        if lacking is not None:
+            said["packages"] = lacking
     if IMAGE_TO_VIDEO not in list(request.get("forms") or []):
         return said
     if name not in VIDEO_IMAGE_FORMS:
@@ -4258,18 +4369,27 @@ def refused_before_load(
         why = f"its configs do not say whether its image-to-video form runs its weights: {exc}"
     if why is not None:
         said[IMAGE_TO_VIDEO] = _reference_refusal(label, name, why).message
+    elif host_name is not None and name in VIDEO_IMAGE_FORMS:
+        lacking = packages_refused([VIDEO_IMAGE_FORMS[name]], label, host_name)
+        if lacking is not None:
+            said[IMAGE_TO_VIDEO] = lacking
     return said
 
 
-def folder_refusals(folder: str, request: dict[str, Any], label: str) -> dict[str, str] | None:
+def folder_refusals(
+    folder: str, request: dict[str, Any], label: str, host_name: str | None = None
+) -> dict[str, str] | None:
     """`refused_before_load` of a folder on this machine's disk (a folder a
     table names, a model's snapshot in the cache), without the library;
-    None where it needs it, or where the folder has no index to read."""
+    None where it needs it or the host's interpreter (`refused_before_load`'s
+    ``host_name``), or where the folder has no index to read."""
     try:
         index = _model_index(folder, label)
     except HostError:
         return None
-    return refused_before_load(None, request, index, lambda: _folder_configs(folder, index), label)
+    return refused_before_load(
+        None, request, index, lambda: _folder_configs(folder, index), label, host_name
+    )
 
 
 def _check_reference(
@@ -6933,7 +7053,10 @@ def _hub_refusals(
             raise ConfigNotRead(read)
         return read
 
-    return refused_before_load(engine._diffusers, request, index, configs, label) or {}
+    return (
+        refused_before_load(engine._diffusers, request, index, configs, label, job.host.name)
+        or {}
+    )
 
 
 def _hub_index(hub: Any, model: str, revision: str, token: Any, label: str) -> dict[str, Any]:
@@ -7338,6 +7461,22 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
                 forms[form] = _form_verdict(diffusers, pipeline, form, label, configs)
     reply["kind"] = kind
     reply["forms"] = forms
+    if isinstance(pipeline, str):
+        # What its class, and its image-to-video form, call beyond the
+        # engine's packages, and whether this host's interpreter has it.
+        needs = packages_needed({"forms": [IMAGE_TO_VIDEO]}, pipeline)
+        reply["packages"] = [
+            {
+                "class": n["class"],
+                "form": None if n["class"] == pipeline else IMAGE_TO_VIDEO,
+                "package": n["package"],
+                "installed": _found(n["module"]),
+            }
+            for n in needs
+        ]
+        lacking = packages_refused([pipeline], label, job.host.name)
+        if lacking is not None and checked["verdict"] == "runs":
+            checked = {"verdict": "refused", "code": "engine-missing", "reason": lacking}
     reply["checks"] = checked
     if index is not None and checked["verdict"] == "runs" and kind is not None:
         # The shift its scheduler reads (`SHIFTS`), from the scheduler's
@@ -8527,7 +8666,6 @@ class WorkerEngine(Engine):
                 # read from the noted folder without the library where it
                 # can be (`refused_before_load`), else in the worker; a
                 # folder is read where it is.
-                asks = asks_the_load(request)
                 folder_read = os.path.isabs(str(request.get("model") or ""))
                 noted = noted_ready(cache, request)
                 if noted is not None and request.get("kind") != "lora":
@@ -8540,13 +8678,17 @@ class WorkerEngine(Engine):
                         noted = None
                     else:
                         _check_tokenizers(host, str(noted["path"]), noted_index, label)
-                if noted is not None and asks:
-                    refused = folder_refusals(str(noted["path"]), request, label)
+                if noted is not None:
+                    # A package a class of it calls unguarded is said of
+                    # every model, asked or not: this interpreter's to say.
+                    refused = folder_refusals(str(noted["path"]), request, label, host.name)
                     noted = None if refused is None else {
                         **noted, **({"refusedAtLoad": refused} if refused else {})
                     }  # fmt: skip
-                if folder_read and asks:
-                    refused = folder_refusals(str(request.get("model")), request, label)
+                if folder_read:
+                    refused = folder_refusals(
+                        str(request.get("model")), request, label, host.name
+                    )
                     if refused is not None and os.path.isdir(str(request.get("model"))):
                         return {"cached": True, "path": request.get("model"),
                                 **({"refusedAtLoad": refused} if refused else {})}  # fmt: skip
@@ -8559,7 +8701,7 @@ class WorkerEngine(Engine):
                         "noted": True,
                     }
                 folder = _repo_folder(cache, str(request.get("model") or ""))
-                hub_look = bool(request.get("hubLook")) and asks
+                hub_look = bool(request.get("hubLook"))
                 if (
                     not folder_read
                     and not hub_look

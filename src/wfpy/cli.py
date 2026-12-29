@@ -952,7 +952,7 @@ def cmd_models(args: argparse.Namespace) -> None:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
         for what, why in (row.get("refusedAtLoad") or {}).items():
-            whom = "an agent that gives it a reference image" if what != "dtype" else "its dtype"
+            whom = _REFUSED_WHOM.get(what, what)
             print(f"{'':<47} {whom} is refused at its load: {why}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<47} {_unfinished_said(row['name'], row['unfinished'])}")
@@ -995,6 +995,15 @@ def cmd_models(args: argparse.Namespace) -> None:
         sys.exit(status)
 
 
+#: What ``list --check`` says a key of ``refusedAtLoad`` refuses, a table
+#: being no agent.
+_REFUSED_WHOM = {
+    "image-to-video": "an agent that gives it a reference image",
+    "dtype": "its dtype",
+    "packages": "every agent of it",
+}
+
+
 def _models_needed(args: argparse.Namespace) -> None:
     """``wfpy models needed <workflow>.py``: the models and LoRAs the
     workflow's local generation agents name, at every depth, each checked
@@ -1033,6 +1042,10 @@ def _models_needed(args: argparse.Namespace) -> None:
         no_plan(str(exc) or type(exc).__name__)
     needed.file = str(Path(args.file).resolve())
     try:
+        if args.sizes:
+            # The hub is asked as a run that may download the model asks it
+            # (what its load refuses, `hubLook`), and more: every model's.
+            _models_needed._look_on_the_hub(needed, every=True)
         # A folder on the disk, and a model whose note of the library's
         # verdict holds, are said without a host.
         left = _models_needed.look_here(needed, only_held_back=False)
@@ -1042,6 +1055,8 @@ def _models_needed(args: argparse.Namespace) -> None:
             REGISTRY.run_started()
             _models_needed.ask_hosts(needed, left, sizes=args.sizes)
             REGISTRY.run_finished()
+        if not args.sizes:
+            _models_needed.hub_not_asked(needed)
     except KeyboardInterrupt:
         print("interrupted: the check was stopped", file=sys.stderr)
         _end_as_python_does(again_at_once=False)
@@ -1075,7 +1090,7 @@ def _needed_said(needed: Any) -> None:
             f"for {agents}: {said}" + (f": {row['reason']}" if row.get("reason") else "")
         )
         for what, why in (row.get("refusedAtLoad") or {}).items():
-            whom = row.get("referenceFrom") if what != "dtype" else row["agents"]
+            whom = row.get("referenceFrom") if what == "image-to-video" else row["agents"]
             print(f"    refused at its load for {', '.join(whom or [])}: {why}")
         if isinstance(row.get("unfinished"), dict):
             print(f"    {_unfinished_said(row['name'], row['unfinished'])}")
@@ -1472,6 +1487,15 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
             return said("not-cached", "a folder that does not exist", False)
         found = said("ready", "a folder, loaded where it is", True)
         refused = folder_refusals(str(folder), asks, str(row["name"]))
+        if refused is None:
+            # A class of it calls a package unguarded: its host's
+            # interpreter says whether it has it.
+            checked = asked(
+                lambda: pull_model(row["name"], workspace=workspace, download=False, asks=asks)
+            )
+            if checked.get("state") == "ready":
+                checked["reason"] = found["reason"]
+            return checked
         if refused:
             found["refusedAtLoad"] = refused
         return found

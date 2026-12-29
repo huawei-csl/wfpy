@@ -61,6 +61,25 @@ from PIL import Image
 
 from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
 
+# As diffusers 0.43.0's Wan modules: ftfy imported only where it is
+# installed; ``WanPipeline`` checks it before its use, its image-to-video
+# class does not (``pipeline_wan_i2v.py``'s ``basic_clean``), and fails at
+# its first prompt without it (`_model_host.CLASS_PACKAGES`).
+try:
+    import ftfy
+except ImportError:
+    pass
+
+
+def _basic_clean(text: Any, guarded: bool) -> Any:
+    if not isinstance(text, str):
+        return text
+    if not guarded:
+        return ftfy.fix_text(text)
+    import importlib.util
+
+    return ftfy.fix_text(text) if importlib.util.find_spec("ftfy") else text
+
 __version__ = "0.43.0+stub"
 
 stub.noise("import")
@@ -1391,6 +1410,7 @@ class WanPipeline(_VideoPipeline):
         callback_on_step_end_tensor_inputs: Any = None,
         max_sequence_length: int = 512,
     ) -> _VideoOutput:
+        prompt = _basic_clean(prompt, guarded=True)
         call = dict(locals())
         call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
         if num_frames % self.vae_scale_factor_temporal != 1:
@@ -1479,6 +1499,7 @@ class WanImageToVideoPipeline(_VideoPipeline):
         callback_on_step_end_tensor_inputs: Any = None,
         max_sequence_length: int = 512,
     ) -> _VideoOutput:
+        prompt = _basic_clean(prompt, guarded=False)
         call = dict(locals())
         call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
         config = self.transformer.config

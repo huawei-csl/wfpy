@@ -44,6 +44,7 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environmen
 
 stub_python = diffusers_tests.stub_python
 no_sentencepiece_python = diffusers_tests.no_sentencepiece_python
+no_ftfy_python = diffusers_tests.no_ftfy_python
 _no_model_host_left = diffusers_tests._no_model_host_left
 _no_host_interpreter_from_the_tester = diffusers_tests._no_host_interpreter_from_the_tester
 _user_connectors_file = diffusers_tests._user_connectors_file
@@ -1433,6 +1434,49 @@ def test_inspect_refuses_a_sentencepiece_tokenizer_the_hosts_python_cannot_read(
     )
     assert (status, found["verdict"], found["code"]) == (0, "refused", "engine-missing")
     assert found["table"] is None
+
+
+def test_inspect_says_the_packages_a_class_calls_unguarded_and_whether_the_host_has_them(
+    tmp_path: Path,
+    stub_python: str,
+    no_ftfy_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``packages``: what a class and its image-to-video form call beyond
+    the engine's packages (`CLASS_PACKAGES`), and whether the host's
+    interpreter has it; a class that needs one the host lacks is refused
+    (``engine-missing``), and its form's need alone refuses nothing."""
+    wan = diffusers_tests.WAN_TI2V
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **wan)
+    _video(tmp_path, "org/i2v", 9, cls="WanImageToVideoPipeline", tag="image-to-video", **wan)
+    for python, installed in ((no_ftfy_python, False), (stub_python, True)):
+        workspace = _workspace(tmp_path, python)
+        status, ti2v, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/ti2v", "--workspace", workspace, "--json"
+        )
+        assert (status, ti2v["verdict"]) == (0, "runs"), ti2v
+        assert ti2v["packages"] == [
+            {"class": "WanImageToVideoPipeline", "form": "image-to-video", "package": "ftfy",
+             "installed": installed}
+        ]  # fmt: skip
+        status, i2v, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/i2v", "--workspace", workspace, "--json"
+        )
+        assert i2v["packages"] == [
+            {"class": "WanImageToVideoPipeline", "form": None, "package": "ftfy",
+             "installed": installed}
+        ]  # fmt: skip
+        if installed:
+            assert i2v["verdict"] == "runs", i2v
+        else:
+            assert (i2v["verdict"], i2v["code"]) == ("refused", "engine-missing")
+            assert "WanImageToVideoPipeline calls ftfy at every prompt" in i2v["reason"]
+            _, lines, _ = _hub(monkeypatch, capsys, "inspect", "org/ti2v", "--workspace", workspace)
+            assert (
+                "needs ftfy (WanImageToVideoPipeline, its image-to-video form): not installed "
+                "for the host's interpreter" in lines
+            ), lines
 
 
 @pytest.mark.parametrize(
