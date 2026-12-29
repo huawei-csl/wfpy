@@ -169,8 +169,28 @@ def test_an_estimate_gives_the_folder_of_listed_files(tmp_path: Path) -> None:
     REGISTRY.run_started()
     try:
         host, _ = REGISTRY.host_for(spec)
-        rows = host.request({"op": "estimate", "models": [asked]}, timeout=30)["models"]
-        assert rows[0]["weightsMb"] == 3, rows
+
+        def estimate() -> dict[str, Any]:
+            row: dict[str, Any] = host.request({"op": "estimate", "models": [asked]}, timeout=30)[
+                "models"
+            ][0]
+            return row
+
+        # Not here, or placed there and not read for its hash yet: the figure
+        # is not known, nothing is fetched or read, and the engine not asked.
+        file = tmp_path / "cache" / "files" / hashlib.sha256(b"w" * (3 << 20)).hexdigest()
+        file.rename(tmp_path / "aside")
+        gone = estimate()
+        assert gone["weightsMb"] is None and "is missing (w.bin)" in gone["why"]
+        (tmp_path / "aside").rename(file)
+        row = estimate()
+        assert (row["weightsMb"], row["why"]) == (None, "its files are checked as it loads")
+        assert not _log(folder, "folder") and not Path(f"{file}.checked").exists()
+        # What the check before a run asks.
+        pull = {"op": "pull", "engine": asked["engine"], "model": "listed", "name": "m"}
+        assert host.request(pull, timeout=30)["cached"] is True
+        row = estimate()
+        assert row["weightsMb"] == 3, row
         assert host.request(asked, timeout=30)["weightsMb"] == 3
         estimated, loaded = _log(folder, "folder")
         assert estimated == loaded

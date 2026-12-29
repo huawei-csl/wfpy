@@ -395,6 +395,34 @@ def test_a_download_in_a_load_is_no_time_of_the_load(monkeypatch: pytest.MonkeyP
     assert progress._stage.text(now[0]) == "loading the model, 5 s"
 
 
+def test_an_engine_that_starts_after_its_files_came_is_no_time_of_the_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An engine that lists its files has them fetched, then starts, then
+    builds its model."""
+    now = [1000.0]
+
+    class Clock:
+        monotonic = staticmethod(lambda: now[0])
+        time = staticmethod(lambda: now[0])
+
+    monkeypatch.setattr(_generation_progress, "time", Clock)
+    monkeypatch.setattr(_generation_progress.Progress, "_show", _shown_only)
+    seen: list[dict[str, Any]] = []
+    progress = _progress(seen)
+    for kind, took in (("loading", 0), ("downloading", 50), ("downloaded", 0), ("starting", 20)):
+        progress.load_event({"event": kind})
+        now[0] += took
+    progress.load_event({"event": "building"})
+    said = [(e["type"].rpartition(".")[2], e.get("seconds")) for e in seen]
+    assert said[1:] == [
+        ("downloaded", None),
+        ("loading", 0.0),
+        ("starting", None),
+        ("loading", 0.0),
+    ]
+
+
 # ── A reader of the stream that missed events ───────────────────────────
 
 

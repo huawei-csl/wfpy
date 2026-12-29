@@ -234,7 +234,7 @@ def test_a_model_in_use_is_waited_for_and_never_released(tmp_path: Path) -> None
     assert 50 <= reply["loadMs"] < 450
     # Its load starts, waits for room, and goes on.
     assert [e["event"] for e in events] == [
-        "loading", "starting", "starting", "building", "waiting", "loading"
+        "loading", "starting", "building", "waiting", "loading"
     ]  # fmt: skip
 
 

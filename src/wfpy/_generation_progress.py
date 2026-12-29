@@ -322,3 +322,11 @@ class Looking(_Lines):
         # Models found in an instant each are not a line each.
         after = max(_TICK_S, SAID_AFTER_S - (time.monotonic() - self._began))
         self._show(_Stage(f"looking for the {what} {name}", after=after))
+
+    def entry(self, entry: Any) -> None:
+        """The same of an entry of `_models_needed`. None where the check says
+        its own lines: how far it has read files placed by hand."""
+        if entry is None:
+            self._show(None)
+        else:
+            self.at(str(entry.row["kind"]), str(entry.row["name"]))
