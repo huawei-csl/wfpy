@@ -108,6 +108,14 @@ def visible(text: str) -> str:
     return _CONTROLS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
 
 
+def in_one_line(text: str) -> str:
+    """`text`, a file's name for one, said inside a line of wfpy's: as
+    `visible`, a newline and a tab too, and the two separators that some
+    readers break a line at, so that no name makes a line of its own."""
+    text = visible(text).replace("\n", "\\x0a").replace("\t", "\\x09")
+    return text.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
 def _cut_bytes(text: str, limit: int, *, keep_end: bool) -> str:
     data = text.encode("utf-8")
     if len(data) <= limit:

@@ -56,9 +56,12 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from wfpy._stdio_runtime import say
+
+if TYPE_CHECKING:
+    from wfpy._viewer_files import ViewerFiles
 
 #: The longest the main thread sleeps between two looks at the run: the
 #: time a request takes to be seen when the signal woke another thread.
@@ -98,21 +101,42 @@ CLOSING_WAIT_S = 0.5
 #: Set by ``wfpy run`` around its ``run()`` (``the_process_is_the_run``):
 #: the process is the run, and a stop at once may end what it started. A
 #: library caller never sets it.
-_PROCESS_IS_THE_RUN: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "wfpy_process_is_the_run", default=False
+_PROCESS_IS_THE_RUN: contextvars.ContextVar[the_process_is_the_run | None] = (
+    contextvars.ContextVar("wfpy_process_is_the_run", default=None)
 )
 
 
 class the_process_is_the_run:  # noqa: N801 - a context manager, read as a phrase
     """``with the_process_is_the_run(): run(...)``: what ``wfpy run`` says of
     its ``run()``. A stop at once then ends the model hosts and the
-    processes the process started; without it, none."""
+    processes the process started; without it, none. What it gives holds
+    what ``wfpy run`` says at the end of a finished run beside its outputs:
+    ``viewer_files``, the files its viewers were given, which ``run()`` puts
+    there before the first firing (`_viewer_files.ViewerFiles`)."""
 
-    def __enter__(self) -> None:
-        self._token = _PROCESS_IS_THE_RUN.set(True)
+    def __init__(self) -> None:
+        self.viewer_files: ViewerFiles | None = None
+        self._claimed = False
+
+    def claim(self) -> bool:
+        """Whether the caller's run is the one ``wfpy run`` is: the first to
+        ask, which ``run()`` does before the workflow's body runs, since that
+        body, as a task, may start a run of its own."""
+        first, self._claimed = not self._claimed, True
+        return first
+
+    def __enter__(self) -> the_process_is_the_run:
+        self._token = _PROCESS_IS_THE_RUN.set(self)
+        return self
 
     def __exit__(self, *exc: object) -> None:
         _PROCESS_IS_THE_RUN.reset(self._token)
+
+
+def process_of_the_run() -> the_process_is_the_run | None:
+    """What ``wfpy run`` entered around the run, on any thread that has the
+    run's context; None in a library caller's process."""
+    return _PROCESS_IS_THE_RUN.get()
 
 
 def _sigint_pending() -> bool:
@@ -568,7 +592,7 @@ class RunControl:
         self.left: list[Firing] = []
         #: Whether the process is the run (``wfpy run``): read on the
         #: caller's thread, where ``the_process_is_the_run`` was entered.
-        self.owns_process = _PROCESS_IS_THE_RUN.get()
+        self.owns_process = process_of_the_run() is not None
         #: Whether the run's body has begun; each of the two threads runs
         #: once, whatever count of them is started (``_launch``).
         self.began = False

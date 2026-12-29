@@ -27,9 +27,11 @@ import traceback
 from pathlib import Path
 from typing import Any, NoReturn
 
+from wfpy._agent_text import in_one_line
 from wfpy._source_bytes import lenient_text
-from wfpy._stdio_runtime import keep_the_streams
+from wfpy._stdio_runtime import keep_the_streams, print_writable
 from wfpy._stop_runtime import RunStopped, the_process_is_the_run
+from wfpy._viewer_files import ViewerFiles, is_there
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
     format_dynamic_workflow_identity_error,
@@ -483,11 +485,11 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     try:
         # The process is this run: a stop at once ends what it started.
-        with the_process_is_the_run():
+        with the_process_is_the_run() as process:
             outputs = _run_from_cli(run, target, inputs, agent_tool_registry, args)
     except RunStopped as exc:
         if exc.finished and exc.outputs is not None:
-            _print_outputs(exc.outputs)
+            _print_outputs(exc.outputs, process.viewer_files)
         _interrupted(args, exc, _stopped_line(exc, args))
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
@@ -511,18 +513,35 @@ def cmd_run(args: argparse.Namespace) -> None:
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
         print(f"Error: {said}", file=sys.stderr, flush=True)
         sys.exit(1)
-    _print_outputs(outputs)
+    _print_outputs(outputs, process.viewer_files)
 
 
-def _print_outputs(outputs: dict[str, Any]) -> None:
-    print("\n=== Workflow outputs ===")
+def _print_outputs(outputs: dict[str, Any], viewer_files: ViewerFiles | None) -> None:
+    """What a finished run gave: the files its viewers were given, then its
+    outputs, each under a heading of its own, and no heading over nothing.
+    The outputs come last: a program reads what follows their heading."""
+    shown = viewer_files.said() if viewer_files is not None else []
+    if viewer_files is not None and shown:
+        since = " since the run was resumed" if viewer_files.since_the_resume else ""
+        print(f"\n=== Files shown by viewers{since} ===")
+        for viewer, file in shown:
+            print_writable(f"  {viewer}: {in_one_line(file)}")
+    if outputs:
+        print("\n=== Workflow outputs ===")
     for port_name, values in outputs.items():
         if values is None:
-            print(f"  {port_name}: (no output)")
+            print_writable(f"  {port_name}: (no output)")
         elif isinstance(values, list) and len(values) == 1:
-            print(f"  {port_name}: {values[0]}")
+            print_writable(f"  {port_name}: {_output_said(values[0])}")
         else:
-            print(f"  {port_name}: {values}")
+            print_writable(f"  {port_name}: {values}")
+
+
+def _output_said(value: Any) -> str:
+    """One value of an output: the path of a file as a name is said, any
+    other text as it is."""
+    text = str(value)
+    return in_one_line(text) if is_there(text) else text
 
 
 def _interrupted(args: argparse.Namespace, exc: BaseException, line: str) -> NoReturn:
