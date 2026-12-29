@@ -1281,6 +1281,7 @@ def _models_pull(args: argparse.Namespace) -> None:
                 model=event.get("model"),
                 kind="lora" if event.get("lora") else None,
                 weightName=event.get("weightName"),
+                look=event.get("look"),
             )
 
     def failed(code: str, message: str, status: int) -> NoReturn:
@@ -1375,6 +1376,15 @@ def _models_pull(args: argparse.Namespace) -> None:
         print(f"{args.name}: the {reply['engine']} engine downloads nothing")
         return
     what = "pulled" if reply.get("downloaded") else "in the cache already"
+    if reply.get("listed"):
+        from wfpy._generation_runtime import _size
+
+        files = int(reply.get("files") or 0)
+        print(
+            f"{args.name}: {what}: {files} file{'s' if files != 1 else ''}, "
+            f"{_size(reply.get('bytes'))}, in {reply.get('path')}"
+        )
+        return
     print(
         f"{args.name}: {what}: {reply.get('files')} files, "
         f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
@@ -1384,11 +1394,15 @@ def _models_pull(args: argparse.Namespace) -> None:
 def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     """The bytes wfpy's partial files of a stopped download hold, and their
     count, read from its note in the cache once the download has ended (a
-    stop waits for its end); None where no download began or no note says."""
+    stop waits for its end), or, of files an engine lists, from their store
+    (``look``); None where no download began or no note says."""
     from wfpy import _model_host
 
     if not where.get("cache") or not where.get("model"):
         return None
+    if where.get("look") is not None:
+        found = where["look"]()
+        return int(found["bytesKept"]), int(found["partialsKept"])
     cache = str(where["cache"])
     asked = {key: where.get(key) for key in ("model", "kind", "weightName")}
     notes = _model_host._pull_notes(cache, asked, any_revision=True)
@@ -1409,7 +1423,7 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
         return
     unchecked = (
         " (whether a pull of it was in flight is not checked on Windows)"
-        if os.name == "nt"
+        if os.name == "nt" and not reply.get("listed")
         else ""
     )
     if not gone:
@@ -1417,7 +1431,8 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
         return
     print(
         f"{name}: removed what the download that did not finish had kept: {_size(size)} of "
-        f"{partials} file{'s' if partials != 1 else ''} in flight, and its note{unchecked}"
+        f"{partials} file{'s' if partials != 1 else ''} in flight"
+        f"{'' if reply.get('listed') else ', and its note'}{unchecked}"
     )
 
 
@@ -1537,8 +1552,10 @@ def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
             f", and {_size(unfinished['bytesKept'])} of {partials} file"
             f"{'s' if partials != 1 else ''} in flight, kept to go on from"
         )
+    # Files an engine lists have no note of when their download began.
+    began = f" begun at {unfinished['startedAt']}" if "startedAt" in unfinished else ""
     return (
-        f"the download begun at {unfinished.get('startedAt')} did not finish: "
+        f"the download{began} did not finish: "
         f"{unfinished.get('filesHave')} of {unfinished.get('filesTotal')} files, {sizes}; "
         f"`wfpy models pull {name}` fetches the rest"
         + (

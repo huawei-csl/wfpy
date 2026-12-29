@@ -27,8 +27,9 @@ places, and each loads it its own way.
   The download process calls `Listed.fetch`; a model's process calls
   `Listed.make_folder` before a load.
 
-wfpy reads the cache's place once (`cache_root`, of the host's environment)
-and sends it with the list, so that both sides mean one folder.
+Both read the cache's place (`cache_root`) of the host's environment, which
+wfpy makes, and the host gives it to its download process with the list: all
+mean one folder.
 
 **The token** is for one origin (scheme, host, port), named with it. It goes to
 a listed address of that origin and to no other: a list may name several
@@ -454,8 +455,8 @@ class Listed:
         `token` goes to the listed addresses of `token_origin` alone, a text
         such as ``https://huggingface.co``. A token with no origin is `Refused`.
 
-        `progress` is called on this thread, twice a second at most and at
-        each file's end, with the fields the host's download process sends
+        `progress` is called on this thread, twice a second and at each file's
+        end, with the fields the host's download process sends
         (``_model_host._progress_fields`` reads them), and four more:
         ``bytesDone``, of all files; ``file``, the one in flight (``name``,
         ``bytes``, ``bytesDone``); ``waiting``, the name of a file that another
@@ -723,7 +724,8 @@ class _Tally:
             "received": self.received,
             "bytesKept": kept,
             "partialsKept": sum(1 for n in self.kept.values() if n),
-            "inFlight": held,
+            # What a stop now would keep, of every file that is not whole.
+            "inFlight": sum(self.kept.get(f.sha, 0) + self.written.get(f.sha, 0) for f in left),
             "restarted": list(self.restarted),
             "largestLeft": {"name": largest.name, "bytes": largest.size} if largest else None,
             "checked": self.checked,
@@ -1197,7 +1199,8 @@ class _Wire(io.RawIOBase):
             try:
                 return self._sock.recv_into(buffer)
             except TimeoutError:
-                continue
+                # What arrived last is said too, though nothing follows it.
+                self._run.tally.maybe_say()
 
 
 def _what_it_sends(answer: http.client.HTTPResponse) -> tuple[int | None, int | None]:

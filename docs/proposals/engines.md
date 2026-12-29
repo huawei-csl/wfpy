@@ -1077,9 +1077,13 @@ kept once.
   say which are missing. An engine with a `look` of its own and no list is said
   `not checked` there, never that nothing is missing.
 - **The code is `_listed_files.py`**, of the standard library alone: wfpy
-  imports it, and the host's processes load it by its path. Until the commands
-  are there (pull request 3), those places also say the folder each file is
-  saved in, as does a load of the model.
+  imports it, and the host's processes load it by its path.
+- **No note is written** that such a model is here (The note is for a `look`).
+  The look costs one `stat` for each file, and a file has its name only once
+  its size and hash were checked, so the disk is the note.
+- **A download keeps what arrived**, at every end, and the next one asks for
+  the rest. While the disk writes, it says so, and one that waits past
+  `download_stall_s` is stopped in words that name the disk.
 - **Nothing else is fetched.** The model's process of such an engine has
   `HF_HUB_OFFLINE=1`, unless the person set that variable in `[hosts.*] env`,
   which wins. A library that wants a file the list lacks then says so at the
@@ -1364,14 +1368,15 @@ What limits who runs what:
   that a note does not answer, which runs the engine's code on the host's
   Python.
 - `download = true` stays the user's to give.
-- **A token goes only where the file that names it points**, by the rule the
-  `http-media` transport has (`key_fault`). A variable the user's file names in
-  `token_env` is sent to an address that the user's file names, or an engine
-  (its `token_origin`, for listed files) the
-  user has: one of the user's file or an installed package. It is not sent to
-  an address that a project's own engine folder chose, unless the user's file
-  names that folder too. The run says so and asks for nothing. A variable the
-  workspace's file names is the project's own, and goes where the project says.
+- **A token goes only where the user points.** The variable of `token_env` is
+  sent to the server (`token_origin`, for listed files) of an engine the user
+  has: one of the user's file or an installed package. It is not sent to a
+  server that a project's own engine folder chose, unless the user's file names
+  that folder too. wfpy says so, with the two lines to add, and asks for
+  nothing. This holds whichever file names the variable. It is stricter there
+  than the rule of the `http-media` transport (`key_fault`), which lets a
+  project's file name a key for the project's own endpoint: a project's file
+  can name any variable of the person's, `HF_TOKEN` as well.
 - **A project's engine that stands in place of an installed one is said** in one
   line of the run: `The engine 'diffusers' is this project's: engines/diffusers`.
 

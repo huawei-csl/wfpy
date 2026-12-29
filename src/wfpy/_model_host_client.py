@@ -438,6 +438,10 @@ class _Pending:
         #: (`_PROGRESS`), and when it last changed, or the download began.
         self.progress: tuple[Any, ...] = ()
         self.moved_at = 0.0
+        #: What it waited for by that event, and the file: ``saving`` (the
+        #: disk) or ``waiting`` (another wfpy). Said by `_stalled`; neither
+        #: is progress, or a disk that hangs would be waited for for ever.
+        self.held_up: tuple[str, str] | None = None
 
     def mark(
         self,
@@ -446,10 +450,12 @@ class _Pending:
         done: bool = False,
         interrupted: bool = False,
         progress: tuple[Any, ...] = (),
+        held_up: tuple[str, str] | None = None,
         dry: bool = False,
     ) -> None:
         with self.lock:
             if event == "downloading" and not dry:
+                self.held_up = held_up
                 if not self.downloading or _moved(self.progress, progress):
                     self.moved_at = time.monotonic()
                 self.progress = progress
@@ -1197,9 +1203,12 @@ class ModelHost:
             progress = (
                 tuple(message.get(key) for key in _PROGRESS) if event == "downloading" else ()
             )
+            held_up = next(((k, str(message[k])) for k in ("saving", "waiting") if message.get(k)),
+                           None)  # fmt: skip
             # A dry look (``models needed --sizes``) fetches nothing: no
             # download state, its request bounded as a check.
-            pending.mark(event=event, progress=progress, dry=bool(message.get("dryRun")))
+            pending.mark(event=event, progress=progress, held_up=held_up,
+                         dry=bool(message.get("dryRun")))  # fmt: skip
             if pending.on_event is not None:
                 try:
                     pending.on_event(message)
@@ -2165,9 +2174,21 @@ def _stalled(host: ModelHost, rid: int) -> None:
     it answers within the grace. What it fetched is kept, and the next pull
     goes on from it."""
     spec = host.spec
+    limit = spec.limit("download_stall_s")
+    with host._guard:
+        pending = host._pending.get(rid)
+    held_up = pending.held_up if pending is not None else None
+    why = f"the download received nothing for {limit}"
+    if held_up is not None:
+        what, name = held_up
+        why = (
+            f"the disk did not finish writing {name!r} within {limit}"
+            if what == "saving"
+            else f"another wfpy is fetching {name!r}, and nothing of it arrived for {limit}"
+        )
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
     raise ModelHostTimeout(
-        f"the download received nothing for {spec.limit('download_stall_s')}; it was stopped"
+        f"{why}; {'it' if held_up is None else 'the download'} was stopped"
         + ("" if ended is not None else ", and the host with it")
         + ". The files it completed stay in the cache, with what it had of the files in "
         "flight: pull the model again (wfpy models pull) and the download goes on from them"

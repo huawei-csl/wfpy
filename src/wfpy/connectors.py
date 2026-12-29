@@ -698,7 +698,8 @@ class ModelTable:
     api_key_env: str | None = None
     # ``engine = "http"`` only: the file that set ``endpoint``, the one that
     # set ``api_key_env``, and the user's file, for the rule on where a key
-    # goes (``_http_media_runtime.key_fault``).
+    # goes (``_http_media_runtime.key_fault``). The user's file is set for an
+    # engine of a folder too, for the rule on a token (``token_fault``).
     endpoint_file: str | None = dataclasses.field(default=None, compare=False)
     api_key_env_file: str | None = dataclasses.field(default=None, compare=False)
     user_file: str | None = dataclasses.field(default=None, compare=False)
@@ -964,6 +965,16 @@ def load_engines(
     return found
 
 
+def names_engine_folder(file: str | Path, folder: str) -> bool:
+    """Whether the connectors file ``file`` gives an engine the folder
+    ``folder`` (a real path), under any name."""
+    return any(
+        os.path.realpath(os.path.expanduser(str(table["path"]))) == folder
+        for table in _read_kind(Path(file), "engines").values()
+        if table.get("path")
+    )
+
+
 def _project_of(workspace_path: Path | None) -> Path | None:
     """The folder that holds, or would hold, a workspace's ``.wfpy``: the
     project's root, whether or not its ``.wfpy`` folder exists."""
@@ -1121,6 +1132,7 @@ def _models(
             runs_on=runs_on,
             engine_fault=fault,
             origin=read.origin(),
+            user_file=str(user_path) if runs_on is not None else None,
         )
     return found, grants
 

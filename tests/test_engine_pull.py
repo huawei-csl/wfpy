@@ -1,0 +1,916 @@
+"""``wfpy models pull``, a run and the checks of a model whose files its engine
+lists (``[models.<id>]`` and ``[files.<name>]`` of ``engine.toml``): fetched by
+wfpy's own store in the host's download process, from a server this file starts
+on 127.0.0.1, with the events, the lines and the ends of a hub's download.
+
+The store itself is tested in ``test_listed_files.py``. A server that stops in
+the middle of a file waits for the test, never for a time.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import wfpy
+from test_engine_door import _FLOW, CODE, DATA, _engine, _log, _run, _wfpy
+from test_engine_door import _no_connectors_of_this_machine as _no_connectors_of_this_machine
+from test_listed_files import SECRET, Server, _plain_environment, redirect, sha, stalls_after, until
+from test_listed_files import new_server as new_server
+from test_listed_files import server as server
+from test_listed_files import status as answers
+from wfpy import _generation_runtime as gen
+from wfpy import _listed_files as lf
+from wfpy import _model_host as host_program
+from wfpy import connectors
+from wfpy._model_host_client import (
+    REGISTRY,
+    ModelHost,
+    ModelHostDied,
+    ModelHostError,
+    ModelHostTimeout,
+)
+from wfpy._models_needed import ModelsMissing
+
+_plain_environment = _plain_environment
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="processes and signals of POSIX")
+_LINUX = pytest.mark.skipif(not Path("/proc/self/task").exists(), reason="reads /proc")
+
+NET = bytes(range(256)) * 12_000  # 3,072,000 bytes
+VOICE = b"voice" * 40_000  # 200,000 bytes
+TOTAL = len(NET) + len(VOICE)
+#: How much of NET a server sends before it waits.
+PART = 1_500_000
+#: Seconds, far past what each wait takes.
+LONG = 60.0
+
+ENVIRON = """
+def load(request, job):
+    log("load", request=request, offline=os.environ.get("HF_HUB_OFFLINE"))
+    return {}
+"""
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _no_process_left() -> Iterator[None]:
+    started: list[ModelHost] = []
+    REGISTRY.on_start.append(started.append)
+    try:
+        yield
+    finally:
+        REGISTRY.on_start.remove(started.append)
+    assert not [host.pid for host in started if host.running()]
+
+
+@dataclasses.dataclass
+class Project:
+    """A project whose engine lists two files that ``server`` has."""
+
+    folder: Path
+    cache: Path
+    server: Server
+    user: Path
+
+    @property
+    def engine(self) -> Path:
+        return self.folder / "engines" / "tones"
+
+    def tables(self, *more: str, file: Path | None = None) -> None:
+        """More lines at the end of the project's connectors file, or of
+        ``file``."""
+        file = file or self.folder / ".wfpy" / "connectors.toml"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with open(file, "a") as fp:
+            fp.write("".join(f"{line}\n" for line in more))
+
+    def part(self) -> Path:
+        return self.cache / "files" / f"{sha(NET)}.wfpy-partial"
+
+    def ranges(self) -> list[str | None]:
+        return self.server.ranges_asked("/net")
+
+    def in_files(self) -> list[str]:
+        files = self.cache / "files"
+        return sorted(n for n in os.listdir(files) if not n.endswith(".lock"))
+
+    def start(self, *argv: str, **env: str) -> subprocess.Popen[str]:
+        """``wfpy <argv>`` in a process of its own, as a terminal starts it."""
+        code = (
+            "import signal; signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "from wfpy.cli import main; main()"
+        )
+        src = str(Path(wfpy.__file__).resolve().parent.parent)
+        return subprocess.Popen(
+            [sys.executable, "-c", code, *argv],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=self.folder,
+            env={**os.environ, "PYTHONPATH": src, "PYTHONUNBUFFERED": "1", **env},
+            start_new_session=True,
+        )
+
+
+def _data(server: Server, *more: str) -> str:
+    files = {"net.bin": server.put("/net", NET), "voice/v.bin": server.put("/voice", VOICE)}
+    listed = "".join(
+        f'[files."{name}"]\nurl = "{file["url"]}"\nbytes = {file["bytes"]}\n'
+        f'sha256 = "{file["sha256"]}"\n'
+        for name, file in files.items()
+    )
+    names = ", ".join(f'"{name}"' for name in files)
+    top = "".join(f"{line}\n" for line in more if not line.startswith("["))
+    tables = "".join(f"{line}\n" for line in more if line.startswith("["))
+    options = (
+        f"[options]\nsteps = {{}}\nseconds = {{}}\n{tables}[models.small]\nfiles = [{names}]\n"
+    )
+    return top + DATA + options + listed
+
+
+@pytest.fixture
+def project(tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch) -> Project:
+    folder = tmp_path / "project"
+    made = Project(folder, tmp_path / "cache", server, connectors.user_file())
+    _engine(made.engine, CODE + ENVIRON, _data(server))
+    (folder / "pyproject.toml").write_text("")
+    made.tables("[engines.tones]", 'path = "engines/tones"', "", "[models.hum]", 'engine = "tones"')
+    (folder / "flow.py").write_text(_FLOW)
+    monkeypatch.setenv(lf.CACHE_ENV, str(made.cache))
+    monkeypatch.chdir(folder)
+    return made
+
+
+@pytest.fixture
+def hosts() -> Iterator[list[ModelHost]]:
+    """The hosts started since the test began."""
+    started: list[ModelHost] = []
+    REGISTRY.on_start.append(started.append)
+    yield started
+    REGISTRY.on_start.remove(started.append)
+
+
+def _timeless(said: str) -> list[str]:
+    """The lines with no time and no speed in them."""
+    said = re.sub(r" in \d+ s(, [\d.,]+ [KM]B/s on average)?", " in N s", said)
+    return said.splitlines()
+
+
+def _processes(parent: int) -> dict[str, int]:
+    """The model host's processes among the children of ``parent``, by what
+    their command line says they are: ``--download``, ``--worker``, or ""
+    for a host."""
+    found: dict[str, int] = {}
+    for entry in Path("/proc").iterdir():
+        with contextlib.suppress(OSError, IndexError, ValueError):
+            if int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1]) == parent:
+                argv = (entry / "cmdline").read_bytes().decode().split("\0")
+                if any(arg.endswith("_model_host.py") for arg in argv):
+                    found[next((arg for arg in argv if arg.startswith("--")), "")] = int(entry.name)
+    return found
+
+
+def _alive(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in "ZX"
+    except OSError:
+        return False
+
+
+# ── A pull ──────────────────────────────────────────────────────────────
+
+
+def test_a_pull_fetches_the_files_and_a_second_one_asks_for_nothing(
+    project: Project, capsys: pytest.CaptureFixture[str], hosts: list[ModelHost]
+) -> None:
+    status, said = _wfpy(capsys, "models", "pull", "hum")
+    folder = Path(gen.pull_model("hum", workspace=str(project.folder))["path"])
+    assert (status, _timeless(said)) == (
+        0,
+        [
+            f"downloading hum (small) into {project.cache}",
+            "  2 files, 3 MB; 3 MB to fetch",
+            "  3 MB in N s",
+            f"hum: pulled: 2 files, 3 MB, in {folder}",
+        ],
+    )
+    assert (folder / "net.bin").read_bytes() == NET
+    assert (folder / "voice" / "v.bin").read_bytes() == VOICE
+    assert project.in_files() == sorted([sha(NET), sha(VOICE)])
+    asked = len(project.server.asked)
+    assert (asked, len(hosts)) == (2, 1)
+    # Here already: said from the disk, with no host and no request.
+    status, said = _wfpy(capsys, "models", "pull", "hum")
+    assert (status, said) == (0, f"hum: in the cache already: 2 files, 3 MB, in {folder}\n")
+    assert (len(project.server.asked), len(hosts)) == (asked, 1)
+    assert not _log(project.engine), "a pull ran the engine's code"
+
+
+def test_a_pull_says_the_fields_of_the_contract(project: Project) -> None:
+    """Every line of ``--json-lines`` is one of the three the document has,
+    with its fields, those of a hub's download among them. The server sends
+    the rest of the file once a line has said how far it is."""
+    contract = Path(__file__).parents[1].joinpath("docs", "model-downloads.md").read_text()
+    table = set(re.findall(r"^\| `(\w+)` \|", contract, re.M)) - {"dryRun"}
+    project.server.answers["/net"] = [stalls_after(PART)]
+    proc = project.start("models", "pull", "hum", "--json-lines")
+    lines = []
+    assert proc.stdout is not None
+    for text in proc.stdout:
+        lines.append(json.loads(text))
+        if lines[-1].get("bytesDone") == PART:
+            project.server.release.set()
+    assert proc.wait(LONG) == 0
+    proc.stdout.close()
+    assert [line["event"] for line in lines][:: len(lines) - 1] == ["start", "end"]
+    assert all(line["v"] == 1 for line in lines)
+    common = {"v", "event", "name", "kind"}
+    assert lines[0] == {
+        "v": 1, "event": "start", "name": "hum", "kind": "model", "host": "default",
+        "cache": str(project.cache), "model": "small", "revision": None,
+    }  # fmt: skip
+    progress = lines[1:-1]
+    for line in progress:
+        assert line["event"] == "progress"
+        assert set(line) - common == table | {"bytes", "seconds"}
+    first, held = progress[0], next(line for line in progress if line["bytesDone"] == PART)
+    assert (first["filesTotal"], first["filesCached"], first["bytesTotal"]) == (2, 0, TOTAL)
+    assert first["largestLeft"] == {"name": "net.bin", "bytes": len(NET)}
+    assert (held["bytes"], held["bytesReceived"], held["bytesInFlight"]) == (PART, PART, PART)
+    assert (held["percent"], held["filesDone"], held["saving"]) == (45.8, 0, None)
+    end = lines[-1]
+    assert (end["outcome"], end["downloaded"], end["restarted"]) == ("done", True, [])
+    assert (end["files"], end["bytes"]) == (2, TOTAL)
+
+
+def test_a_part_that_does_not_match_is_said_and_fetched_again(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """What a pull says of a file that could not go on: in its lines, its
+    events and its end."""
+    project.part().parent.mkdir(parents=True)
+    project.part().write_bytes(b"?" * PART)
+    status, said = _wfpy(capsys, "models", "pull", "hum", "--json-lines")
+    end = json.loads(said.splitlines()[-1])
+    ((name, why),) = [(one["name"], one["why"]) for one in end["restarted"]]
+    assert (status, end["outcome"], name) == (0, "done", "net.bin")
+    assert why.endswith(": fetched from its start")
+    assert project.ranges() == [f"bytes={PART}-", None]
+    assert (project.cache / "files" / sha(NET)).read_bytes() == NET
+
+
+# ── The ends of a download ──────────────────────────────────────────────
+
+
+@contextlib.contextmanager
+def _in_a_pull(
+    project: Project, *more: str, kept: int = 0
+) -> Iterator[tuple[subprocess.Popen[str], int, int]]:
+    """``wfpy models pull hum`` once ``PART`` bytes of its first file are on
+    the disk, ``kept`` of them from before, and the server sends no more: the
+    process, its host's pid and the download's."""
+
+    def parts() -> list[str]:
+        """The part, or on a disk without locks this download's own."""
+        files = (project.cache / "files").glob(f"{sha(NET)}*")
+        return [str(f) for f in files if f.suffix in (".wfpy-partial", ".incomplete")]
+
+    rest = project.server.answers["/net"][0]
+    project.server.answers["/net"] = [stalls_after(PART - kept), rest]
+    proc = project.start("models", "pull", "hum", *more)
+    pids: list[int] = [proc.pid]
+    try:
+        until(lambda: proc.poll() is not None or [lf._size(f) for f in parts()] == [PART])
+        assert proc.poll() is None, proc.communicate()
+        host = _processes(proc.pid)[""]
+        pids.append(host)
+        # The file is written by the download's process, and the pull starts
+        # no other: not one of its bytes goes through wfpy, the host or a
+        # model's process.
+        ((role, download),) = _processes(host).items()
+        pids.append(download)
+        assert role == host_program.DOWNLOAD_ARG
+        assert parts()[0] in _open_files(download)
+        yield proc, host, download
+        until(lambda: not any(_alive(pid) for pid in pids[1:]))
+    finally:
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        proc.wait(LONG)
+        for stream in (proc.stdout, proc.stderr):
+            assert stream is not None
+            stream.close()
+
+
+def _open_files(pid: int) -> list[str]:
+    found = []
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        with contextlib.suppress(OSError):
+            found.append(os.readlink(fd))
+    return found
+
+
+def _goes_on(project: Project, capsys: pytest.CaptureFixture[str]) -> None:
+    """The part is kept as it arrived, and the next pull asks for the rest."""
+    assert project.part().read_bytes() == NET[:PART]
+    status, said = _wfpy(capsys, "models", "pull", "hum")
+    assert status == 0
+    kept = "  2 files, 3 MB; 1 MB of 1 file in flight kept from the last download; 2 MB to fetch"
+    assert said.splitlines()[1] == kept
+    assert project.ranges() == [None, f"bytes={PART}-"]
+    assert (project.cache / "files" / sha(NET)).read_bytes() == NET
+    assert not project.part().exists()
+
+
+@_LINUX
+def test_a_ctrl_c_of_a_pull_keeps_what_arrived(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with _in_a_pull(project) as (proc, _, _):
+        proc.send_signal(signal.SIGINT)
+        _, said = proc.communicate(timeout=LONG)
+        assert proc.returncode == -signal.SIGINT
+    assert said.splitlines() == [
+        "interrupted: the download was stopped. The files it completed stay in the cache, with "
+        "1 MB of 1 file in flight, and a later pull goes on from them"
+    ]
+    # What the checks say of it, with no host.
+    status, said = _wfpy(capsys, "models", "needed", "flow.py", "--json")
+    (row,) = json.loads(said)["needed"]
+    assert (status, row["state"]) == (1, "not-cached")
+    assert row["unfinished"] == {
+        "filesTotal": 2, "filesHave": 0, "bytesTotal": TOTAL, "bytesHave": 0,
+        "sizesUnknown": 0, "partialsKept": 1, "bytesKept": PART,
+    }  # fmt: skip
+    for argv in (("needed", "flow.py"), ("list", "--check")):
+        said = _wfpy(capsys, "models", *argv)[1]
+        assert (
+            "the download did not finish: 0 of 2 files, 0 MB of 3 MB, and 1 MB of 1 file in "
+            "flight, kept to go on from; `wfpy models pull hum` fetches the rest, and `wfpy "
+            "models pull hum --discard` removes what was kept"
+        ) in said
+    _goes_on(project, capsys)
+
+
+@_LINUX
+def test_a_stopped_pulls_last_line_says_what_the_disk_keeps(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Of a pull that went on from a part, too: all of it, not what this one
+    wrote. ``--discard`` then removes it, with no host."""
+    project.part().parent.mkdir(parents=True)
+    project.part().write_bytes(NET[:1000])
+    with _in_a_pull(project, "--json-lines", kept=1000) as (proc, _, _):
+        proc.send_signal(signal.SIGINT)
+        said, _ = proc.communicate(timeout=LONG)
+    end = json.loads(said.splitlines()[-1])
+    assert (end["event"], end["outcome"], end["bytesKept"]) == ("end", "stopped", PART)
+    assert (end["filesTotal"], end["bytesTotal"]) == (2, TOTAL)
+    (project.cache / "files" / sha(VOICE)).write_bytes(VOICE)  # a whole file is not touched
+    status, said = _wfpy(capsys, "models", "pull", "hum", "--discard", "--json-lines")
+    assert (status, json.loads(said)) == (
+        0,
+        {"v": 1, "event": "end", "name": "hum", "kind": "model", "outcome": "discarded",
+         "partialsKept": 1, "bytesKept": PART},
+    )  # fmt: skip
+    assert project.in_files() == [sha(VOICE)]
+    said = _wfpy(capsys, "models", "pull", "hum", "--discard")[1]
+    nothing = "hum: no download of wfpy's that did not finish: nothing to remove\n"
+    assert said == nothing
+    project.part().write_bytes(NET[:PART])
+    said = _wfpy(capsys, "models", "pull", "hum", "--discard")[1]
+    removed = (
+        "hum: removed what the download that did not finish had kept: 1 MB of 1 file in flight"
+    )
+    assert said == f"{removed}\n"
+
+
+@_LINUX
+def test_a_discard_beside_a_pull_removes_nothing(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with _in_a_pull(project) as (proc, _, _):
+        status, said = _wfpy(capsys, "models", "pull", "hum", "--discard", "--json-lines")
+        end = json.loads(said)
+        assert (status, end["outcome"], end["code"]) == (1, "failed", "in-flight")
+        assert "Another wfpy is fetching 'net.bin' now, so nothing was removed." in end["message"]
+        project.server.release.set()
+        assert proc.wait(LONG) == 0
+    assert (project.cache / "files" / sha(NET)).read_bytes() == NET
+
+
+@_LINUX
+@pytest.mark.parametrize("killed", ["wfpy", "host", "wfpy-and-host", "group"])
+def test_a_download_whose_processes_are_killed_keeps_what_arrived(
+    project: Project, capsys: pytest.CaptureFixture[str], killed: str
+) -> None:
+    """The host of a wfpy that is gone ends its download, a download whose
+    host is gone too ends by its own watch, and wfpy ends the group of a host
+    that died. None of them removes a part, nor a file of the hub's pattern
+    that the download does not hold."""
+    hubs = project.cache / "files" / "another.incomplete"
+    hubs.parent.mkdir(parents=True)
+    hubs.write_bytes(b"x")
+    with _in_a_pull(project) as (proc, host, _):
+        if killed == "wfpy-and-host":
+            os.kill(host, signal.SIGSTOP)  # so that it cannot end the download itself
+        if killed.startswith("wfpy"):
+            proc.kill()
+            proc.wait(LONG)
+        if killed.endswith("host"):
+            os.kill(host, signal.SIGKILL)
+        if killed == "group":
+            os.killpg(host, signal.SIGKILL)
+        if not killed.startswith("wfpy"):
+            _, said = proc.communicate(timeout=LONG)
+            assert proc.returncode == 1 and said.startswith("Error: model host 'default'"), said
+    assert hubs.exists()
+    _goes_on(project, capsys)
+
+
+def _pulling(project: Project, events: list[dict[str, Any]]) -> tuple[threading.Thread, list[Any]]:
+    """`gen.pull_model` on a thread of its own, and how it ended."""
+    ended: list[Any] = []
+
+    def go() -> None:
+        try:
+            ended.append(
+                gen.pull_model("hum", workspace=str(project.folder), progress=events.append)
+            )
+        except Exception as exc:  # noqa: BLE001 - what the test looks at
+            ended.append(exc)
+
+    thread = threading.Thread(target=go)
+    thread.start()
+    return thread, ended
+
+
+@_LINUX
+def test_the_end_of_a_hosts_group_by_wfpy_keeps_what_arrived(
+    project: Project, capsys: pytest.CaptureFixture[str], hosts: list[ModelHost]
+) -> None:
+    """What wfpy does to a host that does not end in time (``_end_group``):
+    it stops the group, reads the files the download holds open and kills it.
+    wfpy's own part is held open there, and stays."""
+    project.server.answers["/net"] = [stalls_after(PART), project.server.answers["/net"][0]]
+    thread, ended = _pulling(project, [])
+    until(lambda: ended or lf._size(str(project.part())) == PART)
+    (host,) = hosts
+    assert host.pid is not None and str(project.cache) in host._download_caches
+    (download,) = _processes(host.pid).values()
+    host.kill()
+    assert not _alive(download) and not _alive(host.pid)
+    thread.join(LONG)
+    assert isinstance(ended[0], ModelHostDied)
+    _goes_on(project, capsys)
+
+
+# ── What a disk may do ──────────────────────────────────────────────────
+
+#: Read by the Python of a host at its start (a ``.pth`` file): a disk that
+#: does not finish a write while a file named in the environment is there,
+#: and one that has no locks.
+_DISK = """
+import errno, fcntl, os, time
+
+if held := os.environ.get("WFPY_TEST_HELD_DISK"):
+    real = os.fsync
+    def fsync(fd):
+        while os.path.exists(held):
+            time.sleep(0.02)
+        real(fd)
+    os.fsync = fsync
+if os.environ.get("WFPY_TEST_NO_LOCKS"):
+    def flock(fd, how):
+        raise OSError(errno.ENOTSUP, "no locks")
+    fcntl.flock = flock
+"""
+
+
+@pytest.fixture(scope="module")
+def python(tmp_path_factory: pytest.TempPathFactory) -> str:
+    folder = tmp_path_factory.mktemp("python") / "venv"
+    argv = [sys.executable, "-m", "venv", "--without-pip", str(folder)]
+    subprocess.run(argv, check=True, capture_output=True, timeout=120)
+    (site,) = folder.glob("lib/python*/site-packages")
+    (site / "wfpy_test_disk.py").write_text(_DISK)
+    (site / "wfpy_test_disk.pth").write_text("import wfpy_test_disk\n")
+    return str(folder / "bin" / "python")
+
+
+def test_a_disk_that_does_not_finish_is_named(
+    project: Project, python: str, tmp_path: Path
+) -> None:
+    """No figure moves while the disk writes: the download says ``saving``,
+    and one that waits past ``download_stall_s`` is stopped in words that name
+    the disk. All that arrived is there, so the next pull asks for nothing of
+    that file and only reads it for its hash."""
+    held = tmp_path / "held"
+    held.touch()
+    project.tables(
+        "[hosts.default]", f'python = "{python}"', "download_stall_s = 2",
+        f'env = {{ WFPY_TEST_HELD_DISK = "{held}" }}',
+    )  # fmt: skip
+    events: list[dict[str, Any]] = []
+    with pytest.raises(ModelHostTimeout) as err:
+        gen.pull_model("hum", workspace=str(project.folder), progress=events.append)
+    said = str(err.value)
+    assert said.startswith("the disk did not finish writing 'net.bin' within download_stall_s = 2")
+    assert "; the download was stopped. The files it completed stay in the cache" in said
+    saving = [event for event in events if event.get("saving")]
+    assert saving and all(event["bytesDone"] == len(NET) for event in saving)
+    assert gen.download_progress_said(saving[-1]).endswith("; the disk is writing net.bin")
+    assert project.part().read_bytes() == NET
+    held.unlink()
+    assert gen.pull_model("hum", workspace=str(project.folder), progress=events.append)["cached"]
+    assert project.ranges() == [None]
+    assert (project.cache / "files" / sha(NET)).read_bytes() == NET
+
+
+def test_a_slow_disk_ends_no_download(project: Project, python: str, tmp_path: Path) -> None:
+    """One that finishes within the bound."""
+    held = tmp_path / "held"
+    held.touch()
+    project.tables(
+        "[hosts.default]", f'python = "{python}"', "download_stall_s = 30",
+        f'env = {{ WFPY_TEST_HELD_DISK = "{held}" }}',
+    )  # fmt: skip
+
+    def on_event(event: dict[str, Any]) -> None:
+        if event.get("saving"):
+            held.unlink(missing_ok=True)
+
+    reply = gen.pull_model("hum", workspace=str(project.folder), progress=on_event)
+    assert reply["downloaded"] and not held.exists()
+
+
+@_LINUX
+@pytest.mark.parametrize("ended_by", ["wfpy", "its-own-watch"])
+def test_on_a_disk_without_locks_a_killed_downloads_part_is_removed(
+    project: Project, python: str, hosts: list[ModelHost], ended_by: str
+) -> None:
+    """Such a part is this download's alone, and no other goes on from it: a
+    file of the hub's pattern, held open, and removed with the group as the
+    hub's are, or by the download itself where its host and wfpy are gone."""
+    project.tables("[hosts.default]", f'python = "{python}"', 'env = { WFPY_TEST_NO_LOCKS = "1" }')
+    if ended_by == "its-own-watch":
+        with _in_a_pull(project) as (proc, host, _):
+            os.kill(host, signal.SIGSTOP)
+            proc.kill()
+            proc.wait(LONG)
+            os.kill(host, signal.SIGKILL)
+        assert project.in_files() == []
+        return
+    project.server.answers["/net"] = [stalls_after(PART), project.server.answers["/net"][0]]
+    thread, ended = _pulling(project, [])
+    files = project.cache / "files"
+    until(lambda: ended or [f for f in files.glob("*.incomplete") if lf._size(str(f)) == PART])
+    hosts[0].kill()
+    thread.join(LONG)
+    assert isinstance(ended[0], ModelHostDied)
+    assert project.in_files() == []
+
+
+def test_a_pull_beside_another_waits_for_it_and_says_so(project: Project) -> None:
+    """The file is fetched once. A wait in which nothing arrives is ended by
+    ``download_stall_s``, in words that say what it waited for."""
+    project.tables("[hosts.default]", "download_stall_s = 3")
+    files = project.cache / "files"
+    files.mkdir(parents=True)
+    lock = lf._Lock(str(files / f"{sha(NET)}.lock"))
+    assert lock.take()
+    events: list[dict[str, Any]] = []
+    thread, ended = _pulling(project, events)
+    until(lambda: ended or any(event.get("waiting") for event in events))
+    # What the other one fetches is progress for this one.
+    project.part().write_bytes(NET[:PART])
+    until(lambda: ended or any(event.get("bytesDone") == PART for event in events))
+    waiting = next(event for event in events if event.get("bytesDone") == PART)
+    assert gen.download_progress_said(waiting).endswith(
+        "; another wfpy is downloading net.bin, and this one waits for it"
+    )
+    thread.join(LONG)
+    lock.release()
+    assert isinstance(ended[0], ModelHostTimeout)
+    assert str(ended[0]).startswith(
+        "another wfpy is fetching 'net.bin', and nothing of it arrived for download_stall_s = 3 s"
+    )
+    assert not project.server.asked
+
+
+# ── A run ───────────────────────────────────────────────────────────────
+
+
+def test_a_run_that_may_not_download_is_refused_and_says_the_command(
+    project: Project, tmp_path: Path, capsys: pytest.CaptureFixture[str], hosts: list[ModelHost]
+) -> None:
+    missing = "2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB"
+    with pytest.raises(ModelsMissing) as refused:
+        _run(project.folder, tmp_path / "runs")
+    assert str(refused.value).splitlines() == [
+        "this run cannot start. Nothing was downloaded or loaded.",
+        "  The model 'hum' (small) is not on this machine. Agent 'hum' needs it.",
+        f"    Detail: {missing}.",
+        "  This run may not download models. Do one of these:",
+        "    Download it now:           wfpy models pull hum",
+        "    Let this run download it:  wfpy run flow.py --allow-model-download",
+        "    Allow it on this machine:  set download = true in [models.hum] of "
+        f"{gen._home_path(project.user)}",
+    ]
+    assert not (tmp_path / "runs").exists()
+    status, said = _wfpy(capsys, "models", "needed", "flow.py", "--json")
+    found = json.loads(said)
+    (row,) = found["needed"]
+    assert (status, found["missing"], row["reason"]) == (1, ["hum"], missing)
+    pull = ["wfpy", "models", "pull", "hum", "--workspace", str(project.folder)]
+    assert (row["pull"], row["filesTotal"], row["bytesTotal"]) == (pull, 2, TOTAL)
+    assert row["mayDownload"] == {"allowed": False, "by": None, "file": None}
+    assert "fix" not in row and "unfinished" not in row
+    status, said = _wfpy(capsys, "models", "needed", "flow.py")
+    assert said.splitlines()[1:3] == [
+        "    the whole: 2 files, 3 MB",
+        f"    fetch it: {' '.join(pull)}",
+    ]
+    assert not hosts and not project.server.asked
+    # The command it gave, run from another folder.
+    os.chdir(tmp_path)
+    assert _wfpy(capsys, *pull[1:])[0] == 0
+    os.chdir(project.folder)
+    assert _wfpy(capsys, "models", "needed", "flow.py")[0] == 0
+
+
+@pytest.mark.parametrize("granted", ["by-the-users-file", "by-the-run"])
+def test_a_run_that_may_download_fetches_before_it_loads(
+    project: Project,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    granted: str,
+) -> None:
+    by_run = granted == "by-the-run"
+    if not by_run:
+        project.tables("[models.hum]", "download = true", file=project.user)
+        found = json.loads(_wfpy(capfd, "models", "needed", "flow.py", "--json")[1])
+        (row,) = found["needed"]
+        assert (found["startsRun"], found["missing"], row["state"]) == (True, [], "not-cached")
+        assert row["mayDownload"] == {"allowed": True, "by": "grant", "file": str(project.user)}
+    # With HF_HUB_OFFLINE too: no hub is asked for these.
+    project.tables("[hosts.default]", 'env = { HF_HUB_OFFLINE = "1" }')
+    assert _run(project.folder, tmp_path / "runs", allow_model_download=by_run)["Sound"]
+    said = capfd.readouterr()
+    lines = [re.sub(r"^\[wfpy\]\[agent\] ", "", x) for x in _timeless(said.out + said.err)]
+    at = lines.index(f"hum: downloading model hum (small) into {project.cache}")
+    assert lines[at + 1 : at + 3] == [
+        "hum: downloading hum: 2 files, 3 MB; 3 MB to fetch",
+        "hum: downloaded hum: 3 MB in N s",
+    ]
+    assert lines[at + 3].startswith("hum: loaded hum in ")
+    (load,) = _log(project.engine, "load")
+    given = Path(load["request"]["folder"])
+    assert given.parent == project.cache / "tones" and (given / "voice" / "v.bin").is_file()
+    # The second run asks for nothing and needs no permission.
+    asked = len(project.server.asked)
+    if not by_run:
+        project.user.unlink()
+    assert _run(project.folder, tmp_path / "runs")["Sound"]
+    assert len(project.server.asked) == asked == 2
+    assert "downloading" not in capfd.readouterr().out
+
+
+@_LINUX
+def test_a_ctrl_c_of_a_run_that_downloads_ends_it_and_keeps_what_arrived(
+    project: Project, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first one, as for a hub's download: nothing is loaded, and the
+    line that goes on with the run lets it download again."""
+    rest = project.server.answers["/net"][0]
+    project.server.answers["/net"] = [stalls_after(PART), rest]
+    runs = tmp_path / "runs"
+    proc = project.start(
+        "run", "flow.py", "-i", "Text=x", "--out-dir", str(runs), "--allow-model-download"
+    )
+    try:
+        until(lambda: proc.poll() is not None or lf._size(str(project.part())) == PART)
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=LONG)
+    finally:
+        proc.kill()
+        proc.wait(LONG)
+    assert proc.returncode == -signal.SIGINT, out + err
+    assert "interrupted while the model was downloading; the download was cancelled" in out + err
+    assert "--allow-model-download --resume-from=" in err
+    assert not _log(project.engine, "load")
+    _goes_on(project, capsys)
+
+
+def test_a_project_cannot_let_itself_download(project: Project, tmp_path: Path) -> None:
+    """The grant is the user's alone, as for every model."""
+    file = project.folder / ".wfpy" / "connectors.toml"
+    file.write_text(file.read_text() + "download = true\n")
+    with pytest.raises(connectors.SettingRefused, match="download"):
+        _run(project.folder, tmp_path / "runs")
+    assert not project.server.asked
+
+
+def test_a_firing_that_may_not_download_says_the_ways(project: Project, tmp_path: Path) -> None:
+    """A run told to go on without the check: its firing says the same."""
+    with pytest.raises(ModelHostError) as err:
+        _run(project.folder, tmp_path / "runs", allow_missing_models=True)
+    assert err.value.code == "not-cached"
+    assert str(err.value).splitlines() == [
+        "hum: model 'hum' (small) is not on this machine, and this run may not download it.",
+        "  Fetch it first:                wfpy models pull hum",
+        "  Or let this run download it:   wfpy run flow.py --allow-model-download",
+        "  Or allow it on this machine:   download = true in [models.hum] of "
+        f"{gen._home_path(project.user)}",
+        "  Detail: 2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB.",
+    ]
+    assert not project.server.asked
+
+
+def test_a_download_that_fails_says_why_and_loads_nothing(
+    project: Project, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project.server.answers["/net"] = [answers(404)]
+    said = "hum: 127.0.0.1 has no 'net.bin' at the address the engine lists (status 404)."
+    status, text = _wfpy(capsys, "models", "pull", "hum")
+    assert status == 1 and f"Error: {said}" in text
+    with pytest.raises(ModelHostError) as err:
+        _run(project.folder, tmp_path / "runs", allow_model_download=True)
+    assert (err.value.code, said in str(err.value)) == ("download-failed", True)
+    assert not _log(project.engine, "load")
+
+
+@pytest.mark.parametrize("theirs", [None, "0"])
+def test_a_models_process_with_listed_files_asks_no_hub(
+    project: Project, tmp_path: Path, theirs: str | None
+) -> None:
+    """``HF_HUB_OFFLINE=1`` in it, unless the person set it."""
+    if theirs is not None:
+        project.tables("[hosts.default]", f'env = {{ HF_HUB_OFFLINE = "{theirs}" }}')
+    _run(project.folder, tmp_path / "runs", allow_model_download=True)
+    assert [entry["offline"] for entry in _log(project.engine, "load")] == [theirs or "1"]
+
+
+# ── The token ───────────────────────────────────────────────────────────
+
+VARIABLE = "TONES_TOKEN"
+
+
+@pytest.fixture
+def gated(project: Project, monkeypatch: pytest.MonkeyPatch) -> Project:
+    """The project, its engine's files for a person's token, of one server."""
+    data = _data(project.server, f'token_origin = "{project.server.url()}"', "[table.token_env]")
+    _engine(project.engine, CODE + ENVIRON, data)
+    monkeypatch.setenv(VARIABLE, SECRET)
+    return project
+
+
+def _names_the_token(project: Project, by: str) -> None:
+    """``token_env`` in the project's own file, or in the user's."""
+    if by == "user":
+        project.tables("[models.hum]", f'token_env = "{VARIABLE}"', file=project.user)
+    else:
+        project.tables(f'token_env = "{VARIABLE}"')
+
+
+def _trusts_the_engine(project: Project) -> None:
+    """The two lines wfpy gives, in the user's file."""
+    project.tables("[engines.tones]", f'path = "{project.engine}"', file=project.user)
+
+
+@pytest.mark.parametrize("by", ["user", "project"])
+def test_no_token_goes_where_a_projects_engine_says(
+    gated: Project,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    hosts: list[ModelHost],
+    by: str,
+) -> None:
+    """Whichever file names the variable: a project's can name any of the
+    person's. Said by every command and refused before a run, with nothing
+    asked of anyone, whatever may download; the two lines it gives make it
+    work."""
+    _names_the_token(gated, by)
+    if by == "project":
+        gated.tables("[models.hum]", file=gated.user)
+    gated.tables("download = true", file=gated.user)
+    fault = [
+        f"wfpy sent your token ({VARIABLE}) to no one, and downloaded nothing. The engine 'tones' "
+        "says which server gets it, and that engine belongs to this project and not to you.",
+        f"If you trust this engine, add these two lines to {gen._home_path(gated.user)}:",
+        "  [engines.tones]",
+        f'  path = "{gated.engine}"',
+    ]
+    for argv in (("pull", "hum"), ("needed", "flow.py"), ("list", "--check")):
+        status, said = _wfpy(capsys, "models", *argv)
+        assert status == 1 and all(line in said for line in fault), said
+        assert "Traceback" not in said
+    row = json.loads(_wfpy(capsys, "models", "needed", "flow.py", "--json")[1])["needed"][0]
+    assert (row["pull"], row["mayDownload"]["allowed"], row["fix"]) == (None, False, fault)
+    with pytest.raises(ModelsMissing) as refused:
+        _run(gated.folder, tmp_path / "runs", allow_model_download=True)
+    assert "\n".join(f"    {line}" for line in fault) in str(refused.value)
+    assert str(refused.value).endswith("\n  Then start the run again.")
+    assert not hosts
+    more = {"allow_model_download": True, "allow_missing_models": True}
+    with pytest.raises(ModelHostError) as err:
+        _run(gated.folder, tmp_path / "runs", **more)
+    assert all(f"\n  {line}" in str(err.value) for line in fault)
+    assert not gated.server.asked
+
+    gated.tables(*(line.strip() for line in fault[2:]), file=gated.user)
+    assert _run(gated.folder, tmp_path / "runs")["Sound"]
+    assert gated.server.tokens() == [f"Bearer {SECRET}"] * 2
+
+
+@pytest.mark.parametrize("source", ["project", "user", "installed"])
+@pytest.mark.parametrize("by", ["user", "project"])
+def test_whose_engine_a_token_may_go_to(gated: Project, by: str, source: str) -> None:
+    _names_the_token(gated, by)
+    table = connectors.load_models(gated.folder)["hum"]
+    assert table.runs_on is not None
+    engine = dataclasses.replace(table.runs_on, source=source)
+    of_it = dataclasses.replace(table, runs_on=engine)
+    assert bool(gen.token_fault(of_it)) is (source == "project")
+    said = gen._listed_download(of_it, True)
+    allowed = {"download": True, "tokenEnv": VARIABLE, "tokenOrigin": gated.server.url()}
+    assert said == ({"download": False, "tokenEnv": None} if source == "project" else allowed)
+
+
+def test_a_token_goes_to_its_own_server_alone(
+    gated: Project, new_server: Callable[[], Server]
+) -> None:
+    other = new_server()
+    entry = other.put("/voice", VOICE)
+    toml = gated.engine / "engine.toml"
+    toml.write_text(toml.read_text().replace(gated.server.url("/voice"), entry["url"]))
+    _names_the_token(gated, "project")
+    _trusts_the_engine(gated)
+    assert gen.pull_model("hum", workspace=str(gated.folder), say=str)["downloaded"]
+    assert (gated.server.tokens(), other.tokens()) == ([f"Bearer {SECRET}"], [None])
+
+
+def test_a_token_that_is_not_set_is_said(gated: Project, monkeypatch: pytest.MonkeyPatch) -> None:
+    _names_the_token(gated, "project")
+    _trusts_the_engine(gated)
+    monkeypatch.delenv(VARIABLE)
+    with pytest.raises(ModelHostError) as err:
+        gen.pull_model("hum", workspace=str(gated.folder), say=str)
+    assert f"token_env names {VARIABLE}, which is not set in the environment of host" in str(
+        err.value
+    )
+    assert "if hum needs no token" in str(err.value) and not gated.server.asked
+
+
+@pytest.mark.parametrize("answer", ["refused", "sent-on"])
+def test_no_token_is_in_what_wfpy_says(
+    gated: Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    """Not in a line, an event, an error or a file of a run and of a pull,
+    where the server refuses it, and where the server, which has it, writes it
+    in the address it sends wfpy on to. (That name is asked of a proxy on this
+    machine, which refuses: no name leaves it.)"""
+    _names_the_token(gated, "project")
+    _trusts_the_engine(gated)
+    token = SECRET.replace("_", "-")
+    monkeypatch.setenv(VARIABLE, token)
+    monkeypatch.setenv("https_proxy", gated.server.url())
+    sent_on = redirect(f"https://{token}.invalid/{token}")
+    gated.server.answers["/net"] = [answers(401) if answer == "refused" else sent_on]
+    commands = [
+        ("models", "pull", "hum"),
+        ("models", "pull", "hum", "--json-lines"),
+        ("run", "flow.py", "-i", "Text=x", "--out-dir", str(tmp_path / "runs"),
+         "--allow-model-download", "--agent-debug", "--verbose"),
+    ]  # fmt: skip
+    caches = [tmp_path / f"cache-{n}" for n in range(len(commands))]
+    started = [
+        gated.start(*argv, **{lf.CACHE_ENV: str(cache)}) for argv, cache in zip(commands, caches)
+    ]
+    texts = []
+    for proc in started:
+        texts.append("".join(proc.communicate(timeout=LONG)))
+        assert proc.returncode == 1
+    assert f"Bearer {token}" in gated.server.tokens()
+    says = {
+        "refused": "127.0.0.1 did not accept the token for 'net.bin' (status 401)",
+        "sent-on": f"'net.bin' did not arrive whole. <{VARIABLE}>.invalid: ",
+    }
+    assert all(says[answer] in text for text in texts), texts
+    files = [f for at in (tmp_path / "runs", *caches) for f in at.rglob("*") if f.is_file()]
+    assert any(f.name == "run.wf-run.json" for f in files)
+    texts += [f.read_text(errors="replace") for f in files]
+    assert not [text for text in texts if token.lower() in text.lower()]

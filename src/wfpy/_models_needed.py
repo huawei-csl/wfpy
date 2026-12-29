@@ -222,8 +222,9 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
             key = str(load["key"])
             if table.runs_on is not None:
                 _of_an_engine(
-                    models, loras, key, resolved, instance, load, found_loras, source, unfit
-                )
+                    models, loras, key, resolved, instance, load, found_loras, source, unfit,
+                    allow_model_download,
+                )  # fmt: skip
                 continue
             entry = models.get(key)
             if entry is None:
@@ -305,19 +306,27 @@ def _of_an_engine(
     found_loras: list[tuple[Any, float]],
     source: str,
     unfit: list[dict[str, Any]],
+    allow_model_download: bool,
 ) -> None:
-    """What an agent needs whose model runs on an engine of a folder. wfpy
-    fetches none of it yet, so no permission lets a run download it; an
-    engine that lists no files, and does not look itself, needs nothing, and
-    is said only where an agent asks it for what it does not do (``unfit``)."""
+    """What an agent needs whose model runs on an engine of a folder. The
+    files an engine lists are wfpy's to fetch, by the grants of every model;
+    what an engine looks for itself is not yet, nor is a LoRA of one, so no
+    permission lets a run download it. An engine that lists no files, and does
+    not look itself, needs nothing, and is said only where an agent asks it for
+    what it does not do (``unfit``)."""
     from wfpy import _generation_runtime as gen
 
     table = resolved.model
     if gen.on_disk(table, resolved.host.env) is None and not unfit:
         return
     nothing = _said("ready", f"the {table.engine} engine downloads nothing", True)
+    held_back: dict[str, Any] = {
+        "pull": None, "mayDownload": {"allowed": False, "by": None, "file": None}
+    }  # fmt: skip
     if key not in models:
-        entry = _model_entry(table, resolved, None, None, load, source, False)
+        entry = _model_entry(table, resolved, None, None, load, source, allow_model_download)
+        if not gen.listed_files(table) or gen.token_fault(table):
+            entry.row.update(held_back)
         entry.request, entry.host = None, resolved.host
         entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
         models[key] = entry
@@ -331,10 +340,9 @@ def _of_an_engine(
             if entry.request is not None:
                 entry.request, unread = None, "only a run that loads the model looks for its files"
                 entry.on_disk = lambda: _said("unchecked", unread)
+            entry.row.update(held_back)
             loras[lora_key] = entry
         loras[lora_key].row["agents"].append(instance)
-    for entry in (models[key], *(e for k, e in loras.items() if k[-1] == key)):
-        entry.row.update(pull=None, mayDownload={"allowed": False, "by": None, "file": None})
 
 
 def _model_entry(
