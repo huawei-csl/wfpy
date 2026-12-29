@@ -146,6 +146,40 @@ def _edges(file: Path) -> list[tuple[str, str]]:
     return sorted((said(edge["from"]), said(edge["to"])) for edge in graph["edges"])
 
 
+#: A line that uses the name of a node again, and puts no node in it.
+USED_AGAIN = {
+    "for-range": "    for x in range(2):\n        pass\n",
+    "for-a-list": "    for x in ['a']:\n        pass\n",
+    "for-enumerate": "    for i, x in enumerate('ab'):\n        pass\n",
+    "for-its-number": "    for x, i in enumerate([Make()]):\n        pass\n",
+    "for-zip": "    for i, x in zip([Make()], ['a']):\n        pass\n",
+    "for-a-sorted-list": "    for x in sorted(['a', 'b']):\n        pass\n",
+    "for-a-comprehension": "    for x in [n + 1 for n in [1]]:\n        pass\n",
+    "with": "    with nullcontext(3) as x:\n        pass\n",
+    "with-nothing": "    with nullcontext() as x:\n        pass\n",
+    "import": "    import os as x\n",
+    "from-import": "    from os import path as x\n",
+    "def": "    def x():\n        pass\n",
+    "class": "    class x:\n        pass\n",
+    "case": "    match 3:\n        case x:\n            pass\n",
+    "case-inside": "    match [3]:\n        case [x]:\n            pass\n",
+    "handler": ("    try:\n        int('a')\n    except ValueError as x:\n        pass\n"),
+    "handler-that-leaves-a-loop": (
+        "    while True:\n        try:\n            int('a')\n        except ValueError as x:\n"
+        "            break\n"
+    ),
+    "walrus": "    print(x := 3)\n",
+    "value": "    x = 3\n",
+    "values": "    x, y = 1, 2\n",
+    "sum": "    x = y + 1\n",
+    "library": "    x = sys.getrecursionlimit()\n",
+    "in-an-if": "    if YES:\n        x = 3\n",
+    "in-a-loop": "    for _ in range(2):\n        x = 3\n",
+    "after-a-node-of-the-block-s": "    if YES:\n        x = Make()\n        x = 3\n",
+    "after-one-it-deletes": "    if YES:\n        x = Make()\n        del x\n",
+    "in-a-try": "    try:\n        x = 3\n    except ValueError:\n        pass\n",
+}
+
 #: What binds `x`, below `b = Take()`; the line goes right below it.
 MADE = {
     "plain": "    x = Make()\n",
@@ -197,6 +231,19 @@ MADE = {
     "if-true": "    if True:\n        x = Make()\n",
     "else-of-if-false": "    if False:\n        pass\n    else:\n        x = Make()\n",
     "a-case-that-takes-all": ("    match YES:\n        case True | _:\n            x = Make()\n"),
+    "made-again-below-another-use": ("    x = Make()\n    x = [Make()].pop()\n    x = Make()\n"),
+    "a-with-that-gives-another-node": (
+        "    x = Make()\n    with nullcontext(Make()) as x:\n        pass\n"
+    ),
+    "a-case-of-what-is-written": "    match 1:\n        case 1:\n            x = Make()\n",
+    "the-second-case-of-what-is-written": (
+        "    match 'b':\n        case 'a':\n            pass\n        case 'b' | 'c':\n"
+        "            x = Make()\n"
+    ),
+    "a-case-for-true-and-one-for-false": (
+        "    match YES:\n        case True:\n            x = Make()\n"
+        "        case False:\n            x = Make()\n"
+    ),
     "a-case-in-brackets": "    match YES:\n        case (_):\n            x = Make()\n",
     "the-other-branch-exits": "    if YES:\n        x = Make()\n    else:\n        sys.exit()\n",
     "the-other-branch-raises": (
@@ -288,6 +335,12 @@ IN_DOUBT: dict[str, tuple[str, str, str, bool]] = {
     "none-then-if": (
         "    x = None\n    if YES:\n        x = Make()\n",
         "    if YES:",
+        f"'x' is made inside an 'if' block (line %d). {FAILS}",
+        True,
+    ),
+    "a-loop-that-goes-on-once-it-is-made": (
+        "    for _ in range(1):\n        if YES:\n            x = Make()\n            continue\n",
+        "        if YES:",
         f"'x' is made inside an 'if' block (line %d). {FAILS}",
         True,
     ),
@@ -477,6 +530,167 @@ def test_a_node_a_block_may_not_make_is_connected_below_it_with_a_warning(
             _edges(file)
 
 
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("used", USED_AGAIN)
+def test_a_node_whose_name_a_value_takes_is_connected_above_it(
+    file: Path, used: str, form: str
+) -> None:
+    body = "    x = Make()\n    y = 0\n"
+    file.write_text(HEAD + body + USED_AGAIN[used], encoding="utf-8")
+    reply = _ask(file, "connect", **FORMS[form])
+    assert (reply.status, _warned(reply)) == ("ok", [])
+    assert file.read_text(encoding="utf-8").startswith(HEAD + body + LINE)
+    assert _edges(file) == [("make.Out", "b.In")]
+
+
+@pytest.mark.parametrize("used", ["for-range", "with", "import", "def", "case", "in-an-if"])
+def test_the_other_end_and_a_condition_follow_the_same_rule(file: Path, used: str) -> None:
+    text = HEAD + "    x = Make()\n    y = 0\n" + USED_AGAIN[used]
+    file.write_text(text, encoding="utf-8")
+    reply = _ask(file, "createIf", name="c", condition_expr="x.Out")
+    assert (reply.status, _warned(reply)) == ("ok", [])
+    _graph(file)
+
+    other = HEAD + "    a = Make()\n    x = Take()\n    y = 0\n" + USED_AGAIN[used]
+    file.write_text(other, encoding="utf-8")
+    ends = {"from_port": _actor("a", "Out"), "to_port": _actor("x", "In")}
+    reply = _ask(file, "connect", **ends)
+    assert (reply.status, _warned(reply)) == ("ok", [])
+    assert _edges(file) == [("a.Out", "take_1.In")]
+
+
+@pytest.mark.parametrize(
+    ("used", "words", "ends"),
+    [
+        ("    for x in made:\n        pass\n", "the 'for' block (line {1})", True),
+        ("    for x in names:\n        pass\n", "the 'for' block (line {1})", False),
+        ("    with given() as x:\n        pass\n", "the 'with' block (line {1})", True),
+        (
+            "    match made[0]:\n        case x:\n            pass\n",
+            "the 'match' block (line {1})",
+            True,
+        ),
+        ("    x = made[0]\n", "line {1}", True),
+        ("    x = max(made, key=id)\n", "line {1}", True),
+        ("    if YES:\n        x = names[0]\n", "line {2}", False),
+    ],
+    ids=["for-nodes", "for-names", "with", "case", "an-item", "a-library-s", "an-item-in-an-if"],
+)
+def test_a_line_that_may_take_the_name_from_its_node_is_said(
+    file: Path, used: str, words: str, ends: bool
+) -> None:
+    """What `made` holds is not read: the last node of the name is meant, and
+    the reply says that there may be none."""
+    above = (
+        "    made, names = [Make()], ['a']\n"
+        "    given = lambda: nullcontext(made[0])\n    x = Make()\n"
+    )
+    text = HEAD + above + used
+    file.write_text(text, encoding="utf-8")
+    first = len((HEAD + above).splitlines())
+    reply = _ask(file, "connect", **FORMS["by-port"])
+    said = words.replace("{1}", str(first + 1)).replace("{2}", str(first + 2))
+    assert (reply.status, _warned(reply)) == (
+        "ok",
+        [f"Connected, but {said} uses 'x' again. If it puts no node in 'x', this line fails."],
+    )
+    assert file.read_text(encoding="utf-8") == text + LINE
+    if ends:
+        assert _edges(file) == [("x.Out", "b.In")]
+    else:
+        with pytest.raises(AttributeError):
+            _edges(file)
+
+
+def test_the_next_turn_of_a_line_is_the_same_line(file: Path) -> None:
+    body = "    made = [Make()]\n    for _ in range(2):\n        x = made[0]\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    assert _warned(_ask(file, "connect", **FORMS["by-port"])) == []
+    assert _edges(file) == [("x.Out", "b.In")]
+
+
+def test_a_loop_that_makes_its_node_each_turn_uses_no_name_again(file: Path) -> None:
+    body = "    made = [Make()]\n    for _ in range(2):\n        for x in made:\n            pass\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    line = len(HEAD.splitlines()) + 3
+    assert _warned(_ask(file, "connect", **FORMS["by-port"])) == [
+        f"Connected, but 'x' is made by a 'for' loop (line {line}). "
+        "If that loop goes over nothing, this line fails."
+    ]
+
+
+def test_an_item_is_read_below_the_lines_that_fill_its_list(file: Path) -> None:
+    body = "    made = []\n    for _ in range(2):\n        made.append(Make())\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "connect", from_expr="made[1].Out", to_expr="b.In")
+    assert (reply.status, _warned(reply)) == ("ok", [])
+    assert file.read_text(encoding="utf-8") == (HEAD + body + "    connect(made[1].Out, b.In)\n")
+    assert _edges(file) == [("make_1.Out", "b.In")]
+
+
+@pytest.mark.parametrize("used", [name for name in USED_AGAIN if name != "walrus"])
+def test_a_node_a_block_may_not_make_is_connected_above_the_next_use(file: Path, used: str) -> None:
+    body = "    if YES:\n        x = Make()\n    y = 0\n"
+    file.write_text(HEAD + body + USED_AGAIN[used], encoding="utf-8")
+    line = len(HEAD.splitlines()) + 1
+    reply = _ask(file, "connect", **FORMS["by-port"])
+    assert (reply.status, _warned(reply)) == (
+        "ok",
+        [
+            f"Connected, but 'x' is made inside an 'if' block (line {line}). "
+            "If that block does not run, this line fails."
+        ],
+    )
+    assert file.read_text(encoding="utf-8").startswith(HEAD + body + LINE)
+    assert _edges(file) == [("make.Out", "b.In")]
+
+
+@pytest.mark.parametrize("used", ["value", "for-range", "import", "def"])
+@pytest.mark.parametrize("op", ["wrapInIf", "wrapInLoop"])
+def test_a_wrap_keeps_a_connection_above_the_next_use_of_its_other_node(
+    file: Path, op: str, used: str
+) -> None:
+    condition = "condition_expr" if op == "wrapInIf" else "iterable_expr"
+    value = '"Go"' if op == "wrapInIf" else '"Items"'
+    file.write_text(
+        HEAD + "    x = Make()\n    c = Take()\n    connect(x.Out, c.In)\n" + USED_AGAIN[used],
+        encoding="utf-8",
+    )
+    reply = _ask(file, op, node_names=["c"], **{condition: value})
+    assert (reply.status, _warned(reply)) == ("ok", [])
+    assert [end.split(":")[-1] for end, _to in _edges(file)] == ["make.Out"]
+
+
+def test_a_wrap_below_the_next_use_of_the_other_node_says_so(file: Path) -> None:
+    """`c` is read by the condition's line, which is below the second `x`."""
+    file.write_text(
+        HEAD + "    x = Make()\n    c = Take()\n    connect(x.Out, c.In)\n    x = 3\n"
+        "    n = Make()\n",
+        encoding="utf-8",
+    )
+    line = len(HEAD.splitlines()) + 2  # `x = 3`, once `c` and its connection went down
+    reply = _ask(file, "wrapInIf", node_names=["c"], condition_expr="n.Out")
+    assert (reply.status, _warned(reply)) == (
+        "ok",
+        [f"Wrapped, but line {line} uses 'x' again. If it puts no node in 'x', this line fails."],
+    )
+
+
+def test_a_line_that_fills_a_list_stays_above_whatever_is_in_doubt(file: Path) -> None:
+    body = "    made = []\n    if NO:\n        del b\n    made.append(Make())\n"
+    file.write_text(HEAD + body, encoding="utf-8")
+    reply = _ask(file, "connect", from_expr="made[0].Out", to_expr="b.In")
+    line = len(HEAD.splitlines()) + 2
+    assert (reply.status, _warned(reply)) == (
+        "ok",
+        [
+            f"Connected, but 'b' may be gone below the 'if' block (line {line}). "
+            "If that block deletes it or gives it another value, this line fails."
+        ],
+    )
+    assert _edges(file) == [("make.Out", "b.In")]
+
+
 def test_a_star_import_leaves_a_builtin_s_name_in_doubt(file: Path) -> None:
     """`range` may be the star's: whether the loop goes is not known."""
     body = "    for _ in range(1):\n        x = Make()\n"
@@ -544,6 +758,14 @@ NO_PLACE: dict[str, tuple[str, str]] = {
     ),
     "below-a-break": (
         "    while True:\n        break\n        x = Make()\n",
+        f"'x' cannot be connected: what makes it never runs (line {{3}}). {UP}",
+    ),
+    "in-a-loop-over-nothing": (
+        "    for _ in ():\n        x = Make()\n",
+        f"'x' cannot be connected: what makes it never runs (line {{2}}). {UP}",
+    ),
+    "in-a-case-that-is-not-it": (
+        "    match 1:\n        case 2:\n            x = Make()\n",
         f"'x' cannot be connected: what makes it never runs (line {{3}}). {UP}",
     ),
     "a-return-on-its-line": (
@@ -838,6 +1060,13 @@ OTHERS_IN_DOUBT: dict[str, tuple[str, str, dict[str, Any], str]] = {
         {"name": "c", "iterable_expr": "x.Out"},
         f"Added, but 'x' {IN_AN_IF}",
     ),
+    "createIf-of-a-handler-s-name": (
+        "    try:\n        n = 'Go'\n    except ValueError as n:\n        pass\n",
+        "createIf",
+        {"name": "c", "condition_expr": "n"},
+        "Added, but 'n' is made inside a 'try' block (line {1}). "
+        "If that block stops before it, this line fails.",
+    ),
     "createIf-of-a-walrus": (
         "    [(x := Make()) for _ in Items]\n",
         "createIf",
@@ -852,7 +1081,7 @@ OTHERS_IN_DOUBT: dict[str, tuple[str, str, dict[str, Any], str]] = {
         f"Added, but 'n' {IN_AN_IF}",
     ),
     "createNode-of-two-cases": (
-        "    match YES:\n        case True:\n            n = 1\n        case False:\n"
+        "    match YES:\n        case 1:\n            n = 1\n        case 2:\n"
         "            n = 2\n    y = 1\n",
         "createNode",
         {"type": "Sized", "name": "c", "expressions": {"size": "n"}},
@@ -1053,18 +1282,17 @@ UNNAMED = {
     ),
     "in-a-connect": ("    connect(Make().Out, b.In)\n", "make", "make = Make()"),
     "in-a-helper": ("    nodes = [*pair()]\n", "make_1", "make_1 = Make()"),
-    "a-name-given-twice": ("    x = Make()\n    x = Make()\n", "make", "make = Make()"),
-    "a-turn-of-a-loop": (
-        "    for _ in range(2):\n        x = Make()\n",
-        "make",
-        "make = Make()",
-    ),
-    "a-name-given-again-in-a-block": (
-        "    if YES:\n        x = Make()\n    if YES:\n        x: Make = Make()\n",
-        "make",
-        "make = Make()",
-    ),
     "a-workflow": ("    kids = [child() for _ in range(2)]\n", "child", "child_node = child()"),
+}
+
+#: A node a line names, and another line, or the next turn, uses the name again.
+LOST = {
+    "a-name-given-twice": "    x = Make()\n    x = Make()\n",
+    "a-turn-of-a-loop": "    for _ in range(2):\n        x = Make()\n",
+    "given-again-in-a-block": (
+        "    if YES:\n        x = Make()\n    if YES:\n        x: Make = Make()\n"
+    ),
+    "given-to-a-value": "    x = Make()\n    x = 3\n",
 }
 
 CHILD = """
@@ -1100,6 +1328,27 @@ def test_a_node_the_code_never_names_is_refused_in_words(
     )
     assert reply.diagnostic == {"code": "parse_error", "details": {"endpoint": f"{name}.Out"}}
     assert file.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("op", ["connect", "checkConnection"])
+@pytest.mark.parametrize("form", ["by-expression", "by-port"])
+@pytest.mark.parametrize("row", LOST)
+def test_a_node_whose_name_is_used_again_is_refused_in_words(
+    file: Path, row: str, form: str, op: str
+) -> None:
+    file.write_text(HEAD + LOST[row] + "    d = Take()\n", encoding="utf-8")
+    assert "make" in [node["id"].split(":")[-1] for node in _graph(file)["nodes"]]
+    ends: dict[str, Any] = (
+        {"from_expr": "make.Out", "to_expr": "d.In"}
+        if form == "by-expression"
+        else {"from_port": _actor("make", "Out"), "to_port": _actor("d", "In")}
+    )
+    reply = _ask(file, op, **ends)
+    assert (reply.status, reply.message) == (
+        "error",
+        "'make' has no name of its own: the code uses 'x' again. "
+        "Give each its own name in the file, then connect it again.",
+    )
 
 
 @pytest.mark.parametrize("name", ["maek", "make", "make_1", "take_1", "len"])
@@ -1275,6 +1524,73 @@ def test_an_if_or_a_loop_is_written_by_a_name_the_file_can_say(
     assert f"    {line.format(says[called])}\n" in text
     assert text.startswith(after.get(called, imports))
     assert _controls(file) == before + 1
+
+
+@pytest.mark.parametrize("op", CONTROLS)
+@pytest.mark.parametrize(
+    ("deleted", "written_by", "added"),
+    [("if_, loop", "wfpy.", "import wfpy\n"), ("if_, loop, wfpy", None, "")],
+    ids=["the-names", "the-module-too"],
+)
+def test_a_name_the_file_deletes_is_not_written(
+    file: Path, op: str, deleted: str, written_by: str | None, added: str
+) -> None:
+    called, args, line = CONTROLS[op]
+    imports = BASE.replace("task", "if_, loop, task")
+    text = imports + f"\nwfpy = 1\ndel {deleted}\n" + TASKS.format(w="")
+    if written_by is not None:
+        text = text.replace("\nwfpy = 1", "")
+    file.write_text(text, encoding="utf-8")
+    reply = _ask(file, op, **args)
+    if written_by is None:
+        assert reply.message.startswith(f"This file uses the names '{called}' and 'wfpy' for its")
+        assert file.read_text(encoding="utf-8") == text
+        return
+    assert (reply.status, reply.message) == ("ok", "ok")
+    assert f"    {line.format(written_by + called)}\n" in file.read_text(encoding="utf-8")
+    assert _controls(file) == 1
+
+
+@pytest.mark.parametrize(
+    ("lines", "local", "said"),
+    [
+        ("\ndel connect\n", "", "This file deletes the name 'connect'. Take it out of that line"),
+        (
+            "",
+            "    connect = Make()\n",
+            "A node of this workflow is named 'connect'. Give it another name",
+        ),
+    ],
+    ids=["deleted", "a-node-of-the-name"],
+)
+def test_a_connection_the_name_connect_cannot_write_is_refused_in_words(
+    file: Path, lines: str, local: str, said: str
+) -> None:
+    text = BASE + lines + TASKS.format(w="") + local + "    b = Take()\n"
+    text = text.replace("Take", "Make")
+    file.write_text(text, encoding="utf-8")
+    reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "Out"))
+    assert (reply.status, reply.message) == ("error", f"{said}, then try again.")
+    assert file.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize(
+    ("lines", "local"),
+    [
+        ("\ndel connect\nfrom wfpy import connect\n", ""),
+        ("\nif not connect:\n    del connect\n", ""),
+        ("\nimport wfpy\ndel connect\n", "    connect = wfpy.connect\n"),
+        ("\nimport wfpy\n", "    connect = lambda a, b: wfpy.connect(a, b)\n"),
+        ("\nimport wfpy\n", "    def connect(a, b):\n        wfpy.connect(a, b)\n"),
+    ],
+    ids=["imported-again", "deleted-in-a-block", "wfpy-s-own", "a-lambda", "a-function"],
+)
+def test_a_name_connect_that_does_connect_is_used(file: Path, lines: str, local: str) -> None:
+    text = BASE + lines + TASKS.format(w="").replace("    x = ", local + "    x = ")
+    file.write_text(text + "    b = Make()\n", encoding="utf-8")
+    reply = _ask(file, "connect", from_port=_actor("x", "Out"), to_port=_actor("b", "Out"))
+    assert (reply.status, reply.message) == ("ok", "ok")
+    assert _edges(file) == [("x.Out", "b.Out")]
 
 
 @pytest.mark.parametrize("op", CONTROLS)

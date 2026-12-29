@@ -55,10 +55,13 @@ from wfpy._sure_names import (
     Reading,
     bound_again_in,
     bound_in,
+    deleted_in,
     doubt_at,
+    givers,
     locals_of,
     place_of,
     surely_runs,
+    word_of,
 )
 from wfpy.types import (
     ResourceNames,
@@ -1191,6 +1194,123 @@ def _param_names(fn: cst.FunctionDef) -> list[str]:
     return [param.name.value for param in every]
 
 
+def _on_many_lines(stmt: cst.ImportFrom) -> bool:
+    """Whether the names of `stmt` stand in brackets over more than one line,
+    where each may have a comment."""
+    return any(isinstance(gap, cst.ParenthesizedWhitespace) for gap in _import_gaps(stmt))
+
+
+def _import_gaps(stmt: cst.ImportFrom) -> list[cst.BaseParenthesizableWhitespace]:
+    """What stands between the brackets of `stmt` around its names: before the
+    first, after each one's comma, and after the last; empty without brackets."""
+    if stmt.lpar is None or stmt.rpar is None or isinstance(stmt.names, cst.ImportStar):
+        return []
+    gaps = [stmt.lpar.whitespace_after]
+    for alias in stmt.names:
+        gaps.append(
+            alias.comma.whitespace_after
+            if isinstance(alias.comma, cst.Comma)
+            else stmt.rpar.whitespace_before
+        )
+    return gaps
+
+
+def _with_imported_name(stmt: cst.ImportFrom, name: str) -> cst.ImportFrom:
+    """`stmt`, whose names stand in brackets, with `name` among them: where the
+    order of the others puts it, else last, laid out as they are. A comment at
+    the end of a line stays with the name of that line, and one above a name
+    above it."""
+    assert not isinstance(stmt.names, cst.ImportStar)
+    assert stmt.lpar is not None and stmt.rpar is not None
+    aliases = list(stmt.names)
+    gaps = _import_gaps(stmt)
+    held = [str(cst.ensure_type(alias.name, cst.Name).value) for alias in aliases]
+    at = len(held)
+    for key in (str, str.casefold):
+        if held == sorted(held, key=key):
+            at = sum(key(other) <= key(name) for other in held)
+            break
+    gap, last = gaps[at], at == len(held)
+    space = cst.SimpleWhitespace(" ")
+    before: cst.BaseParenthesizableWhitespace
+    after: cst.BaseParenthesizableWhitespace
+    if not isinstance(gap, cst.ParenthesizedWhitespace):
+        before, after = (space, gap) if last else (gap, space)
+    elif not last and gap.first_line.comment is None and not gap.empty_lines and not all(
+        isinstance(one, cst.ParenthesizedWhitespace) for one in gaps[:-1]
+    ):
+        before, after = gap, space  # Several names a line.
+    else:
+        inner = next(
+            (one for one in gaps[:-1] if isinstance(one, cst.ParenthesizedWhitespace)), gap
+        )
+        before = gap.with_changes(empty_lines=[], indent=inner.indent, last_line=inner.last_line)
+        after = gap.with_changes(first_line=cst.TrailingWhitespace())
+    ended = isinstance(aliases[-1].comma, cst.Comma)
+    aliases.insert(at, cst.ImportAlias(name=cst.Name(name)))
+    gaps[at : at + 1] = [before, after]
+    written = [
+        alias.with_changes(
+            comma=(
+                alias.comma if isinstance(alias.comma, cst.Comma) else cst.Comma()
+            ).with_changes(whitespace_after=gaps[index + 1])
+            if ended or index < len(aliases) - 1
+            else cst.MaybeSentinel.DEFAULT
+        )
+        for index, alias in enumerate(aliases)
+    ]
+    return stmt.with_changes(
+        names=written,
+        lpar=stmt.lpar.with_changes(whitespace_after=gaps[0]),
+        rpar=stmt.rpar if ended else stmt.rpar.with_changes(whitespace_before=gaps[-1]),
+    )
+
+
+def _binding(
+    stmts: Sequence[cst.BaseStatement], names: Iterable[str]
+) -> list[tuple[cst.BaseStatement, str]]:
+    """Each of `stmts` that binds one of `names`, with the name."""
+    return [(stmt, name) for stmt in stmts for name in names if name in bound_in(stmt)]
+
+
+def _last_filling(block: cst.IndentedBlock, reads: Sequence[cst.BaseExpression]) -> int:
+    """The index below the last statement of `block` that may change what a
+    name of which `reads` reads an item (`made[1].Out`) holds: 0 where none
+    does. It calls a method of the name, gives the name to a function, or
+    writes an item of it."""
+    names: set[str] = set()
+    changes = False
+
+    class _Items(cst.CSTVisitor):
+        def visit_Subscript(self, node: cst.Subscript) -> None:
+            if isinstance(node.value, cst.Name):
+                names.add(node.value.value)
+
+    class _Changes(cst.CSTVisitor):
+        def visit_Call(self, node: cst.Call) -> None:
+            nonlocal changes
+            if _dotted_name(node.func).rpartition(".")[2] == "connect":
+                return
+            given = [arg.value for arg in node.args]
+            if isinstance(node.func, cst.Attribute):
+                given.append(node.func.value)
+            changes = changes or any(isinstance(e, cst.Name) and e.value in names for e in given)
+
+        def visit_AssignTarget(self, node: cst.AssignTarget) -> None:
+            nonlocal changes
+            to = node.target
+            if isinstance(to, cst.Subscript) and isinstance(to.value, cst.Name):
+                changes = changes or to.value.value in names
+
+    for expr in reads:
+        expr.visit(_Items())
+    for index in range(len(block.body) - 1, -1, -1) if names else ():
+        block.body[index].visit(_Changes())
+        if changes:
+            return index + 1
+    return 0
+
+
 def _declared_outer(node: cst.CSTNode) -> set[str]:
     """The names `node` declares `global` or `nonlocal`, a function in it
     included."""
@@ -1259,15 +1379,21 @@ def _connect_calls(stmt: cst.CSTNode) -> list[cst.Call] | None:
 
 
 def unknown_node_refusal(
-    name: str, endpoint: str, made_by: str | None = None
+    name: str, endpoint: str, made_by: str | None = None, lost: str | None = None
 ) -> tuple[str, str, dict[str, Any]]:
     """The code, message and details of a connection's refusal for its end
     `endpoint`, whose node `name` no line of the workflow can name. `made_by`
     is the call that makes the node, where the drawing shows it under a name
     wfpy gave it (`[Take() for ...]`: `take`, `take_1`); without it the name
-    is nowhere, in the code or in the drawing."""
+    is nowhere, in the code or in the drawing. `lost` is the name a line gave
+    the node, and another line, or the next turn of a loop, uses again."""
     message = f"unknown node: {name}"
-    if made_by is not None:
+    if lost is not None:
+        message = (
+            f"'{name}' has no name of its own: the code uses '{lost}' again. "
+            "Give each its own name in the file, then connect it again."
+        )
+    elif made_by is not None:
         # `child = child()` would hide the workflow it calls.
         given = f"{name}_node" if made_by.partition("(")[0] == name else name
         message = (
@@ -2563,6 +2689,7 @@ class RewriteEngine:
         # one the decorator refuses as the edit leaves it.
         self.warnings: list[dict[str, Any]] = []
         self._read_origins: tuple[str, Origins] | None = None
+        self._call_makes: dict[str, bool | None] = {}
         # The sidecar's `checkConnection`: a `connect` nothing is written of.
         self.dry_run = False
         # Inside an op: an op another op calls is checked with it, once.
@@ -2898,19 +3025,61 @@ class RewriteEngine:
         return self._strip_placeholder_pass(updated)
 
     def _reading(
-        self, fn: cst.FunctionDef, names: Iterable[str], *, nodes: bool = False, proves: bool = True
+        self,
+        fn: cst.FunctionDef,
+        names: Iterable[str],
+        *,
+        nodes: Iterable[str] = (),
+        proves: bool = True,
     ) -> Reading:
         """The ways through the body of workflow `fn` for `names`
         (`_sure_names`). A parameter is bound from the start."""
         body = cst.ensure_type(fn.body, cst.IndentedBlock)
-        given = _param_names(fn)
-        return Reading(body, sorted(names), given, self._origins(), nodes=nodes, proves=proves)
+        return Reading(
+            body,
+            sorted(names),
+            _param_names(fn),
+            self._origins(),
+            nodes=nodes,
+            makes=self._makes_node,
+            proves=proves,
+        )
+
+    def _makes_node(self, callee: cst.BaseExpression) -> bool | None:
+        """`_unread_blocks`' word on a call, each callee asked once."""
+        said = _expr_to_code(callee)
+        if said not in self._call_makes:
+            self._call_makes[said] = self._unread_reader().makes_node(callee)[0]
+        return self._call_makes[said]
+
+    @staticmethod
+    def _as_nodes(reads: Sequence[cst.BaseExpression], names: Iterable[str]) -> frozenset[str]:
+        """Those of `names` that `reads` reads a port of (`x.Out`, not
+        `x.get()`), and so are to hold a node."""
+        found: set[str] = set()
+
+        class _Ports(cst.CSTVisitor):
+            def visit_Call(self, node: cst.Call) -> bool:
+                if isinstance(node.func, cst.Attribute):
+                    node.func.value.visit(self)
+                for arg in node.args:
+                    arg.visit(self)
+                return False
+
+            def visit_Attribute(self, node: cst.Attribute) -> None:
+                if isinstance(node.value, cst.Name):
+                    found.add(node.value.value)
+
+        for expr in reads:
+            expr.visit(_Ports())
+        return frozenset(found.intersection(names))
 
     def _origins(self) -> Origins:
         """Where the names of the file come from, as it was read: a line an
         edit writes changes nothing of it."""
         if self._read_origins is None or self._read_origins[0] is not self.source_text:
             self._read_origins = (self.source_text, Origins(self.module))
+            self._call_makes = {}
         return self._read_origins[1]
 
     def _local_reads(
@@ -2944,27 +3113,39 @@ class RewriteEngine:
         looks = [(block, self._find_insert_index(list(block.body), kind)) for block in blocks]
         if not names:
             return looks[0]
+        # `made[1]` is there once the lines that fill `made` have run.
+        filled = {id(block): _last_filling(block, reads) for block in blocks}
         places: list[tuple[cst.IndentedBlock, int]] = []
         for block, look in looks:
             first = self._first_non_docstring_index(list(block.body))
-            below = 0
+            below = filled[id(block)]
             for index, stmt in enumerate(block.body):
-                if not bound_in(stmt).isdisjoint(names):
+                if index >= below and not bound_in(stmt).isdisjoint(names):
                     below = index + 1
             at = max(look, below)
             tried = (at, below, *range(at + 1, len(block.body) + 1), *range(at - 1, first - 1, -1))
             places.extend((block, index) for index in dict.fromkeys(tried) if index >= first)
         # A name that never holds a node (`x = 3`) is connected as written.
-        for nodes in (True, False) if kind == "connect" else (False,):
+        for nodes in self._as_nodes(reads, names), frozenset[str]():
             reading = self._reading(fn, names, nodes=nodes)
             possible = [at for at in places if reading.possible(reading.at(*at))]
             # Above the last statement that gives a name its node, the name is
             # another node's.
-            lasts = {id(block): self._last_making(block, names, nodes) for block in blocks}
+            lasts = {
+                id(block): max(filled[id(block)], self._last_making(block, names, nodes))
+                for block in blocks
+            }
             possible.sort(key=lambda at: at[1] < lasts[id(at[0])])
             for block, index in possible:
                 if index >= lasts[id(block)] and reading.sure(reading.at(block, index)):
                     return block, index
+            # None is sure: above a line that uses a name again, if one can be.
+            possible.sort(
+                key=lambda at: (
+                    at[1] < lasts[id(at[0])],
+                    len(_binding(at[0].body[lasts[id(at[0])] : at[1]], names)),
+                )
+            )
             for block, index in possible:
                 if not any(
                     doubt.kind == "later"
@@ -2977,27 +3158,40 @@ class RewriteEngine:
         return None
 
     def _last_making(
-        self, block: cst.IndentedBlock, names: Sequence[str], nodes: bool
+        self, block: cst.IndentedBlock, names: Sequence[str], nodes: frozenset[str]
     ) -> int:
-        """The index below the last statement of `block` that may give one of
-        `names` a node (a value, without `nodes`): 0 where none does."""
+        """The index below the last statement of `block` that may leave a node
+        of its own in one of `names` (a value, for one not in `nodes`): 0
+        where none does."""
         origins = self._origins()
         for index in range(len(block.body) - 1, -1, -1):
             stmt = block.body[index]
             own = bound_in(stmt).intersection(names)
             if not own:
                 continue
-            alone = Reading(cst.IndentedBlock([stmt]), sorted(own), (), origins, nodes=nodes)
-            if any(alone.ever(name) for name in own):
+            alone = Reading(
+                cst.IndentedBlock([stmt]),
+                sorted(own),
+                (),
+                origins,
+                nodes=nodes,
+                makes=self._makes_node,
+            )
+            if any(name in way for way in alone.behind(stmt) for name in own):
                 return index + 1
         return 0
 
     def _doubts(
-        self, fn: cst.FunctionDef, name: str, block: cst.IndentedBlock, index: int, nodes: bool
+        self,
+        fn: cst.FunctionDef,
+        name: str,
+        block: cst.IndentedBlock,
+        index: int,
+        nodes: frozenset[str],
     ) -> list[Doubt]:
         """Why `name` may not be bound at `index` of `block`, a block of
         workflow `fn`: one reason, or none where it is sure to be."""
-        for holds_node in (True, False) if nodes else (False,):
+        for holds_node in nodes.intersection([name]), frozenset[str]():
             reading = self._reading(fn, [name], nodes=holds_node)
             ways = reading.at(block, index)
             if reading.sure(ways):
@@ -3013,7 +3207,6 @@ class RewriteEngine:
         reads: Sequence[cst.BaseExpression],
         did: str,
         *,
-        kind: str = "node",
         only: Iterable[str] | None = None,
     ) -> None:
         """Say of each name `reads` reads that it may not be bound at `stmt`, a
@@ -3024,10 +3217,11 @@ class RewriteEngine:
         place = place_of(body, stmt)
         if place is None:
             return
-        for name in self._local_reads(fn, reads):
+        names = self._local_reads(fn, reads)
+        for name in names:
             if only is not None and name not in only:
                 continue
-            for doubt in self._doubts(fn, name, *place, nodes=kind == "connect"):
+            for doubt in self._doubts(fn, name, *place, self._as_nodes(reads, names)):
                 line = self._line_of(doubt.node) if doubt.kind != "later" else None
                 self._warn(doubt.said(self._said(did), name, line), name, line)
 
@@ -3110,7 +3304,8 @@ class RewriteEngine:
         goes (`_place`). Another line that reads such a node above it is not
         moved, since what it does is not known: the edit is refused where that
         line always runs (or `strict`), for the file would fail, and says so
-        (`warnings`) where it may not."""
+        (`warnings`) where it may not. So is a connection that would come below
+        a line that uses the name of its other node again."""
         fn, body = self._get_workflow_body(workflow)
         lifted: list[cst.BaseStatement] = []
         left: list[tuple[Missed, bool]] = []
@@ -3127,7 +3322,9 @@ class RewriteEngine:
                     left.append((found, sure))
         lifted.sort(key=lambda up: next(i for i, stmt in enumerate(body.body) if stmt is up))
         written: list[tuple[cst.BaseStatement, list[cst.BaseExpression]]] = []
+        passed: list[tuple[cst.BaseStatement, str]] = []
         for stmt in lifted:
+            stood = next(i for i, own in enumerate(body.body) if own is stmt)
             kept = body.with_changes(body=[own for own in body.body if own is not stmt])
             without = fn.with_changes(body=kept)
             ends = [arg.value for call in _connect_calls(stmt) or [] for arg in call.args]
@@ -3135,10 +3332,21 @@ class RewriteEngine:
             if place is None:
                 self._refuse_no_place(without, kept, ends, refused)
             at = place[1]
+            others = [name for name in self._local_reads(fn, ends) if name not in moved]
+            passed += _binding(kept.body[stood:at], others)
             lines = [*kept.body[:at], stmt, *kept.body[at:]]
             fn, body = without, kept.with_changes(body=lines)
             fn = fn.with_changes(body=body)
             written.append((stmt, ends))
+        if strict and passed:
+            line = self._line_of(passed[0][0])
+            raise RewriteError(
+                message=(
+                    f"{refused}: {f'line {line}' if line is not None else 'a line'} uses "
+                    f"'{passed[0][1]}' again. Give each its own name in the file, then try again."
+                ),
+                diagnostic={"code": "node_not_sure", "name": passed[0][1]},
+            )
         for found, sure in left:
             if not sure and not strict:
                 continue
@@ -3154,7 +3362,10 @@ class RewriteEngine:
             )
         self._replace_node(self._get_workflow_body(workflow)[0], fn)
         for stmt, ends in written:
-            self._warn_in_doubt(workflow, stmt, ends, did, kind="connect", only=moved)
+            self._warn_in_doubt(workflow, stmt, ends, did, only=moved)
+        for user, name in passed:
+            line = self._line_of(user)
+            self._warn(Doubt("again", word_of(user), user).said(did, name, line), name, line)
         for found, _sure in left:
             line = self._line_of(found.stmt)
             where = f"line {line}" if line is not None else "a line above"
@@ -6492,7 +6703,8 @@ class RewriteEngine:
         than added as a second line, because that is what the examples and the
         hand-written workflows look like, and a rewriter should leave a file
         looking the way its author would have written it. Import order within
-        the statement is kept alphabetical for the same reason.
+        the statement is kept alphabetical for the same reason; one written on
+        many lines keeps its lines and every comment (`_with_imported_name`).
 
         A star import already covers everything, and an aliased import
         (`from wfpy import task as t`) is left alone: the name is in scope under
@@ -6540,6 +6752,13 @@ class RewriteEngine:
                 missing = [name for name in wanted if name not in present and name not in aliased]
                 if not missing:
                     return module
+                if _on_many_lines(stmt):
+                    folded = stmt
+                    for name in missing:
+                        folded = _with_imported_name(folded, name)
+                    statements[position] = folded
+                    body[index] = line.with_changes(body=statements)
+                    return module.with_changes(body=body)
                 merged = sorted(
                     [*stmt.names, *[cst.ImportAlias(name=cst.Name(name)) for name in missing]],
                     key=lambda alias: alias.name.value if isinstance(alias.name, cst.Name) else "",
@@ -6683,10 +6902,11 @@ class RewriteEngine:
         new_stmt_body = self._strip_placeholder_pass([*block.body[:at], stmt, *block.body[at:]])
         new_block = block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
+        self._refuse_hidden_connect(fn)
         if not self._binds("connect", fn):
             # A file that says `wfpy.connect`, or connects nothing yet.
             self._set_module(self._ensure_import(self.module, "wfpy", ["connect"], plain=True))
-        self._warn_in_doubt(workflow, stmt, ends, "Connected", kind="connect")
+        self._warn_in_doubt(workflow, stmt, ends, "Connected")
 
     def connection_written(
         self,
@@ -9365,20 +9585,24 @@ class RewriteEngine:
         drawn = name in self.instance_types(workflow=workflow)
         if bound:
             return None if drawn else unknown_node_refusal(name, expr)
-        return unknown_node_refusal(name, expr, self._call_making(fn, name, drawn=drawn))
+        return unknown_node_refusal(name, expr, *self._call_making(fn, name, drawn=drawn))
 
-    def _call_making(self, fn: cst.FunctionDef, name: str, *, drawn: bool) -> str | None:
+    def _call_making(
+        self, fn: cst.FunctionDef, name: str, *, drawn: bool
+    ) -> tuple[str | None, str | None]:
         """The call of workflow `fn`, or of a function of this file it calls,
         that makes the node the runtime names `name` (`graph.register_actor`:
         the class's name in lower case, numbered) because no line names it, as
-        a line that names it would write the call. A call that is given a name
-        (`a = Take()`) is none, unless another line, or another turn of its
-        loop, binds the name again, or the static reading draws `name`
-        (`drawn`)."""
+        a line that names it would write the call, and the name it lost. A
+        call that is given a name (`a = Take()`) is none, unless another line,
+        or another turn of its loop, binds the name again, or the static
+        reading draws `name` (`drawn`)."""
         engine = self
         found: list[cst.Call] = []
         called: set[str] = set()
-        again = bound_again_in(fn.body) | _declared_outer(fn)
+        lost: list[tuple[cst.BaseExpression, str]] = []
+        again = bound_again_in(fn.body)
+        outer = _declared_outer(fn)
 
         class _Calls(cst.CSTVisitor):
             def __init__(self) -> None:
@@ -9386,7 +9610,11 @@ class RewriteEngine:
                 self.loops = 0
 
             def _name(self, target: cst.BaseExpression, value: cst.BaseExpression) -> None:
-                if isinstance(target, cst.Name) and target.value not in again and not self.loops:
+                if not isinstance(target, cst.Name) or target.value in outer:
+                    return
+                if target.value in again or self.loops:
+                    lost.append((value, target.value))
+                else:
                     self.named.append(value)
 
             def on_visit(self, node: cst.CSTNode) -> bool:
@@ -9428,9 +9656,12 @@ class RewriteEngine:
             if isinstance(stmt, cst.FunctionDef) and stmt.name.value in called:
                 stmt.visit(_Calls())
         if not found:
-            return None
-        call = found[0]
-        return f"{_dotted_name(call.func)}({'...' if call.args else ''})"
+            return None, None
+        names = {id(value): given for value, given in lost}
+        # One the code names nowhere is the one meant, where there is one.
+        call = next((call for call in found if id(call) not in names), found[0])
+        made_by = f"{_dotted_name(call.func)}({'...' if call.args else ''})"
+        return made_by, names.get(id(call))
 
     def _refuse_no_node(self, fn: cst.FunctionDef, name: str, workflow: str | None) -> None:
         """Refuse an edit that names what makes no node (`_makes_no_node`): no
@@ -10116,7 +10347,7 @@ class RewriteEngine:
         through the module, by the name the file imports wfpy by, else by a
         name the file binds nowhere, which `_import_control` imports. Refused
         where the file has another use for every such name."""
-        hidden = {new} | locals_of(fn) | self._scope_bindings(fn)
+        hidden = {new} | locals_of(fn) | self._scope_bindings(fn) | self._deleted_names()
         origins = _top_level_origins(self.module)
         stars = [
             star
@@ -10162,6 +10393,33 @@ class RewriteEngine:
                 f"'from wfpy import {called} as wfpy_{called.rstrip('_')}', then try again."
             ),
             diagnostic={"code": "name_exists", "name": called},
+        )
+
+    def _deleted_names(self, *, surely: bool = False) -> set[str]:
+        """The names a line of the file's top level deletes, and no line below
+        it gives again: gone when the workflow is built. `surely` leaves out
+        those a block deletes, which may not run."""
+        gone: set[str] = set()
+        for stmt in self.module.body:
+            gone -= bound_in(stmt)
+            if not surely or isinstance(stmt, cst.SimpleStatementLine):
+                gone |= deleted_in(stmt)
+        return gone
+
+    def _refuse_hidden_connect(self, fn: cst.FunctionDef) -> None:
+        """Refuse to write `connect(...)` into workflow `fn` where the name is
+        a node there, or gone: the file would fail. It is written so, and by
+        no other name, because the static reading knows it so."""
+        reading = self._reading(fn, ["connect"])
+        if any(reading.given_by(giver).get("connect") for giver in givers(fn.body)):
+            message = "A node of this workflow is named 'connect'. Give it another name"
+        elif "connect" in self._deleted_names(surely=True) and "connect" not in locals_of(fn):
+            message = "This file deletes the name 'connect'. Take it out of that line"
+        else:
+            return
+        raise RewriteError(
+            message=f"{message}, then try again.",
+            diagnostic={"code": "name_exists", "name": "connect"},
         )
 
     def _import_control(self, callee: cst.Name | cst.Attribute) -> None:
