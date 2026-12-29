@@ -544,6 +544,9 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
             message="missing source or target endpoint", diagnostic={"code": "parse_error"},
         )
 
+    # The ports as `connect` would write them, or its refusal.
+    src_expr = engine.port_as_written(src_expr, "out", wf)
+    dst_expr = engine.port_as_written(dst_expr, "in", wf)
     err, validation = _validate_connection(engine, wf, src_expr, dst_expr)
     if err is None:
         err = _wrong_side(
@@ -817,16 +820,18 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 args.get("sourceId", args.get("source")), args.get("targetId", args.get("target"))
             )
             args = _normalize_connect_args(args)
+            workflow = str(args["workflow"]) if args.get("workflow") else None
+            for key, side in (("from_expr", "out"), ("to_expr", "in")):
+                if args.get(key):
+                    # A port is written by its attribute, whatever it is named.
+                    args[key] = engine.port_as_written(str(args[key]), side, workflow)
             # Enforce the connection preflight on the actual mutation:
             # reject a cross-scope / wrong-direction / type-mismatched edge at write time,
             # not just on the checkConnection dry-run. Only when both endpoints are exprs.
             src_expr, dst_expr = args.get("from_expr"), args.get("to_expr")
             err = None
             if src_expr and dst_expr:
-                workflow = args.get("workflow")
-                err, _ = _validate_connection(
-                    engine, str(workflow) if workflow else None, str(src_expr), str(dst_expr)
-                )
+                err, _ = _validate_connection(engine, workflow, str(src_expr), str(dst_expr))
             err = err or wrong_side
             if err:
                 code, message, details = err

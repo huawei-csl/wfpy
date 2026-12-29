@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from wfpy._drawable_source import drawable_source, fault_owner, owner_of
-from wfpy._graph_export import export_graph_json, name_ports, names_on_both_sides
+from wfpy._graph_export import export_graph_json, name_ports, names_on_both_sides, port_id
 from wfpy._project_index import ProjectIndex, _decorator_name, declared_as, declared_ports
 from wfpy._source_bytes import SourceError
 from wfpy._source_bytes import source_text as read_source_text
@@ -47,7 +47,7 @@ _RUNTIME_KIND = {
 _KIND_FLAGS = {"viewer": "viewer", "source": "external", "streamblocks": "external"}
 _SCOPE_KINDS = {"then": "if-then", "else": "if-else", "body": "loop-body"}
 # The codes of a node's diagnostics the static reading gives, copied into its meta.
-_NODE_CODES = ("name_withheld", "block_not_read", "type_not_read")
+_NODE_CODES = ("name_withheld", "block_not_read", "type_not_read", "port_name_shared")
 
 
 class _Shown:
@@ -193,6 +193,8 @@ def _class_workflow_payload(
             if port.get("line"):
                 entry["location"] = {"file": file_path, "line": port["line"]}
             node_id = f"{'wf:input' if kind == 'wf-input' else 'wf:output'}:{name}"
+            if any(drawn["id"] == node_id for drawn in nodes):
+                continue  # two ports of one name: a class the runtime refuses
             nodes.append(
                 {
                     "id": node_id,
@@ -611,7 +613,7 @@ def _document(
         binding = _Bound(
             line if isinstance(line, int) else 0,
             instance,
-            {_attr(port): str(port.get("name", _attr(port))) for port in ports},
+            _names_in_ids(ports),
         )
         bound.setdefault(name, []).append(binding)
         actor = ActorRecord(
@@ -691,7 +693,11 @@ def _document(
         drawn["ports"] = [
             _port(port, file_path, directions) for port in node.get("ports") or []
         ]
-        name_ports(drawn["id"], drawn["ports"])
+        both = name_ports(drawn["id"], drawn["ports"])
+        names = _names_in_ids(node.get("ports") or [])
+        for port, entry in zip(node.get("ports") or [], drawn["ports"]):
+            if names[_attr(port)] != entry["name"]:
+                entry["id"] = port_id(drawn["id"], names[_attr(port)], "", both)
         meta: dict[str, Any] = {"taskKind": runtime_kind}
         if runtime_kind in _KIND_FLAGS:
             meta[_KIND_FLAGS[runtime_kind]] = True
@@ -728,9 +734,25 @@ def _document(
             meta["diagnostics"] = [*(meta.get("diagnostics") or []), *said]
         if isinstance(flags, dict) and flags.get("isErrored"):
             meta["isErrored"] = True
-            meta["errorMessage"] = f"SyntaxError: {flags.get('errorMessage', '')}"
+            fault = str(flags.get("errorMessage", ""))
+            refused = any(
+                d["code"] == "port_name_shared" and d.get("message") == fault for d in said
+            )
+            meta["errorMessage"] = fault if refused else f"SyntaxError: {fault}"
         drawn["meta"] = meta
     return document, doc_ids
+
+
+def _names_in_ids(ports: list[dict[str, Any]]) -> dict[str, str]:
+    """What the id of each port of a node of the payload names it by, by its
+    attribute: its name, as in the runtime's graph, and where two ports of
+    one side have one name, a class the runtime refuses, the name and the
+    attribute, so that each is drawn with its own edges."""
+    named = [(str(port.get("direction")), str(port.get("name", _attr(port)))) for port in ports]
+    return {
+        _attr(port): name if named.count((side, name)) == 1 else f"{name}.{_attr(port)}"
+        for port, (side, name) in zip(ports, named)
+    }
 
 
 class _Bound:
@@ -781,12 +803,15 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
             )
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
-        if place in seen:
+        message = str(error.get("message", ""))
+        refused = error.get("code") == "port_name_shared"
+        # What importing the file raised may be this refusal, at the class.
+        if place in seen or (refused and any(message in str(e["message"]) for e in errors)):
             continue
         seen.add(place)
         errors.append(
             {
-                "message": f"SyntaxError: {error.get('message', '')}",
+                "message": message if refused else f"SyntaxError: {message}",
                 "file": str(location.get("file", "")),
                 "line": location.get("line"),
                 "column": location.get("column"),

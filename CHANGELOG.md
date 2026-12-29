@@ -1327,6 +1327,30 @@ and Claude Code a turn as well.
     (`ambiguous_port`): the request does not say which port, and both were
     renamed. `deletePort` of one of the two is refused only while that one is
     connected where the workflow is used, not while the other is.
+- Two inputs of a class with one `name=`, or two outputs, are refused where the
+  class is made, in words that name both attributes and the line:
+  `Two.Ports.A and Two.Ports.B are two inputs named 'X' (line 8). Give each a
+  name of its own: ...`. Such a class was made without a word. wfpy finds a
+  port by its name, so the node read one of the two and ignored the other, or
+  never fired. The sidecar's graph and the drawing of a file that does not
+  import say the same words on the node (`port_name_shared`). An input and an
+  output may still share a name, and two attributes of one port (`Input = In`)
+  are still that port, drawn once now.
+- An edit of a port that has a `name=` writes the attribute. The sidecar's
+  `connect` given the name a diagram shows wrote `b.X` for `A =
+  Port[str](name="X")`, which no run could read. `connect`,
+  `checkConnection`, `deleteEdge` and the condition of a new `if_` or `loop`
+  write and find `b.A`.
+  - A connection to a word that is no port of the node's class is refused
+    (`port_not_found`), and a name of a class the sidecar cannot read, as one
+    of an installed package, is refused unless the workflow's connections
+    already write it (`port_not_read`). Both were written.
+  - `renamePort` and `deleteEntityPort` of a port drawn by its `name=` say
+    which attribute it is written as (`named_port`), where they said there was
+    no such port. `updatePortType` takes the name. No edit gives a port a
+    name another port of its side has (`port_exists`).
+  - `renamePort`, `deleteEntityPort` and `reorderEntityPorts` refuse to leave
+    a line of `Ports` that reads a port (`Input = In`) without it.
 - In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
   from `e1` again in the scope of each `loop` or `if_`, so a graph with a
   connection in two of them was refused by an editor, as above. The ids run

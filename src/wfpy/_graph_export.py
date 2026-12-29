@@ -495,7 +495,11 @@ def _build_task_meta(
         }
     if rec.meta.priority is not None:
         meta["priority"] = {"rules": rec.meta.priority.rules}
+    drawn: set[int] = set()
     for attr, pd in rec.meta.ports.items():
+        if id(pd) in drawn:
+            continue  # `Input = In`: a second attribute of one port
+        drawn.add(id(pd))
         port_name = pd.name or attr
         ports.append(
             {

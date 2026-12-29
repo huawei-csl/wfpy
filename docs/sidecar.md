@@ -78,6 +78,12 @@ file that does not import. It is one a reader can draw:
   `n:<node>:out:p:<port>` on a node of that workflow, `wf:in:<port>` (its
   input) and `wf:out:<port>` (its output) inside it. Take the name of a port
   from its `name`, not from its id.
+- A port has a name and an attribute, one word unless the class gives the
+  name: `A = Port[str](name="X")` is reached as `node.A`, and drawn, and named
+  in an action's `consumes`, as `X`. `name` is the name. The `<port>` of the
+  id here is the attribute (`n:<node>:p:A`), and in `wfpy plan --format graph`
+  the name. Two attributes of one port (`Input = In` in `class Ports`) are
+  that port, drawn once.
 - `wfpy plan --format graph` has ids of its own, by the same rule:
   `port:<node id>:<port>`, and for a name on both sides
   `port:in:<node id>:<port>` and `port:out:<node id>:<port>`. An edge's id is
@@ -252,9 +258,15 @@ file of the project with a syntax fault in its repaired text, as the ports of
 its classes are; in `errors`, a file's `syntax_error`s come before the
 warnings.
 
+Two ports of one side of a class cannot have one name: a connection could not
+tell them apart, and wfpy refuses the class where it is made. The graph is
+`partial` then, and says so in the words of the refusal, code
+`port_name_shared`, in its `errors` and on each node of the class. Each of the
+two is still drawn, with an id and the edges of its own.
+
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
 `duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`.
-The code of its errors: `syntax_error`.
+The codes of its errors: `syntax_error`, `port_name_shared`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,
@@ -324,6 +336,20 @@ writes, with code `duplicate_connection`, the line of that `connect()` in
 to b.In at line 20. One connection joins two ports: wfpy would keep the first
 and ignore a second.`). Where a node's name is bound more than once, only the
 block the new `connect()` goes in is read for it.
+
+An op that is given a port writes the attribute that reaches it, whichever
+word it is given: `connect` with `{"type": "actor", "actor": "b", "port":
+"X"}` writes `b.A` where the class has `A = Port[str](name="X")`, and of an
+input and an output named `X` the one of the end's side. So do
+`checkConnection` and `deleteEdge`, and the condition of an `if_` and what a
+`loop` iterates over (`createIf`, `createLoop`, `wrapInIf`, `wrapInLoop`). The
+`port` of a `from_port` or a `to_port` is the name a diagram shows; an
+expression (`from_expr`, `b.A`) and an id are read as the attribute first.
+Nothing is guessed. Refused, with the file as it was: a word that is no port
+of the class (`port_not_found`); a name of a class whose ports the sidecar
+cannot read, as one of an installed package, unless a connection of the
+workflow writes it already (`port_not_read`: write the connection in the
+file); and a word that is two ports (`ambiguous_port`).
 
 #### A file that does not parse
 
