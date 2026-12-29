@@ -15,7 +15,8 @@ and Claude Code a turn as well.
 ### Added
 - Audio as a third kind of generation agent: an agent whose output ports
   are all `.wav`, `.flac`, `.mp3` or `.ogg` makes sounds, takes
-  `options["seconds"]` (more than 0) and none of a picture's options (a
+  `options["seconds"]` (more than 0, at most 600, refused where the class
+  is made) and none of a picture's options (a
   size, frames, a sampler, roles, LoRAs), no image input, and runs on
   `local` only; its default limit is 600 s. The fake engine writes a mono
   16-bit `.wav` at 16 kHz whose pitch comes from the seed, and the run's
@@ -29,8 +30,11 @@ and Claude Code a turn as well.
   older `callback`. A `.wav` is written by the standard library (16-bit,
   the call's channels and rate, the generation's facts in its comment), a
   `.flac`, `.mp3` or `.ogg` by the host's imageio-ffmpeg, refused before
-  the first step where the host has none. A sound of numbers that are not
-  finite, or of silence, is `blank-output`. The run's line says `1.5 s,
+  the first step where the host has none. A length past the model's
+  longest, read from its configs (47.55 s for Stable Audio Open), is
+  refused before the run (`refusals` kind `length`) and said by `inspect`.
+  A sound of numbers that are not finite, or of silence, is
+  `blank-output`, each in words of its own cause. The run's line says `1.5 s,
   44100 Hz, stereo`. `agentTransports` says audio `available`; `wfpy
   models search`/`inspect` say a sound model `runs`/`candidate`. A
   component class that needs a package (`COMPONENT_PACKAGES`: torchsde for

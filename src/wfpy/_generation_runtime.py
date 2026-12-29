@@ -145,7 +145,10 @@ OPTIONS: dict[str, OptionRule] = {
     "vae_tiling": OptionRule("bool", _LOCAL, media=("video",)),
     # A sound's length in seconds, more than 0; without it, the pipeline's
     # own (`_model_host._SECONDS_ARGUMENTS`).
-    "seconds": OptionRule("number", _LOCAL, media=("audio",), low=0, low_exclusive=True),
+    # at most the longest sound wfpy writes (`_model_host.SOUND_MAX_SECONDS`).
+    "seconds": OptionRule(
+        "number", _LOCAL, media=("audio",), low=0, low_exclusive=True, high=600
+    ),
     "quality": OptionRule("str", _HTTP),
     "background": OptionRule("str", _HTTP),
     "moderation": OptionRule("str", _HTTP),
@@ -1979,8 +1982,7 @@ def invoke_generation(
         # A generation that failed, was cancelled or was killed leaves no file,
         # whole or in part, in the run's folders: by now its host has ended it,
         # or is dead.
-        for output in outputs:
-            Path(output["path"]).unlink(missing_ok=True)
+        _remove_outputs(outputs)
         if table is not None and getattr(exc, "code", None) == "not-cached":
             source = plan_options.get("source_path")
             lora = getattr(exc, "lora", None)
@@ -1994,9 +1996,21 @@ def invoke_generation(
         # An interrupt raised in this thread (a firing of a control body runs
         # on the scheduler's): the generation was ended as above, and the
         # interrupt goes on to the run.
-        for output in outputs:
-            Path(output["path"]).unlink(missing_ok=True)
+        _remove_outputs(outputs)
         raise
+
+
+def _remove_outputs(outputs: list[dict[str, Any]]) -> None:
+    """Remove what a generation that was not delivered left at its outputs'
+    paths: each file, and the hidden parts a sound is written through
+    (`_model_host.sound_parts`), which a worker killed while it wrote them
+    leaves (its ffmpeg, on Linux, is killed with it)."""
+    from wfpy._model_host import sound_parts
+
+    for output in outputs:
+        path = str(output["path"])
+        for each in (path, *sound_parts(path)):
+            Path(each).unlink(missing_ok=True)
 
 
 def parse_reply(response_text: str, output_ports: dict[str, Any]) -> dict[str, str]:

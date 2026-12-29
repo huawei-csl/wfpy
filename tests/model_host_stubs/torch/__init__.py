@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import _wfpy_stub as stub
 
 __version__ = "2.14.1+stub"
@@ -20,6 +22,7 @@ class dtype:
 float16 = dtype("float16", 2)
 bfloat16 = dtype("bfloat16", 2)
 float32 = dtype("float32", 4)
+int16 = dtype("int16", 2)
 
 
 class device:
@@ -68,6 +71,12 @@ class Tensor:
 
     def item(self) -> float:
         return self.value
+
+
+def isfinite(input: Any) -> Any:
+    """As ``torch.isfinite``: of the stand-in diffusers' waveforms, which
+    answer it as a tensor does (``Tensor.isfinite``)."""
+    return input.isfinite()
 
 
 def ones(*size: int, device: str | None = None, dtype: dtype | None = None) -> Tensor:

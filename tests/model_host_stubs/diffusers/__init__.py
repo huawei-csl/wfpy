@@ -53,6 +53,7 @@ import importlib.util
 import json
 import math
 import os
+import struct
 import time
 from typing import Any
 
@@ -1740,21 +1741,90 @@ class AudioPipelineOutput:
 
 
 class _Waveform:
-    """One waveform of a call's ``audios``, (channels, samples), as the
-    engine reads a tensor: ``float()``, ``cpu()``, ``tolist()``."""
+    """One waveform of a call's ``audios``, (channels, samples), as a
+    tensor answers what the engine asks of it: its shape, ``numel``,
+    ``detach``, ``float``, ``cpu``, ``isfinite``/``all``, ``abs``/``max``,
+    ``clamp``, a product, ``round`` (half to even, as ``torch.round``),
+    ``to`` a dtype, ``T``, ``contiguous`` and ``numpy`` (an array whose
+    ``astype("<i2")`` gives its bytes in C order). Nothing else of a tensor
+    is answered, so a new call of the engine fails here first."""
 
-    def __init__(self, rows: list[list[float]]) -> None:
+    def __init__(self, rows: list[list[Any]], dtype: str = "float32") -> None:
         self._rows = rows
+        self._dtype = dtype
         self.shape = (len(rows), len(rows[0]) if rows else 0)
 
-    def float(self) -> _Waveform:
+    def _map(self, how: Any, dtype: str | None = None) -> _Waveform:
+        return _Waveform([[how(v) for v in row] for row in self._rows], dtype or self._dtype)
+
+    def numel(self) -> int:
+        return self.shape[0] * self.shape[1]
+
+    def dim(self) -> int:
+        return 2
+
+    def detach(self) -> _Waveform:
         return self
+
+    def float(self) -> _Waveform:
+        return self._map(float, "float32")
 
     def cpu(self) -> _Waveform:
         return self
 
-    def tolist(self) -> list[list[float]]:
-        return [list(row) for row in self._rows]
+    def isfinite(self) -> _Waveform:
+        return self._map(math.isfinite, "bool")
+
+    def all(self) -> bool:
+        return all(v for row in self._rows for v in row)
+
+    def abs(self) -> _Waveform:
+        return self._map(abs)
+
+    def max(self) -> float:
+        return max(v for row in self._rows for v in row)
+
+    def clamp(self, low: float, high: float) -> _Waveform:
+        return self._map(lambda v: low if v < low else high if v > high else v)
+
+    def __mul__(self, other: float) -> _Waveform:
+        return self._map(lambda v: v * other)
+
+    def round(self) -> _Waveform:
+        return self._map(lambda v: float(round(v)))
+
+    def to(self, dtype: Any) -> _Waveform:
+        if str(getattr(dtype, "name", dtype)) != "int16":
+            raise TypeError(f"the stand-in waveform is not cast to {dtype!r}")
+        return self._map(lambda v: max(-32768, min(32767, int(v))), "int16")
+
+    @property
+    def T(self) -> _Waveform:  # noqa: N802 - the tensor's name
+        return _Waveform([list(col) for col in zip(*self._rows)], self._dtype)
+
+    def contiguous(self) -> _Waveform:
+        return self
+
+    def numpy(self) -> _Array:
+        if self._dtype != "int16":
+            raise TypeError("the stand-in waveform gives numpy() of int16 only")
+        return _Array([v for row in self._rows for v in row])
+
+
+class _Array:
+    """``numpy()`` of a waveform cast to int16: ``astype("<i2")`` and
+    ``tobytes``, in C order."""
+
+    def __init__(self, flat: list[int]) -> None:
+        self._flat = flat
+
+    def astype(self, code: str, copy: bool = True) -> _Array:
+        if code != "<i2":
+            raise TypeError(f"the stand-in array is not cast to {code!r}")
+        return self
+
+    def tobytes(self) -> bytes:
+        return struct.pack(f"<{len(self._flat)}h", *self._flat)
 
 
 class _Waveforms(list):  # type: ignore[type-arg]
@@ -1770,7 +1840,8 @@ class StableAudioPipeline(DiffusionPipeline):
     ``callback`` after each step, and ``audios`` of (1, channels, samples)
     cut from ``audio_start_in_s`` to ``audio_end_in_s``. The sound is a
     sine of a pitch from the seed, one a channel; ``WFPY_STUB_SOUND`` makes
-    it ``nan`` or ``silent``."""
+    it ``nan``, ``silent`` or ``known`` (0.25, 0.5, 2.0 over and over, the
+    second channel negated)."""
 
     @classmethod
     def _from_folder(cls, path: str, dtype: Any) -> Any:
@@ -1889,6 +1960,11 @@ class StableAudioPipeline(DiffusionPipeline):
                 rows.append([float("nan")] * length)
             elif kind == "silent":
                 rows.append([0.0] * length)
+            elif kind == "known":
+                # Known samples, one past the full scale: the writer's order
+                # and its clamp are read back from the file.
+                sign = 1 if channel == 0 else -1
+                rows.append([sign * (0.25, 0.5, 2.0)[i % 3] for i in range(length)])
             else:
                 step = 2 * math.pi * pitch * (1 + channel / 100) / rate
                 rows.append([0.5 * math.sin(step * (waveform_start + i)) for i in range(length)])

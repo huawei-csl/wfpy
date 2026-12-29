@@ -16,8 +16,7 @@ nothing: the entry says its state, and the firing says it as before. An
 agent whose model the reading cannot resolve (its host table missing, a
 LoRA's name of no table, folder or hub id) is an ``unread`` entry, and
 refuses nothing either: its firing fails with the same words. Only a model
-no table defines, and an audio agent on the diffusers engine, which makes
-no sound in this version, refuse the run (``LocalModels.refuse_unknown``);
+no table defines refuses the run (``LocalModels.refuse_unknown``);
 ``unread`` says it with ``refusesRun``.
 """
 
@@ -221,6 +220,12 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 entry.asks["forms"] = sorted({*entry.asks.get("forms", []), *forms})
             if table.dtype_parts:
                 entry.asks["dtypeParts"] = dict(table.dtype_parts)
+            if medium == "audio" and agent_options.get("seconds") is not None:
+                # A length the model may not make: its configs say before
+                # any weight (`_model_host.longest_sound`).
+                lengths = dict(entry.asks.get("seconds") or {})
+                lengths[instance] = float(agent_options["seconds"])
+                entry.asks["seconds"] = lengths
             if entry.asks_the_load:
                 # Asked with the model: what its load would refuse refuses
                 # the run as a missing model does.
@@ -767,7 +772,7 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
     """Each refusal of a model's load (``refusedAtLoad``) as a person reads
     it, one object each (``refusals`` in ``models needed --json`` and
     ``list --check --json``): ``kind`` (``image-to-video``, ``dtype``,
-    ``packages``), ``agent`` (the agent refused, or None where the refusal
+    ``packages``, ``length``), ``agent`` (the agent refused, or None where the refusal
     is the model's, any agent of it, or no agent is named, as in ``list
     --check``), ``agents`` (the model's agents in the workflow), ``model``
     (the table's name), ``reason`` (plain sentences: who, and what is
@@ -867,6 +872,20 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
                     else f'Give the model one dtype (dtype = "bfloat16" in {table}).'
                 )
             one(kind, None, reason, fix)
+        elif kind == "length":
+            most = facts.get("longest")
+            asked = dict(facts.get("asked") or {})
+            for agent, seconds in sorted(asked.items()) if by_agent else [(None, None)]:
+                if agent is None:
+                    reason = f"{who(None, '')} This model makes at most {most} seconds of sound."
+                    fix = f"Ask for {most} seconds or less in options['seconds']."
+                else:
+                    reason = (
+                        f"{who(agent)} This model makes at most {most} seconds of sound, and "
+                        f"'{agent}' asks for {seconds:g}."
+                    )
+                    fix = f"Ask for {most} seconds or less in options['seconds'] of '{agent}'."
+                one(kind, agent, reason, fix)
         else:
             one(kind, None, f"{who(None)}", "Read the detail.")
     return said

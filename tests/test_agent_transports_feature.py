@@ -413,11 +413,13 @@ def test_the_kinds_are_one_table_the_host_holds_too() -> None:
 
 
 def test_an_audio_agent_takes_seconds_and_no_option_of_a_picture() -> None:
-    """``seconds`` (more than 0) is an audio agent's only option of its
+    """``seconds`` (more than 0, at most 600) is an audio agent's only option of its
     own; a size, frames, a sampler, roles and the rest of a picture's are
     refused in words that say it makes sounds."""
     said = LOCAL["options"]["seconds"]
-    assert said == {"type": "number", "kinds": ["audio"], "min": 0, "minExclusive": True}
+    assert said == {
+        "type": "number", "kinds": ["audio"], "min": 0, "minExclusive": True, "max": 600
+    }  # fmt: skip
     audio_only = sorted(k for k, s in LOCAL["options"].items() if s["kinds"] == ["audio"])
     assert audio_only == ["seconds"]
     for ext in gen.AUDIO_EXTS:

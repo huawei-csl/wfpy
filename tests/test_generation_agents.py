@@ -1516,11 +1516,19 @@ def test_an_audio_agent_writes_a_wav_of_the_seconds_asked(
 
 
 def test_an_audio_agent_on_a_fake_model_is_bounded_and_writes_wav_only(tmp_path: Path) -> None:
-    @agent(prompt="{in.Subject}", transport="local", model="fake", options={"seconds": 601})
-    class Long:
-        class Ports:
-            Subject = Port[str](direction="in")
-            Image = Port[File](direction="out", ext=".wav")
+    """``seconds`` past 600 is refused where the class is made (the
+    feature's ``max``); the fake engine writes a .wav only."""
+    with pytest.raises(TypeError) as long:
+
+        @agent(prompt="{in.Subject}", transport="local", model="fake", options={"seconds": 601})
+        class Long:
+            class Ports:
+                Subject = Port[str](direction="in")
+                Image = Port[File](direction="out", ext=".wav")
+
+    assert "Long: transport='local': option 'seconds' must be at most 600, not 601" in str(
+        long.value
+    )
 
     @agent(prompt="{in.Subject}", transport="local", model="fake")
     class Flac:
@@ -1529,8 +1537,6 @@ def test_an_audio_agent_on_a_fake_model_is_bounded_and_writes_wav_only(tmp_path:
             Image = Port[File](direction="out", ext=".flac")
 
     for made, said in (
-        (Long, "output port 'Image' asks for a sound of 601 seconds, but the fake engine "
-               "writes a sound of more than 0 and at most 600 seconds."),
         (Flac, "output port 'Image' asks for a .flac file, but the fake engine writes only "
                ".png, .gif and .wav files."),
     ):  # fmt: skip
@@ -2047,6 +2053,7 @@ def _at_bound(tmp_path: Path, key: str, value: Any) -> dict[str, Any]:
     """The facts of the file a run makes with option ``key`` at ``value``."""
     said = _LOCAL["options"][key]
     video = said["kinds"] == ["video"]
+    sound = said["kinds"] == ["audio"]
     options = {key: value}
     if said.get("needsRole"):
         options["roles"] = {"Ref": said["needsRole"]}
@@ -2054,7 +2061,9 @@ def _at_bound(tmp_path: Path, key: str, value: Any) -> dict[str, Any]:
     ports: dict[str, Any] = {"Subject": Port[str](direction="in")}
     if said.get("needsRole"):
         ports["Ref"] = Port[File](direction="in", ext=".png")
-    ports["Image"] = Port[File](direction="out", ext=".gif" if video else ".png")
+    ports["Image"] = Port[File](
+        direction="out", ext=".gif" if video else ".wav" if sound else ".png"
+    )
     Bound = agent(prompt="{in.Subject}", transport="local", model="fake", options=options)(
         type("Bound", (), {"Ports": type("Ports", (), ports)})
     )
@@ -2076,6 +2085,8 @@ def _at_bound(tmp_path: Path, key: str, value: Any) -> dict[str, Any]:
     (made,) = out["Image"]
     if video:
         return {"frames": _gif_frames(made)}
+    if sound:
+        return _wav_facts(made)
     return _png_facts(made)
 
 

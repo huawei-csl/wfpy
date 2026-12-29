@@ -299,7 +299,8 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   such a model would load whole and fail at its first prompt), with the
   line that installs it; a package of the image-to-video form alone is said
   under `image-to-video`, an agent that gives no reference being no
-  refusal. The packages are the host's interpreter's to say, so a model of
+  refusal; and `length` where a sound agent's `options["seconds"]` is past
+  the longest sound the model's configs say it makes (`longest_sound`). The packages are the host's interpreter's to say, so a model of
   such a class is asked of its host even where its note holds. Read from the model's folder on this
   machine or in the cache (its note's folder with the standard library;
   where the answer needs the library, a CogVideoX class, in the model's own
@@ -321,7 +322,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
 - `refusals`: each refusal of `refusedAtLoad` in the words a person reads,
   one object each, from which the text of the run's refusal and of `list
   --check` is made (so the two never differ):
-  - `kind`: `image-to-video`, `dtype` or `packages`;
+  - `kind`: `image-to-video`, `dtype`, `packages` or `length` (a sound
+    agent's `options["seconds"]` past the most its model makes, read from
+    the model's configs);
   - `agent`: the agent refused (an agent that gives the model a picture), or
     null where the refusal is the model's own (a dtype, its class's package)
     or no agent is named (`list --check`);

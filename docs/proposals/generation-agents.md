@@ -428,7 +428,7 @@ The options are one dictionary, `options=`, checked when the class is made:
 | `frames` | int | `local`, video | the number of frames; a pipeline may make another count, and the run says the count written beside the count asked, with the rule where one holds for every count: CogVideoX gives back 1, 8, 9, 16, 17, ... (a multiple of 8, or one more) as asked, and changes any other (5 gives 8, 10 gives 9, 13 gives 16; see Video); the model's default if absent (49 for CogVideoX-2b) |
 | `fps` | int | `local`, video | frames per second of the file written, and the pipeline's `frame_rate` where its call takes one (LTX); without it, the call's `frame_rate` default (LTX's 25), else the rate diffusers' own example of the family writes (CogVideoX 8, Wan 16, Sana Video 16, Kandinsky 5 24, Motif 24; see Video), else 8, which the run line names as wfpy's default. A `.gif` holds a frame's time in hundredths of a second, truncated (`export_to_gif` writes `1000 // fps` ms): 8 fps is 12 hundredths, 8.33 in the file, 30 is 33.3, 60 is 100, and above 100 is refused; the run says the file's rate when it is not the one asked |
 | `vae_tiling` | bool, default true | `local`, video | whether the VAE decodes the frames in tiles; on unless the agent turns it off, since CogVideoX-2b's decode at its defaults does not fit a GPU of 32 GB untiled (see Video). For a video agent the model table's `vae_tiling = false` has no effect: the call's own default is on |
-| `seconds` | float, more than 0 | `local`, audio | the length of a sound, given to the call's argument of a length in seconds (`_SECONDS_ARGUMENTS`: `audio_end_in_s`, `audio_length_in_s`, `audio_duration_s`, `audio_duration`, `duration`); the pipeline's default if absent (Stable Audio Open's longest, 47.55 s), at most 600 s (`SOUND_MAX_SECONDS`), a length past the model's longest refused in the pipeline's words (see Sound). The fake engine writes a mono 16-bit WAV at 16 kHz, 2 s where absent, at most 600 s |
+| `seconds` | float, more than 0 | `local`, audio | the length of a sound, given to the call's argument of a length in seconds (`_SECONDS_ARGUMENTS`: `audio_end_in_s`, `audio_length_in_s`, `audio_duration_s`, `audio_duration`, `duration`); the pipeline's default if absent (Stable Audio Open's longest, 47.55 s), at most 600 s (`SOUND_MAX_SECONDS`, the option's `high`: a class past it is refused where it is made), a length past the model's longest, read from its configs (`longest_sound`), refused before the run (see Sound). The fake engine writes a mono 16-bit WAV at 16 kHz, 2 s where absent, at most 600 s |
 | `strength` | float, 0 to 1 | `local`, image and video | how far an image-to-image result goes from its reference |
 | `revision`, `variant` | str | `local` | the revision and the weight variant of a hub id named in `model=` |
 | `sampler` | str, a name of wfpy's table | `local`, image | the scheduler of one call (see Engines): `euler`, `euler-a`, `heun`, `dpm++-2m`, `dpm++-2m-karras`, `dpm++-2m-sde`, `dpm++-2m-sde-karras`, `unipc`, `ddim`, `lcm`; the model's own if absent |
@@ -3990,24 +3990,54 @@ VAE's hops), one waveform (`num_waveforms_per_prompt` 1), the port's seed, a
 tensor out (`output_type` `pt`). Stable Audio's call has no
 `callback_on_step_end`: the cancel goes through its older `callback` with
 `callback_steps` 1 (`_check_sound_cancellable`, held by the drift check), and
-a class with neither is refused at its load (`unsupported-pipeline`). The
-pipeline's own check of a length past its longest is quoted (`bad-options`,
-the model kept), and a length past `SOUND_MAX_SECONDS` (600) is refused by
-the engine before the call.
+a class with neither is refused at its load and by `inspect` and `search`
+(`unsupported-pipeline`: "wfpy cannot run this model: it could not be
+stopped part way through a sound"). The model's longest sound is read from
+its configs alone (`longest_sound`, `LONGEST_SOUND_FROM`: the transformer's
+`sample_size` times the VAE's hop length, the product of its
+`downsampling_ratios`, over its `sampling_rate`, as the call computes it;
+`SOUND_CONFIG_DEFAULTS` for a value a config leaves out; the drift check
+holds the lines and the defaults): a length past it is a `length` refusal
+of the check before a run and of `models needed` (`refused_before_load`,
+before any weight and any download: "This model makes at most 47.55
+seconds of sound, and 's' asks for 60."), `inspect` says it as `seconds`'s
+`max` and `rule`, and the engine refuses it before the call
+(`bad-options`, the model kept). `seconds` past `SOUND_MAX_SECONDS` (600)
+is refused where the class is made.
 
 The waveform is read as the call gives it, (channels, samples) at the rate
-its VAE says (`sampling_rate`, or its vocoder's), and refused
-(`blank-output`, nothing written, the model kept) where a sample is not
-finite or every sample is below one step of a 16-bit file (`SILENT`). A
-`.wav` is written by the standard library (16-bit, the call's channels and
-rate), with the generation's facts as JSON in its `LIST`/`INFO`/`ICMT`
+its VAE says (`sampling_rate`, or its vocoder's), its size checked against
+`SOUND_MAX_BYTES` before anything is converted, and clamped, scaled to 16
+bits, rounded half to even and interleaved by PyTorch in the worker
+(`_sound_samples`: no Python number is made of a sample; 600 s of stereo
+takes under a second). It is refused (`blank-output`, nothing written, the
+model kept) where a sample is not finite ("it broke down at float16 ...
+Set dtype = "float32"", or, at float32 already, another prompt or seed) or
+every sample is below one step of a 16-bit file (`SILENT`: "it made only
+silence ... Try another prompt or seed", the dtype only if it happens every
+time). A `.wav` is written by the standard library (16-bit, the call's
+channels and rate, the channels interleaved), with the generation's facts as JSON in its `LIST`/`INFO`/`ICMT`
 chunk; a `.flac`, `.mp3` or `.ogg` is made of that WAV by the ffmpeg of the
 host's imageio-ffmpeg (`-metadata comment=` the same facts), and a host
 without one refuses such a port before the first step (`engine-missing`,
 naming the install and the `.wav`). Each file is written beside its name as
 a hidden part and renamed; a generation that ends without its every sound
 leaves none. One sound's samples are bounded by `SOUND_MAX_BYTES` (512 MiB
-at 16-bit), and ffmpeg by `SOUND_ENCODE_S` (300 s). The reply's item says
+at 16-bit), and ffmpeg by `SOUND_ENCODE_S` (300 s), past which it is
+killed and said in plain words; its command, which holds the prompt, is in
+no message, and its error text is read as UTF-8 with replacement
+(`_encode_sound`). ffmpeg is the worker's child, in the host's process
+group (a kill of the group ends it); the writer kills it at a cancel,
+looked at every `SOUND_ENCODE_POLL_S` (0.1 s), so the worker answers the
+cancel within its grace; on Linux the kernel kills it when the worker's
+thread that started it ends (`PR_SET_PDEATHSIG`), so a worker killed
+outright leaves no ffmpeg. macOS has no such call: there an ffmpeg whose
+worker was killed outright alone runs to the end of its (finite) input.
+The hidden parts a sound is written through (`sound_parts`) are removed
+with its path by the firing that does not deliver it, whoever made them.
+imageio-ffmpeg 0.8.2 ships a static ffmpeg for macOS on arm64 and x86_64;
+its mp3 and ogg encoders were read on Linux only, and the Mac's test says
+the rest. The reply's item says
 `seconds`, `sampleRate`, `channels`, `samples`, `format` and `bytes` of what was
 written, as the fake engine's (`bytes` the diffusers engine's only); the
 run's line says `1.5 s, 44100 Hz, stereo`. Under `memory_mb`, and on `mps`,

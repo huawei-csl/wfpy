@@ -231,9 +231,9 @@ def test_a_sound_without_seconds_is_the_pipelines_own_length(
 def test_a_sound_longer_than_the_model_makes_is_refused_in_its_words(
     tmp_path: Path, stub_python: str
 ) -> None:
-    """Past the model's longest, the pipeline's own check refuses it before
-    its first step (``bad-options``, the model kept); past wfpy's bound,
-    the engine refuses it before the call."""
+    """Past the model's longest (its configs': 47.55 s), and past wfpy's
+    bound, the engine refuses it before the call (``bad-options``, the
+    model kept), in words that say the most and what to ask for."""
     folder = _audio_pipeline(tmp_path / "models" / "sao")
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_audio_load(folder), timeout=60)
@@ -245,32 +245,45 @@ def test_a_sound_longer_than_the_model_makes_is_refused_in_its_words(
             _sound_request(tmp_path, folder, {"seconds": 0.5, "steps": 1}), timeout=60
         )
     assert long.value.code == "bad-options"
-    assert (
-        "StableAudioPipeline refused the options: The total audio length requested (60.0s) "
-        "is longer than the model maximum possible length (47.55" in str(long.value)
-    )
+    assert str(long.value).startswith(
+        "the model makes at most 47.55 seconds of sound, and the agent asks for 60 "
+        "(options['seconds']). Ask for 47.55 or less. Detail: its transformer's sample_size "
+        "1024 times its VAE's hop length 2048, over its sampling rate 44100"
+    ), str(long.value)
     assert past.value.code == "bad-options"
-    assert (
-        "options['seconds'] is 601, and wfpy writes a sound of more than 0 and at most 600 "
-        "seconds" in str(past.value)
-    )
+    assert str(past.value).startswith(
+        "the agent asks for 601 seconds of sound (options['seconds']). wfpy makes more than 0 "
+        "and at most 600. Ask for 600 or less."
+    ), str(past.value)
     assert kept["outputs"][0]["seconds"] == 0.5
+    assert len(_events(tmp_path, "pipe.call")) == 1
     assert len(_events(tmp_path, "from_pretrained")) == 1
 
 
-@pytest.mark.parametrize(("kind", "said"), [("nan", "numbers that are not finite"),
-                                            ("silent", "silence")])  # fmt: skip
+@pytest.mark.parametrize(("kind", "dtype", "said"), [
+    ("nan", "float16", "it broke down at float16 for output 'S0', so nothing was saved. "
+                       'Set dtype = "float32" in [models.'),
+    ("nan", "float32", "it broke down at float32 for output 'S0', so nothing was saved. "
+                       "Try another prompt or seed. The model stays loaded."),
+    ("silent", "float16", "it made only silence for output 'S0', so nothing was saved. Try "
+                          'another prompt or seed. If it happens every time, set dtype = '
+                          '"float32" in [models.'),
+    ("silent", "float32", "it made only silence for output 'S0', so nothing was saved. Try "
+                          "another prompt or seed. The model stays loaded."),
+])  # fmt: skip
 def test_a_sound_of_numbers_not_finite_or_of_silence_is_not_delivered(
-    tmp_path: Path, stub_python: str, kind: str, said: str
+    tmp_path: Path, stub_python: str, kind: str, dtype: str, said: str
 ) -> None:
+    """Numbers that are not finite are a breakdown at the model's dtype
+    (float32 is the cure, unless it is float32 already); silence is first a
+    prompt or a seed's, and the dtype only if it comes every time."""
     folder = _audio_pipeline(tmp_path / "models" / "sao")
     with _stub_host(tmp_path, stub_python, WFPY_STUB_SOUND=kind) as host:
-        host.request(_audio_load(folder), timeout=60)
+        host.request(_audio_load(folder, dtype=dtype), timeout=60)
         with pytest.raises(ModelHostError) as err:
             host.request(_sound_request(tmp_path, folder, {"seconds": 1, "steps": 1}), timeout=60)
     assert err.value.code == "blank-output"
-    assert f"output port 'S0' got {said} from the model, and it was not delivered" in str(err.value)
-    assert 'set dtype = "float32" in [models.' in str(err.value)
+    assert str(err.value).startswith(said), str(err.value)
     assert not list(tmp_path.glob("s*.wav")) and not list(tmp_path.glob(".s*"))
 
 
@@ -306,7 +319,10 @@ def test_a_compressed_sound_needs_the_hosts_ffmpeg_and_a_wav_does_not(
                 timeout=60,
             )
     assert failed.value.code == "failed"
-    assert "the host's ffmpeg could not write a .ogg file" in str(failed.value)
+    assert str(failed.value).startswith(
+        "the host's ffmpeg could not write the .ogg file for output 'S1', so nothing was saved. "
+        "Give the port the extension .wav, which wfpy writes itself."
+    ), str(failed.value)
     assert "Detail: ffmpeg ended with 1: " in str(failed.value)
     assert not list(tmp_path.glob("s1.*")) and not list(tmp_path.glob(".s*"))
     # The generation delivers every sound or none: the .wav is gone too.
@@ -412,8 +428,8 @@ def test_a_gated_sound_model_says_what_to_do_and_never_the_token(
                 "only to an account that accepted its licence, and wfpy sent no token. Open "
                 f"{page} while signed in, and accept the licence. Then make a read token at "
                 "https://huggingface.co/settings/tokens, put it in a variable of the host's "
-                "environment (HF_TOKEN, for example), and name that variable in the model's "
-                'table: token_env = "HF_TOKEN".'
+                "environment (HF_TOKEN, for example), and name that variable in [models.sao]: "
+                'token_env = "HF_TOKEN".'
             ) in said
     Path(source).write_text(SOUND_FLOW)
     capsys.readouterr()
@@ -447,3 +463,254 @@ def test_the_stand_in_ffmpeg_is_run_by_its_path() -> None:
     stand-in is a script the host's interpreter need not run."""
     assert Path(FFMPEG).stat().st_mode & 0o111
     assert Path(FFMPEG).read_text().startswith("#!/usr/bin/env python3\n")
+
+
+def test_a_sound_is_written_interleaved_and_clamped(tmp_path: Path, stub_python: str) -> None:
+    """The WAV holds its samples as the format does, one of each channel in
+    turn (left, right, left, ...), each scaled to 16 bits, rounded half to
+    even, a sample past the full scale clamped to it: read back with
+    ``wave`` from two channels of known samples."""
+    folder = _audio_pipeline(tmp_path / "models" / "sao")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_SOUND="known") as host:
+        host.request(_audio_load(folder), timeout=60)
+        reply = host.request(
+            _sound_request(tmp_path, folder, {"seconds": 0.01, "steps": 1}), timeout=60
+        )
+    [item] = reply["outputs"]
+    with wave.open(item["path"], "rb") as read:
+        assert (read.getnchannels(), read.getsampwidth()) == (2, 2)
+        frames = read.readframes(read.getnframes())
+    samples = struct.unpack(f"<{len(frames) // 2}h", frames)
+    assert samples[:12] == (8192, -8192, 16384, -16384, 32767, -32767) * 2
+    assert len(samples) == 2 * item["samples"]
+
+
+def test_a_length_past_the_models_longest_is_refused_before_any_weight(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """``seconds`` past 600 is refused where the class is made (the
+    feature says the bound); past the model's own longest, read from its
+    configs (the transformer's ``sample_size`` times the VAE's hop length,
+    over its rate), the check before the run refuses it, and ``wfpy models
+    needed`` says it, before any weight is read."""
+    with pytest.raises(TypeError) as made:
+        _sound_agent(options={"seconds": 700})
+    assert "option 'seconds' must be at most 600, not 700" in str(made.value)
+    assert gen.agent_transports()["transports"]["local"]["options"]["seconds"]["max"] == 600
+    source = _project(tmp_path, stub_python, _audio_model(tmp_path))
+    Path(source).write_text(SOUND_FLOW.replace('{"seconds": 2}', '{"seconds": 60}'))
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "needed", source, "--json") == 1
+    [row] = json.loads(capsys.readouterr().out)["needed"]
+    [refusal] = row["refusals"]
+    assert refusal["kind"] == "length" and refusal["agent"] == "s"
+    assert refusal["reason"] == (
+        "Agent 's' cannot use the model 'sao'. This model makes at most 47.55 seconds of sound, "
+        "and 's' asks for 60."
+    )
+    assert refusal["fix"] == "Ask for 47.55 seconds or less in options['seconds'] of 's'."
+    with pytest.raises(Exception) as run:
+        _run(_sound_flow(_sound_agent(options={"seconds": 60})), tmp_path, source)
+    assert "This model makes at most 47.55 seconds of sound" in str(run.value), str(run.value)
+    assert _events(tmp_path, "from_pretrained") == []
+
+
+def _encode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **env: str) -> Any:
+    """`_encode_sound` of a WAV by the stand-in ffmpeg, in this process."""
+    from wfpy import _model_host as host
+
+    log = tmp_path / "ffmpeg.jsonl"
+    monkeypatch.setenv("WFPY_STUB_LOG", str(log))
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    part = tmp_path / ".s.ogg.wfpy-part.wav"
+    with wave.open(str(part), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(8000)
+        out.writeframes(b"\x00\x10" * 80)
+    made = tmp_path / ".s.ogg.wfpy-part.ogg"
+    return host, str(part), str(made), log
+
+
+def _ffmpeg_pids(log: Path) -> list[int]:
+    if not log.exists():
+        return []
+    return [json.loads(line)["pid"] for line in log.read_text().splitlines()]
+
+
+def _gone(pid: int, bound_s: float = 10.0) -> bool:
+    import os
+    import time
+
+    deadline = time.monotonic() + bound_s
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return True
+        except ChildProcessError:
+            pass
+        time.sleep(0.05)
+    return False
+
+
+def test_an_encode_past_its_bound_or_cancelled_ends_its_ffmpeg_and_says_no_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ffmpeg past ``SOUND_ENCODE_S`` is killed and said in plain words,
+    the command (which holds the prompt) in no message; a cancel during the
+    encode kills it at once; an error text that is not UTF-8 is read with
+    replacement."""
+    host, part, made, log = _encode(tmp_path, monkeypatch, WFPY_STUB_FFMPEG_SLEEP="30")
+    monkeypatch.setattr(host, "SOUND_ENCODE_S", 0.5)
+    facts = json.dumps({"prompt": "a secret prompt"})
+    with pytest.raises(host.HostError) as late:
+        host._encode_sound(FFMPEG, part, made, facts, "S", ".ogg", lambda: False)
+    assert late.value.code == "failed"
+    assert late.value.message == (
+        "the host's ffmpeg did not finish writing the .ogg file for output 'S' within 0.5 "
+        "seconds, so nothing was saved. Give the port the extension .wav, which wfpy writes "
+        "itself."
+    )
+    assert "secret" not in late.value.message and FFMPEG not in late.value.message
+    [pid] = _ffmpeg_pids(log)
+    assert _gone(pid)
+    monkeypatch.setattr(host, "SOUND_ENCODE_S", 300)
+    with pytest.raises(host.Cancelled):
+        host._encode_sound(FFMPEG, part, made, facts, "S", ".ogg", lambda: True)
+    assert _gone(_ffmpeg_pids(log)[-1], 2.0)
+    monkeypatch.setenv("WFPY_STUB_FFMPEG_SLEEP", "0")
+    monkeypatch.setenv("WFPY_STUB_FFMPEG_FAILS", "bytes")
+    with pytest.raises(host.HostError) as failed:
+        host._encode_sound(FFMPEG, part, made, facts, "S", ".ogg", lambda: False)
+    assert failed.value.message.endswith(
+        "Detail: ffmpeg ended with 1: /runs/caf\ufffd.ogg: Invalid argument"
+    ), failed.value.message
+
+
+@pytest.mark.skipif(not __import__("sys").platform.startswith("linux"), reason="prctl")
+def test_an_encode_ends_with_a_worker_killed_outright(tmp_path: Path) -> None:
+    """On Linux ffmpeg dies with the worker's thread that started it (the
+    kernel's ``PR_SET_PDEATHSIG``): a worker killed outright during the
+    encode leaves no ffmpeg; and the firing that is not delivered removes
+    the parts the sound was written through, with its path."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from wfpy import _generation_runtime
+    from wfpy import _model_host as host
+
+    log = tmp_path / "ffmpeg.jsonl"
+    part = tmp_path / ".s.ogg.wfpy-part.wav"
+    with wave.open(str(part), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(8000)
+        out.writeframes(b"\x00\x10" * 80)
+    made = tmp_path / ".s.ogg.wfpy-part.ogg"
+    made.write_bytes(b"OggS")
+    code = (
+        "import sys, threading; sys.path.insert(0, sys.argv[1]);"
+        "from wfpy import _model_host as h;"
+        "t = threading.Thread(target=h._encode_sound, args=(sys.argv[2], sys.argv[3], sys.argv[4],"
+        " '{}', 'S', '.ogg', lambda: False)); t.start(); t.join()"
+    )
+    env = {**os.environ, "WFPY_STUB_LOG": str(log), "WFPY_STUB_FFMPEG_SLEEP": "60"}
+    worker = subprocess.Popen(
+        [sys.executable, "-c", code, str(Path(host.__file__).parents[1]), FFMPEG, str(part),
+         str(made)],
+        env=env, stdin=subprocess.DEVNULL,
+    )  # fmt: skip
+    try:
+        deadline = time.monotonic() + 30
+        while not _ffmpeg_pids(log) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        [pid] = _ffmpeg_pids(log)
+        worker.send_signal(signal.SIGKILL)
+        worker.wait(30)
+        assert _gone(pid)
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait()
+    output = {"path": str(tmp_path / "s.ogg")}
+    _generation_runtime._remove_outputs([output])
+    assert not part.exists() and not made.exists()
+
+
+def test_the_no_access_words_of_search_and_inspect_name_the_option(tmp_path: Path) -> None:
+    """``search`` and ``inspect`` refused by a gated repository's hub
+    (`_hub_failure`) say the variable is named by --token-env; a pull's
+    download, by the table it reads: a LoRA's ``[loras.<name>]``."""
+    from wfpy import _model_host as host
+
+    class GatedRepoError(Exception):
+        pass
+
+    for token_env, said in (
+        (None, "give its name to --token-env: --token-env HF_TOKEN."),
+        ("T", "The hub refused the token in T for the model org/m."),
+    ):
+        made = host._hub_failure(
+            GatedRepoError("401 Client Error: Access to model org/m is restricted"),
+            "org/m", None, {"model": "org/m", "tokenEnv": token_env},
+        )  # fmt: skip
+        assert made.code == "no-access"
+        assert said in made.message, made.message
+        assert made.message.endswith(
+            "Detail: 401 Client Error: Access to model org/m is restricted"
+        )
+    lora = host.gated_said("org/l", None, request={"kind": "lora", "name": "ink"})
+    assert lora.endswith('name that variable in [loras.ink]: token_env = "HF_TOKEN".')
+    model = host.gated_said("org/m", None, request={"name": "sao"})
+    assert model.endswith('name that variable in [models.sao]: token_env = "HF_TOKEN".')
+
+
+def test_a_sound_class_that_cannot_be_cancelled_is_refused_where_it_is_named() -> None:
+    """``inspect`` and ``search`` ask `_check_kind` of the class the model
+    names: a sound pipeline that takes no callback at its steps cannot be
+    stopped part way, and is refused in words that say so."""
+    from wfpy import _model_host as host
+
+    class EndlessSoundPipeline:
+        def __call__(self, prompt: str, audio_length_in_s: float = 10.0) -> None:
+            pass
+
+    with pytest.raises(host.HostError) as err:
+        host._check_kind(EndlessSoundPipeline, "audio", "org/x")
+    assert err.value.code == "unsupported-pipeline"
+    assert err.value.message == (
+        "org/x: wfpy cannot run this model: it could not be stopped part way through a sound. "
+        "Choose another sound model. Detail: the call of EndlessSoundPipeline takes neither "
+        "callback_on_step_end nor callback with callback_steps"
+    )
+
+
+def test_inspect_says_the_longest_sound_a_model_makes(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """``wfpy models inspect`` reads the longest sound from the model's
+    configs on the hub, as the check before a run does: ``seconds``'s
+    ``max`` and its rule."""
+    repo = tmp_path / "hub" / "stabilityai--stable-audio-open-1.0"
+    _audio_pipeline(repo / "files")
+    (repo / "commit").write_text(COMMIT)
+    source = _project(tmp_path, stub_python, "", download=True)
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "inspect", "stabilityai/stable-audio-open-1.0",
+                "--workspace", str(Path(source).parent), "--json") == 0  # fmt: skip
+    inspected = json.loads(capsys.readouterr().out)
+    seconds = inspected["options"]["forms"]["seconds"]
+    assert seconds["max"] == 47.55, seconds
+    assert seconds["rule"] == (
+        "this model makes at most 47.55 seconds of sound (its transformer's sample_size 1024 "
+        "times its VAE's hop length 2048, over its sampling rate 44100); a longer one is "
+        "refused before the run"
+    )

@@ -698,6 +698,7 @@ def drift() -> int:
             differences.append(f"{module_name} no longer says {text!r}")
     checked += 1
     differences += _wan_defaults_hold(host)
+    differences += _longest_sound_holds(host)
     checked += 1
     differences += _unguarded_packages_hold(host)
     checked += 1
@@ -988,6 +989,49 @@ def _lazy_import_error_holds() -> list[str]:
     for module in ("pipeline_wan", "pipeline_wan_i2v"):
         if "if is_ftfy_available():\n    import ftfy" not in (root / f"{module}.py").read_text():
             said.append(f"diffusers.pipelines.wan.{module} no longer imports ftfy where found")
+    return said
+
+
+def _longest_sound_holds(host: Any) -> list[str]:
+    """`_model_host.longest_sound`: the defaults `SOUND_CONFIG_DEFAULTS`
+    gives a config that leaves a value out, against the library's
+    ``__init__`` of each, the lines of Stable Audio's call and of its VAE
+    that compute the longest sound, and the figure on Stable Audio Open's
+    configs (47.55 s) by the engine and by the library's own expression."""
+    import diffusers
+    from diffusers.models.autoencoders import autoencoder_oobleck
+    from diffusers.pipelines.stable_audio import pipeline_stable_audio
+
+    owners = {
+        "sample_size": diffusers.StableAudioDiTModel,
+        "downsampling_ratios": diffusers.AutoencoderOobleck,
+        "sampling_rate": diffusers.AutoencoderOobleck,
+    }
+    said = []
+    for key, value in host.SOUND_CONFIG_DEFAULTS.items():
+        real = inspect.signature(owners[key].__init__).parameters[key].default
+        if (tuple(real) if isinstance(real, list) else real) != value:
+            said.append(f"{owners[key].__name__}'s {key} defaults to {real!r}, not {value!r}")
+    for name in host.LONGEST_SOUND_FROM:
+        if not hasattr(diffusers, name):
+            said.append(f"diffusers has no {name}")
+    for module, line in (
+        (pipeline_stable_audio, "downsample_ratio = self.vae.hop_length"),
+        (pipeline_stable_audio, "max_audio_length_in_s = self.transformer.config.sample_size "
+         "* downsample_ratio / self.vae.config.sampling_rate"),
+        (autoencoder_oobleck, "self.hop_length = int(np.prod(downsampling_ratios))"),
+    ):  # fmt: skip
+        if line not in inspect.getsource(module):
+            said.append(f"{module.__name__} no longer says {line!r}")
+    longest = host.longest_sound(
+        "StableAudioPipeline",
+        lambda: ({}, [{"sample_size": 1024}],
+                 {"downsampling_ratios": [2, 4, 4, 8, 8], "sampling_rate": 44100}),
+    )  # fmt: skip
+    vae = diffusers.AutoencoderOobleck()
+    library = 1024 * vae.hop_length / vae.config.sampling_rate
+    if longest is None or longest[0] != library:
+        said.append(f"longest_sound says {longest!r} of Stable Audio Open, the library {library}")
     return said
 
 
