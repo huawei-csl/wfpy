@@ -6,6 +6,7 @@ of the engine's code, and a sound made from a video in a whole run."""
 from __future__ import annotations
 
 import json
+import re
 import sys
 import wave
 from pathlib import Path
@@ -15,7 +16,7 @@ import pytest
 
 from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
 from wfpy import _generation_runtime as gen
-from wfpy._model_host_client import REGISTRY
+from wfpy._model_host_client import REGISTRY, ModelHostError
 
 #: The one engine of these tests: a sound from a video, a text or both, whose
 #: length is the video's bytes, so that a test sees the file was read.
@@ -323,6 +324,58 @@ def flow():
 CLIP = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + bytes(range(256)) * 20
 
 
+@pytest.mark.parametrize(
+    ("role", "ext", "head", "kinds"),
+    [
+        ("video", ".mp4", CLIP, None),
+        ("video", ".mp4", b"\x1a\x45\xdf\xa3webm", None),
+        ("video", ".gif", b"GIF89a", None),
+        ("video", ".mp4", b"\x89PNG\r\n\x1a\n", "MP4, WebM or GIF"),
+        ("sound", ".wav", b"RIFF\x00\x00\x00\x00WAVEfmt ", None),
+        ("sound", ".flac", b"fLaC\x00", None),
+        ("sound", ".mp3", b"ID3\x04", None),
+        ("sound", ".mp3", b"\xff\xfb\x90\x00", None),
+        ("sound", ".ogg", b"OggS\x00", None),
+        ("sound", ".wav", CLIP, "WAV, FLAC, MP3 or Ogg"),
+    ],
+)
+def test_the_fake_engine_makes_a_sound_of_each_kind_of_file_of_a_role(
+    project: Path, tmp_path: Path, role: str, ext: str, head: bytes, kinds: str | None
+) -> None:
+    """Through `run()`, with no text: what an offline run of a recipe does."""
+    given = project / f"given{ext}"
+    given.write_bytes(head)
+
+    @agent(transport="local", model="fake", options={"seconds": 0.5})
+    class Made:
+        class Ports:
+            Given = Port[File](direction="in", ext=ext)
+            Sound = Port[File](direction="out", ext=".wav")
+
+    @workflow(inputs={"Given": File}, outputs={"Sound": File})
+    def flow() -> None:
+        made = Made()
+        connect("Given", made.Given)
+        connect(made.Sound, "Sound")
+
+    def made() -> dict[str, Any]:
+        source = str(project / "flow.py")
+        return run(flow, {"Given": str(given)}, out_dir=str(tmp_path / "runs"), source_path=source)
+
+    if kinds is None:
+        assert Path(made()["Sound"][0]).stat().st_size > 1000
+    else:
+        with pytest.raises(ModelHostError) as err:
+            made()
+        assert err.value.code == "bad-input"
+        assert f"the {role} {given} is not a {kinds}" in str(err.value)
+
+
+def test_a_time_is_said_in_seconds_whatever_its_length() -> None:
+    said = {0: "0 s", 5: "0.005 s", 420: "0.42 s", 1000: "1.0 s", 9210: "9.2 s", 75400: "75.4 s"}
+    assert {ms: gen._seconds(ms) for ms in said} == said
+
+
 def _run(project: Path, runs: Path) -> dict[str, Any]:
     (project / "walk.mp4").write_bytes(CLIP)
     (project / "flow.py").write_text(FLOW)
@@ -343,7 +396,10 @@ def test_a_sound_is_made_from_a_video_with_no_text(
     # What the engine wrote: in the line, two decimals of its length, and in
     # the run's record.
     seconds = len(CLIP) / 8000
-    assert f"foley generated Sound: {seconds:.2f} s, 8000 Hz, mono, " in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert f"foley generated Sound: {seconds:.2f} s, 8000 Hz, mono, " in printed
+    # Each time in one unit, the seconds a person reads.
+    assert not re.search(r"\d ms\b", printed), printed
     (record,) = (tmp_path / "runs").glob("*/run.wf-run.json")
     (made,) = json.loads(record.read_text())["generated"]
     assert (made["instance"], made["fire"]) == ("foley", 0)

@@ -3185,7 +3185,7 @@ class TestGenerationModels:
         assert {port: len(files) for port, files in out.items()} == {"A": 2, "B": 2}
         text = capsys.readouterr().out
         assert re.search(r"released (a|b) to make room for (a|b)", text), text
-        assert re.search(r"loaded (a|b) again in \d+ ms", text), text
+        assert re.search(r"loaded (a|b) again in [\d.]+ s", text), text
 
     def test_a_model_not_here_refuses_the_run_and_one_allowed_is_downloaded(
         self, tmp_path, stub_python

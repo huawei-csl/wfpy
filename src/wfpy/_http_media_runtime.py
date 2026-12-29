@@ -1425,7 +1425,8 @@ def _fire(
             )
             said.line(
                 f"[wfpy][agent] {instance} generated {item['port']}: {item['width']}x"
-                f"{item['height']}, {said_seed}, {took_ms} ms, {counts['requests']} request(s)"
+                f"{item['height']}, {said_seed}, {gen._seconds(took_ms)}, "
+                f"{counts['requests']} request(s)"
             )
         if usages:
             usage = usages[0] if len(usages) == 1 else usages

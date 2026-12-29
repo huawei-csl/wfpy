@@ -4485,7 +4485,7 @@ option it does not change as the text it was given, or reads integers as
   3.14.4, pid N)`, then `i: loaded vega in 4.2 s`.
 - **A run that downloads** says so before the download starts.
 - **The finish line** gives each port's size, frames and seed, and the times;
-  for `http-media` it gives the requests of the firing (`2578 ms, 1
+  for `http-media` it gives the requests of the firing (`2.6 s, 1
   request(s)`) and, on a line after it, the usage as the server gave it.
   A firing that fails says how many requests it sent (`FAILED on fire #1
   after 3 API request(s)`); a request tried again says so before its wait.

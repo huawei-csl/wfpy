@@ -556,7 +556,7 @@ def test_two_models_that_do_not_fit_take_turns_through_a_run(
     # Each load after the first is made room for by a release of the other.
     assert len(loads) == len(released) + 1
     assert all(x != y for x, y in released)
-    assert re.search(r"loaded (a|b) again in \d+ ms[^;]*; it had been released to make room", text)
+    assert re.search(r"loaded (a|b) again in [\d.]+ s[^;]*; it had been released to make room", text)
     # At the run's end, what the alternation cost and what to set instead.
     again = len(re.findall(r"loaded (a|b) again in", text))
     summary = re.findall(r"\[wfpy\]\[agent\] model host 'default': (.* in this run, .*)", text)

@@ -8186,9 +8186,9 @@ def test_each_port_s_line_gives_its_own_time(
     exts = (".mp4", ".mp4")
     options = {"steps": 1, "frames": 9, "fps": 8, "size": "64x48"}
     _run(_video_flow(_director(exts=exts, options=options), exts), tmp_path, source)
-    said = r"generated Video1?: 64x48, 9 frames at 8 fps, seed \d+, (\d+) ms"
-    times = [int(ms) for ms in re.findall(said, capsys.readouterr().out)]
-    assert len(times) == 2 and all(1500 <= ms < 3000 for ms in times), times
+    said = r"generated Video1?: 64x48, 9 frames at 8 fps, seed \d+, ([\d.]+) s \("
+    times = [float(s) for s in re.findall(said, capsys.readouterr().out)]
+    assert len(times) == 2 and all(1.5 <= s < 3 for s in times), times
 
 
 def test_a_gif_says_the_rate_and_the_frames_its_file_holds(

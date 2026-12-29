@@ -1717,8 +1717,10 @@ class LocalModels:
 
 
 def _seconds(ms: Any) -> str:
+    """A time as the run's lines say it, always in seconds: one decimal, and
+    two figures of a time under a second."""
     value = int(ms or 0)
-    return f"{value} ms" if value < 1000 else f"{value / 1000:.1f} s"
+    return f"{value / 1000:.1f} s" if value >= 1000 else f"{value / 1000:.2g} s"
 
 
 def estimate_lines(reply: dict[str, Any], spec: Any, resolved: dict[str, Resolved]) -> list[str]:
@@ -2034,11 +2036,11 @@ def invoke_generation(
                 # Its own time, not the load's: its libraries are imported.
                 say(
                     f"[wfpy][agent] {instance}: started the process of {name} in "
-                    f"{start_ms / 1000:.1f} s"
+                    f"{_seconds(start_ms)}"
                 )
             load_ms = int(loaded.get("loadMs") or 0)
             if load_ms:
-                took = f"{load_ms} ms" if load_ms < 1000 else f"{load_ms / 1000:.1f} s"
+                took = _seconds(load_ms)
                 details = _load_details(loaded)
                 again = loaded.get("reload")
                 if isinstance(again, dict):
@@ -2074,11 +2076,9 @@ def invoke_generation(
         # is its own time, not the call's.
         adapters = list(reply.get("adaptersLoaded") or [])
         for adapter in adapters:
-            ms = int(adapter.get("loadMs") or 0)
-            took = f"{ms} ms" if ms < 1000 else f"{ms / 1000:.1f} s"
             say(
                 f"[wfpy][agent] {instance}: loaded LoRA {adapter.get('name')} into {name} in "
-                f"{took} ({int(adapter.get('weightsMb') or 0):,} MB)"
+                f"{_seconds(adapter.get('loadMs'))} ({int(adapter.get('weightsMb') or 0):,} MB)"
             )
         written = {str(item["port"]): item for item in reply.get("outputs") or []}
         asked = reply.get("framesAsked")
@@ -2098,7 +2098,7 @@ def invoke_generation(
                 made = f"{item.get('width')}x{item.get('height')}{frames}"
             say(
                 f"[wfpy][agent] {instance} generated {port}: {made}, seed {seeds[port]}, "
-                f"{took} ms (waited {reply.get('waitMs', 0)} ms)"
+                f"{_seconds(took)} (waited {_seconds(reply.get('waitMs'))})"
             )
         debug_meta.update(
             loadMs=load_ms,
