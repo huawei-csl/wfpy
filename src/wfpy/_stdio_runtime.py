@@ -168,14 +168,27 @@ def last_writes(*writes: Callable[[], object], each_s: float, by: float) -> bool
     `within` makes one: the next begins once it is made, or *each_s* after
     it began, or at half of the time left (a stream that is not read holds
     back its own writes, not the other stream's), and all are waited for
-    until *by* (``time.monotonic``) at most. Whether all were made: where one was not, its thread may hold
-    the stream's lock for good, and the interpreter's own end, which flushes
-    the streams, is not to be waited for."""
+    until *by* (``time.monotonic``) at most. Whether all were made: where one
+    was not, its thread may hold the stream's lock for good, and the
+    interpreter's own end, which flushes the streams, is not to be waited
+    for."""
     waits = []
     for write in writes:
         waits.append(_begun(write))
         waits[-1](min(each_s, (by - time.monotonic()) / 2))
     return all([wait(by - time.monotonic()) for wait in waits])
+
+
+def print_writable(text: str) -> None:
+    """`print`, for what a finished run gave: a character the stream's
+    encoding has not (a file's name on a terminal of ASCII, a name that is
+    not text) is written escaped, and never ends the command in an error."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        # Nothing of it was written: a stream encodes a text whole, first.
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(encoding, "backslashreplace").decode(encoding))
 
 
 class _StatusGuard(_thread.RLock):  # type: ignore[misc]  # final in typeshed alone

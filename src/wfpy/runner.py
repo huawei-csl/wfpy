@@ -53,6 +53,7 @@ import wfpy._model_host_client as _model_host_client
 import wfpy._models_needed as _models_needed
 import wfpy._run_folder as _run_folder
 import wfpy._stop_runtime as _stop_runtime
+import wfpy._viewer_files as _viewer_files
 from wfpy._stdio_runtime import say
 from wfpy._generation_runtime import GENERATION_TRANSPORTS, LocalModels
 from wfpy._generation_runtime import parse_reply as parse_generation_reply
@@ -1779,6 +1780,8 @@ def _step_actor_of_the_run(
         replay.raise_unjournalled()
         if replayed is not None:
             actor.replayed = replayed
+            if replayed:
+                _note_viewer_files(actor, plan, replay)
             return replayed
 
     context_version = plan.context_version
@@ -1837,8 +1840,19 @@ def _step_actor_of_the_run(
     # A firing the stop at once cut (`Firing.cut`, settled before its end)
     # takes no step (`_record_actor_fire`), as it wrote no entry and queued
     # nothing: what it gave came of the stop's kill (a child ended early).
-    actor.__dict__["_wf_cut"] = said is not None and said.cut
+    cut = actor.__dict__["_wf_cut"] = said is not None and said.cut
+    if fired and not cut:
+        _note_viewer_files(actor, plan, firing)
     return fired
+
+
+def _note_viewer_files(actor: RuntimeActor, plan: FifoPlan, firing: _atomic_firing) -> None:
+    """The files a viewer's firing took, for the end of `wfpy run`: noted
+    once the firing has ended, its end settled as such (one that failed was
+    raised out of `_step_actor`, and one the stop at once cut notes none)."""
+    files: _viewer_files.ViewerFiles | None = plan.options.get(_viewer_files.OPTION)
+    if files is not None and actor.kind == "viewer":
+        files.note(plan, actor, firing.taken)
 
 
 def _note_failed_firing(exc: BaseException, plan: FifoPlan, actor: RuntimeActor) -> None:
@@ -2331,6 +2345,9 @@ def _step_agent(
             if cli_transport == "http-media":
                 # The transport reads the file and sends it to the server.
                 trunc = f" ({fi_meta['mediaType']}, binary: read and sent to the server)"
+            elif cli_transport in GENERATION_TRANSPORTS:
+                # The model of this machine reads the file it is given.
+                trunc = f" ({fi_meta['mediaType']})"
         say(f"[wfpy][agent] {actor.name}.{port_name_fi}: {size_str}{trunc}")
 
     # Resolve prior history for stateful agents
@@ -3969,6 +3986,12 @@ def run(
 
     started_at = datetime.now(timezone.utc)
 
+    # What `wfpy run` says at its end is this run's, never that of a run the
+    # workflow's body or a task starts by `wfpy.run()`: claimed before either.
+    process = _stop_runtime.process_of_the_run()
+    if process is not None and not process.claim():
+        process = None
+
     # Build the graph by executing the workflow builder
     graph = _build_workflow_graph(wf_def)
 
@@ -4242,6 +4265,10 @@ def run(
             # The record says the inputs the run had: the stopped run's (none
             # is given again, and none is seeded).
             record_inputs = _checkpoint_runtime.recorded_inputs(checkpoint_path)
+
+    if process is not None:
+        # The files its viewers are given, which `wfpy run` says at its end.
+        process.viewer_files = plan.options[_viewer_files.OPTION] = _viewer_files.ViewerFiles(plan)
 
     if plan.journal is not None:
         plan.journal.header(
