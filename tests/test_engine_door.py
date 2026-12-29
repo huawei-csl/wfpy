@@ -11,6 +11,7 @@ import json
 import os
 import py_compile
 import re
+import shutil
 import subprocess
 import sys
 import wave
@@ -607,25 +608,66 @@ def test_a_fault_of_the_reader_itself_is_said_of_the_engine(
     assert "KeyError: 'size'" in str(err.value)
 
 
+# What wfpy's own code reads of an engine while its modules are imported. A
+# library wfpy imports may read every package's entry points as it is imported
+# (the agent extra brings one that does): that read is the library's, so an
+# ``entry_points.txt`` counts where the code that asked for it, the first frame
+# outside the standard library, is wfpy's.
+READ_AT_IMPORT = """\
+import importlib, os, pkgutil, sys, sysconfig
+
+read = []
+paths = sysconfig.get_paths()
+installed = tuple(os.path.realpath(paths[kind]) + os.sep for kind in ("purelib", "platlib"))
+stdlib = os.path.realpath(paths["stdlib"]) + os.sep
+
+
+def asked_by_wfpy():
+    package = sys.modules.get("wfpy")
+    if package is None:
+        return False
+    here = os.path.dirname(os.path.realpath(package.__file__)) + os.sep
+    frame = sys._getframe(2)
+    while frame is not None:
+        name = frame.f_code.co_filename
+        file = os.path.realpath(name)
+        if file.startswith(here):
+            return True
+        library = file.startswith(stdlib) and not file.startswith(installed)
+        if not (library or name.startswith("<frozen")):
+            return False
+        frame = frame.f_back
+    return False
+
+
+def hook(event, args):
+    if event != "open":
+        return
+    name = str(args[0])
+    if name.endswith("engine.toml") or (name.endswith("entry_points.txt") and asked_by_wfpy()):
+        read.append(name)
+
+
+sys.addaudithook(hook)
+import wfpy
+
+for found in pkgutil.iter_modules(wfpy.__path__):
+    if found.name != "__main__":
+        try:
+            importlib.import_module(f"wfpy.{found.name}")
+        except ImportError:
+            pass  # an optional extra
+assert "wfpy.sidecar" in sys.modules
+print(read)
+"""
+
+
 def test_no_module_of_wfpy_reads_an_engine_as_it_is_imported() -> None:
     """A package with a mistake would end what imports it before it can say
     so."""
-    code = (
-        "import importlib, pkgutil, sys\n"
-        "read = []\n"
-        "sys.addaudithook(lambda e, a: read.append(a[0]) if e == 'open' and "
-        "str(a[0]).endswith(('engine.toml', 'entry_points.txt')) else None)\n"
-        "import wfpy\n"
-        "for found in pkgutil.iter_modules(wfpy.__path__):\n"
-        "    if found.name != '__main__':\n"
-        "        try:\n"
-        "            importlib.import_module(f'wfpy.{found.name}')\n"
-        "        except ImportError:\n"
-        "            pass  # an optional extra\n"
-        "assert 'wfpy.sidecar' in sys.modules\n"
-        "print(read)\n"
+    done = subprocess.run(
+        [sys.executable, "-c", READ_AT_IMPORT], capture_output=True, text=True, timeout=120
     )
-    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert (done.returncode, done.stdout) == (0, "[]\n"), done.stderr
 
 
@@ -1071,11 +1113,13 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The run is refused before it starts and says which are missing and
-    where each goes, as `models needed`, `list --check`, `pull` and the
-    firing do, no host and none of the engine's code asked before the
-    firing; once they are there, the engine is given the model's folder,
-    made of them, with nothing to set."""
+    """The run is refused before it starts and says which are missing, as
+    `models needed`, `list --check` and the firing do, no host and none of
+    the engine's code asked before the firing; once they are there, the
+    engine is given the model's folder, made of them, with nothing to set.
+    Placed there by hand, they are read by the host once, before all that.
+    (Fetching them is `test_engine_pull.py`'s: the address here is not of
+    this machine, so nothing in this test may ask for it.)"""
     folder, cache = tones_project / "engines" / "tones", tmp_path / "cache"
     _engine(folder, CODE, _LISTED)
     workflow = tones_project / "flow.py"
@@ -1083,41 +1127,30 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     monkeypatch.setenv("WFPY_MODEL_CACHE", str(cache))
     started: list[Any] = []
     monkeypatch.setattr(REGISTRY, "on_start", [*REGISTRY.on_start, started.append])
-    fix = [
-        "This wfpy cannot download them yet, so download them yourself. Their addresses are in "
-        f"{folder / 'engine.toml'}",
-        f"Save each file in {cache / 'files'}. Name it with the sha256 that engine.toml gives "
-        "for it, with no extension.",
-    ]
+    missing = "1 of its 1 files is missing (w.bin), 1 KB"
     with pytest.raises(ModelsMissing) as refused:
         _run(tones_project, tmp_path / "runs")
-    assert str(refused.value).splitlines() == [
-        "this run cannot start. Nothing was downloaded or loaded.",
-        "  The model 'hum' (small) is not on this machine. Agent 'hum' needs it.",
-        "    Detail: 1 of its 1 files is missing (w.bin), 1 KB.",
-        *(f"    {line}" for line in fix),
-        "  Then start the run again.",
-    ]
+    said = str(refused.value)
+    assert f"\n    Detail: {missing}.\n" in said
+    assert "\n    Download it now:           wfpy models pull hum\n" in said
     assert not (tmp_path / "runs").exists()
     status, needed = _wfpy(capsys, "models", "needed", str(workflow), "--json")
     row = json.loads(needed)["needed"][0]
     assert (status, json.loads(needed)["missing"]) == (1, ["hum"])
-    assert {k: row[k] for k in ("state", "pull", "fix", "filesTotal", "bytesTotal")} == {
-        "state": "not-cached", "pull": None, "fix": fix, "filesTotal": 1, "bytesTotal": 3
+    assert {k: row[k] for k in ("state", "reason", "filesTotal", "bytesTotal")} == {
+        "state": "not-cached", "reason": missing, "filesTotal": 1, "bytesTotal": 3
     }  # fmt: skip
+    assert row["pull"][:4] == ["wfpy", "models", "pull", "hum"] and "fix" not in row
     assert row["mayDownload"]["allowed"] is False
-    for argv in (("needed", str(workflow)), ("list", "--check"), ("pull", "hum")):
+    for argv in (("needed", str(workflow)), ("list", "--check")):
         status, said = _wfpy(capsys, "models", *argv)
-        assert status == 1 and "1 of its 1 files is missing (w.bin)" in said
-        assert all(line in said for line in fix), said
+        assert status == 1 and missing in said, said
     assert not started and not (folder / "log.jsonl").exists()
 
     # A run told to go on without the check: the firing says the same.
     with pytest.raises(ModelHostError) as err:
         _run(tones_project, tmp_path / "runs", allow_missing_models=True)
-    assert err.value.code == "not-cached"
-    assert "the model 'small' is not on this machine: 1 of its 1 files is" in str(err.value)
-    assert all(f"\n  {line}" in str(err.value) for line in fix)
+    assert err.value.code == "not-cached" and f"\n  Detail: {missing}." in str(err.value)
     assert "Hugging Face" not in str(err.value) and not _log(folder, "load")
 
     (cache / "files").mkdir(parents=True)
@@ -1125,8 +1158,16 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     started.clear()
     status, said = _wfpy(capsys, "models", "needed", str(workflow))
     assert status == 0 and "model hum (small), host default, for hum: in the cache" in said
+    assert len(started) == 1
+    started.clear()
     assert _wfpy(capsys, "models", "list", "--check")[0] == 0
-    assert "hum: in the cache already: 1 files" in _wfpy(capsys, "models", "pull", "hum")[1]
+    (made,) = (cache / "tones").iterdir()
+    here = "hum: in the cache already: 1 file, 1 KB, in"
+    assert _wfpy(capsys, "models", "pull", "hum")[1] == f"{here} {made}\n"
+    # Its own folder not made, the files being another model's too: the
+    # folder named is one there is.
+    shutil.rmtree(made)
+    assert _wfpy(capsys, "models", "pull", "hum")[1] == f"{here} {cache / 'files'}\n"
     assert not started
     assert _run(tones_project, tmp_path / "runs")["Sound"]
     given = Path(_log(folder, "load")[0]["request"]["folder"])

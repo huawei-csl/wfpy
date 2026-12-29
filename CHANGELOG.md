@@ -28,11 +28,21 @@ and Claude Code a turn as well.
   of an installed one, or of `diffusers`, is said once a run. `engine =
   "diffusers"`, and a table with no `engine`, are as before. The fake engine
   is the first such folder, `wfpy/engines/fake`. The contract is
-  docs/proposals/engines.md. A model whose engine lists its files is loaded
-  from `WFPY_MODEL_CACHE` (`~/.cache/wfpy/models`); where some are not there,
-  the run is refused before it starts, and `wfpy models needed`, `list --check`
-  and `pull` say which, and where each goes. Not in this step: the commands that
-  download them.
+  docs/proposals/engines.md.
+- **wfpy downloads the files an engine lists**, from the addresses in its
+  `engine.toml`, into `WFPY_MODEL_CACHE` (`~/.cache/wfpy/models`). `wfpy models
+  pull NAME`, `--json-lines`, `--discard`, `models needed`, `list --check` and
+  the permission to download in a run are as for a model of the Hugging Face
+  hub. A download that stops keeps what arrived, and the next one goes on from
+  it. Each file is held to its size and SHA-256 before it is used, one you put
+  there yourself too: wfpy reads that one whole, once, and says how far it is.
+  A server that sends a web page in place of a file, to ask for a login or a
+  licence, is said with the address to open. With `HF_HUB_OFFLINE=1` nothing is
+  downloaded.
+  A token goes to the one server the engine names, and only where your own
+  connectors file, kept outside the project, names its variable (`token_env`)
+  and the engine is one you installed or named there: a project can neither
+  choose which of your variables is sent nor who gets it.
 - Tools for whoever writes an engine. `wfpy engines list [--json]` says the
   engines a project can use: what each makes and from what, where it is, and
   which one it is used in place of. `wfpy engines new NAME [--kind
@@ -1432,6 +1442,32 @@ and Claude Code a turn as well.
   host once.
 - LTX-2 makes sound with its video, which a video agent does not keep: the
   run says once, and `inspect` says, that the agent's .mp4 has no sound.
+- `wfpy run` no longer ends with `=== Workflow outputs ===` over nothing: a
+  workflow with no output port has no such heading. A run whose viewers
+  were given files says them, under `=== Files shown by viewers ===` and
+  before the outputs, one a line with the viewer's instance path
+  (`show_video: /abs/path/fox.mp4`, `child/show: ...` for a viewer in a
+  nested workflow), each file of a list on a line of its own (looked for in
+  the list's first 10,000 items). Each is noted as the viewer's firing that
+  took it ends, and nothing is read for it at the run's end, so every file
+  is said, with `--no-queue-trace` too, but one that is gone by then. A run
+  resumed from a checkpoint knows the files its viewers were given since,
+  and says so: `=== Files shown by viewers since the run was resumed ===`.
+  A viewer given a text says nothing, a run that failed or was stopped
+  prints what it did, and `run()` called from a program keeps and prints
+  nothing of this. The outputs' heading and the run's files are as they
+  were.
+- What `wfpy run` prints of a finished run never ends it in an error: a
+  character the terminal's encoding has not is written escaped
+  (`caf\xe9.txt`), where it was a traceback and exit status 1. A file's
+  name with a newline or a control character in it is said on one line,
+  each such character as `\xNN`, so it makes no line of its own and moves
+  nothing on the terminal.
+- The line of a file given to a `local` generation agent says its size and
+  kind alone (`sound.Video: 266.6 KB (video/mp4)`). It ended `binary: given
+  by path, not read`, which is a conversing agent's, though the model reads
+  the file. A conversing agent's line and an `http-media` agent's (`read
+  and sent to the server`) are as they were.
 - A package a pipeline class calls at every prompt outside diffusers'
   check that it is installed is said before the load. Wan's image-to-video
   class (and VACE's, video-to-video's, SkyReels-V2's, Helios's,

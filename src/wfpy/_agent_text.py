@@ -108,6 +108,14 @@ def visible(text: str) -> str:
     return _CONTROLS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
 
 
+def in_one_line(text: str) -> str:
+    """`text`, a file's name for one, said inside a line of wfpy's: as
+    `visible`, a newline and a tab too, and the two separators that some
+    readers break a line at, so that no name makes a line of its own."""
+    text = visible(text).replace("\n", "\\x0a").replace("\t", "\\x09")
+    return text.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
 def _cut_bytes(text: str, limit: int, *, keep_end: bool) -> str:
     data = text.encode("utf-8")
     if len(data) <= limit:
@@ -130,14 +138,15 @@ class AgentText:
         # The longest first: a secret inside another goes after it.
         self._hidden.sort(key=lambda item: -len(item[0].pattern))
 
-    def _masked(self, text: str) -> str:
+    def masked(self, text: str) -> str:
+        """`text` whole, its secrets masked and nothing else changed."""
         for pattern, shown in self._hidden:
             text = pattern.sub(shown, text)
         return text
 
     def said(self, text: Any, limit: int = 4096) -> str:
         """`text` masked, made visible, and its first `limit` bytes."""
-        return _cut_bytes(visible(self._masked(str(text))), limit, keep_end=False)
+        return _cut_bytes(visible(self.masked(str(text))), limit, keep_end=False)
 
     def tail(self, raw: str, limit: int, *, cut_before: int = 0) -> tuple[str, int]:
         """The end of `raw` as it is said, at most `limit` bytes, and how
@@ -161,5 +170,5 @@ class AgentText:
             line_start = raw.find("\n", cut)
             if 0 <= line_start < len(raw) - 1:
                 cut = line_start + 1
-        said = visible(self._masked(raw[cut:])).rstrip()
+        said = visible(self.masked(raw[cut:])).rstrip()
         return _cut_bytes(said, limit, keep_end=True), cut + cut_before

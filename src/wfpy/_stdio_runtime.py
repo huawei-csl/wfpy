@@ -68,6 +68,18 @@ def say(
         pass
 
 
+def print_writable(text: str) -> None:
+    """`print`, for what a finished run gave: a character the stream's
+    encoding has not (a file's name on a terminal of ASCII, a name that is
+    not text) is written escaped, and never ends the command in an error."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        # Nothing of it was written: a stream encodes a text whole, first.
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(encoding, "backslashreplace").decode(encoding))
+
+
 class _StatusGuard(_thread.RLock):  # type: ignore[misc]  # final in typeshed alone
     """The lock of the status line, taken by ``with`` alone, by its own
     thread again inside (a line `say` writes through a kept stream). Its

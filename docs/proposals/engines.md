@@ -417,7 +417,6 @@ nothing from it:
 
 | Part | Comes with |
 | --- | --- |
-| the fetch of listed files, and the check of their hashes. Until then a file has to be put there by hand, and it is known by its name and its size alone | 3 |
 | `fetch`, with `job.partials`, `job.progress` and `job.scratch` | 6 |
 | `look` before a run (`needed`, `list --check`, `needed --sizes`). A run that loads the model asks it today | 6 |
 | `discard`, `search` and `inspect` of an engine | 6 |
@@ -742,7 +741,7 @@ A plain dict. For every function but `generate`, `start` and `release`:
 | --- | --- |
 | `name`, `model`, `kind` | the table's name, its `model`, and `image`, `video` or `audio` |
 | `table` | the values in force for the keys of `[table]`: the table's, the user's and the workspace's files merged; and for `revision` and `variant`, where the table gives none, the agent's option |
-| `folder` | the model's folder: of its listed files, or what `look` said. In the `weights_mb` of an estimate it is given for listed files and for a model that is a folder, and is `None` where only the engine's `look` knows it. A `look` is given it where a note says the model is here: then only the refusals are asked |
+| `folder` | the model's folder: of its listed files, or what `look` said. In the `weights_mb` of an estimate it is given for listed files and for a model that is a folder, and is `None` where only the engine's `look` knows it. An estimate does not ask an engine whose listed files are not here yet, or not held to their hashes yet. A `look` is given it where a note says the model is here: then only the refusals are asked |
 | `asks` | what agents ask of it: `agent`, `inputs` (roles), `options` as written. For a `load`, the agent of this firing alone; for a `look`, the run's agents of this model. A `look` for a command that has no agent (`models list --check`) has one ask with no `agent` |
 | `loras` | the LoRAs it will be used with: `name`, `model`, `revision`, `weight_name`, `file` |
 | `what` | `look` and `fetch` only: `"model"`, or `"lora"` for one LoRA, whose `name`, `model`, `revision` and `weight_name` these then are |
@@ -1128,6 +1127,7 @@ They are kept in the host's `WFPY_MODEL_CACHE`, or `~/.cache/wfpy/models`:
 
 ```
 files/<sha256>                         the bytes, once for every model that lists them
+files/<sha256>.checked                 what reading that file for its hash found
 files/<sha256>.wfpy-partial            a download that did not finish: kept, and gone on with
 files/<sha256>.lock                    held by the process that fetches it
 files/<sha256>.<hex>.incomplete        the same download on a disk without locks: removed
@@ -1139,13 +1139,11 @@ engine changes a file, the model is another folder, and what did not change is
 not fetched again. MMAudio's models of 44 kHz share 6.6 GB of files, which are
 kept once.
 
-- **Until pull request 3 nothing fetches them, and their hashes are not
-  checked.** A file is known by its name and its size: one put there by hand
-  with other content of the same size is taken. What follows is the whole of
-  it, with that pull request.
 - **The fetch is wfpy's**, with the standard library, in the download process.
   It goes on where a stopped one ended, checks the hash, starts a file again
-  once if it does not match, and only then gives it its name.
+  once if it does not match, and only then gives it its name. What a server
+  sends in place of a file, as a page that asks for a login, never costs what is
+  kept.
 - **A token goes to one server**, which the data file names: `token_origin =
   "https://huggingface.co"`. Every other address of the list is asked without
   it, and a redirect to another server loses it: Python's own would carry it
@@ -1160,13 +1158,26 @@ kept once.
   say which are missing. An engine with a `look` of its own and no list is said
   `not checked` there, never that nothing is missing.
 - **The code is `_listed_files.py`**, of the standard library alone: wfpy
-  imports it, and the host's processes load it by its path. Until the commands
-  are there (pull request 3), those places also say the folder each file is
-  saved in, as does a load of the model.
+  imports it, and the host's processes load it by its path.
+- **A file is held to its hash before it is used**, whoever put it there. A
+  download does so as it ends. A file placed by hand is read whole the first
+  time a command or a run would use it, in the download process, with the lines
+  of a download. What was found is kept beside the file with its size, times and
+  inode, so it is read once, and again when it changed. A file that is not the
+  listed one is said and not used. A wfpy that waits while another reads a file
+  shows how much that one has read, and waits as long as it reads.
+- **No other note is written** that such a model is here (The note is for a
+  `look`). The look reads those small files and the disk's facts, and no
+  weight.
+- **A download keeps what arrived**, at every end, and the next one asks for
+  the rest. While the disk writes, it says so, and one that waits past
+  `download_stall_s` is stopped in words that name the disk.
 - **Nothing else is fetched.** The model's process of such an engine has
   `HF_HUB_OFFLINE=1`, unless the person set that variable in `[hosts.*] env`,
   which wins. A library that wants a file the list lacks then says so at the
-  load, instead of downloading 4 GB unseen.
+  load, instead of downloading 4 GB unseen. A person who sets it in the host's
+  environment means no network at all: wfpy then fetches no listed file either,
+  and says so.
 - A mirror, or a file with no address, is not in contract 1.
 
 ### `look`
@@ -1459,20 +1470,33 @@ What limits who runs what:
   that a note does not answer, which runs the engine's code on the host's
   Python.
 - `download = true` stays the user's to give.
-- **A token goes only where the file that names it points**, by the rule the
-  `http-media` transport has (`key_fault`). A variable the user's file names in
-  `token_env` is sent to an address that the user's file names, or an engine
-  (its `token_origin`, for listed files) the
-  user has: one of the user's file or an installed package. It is not sent to
-  an address that a project's own engine folder chose, unless the user's file
-  names that folder too. The run says so and asks for nothing. A variable the
-  workspace's file names is the project's own, and goes where the project says.
+- **A token of listed files goes only where the user points, and the user says
+  which.** Two things have to hold, and wfpy sends nothing and downloads nothing
+  where one does not:
+  - the user's own file names the variable (`token_env`). A project's file can
+    name any variable of the person's, and even an installed engine's server is
+    trusted with one of them and not with all. Where both files name one, the
+    user's is the one sent;
+  - the server (`token_origin`) is that of an engine the user has: one of an
+    installed package, or one whose folder the user's file names. That folder is
+    what the path points at when it is read, each link followed. A path through
+    a link that is in the project names nothing, since the project can turn it.
+
+  The user's own file counts only outside the project, as for `download = true`
+  and by the same rule. wfpy says what was named and by which file, and that it
+  sent nothing. The last thing said is what to do: `If you trust this, add these
+  two lines to ~/.config/wfpy/connectors.toml:`, and the lines. A server that
+  refuses a file that was asked for without a token is said too, with how to
+  name one. It is stricter than the rule of the `http-media` transport
+  (`key_fault`), which lets a project's file name a key for the project's own
+  endpoint, and than that of the hub's models, whose `token_env` a project's
+  file may give (generation-agents.md, Trust and safety).
 - **A project's engine that stands in place of an installed one is said** in one
   line of the run (Finding an engine).
 
-What wfpy checks: the data file; the contract; the packages; the size of each
-listed file, and its hash from pull request 3 on; that each output is a file
-with something in it, at the path wfpy chose.
+What wfpy checks: the data file; the contract; the packages; size and hash of
+each listed file; that each output is a file with something in it, at the path
+wfpy chose.
 
 What it cannot check: what `engine.py` does; that an engine asks nothing of the
 network; that a file is what its author says it is. A hash proves only that it
@@ -1501,7 +1525,7 @@ changes the same functions.
 | 1 | **Seams.** What asks an engine's name asks the engine. The PyTorch helpers leave the driver's class and are called around it. The download's supervision, in the host and in wfpy, takes its folder and its pattern as values. No behaviour changes; the tests of today hold it | 500 | 300 |
 | 2a | **The door, the fake engine first through it.** `engine.toml` and its reader, `[engines.*]`, entry points, loading by folder, `job`, a missing or faulty engine said before the run. The fake engine becomes `src/wfpy/engines/fake/`, shipped as package data. The driver stays as it is, beside the door | 2,600 | 430 |
 | 2b | **An agent and its engine.** The video and sound inputs, the check of an agent against its engine before a run, the four refusals that move there, the feature's `engines`. The driver's `engine.toml` ships here, as facts beside the door, so that a wrong sampler is refused before the load and not after it | 1,400 | 0 |
-| 3 | **Listed files.** The fetch, the cache folder, and the commands and the check for such engines, with no host | 1,100 | 0 |
+| 3 | **Listed files.** The fetch, the cache folder, and the commands and the check for such engines, with a host only to download and to read what was placed by hand | 1,100 | 0 |
 | 4 | **For whoever writes an engine.** `wfpy engines new`, `check`, `list`; the template; `docs/engines.md`; a skill | 1,000 | 0 |
 | | *MMAudio in wfpy-generate: the engine, the Foley agent, a workflow. It begins after 2a with a text, has its video after 2b, and is whole after 3. It is the proof, by somebody outside, before the driver moves* | *400* | |
 | 5 | **The driver moves, whole.** Its text goes to `src/wfpy/engines/diffusers/`, loaded by its path in a model's process and in the download process, behind the functions it has today. Behaviour unchanged | 500 | 6,000 |
@@ -1528,16 +1552,16 @@ What each is held by:
   3.13, from built packages: plain `wfpy` with a host on another Python gets
   the line, then the package, then a picture.
 
-What the review of the door found is mended in 2, but for these, each with the
-pull request that takes it:
+What the door and the listed files leave, each with the pull request that takes
+it:
 
-| Left | Goes with |
-| --- | --- |
-| a listed file put there by hand is known by its size, not its hash | 3 |
-| `models list` does not say that a model with listed files cannot be fetched yet, and a run says where to put each file by hand; both go once `models pull` fetches them | 3 |
-| where the engine and the model's class both refuse an agent, a run says the engine's refusal alone, and `needed --sizes` says both. The class is the look's to know | 6 |
-| `needed` and `list --check` say `not checked` of an engine with a `look` | 6 |
-| `models pull`, `search` and `inspect` say of an engine only that this wfpy cannot do it yet, or read its model's name as a hub's | 6 |
+| Left | Today | Goes with |
+| --- | --- | --- |
+| LoRAs of an engine that is a folder | `needed` gives no command to fetch one (`pull` is null) | 6, with `fetch` |
+| engines with a `look` or a `fetch` of their own | `needed` and `list --check` say `not checked`, and `models pull` says that this wfpy cannot fetch for them yet | 6, with the asks |
+| `models search` and `inspect` of an engine | they say only that this wfpy cannot do it yet, or read its model's name as a hub's | 6 |
+| an agent that both the engine and the model's class refuse | a run says the engine's refusal alone, and `needed --sizes` says both: the class is the look's to know | 6 |
+| a real download by a run | tested with a server on this machine. `wfpy models pull` fetched MMAudio's seven files for real, stopped once and gone on with, by the same path | 7, in its check of the real model |
 
 The driver moves as one text before any part of it is opened. Counted by name,
 a cut between its look and the rest would leave 26 names used one way and 4 the
