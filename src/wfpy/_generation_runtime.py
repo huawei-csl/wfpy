@@ -2187,8 +2187,9 @@ def invoke_generation(
         # a name of its own or one of those above, never over what wfpy says.
         for facts in (loaded.get("record"), reply.get("record")):
             for field, value in (facts or {}).items():
-                # The runner reads ``usage`` as a chat model's tokens.
-                debug_meta.setdefault("engineUsage" if field == "usage" else str(field), value)
+                if field in RUNNERS_FACTS:
+                    field = f"engine{field[:1].upper()}{field[1:]}"
+                debug_meta.setdefault(str(field), value)
         if "peakMb" in reply:
             debug_meta["peakMb"] = reply["peakMb"]
         for field in ("vaeTiling", "framesAsked"):
@@ -2258,19 +2259,30 @@ def invoke_generation(
         raise
 
 
+#: What the runner reads of an agent's reply by these names (a chat model's
+#: tokens, its session): a fact that an engine records under one of them is
+#: kept as ``engineUsage`` and so on.
+RUNNERS_FACTS = frozenset((
+    "agentSession", "error", "opencodeSessionID", "outputs", "replyEnd", "replyTimeMs", "requests",
+    "responseNormalized", "thinking", "usage",
+))  # fmt: skip
+
+
 def _remove_outputs(outputs: list[dict[str, Any]]) -> None:
     """Remove what a generation that was not delivered left at its outputs'
     paths: each file, the hidden file an engine of a folder writes in its
     place (`_model_host.engine_part`), and the hidden parts a sound is
     written through (`_model_host.sound_parts`), which a worker killed while
-    it wrote them leaves (its ffmpeg, on Linux, is killed with it)."""
-    from wfpy._model_host import engine_part, sound_parts
+    it wrote them leaves (its ffmpeg, on Linux, is killed with it). The names
+    are wfpy's and in the run's folder; what an engine left there may be a
+    folder."""
+    from wfpy._model_host import _remove_whatever, engine_part, sound_parts
 
     for output in outputs:
         path = str(output["path"])
         part = engine_part(path)
         for each in (path, *sound_parts(path), part, *sound_parts(part)):
-            Path(each).unlink(missing_ok=True)
+            _remove_whatever(each)
 
 
 def parse_reply(response_text: str, output_ports: dict[str, Any]) -> dict[str, str]:

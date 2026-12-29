@@ -223,7 +223,8 @@ _ANOTHER = "choose another model for 'bark'"
         (
             _ask(extra={"seed_noise": 1}),
             "options",
-            "Agent 'bark' sets options['extra']['seed_noise'], which wfpy sets itself.",
+            "Agent 'bark' sets options['extra']['seed_noise'], which its model 'steps' sets "
+            "itself.",
             "Remove it, and use options['seed'] instead.",
         ),
     ],
@@ -234,6 +235,23 @@ def test_what_an_engine_does_not_do_is_said_with_what_to_do(
     (said,) = _engines.misfits(_engine(tmp_path), ask, "steps")
     assert (said["kind"], said["agent"], said["model"]) == (kind, "bark", "steps")
     assert (said["reason"], said["fix"]) == (reason, fix)
+
+
+def test_a_sampler_another_engine_has_is_said_not_taken(tmp_path: Path) -> None:
+    """It exists, so the words are of the model and not of the name."""
+    folder = tmp_path / "engines" / "slow"
+    folder.mkdir(parents=True)
+    data = DATA.replace("[options]\n", '[options]\nsampler = { values = ["ddim"] }\n')
+    data = data.replace("makes.audio", "makes.image").replace(".wav", ".png")
+    (folder / "engine.toml").write_text(data)
+    (folder / "engine.py").write_text(CODE)
+    engine = _engines.read("slow", folder)
+    (said,) = _engines.misfits(engine, _ask("image", ext=".png", sampler="euler"), "m")
+    assert (
+        said["reason"]
+        == "Agent 'bark' uses the sampler 'euler', which its model 'm' does not take."
+    )
+    assert said["fix"] == "Use one of ddim."
 
 
 @pytest.mark.parametrize(

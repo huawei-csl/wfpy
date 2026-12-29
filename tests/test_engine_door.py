@@ -1278,6 +1278,25 @@ def test_what_an_engine_records_as_usage_is_no_chat_models_tokens(
     assert '"engineUsage"' in recorded and '"usage"' not in recorded
 
 
+def test_the_names_kept_from_an_engine_are_those_the_runner_reads() -> None:
+    read = r'(?:response|repair|retry)?_?debug_meta(?:\.get\(\s*|\[)"(\w+)"'
+    code = Path(_generation_runtime.__file__).with_name("runner.py").read_text(encoding="utf-8")
+    # `_step_agent`'s own reading of a profile and of a skill is no reply's.
+    named = {n for n in re.findall(rf"(?<!skill_)\b{read}", code)}
+    assert named <= _generation_runtime.RUNNERS_FACTS, named - _generation_runtime.RUNNERS_FACTS
+
+
+def test_what_a_killed_generation_left_is_removed_whatever_it_is(tmp_path: Path) -> None:
+    out, other = tmp_path / "hum.wav", tmp_path / "other"
+    (other / "deep").mkdir(parents=True)
+    part = Path(host_program.engine_part(str(out)))
+    (part / "a").mkdir(parents=True)
+    (part / "a" / "link").symlink_to(other)
+    out.symlink_to(other)
+    _generation_runtime._remove_outputs([{"path": str(out)}])
+    assert os.listdir(tmp_path) == ["other"] and (other / "deep").is_dir()
+
+
 def test_a_revision_reaches_the_engine_and_is_in_the_models_key(
     tones_project: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

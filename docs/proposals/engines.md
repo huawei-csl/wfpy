@@ -388,7 +388,7 @@ other than a line break or a tab is refused: a terminal would run it.
 | `needs` in it | no | those it cannot do without |
 | `writes` in it | no | `[makes.audio]` only: `true` for an engine that writes its sound files itself, without `job.write_sound` |
 | `[options]` | no | which of wfpy's options it takes: `steps = {}`, narrowed by `kinds`, `min`, `minExclusive`, `max`, `values`; `default` and `note` for a reader. A `min` is the least it takes, itself included; `minExclusive = true` leaves it out, as wfpy's own bound of `seconds` does (more than 0) |
-| `[extra]` | no | the engine's own options, reached as `options["extra"]`: `type`, and the same keys. `refused = "..."` names one it does not take and what to use. `"*" = {}` passes names it does not list on to `generate`, which checks them |
+| `[extra]` | no | the engine's own options, reached as `options["extra"]`: `type`, and the same keys. `refused = "..."` names one it sets itself and what to use, or is empty. `"*" = {}` passes names it does not list on to `generate`, which checks them |
 | `[table]` | no | the keys of `[models.*]` it reads, beside wfpy's: `type`, `min`, `max`, `values`, `default`. `parts = true` lets `dtype` be a table by part |
 | `[[packages]]` | no | what the host's Python must have: `module`, and `pip` (what to install) or `say` (a sentence, where a command would be wrong). A package that only some models or files need is the engine's to ask for |
 | `[models.<id>]` | no | a model with known files: `files`, a list of names. The id is a name, not a path |
@@ -741,7 +741,7 @@ A plain dict. For every function but `generate`, `start` and `release`:
 | --- | --- |
 | `name`, `model`, `kind` | the table's name, its `model`, and `image`, `video` or `audio` |
 | `table` | the values in force for the keys of `[table]`: the table's, the user's and the workspace's files merged; and for `revision` and `variant`, where the table gives none, the agent's option |
-| `folder` | the model's folder: of its listed files, or what `look` said. In the `weights_mb` of an estimate it is the folder of the listed files, or `None` for a model that only its engine's `look` finds. A `look` is given it where a note says the model is here: then only the refusals are asked |
+| `folder` | the model's folder: of its listed files, or what `look` said. In the `weights_mb` of an estimate it is given for listed files and for a model that is a folder, and is `None` where only the engine's `look` knows it. A `look` is given it where a note says the model is here: then only the refusals are asked |
 | `asks` | what agents ask of it: `agent`, `inputs` (roles), `options` as written. For a `load`, the agent of this firing alone; for a `look`, the run's agents of this model. A `look` for a command that has no agent (`models list --check`) has one ask with no `agent` |
 | `loras` | the LoRAs it will be used with: `name`, `model`, `revision`, `weight_name`, `file` |
 | `what` | `look` and `fetch` only: `"model"`, or `"lora"` for one LoRA, whose `name`, `model`, `revision` and `weight_name` these then are |
@@ -792,7 +792,7 @@ of the three engines need it, or if the driver could not be moved without it.
 | `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels` |
 | `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the prompt, the seed and the agent's `steps` in the file (of one output, not the total `job.step` counts); refuses silence and samples that are no numbers (`blank-output`), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. Its range is -1 to 1, and what is past it is cut there |
 | `job.note(text, once=False)` | one line under the agent's name in the run's log: a line break in it becomes a space, a control character is shown and not run, and past 2,000 characters it is cut; with `once`, one time a run for each agent |
-| `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`. `usage` is kept as `engineUsage`, since a run counts a chat model's tokens by the other name. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
+| `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`. A name by which a run reads a chat model's reply (`usage`, its tokens) is kept as `engineUsage`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
 | `job.host` | `name`, `device`, `threads`, `memory_mb`, `headroom_mb` of the host's table |
 | `job.scratch()` | a folder to work in. The host removes it, however the process ends. Not built yet: it comes with pull request 6, as the two below do |
 | `job.partials(folder, remove=, keep=)` | `fetch` only, for an engine whose `look` could not say it: where its unfinished files are (The download). It returns when the host knows |
@@ -882,12 +882,16 @@ is killed: a cancel past its grace, a time limit, a stop of the run at once.
 
 **What an engine answers is held to its shape.** A `weights_mb` that is no
 number, or a `look` that is no dict, is the engine's fault and is said with its
-name and the function. A fact of `job.wrote` or `job.record` is a number, a text,
+name and the function; so is a `start` that is no function, and an exception
+whose text cannot be read, which ends the process as any other does.
+
+A fact of `job.wrote` or `job.record` is a number, a text, true, false, `None`,
 or a list or a dict of them. A number of a library's class (numpy, a tensor of
-one element) is read as a number. A fact wfpy cannot read, or one of a port the
-agent does not have, is left out and said in one line: a finished generation is
-never lost for what was said about it. A folder or a link in the place of an
-output is refused, and removed.
+one element) is read by its `__index__` or `__float__`. Anything else is left out
+and said in one line: a NaN, a fact of a port the agent does not have, and what
+is too long, the notes and facts of one reply sharing 64 KB. A finished
+generation is never lost for what was said about it. A folder or a link in the
+place of an output is refused, and removed.
 
 **An engine may start processes and threads.** A process that it forks holds
 none of wfpy's pipes, so the end of the model's process is heard at once,

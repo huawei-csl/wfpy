@@ -1165,6 +1165,8 @@ def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
     ``inputs`` or ``options``), ``agent``, ``model``, ``reason``, ``fix``,
     ``command``, ``check`` and ``detail``. Read from the data file: nothing is
     started."""
+    from wfpy._generation_runtime import SAMPLERS
+
     data = engine.data
     who, its_model = f"Agent '{ask.agent}'", f"its model '{model}'"
     makes_it = _MAKES_SAID[ask.kind]
@@ -1222,7 +1224,8 @@ def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
             no("options", f"{who} sets options['{name}'], which {its_model} does not take{made}.",
                f"Remove it, or choose another model for '{ask.agent}'.")  # fmt: skip
         elif name == "sampler" and value not in rule.get("values", [value]):
-            no("options", f"{who} uses the sampler '{value}', which does not exist.",
+            known = f"which {its_model} does not take" if value in SAMPLERS else ""
+            no("options", f"{who} uses the sampler '{value}', {known or 'which does not exist'}.",
                f"Use one of {', '.join(rule['values'])}.")  # fmt: skip
         else:
             _held(no, who, its_model, f"options['{name}']", rule, value)
@@ -1240,7 +1243,8 @@ def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
                "Remove it.")  # fmt: skip
         elif "refused" in rule:
             use = f"Remove it, and use {rule['refused']} instead." if rule["refused"] else ""
-            no("options", f"{who} sets {said}, which wfpy sets itself.", use or "Remove it.")
+            by = "wfpy" if engine.source == "wfpy" else its_model
+            no("options", f"{who} sets {said}, which {by} sets itself.", use or "Remove it.")
         elif rule:
             _held(no, who, its_model, said, rule, value)
     return found
