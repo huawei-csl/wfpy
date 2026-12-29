@@ -42,6 +42,8 @@ From then on every `downloading` event (one a second) carries:
 | `checking` | object or null | `{"name": ..., "bytes": ..., "bytesChecked": ...}`: the file being held to its hash now and how much of it is read; null when none is |
 | `saving` | string or null, or absent | only on a download of files an engine lists (below): the file whose bytes the disk is still writing, null when none is. No other figure moves meanwhile |
 | `waiting` | string or null, or absent | only on such a download: the file that another wfpy is downloading now, which this one waits for; null when it waits for none. `bytesDone` counts what the other one has written of it |
+| `bytesToCheck` | int, or absent | only on such a download: the size of the files placed by hand (below) that are read for their hash first. `bytesChecked` of `bytesToCheck` is how far that is |
+| `checkOnly` | true, or absent | present only on the events of a check of files placed by hand, which downloads nothing (below) |
 | `dryRun` | true, or absent | present only on the events of a dry look (`wfpy models needed --sizes`), which fetches nothing; a reader of a download's progress passes them by |
 
 Every `downloading` event has `bytes` and `seconds`, as before these fields
@@ -88,6 +90,25 @@ to a reader, with these differences:
   falls only when a file is fetched again from its start (`restarted`).
 - Every event has `saving` and `waiting`. Neither is progress for
   `download_stall_s`.
+
+**Files placed by hand.** A person may put such a file there themselves:
+`files/<sha256>`, with no extension. wfpy uses no file that was not held to its
+hash, so the first command that would say the model is here reads it whole:
+`pull`, `needed`, `list --check`, a run before it starts, or a load. The host's
+download process reads it, with the events of a download and its bounds, each
+with `checkOnly`: true. `bytes` stays 0, and `bytesDone`, `filesDone` and
+`percent` grow with what was read. What the read found is kept beside the file
+(`files/<sha256>.checked`: its hash, size, time and inode), so it is read once.
+One that changed since is read again; one that wfpy downloaded is not.
+
+A file that is not the listed one is in `restarted` with the reason, is never
+used and is left where it is: the model is `not-cached`, and `reason` names the
+file and its path. A pull downloads the right one in its place.
+
+With `--json-lines` a check has its `start` and its `progress` lines, and a
+download that follows it has no second `start`. `end` says `downloaded` false
+where the check was all there was to do, and its `restarted` has what the check
+found too. `needed` and `list --check` write the lines of a check on stderr.
 
 ## `wfpy models pull NAME --json-lines`
 
@@ -159,6 +180,10 @@ was the disk (`saving`) or another wfpy (`waiting`):
 the disk did not finish writing 'net_g.pth' within download_stall_s = 300 s of host 'default', wfpy's default; the download was stopped. ...
 another wfpy is fetching 'net_g.pth', and nothing of it arrived for download_stall_s = 300 s of host 'default', wfpy's default; the download was stopped. ...
 ```
+
+A check of files placed by hand that reads nothing more is ended the same way:
+`the disk gave no more of 'net_g.pth', which wfpy was checking, for ...; the
+check was stopped. A file it read to its end is not read again: ...`.
 
 A load's `load_timeout_s` (900 s) counts the load alone: a run whose load
 downloads first has the download under its stall bound, then the load under

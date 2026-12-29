@@ -212,7 +212,18 @@ def listed(cache: Path, files: dict[str, Any], model: str = "m", engine: str = "
 
 
 def in_files(cache: Path) -> list[str]:
-    return sorted(os.listdir(cache / "files")) if (cache / "files").is_dir() else []
+    """What is there but the notes of what a read of each whole file found."""
+    names = os.listdir(cache / "files") if (cache / "files").is_dir() else []
+    assert not [name for name in names if name.endswith(".tmp")]
+    return sorted(name for name in names if not name.endswith(".checked"))
+
+
+def place(cache: Path, body: bytes, other: bytes | None = None) -> Path:
+    """The file of ``body`` put there by hand, or other bytes in its place."""
+    path = cache / "files" / sha(body)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body if other is None else other)
+    return path
 
 
 def keep(cache: Path, body: bytes, part: bytes) -> Path:
@@ -356,15 +367,22 @@ def test_a_look_says_what_is_left_and_writes_nothing(tmp_path: Path, server: Ser
 
     keep(tmp_path / "cache", ONE, ONE[:1000])
     keep(tmp_path / "cache", TWO, TWO + b"more")  # no part of it
-    (tmp_path / "cache" / "files" / sha(TWO)).write_bytes(TWO[:-1])  # not all of it
+    place(tmp_path / "cache", TWO, TWO[:-1])  # not all of it
     look = model.look()
     assert look["missing"] == ["one", "two"]
+    assert [file["name"] for file in look["wrong"]] == ["two"]
     assert (look["partialsKept"], look["bytesKept"]) == (1, 1000)
     assert look["bytesLeft"] == len(ONE) + len(TWO) - 1000
 
-    (tmp_path / "cache" / "files" / sha(TWO)).write_bytes(TWO)
+    place(tmp_path / "cache", TWO)
+    look = model.look()
+    assert (look["missing"], look["unchecked"], look["filesHave"]) == (["one"], ["two"], 0)
+    assert (look["bytesHave"], look["bytesUnchecked"]) == (0, len(TWO))
+    assert sorted(os.listdir(tmp_path / "cache")) == ["files"]
+    model.check()
     look = model.look()
     assert (look["missing"], look["filesHave"], look["bytesHave"]) == (["one"], 1, len(TWO))
+    assert (look["unchecked"], look["bytesUnchecked"], look["wrong"]) == ([], 0, [])
     assert not os.path.exists(look["folder"])
     assert not server.asked
 
@@ -455,14 +473,213 @@ def test_a_copy_is_held_to_its_hash(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model = listed(tmp_path, {"one": server.put("/1", ONE)})
-    (tmp_path / "files").mkdir()
-    (tmp_path / "files" / sha(ONE)).write_bytes(b"x" * len(ONE))
+    whole = place(tmp_path, ONE)
+    model.check()
+    shutil.rmtree(model.folder)
+    # A disk that gives back other bytes and says nothing of it.
+    was = whole.stat()
+    whole.write_bytes(b"x" * len(ONE))
+    os.utime(whole, ns=(was.st_atime_ns, was.st_mtime_ns))
+    assert model.look()["here"]
     monkeypatch.setattr(os, "symlink", refuse)
     monkeypatch.setattr(os, "link", refuse)
     with pytest.raises(lf.Refused, match="other bytes"):
         model.make_folder()
     assert not os.path.exists(model.folder)
     assert Path(model.fetch()["folder"], "one").read_bytes() == ONE
+
+
+# ── Files placed by hand ──────────────────────────────────────────────────
+
+
+def reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The files read for their hash from here on, by their hash."""
+    read: list[str] = []
+    real = lf._Run.read
+
+    def counted(self: Any, path: str, *args: Any, **kwargs: Any) -> Any:
+        read.append(os.path.basename(path))
+        return real(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(lf._Run, "read", counted)
+    return read
+
+
+def test_a_file_placed_by_hand_is_read_once_and_then_is_here(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"one": {**GOOD, "bytes": len(ONE), "sha256": sha(ONE)}}
+    model, read = listed(tmp_path, files), reads(monkeypatch)
+    place(tmp_path, ONE)
+    look = model.look()
+    assert (look["here"], look["missing"], look["unchecked"]) == (False, [], ["one"])
+    with pytest.raises(lf.Refused, match="'one' is not checked yet"):
+        model.make_folder()
+    assert not read and not os.path.exists(model.folder)  # a look reads no file
+
+    said: list[dict[str, Any]] = []
+    last = model.check(progress=said.append)
+    assert (said[0]["bytesDone"], said[0]["filesDone"], said[0]["toCheck"]) == (0, 0, len(ONE))
+    assert (last["bytesDone"], last["filesDone"], last["checked"]) == (len(ONE), 1, len(ONE))
+    assert (last["written"], last["received"], last["restarted"]) == (0, 0, [])
+    assert model.look()["here"] and Path(model.folder, "one").read_bytes() == ONE
+    for _ in range(2):
+        again = listed(tmp_path, files)
+        assert again.check()["toCheck"] == 0 and again.fetch()["checked"] == 0
+        assert again.make_folder() == model.folder
+    assert read == [sha(ONE)]
+
+
+def test_a_file_wfpy_fetched_is_not_read_again(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = reads(monkeypatch)
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    model.fetch()
+    assert model.look()["here"] and model.check()["toCheck"] == 0
+    assert read == []
+
+
+@pytest.mark.parametrize("way", ["written into", "another in its place", "touched"])
+def test_a_file_changed_since_its_check_is_read_again(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    """A fetched one too. The folder's link leads to it, so the folder is no
+    proof of what it holds."""
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    folder = Path(model.fetch()["folder"])
+    whole, read = tmp_path / "files" / sha(ONE), reads(monkeypatch)
+    was, other = whole.stat(), b"x" * len(ONE)
+    if way == "written into":
+        whole.write_bytes(other)
+        os.utime(whole, ns=(was.st_atime_ns, was.st_mtime_ns + 1_000_000_000))
+    elif way == "another in its place":
+        (tmp_path / "new").write_bytes(other)
+        os.utime(tmp_path / "new", ns=(was.st_atime_ns, was.st_mtime_ns))
+        os.replace(tmp_path / "new", whole)
+    else:
+        os.utime(whole, ns=(was.st_atime_ns, was.st_mtime_ns + 1_000_000_000))
+    assert (folder / "one").stat().st_size == len(ONE)
+    look = model.look()
+    assert (look["here"], look["unchecked"]) == (False, ["one"])
+    with pytest.raises(lf.Refused, match="not checked yet"):
+        model.make_folder()
+    model.check()
+    assert read == [sha(ONE)]
+    assert model.look()["here"] == (way == "touched")
+    if way != "touched":
+        with pytest.raises(lf.Refused, match="'one' is not on this machine"):
+            model.make_folder()
+
+
+def test_a_file_changed_after_its_check_is_said_as_that(tmp_path: Path) -> None:
+    """Between the check and the look after it: neither missing nor wrong."""
+    model = listed(tmp_path, {"one": {**GOOD, "bytes": len(ONE), "sha256": sha(ONE)}})
+    path = place(tmp_path, ONE)
+    model.check()
+    os.utime(path, ns=(5, 5))
+    said = _model_host.listed_missing(model.look())
+    assert said == "files changed as wfpy checked them (one)"
+
+
+def test_a_file_that_is_another_is_said_once_and_left_alone(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The likely one: a file saved under its neighbour's name, of one size."""
+    read, other = reads(monkeypatch), TWO[::-1]
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    model = listed(tmp_path, files)
+    place(tmp_path, ONE)
+    whole = place(tmp_path, TWO, other)
+    last = model.check()
+    why = "the file placed by hand is not the one the engine lists"
+    assert last["restarted"] == [{"name": "two", "why": why}]
+    assert (last["filesDone"], last["bytesDone"]) == (1, len(ONE))
+    look = model.look()
+    assert (look["here"], look["missing"], look["unchecked"]) == (False, ["two"], [])
+    assert look["wrong"] == [{"name": "two", "path": str(whole)}]
+    assert model.check()["toCheck"] == 0 and sorted(read) == sorted([sha(ONE), sha(TWO)])
+    assert whole.read_bytes() == other and not server.asked
+    # A fetch asks for that one alone, and the right one takes its place.
+    assert Path(model.fetch()["folder"], "two").read_bytes() == TWO
+    assert [at for at, _ in server.asked] == ["/2"]
+
+
+def test_a_fetch_reads_what_was_placed_before_it_asks_for_the_rest(
+    tmp_path: Path, server: Server
+) -> None:
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    place(tmp_path, ONE)
+    last = listed(tmp_path, files).fetch()
+    assert [at for at, _ in server.asked] == ["/2"]
+    assert (last["filesDone"], last["bytesDone"]) == (2, len(ONE) + len(TWO))
+    assert (last["filesCached"], last["checked"], last["written"]) == (0, len(ONE), len(TWO))
+
+
+def test_a_check_that_is_cancelled_keeps_what_it_read_to_the_end(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    for body in (ONE, TWO):
+        place(tmp_path, body)
+    model, done = listed(tmp_path, files), []
+    with pytest.raises(lf.Cancelled):
+        model.check(
+            progress=lambda state: done.append(state["filesDone"]),
+            cancelled=lambda: bool(done and done[-1]),
+        )
+    look = model.look()
+    assert (look["filesHave"], look["unchecked"]) == (1, ["two"])
+    assert in_files(tmp_path) == sorted([sha(ONE), sha(TWO)])  # no lock left
+
+
+def test_a_file_that_changes_while_it_is_read_is_not_taken(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Somebody still copies it: of the right size already, on some systems."""
+    monkeypatch.setattr(lf, "_SAY_S", 0.0)
+    model, whole = listed(tmp_path, {"one": server.put("/1", ONE)}), place(tmp_path, ONE)
+
+    def writes(state: dict[str, Any]) -> None:
+        if not state["checking"]:
+            return
+        with open(whole, "r+b") as fp:
+            fp.write(b"changed")
+        os.utime(whole, ns=(1, 1))
+
+    with pytest.raises(lf.Refused, match="changed while wfpy read it"):
+        model.check(progress=writes)
+    assert not model.look()["here"]
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root may write")
+def test_a_check_that_cannot_be_kept_is_said(tmp_path: Path, server: Server) -> None:
+    model, whole = listed(tmp_path, {"one": server.put("/1", ONE)}), place(tmp_path, ONE)
+    whole.parent.chmod(0o555)
+    try:
+        with pytest.raises(lf.Refused, match="could not write down what it found") as refused:
+            model.check()
+        assert "Make that folder writable" in refused.value.message
+    finally:
+        whole.parent.chmod(0o755)
+
+
+@pytest.mark.parametrize("noted", ["", "{}", "[]", '{"sha256": "x", "bytes": "many"}'])
+def test_a_note_that_does_not_read_is_none(tmp_path: Path, server: Server, noted: str) -> None:
+    model, whole = listed(tmp_path, {"one": server.put("/1", ONE)}), place(tmp_path, ONE)
+    model.check()
+    Path(f"{whole}.checked").write_text(noted)
+    assert model.look()["unchecked"] == ["one"]
+
+
+def test_a_file_put_into_a_models_folder_is_not_taken_for_the_listed_one(
+    tmp_path: Path, server: Server
+) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    inside = Path(model.fetch()["folder"], "one")
+    inside.unlink()
+    inside.write_bytes(b"x" * len(ONE))
+    assert Path(model.make_folder(), "one").read_bytes() == ONE
 
 
 def test_what_two_models_share_is_fetched_once(tmp_path: Path, server: Server) -> None:
@@ -1040,8 +1257,9 @@ def test_a_fetch_says_how_far_it_is(
 ) -> None:
     monkeypatch.setattr(lf, "_SAY_S", 0.0)
     keep(tmp_path, ONE, ONE[:400_000])
-    (tmp_path / "files" / sha(TWO)).write_bytes(TWO)
+    place(tmp_path, TWO)
     files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    listed(tmp_path, files).check()
     said: list[dict[str, Any]] = []
     last = listed(tmp_path, files).fetch(progress=said.append)
     first = said[0]

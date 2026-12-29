@@ -67,6 +67,9 @@ class Entry:
     #: For a model of an engine of a folder, or a LoRA of one: its state read
     #: from the disk, no host and none of the engine's code asked.
     on_disk: Callable[[], dict[str, Any]] | None = None
+    #: The table of a model whose files its engine lists: those placed by hand
+    #: are read for their hash by its host (`placed_checked`).
+    table: Any = None
 
     @property
     def held_back(self) -> bool:
@@ -327,7 +330,7 @@ def _of_an_engine(
         entry = _model_entry(table, resolved, None, None, load, source, allow_model_download)
         if not gen.listed_files(table) or gen.token_fault(table):
             entry.row.update(held_back)
-        entry.request, entry.host = None, resolved.host
+        entry.request, entry.host, entry.table = None, resolved.host, table
         entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
         models[key] = entry
     models[key].row["agents"].append(instance)
@@ -582,10 +585,11 @@ def hub_not_asked(needed: Needed) -> None:
 
 def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
     """What this process can say without a host: a folder or a file on
-    this machine's disk, and a model or a LoRA its host's library found
-    whole, by the note it left that holds to the disk
+    this machine's disk, the files an engine lists, and a model or a LoRA its
+    host's library found whole, by the note it left that holds to the disk
     (`_model_host.noted_ready`, in the cache the host's environment names).
-    The entries left for their hosts."""
+    The entries left for their hosts: listed files placed by hand are, since
+    reading gigabytes for their hash is the download process's."""
     from wfpy import _model_host
 
     left: list[Entry] = []
@@ -600,6 +604,8 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
         row = entry.row
         if entry.on_disk is not None:
             row.update(entry.on_disk())
+            if row.pop("placed", 0):
+                left.append(entry)
             continue
         if entry.request is None:
             path = Path(str(row["model"]))
@@ -650,20 +656,47 @@ def _refused_here(
     return True
 
 
+def placed_checked(
+    table: Any, host: Any, generations: Any, *, prefix: str, say_line: Any = None
+) -> dict[str, Any]:
+    """The state of a model whose listed files were placed by hand, once its
+    host has read them (`_generation_runtime.check_placed`); a check that
+    could not be made is a state, never an error."""
+    from wfpy import _generation_runtime as gen
+
+    said = asked(
+        lambda: gen.check_placed(table, host, generations, prefix=prefix, say_line=say_line)
+    )
+    if said["state"] in ("ready", NOT_HERE):
+        said = gen.on_disk(table, host.env) or said
+        said.pop("placed", None)
+    return said
+
+
 def ask_hosts(
     needed: Needed,
     entries: list[Entry],
     sizes: bool = False,
     generations: Any = None,
+    say_line: Any = None,
 ) -> None:
     """Each of ``entries`` asked of its host: a ``pull`` that downloads
     nothing, with the model's key, so that a look of the library is made
-    in the model's own process. The caller holds a count of runs."""
+    in the model's own process. The caller holds a count of runs. A check of
+    files placed by hand says how far it is, on stdout as a run's lines or by
+    ``say_line``."""
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
     gens = generations if generations is not None else Generations()
     for entry in entries:
         row = entry.row
+        if entry.table is not None:
+            name = str(row["name"])
+            row.update(
+                placed_checked(entry.table, entry.host, gens, say_line=say_line,
+                               prefix=name if say_line else f"[wfpy] {name}")
+            )  # fmt: skip
+            continue
         if entry.request is None:
             # A folder whose agents ask a form of it: its host reads it where
             # it is; whether it is there was said already.

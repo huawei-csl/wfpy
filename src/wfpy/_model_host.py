@@ -6026,7 +6026,10 @@ def _run_download(
     A model whose files its engine lists (``files`` in the request,
     `_listed_request`) is fetched by wfpy's own store into ``cache``, the
     store's, in the same process, with the same events and the same ends. No
-    hub is asked, so ``HF_HUB_OFFLINE`` does not forbid it."""
+    hub is asked, so ``HF_HUB_OFFLINE`` does not forbid it. With ``check``
+    (bytes) nothing is fetched: the files placed there by hand are read for
+    their hash, as long a read as a download is, and the events say
+    ``checkOnly``."""
     host = job.host
     lora = request.get("kind") == "lora"
     listed = bool(request.get("files"))
@@ -6063,6 +6066,9 @@ def _run_download(
     # download's progress, and a reader of a download's lines passes it by.
     if request.get("dryRun"):
         of = {**of, "dryRun": True}
+    check = request.get("check")
+    if check:
+        of = {**of, "checkOnly": True}
     job.send(
         "downloading",
         model=request.get("model"),
@@ -6071,6 +6077,7 @@ def _run_download(
         bytes=0,
         seconds=0,
         **of,
+        **({"bytesToCheck": check} if check else {}),
     )
     if job.cancel.cancelled.is_set():
         raise Cancelled()
@@ -6136,7 +6143,7 @@ def _run_download(
         if listed:
             asked.update(
                 files=request["files"], engine=request.get("engine"),
-                tokenOrigin=request.get("tokenOrigin"), cache=cache,
+                tokenOrigin=request.get("tokenOrigin"), cache=cache, check=check,
             )  # fmt: skip
         try:
             proc.stdin.write(json.dumps(asked).encode("utf-8"))
@@ -6282,6 +6289,7 @@ def _progress_fields(
     total = int(state.get("bytesTotal") or 0)
     kept = int(state.get("bytesKept") or 0)
     done = int(state.get("bytesCached") or 0) + kept + int(state.get("written") or 0)
+    done += int(state.get("placed") or 0)  # read by a check, of files placed by hand
     known = not state.get("sizesUnknown")
     whole = done >= total and state.get("filesDone") == state.get("filesTotal")
     percent: float | None = None
@@ -6317,6 +6325,7 @@ def _progress_fields(
         "checking": state.get("checking"),
         # wfpy's own fetch alone says these (``_listed_files``).
         **{key: state[key] for key in ("saving", "waiting") if key in state},
+        **({"bytesToCheck": state["toCheck"]} if "toCheck" in state else {}),
     }
 
 
@@ -6332,12 +6341,14 @@ def _downloaded_fields(state: dict[str, Any] | None, seconds: float) -> dict[str
         "filesCached": state.get("filesCached"),
         "bytesTotal": int(state.get("bytesTotal") or 0),
         "bytesCached": int(state.get("bytesCached") or 0),
-        "bytesDone": int(state.get("bytesCached") or 0) + kept + written,
+        "bytesDone": int(state.get("bytesCached") or 0) + kept + written
+        + int(state.get("placed") or 0),
         "bytesKept": kept,
         "bytesPerSecond": round(written / seconds, 1) if seconds > 0 else None,
         # Every file fetched again from its start: one after the last
         # progress event is said here only.
         "restarted": list(state.get("restarted") or []),
+        **({"bytesChecked": int(state.get("checked") or 0)} if "toCheck" in state else {}),
     }
 
 
@@ -6648,6 +6659,9 @@ def _fetch_listed(
             str(request.get("engine")), str(request.get("model")), request["files"],
             str(request["cache"]),
         )  # fmt: skip
+        if request.get("check"):
+            listed.check(progress=progress)
+            return {"ok": True, "path": None}
         made = listed.fetch(
             token=token or None, token_origin=request.get("tokenOrigin"), progress=progress
         )
@@ -9842,17 +9856,22 @@ class WorkerEngine(Engine):
     def _pull_listed(
         self, request: dict[str, Any], files: dict[str, Any], job: Job
     ) -> dict[str, Any]:
-        """The files the engine lists of a model, fetched where they are not
-        here. None of the engine's code is run and none of its packages is
+        """The files the engine lists of a model, checked where they were
+        placed by hand, and fetched where they are not here and the request
+        may. None of the engine's code is run and none of its packages is
         needed, so no worker is started: the download process does it."""
         store, model = _listed_files(), str(request.get("model") or "")
         cache = store.cache_root(os.environ)
         try:
             listed = store.Listed(self.name, model, files, cache)
+            asked = _listed_request(self.name, request, files)
             found = listed.look()
+            if found["bytesUnchecked"]:
+                _run_download({**asked, "check": found["bytesUnchecked"]}, job, cache)
+                found = listed.look()
             fetched = bool(request.get("download")) and not found["here"]
             if fetched:
-                _run_download(_listed_request(self.name, request, files), job, cache)
+                _run_download(asked, job, cache)
                 found = listed.look()
         except store.Refused as exc:
             raise HostError(exc.code, exc.message) from None
@@ -10300,17 +10319,19 @@ class FolderEngine(Engine):
         self,
         asked: dict[str, Any],
         job: _EngineJob,
-        fetch: Callable[[dict[str, Any], str], None] | None,
+        may_fetch: bool,
+        download: Callable[[dict[str, Any], str], None],
     ) -> None:
         """Whether the model is here, before anything is loaded: a folder it
         is loaded from, its listed files, or its engine's own look. Listed
-        files that are not here are fetched first where the load may (``fetch``)."""
+        files that are not here are fetched first where the load may, and
+        those placed by hand are checked, by the host's ``download``."""
         files = self.about.get("files") or {}
         if os.path.isabs(asked["model"]):
             asked["folder"] = asked["model"]
         elif files:
             asked["folder"] = _listed_folder(
-                self.name, asked["model"], files, job.cancelled, fetch
+                self.name, asked["model"], files, job.cancelled, may_fetch, download
             )
         if "look" not in (self.about.get("answers") or []):
             return
@@ -10331,10 +10352,11 @@ class FolderEngine(Engine):
         asked = self._asked(request)
         door = _EngineJob(self, host, job.cancel, asked)
 
-        def fetch(files: dict[str, Any], cache: str) -> None:
-            host.download(_listed_request(self.name, request, files), job, cache)
+        def download(more: dict[str, Any], cache: str) -> None:
+            files = self.about["files"]
+            host.download({**_listed_request(self.name, request, files), **more}, job, cache)
 
-        self._find(asked, door, fetch if request.get("download") else None)
+        self._find(asked, door, bool(request.get("download")), download)
         self._start_once(door)
         weights = self._weights(asked, door)
         if weights:
@@ -10544,17 +10566,23 @@ def _listed_folder(
     model: str,
     files: dict[str, Any],
     cancelled: Callable[[], bool],
-    fetch: Callable[[dict[str, Any], str], None] | None,
+    may_fetch: bool,
+    download: Callable[[dict[str, Any], str], None],
 ) -> str:
     """The folder of a model whose files the engine lists, every one of them
-    in it: those that are not here fetched first by ``fetch``, or without it a
-    refusal that says which they are."""
+    in it and held to its hash. ``download`` asks the host's download process:
+    to read those placed by hand (``check``), whatever this load may fetch, and
+    to fetch those that are not here where it may. Without that, a refusal
+    says which they are."""
     store = _listed_files()
     try:
         listed = store.Listed(engine, model, files, store.cache_root(os.environ))
         found = listed.look()
-        if not found["here"] and fetch is not None:
-            fetch(files, listed.cache)
+        if found["bytesUnchecked"] and (may_fetch or not found["missing"]):
+            download({"check": found["bytesUnchecked"]}, listed.cache)
+            found = listed.look()
+        if not found["here"] and may_fetch:
+            download({}, listed.cache)
             found = listed.look()
         if found["here"]:
             made: str = listed.make_folder(cancelled=cancelled)
@@ -10569,11 +10597,26 @@ def _listed_folder(
 def listed_missing(found: dict[str, Any]) -> str:
     """What is not here of the files an engine lists, by the store's look:
     said by a load, and by wfpy before a run."""
-    missing = [str(name) for name in found["missing"]]
-    names = ", ".join(missing[:3]) + (f" and {len(missing) - 3} more" if missing[3:] else "")
-    are = "is" if len(missing) == 1 else "are"
-    count = f"{len(missing)} of its {found['filesTotal']} files {are} missing"
-    return f"{count} ({names}), {size_said(found['bytesTotal'] - found['bytesHave'])}"
+    wrong = {str(file["name"]): str(file["path"]) for file in found["wrong"]}
+    gone = [str(name) for name in found["missing"] if name not in wrong]
+    total, said = found["filesTotal"], []
+    for names, one, more in (
+        (gone, "is missing", "are missing"),
+        (list(wrong), "is not the right one", "are not the right ones"),
+    ):
+        if names:
+            shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if names[3:] else "")
+            count = f"{len(names)} of its {total} files"
+            said.append(f"{count} {one if len(names) == 1 else more} ({shown})")
+    if not said:
+        # A look after a check, which had read every file of these.
+        return f"files changed as wfpy checked them ({', '.join(found['unchecked'][:3])})"
+    size = size_said(found["bytesTotal"] - found["bytesHave"] - found["bytesUnchecked"])
+    where = "".join(
+        f". The file {path} is not {name}: the engine lists other content for it"
+        for name, path in list(wrong.items())[:3]
+    )
+    return f"{', and '.join(said)}, {size}{where}"
 
 
 def size_said(count: int) -> str:

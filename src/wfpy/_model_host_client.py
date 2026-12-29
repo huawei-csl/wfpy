@@ -440,7 +440,8 @@ class _Pending:
         self.moved_at = 0.0
         #: What it waited for by that event, and the file: ``saving`` (the
         #: disk) or ``waiting`` (another wfpy). Said by `_stalled`; neither
-        #: is progress, or a disk that hangs would be waited for for ever.
+        #: is progress, or a disk that hangs would be waited for for ever. Or
+        #: ``checking``, in a check of files placed by hand, which only reads.
         self.held_up: tuple[str, str] | None = None
 
     def mark(
@@ -1205,6 +1206,9 @@ class ModelHost:
             )
             held_up = next(((k, str(message[k])) for k in ("saving", "waiting") if message.get(k)),
                            None)  # fmt: skip
+            read = message.get("checking")
+            if held_up is None and message.get("checkOnly") and isinstance(read, dict):
+                held_up = ("checking", str(read.get("name")))
             # A dry look (``models needed --sizes``) fetches nothing: no
             # download state, its request bounded as a check.
             pending.mark(event=event, progress=progress, held_up=held_up,
@@ -2181,15 +2185,19 @@ def _stalled(host: ModelHost, rid: int) -> None:
     why = f"the download received nothing for {limit}"
     if held_up is not None:
         what, name = held_up
-        why = (
-            f"the disk did not finish writing {name!r} within {limit}"
-            if what == "saving"
-            else f"another wfpy is fetching {name!r}, and nothing of it arrived for {limit}"
-        )
+        why = {
+            "saving": f"the disk did not finish writing {name!r} within {limit}",
+            "checking": f"the disk gave no more of {name!r}, which wfpy was checking, for {limit}",
+        }.get(what, f"another wfpy is fetching {name!r}, and nothing of it arrived for {limit}")
     ended = _stop(host, rid, spec.cancel_grace_s, spec.limit("cancel_grace_s"))
+    stopped = "" if ended is not None else ", and the host with it"
+    if held_up is not None and held_up[0] == "checking":
+        raise ModelHostTimeout(
+            f"{why}; the check was stopped{stopped}. A file it read to its end is not read "
+            "again: look at that disk, then run the same command again"
+        )
     raise ModelHostTimeout(
-        f"{why}; {'it' if held_up is None else 'the download'} was stopped"
-        + ("" if ended is not None else ", and the host with it")
+        f"{why}; {'it' if held_up is None else 'the download'} was stopped{stopped}"
         + ". The files it completed stay in the cache, with what it had of the files in "
         "flight: pull the model again (wfpy models pull) and the download goes on from them"
     )

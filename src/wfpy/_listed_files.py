@@ -2,6 +2,7 @@
 fetched by wfpy (docs/proposals/engines.md, "Listed files").
 
     <cache>/files/<sha256>                               the bytes, once for every model
+    <cache>/files/<sha256>.checked                       what reading them for their hash found
     <cache>/files/<sha256>.wfpy-partial                  a download that did not finish
     <cache>/files/<sha256>.lock                          while a process fetches it
     <cache>/files/<sha256>.<hex>.incomplete              the same, on a disk without locks
@@ -16,6 +17,7 @@ places, and each loads it its own way.
 - wfpy's interpreter imports it (``from wfpy import _listed_files``) to say
   from the disk alone what is here and what is left (`Listed.look`), and to
   remove what stopped downloads kept (`Listed.discard`). No host is started.
+  It hashes nothing: that is a long read, for the download process.
 - A process of the model host runs on the host's Python under ``-I``, where
   ``wfpy`` cannot be imported. It loads this file by its path, beside its own::
 
@@ -24,12 +26,19 @@ places, and each loads it its own way.
       listed_files = importlib.util.module_from_spec(spec)
       spec.loader.exec_module(listed_files)
 
-  The download process calls `Listed.fetch`; a model's process calls
-  `Listed.make_folder` before a load.
+  The download process calls `Listed.check` and `Listed.fetch`; a model's
+  process calls `Listed.make_folder` before a load.
 
 Both read the cache's place (`cache_root`) of the host's environment, which
 wfpy makes, and the host gives it to its download process with the list: all
 mean one folder.
+
+**A file is held to its hash before it is used**, whoever put it there. What
+a read of it found is kept beside it (``.checked``: the hash, with the file's
+size, time and inode), so it is read once. A fetch keeps the same of a file it
+has checked as it arrived. A file with no such note was placed by hand, or
+changed since: `look` says so (``unchecked``) and never that it is here, and
+`make_folder` takes none.
 
 **The token** is for one origin (scheme, host, port), named with it. It goes to
 a listed address of that origin and to no other: a list may name several
@@ -81,6 +90,8 @@ from typing import Any, NamedTuple
 CACHE_ENV = "WFPY_MODEL_CACHE"
 #: The suffix of a download that did not finish, beside the name it will have.
 PARTIAL_SUFFIX = ".wfpy-partial"
+#: The suffix of what a read of a file for its hash found (`_Seen`).
+CHECKED_SUFFIX = ".checked"
 #: The suffix of one that no other fetch goes on from: a disk without locks
 #: cannot say whether another process writes it.
 OWN_SUFFIX = ".incomplete"
@@ -154,6 +165,15 @@ class _File(NamedTuple):
     url: str
     size: int
     sha: str
+
+
+class _Seen(NamedTuple):
+    """A file as the disk has it: another one, or the same changed since,
+    differs in one of these."""
+
+    size: int
+    mtime: int
+    inode: int
 
 
 # ── The list ──────────────────────────────────────────────────────────────
@@ -286,40 +306,87 @@ class Listed:
     def _lock(self, file: _File) -> _Lock:
         return _Lock(self._whole(file) + ".lock")
 
+    # What is known of a file: ``here`` (held to its hash), ``unchecked`` (of
+    # the right size, never read or changed since), ``wrong`` (other bytes)
+    # or ``""`` (none).
+
+    def _state(self, file: _File) -> str:
+        seen = _seen(self._whole(file))
+        if seen is None:
+            return ""
+        if seen.size != file.size:
+            return "wrong"
+        noted = self._noted(file)
+        if noted is None or noted[0] != seen:
+            return "unchecked"
+        return "here" if noted[1] == file.sha else "wrong"
+
     def _is_here(self, file: _File) -> bool:
-        # A file has this name only once its hash was checked; its size says
-        # that the disk still has all of it.
-        return _size(self._whole(file)) == file.size
+        return self._state(file) == "here"
+
+    def _noted(self, file: _File) -> tuple[_Seen, str] | None:
+        """What the last read of the file for its hash found: the file it
+        read, and its hash."""
+        try:
+            with open(self._whole(file) + CHECKED_SUFFIX, encoding="utf-8") as fp:
+                noted = json.load(fp)
+            seen = _Seen(*(int(noted[key]) for key in ("bytes", "mtimeNs", "inode")))
+            return seen, str(noted["sha256"])
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+
+    def _note(self, file: _File, seen: _Seen, sha: str) -> None:
+        path = self._whole(file) + CHECKED_SUFFIX
+        beside = f"{path}.{os.urandom(4).hex()}.tmp"
+        said = {"sha256": sha, "bytes": seen.size, "mtimeNs": seen.mtime, "inode": seen.inode}
+        try:
+            with open(beside, "x", encoding="utf-8") as fp:
+                json.dump(said, fp)
+            os.replace(beside, path)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(beside)
 
     def look(self) -> dict[str, Any]:
         """What is here and what is left, from the disk, nothing written.
 
-        ``here``: nothing is left to fetch. ``folder``: the model's folder,
-        which `make_folder` makes where it is not there yet. ``missing``: the
-        names left. ``bytesLeft``: what a fetch would ask for. The others are
+        ``here``: nothing is left to fetch or to check. ``folder``: the
+        model's folder, which `make_folder` makes where it is not there yet.
+        ``missing``: the names left. ``wrong``: those of them that have
+        another file in their place, and its path. ``unchecked`` and
+        ``bytesUnchecked``: the files `check` has to read first, in neither
+        ``missing`` nor ``filesHave``. ``bytesLeft``: what a fetch would ask
+        for, of those that are missing. The others are
         those of ``unfinished`` in docs/model-downloads.md; a content listed
         under two names counts once.
         """
-        missing = [] if self._folder_is_whole() else self._missing()
+        states = [(file, self._state(file)) for file in self._once]
+        missing = [file for file, state in states if state in ("", "wrong")]
+        unchecked = [file for file, state in states if state == "unchecked"]
         kept = [n for n in (self._kept(file) for file in missing) if n]
         total = sum(file.size for file in self._once)
         left = sum(file.size for file in missing)
+        to_check = sum(file.size for file in unchecked)
         return {
-            "here": not missing,
+            "here": not missing and not unchecked,
             "folder": self.folder,
             "missing": [file.name for file in missing],
+            "wrong": [
+                {"name": file.name, "path": self._whole(file)}
+                for file, state in states
+                if state == "wrong"
+            ],
+            "unchecked": [file.name for file in unchecked],
+            "bytesUnchecked": to_check,
             "filesTotal": len(self._once),
-            "filesHave": len(self._once) - len(missing),
+            "filesHave": len(self._once) - len(missing) - len(unchecked),
             "bytesTotal": total,
-            "bytesHave": total - left,
+            "bytesHave": total - left - to_check,
             "sizesUnknown": 0,
             "partialsKept": len(kept),
             "bytesKept": sum(kept),
             "bytesLeft": left - sum(kept),
         }
-
-    def _missing(self) -> list[_File]:
-        return [file for file in self._once if not self._is_here(file)]
 
     def _kept(self, file: _File) -> int:
         """The bytes a fetch would go on from: a part longer than the file is
@@ -329,12 +396,16 @@ class Listed:
 
     # The model's folder
 
-    def _folder_is_whole(self, folder: str = "") -> bool:
+    def _folder_is_whole(self) -> bool:
+        """Whether each file of the folder is the one held to its hash: that
+        file itself, by a link, or the copy `_link` made of it, which has its
+        time. A file somebody put there in its place has another."""
         for file in self._listed:
-            path = os.path.join(folder or self.folder, *file.name.split("/"))
-            if _size(path) != file.size:
+            seen = _seen(os.path.join(self.folder, *file.name.split("/")))
+            whole = _seen(self._whole(file))
+            if seen is None or whole is None or not self._is_here(file):
                 return False
-            if os.path.islink(path) and not _same_file(path, self._whole(file)):
+            if seen != whole and (seen.size, seen.mtime) != (whole.size, whole.mtime):
                 return False
         return True
 
@@ -342,17 +413,20 @@ class Listed:
         self, *, progress: Progress | None = None, cancelled: Callable[[], bool] | None = None
     ) -> str:
         """The model's folder, made where it is not whole: its path. Every
-        file must be here (`look`). It is made beside and renamed, so that a
-        load sees all of it or none."""
+        file must be here (`look`), held to its hash. It is made beside and
+        renamed, so that a load sees all of it or none."""
         run = _Run(_Tally(self._once, self._once, progress), cancelled)
         return self._make_folder(run)
 
     def _make_folder(self, run: _Run) -> str:
         if self._folder_is_whole():
             return self.folder
-        missing = self._missing()
-        if missing:
-            raise Refused("not-cached", f"The file {missing[0].name!r} is not on this machine yet.")
+        for file in self._once:
+            state = self._state(file)
+            if state == "unchecked":
+                raise Refused("not-cached", f"The file {file.name!r} is not checked yet.")
+            if state != "here":
+                raise Refused("not-cached", f"The file {file.name!r} is not on this machine yet.")
         parent, name = os.path.split(self.folder)
         try:
             os.makedirs(parent, exist_ok=True)
@@ -430,6 +504,71 @@ class Listed:
                 f"The disk gave back other bytes of {file.name!r} than were written. That file "
                 "was removed from the cache: download the model again.",
             )
+        at = os.stat(whole)
+        os.utime(path, ns=(at.st_atime_ns, at.st_mtime_ns))  # `_folder_is_whole`
+
+    # The check
+
+    def check(
+        self,
+        *,
+        progress: Progress | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        wait_s: float = WAIT_S,
+    ) -> dict[str, Any]:
+        """Read each file that is ``unchecked`` whole, once, and keep what its
+        hash is: one that is the listed file is here from then on, and one that
+        is not is ``wrong``. Nothing is fetched and none of the files is
+        touched; the model's folder is made where all of them are here. The
+        last state of `progress`, whose ``bytesDone`` grows with what was read,
+        and whose ``toCheck`` is all there is to read.
+
+        This lasts as long as the disk takes, `cancelled` is asked between two
+        pieces, and a file read to its end is not read again by the next."""
+        run = _Run(self._tally(progress), cancelled, wait_s)
+        run.tally.say()
+        self._check_placed(run)
+        if len(run.tally.done) == len(self._once):
+            self._make_folder(run)
+        run.tally.say()
+        return run.tally.state()
+
+    def _tally(self, progress: Progress | None) -> _Tally:
+        states = [(file, self._state(file)) for file in self._once]
+        here = [file for file, state in states if state == "here"]
+        placed = [file for file, state in states if state == "unchecked"]
+        return _Tally(self._once, here, progress, placed)
+
+    def _check_placed(self, run: _Run) -> None:
+        for file in run.tally.placed:
+            with self._held(self._lock(file), run, file.name, file) as lock:
+                # Another process may have read it, or fetched another, since.
+                state = self._state(file)
+                if state == "unchecked":
+                    state = self._read_for_hash(file, run, lock)
+            run.tally.checked_one(file, state)
+
+    def _read_for_hash(self, file: _File, run: _Run, lock: _Lock | None) -> str:
+        path, digest = self._whole(file), hashlib.sha256()
+        before = _seen(path)
+        for block in run.read(path, file, lock, placed=True):
+            digest.update(block)
+        seen = _seen(path)
+        if seen is None or seen != before:
+            raise Refused(
+                "failed",
+                f"{path} changed while wfpy read it. Let whatever writes it finish, then try "
+                "again.",
+            )
+        try:
+            self._note(file, seen, digest.hexdigest())
+        except OSError as exc:
+            raise Refused(
+                "failed",
+                f"wfpy read {file.name!r} to check it, and could not write down what it found in "
+                f"{self._files}: {_why(exc)}. Make that folder writable, then try again.",
+            ) from exc
+        return self._state(file)
 
     # The fetch
 
@@ -445,7 +584,9 @@ class Listed:
         read_s: float = READ_S,
     ) -> dict[str, Any]:
         """Fetch what is missing, one file after another, and make the
-        model's folder; the last state of `progress`, with ``folder``.
+        model's folder; the last state of `progress`, with ``folder``. A file
+        that is ``unchecked`` is read first (`check`), and one that is
+        ``wrong`` gives its place to the right one.
 
         A file goes on from what a stopped fetch kept, is held to its size
         and SHA-256, is started again once where it does not match, and only
@@ -468,12 +609,14 @@ class Listed:
         then raised. A server that does not take the connection holds that up
         for `connect_s` an address at most.
         """
-        missing = [] if self._folder_is_whole() else self._missing()
-        here = [file for file in self._once if file not in missing]
-        tally = _Tally(self._once, here, progress)
+        tally = self._tally(progress)
+        run = _Run(tally, cancelled, wait_s)
+        if tally.placed:
+            tally.say()
+            self._check_placed(run)
+        missing = [file for file in self._once if file.sha not in tally.done]
         for file in missing:
             tally.kept[file.sha] = self._kept(file)
-        run = _Run(tally, cancelled, wait_s)
         if missing:
             net = _Net(run, _token_for(token, token_origin), connect_s, read_s)
             self._check_room(missing)
@@ -501,7 +644,10 @@ class Listed:
     def _fetch(self, file: _File, run: _Run, net: _Net) -> None:
         tally = run.tally
         with self._held(self._lock(file), run, file.name, file) as lock:
-            if self._is_here(file):
+            state = self._state(file)
+            if state == "unchecked":
+                state = self._read_for_hash(file, run, lock)
+            if state == "here":
                 # The process this one waited for fetched it.
                 tally.begin(file, file.size)
                 tally.end(file)
@@ -522,6 +668,11 @@ class Listed:
                 tally.begin(file, part.have)
                 self._fill(file, part, run, net, lock)
                 part.put(self._whole(file))
+                seen = _seen(self._whole(file))
+                if seen is not None:
+                    # Lost, it costs one more read of the file.
+                    with contextlib.suppress(OSError):
+                        self._note(file, seen, file.sha)
             finally:
                 part.leave(remove=own)
             tally.end(file)
@@ -666,10 +817,21 @@ class Listed:
 
 class _Tally:
     """How far a fetch is. ``kept`` and ``written`` are the bytes of each file
-    that this fetch found and that it wrote: together, what is on the disk."""
+    that this fetch found and that it wrote: together, what is on the disk.
+    ``placed`` are the files to be read for their hash first, whose bytes are
+    counted as they are read: what is not checked is not done."""
 
-    def __init__(self, files: list[_File], here: list[_File], progress: Progress | None) -> None:
+    def __init__(
+        self,
+        files: list[_File],
+        here: list[_File],
+        progress: Progress | None,
+        placed: list[_File] | None = None,
+    ) -> None:
         self.files = files
+        self.placed = placed or []
+        self.to_check = sum(file.size for file in self.placed)
+        self.read: dict[str, int] = {}
         self.cached = {file.sha for file in here}
         self.done = set(self.cached)
         self.kept: dict[str, int] = {}
@@ -696,6 +858,16 @@ class _Tally:
         self.kept[file.sha] = self.written[file.sha] = 0
         self.restarted.append({"name": file.name, "why": f"{why}: fetched from its start"})
 
+    def checked_one(self, file: _File, state: str) -> None:
+        """A file that was in its place already, read to its end."""
+        self.read[file.sha] = file.size if state == "here" else 0
+        if state == "here":
+            self.done.add(file.sha)
+        elif state == "wrong":
+            why = "the file placed by hand is not the one the engine lists"
+            self.restarted.append({"name": file.name, "why": why})
+        self.say()
+
     def end(self, file: _File) -> None:
         self.now = None
         self.done.add(file.sha)
@@ -719,7 +891,8 @@ class _Tally:
             "bytesTotal": sum(file.size for file in self.files),
             "sizesUnknown": 0,
             "bytesCached": cached,
-            "bytesDone": cached + kept + written,
+            "bytesDone": cached + kept + written + sum(self.read.values()),
+            "placed": sum(self.read.values()),
             "written": written,
             "received": self.received,
             "bytesKept": kept,
@@ -729,6 +902,7 @@ class _Tally:
             "restarted": list(self.restarted),
             "largestLeft": {"name": largest.name, "bytes": largest.size} if largest else None,
             "checked": self.checked,
+            "toCheck": self.to_check,
             "checking": dict(self.checking) if self.checking else None,
             "file": {"name": now.name, "bytes": now.size, "bytesDone": held} if now else None,
             "waiting": self.waiting,
@@ -766,10 +940,17 @@ class _Run:
             time.sleep(min(_POLL_S, left))
             self.check()
 
-    def read(self, path: str, file: _File, lock: _Lock | None) -> Iterator[bytes]:
+    def read(
+        self, path: str, file: _File, lock: _Lock | None, *, placed: bool = False
+    ) -> Iterator[bytes]:
         """The file read whole from the disk, said as it goes (``checked``,
         ``checking``): no byte arrives meanwhile, and a figure must move."""
         tally, done = self.tally, 0
+        if placed:
+            # Named before the first piece, for whoever waits for a disk that
+            # gives none.
+            tally.checking = {"name": file.name, "bytes": file.size, "bytesChecked": 0}
+            tally.say()
         with _disk(path):
             fp = open(path, "rb")
         try:
@@ -783,6 +964,8 @@ class _Run:
                     yield block
                     done += len(block)
                     tally.checked += len(block)
+                    if placed:
+                        tally.read[file.sha] = done
                     tally.checking = {"name": file.name, "bytes": file.size, "bytesChecked": done}
                     tally.maybe_say()
                     if lock is not None:
@@ -1401,11 +1584,13 @@ def _mtime(path: str) -> float:
         return 0.0
 
 
-def _same_file(one: str, other: str) -> bool:
+def _seen(path: str) -> _Seen | None:
+    """The file at ``path``, a link followed; None where there is none."""
     try:
-        return os.path.samefile(one, other)
+        at = os.stat(path)
     except OSError:
-        return False
+        return None
+    return _Seen(at.st_size, at.st_mtime_ns, at.st_ino)
 
 
 def _shown(text: str) -> str:

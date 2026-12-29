@@ -1049,6 +1049,7 @@ They are kept in the host's `WFPY_MODEL_CACHE`, or `~/.cache/wfpy/models`:
 
 ```
 files/<sha256>                         the bytes, once for every model that lists them
+files/<sha256>.checked                 what reading that file for its hash found
 files/<sha256>.wfpy-partial            a download that did not finish: kept, and gone on with
 files/<sha256>.lock                    held by the process that fetches it
 files/<sha256>.<hex>.incomplete        the same download on a disk without locks: removed
@@ -1078,9 +1079,15 @@ kept once.
   `not checked` there, never that nothing is missing.
 - **The code is `_listed_files.py`**, of the standard library alone: wfpy
   imports it, and the host's processes load it by its path.
-- **No note is written** that such a model is here (The note is for a `look`).
-  The look costs one `stat` for each file, and a file has its name only once
-  its size and hash were checked, so the disk is the note.
+- **A file is held to its hash before it is used**, whoever put it there. A
+  download does so as it ends. A file placed by hand is read whole the first
+  time a command or a run would use it, in the download process, with the lines
+  of a download. What was found is kept beside the file with its size, time and
+  inode, so it is read once, and again when it changed. A file that is not the
+  listed one is said and not used.
+- **No other note is written** that such a model is here (The note is for a
+  `look`). The look reads those small files and the disk's facts, and no
+  weight.
 - **A download keeps what arrived**, at every end, and the next one asks for
   the rest. While the disk writes, it says so, and one that waits past
   `download_stall_s` is stopped in words that name the disk.

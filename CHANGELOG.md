@@ -31,7 +31,9 @@ and Claude Code a turn as well.
   pull NAME`, `--json-lines`, `--discard`, `models needed`, `list --check` and
   the permission to download in a run are as for a model of the Hugging Face
   hub. A download that stops keeps what arrived, and the next one goes on from
-  it. Each file is held to its size and SHA-256. A token (`token_env`) goes to
+  it. Each file is held to its size and SHA-256 before it is used, one you put
+  there yourself too: wfpy reads that one whole, once, and says how far it is.
+  A token (`token_env`) goes to
   the one server the engine names, and only for an engine you installed or
   named in your own connectors file: a project's engine gets no token.
 - **A generation agent may give its model a video or a sound.** A `File` input

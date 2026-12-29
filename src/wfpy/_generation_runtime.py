@@ -2437,7 +2437,8 @@ class _DownloadLines:
     it is (on a terminal one line rewritten in place at each event, else a
     line every ``PROGRESS_LINE_S``), and one at its end. A run's lines
     (``prefix`` its agent's) name the model on each; ``wfpy models pull``'s
-    (no prefix) are indented under the first."""
+    (no prefix) are indented under the first. ``in_place`` False: never a line
+    rewritten in place, for lines that do not go to stdout."""
 
     def __init__(
         self,
@@ -2448,8 +2449,10 @@ class _DownloadLines:
         *,
         lora: bool = False,
         say_line: Any = None,
+        in_place: bool = True,
     ) -> None:
         self.prefix = prefix
+        self.may_rewrite = in_place
         self.table = table
         self.host = host
         self.loras = loras or {}
@@ -2476,6 +2479,9 @@ class _DownloadLines:
         named = lora.name if lora is not None else self.table.name
         of_a_lora = lora is not None or self.lora
         listed = not of_a_lora and bool(listed_files(self.table))  # type: ignore[arg-type]
+        if event.get("checkOnly"):
+            self._checking(event, named)
+            return
         if kind == "downloading" and event.get("cache") is not None and self.began != named:
             self.began = named
             self.planned = None
@@ -2518,12 +2524,47 @@ class _DownloadLines:
             self._say_restarts(event, named)
             self.say(f"{self._lead('downloaded', named)}{download_end_said(event)}")
 
-    def _say_restarts(self, event: dict[str, Any], named: str) -> None:
+    def _checking(self, event: dict[str, Any], named: str) -> None:
+        """An event of a check of files placed by hand, which downloads
+        nothing (``checkOnly``)."""
+        if event.get("cache") is not None:
+            self.last, self.restarts = time.monotonic(), 0
+            self.say(
+                f"{self.prefix or named}: checking {_size(event.get('bytesToCheck'))} of files "
+                f"placed by hand, in {os.path.join(str(event['cache']), 'files')}. wfpy does this "
+                "once"
+            )
+            return
+        self._say_restarts(event, named, "checking")
+        if event.get("event") == "downloaded":
+            end_status_line()
+            self.say(
+                f"{self._lead('checked', named)}{'' if self.prefix else 'checked '}"
+                f"{_size(event.get('bytesChecked'))} in {_duration(event.get('seconds'))}"
+            )
+            # A download of what was not right has lines of its own.
+            self.restarts = 0
+            return
+        if event.get("bytesToCheck") is None:
+            return
+        read, total = int(event.get("bytesChecked") or 0), int(event["bytesToCheck"])
+        said = f"{_size(read)} of {_size(total)} checked"
+        if total:
+            said += f" ({min(99.9, int(1000 * read / total) / 10):.1f}%)"
+        if event.get("waiting"):
+            said += f"; another wfpy is at work on {event['waiting']}, and this one waits for it"
+        if self.may_rewrite and status_line(f"{self._lead('checking', named)}{said}"):
+            return
+        if time.monotonic() - self.last >= PROGRESS_LINE_S:
+            self.last = time.monotonic()
+            self.say(f"{self._lead('checking', named)}{said}")
+
+    def _say_restarts(self, event: dict[str, Any], named: str, verb: str = "downloading") -> None:
         """Each file that could not go on and was fetched from its start,
         said once."""
         for restart in (event.get("restarted") or [])[self.restarts :]:
             end_status_line()
-            lead = self._lead("downloading", named)
+            lead = self._lead(verb, named)
             self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
         self.restarts = max(self.restarts, len(event.get("restarted") or []))
 
@@ -2753,7 +2794,9 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
     code: the fields of ``wfpy models list --check`` (``state``, ``ready``,
     ``cached``, ``reason``), the files' count and bytes, ``unfinished`` where a
     download of it kept a part of a file, and ``fix`` (what to do, a line each)
-    where its token may not be sent (`token_fault`). None where nothing is said
+    where its token may not be sent (`token_fault`). Files placed by hand that
+    nobody read for their hash yet are ``unchecked``, with ``placed`` (bytes):
+    `check_placed` has them read. None where nothing is said
     to be needed: an engine that lists no files of the model and does not look
     itself."""
     from wfpy import _listed_files
@@ -2787,6 +2830,10 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
         made = os.path.isdir(found["folder"])
         path = found["folder"] if made else os.path.join(store.cache, "files")
         return said("ready", "", True, path=path, **more)
+    if not found["missing"]:
+        placed = int(found["bytesUnchecked"])
+        return said("unchecked", f"{_size(placed)} of files placed by hand are not checked yet",
+                    None, placed=placed, **more)  # fmt: skip
     if found["partialsKept"]:
         keys = ("filesTotal", "filesHave", "bytesTotal", "bytesHave", "sizesUnknown",
                 "partialsKept", "bytesKept")  # fmt: skip
@@ -2795,6 +2842,36 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
     if fault:
         more["fix"] = fault
     return said("not-cached", listed_missing(found), False, **more)
+
+
+def _listed_pull(table: ModelTable, download: bool) -> dict[str, Any]:
+    """The ``pull`` of a model whose files its engine lists: those placed by
+    hand are read for their hash, whatever ``download`` says."""
+    assert table.runs_on is not None
+    return {
+        "op": "pull",
+        "engine": table.runs_on.host_said(_model_id(table)),
+        "name": table.name,
+        "model": _model_id(table),
+        **_listed_download(table, download),
+    }
+
+
+def check_placed(
+    table: ModelTable, host: Any, generations: Any, *, prefix: str, say_line: Any = None
+) -> dict[str, Any]:
+    """Have the host of a model read its files placed by hand for their hash,
+    in its download process, said by the lines of a download (``prefix``;
+    ``say_line`` for another stream than stdout). Its answer to a ``pull``
+    that downloads nothing. The caller holds a count of runs."""
+    from wfpy._model_host_client import REGISTRY, pull
+
+    lines = _DownloadLines(prefix, table, host.name, say_line=say_line, in_place=say_line is None)
+    started, _ = REGISTRY.host_for(host, generations)
+    reply: dict[str, Any] = pull(
+        started, _listed_pull(table, False), on_event=lines.event, generations=generations
+    )
+    return reply
 
 
 def _discard_listed(table: ModelTable, env: Any) -> dict[str, Any]:
@@ -2872,18 +2949,12 @@ def pull_model(
             return {"cached": True, "engine": table.engine, "downloaded": False, "listed": True,
                     "path": found["path"], "files": found["filesTotal"],
                     "bytes": found["bytesTotal"]}  # fmt: skip
-        if found["state"] == "unchecked":
+        if found["state"] == "unchecked" and "placed" not in found:
             raise ValueError(str(found["reason"]))
         if found.get("fix"):
             why = f"the model '{name}' is not on this machine: {found['reason']}"
             raise ValueError("\n  ".join([why, *found["fix"]]))
-        ours = {
-            "op": "pull",
-            "engine": table.runs_on.host_said(_model_id(table)),
-            "name": table.name,
-            "model": _model_id(table),
-            **_listed_download(table, download),
-        }
+        ours = _listed_pull(table, download)
     model_id = _model_id(table)
     if Path(model_id).is_absolute() and (download or discard or not asks):
         raise ValueError(
@@ -2919,6 +2990,11 @@ def pull_model(
         )
     finally:
         REGISTRY.run_finished()
+    if ours is not None and not reply.get("cached"):
+        # Files placed by hand that are not the listed ones, where nothing
+        # may be downloaded in their place (`token_fault`).
+        why = f"the model '{name}' is not on this machine: {reply.get('reason')}"
+        raise ValueError("\n  ".join([why, *token_fault(table)]))
     return {
         **reply,
         "engine": table.engine,

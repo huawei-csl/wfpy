@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import wave
@@ -595,6 +596,7 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     `models needed`, `list --check` and the firing do, no host and none of
     the engine's code asked before the firing; once they are there, the
     engine is given the model's folder, made of them, with nothing to set.
+    Placed there by hand, they are read by the host once, before all that.
     (Fetching them is `test_engine_pull.py`'s: the address here is not of
     this machine, so nothing in this test may ask for it.)"""
     folder, cache = tones_project / "engines" / "tones", tmp_path / "cache"
@@ -635,10 +637,16 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     started.clear()
     status, said = _wfpy(capsys, "models", "needed", str(workflow))
     assert status == 0 and "model hum (small), host default, for hum: in the cache" in said
+    assert len(started) == 1
+    started.clear()
     assert _wfpy(capsys, "models", "list", "--check")[0] == 0
-    # Its own folder is not made yet: the folder named is one there is.
-    here = f"hum: in the cache already: 1 file, 1 KB, in {cache / 'files'}\n"
-    assert _wfpy(capsys, "models", "pull", "hum")[1] == here
+    (made,) = (cache / "tones").iterdir()
+    here = "hum: in the cache already: 1 file, 1 KB, in"
+    assert _wfpy(capsys, "models", "pull", "hum")[1] == f"{here} {made}\n"
+    # Its own folder not made, the files being another model's too: the
+    # folder named is one there is.
+    shutil.rmtree(made)
+    assert _wfpy(capsys, "models", "pull", "hum")[1] == f"{here} {cache / 'files'}\n"
     assert not started
     assert _run(tones_project, tmp_path / "runs")["Sound"]
     given = Path(_log(folder, "load")[0]["request"]["folder"])

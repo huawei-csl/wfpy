@@ -1223,7 +1223,9 @@ and `downloaded` has `filesTotal`, `filesCached`, `bytesTotal`,
 `bytesCached`, `bytesDone` and `bytesPerSecond` (the mean): their meanings
 are those of `docs/model-downloads.md`, the contract an IDE reads, and A
 download's progress below. A download of the files an engine lists has
-`saving` and `waiting` too. `bytes` is what the repository's files hold on
+`saving`, `waiting` and `bytesToCheck` too, and a check of files placed there
+by hand, which a load and a `pull` make whatever `download` says, sends the
+same events with `checkOnly`. `bytes` is what the repository's files hold on
 disk: the hub's Xet downloader (`hf_xet` 1.8.2, measured with
 huggingface_hub 2.8.0) keeps a file in memory and writes it whole at its
 end, its partial file open at 0 bytes until then, so the figure stays low

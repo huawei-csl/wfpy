@@ -103,8 +103,16 @@ class Project:
         return self.server.ranges_asked("/net")
 
     def in_files(self) -> list[str]:
+        """But the locks, and the notes of what each whole file was found."""
         files = self.cache / "files"
-        return sorted(n for n in os.listdir(files) if not n.endswith(".lock"))
+        return sorted(n for n in os.listdir(files) if not n.endswith((".lock", ".checked")))
+
+    def place(self, net: bytes = NET, voice: bytes = VOICE) -> None:
+        """Both files put there by hand, or others in their place."""
+        files = self.cache / "files"
+        files.mkdir(parents=True, exist_ok=True)
+        (files / sha(NET)).write_bytes(net)
+        (files / sha(VOICE)).write_bytes(voice)
 
     def start(self, *argv: str, **env: str) -> subprocess.Popen[str]:
         """``wfpy <argv>`` in a process of its own, as a terminal starts it."""
@@ -223,7 +231,7 @@ def test_a_pull_says_the_fields_of_the_contract(project: Project) -> None:
     with its fields, those of a hub's download among them. The server sends
     the rest of the file once a line has said how far it is."""
     contract = Path(__file__).parents[1].joinpath("docs", "model-downloads.md").read_text()
-    table = set(re.findall(r"^\| `(\w+)` \|", contract, re.M)) - {"dryRun"}
+    table = set(re.findall(r"^\| `(\w+)` \|", contract, re.M)) - {"dryRun", "checkOnly"}
     project.server.answers["/net"] = [stalls_after(PART)]
     proc = project.start("models", "pull", "hum", "--json-lines")
     lines = []
@@ -484,8 +492,26 @@ def test_the_end_of_a_hosts_group_by_wfpy_keeps_what_arrived(
 #: does not finish a write while a file named in the environment is there,
 #: and one that has no locks.
 _DISK = """
-import errno, fcntl, os, time
+import builtins, errno, fcntl, os, time
 
+if held_read := os.environ.get("WFPY_TEST_HELD_READ"):
+    real_open = builtins.open
+    def opened(path, mode="r", *args, **kwargs):
+        fp = real_open(path, mode, *args, **kwargs)
+        if mode == "rb" and str(path).endswith(os.environ["WFPY_TEST_HELD_FILE"]):
+            return Held(fp)
+        return fp
+    class Held:
+        "Gives a part of the file, then nothing while the held file is there."
+        def __init__(self, fp): self.fp, self.given = fp, False
+        def __enter__(self): return self
+        def __exit__(self, *_): self.fp.close()
+        def read(self, count):
+            while self.given and os.path.exists(held_read):
+                time.sleep(0.02)
+            self.given = True
+            return self.fp.read(100_000)
+    builtins.open = opened
 if held := os.environ.get("WFPY_TEST_HELD_DISK"):
     real = os.fsync
     def fsync(fd):
@@ -609,6 +635,203 @@ def test_a_pull_beside_another_waits_for_it_and_says_so(project: Project) -> Non
         "another wfpy is fetching 'net.bin', and nothing of it arrived for download_stall_s = 3 s"
     )
     assert not project.server.asked
+
+
+# ── Files placed by hand ────────────────────────────────────────────────
+
+
+def _placed_said(project: Project, lead: str, *, indented: bool = False) -> list[str]:
+    files = project.cache / "files"
+    end = "  checked 3 MB in N s" if indented else f"{lead}: checked hum: 3 MB in N s"
+    return [
+        f"{lead}: checking 3 MB of files placed by hand, in {files}. wfpy does this once",
+        end,
+    ]
+
+
+def test_a_pull_checks_the_files_placed_by_hand_and_asks_for_nothing(
+    project: Project, capsys: pytest.CaptureFixture[str], hosts: list[ModelHost]
+) -> None:
+    project.place()
+    status, said = _wfpy(capsys, "models", "pull", "hum")
+    here = "hum: in the cache already: 2 files, 3 MB, in "
+    lines = _timeless(said)
+    assert (status, lines[:-1]) == (0, _placed_said(project, "hum", indented=True))
+    assert lines[-1].startswith(here) and Path(lines[-1][len(here) :], "net.bin").is_file()
+    assert len(hosts) == 1 and not project.server.asked
+    # Once: the next one is said from the disk.
+    status, said = _wfpy(capsys, "models", "pull", "hum")
+    assert (status, _timeless(said)) == (0, lines[-1:]) and len(hosts) == 1
+
+
+def test_a_placed_file_that_is_another_is_said_and_never_used(
+    project: Project, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """As many bytes, other content: a file saved under a wrong name. Said by
+    each command and by the refusal of a run, and the file is left alone until
+    a pull puts the right one in its place."""
+    project.place(net=NET[::-1])
+    path = project.cache / "files" / sha(NET)
+    why = (
+        f"1 of its 2 files is not the right one (net.bin), 3 MB. The file {path} is not net.bin: "
+        "the engine lists other content for it"
+    )
+    status, said = _wfpy(capfd, "models", "needed", "flow.py", "--json")
+    found, end = json.JSONDecoder().raw_decode(said)
+    (row,), beside = found["needed"], _timeless(said[end:].strip())
+    assert (status, row["state"], row["reason"]) == (1, "not-cached", why)
+    another = "net.bin: the file placed by hand is not the one the engine lists"
+    assert beside[1] == f"hum: checking hum: {another}"
+    assert "placed" not in row
+    with pytest.raises(ModelsMissing) as refused:
+        _run(project.folder, tmp_path / "runs")
+    assert f"    Detail: {why}." in str(refused.value).splitlines()
+    for more in ({}, {"--json": True}):
+        said = _wfpy(capfd, "models", "list", "--check", *more)[1]
+        assert why in said and "checking" not in said  # read once
+    assert path.read_bytes() == NET[::-1] and not project.server.asked
+
+    status, said = _wfpy(capfd, "models", "pull", "hum")
+    assert status == 0 and said.splitlines()[-1].startswith("hum: pulled: 2 files, 3 MB, in ")
+    assert path.read_bytes() == NET
+    assert [at for at, _ in project.server.asked] == ["/net"]
+
+
+def test_a_pull_says_a_wrong_file_before_it_fetches_the_right_one(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project.place(voice=VOICE[::-1])
+    said = _timeless(_wfpy(capsys, "models", "pull", "hum")[1])
+    start, end = _placed_said(project, "hum", indented=True)
+    assert said[:-1] == [
+        start,
+        "  voice/v.bin: the file placed by hand is not the one the engine lists",
+        end,
+        f"downloading hum (small) into {project.cache}",
+        "  2 files, 3 MB; 1 of them, 3 MB, in the cache already; 195 KB to fetch",
+        "  195 KB in N s; 3 MB in the cache in all",
+    ]
+    project.place(voice=VOICE[::-1])
+    text = _wfpy(capsys, "models", "pull", "hum", "--json-lines")[1]
+    lines = [json.loads(line) for line in text.splitlines()]
+    assert [line["event"] for line in lines].count("start") == 1
+    checks = [line for line in lines if line.get("checkOnly")]
+    assert {line["bytesToCheck"] for line in checks} == {TOTAL}
+    # What an editor's bar is drawn from: it grows by what was read and right.
+    assert (checks[-1]["bytesDone"], checks[-1]["filesDone"]) == (len(NET), 1)
+    assert checks[-1]["percent"] == pytest.approx(100 * len(NET) / TOTAL, abs=0.1)
+    assert checks[-1]["bytes"] == 0
+    last = lines[-1]
+    assert (last["outcome"], last["downloaded"]) == ("done", True)
+    why = "the file placed by hand is not the one the engine lists"
+    assert last["restarted"] == [{"name": "voice/v.bin", "why": why}]
+
+
+@pytest.mark.parametrize("by", ["the-check-before-a-run", "the-load"])
+def test_a_run_checks_placed_files_once_and_says_so(
+    project: Project,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    hosts: list[ModelHost],
+    by: str,
+) -> None:
+    """Before it starts, or by its load where it was told to go on without the
+    check: no permission to download is needed. The next run reads nothing."""
+    project.place()
+    before = by == "the-check-before-a-run"
+    assert _run(project.folder, tmp_path / "runs", allow_missing_models=not before)["Sound"]
+    said = _timeless(capfd.readouterr().out)
+    lines = _placed_said(project, "[wfpy] hum" if before else "[wfpy][agent] hum")
+    assert [line for line in said if "check" in line] == lines
+    started = next(n for n, line in enumerate(said) if "[wfpy][agent] hum (Hum) start" in line)
+    assert (said.index(lines[0]) < started) == before
+    # The host that checked is the one that loads.
+    assert len(hosts) == 1 and not project.server.asked
+    assert _run(project.folder, tmp_path / "runs")["Sound"]
+    assert "check" not in capfd.readouterr().out
+
+
+def test_the_checks_say_how_far_they_are_beside_their_answer(
+    project: Project, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """``models needed`` and ``list --check`` read the files too, since they
+    say whether a run starts: on stderr, stdout being the answer."""
+    from wfpy import cli
+
+    for argv in (["needed", "flow.py", "--json"], ["list", "--check", "--json"]):
+        project.place()
+        for note in (project.cache / "files").glob("*.checked"):
+            note.unlink()
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(sys, "argv", ["wfpy", "models", *argv])
+            with contextlib.suppress(SystemExit):
+                cli.main()
+        said = capfd.readouterr()
+        json.loads(said.out)
+        assert _timeless(said.err) == _placed_said(project, "hum")
+        assert '"ready": true' in said.out
+
+
+@_LINUX
+@pytest.mark.parametrize("lines", ["for-a-person", "json"])
+def test_a_ctrl_c_of_a_check_ends_it_and_keeps_what_was_read(
+    project: Project, python: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], lines: str
+) -> None:
+    """The read is in the download's process, which the stop ends."""
+    held = tmp_path / "held"
+    held.touch()
+    project.tables(
+        "[hosts.default]", f'python = "{python}"',
+        f'env = {{ WFPY_TEST_HELD_READ = "{held}", WFPY_TEST_HELD_FILE = "{sha(VOICE)}" }}',
+    )  # fmt: skip
+    project.place()
+    more = ("--json-lines",) if lines == "json" else ()
+    proc = project.start("models", "pull", "hum", *more)
+    try:
+        note = project.cache / "files" / f"{sha(NET)}.checked"
+        until(lambda: proc.poll() is not None or note.exists())
+        ((_, host),) = _processes(proc.pid).items()
+        ((role, download),) = _processes(host).items()
+        assert role == host_program.DOWNLOAD_ARG
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=LONG)
+    finally:
+        proc.kill()
+        proc.wait(LONG)
+    assert proc.returncode == -signal.SIGINT, out + err
+    until(lambda: not _alive(download) and not _alive(host))
+    if lines == "json":
+        end = json.loads(out.splitlines()[-1])
+        assert (end["outcome"], end["filesDone"], end["bytesKept"]) == ("stopped", 1, 0)
+    else:
+        assert err == (
+            "interrupted: the check was stopped. A file it read to its end is not read again\n"
+        )
+    held.unlink()
+    said = _timeless(_wfpy(capsys, "models", "pull", "hum")[1])
+    assert said[0].startswith("hum: checking 195 KB of files placed by hand")
+    assert not project.server.asked
+
+
+def test_a_disk_that_gives_nothing_ends_a_check_and_is_named(
+    project: Project, python: str, tmp_path: Path
+) -> None:
+    held = tmp_path / "held"
+    held.touch()
+    project.tables(
+        "[hosts.default]", f'python = "{python}"', "download_stall_s = 2",
+        f'env = {{ WFPY_TEST_HELD_READ = "{held}", WFPY_TEST_HELD_FILE = "{sha(VOICE)}" }}',
+    )  # fmt: skip
+    project.place()
+    with pytest.raises(ModelHostTimeout) as err:
+        gen.pull_model("hum", workspace=str(project.folder), say=str)
+    where = project.folder / ".wfpy" / "connectors.toml"
+    limit = f"download_stall_s = 2 s of host 'default', set in {where}"
+    assert str(err.value) == (
+        f"the disk gave no more of 'voice/v.bin', which wfpy was checking, for {limit}; the check "
+        "was stopped. A file it read to its end is not read again: look at that disk, then run "
+        "the same command again"
+    )
 
 
 # ── A run ───────────────────────────────────────────────────────────────
