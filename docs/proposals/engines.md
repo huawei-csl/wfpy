@@ -1206,6 +1206,13 @@ It answers one of three things:
   An engine with a `fetch` says `partials` (The download).
 - **It cannot tell.** This refuses nothing, as today: the firing says the rest.
 
+A check before a run and a load ask the same look, hold its answer to this shape
+and say it in the same words. An answer of another shape is a fault of the
+engine: a `folder` or a `file` that is no path, `files` that are not whole paths,
+an `unfinished` without its two whole numbers, a refusal about an agent that was
+not asked. The model's process is then ended, as after a load that raised. A
+refusal keeps it, warm for the load.
+
 Beside any of them, `refusals`: what a load would refuse of the `asks`, in the
 form `wfpy models needed --json` has today.
 

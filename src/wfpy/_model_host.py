@@ -3597,6 +3597,11 @@ class WorkerEngine(Engine):
                     kill_after=host.kill_after_cancel(LOAD_CANCEL_KILL_S),
                     what="pull",
                 )
+            except HostError as exc:
+                if exc.untrusted:
+                    # As a load's: its engine's look raised what is no refusal.
+                    host.end_worker(owned, "", kill=True)
+                raise
             finally:
                 host.unclaim(owned)
             return {k: v for k, v in reply.items() if k not in ("id", "ok")}
@@ -4045,6 +4050,10 @@ def _sound_of_numbers(samples: Any, port: Any) -> _Sound:
     return sound
 
 
+#: What a refusal of a ``look`` says, beside its ``facts``, each a text.
+_REFUSAL = ("kind", "agent", "reason", "fix", "command", "check", "detail", "message", "code")
+
+
 class FolderEngine(Engine):
     """The engine of a folder, in a model's process: `Engine`'s calls made
     of the functions of its ``engine.py``."""
@@ -4309,31 +4318,86 @@ class FolderEngine(Engine):
         self._find_folder(asked, job, may_fetch, download)
         if "look" not in (self.about.get("answers") or []):
             return
-        answer = self._call("look", {**asked, "what": "model", "remote": False}, job)
-        found = {} if answer is None else answer
-        refusals = (found.get("refusals") or []) if isinstance(found, dict) else None
-        if not isinstance(refusals, (list, tuple)) or not all(
-            isinstance(refusal, dict) for refusal in refusals
-        ):
-            raise self._answered(
-                "look", answer, "It must return a dict, and its refusals must be a list of dicts."
-            )
-        for refusal in refusals:
+        found = self._looked(asked, job)
+        for refusal in found["refusals"]:
             code = refusal.get("code")
-            words = [refusal.get("message")] if refusal.get("message") else [
-                refusal[key] for key in ("reason", "fix") if refusal.get(key)
-            ]  # fmt: skip
-            said = " ".join(_shown(each, lines=True) for each in words)
             raise HostError(
-                code if isinstance(code, str) and code in ERROR_CODES else "bad-options",
-                said or f"the engine '{self.name}' does not take this model, and does not say why",
+                code if code in ERROR_CODES else "bad-options",
+                refusal.get("message")
+                or " ".join(refusal[key] for key in ("reason", "fix") if key in refusal),
             )
-        if found.get("why"):
-            raise HostError("not-cached", _shown(found["why"], lines=True))
-        folder = found.get("folder") or asked["folder"]
-        if folder is not None and not isinstance(folder, (str, os.PathLike)):
-            raise self._answered("look", answer, "Its folder must be a path.")
-        asked["folder"] = None if folder is None else os.fspath(folder)
+        if found["why"]:
+            raise HostError("not-cached", found["why"])
+        # A look that could not tell refuses nothing: the load says the rest.
+        asked["folder"] = found["folder"] or asked["folder"]
+
+    def _looked(
+        self, asked: dict[str, Any], job: _EngineJob, what: str = "model"
+    ) -> dict[str, Any]:
+        """Its own look, with no word to its hub, and its answer held to the
+        contract's shape (docs/proposals/engines.md, "`look`"), each key there:
+        ``folder`` or a LoRA's ``file``, and the ``files`` it rests on, where
+        it is here; ``why`` and ``unfinished`` where it is not; ``unknown``
+        where the look cannot tell; ``refusals`` beside any of them."""
+        answer = self._call("look", {**asked, "what": what, "remote": False}, job)
+
+        def must(holds: bool, takes: str) -> None:
+            if not holds:
+                raise self._answered("look", answer, takes)
+
+        given: dict[str, Any] = answer if isinstance(answer, dict) else {}
+        refusals = given.get("refusals") or []
+        must(
+            (answer is None or isinstance(answer, dict))
+            and isinstance(refusals, (list, tuple))
+            and all(isinstance(refusal, dict) for refusal in refusals),
+            "It must return a dict, and its refusals must be a list of dicts.",
+        )
+        found: dict[str, Any] = {}
+        for key in ("folder", "file"):
+            path = given.get(key) or None
+            must(path is None or isinstance(path, (str, os.PathLike)), f"Its {key} must be a path.")
+            found[key] = None if path is None else os.fspath(path)
+        files = given.get("files") or []
+        must(
+            isinstance(files, (list, tuple))
+            and all(isinstance(f, (str, os.PathLike)) and os.path.isabs(f) for f in files),
+            "Its files must be a list of whole paths.",
+        )
+        found["files"] = [os.fspath(file) for file in files]
+        for key in ("why", "unknown"):
+            found[key] = _shown(given[key], lines=True) if given.get(key) else ""
+        unfinished = given.get("unfinished") or None
+        must(
+            unfinished is None
+            or (
+                isinstance(unfinished, dict)
+                and all(type(unfinished.get(key)) is int for key in ("bytes", "of"))
+            ),
+            "Its unfinished must be a dict with bytes and of, two whole numbers.",
+        )
+        found["unfinished"] = unfinished and {key: unfinished[key] for key in ("bytes", "of")}
+        agents = [ask.get("agent") for ask in asked["asks"]]
+        found["refusals"] = []
+        for refusal in refusals:
+            agent = refusal.get("agent")
+            must(
+                agent is None or agent in agents,
+                f"A refusal of it is about the agent {agent!r}, which was not asked.",
+            )
+            facts = refusal.get("facts") or {}
+            must(isinstance(facts, dict), "The facts of a refusal must be a dict.")
+            said: dict[str, Any] = {
+                key: _shown(refusal[key], lines=True) for key in _REFUSAL if refusal.get(key)
+            }
+            if not {"message", "reason", "fix"} & said.keys():
+                said["reason"] = (
+                    f"the engine '{self.name}' does not take this model, and does not say why"
+                )
+            if facts:
+                said["facts"] = job._read({str(name): value for name, value in facts.items()})
+            found["refusals"].append(said)
+        return found
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         self.about = dict(request.get("engine") or self.about)
@@ -4394,8 +4458,37 @@ class FolderEngine(Engine):
         return {"weightsMb": mb}
 
     def pull(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
-        # An engine with nothing to fetch: its model is here.
-        return {"cached": True, "path": None, "files": 0, "bytes": 0, "downloaded": False}
+        """Whether a model, or a LoRA, is here, by its engine's own look; and
+        what a load would refuse of the ``asks``. ``folder`` is where a note of
+        wfpy's says it is: the refusals alone are asked then. An engine with no
+        look has nothing to fetch: its model is here."""
+        self.about = dict(request.get("engine") or self.about)
+        reply: dict[str, Any] = {
+            "cached": True, "path": None, "files": 0, "bytes": 0, "downloaded": False,
+        }  # fmt: skip
+        if "look" not in (self.about.get("answers") or []):
+            return reply
+        what = "lora" if request.get("kind") == "lora" else "model"
+        asked = self._asked({**request, "kind": None} if what == "lora" else request)
+        if what == "lora":
+            asked.update(_lora_asked(request))
+        door = _EngineJob(self, job.host, job.cancel, asked)
+        if request.get("folder"):
+            asked["folder"] = str(request["folder"])
+        elif what == "model":
+            self._find_folder(asked, door)
+        found = self._looked(asked, door, what)
+        if found["refusals"]:
+            reply["refusals"] = found["refusals"]
+        if found["unknown"]:
+            return {**reply, "cached": False, "unknown": found["unknown"]}
+        if found["why"]:
+            more = {"unfinished": found["unfinished"]} if found["unfinished"] else {}
+            return {**reply, "cached": False, "reason": found["why"], **more}
+        return {
+            **reply, "path": found["file"] or found["folder"] or asked["folder"],
+            "files": len(found["files"]), "restsOn": found["files"],
+        }  # fmt: skip
 
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
         return False

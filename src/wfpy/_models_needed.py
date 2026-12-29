@@ -561,6 +561,9 @@ def asked(pull: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         at_load["hubLooked"] = True
     if reply.get("cached"):
         return {**_said("ready", "", True), **at_load}
+    if isinstance(reply.get("unknown"), str):
+        # The look of an engine that could not tell: no refusal on it.
+        return {**_said("unchecked", reply["unknown"]), **at_load}
     if reply.get("fix"):
         at_load["fix"] = reply["fix"]
     checked = {**_said(NOT_HERE, str(reply.get("reason") or ""), False), **at_load}
