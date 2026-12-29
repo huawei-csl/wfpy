@@ -133,6 +133,9 @@ HUB_ANSWER_S = 180.0
 #: not to; with both set it refuses every load.
 WEIGHTS_ONLY_ENV = ("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
 _CHUNK = 65536
+#: The most of a host's log read once the host has ended: a pipe holds 64 KiB,
+#: and 1 MiB at the most a person may give one on Linux.
+_LEFT_IN_THE_PIPE = 1 << 20
 #: What stands for the middle of a line too long to keep.
 _CUT = b" [cut] "
 #: The start of a reply: the host writes the id first.
@@ -1092,7 +1095,7 @@ class ModelHost:
         buffer = bytearray()
         head: bytes | None = None  # the start of a line longer than limit
         try:
-            for chunk in self._chunks(stream):
+            for chunk in self._chunks(stream, to_its_end=not is_stdout):
                 buffer += chunk
                 while True:
                     end = buffer.find(b"\n")
@@ -1124,7 +1127,9 @@ class ModelHost:
             if is_stdout:
                 self._ended()
 
-    def _chunks(self, stream: IO[bytes]) -> Iterator[bytes]:
+    def _chunks(self, stream: IO[bytes], to_its_end: bool) -> Iterator[bytes]:
+        """What comes of ``stream``; ``to_its_end``, what it still holds once
+        wfpy has ended the host too, and no wait for more."""
         if os.name != "posix":  # pragma: no cover - Windows is not tested
             while True:
                 chunk = stream.read1(_CHUNK)  # type: ignore[attr-defined]
@@ -1146,6 +1151,14 @@ class ModelHost:
                 yield chunk
             elif self._exited():
                 return
+        for _ in range(_LEFT_IN_THE_PIPE // _CHUNK if to_its_end else 0):
+            try:
+                chunk = os.read(fd, _CHUNK)
+            except BlockingIOError:
+                return
+            if not chunk:
+                return
+            yield chunk
 
     def _on_stdout(self, raw: bytes, cut: bool) -> None:
         if cut:
@@ -1223,6 +1236,13 @@ class ModelHost:
             self.event_counts[str(message.get("event"))] += 1
         self._event_wakers.wake()
 
+    def log_tail(self) -> list[str]:
+        """The last lines of the host's log (``STDERR_TAIL``): what it and its
+        models' processes printed, which ``wfpy run --verbose`` shows as it
+        comes, and the message of a host that died quotes."""
+        with self._guard:
+            return list(self._stderr_tail)
+
     def _on_stderr(self, raw: bytes, cut: bool) -> None:
         line = raw.decode("utf-8", "replace").rstrip()
         # Under the guard: the tail is read by another thread when the host
@@ -1246,8 +1266,7 @@ class ModelHost:
                 f"was killed by signal {-status}" if status < 0 else f"exited with status {status}"
             )
         )
-        with self._guard:
-            tail = "\n".join(list(self._stderr_tail)).strip()
+        tail = "\n".join(self.log_tail()).strip()
         message = f"model host '{self.spec.name}' (pid {self.pid}) {how}"
         if tail:
             message += f"; the end of its stderr:\n{tail}"

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import py_compile
 import re
 import subprocess
 import sys
@@ -798,6 +799,37 @@ def test_a_file_beside_the_engine_is_imported_with_a_dot(tmp_path: Path, host: M
     assert str(folder) not in path
 
 
+def test_an_edit_of_an_engines_file_is_what_runs_next(tmp_path: Path) -> None:
+    """Python knows its bytecode is old by the time and the size of the file,
+    so an edit made within the same second ran the old code. None is read for
+    an engine's folder, and none is written there, however a file of it is
+    imported."""
+    adds = "    sys.path.insert(0, os.path.dirname(__file__))\n    import plain\n"
+    adds += "    from . import beside\n    from .inner import deep\n"
+    adds += "    log('rates', got=[beside.RATE, deep.RATE, plain.RATE])\n    return {}\n"
+    folder = _engine(tmp_path / "e", CODE.replace("    return {}\n", adds))
+    (folder / "inner").mkdir()
+    helpers = [folder / "beside.py", folder / "inner" / "deep.py", folder / "plain.py"]
+    for helper in helpers:
+        helper.write_text("RATE = 8000\n")
+        py_compile.compile(str(helper))
+    before = sorted(folder.rglob("*.pyc"))
+    assert len(before) == 3
+    for rate in (8000, 9000):
+        for helper in helpers:
+            was = helper.stat()
+            helper.write_text(f"RATE = {rate}\n")
+            os.utime(helper, ns=(was.st_atime_ns, was.st_mtime_ns))
+        started = ModelHost(HostSpec(name="edits", python=sys.executable))
+        started.start()
+        try:
+            started.request(_load(folder), timeout=30)
+        finally:
+            started.close()
+        assert _log(folder, "rates")[-1]["got"] == [rate] * 3
+    assert sorted(folder.rglob("*.pyc")) == before
+
+
 def test_a_release_that_raises_ends_the_models_process(tmp_path: Path, host: ModelHost) -> None:
     """What it still holds is not known, so its process is not used again."""
     folder = _engine(tmp_path / "e", CODE + "\ndef release(model, job):\n    raise OSError('x')\n")
@@ -1148,6 +1180,47 @@ def test_wfpy_run_says_an_engines_fault_without_a_traceback(tones_project: Path)
     assert lines[0] == "Error: the engine 'tones' has no file engine.py.", done.stderr
     assert lines[1] == "  An engine is a folder with two files, engine.toml and engine.py."
     assert sorted((tones_project / "out").iterdir()) == before
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_what_an_engine_prints_is_shown_by_verbose(tones_project: Path, fails: bool) -> None:
+    """From its import to its release, from a thread too, flushed or not and
+    with no line end, in a run that fails as in one that does not. A character
+    that the terminal's encoding does not have fails nothing."""
+    code = CODE.replace(
+        "import json, os, sys\n", "import json, os, sys, threading\nprint('at import')\n"
+    )
+    code = code.replace("    return {}\n", "    print('in load \u266a')\n    return {}\n")
+    code = code.replace(
+        "    tone(job, request)\n",
+        "    print('while it generates')\n"
+        "    thread = threading.Thread(target=print, args=('in a thread',))\n"
+        "    thread.start()\n    thread.join()\n    tone(job, request)\n"
+        "    print('half a line', end='')\n" + "    raise ValueError('no')\n" * fails,
+    )
+    code += "\ndef release(model, job):\n    print('in release', end='')\n"
+    (tones_project / "engines" / "tones" / "engine.py").write_text(code, encoding="utf-8")
+    (tones_project / "flow.py").write_text(_FLOW)
+    argv = [sys.executable, "-c", "from wfpy.cli import main; main()"]
+    argv += ["run", "flow.py", "-i", "Text=x", "--out-dir", "out"]
+    env = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0"}
+    for verbose in (["--verbose"], []):
+        done = subprocess.run([*argv, *verbose], capture_output=True, timeout=120, env=env)
+        assert done.returncode == fails, done.stderr
+        said = done.stderr.decode("utf-8", "replace")
+        shown = [line for line in said.splitlines() if "model host default: " in line]
+        lines = [
+            "at import",
+            "in load ",
+            "while it generates",
+            "in a thread",
+            "half a line",
+            "in release",
+        ]
+        # A model whose generation raised is not called again: its process is
+        # ended, its release not asked.
+        for text in lines[: -1 if fails else None]:
+            assert sum(text in line for line in shown) == bool(verbose), (text, said)
 
 
 def test_models_list_and_pull_say_an_engines_state(

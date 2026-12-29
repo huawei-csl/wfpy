@@ -100,6 +100,7 @@ import collections
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import math
@@ -6606,6 +6607,7 @@ def _download_main(host: int) -> None:
     parent = host
     answer_fd = os.dup(1)
     os.dup2(2, 1)
+    _print_by_lines()
     # The cache the download writes in, once the hub is imported: until
     # then it has opened no partial file.
     caches: list[str] = []
@@ -6686,7 +6688,7 @@ def _download_main(host: int) -> None:
         send(answer)
     except (OSError, ValueError):
         pass  # the host is gone: no one reads the answer
-    sys.stderr.flush()
+    _flush_prints()
     os._exit(0)
 
 
@@ -8780,6 +8782,8 @@ class _WorkerHost:
         self.besides: list[dict[str, Any]] = []
 
     def send(self, message: dict[str, Any]) -> None:
+        if "ok" in message:
+            _flush_prints()
         _write_line(self._out, self._write_lock, message)
 
     def request_id(self) -> Any:
@@ -9264,6 +9268,7 @@ def _worker_main(engine_name: str, host: int) -> None:
     _die_with_the_host()
     protocol_fd = os.dup(1)
     os.dup2(2, 1)
+    _print_by_lines()
     out = os.fdopen(protocol_fd, "w", encoding="utf-8", buffering=1)
     _end_if_gone(host, None, "the model host")
     threading.Thread(
@@ -9325,8 +9330,30 @@ def _worker_main(engine_name: str, host: int) -> None:
             _release_in_the_worker(engine, whost.model)
         except Exception:  # noqa: BLE001 - exiting anyway
             traceback.print_exc()
-    sys.stderr.flush()
+    _flush_prints()
     os._exit(0)
+
+
+def _print_by_lines() -> None:
+    """What this process prints, an engine's ``print`` included, goes to the
+    host's log a line at a time. Python would hold it back, since the log is
+    a pipe, and lose it: a process of the host's ends by ``os._exit``, or is
+    killed. A character that the machine's encoding has not is written all
+    the same, and fails no generation."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
+
+
+def _flush_prints() -> None:
+    """Write out what was printed with no line end: before a reply, and
+    before this process ends."""
+    for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+        try:
+            if stream is not None:
+                stream.flush()
+        except (OSError, ValueError):
+            pass  # no one reads it, or an engine closed it
 
 
 def _own_stdin() -> IO[bytes]:
@@ -10253,13 +10280,15 @@ class FolderEngine(Engine):
     def _load_code(self) -> Any:
         file = os.path.join(self.folder, "engine.py")
         machinery = importlib.import_module("importlib.machinery")
+        loader = _read_from_source(machinery, self.folder)
         package = machinery.ModuleSpec(_ENGINE_PACKAGE, None, is_package=True)
         package.submodule_search_locations = [self.folder]
         sys.modules[_ENGINE_PACKAGE] = importlib.util.module_from_spec(package)
-        spec = importlib.util.spec_from_file_location(f"{_ENGINE_PACKAGE}.engine", file)
+        name = f"{_ENGINE_PACKAGE}.engine"
+        spec = importlib.util.spec_from_file_location(name, file, loader=loader(name, file))
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
-        sys.modules[f"{_ENGINE_PACKAGE}.engine"] = module
+        sys.modules[name] = module
         where, place = "", None
         try:
             spec.loader.exec_module(module)
@@ -10267,9 +10296,9 @@ class FolderEngine(Engine):
             traceback.print_exc()
             where, place = _where_it_failed(exc, self.folder), _place_in(self.folder, exc)
         else:
-            for name in ("load", "generate", *(self.about.get("answers") or [])):
-                if not callable(getattr(module, str(name), None)):
-                    where = f"{file} has no function {name}"
+            for called in ("load", "generate", *(self.about.get("answers") or [])):
+                if not callable(getattr(module, str(called), None)):
+                    where = f"{file} has no function {called}"
                     break
         if where:
             raise HostError(
@@ -10624,6 +10653,40 @@ def _where_it_failed(exc: BaseException, folder: str) -> str:
     return f"{at.filename}, line {at.lineno}: {type(exc).__name__}: {exc}"
 
 
+def _read_from_source(machinery: Any, folder: str) -> Any:
+    """Every import of a file under an engine's ``folder`` read from its
+    source, however it is imported, with no bytecode read or written there:
+    Python knows bytecode is old by the time and the size of the source, and
+    would run the old code after an edit made within the same second. Returns
+    the loader. A library installed in the folder is imported as anywhere."""
+
+    class FromSource(machinery.SourceFileLoader):  # type: ignore[misc]
+        def get_code(self, fullname: str) -> Any:
+            path = self.get_filename(fullname)
+            return self.source_to_code(self.get_data(path), path)
+
+    finder = machinery.FileFinder.path_hook(
+        (machinery.ExtensionFileLoader, machinery.EXTENSION_SUFFIXES),
+        (FromSource, machinery.SOURCE_SUFFIXES),
+    )
+
+    def hook(path: str) -> Any:
+        if not _is_its_code(folder, os.path.realpath(path)):
+            raise ImportError("not the engine's", path=path)
+        return finder(path)
+
+    sys.path_hooks.insert(0, hook)
+    return FromSource
+
+
+def _is_its_code(folder: str, path: str) -> bool:
+    """Whether the real ``path`` is of an engine's own code: in its
+    ``folder``, and not in a library installed there."""
+    inside = path[len(folder) :]
+    under = path.startswith(folder) and inside[:1] in ("", os.sep)
+    return under and "site-packages" not in inside
+
+
 def _place_in(folder: str, exc: BaseException) -> dict[str, Any] | None:
     """The line of an engine's own code where ``exc`` came from, for whoever
     writes the engine (``where`` in a reply's error): ``file``, its path in
@@ -10633,9 +10696,7 @@ def _place_in(folder: str, exc: BaseException) -> dict[str, Any] | None:
 
     def inside(file: Any) -> str:
         path = os.path.realpath(str(file))
-        # A library installed in the engine's folder is not its code.
-        ours = path.startswith(folder + os.sep) and "site-packages" not in path[len(folder) :]
-        return path[len(folder) + 1 :] if ours else ""
+        return path[len(folder) + 1 :] if _is_its_code(folder, path) else ""
 
     if isinstance(exc, SyntaxError) and exc.filename and inside(exc.filename):
         return {"file": inside(exc.filename), "line": exc.lineno}
