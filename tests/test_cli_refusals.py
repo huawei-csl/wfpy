@@ -529,7 +529,9 @@ def flow():
 """
 
 
-def test_a_model_no_table_defines_is_refused_before_anything_is_made(tmp_path: Path) -> None:
+def test_a_model_no_table_defines_is_refused_before_anything_is_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A run whose local agents name a model no table defines is refused by
     `run()` before anything is made: by an agent of a nested workflow and
     by one no token reaches, one line each; no firing (the task before them
@@ -565,7 +567,9 @@ def test_a_model_no_table_defines_is_refused_before_anything_is_made(tmp_path: P
     assert verbose.returncode == 1 and "Traceback" in verbose.stderr, verbose.stderr
     assert not (project / "out").exists() and not (project / "fired").exists()
 
-    # A library caller: the same words, nothing made.
+    # A library caller in the same folder, from which a file is named: the
+    # same words, nothing made.
+    monkeypatch.chdir(project)
     module = _load_module(str(project / "flow.py"))
     os.environ["XDG_CONFIG_HOME"] = env["XDG_CONFIG_HOME"]
     try:
