@@ -592,6 +592,14 @@ Use either `from_expr` / `to_expr` or structured `from_port` / `to_port`:
 { "op": "wfpy.reorderEntityPorts", "args": {"entity": "TaskA", "order": ["Model", "Image", "Program", "Network"]} }
 ```
 
+`renamePort` changes the word of the port in the text of its class's decorator
+too: `{in.In}` and `{out.Out}` in a tool's `cmd` and `args`, as in the templates
+of a generation agent. Where the file computes a part of a tool's command (a
+name, a call, an f-string), its value is followed through the files of the
+project. The rename is refused (`port_used_by_name`, with the `line`, and the
+`file` where it is another) where that part names the port, or where wfpy cannot
+tell.
+
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws
 them: the lines of a class's `class Ports`, each with its comments, or the
 entries of a `@workflow` decorator's `inputs=` / `outputs=` dicts, each dict

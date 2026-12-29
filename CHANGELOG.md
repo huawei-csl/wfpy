@@ -1439,6 +1439,13 @@ and Claude Code a turn as well.
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
   such a connection. A string that names an output of the workflow as the
   source, or an input as the target, is refused too.
+- `renamePort` of a port of a `@tool` renames `{in.<port>}` and `{out.<port>}` in
+  the tool's `cmd` and `args`, those of a subclass of the same file with a
+  `@tool` of its own among them. It answered `ok` and left them, so that the
+  tool was given the text `{in.<old>}` for a path. Where the file computes a part
+  of the command, its value is followed through the project's files, and the
+  rename is refused at the line that names the port, or where wfpy cannot tell
+  whether it does.
 - `{input_<port>}` in the `args` of an agent's `output_validators` may be the
   attribute of an input with a name of its own, as well as the name. The
   attribute stayed in the command as text.

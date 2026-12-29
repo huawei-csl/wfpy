@@ -65,6 +65,7 @@ from wfpy.workflow_identity import (
 )
 
 if TYPE_CHECKING:
+    from wfpy._port_words import Place, PortWords
     from wfpy._project_index import ProjectIndex
 
 __all__ = [
@@ -1497,6 +1498,17 @@ def _placeholders_renamed(
         raw = raw.replace(f"{{{kind}.{old}}}", f"{{{kind}.{new}}}")
     renamed = string.with_changes(value=raw)
     return renamed if _string_value(renamed) == wanted else None
+
+
+@dataclasses.dataclass
+class _PortTexts:
+    """What the decorator of a class says of a port (`_texts_naming`), each
+    with the part of the decorator it is in, as a person is told it."""
+
+    #: The strings of a tool's command that name the port.
+    written: list[tuple[str, cst.BaseExpression]] = dataclasses.field(default_factory=list)
+    #: Where a part the file computes names it, or may.
+    places: list[tuple[str, Place]] = dataclasses.field(default_factory=list)
 
 
 class _WorkflowBodyTransformer(cst.CSTTransformer):
@@ -9179,21 +9191,34 @@ class RewriteEngine:
                 )
 
     def _refuse_subclasses_elsewhere(
-        self, uses: list[_Use], entity: str, port: str, doing: str, fix: str
+        self,
+        uses: list[_Use],
+        entity: str,
+        port: str,
+        doing: str,
+        fix: str,
+        command: PortWords | None = None,
+        said: PortWords | None = None,
     ) -> None:
         """Refuse while a file the IDE names (one of `uses`' engines) has a
         subclass of `entity` by the name it imports it as, whose strings
-        name the port: an edit does not follow a subclass in another file."""
+        name the port, or whose decorator does (`_texts_naming`, of the
+        words `command` and `said`): an edit does not follow a subclass in
+        another file."""
         seen: set[int] = set()
         for use in uses:
             engine = use.engine
             if engine is self or id(engine) in seen:
                 continue
             seen.add(id(engine))
-            found = engine._subclass_string_of_import(entity, port)
-            if found is None:
+            derived = engine._subclasses_of_import(entity)
+            strings = [(other, s) for other in derived for s in _named_strings(other, port)]
+            for other in derived if not strings else ():
+                texts = engine._texts_naming(other, command, said)
+                engine._refuse_named(self._require_class(entity), other, port, doing, texts)
+            if not strings:
                 continue
-            sub, string = found
+            sub, string = strings[0][0].name.value, strings[0][1]
             line = engine._line_of(string)
             file = Path(engine.file_path).name
             raise RewriteError(
@@ -9212,13 +9237,12 @@ class RewriteEngine:
                 },
             )
 
-    def _subclass_string_of_import(
-        self, entity: str, port: str
-    ) -> tuple[str, cst.SimpleString] | None:
-        """In this file, which imports class `entity` from another: the first
-        string `"port"` of a class derived from it by the name it imports it
-        as (``from gen import Gen``: ``class Gen3(Gen)``; ``import gen``:
-        ``class Gen3(gen.Gen)``), at any depth of derivation in this file."""
+    def _subclasses_of_import(self, entity: str) -> list[cst.ClassDef]:
+        """In this file, which imports class `entity` from another: the
+        classes derived from it by the name it imports it as (``from gen
+        import Gen``: ``class Gen3(Gen)``; ``import gen``: ``class
+        Gen3(gen.Gen)``), at any depth of derivation in this file, in the
+        order they are written."""
         names: set[str] = set()
         for stmt in _block_statements(self.module.body):
             if not isinstance(stmt, cst.SimpleStatementLine):
@@ -9250,11 +9274,7 @@ class RewriteEngine:
                     derived.append(other)
                     names.add(other.name.value)
                     grew = True
-        for other in classes:
-            if other in derived:
-                for found in _named_strings(other, port):
-                    return other.name.value, found
-        return None
+        return [other for other in classes if other in derived]
 
     def _port_uses_with_heirs(
         self, entity: str, heirs: list[cst.ClassDef], usedIn: Any
@@ -9876,8 +9896,9 @@ class RewriteEngine:
         the keys of the dicts they return, what the class's own ``@agent``
         says of it where the rewrite reads it (`_generation_strings`: its
         key in ``options["roles"]``, its placeholders ``{in.<port>}`` or
-        ``{out.<port>}`` in the templates), the same in the ``@agent`` of
-        each class of this file that has the port as its own
+        ``{out.<port>}`` in the templates), the same placeholders in the
+        command of its own ``@tool`` (`_command_renamed`), the same in the
+        decorator of each class of this file that has the port as its own
         (`_port_holders`), and every mention of it on an instance of the
         class or of such a subclass in this file's workflows, and on an
         instance of the class in those the IDE names (`usedIn`, in other
@@ -9885,7 +9906,8 @@ class RewriteEngine:
         cannot be followed: a string of the class or of such a subclass that
         is the port's name anywhere else, a string or an instance of a class
         that may have the port, a string of a subclass of the class in a
-        file the IDE names; for a name such a subclass has as a port or as a
+        file the IDE names, a part of a tool's command the file computes and
+        that may name the port; for a name such a subclass has as a port or as a
         role (`port_exists`); and for a name the class's `Ports` reads below
         the port (`name_shadows`)."""
         old = str(portName if portName is not None else port_name or "")
@@ -9914,7 +9936,14 @@ class RewriteEngine:
         uses = self._port_uses_with_heirs(entity, heirs, usedIn)
         self._refuse_unfollowed_uses(uses, old, "rename", "rename it there", entityType=entity)
         self._refuse_unsure_instances(entity, unsure, old, "rename", "rename it there")
-        self._refuse_subclasses_elsewhere(uses, entity, old, "rename", "rename it there")
+        # A tool's command says the attribute the rename changes, or the
+        # port's name, which stays.
+        command = self._command_words(cls, old, attribute_only=True)
+        self._refuse_subclasses_elsewhere(
+            uses, entity, old, "rename", "rename it there", command
+        )
+        for other in unsure:
+            self._refuse_named(cls, other, old, "rename", self._texts_naming(other, command, None))
         # What the class's @agent says of the port, and the @agent of each
         # class of this file that has the port as its own (`_port_holders`),
         # renamed with it: a role names an input; a placeholder names a port
@@ -9946,6 +9975,7 @@ class RewriteEngine:
                 renamed_string = _placeholders_renamed(string, kinds, old, new)
                 if renamed_string is not None:
                     followed[id(string)] = renamed_string
+            followed.update(self._command_renamed(cls, owner, old, new))
         # Any other string of the class, of a class that has the port as its
         # own (an action's key there is not renamed), or of one that may
         # have it, may name it.
@@ -9980,6 +10010,164 @@ class RewriteEngine:
         self._set_module(renamed)
         for use in uses:
             use.engine.instance_port_mentions(use.workflow, use.instances, old, new, ordinal=use.ordinal)
+
+    def _decorated_by(self, cls: cst.ClassDef, name: str) -> list[cst.Call]:
+        """The calls of wfpy's decorator `name` on class `cls`, whatever the
+        file, or a module of the project it takes it from, calls it."""
+        from wfpy._project_index import External
+
+        index, file = self._project(), Path(self.file_path).resolve()
+        found: list[cst.Call] = []
+        for dec in cls.decorators:
+            call = dec.decorator
+            target = call.func if isinstance(call, cst.Call) else None
+            given: str | None = None
+            if isinstance(target, cst.Name):
+                bound = index.binding(file, target.value)
+                if bound is None:  # a star import, or none yet
+                    given = target.value
+                elif isinstance(bound, External) and bound.module.split(".")[0] == "wfpy":
+                    given = bound.name
+            elif isinstance(target, cst.Attribute) and isinstance(target.value, cst.Name):
+                if index.binding(file, target.value.value) == External("wfpy", ""):
+                    given = target.attr.value
+            if given == name and isinstance(call, cst.Call):
+                found.append(call)
+        return found
+
+    def _command_words(
+        self, cls: cst.ClassDef, port: str, attribute_only: bool = False
+    ) -> PortWords:
+        """The placeholders that are port `port` (an attribute) of `cls` in a
+        tool's command; with `attribute_only`, those that say `port` itself."""
+        from wfpy._port_words import PortWords, words_of
+
+        words = words_of(self._project(), self.file_path, cls.name.value, port)
+        if attribute_only:
+            words = frozenset(word for word in words if word[1] == port)
+        return PortWords(words, placeholders=True)
+
+    def _texts_naming(
+        self, cls: cst.ClassDef, command: PortWords | None, said: PortWords | None
+    ) -> _PortTexts:
+        """What the ``@tool`` and the ``@agent`` of class `cls` itself say of
+        a port, read where the decorator writes it, and followed where the
+        file computes it (`_port_words.may_name`): `command` is the port in
+        a tool's ``cmd`` and ``args``, `said` in an agent's ``mock_outputs``
+        and in the ``ports`` of what checks its outputs."""
+        from wfpy._port_words import Place, may_name
+
+        found = _PortTexts()
+        file = Path(self.file_path).resolve()
+
+        def computed(what: str, part: cst.BaseExpression, words: PortWords) -> None:
+            try:
+                place = may_name(self._project(), file, self._as_ast(part), words)
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                place = Place(file, self._line_of(part) or 0, None)
+            if place is not None:
+                found.places.append((what, place))
+
+        if command is not None and command.words:
+            for part in self._command_parts(cls):
+                text = _string_constant(part)
+                if text is None:
+                    computed("the command", part, command)
+                elif command.named_in(text) is not None:
+                    found.written.append(("the command", part))
+        return found
+
+    def _command_parts(self, cls: cst.ClassDef) -> list[cst.BaseExpression]:
+        """The expressions the command of `cls`'s own ``@tool`` is written
+        as: its ``cmd``, each item of its ``args``, and any ``**`` that may
+        give either."""
+        parts: list[cst.BaseExpression] = []
+        for call in self._decorated_by(cls, "tool"):
+            for arg in call.args:
+                keyword_name = arg.keyword.value if arg.keyword is not None else None
+                if keyword_name == "args" and isinstance(arg.value, (cst.List, cst.Tuple)):
+                    parts.extend(element.value for element in arg.value.elements)
+                elif arg.star == "**" or keyword_name in ("cmd", "args"):
+                    parts.append(arg.value)
+        return parts
+
+    def _as_ast(self, node: cst.BaseExpression) -> ast.expr:
+        """`node`, an expression of this module, as Python's own tree, on the
+        lines it is written on."""
+        tree = _ast_parse(f"(\n{self.module.code_for_node(node)}\n)")
+        ast.increment_lineno(tree, (self._line_of(node) or 1) - 2)
+        statement = tree.body[0]
+        assert isinstance(statement, ast.Expr)
+        return statement.value
+
+    def _refuse_named(
+        self, cls: cst.ClassDef, owner: cst.ClassDef, port: str, doing: str, texts: _PortTexts
+    ) -> None:
+        """Refuse a rename or a deletion of port `port` of `cls` while a text
+        of `texts`, of the decorator of class `owner` of this file, names it
+        where this edit does not change it, or may name it."""
+        from wfpy._port_words import Place
+
+        here = Path(self.file_path).resolve()
+        elsewhere = cls not in _class_statements(self.module)
+        written = [
+            (what, Place(here, self._line_of(node) or 0, _string_constant(node)))
+            for what, node in texts.written
+        ]
+        first = next(iter([*written, *texts.places]), None)
+        if first is None:
+            return
+        what, place = first
+        entity, tool = cls.name.value, owner.name.value
+        where = f"line {place.line}"
+        if elsewhere or place.file != here:
+            where += f" of {place.file.name}"
+        done = "renamed" if doing == "rename" else "deleted"
+        if place.text is None:
+            message = (
+                f"port '{port}' of '{entity}' cannot be {done} here: {where} computes a part of "
+                f"{what} of '{tool}', and wfpy cannot tell whether it names the port. "
+                "Write that part out first"
+            )
+        else:
+            fix = "change it there first" if doing == "rename" else "take it out there first"
+            message = (
+                f"port '{port}' of '{entity}' is named in {what} of '{tool}' at {where}: {fix}"
+            )
+        raise RewriteError(
+            message=message,
+            diagnostic={
+                "code": "port_used_by_name",
+                "entityType": entity,
+                "port": port,
+                "line": place.line,
+                **({"class": tool} if owner is not cls else {}),
+                **({"file": str(place.file)} if elsewhere or place.file != here else {}),
+            },
+        )
+
+    def _command_renamed(
+        self, cls: cst.ClassDef, owner: cst.ClassDef, old: str, new: str
+    ) -> dict[int, cst.CSTNode]:
+        """The strings of the command of `owner`'s own ``@tool`` that name
+        port `old`, which `owner` has as `cls` has it, naming `new`: by the
+        `id` of the string each replaces. Refused where the command names it,
+        or may, in a way this does not rename."""
+        command = self._command_words(owner, old, attribute_only=True)
+        texts = self._texts_naming(owner, command, None)
+        kinds = tuple(side for side, _word in command.words)
+        renamed: dict[int, cst.CSTNode] = {}
+        for what, part in list(texts.written):
+            leaves = _string_leaves(part)
+            for leaf in leaves:
+                string = _placeholders_renamed(leaf, kinds, old, new)
+                if string is not None:
+                    renamed[id(leaf)] = string
+            text = "".join(_string_value(renamed.get(id(leaf), leaf)) or "" for leaf in leaves)
+            if leaves and command.named_in(text) is None:
+                texts.written.remove((what, part))
+        self._refuse_named(cls, owner, old, "rename", texts)
+        return renamed
 
     def _generation_strings(
         self, cls: cst.ClassDef, port: str
