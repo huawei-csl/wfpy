@@ -43,7 +43,7 @@ import functools
 import os
 import shutil
 import sys
-import threading
+import time
 from typing import Any, Callable
 
 #: The errors of a write that say its reader is gone: a pipe or a socket
@@ -96,29 +96,86 @@ def flush_stdout() -> None:
         pass
 
 
-def within(seconds: float, write: Callable[[], object]) -> None:
-    """Make a stop's write to a stream on a thread of its own, waited for
-    *seconds* at most.
+#: How long a line of a stop is waited for, and what stdout holds before it:
+#: a reader that has stopped reading holds back the line, never the stop.
+LINE_WAIT_S = 0.2
+#: The longest one sleep of a wait for a write: on a free-threaded Python a
+#: SIGINT that comes just before a sleep does not wake it.
+_POLL_S = 0.05
 
-    A reader that has stopped reading (a pager on its first page) is not one
-    that is gone: its pipe fills, a write to it blocks for as long as it
-    likes, and so does every other write and flush of that stream, which
-    wait for the first. A stop never waits so; past the bound the write is
-    left to its thread, and is made if the reader reads again."""
+
+def _begun(write: Callable[[], object]) -> Callable[[float], bool]:
+    """*write* begun on a thread of its own, and the wait for it: called with
+    a number of seconds, whether it was made within them. Where no thread can
+    be started the write is dropped, since made here it would have no bound.
+
+    The wait can be the main thread's, which a Ctrl-C interrupts between any
+    two instructions: it sleeps on a lock that is its own, as
+    `_model_host_client._Wakers.wait_for`, never in a `threading.Thread`'s
+    start or join."""
+    made = _thread.allocate_lock()
+    made.acquire()
 
     def _write() -> None:
         try:
             write()
         except (OSError, ValueError):
             pass
+        finally:
+            made.release()
 
-    writer = threading.Thread(target=_write, name="wfpy-stop-line", daemon=True)
     try:
-        writer.start()
+        _thread.start_new_thread(_write, ())
     except RuntimeError:  # "can't start new thread"
-        _write()
-        return
-    writer.join(seconds)
+        return lambda seconds: False
+
+    def _wait(seconds: float) -> bool:
+        until = time.monotonic() + seconds
+        while not made.acquire(True, min(_POLL_S, max(0.0, until - time.monotonic()))):
+            if time.monotonic() >= until:
+                return False
+        made.release()
+        return True
+
+    return _wait
+
+
+def within(seconds: float, write: Callable[[], object]) -> bool:
+    """Make a stop's write to a stream on a thread of its own, waited for
+    *seconds* at most; whether it was made by then.
+
+    A reader that has stopped reading (a pager on its first page) is not one
+    that is gone: its pipe fills, a write to it blocks for as long as it
+    likes, and so does every other write and flush of that stream, which
+    wait for the first, a wait in which Python handles no signal. A stop
+    never waits so; past the bound the write is left to its thread, and is
+    made if the reader reads again."""
+    return _begun(write)(seconds)
+
+
+def say_at_a_stop(text: str, end: str = "\n") -> None:
+    """A line of a stop, on stderr, after what stdout holds (a line not ended
+    yet, or a library caller's block), so that in a log of both streams it
+    comes after what the run printed before it. Each of the two is waited
+    for `LINE_WAIT_S` at most: every write of the stop's watcher, and of a
+    cancel it calls, is made by this."""
+    within(LINE_WAIT_S, flush_stdout)
+    within(LINE_WAIT_S, lambda: say(text, end=end, file=sys.stderr))
+
+
+def last_writes(*writes: Callable[[], object], each_s: float, by: float) -> bool:
+    """Make a command's last writes after a stop, in their order, each as
+    `within` makes one: the next begins once it is made, or *each_s* after
+    it began, or at half of the time left (a stream that is not read holds
+    back its own writes, not the other stream's), and all are waited for
+    until *by* (``time.monotonic``) at most. Whether all were made: where one was not, its thread may hold
+    the stream's lock for good, and the interpreter's own end, which flushes
+    the streams, is not to be waited for."""
+    waits = []
+    for write in writes:
+        waits.append(_begun(write))
+        waits[-1](min(each_s, (by - time.monotonic()) / 2))
+    return all([wait(by - time.monotonic()) for wait in waits])
 
 
 class _StatusGuard(_thread.RLock):  # type: ignore[misc]  # final in typeshed alone
@@ -313,7 +370,15 @@ class _KeptBuffer:
             written = self._text._beside_the_status(self._buffer.write, data, ends)
         else:
             written = self._text._kept(self._buffer.write, data)
+        # A line of bytes is delivered as a line of text is: Python's
+        # ``line_buffering`` is the text stream's alone.
+        if b"\n" in (data if isinstance(data, (bytes, bytearray)) else bytes(memoryview(data))):
+            self.flush()
         return size if written is None else int(written)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
 
     def flush(self) -> None:
         self._text._kept(self._buffer.flush)
@@ -345,6 +410,6 @@ def keep_the_streams() -> None:
             # It writes out what the stream holds first: through the kept
             # stream, for a reader gone already.
             kept._kept(functools.partial(stream.reconfigure, line_buffering=True))
-        except (AttributeError, OSError, ValueError):
+        except Exception:  # noqa: BLE001 - the call is the program's stream's
             pass  # not a text stream of Python's own: written as it is
         setattr(sys, name, kept)

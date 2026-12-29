@@ -2751,7 +2751,11 @@ def test_a_stop_at_once_ends_its_waits_by_one_deadline(
     started = time.monotonic()
     assert stop_runtime.waited(control)
     took_main = time.monotonic() - started
-    late = stop_runtime.STOP_WAITS_S + stop_runtime.END_S + stop_runtime.LATE_S - took
+    # Under `wfpy run` the command's own last writes end by the same time.
+    late = control.ends_by() - control.hard_since - stop_runtime.LAST_WRITES_S - took
+    assert control.ends_by() - control.hard_since == pytest.approx(
+        stop_runtime.STOP_WAITS_S + stop_runtime.END_S + stop_runtime.LATE_S
+    )
     assert late - 0.05 < took_main < late + 0.2, (took_main, late)
     control.ending = False  # its waits not yet past: END_S alone
     started = time.monotonic()
@@ -4494,11 +4498,13 @@ class Holds:
         self._done = True
         # Printed once the early firing's end has flushed stdout (its
         # `finished` line): nothing flushes it again before the stop's line.
+        # Neither print ends its line: under `wfpy run` a line that is ended
+        # is written as it is printed.
         wait_for("may-print")
-        print("the held firing began")
+        print("the held firing began", end=" ")
         (MARKS / "began").touch()
         wait_for("said")
-        print("the held firing goes on")
+        print("the held firing goes on", end=" ")
         (MARKS / "printed").touch()
         wait_for("go")
         if (MARKS / "fail").exists():

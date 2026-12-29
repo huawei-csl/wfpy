@@ -28,7 +28,13 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from wfpy._source_bytes import lenient_text
-from wfpy._stdio_runtime import flush_stdout, keep_the_streams, within
+from wfpy._stdio_runtime import (
+    LINE_WAIT_S,
+    flush_stdout,
+    keep_the_streams,
+    last_writes,
+    within,
+)
 from wfpy._stop_runtime import RunStopped, the_process_is_the_run
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
@@ -486,8 +492,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         with the_process_is_the_run():
             outputs = _run_from_cli(run, target, inputs, agent_tool_registry, args)
     except RunStopped as exc:
-        if exc.finished and exc.outputs is not None:
-            _print_outputs(exc.outputs)
+        _a_further_ctrl_c_ends_the_process()
         _interrupted(args, exc, _stopped_line(exc, args))
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
@@ -522,41 +527,70 @@ def _print_outputs(outputs: dict[str, Any]) -> None:
             print(f"  {port_name}: {values}")
 
 
+#: How long the last writes of a command have after a first stop, all
+#: together, and how long each holds back the next.
+_LAST_WRITES_S = 5.0
+_LAST_WRITE_S = 1.0
+#: The same after a stop at once, cut at the stop's end (`RunStopped.ends_by`).
+_LAST_WRITES_AT_ONCE_S = 1.0
+_LAST_WRITE_AT_ONCE_S = 0.4
+
+
 def _interrupted(args: argparse.Namespace, exc: BaseException, line: str) -> NoReturn:
     """End `wfpy run` after a Ctrl-C as Python ends after an interrupt: by
     SIGINT, so that a shell or a `make` that runs it stops too (a shell
-    goes on after a child that exited by itself, 130 or not). Its traceback
-    with --verbose, then one line.
+    goes on after a child that exited by itself, 130 or not). The outputs of
+    a run that had finished, its traceback with --verbose, then one line.
 
-    After a first stop, through Python's own ending (the outputs flushed,
-    `atexit` run): the interrupt is raised again, out of `main()`, with no
-    traceback, and the interpreter ends by SIGINT once it has finalized.
-    A run stopped at once does not wait for its firings' threads: the
-    streams are flushed here and the signal sent at once. Nor does it wait
-    for a reader that has stopped reading, on which such a thread may be
-    blocked with the stream's lock (`within`). Where there is no such ending
-    (Windows), the exit status is 130."""
+    After a first stop, through Python's own ending (`atexit` run): the
+    interrupt is raised again, out of `main()`, with no traceback, and the
+    interpreter ends by SIGINT once it has finalized. A run stopped at once
+    does not wait for its firings' threads: the signal is sent at once.
+
+    Neither waits for good for a reader that has stopped reading, on which
+    another thread may be blocked with the stream's lock, a wait in which
+    Python handles no signal: this thread makes no write of its own
+    (`last_writes`), they are waited for `_LAST_WRITES_S` at most after a
+    first stop, and until the stop's end after a stop at once, and another
+    Ctrl-C ends the process meanwhile. Python's own ending flushes the
+    streams, so it is left out where a write was not made: the signal is
+    sent then. Where there is no such ending (Windows), the exit status is
+    130."""
+    _a_further_ctrl_c_ends_the_process()
+    at_once = isinstance(exc, RunStopped) and exc.at_once
+    outputs = exc.outputs if isinstance(exc, RunStopped) and exc.finished else None
+
+    def _print_them() -> None:
+        if outputs is not None:
+            _print_outputs(outputs)
+        # What stdout holds comes before the stop's line, in a log of both.
+        flush_stdout()
 
     def _say_it() -> None:
         if getattr(args, "verbose", False):
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
         print(line, file=sys.stderr, flush=True)
 
-    if os.name == "posix" and isinstance(exc, RunStopped) and exc.at_once:
-        # Another Ctrl-C ends the process now, its line said or not.
-        signal.signal(signal.SIGINT, _end_at_once)
-        # What stdout holds before the stop's line, in a log of both.
-        within(_LAST_WRITES_S, flush_stdout)
-        within(_LAST_WRITES_S, _say_it)
-        within(_LAST_WRITES_S, logging.shutdown)
+    now = time.monotonic()
+    if at_once and os.name == "posix":
+        by = now + _LAST_WRITES_AT_ONCE_S
+        if isinstance(exc, RunStopped) and exc.ends_by is not None:
+            by = min(by, exc.ends_by)
+        last_writes(
+            _print_them, _say_it, logging.shutdown, each_s=_LAST_WRITE_AT_ONCE_S, by=by
+        )
         _end_by_sigint()
-    flush_stdout()
-    _say_it()
-    _end_as_python_does(again_at_once=True)
+    if last_writes(_print_them, _say_it, each_s=_LAST_WRITE_S, by=now + _LAST_WRITES_S):
+        _end_as_python_does(again_at_once=True)
+    within(LINE_WAIT_S, logging.shutdown)
+    _end_by_sigint()
 
 
-#: How long each of the last writes of a run stopped at once is waited for.
-_LAST_WRITES_S = 0.5
+def _a_further_ctrl_c_ends_the_process() -> None:
+    """From a run's stop on: at once, by the same signal, with no traceback
+    of the command's own end."""
+    if os.name == "posix":
+        signal.signal(signal.SIGINT, _end_at_once)
 
 
 def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
@@ -572,9 +606,7 @@ def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
     if os.name != "posix":  # pragma: no cover - Windows is not tested
         sys.exit(130)
     if again_at_once:
-        # Another Ctrl-C while the interpreter ends ends it at once, by the
-        # same signal, with no traceback of the exit's own code.
-        signal.signal(signal.SIGINT, _end_at_once)
+        _a_further_ctrl_c_ends_the_process()
     hook = sys.excepthook
 
     def _quiet(kind: type[BaseException], value: BaseException, tb: Any) -> None:
@@ -588,6 +620,8 @@ def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
 def _end_by_sigint() -> NoReturn:
     """End the process by SIGINT now, its streams flushed by the caller: the
     default action of the signal put back."""
+    if os.name != "posix":  # pragma: no cover - Windows is not tested
+        os._exit(130)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGINT)
     # The signal ends the process as it arrives; should it not (blocked by
