@@ -1306,6 +1306,27 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- What wfpy does around a model's load and generation is now one code for
+  every engine, and six things differ from before:
+  - After a picture, the free memory held to `headroom_mb` is read once its
+    file is written, as after a video or a sound, not before. The figure in
+    the warning can differ by what other programs took or gave back meanwhile.
+  - A picture refused as `blank-output` no longer counts as the model's
+    largest generation, as a refused video already did not.
+  - A generation that made nothing (refused, cancelled or failed) and leaves
+    the model loaded gives PyTorch's cache back where one that ended well
+    does: on a Mac, under `memory_mb`, and past the budget. On a Mac the next
+    generation was measured from the memory the refused one had left, so its
+    `peakMb` was too low, and the check that two models fit could rest on it.
+  - Out of memory raised outside the pipeline's own call (while an output is
+    written, say) is said as `out-of-memory`, with what to do about it. It
+    was `failed`. The model stays loaded, as before.
+  - A load that fails gives its memory back whatever the reason. It did so
+    only where the device was out of memory or the library raised.
+  - An engine that names its unfinished downloads by a pattern wfpy does not
+    take (anything but `*.` and an ending, or the ending of a model's own
+    files, as `*.safetensors`) is told so once in the host's log: a stopped
+    download then leaves its unfinished files. No engine of wfpy's does.
 - Wan 2.2 TI2V-5B's sides are multiples of 32, not 16: its VAE's
   `scale_factor_spatial` is 16, and the pipeline would make 1280x704 of
   1280x720 with a warning only. The engine refused it already; `inspect`

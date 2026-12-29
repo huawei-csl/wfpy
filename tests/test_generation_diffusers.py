@@ -6395,6 +6395,21 @@ def test_a_loras_adapter_counts_in_its_models_weights(tmp_path: Path, stub_pytho
     assert after - before == LORA_MB
 
 
+def test_a_loras_first_load_is_not_in_its_generations_figure(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The generation that loads a LoRA adds what the next one adds: the
+    LoRA's weights are the model's."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        first = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        second = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+    assert first["adaptersLoaded"] and "adaptersLoaded" not in second
+    assert first["peakMb"] == second["peakMb"]
+
+
 def test_release_forgets_the_models_adapters() -> None:
     """A released model's pipelines and adapters go together: an adapter
     left recorded would be taken as loaded into the pipeline made again."""
@@ -6908,6 +6923,8 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
     assert err.value.code == "out-of-memory"
     assert "options['vae_tiling'], on unless the agent turns it off" in str(err.value)
     assert 'an offload in [models.m] (offload = "model", then "sequential")' in str(err.value)
+    # Raised by the pipeline's own call: it is not called again.
+    assert "'m' was released, and its next firing loads it again" in str(err.value)
 
 
 def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) -> None:
@@ -8871,6 +8888,35 @@ def test_a_video_on_mps_gives_its_cache_back(tmp_path: Path, stub_python: str) -
     assert (emptied["allocated_mb"], emptied["driver_mb"]) == (502, 502)
     # 130 for the call of 49 frames (13 latent frames) and 200 for its decode.
     assert reply["peakMb"] - loaded["weightsMb"] == 330
+
+
+def test_a_refused_picture_on_mps_leaves_the_next_ones_figure_its_own(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A black picture, from numbers that are not finite at float16, is made
+    whole before it is refused: its cache goes back to the Mac as another's
+    does. Kept, it was the next picture's ground, which then measured
+    nothing, and an estimate under memory_mb = 900 said that this model of
+    1,002 MB fits."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 900},
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_DECODE_MB=200,
+        WFPY_STUB_NONFINITE="overflows",
+    ) as host:
+        host.request(_load(folder), timeout=60)
+        black = {**_generate(tmp_path, folder, 2), "prompt": "a lighthouse that overflows"}
+        with pytest.raises(ModelHostError) as err:
+            host.request(black, timeout=60)
+        reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+        estimate = host.request({"op": "estimate", "models": [_load(folder)]}, timeout=60)
+    assert err.value.code == "blank-output"
+    assert reply["peakMb"] == 1002
+    assert estimate["models"][0]["callMb"] == 500
 
 
 def test_an_offload_on_mps_is_refused_before_anything_is_loaded(

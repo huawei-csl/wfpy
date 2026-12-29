@@ -1241,7 +1241,7 @@ Each code comes with a message written for the person who reads the run's log:
 | `download-failed` | the download was allowed and failed (the network error is quoted) |
 | `unsafe-model` | the model has no safetensors weights for each of its parts, asks for code of its own, or names a pipeline or a component class that diffusers and transformers do not define (see Safety) |
 | `no-memory` | a load that does not fit, with every model its residency allows released (see The pool in the host and Residency) |
-| `out-of-memory` | the device ran out of memory during a load or a generation; after a generation's, the model is released (see Engines) |
+| `out-of-memory` | the device ran out of memory during a load or a generation; where the pipeline's own call raised it the model is released (see Engines), and where another step of the generation did (an output's writing) it is kept |
 | `bad-input` | a reference or a mask that cannot be read as an image, or whose white wfpy cannot know (32-bit integers beyond 0..65,535, floating point) |
 | `cancelled` | the request was cancelled |
 | `lora-mismatch` | a LoRA does not fit the model whole: diffusers refused its file while loading it (matrices of other sides, or none of its layers in the model), loaded it into no part of the model (no key of the model's parts), or loaded it in part (some of its layers in the model, the message gives the counts). What was put in is taken out; the model is kept, without the LoRA (see LoRAs) |
@@ -1677,7 +1677,9 @@ peak would start from it: once the files of a generation past the budget
 are written, or of any generation under `memory_mb` (above), the model's
 process gives the cache back (a collection, then `torch.cuda.empty_cache`),
 so that a later generation is said only if its own peak goes past the
-budget. A generation past it still gives its files,
+budget. A generation that was refused, cancelled or failed, and leaves the
+model loaded, gives it back at the same places: on a Mac the next one would
+be measured from what it left. A generation past the budget still gives its files,
 and its reply carries `overBudget`: the setting, the limit, the peak held
 and allocated, by how much, what the host holds once the cache is given
 back, and a message with those figures. The run says it in one line, with the host, the setting
@@ -2454,8 +2456,10 @@ files, and waits for the killed processes to be gone (`GROUP_GONE_WAIT_S`,
 2 s, after which it logs a warning naming them). It removes a file only in
 a cache the host named for a download, and named as the host said (the
 `cache` and the `partials` of its `downloading` event, kept for each host; a
-pattern that is not `*.` and a suffix removes nothing, since one that matched
-more could name weights a model's process has open), and only while its path names the file the
+pattern that is not `*.` and a suffix, or whose suffix is a model file's, as
+`.safetensors` or `.json` (`MODEL_FILE_ENDS`), removes nothing, since it could
+name weights a model's process has open, and the host says so once in its
+log), and only while its path names the file the
 process held when it was stopped (the same device and inode): a process of
 the group can hold open a link to a user's file whose name ends in
 `.incomplete`, which the first version removed. `WFPY_GROUP_END_TRACE`

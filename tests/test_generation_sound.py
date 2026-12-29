@@ -287,6 +287,18 @@ def test_a_sound_of_numbers_not_finite_or_of_silence_is_not_delivered(
     assert not list(tmp_path.glob("s*.wav")) and not list(tmp_path.glob(".s*"))
 
 
+def test_a_sound_that_runs_out_of_memory_releases_its_model(
+    tmp_path: Path, stub_python: str
+) -> None:
+    folder = _audio_pipeline(tmp_path / "models" / "sao")
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_OOM="generate") as host:
+        host.request(_audio_load(folder), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(_sound_request(tmp_path, folder, {"steps": 2}), timeout=60)
+    assert err.value.code == "out-of-memory"
+    assert "was released, and its next firing loads it again" in str(err.value)
+
+
 def test_a_compressed_sound_needs_the_hosts_ffmpeg_and_a_wav_does_not(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1860,8 +1860,7 @@ class DiffusersEngine(Engine):
             return tensors
 
         call["callback_on_step_end"] = step_end
-        # Out of memory is said by the worker (``_generate_in_the_worker``).
-        passed: tuple[type[BaseException], ...] = (Cancelled, HostError, *_oom_types(torch))
+        oom = _oom_types(torch)
         name = type(pipe).__name__
         failed: HostError | None = None
         # The sampler is this call's: the model's own scheduler is back after
@@ -1875,10 +1874,14 @@ class DiffusersEngine(Engine):
             if sampler is not None:
                 pipe.scheduler = sampler
             result = pipe(**call)
-        except passed:
+        except (Cancelled, HostError):
             # The engine's own cancel, at the end of a step, before the
             # decode: the pipeline is called again as it is (a cancel and
             # then a generation, on a real model: tests/manual).
+            raise
+        except oom as exc:
+            # Said by the worker (``_generate_in_the_worker``).
+            _not_called_again(exc)
             raise
         except ValueError as exc:
             if stepped[0]:
@@ -2008,8 +2011,7 @@ class DiffusersEngine(Engine):
                 f"{name} has no VAE that tiles: remove options['vae_tiling']",
             )
         tiled = wanted and tiles
-        # Out of memory is said by the worker (``_generate_in_the_worker``).
-        passed: tuple[type[BaseException], ...] = (Cancelled, HostError, *_oom_types(torch))
+        oom = _oom_types(torch)
         count = len(outputs)
         written: list[dict[str, Any]] = []
         sound_dropped = False
@@ -2052,7 +2054,10 @@ class DiffusersEngine(Engine):
                 failed: HostError | None = None
                 try:
                     result = pipe(**call)
-                except passed:
+                except (Cancelled, HostError):
+                    raise
+                except oom as exc:
+                    _not_called_again(exc)
                     raise
                 except ValueError as exc:
                     if stepped[0]:
@@ -2166,8 +2171,7 @@ class DiffusersEngine(Engine):
         own = pipe.scheduler if shifted is not None else None
         if shifted is not None:
             pipe.scheduler = shifted
-        # Out of memory is said by the worker (``_generate_in_the_worker``).
-        passed: tuple[type[BaseException], ...] = (Cancelled, HostError, *_oom_types(torch))
+        oom = _oom_types(torch)
         count = len(outputs)
         written: list[dict[str, Any]] = []
         steps: Any = None
@@ -2210,7 +2214,10 @@ class DiffusersEngine(Engine):
                 failed: HostError | None = None
                 try:
                     result = pipe(**call)
-                except passed:
+                except (Cancelled, HostError):
+                    raise
+                except oom as exc:
+                    _not_called_again(exc)
                     raise
                 except ValueError as exc:
                     if stepped[0]:
@@ -3095,13 +3102,22 @@ class PartialFiles(NamedTuple):
     pattern: str = HUB_PARTIALS
 
 
+#: The endings of a model's own files, which are never a partial file's.
+MODEL_FILE_ENDS = frozenset(
+    ".bin .ckpt .gguf .json .model .msgpack .onnx .pt .pth .safetensors .txt".split()
+)
+
+
 def partial_files(where: tuple[str, str] | str) -> tuple[str, str]:
     """The folder of ``where`` and the end its files' names have; no end,
     which removes nothing, for a pattern that is not ``*.`` and a suffix: one
-    that matched more could name a model's weights, which a process of the
-    host's group may hold open. A bare folder is a Hugging Face cache."""
+    that matched more, or a model's own files (``MODEL_FILE_ENDS``), could
+    name weights that a process of the host's group holds open. A bare folder
+    is a Hugging Face cache."""
     folder, pattern = PartialFiles(where) if isinstance(where, str) else where
-    return folder, pattern[1:] if re.fullmatch(r"\*\.[\w-]+", pattern) else ""
+    if not re.fullmatch(r"\*\.[\w-]+", pattern) or pattern[1:].lower() in MODEL_FILE_ENDS:
+        return folder, ""
+    return folder, pattern[1:]
 
 
 def _partials(
@@ -3891,6 +3907,14 @@ def _oom_types(torch: Any) -> tuple[type[BaseException], ...]:
         if isinstance(oom, type) and issubclass(oom, BaseException) and oom not in found:
             found.append(oom)
     return tuple(found) or (MemoryError,)
+
+
+def _not_called_again(exc: Any) -> None:
+    """Mark an out-of-memory error the pipeline's own call raised, as a
+    ``HostError`` is (``untrusted``): the host releases the model. One raised
+    elsewhere in a generation (an output's writing) says nothing of the
+    pipeline, and the model is kept."""
+    exc.untrusted = True
 
 
 def _oom_message(
@@ -9422,21 +9446,32 @@ def _figures_of(whost: _WorkerHost, model: Any) -> dict[str, Any]:
     return figures
 
 
+def _without_its_frames(exc: Exception) -> HostError | Cancelled:
+    """An engine's error, for the worker to raise once its handler has
+    ended: its traceback, and that of the error it was raised in, hold the
+    engine's frames and the tensors in them, which would keep the memory the
+    worker gives back. An error the engine does not name is said as
+    ``failed``, its traceback in the log."""
+    if isinstance(exc, (HostError, Cancelled)):
+        exc.__context__ = exc.__cause__ = None
+        return exc.with_traceback(None)
+    traceback.print_exc()
+    return HostError("failed", f"{type(exc).__name__}: {exc}")
+
+
 def _load_in_the_worker(whost: _WorkerHost, engine: Engine, job: Job) -> Any:
     """An engine's load, with what wfpy does around every engine's: PyTorch
     out of memory said in the host's words, and the memory a load that
-    failed held given back to the device."""
+    failed held given back to the device, however it failed."""
     host: Any = whost
-    failed: HostError
+    failed: HostError | Cancelled
     try:
         return engine.load(job.request, job)
     except _oom_of(engine) as exc:
         said = _oom_message(host, engine.room_device(host)[1], "loading", whost.label, exc)
         failed = HostError("out-of-memory", said)
-    except HostError as exc:
-        failed = exc.with_traceback(None)
-    # Once the handler has ended: the error's traceback held the load's
-    # frames, and the tensors in them.
+    except Exception as exc:  # noqa: BLE001 - raised below
+        failed = _without_its_frames(exc)
     torch, device = engine.room_device(host)
     if torch is not None:
         _free_memory(torch, device)
@@ -9462,20 +9497,38 @@ def _generate_in_the_worker(
         peak.sample()
         on_step(done, total)
 
-    failed: HostError | None = None
+    failed: HostError | Cancelled | None = None
+    reply: dict[str, Any] = {}
     try:
         reply = engine.generate(model, request, cancel, step)
     except _oom_of(engine) as exc:
         video = getattr(model, "kind", "") == "video"
         host: Any = whost
         said = _oom_message(host, device, "generating with", whost.label, exc, model, video=video)
-        failed = HostError("out-of-memory", said, untrusted=True)
+        # Only the engine knows whether its pipeline raised it.
+        untrusted = bool(getattr(exc, "untrusted", False))
+        if not untrusted:
+            traceback.print_exc()
+        failed = HostError("out-of-memory", said, untrusted=untrusted)
+    except Exception as exc:  # noqa: BLE001 - raised below
+        failed = _without_its_frames(exc)
     finally:
         whost.peak = None
     if failed is not None:
-        # Raised once the handler has ended, so that the error, whose
-        # traceback holds the call's frames and the tensors in them, is gone
-        # when the host releases the model.
+        # The handler has ended: the error, whose traceback held the call's
+        # frames and the tensors in them, is gone when the memory is given
+        # back, or when the host releases the model.
+        if peak.measured and not getattr(failed, "untrusted", False):
+            # The model stays: what the generation left goes back as after one
+            # that ended well (below). On a Mac the next one, which takes the
+            # same blocks, would else be measured as nothing.
+            try:
+                if _gives_its_cache_back(whost, peak) or _past_the_budget(
+                    whost, torch, device, peak
+                ):
+                    _free_memory(torch, device)
+            except Exception:  # noqa: BLE001 - the error to say is the generation's
+                traceback.print_exc()
         raise failed
     if not peak.measured:
         return reply
@@ -10399,6 +10452,8 @@ class Host:
         #: The worker of each model, by key (``worker_for``), and the lock
         #: that starts one of a key at a time.
         self._workers: dict[str, _Worker] = {}
+        #: The engines' patterns said to be refused (``_say_a_pattern_refused``).
+        self._patterns_said: set[tuple[str, str]] = set()
         self._starting: dict[str, threading.Lock] = {}
         #: A CUDA context of a worker of the host, as last measured, and how.
         self._context_mb: int | None = None
@@ -10578,11 +10633,15 @@ class Host:
                 # Ended at once, with its partial files, if the worker that
                 # asked for it dies: no one would read what it downloads.
                 began = time.monotonic()
+                partials = PartialFiles(
+                    str(ask.get("cache") or ""), str(ask.get("partials") or "")
+                )
+                self._say_a_pattern_refused(worker.engine, partials)
                 try:
                     _run_download(
                         dict(ask.get("request") or {}),
                         job,
-                        PartialFiles(str(ask.get("cache") or ""), str(ask.get("partials") or "")),
+                        partials,
                         str(ask.get("written") or ""),
                         worker,
                     )
@@ -10594,6 +10653,25 @@ class Host:
             return {"ok": False, "code": "cancelled"}
         except HostError as exc:
             return {"ok": False, "code": exc.code, "message": exc.message, "lora": exc.lora}
+
+    def _say_a_pattern_refused(self, engine: str, partials: PartialFiles) -> None:
+        """Say once, in the host's log, that an engine's pattern of its
+        partial files is not taken (``partial_files``): nothing is removed
+        by it, and no other sign says so."""
+        said = (engine, partials.pattern)
+        if partial_files(partials)[1]:
+            return
+        with self._guard:
+            if said in self._patterns_said:
+                return
+            self._patterns_said.add(said)
+        sys.stderr.write(
+            f"model host: engine '{engine}' names its unfinished downloads {partials.pattern!r}, "
+            "which wfpy does not use: it must be '*.' and an ending that no model file has, "
+            f"such as {HUB_PARTIALS!r}. A download that is stopped leaves its unfinished files "
+            "on the disk\n"
+        )
+        sys.stderr.flush()
 
     def _room_for(
         self, ask: dict[str, Any], job: Job | None, worker: _Worker, model: Any
