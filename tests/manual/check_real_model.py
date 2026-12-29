@@ -374,7 +374,7 @@ def drift() -> int:
             "class LocalEntryNotFoundError(FileNotFoundError, EntryNotFoundError):",
             "huggingface_hub.errors",
         ),
-        # A download's progress (``_model_host._Tally``): the hub's bars of a
+        # A download's progress (``driver._Tally``): the hub's bars of a
         # snapshot, a file's own bars, a class not the hub's called with
         # the bar's keywords alone, and each file's bytes fed into the bar
         # of the bytes written.
@@ -393,9 +393,9 @@ def drift() -> int:
         ("cached_folder = snapshot_download(", "diffusers.pipelines.pipeline_utils"),
         # The model's model_index.json is fetched into the cache before the
         # snapshot, so a dry run of the snapshot leaves it there
-        # (``_model_host._dry_look`` asks through a cache of its own).
+        # (``driver._dry_look`` asks through a cache of its own).
         ("config_file = hf_hub_download(", "diffusers.pipelines.pipeline_utils"),
-        # ``wfpy models search`` and ``inspect`` (``_model_host._form_verdict``):
+        # ``wfpy models search`` and ``inspect`` (``driver._form_verdict``):
         # the class each auto pipeline makes is diffusers' own look-up, which
         # the stand-in's ``auto_pipeline`` copies.
         (
@@ -439,7 +439,7 @@ def drift() -> int:
             "huggingface_hub.utils._xet_progress_reporting",
         ),
         # A model's download goes on from the bytes kept
-        # (``_model_host._continued``): the hub's download into the cache
+        # (``driver._continued``): the hub's download into the cache
         # calls ``_download_to_tmp_and_move`` by its module's name, writes a
         # partial file of its own, takes the HTTP route where Xet is
         # disabled, and moves the file by ``_chmod_and_move``; ``http_get``
@@ -453,7 +453,7 @@ def drift() -> int:
         ),
         ("_chmod_and_move(tmp_path, destination_path)", "huggingface_hub.file_download"),
         # ``--discard`` reads a download in flight from the hub's lock of
-        # the file (an ``flock``, ``_model_host._partials_in_flight``).
+        # the file (an ``flock``, ``driver._partials_in_flight``).
         (
             "lock_path = os.path.join(locks_dir, repo_folder_name(repo_id=repo_id, "
             'repo_type=repo_type), f"{etag}.lock")',
@@ -555,7 +555,7 @@ def drift() -> int:
             )
         ),
         # The frame rate each family's own example writes its video at
-        # (_model_host.FAMILY_FPS).
+        # (driver.FAMILY_FPS).
         (
             'export_to_video(video, "output.mp4", fps=8)',
             "diffusers.pipelines.cogvideo.pipeline_cogvideox",
@@ -574,7 +574,7 @@ def drift() -> int:
             "diffusers.pipelines.motif_video.pipeline_motif_video",
         ),
         # Wan's image to video made of a WanPipeline's modules
-        # (_model_host._image_form_refused, the stand-in's
+        # (driver._image_form_refused, the stand-in's
         # WanImageToVideoPipeline): the condition in the first frame's place
         # with expand_timesteps, the latents, the mask and the condition
         # together without, and the image encoder for a transformer with an
@@ -663,7 +663,7 @@ def drift() -> int:
         ),
     ]
     # The parts a table may give a dtype of their own: the lines that cast
-    # to each part's dtype (_model_host.PART_DTYPES), and diffusers' load of
+    # to each part's dtype (driver.PART_DTYPES), and diffusers' load of
     # a dtype by part, float32 for a part a dict without a default leaves out.
     copied += [
         (text, module)
@@ -678,8 +678,8 @@ def drift() -> int:
             "diffusers.pipelines.pipeline_utils",
         )
     )
-    # The flow shift each scheduler reads (_model_host.SHIFTS), and the frame
-    # count Wan's calls round (_model_host.ROUNDS_FRAMES).
+    # The flow shift each scheduler reads (driver.SHIFTS), and the frame
+    # count Wan's calls round (driver.ROUNDS_FRAMES).
     copied += [(text, module) for _, _, (module, text) in driver.SHIFTS.values()]
     copied += [
         (
@@ -766,7 +766,7 @@ def drift() -> int:
 
 
 def _shift_defaults_hold(driver: Any) -> list[str]:
-    """Each scheduler of `_model_host.SHIFTS` takes its key, defaulting to
+    """Each scheduler of `driver.SHIFTS` takes its key, defaulting to
     1.0 (what inspect says where a config gives none), and its
     ``use_flow_sigmas`` and ``use_dynamic_shifting``, as the engine reads."""
     import diffusers
@@ -780,7 +780,7 @@ def _shift_defaults_hold(driver: Any) -> list[str]:
             if flag not in params or params[flag].default is not False:
                 said.append(f"{cls} no longer takes {flag} defaulting to False")
     # The branches of `set_timesteps` read before use_flow_sigmas, each of
-    # which then reads no flow_shift (`_model_host.SHIFT_BEFORE`): the flags
+    # which then reads no flow_shift (`driver.SHIFT_BEFORE`): the flags
     # of the chain at the indent of its `elif self.config.use_flow_sigmas:`.
     for cls, before in driver.SHIFT_BEFORE.items():
         lines = inspect.getsource(getattr(diffusers, cls).set_timesteps).splitlines()
@@ -986,7 +986,7 @@ def _never_given(driver: Any, cls: Any) -> list[str]:
 
 
 def _never_given_hold(driver: Any) -> list[str]:
-    """`_model_host.NEVER_GIVEN` against the library: of each pipeline class
+    """`driver.NEVER_GIVEN` against the library: of each pipeline class
     diffusers exports that the load's rule of its class (`_check_class`)
     would run for some task with that table empty, the arguments its call
     raises without and no agent gives (`_never_given`): what the signature
@@ -1030,7 +1030,7 @@ def _never_given_hold(driver: Any) -> list[str]:
 
 
 def _unguarded_packages_hold(driver: Any) -> list[str]:
-    """`_model_host.CLASS_PACKAGES` against the library: each class of
+    """`driver.CLASS_PACKAGES` against the library: each class of
     diffusers' pipelines whose module's helpers use a guarded import
     unguarded (`_unguarded_packages`) is an entry with those packages,
     unless `_UNGUARDED_OFF_WFPYS_CALL` says why not, and each entry is such
@@ -1068,7 +1068,7 @@ def _unguarded_packages_hold(driver: Any) -> list[str]:
 
 
 def _sound_pipelines_hold(driver: Any) -> list[str]:
-    """`_model_host._makes_sound` against the library: each argument of
+    """`driver._makes_sound` against the library: each argument of
     `_SECONDS_ARGUMENTS` is a length in seconds of a pipeline of diffusers
     whose call takes no frame count, every class of diffusers' text-to-audio
     auto mapping is one, and no class that makes frames is."""
@@ -1113,7 +1113,7 @@ def _sound_pipelines_hold(driver: Any) -> list[str]:
 
 
 def _component_packages_hold(driver: Any) -> list[str]:
-    """`_model_host.COMPONENT_PACKAGES` against the library: each class of
+    """`driver.COMPONENT_PACKAGES` against the library: each class of
     ``utils/dummy_torch_and_torchsde_objects.py`` (a stand-in that raises
     without torchsde) is an entry, and each entry is such a class, with
     the words of its error."""
@@ -1158,7 +1158,7 @@ def _lazy_import_error_holds() -> list[str]:
 
 
 def _longest_sound_holds(driver: Any) -> list[str]:
-    """`_model_host.longest_sound`: the defaults `SOUND_CONFIG_DEFAULTS`
+    """`driver.longest_sound`: the defaults `SOUND_CONFIG_DEFAULTS`
     gives a config that leaves a value out, against the library's
     ``__init__`` of each, the lines of Stable Audio's call and of its VAE
     that compute the longest sound, and the figure on Stable Audio Open's
@@ -1201,7 +1201,7 @@ def _longest_sound_holds(driver: Any) -> list[str]:
 
 
 def _wan_defaults_hold(driver: Any) -> list[str]:
-    """The defaults `_model_host.WAN_CONFIG_DEFAULTS` gives a config that
+    """The defaults `driver.WAN_CONFIG_DEFAULTS` gives a config that
     leaves a value out, against the library's ``__init__`` of each, and
     the image-to-video class of each family `VIDEO_IMAGE_FORMS` names."""
     import diffusers
@@ -1245,7 +1245,7 @@ def _wan_defaults_hold(driver: Any) -> list[str]:
 
 def _image_form_made_as_from_pipe(driver: Any) -> list[str]:
     """The engine makes the image-to-video form by its constructor
-    (`_model_host._made_of_its_modules`) because diffusers' own
+    (`driver._made_of_its_modules`) because diffusers' own
     ``DiffusionPipeline.from_pipe`` ends by casting the modules it shares
     (the stand-in's from_pipe copies that cast), while the auto pipelines'
     ``from_pipe`` of an image model's forms makes none. Held on tiny random
@@ -1344,7 +1344,7 @@ def _index_first_holds() -> list[str]:
 
 
 def _hub_cache_rule_holds() -> list[str]:
-    """``_model_host.hub_cache_of``, the hub's rule for its cache read
+    """``driver.hub_cache_of``, the hub's rule for its cache read
     without importing it (the host's look at a note, and wfpy's before it
     starts a host), against ``huggingface_hub.constants.HF_HUB_CACHE`` in a
     process of each environment."""

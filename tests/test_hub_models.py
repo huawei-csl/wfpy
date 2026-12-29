@@ -2106,7 +2106,7 @@ def test_a_model_whose_class_does_not_do_what_its_agent_asks_refuses_the_run(
     case: str,
     where: str,
 ) -> None:
-    """The load's own rule of a model's class (`_model_host._check_class`)
+    """The load's own rule of a model's class (`driver._check_class`)
     is asked before a run, with what the agent makes and whether it gives a
     picture: from the hub (nothing is downloaded), of a folder, and of a
     model in the cache, whose note says what its class runs. The refusal
@@ -2234,7 +2234,7 @@ def test_the_words_of_a_size_with_no_agent_and_of_a_package_that_downloads_more(
 
 
 def test_each_class_said_to_raise_without_an_input_does(stub_python: str) -> None:
-    """`_model_host.NEVER_GIVEN` holds what a signature does not say, so a
+    """`driver.NEVER_GIVEN` holds what a signature does not say, so a
     wrong entry refuses a model that runs, and a missing one lets a model be
     downloaded that cannot: each entry's call, of the stand-in (which the
     drift check holds to the library), raises with a prompt alone and names

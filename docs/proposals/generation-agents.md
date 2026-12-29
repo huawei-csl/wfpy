@@ -255,7 +255,7 @@ extension (`.wav`, `.flac`, `.mp3`, `.ogg`), or the decorator refuses the
 class. The kinds are one table (`_generation_runtime.KINDS`: each kind's
 extensions, its default `timeout_ms`, its status), which the checks, the
 sidecar's `agentTransports` and the static reading of a class read, and the
-host holds the same extensions (`_model_host.KIND_EXTS`). An audio agent
+host holds the same extensions (`driver.KIND_EXTS`). An audio agent
 runs on the fake engine and on the diffusers engine (see Sound); its
 `status` in `agentTransports` is `available`. It takes no image input and
 runs on `local` only.
@@ -832,8 +832,10 @@ read, put the model in a host rather than in the wfpy process:
    checkpoint is written.
 
 **The host is one file of wfpy, run by its path.** `src/wfpy/_model_host.py`
-imports only the standard library. An engine imports what it needs (torch,
-diffusers, Pillow) when it is first used. wfpy starts the host as
+imports only the standard library. The code of diffusers is a file beside it,
+`engines/diffusers/driver.py`, which it loads by its path in the processes that
+need it, and which imports what it needs (torch, diffusers, Pillow) when it is
+first used. wfpy starts the host as
 
 ```
 <python> -I <path of wfpy/_model_host.py>
@@ -3172,7 +3174,7 @@ A host on another interpreter does not need wfpy installed. Its environment
 needs PyTorch, then `diffusers transformers accelerate safetensors Pillow
 sentencepiece protobuf ftfy` (and `imageio imageio-ffmpeg` for MP4). The README lists these under the
 transport. `ftfy` is a package some pipeline classes call at every prompt
-without diffusers' check that it is installed (`_model_host.CLASS_PACKAGES`,
+without diffusers' check that it is installed (`driver.CLASS_PACKAGES`,
 held to the library by the drift check); `cosmos_guardrail` is one six Cosmos
 classes make at their start (`MADE_AT_THE_LOAD`: their `__init__` builds a
 `CosmosSafetyChecker` where the folder gives none, and diffusers' stand-in of
@@ -3185,7 +3187,7 @@ by `torch.load`, and `Qwen/Qwen3Guard-Gen-0.6B`, by `snapshot_download` and
 the refusal's fix says so (`FETCHES_AT_THE_LOAD`, the facts' `fetches`).
 
 What a model's class can do for an agent is one rule, the load's
-(`_model_host._check_class`), which the load, the check before a run (the
+(`driver._check_class`), which the load, the check before a run (the
 look at the cache, at a folder and on the hub), `inspect` and `search` all
 ask, with the agent's task, one of `HUB_TASKS`: what it makes and from what
 (the check's request carries `tasks`, by agent). It reads the library's own
@@ -3742,7 +3744,7 @@ repository has not; each transformer is held to it (Wan 2.2 A14B's
 type the library reads is not read (`inspect` says `unknown`, a generation
 refuses). Otherwise, and for a family with no such class, the reference is
 refused (`unsupported-pipeline`) in words that say why. One rule
-(`_model_host._reference_refused`) is asked by every place, with the configs
+(`driver._reference_refused`) is asked by every place, with the configs
 each has: a run's check before it starts (an agent's roles are known then:
 the agent that gives the reference is named, as a missing model's agent is,
 `ModelsMissing`, whatever the run may download; `wfpy models needed` says
@@ -3783,7 +3785,7 @@ read 2026-12-18):
 
 The file and line of each rate are those of diffusers 0.43.0's
 `src/diffusers/pipelines/`, where each pipeline's own example writes its video
-(`export_to_video(..., fps=...)`); they are in `_model_host.FAMILY_FPS`, and
+(`export_to_video(..., fps=...)`); they are in `driver.FAMILY_FPS`, and
 the drift check holds each example's text.
 
 The engine maps the options onto a pipeline by reading its call's signature:

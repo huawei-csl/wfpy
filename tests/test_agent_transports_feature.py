@@ -406,7 +406,7 @@ def test_an_option_for_video_only_is_said_so() -> None:
 
 def test_the_kinds_are_one_table_the_host_holds_too() -> None:
     """The kinds an agent can be, in the feature, the decorator and the
-    host's own table (`_model_host.KIND_EXTS`, which imports nothing of
+    host's own table (`driver.KIND_EXTS`, which imports nothing of
     wfpy): a new kind is an entry of `gen.KINDS`."""
     assert list(LOCAL["kinds"]) == list(gen.KINDS) == list(driver.KIND_EXTS)
     for name, kind in gen.KINDS.items():

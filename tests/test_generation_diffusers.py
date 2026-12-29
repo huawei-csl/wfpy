@@ -2,7 +2,7 @@
 generation-agents.md: Engines, Downloads, Safety, Configuration).
 
 CI has no diffusers, no PyTorch, no GPU and no network. The engine's own
-code (``_model_host.DiffusersEngine``) runs here in a real host process, on
+code (``driver.DiffusersEngine``) runs here in a real host process, on
 an interpreter whose site-packages hold stand-ins of torch, diffusers,
 Pillow and the Hugging Face hub (``tests/model_host_stubs``): a virtual
 environment made once for the module, with no package installed, whose

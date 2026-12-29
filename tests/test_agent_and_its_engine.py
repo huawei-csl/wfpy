@@ -170,7 +170,7 @@ def _ask(kind: str = "audio", inputs: Any = ("text",), ext: str = ".wav", **opti
 def test_an_agents_ask_names_its_task(
     inputs: dict[str, str], out: str, roles: dict[str, str], task: str
 ) -> None:
-    """By which the driver holds a model's class (`_model_host._check_class`)."""
+    """By which the driver holds a model's class (`driver._check_class`)."""
     meta = _agent(inputs, out, options={"roles": roles} if roles else {})._wfpy_meta
     engine = _engines.driver()
     ask = gen.ask_of("bark", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
@@ -296,8 +296,8 @@ def test_the_four_refusals_of_the_driver_are_made_before_the_run(ask: Any, said:
 
 
 def test_the_drivers_data_file_says_what_wfpy_holds_of_it() -> None:
-    """The driver's code is still in the host file, and its lists in
-    `_generation_runtime`: the data file is held to them until it leaves."""
+    """The driver's lists are still in `_generation_runtime`: the data file
+    is held to them until they leave."""
     data = _engines.driver().data
     options = gen._option_schema("local")
     for name, rule in data["options"].items():
