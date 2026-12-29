@@ -110,6 +110,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import zlib
@@ -698,6 +699,8 @@ def drift() -> int:
             differences.append(f"{module_name} no longer says {text!r}")
     checked += 1
     differences += _wan_defaults_hold(host)
+    differences += _never_given_hold(host)
+    checked += 1
     differences += _longest_sound_holds(host)
     checked += 1
     differences += _unguarded_packages_hold(host)
@@ -864,17 +867,169 @@ def _unguarded_packages(path: Path) -> dict[str, set[str]]:
         for child in ast.iter_child_nodes(node):
             visit(child, inside, guards)
 
+    # The second reading: a class the guard's ``else`` defines in place of
+    # the guarded one, whose ``__init__`` raises ImportError (Cosmos's
+    # ``CosmosSafetyChecker``), made by a pipeline class's ``__init__``: that
+    # class needs the package at its start, the library's own guard or not.
+    stand_ins: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.If) and _is_guard(node.test):
+            for sub in node.orelse:
+                if (
+                    isinstance(sub, ast.ClassDef)
+                    and sub.name in guarded
+                    and _raises_import_error(sub)
+                ):
+                    stand_ins[sub.name] = guarded[sub.name]
+                    _STAND_INS_SEEN.setdefault(guarded[sub.name], set()).add(sub.name)
     pipelines = []
+    made: dict[str, set[str]] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             visit(node, True, False)
         elif isinstance(node, ast.ClassDef):
             if node.name.endswith("Pipeline"):
                 pipelines.append(node.name)
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        made[node.name] = {
+                            stand_ins[n.func.id]
+                            for n in ast.walk(item)
+                            if isinstance(n, ast.Call)
+                            and isinstance(n.func, ast.Name)
+                            and n.func.id in stand_ins
+                        }
             else:
                 visit(node, True, False)
     found -= {"torch_xla", "torch", "diffusers", "transformers", "accelerate"}
-    return {name: set(found) for name in pipelines} if found else {}
+    needs = {name: set(found) | made.get(name, set()) for name in pipelines}
+    return {name: packages for name, packages in needs.items() if packages}
+
+
+#: What the second reading of `_unguarded_packages` found: each package and
+#: the classes diffusers puts in place of its own without it.
+_STAND_INS_SEEN: dict[str, set[str]] = {}
+
+
+def _raises_import_error(cls: ast.ClassDef) -> bool:
+    """Whether a class's ``__init__`` raises ImportError."""
+    return any(
+        isinstance(item, ast.FunctionDef)
+        and item.name == "__init__"
+        and any(
+            isinstance(n, ast.Raise)
+            and isinstance(n.exc, ast.Call)
+            and isinstance(n.exc.func, ast.Name)
+            and n.exc.func.id == "ImportError"
+            for n in ast.walk(item)
+        )
+        for item in cls.body
+    )
+
+
+def _raised_without(fn: Any, given_none: set[str], checks: Any = None) -> list[str]:
+    """The names of ``given_none`` (parameters of ``fn`` that are None where
+    a call leaves them out) without which ``fn`` raises whatever else it is
+    given: ``if X is None: raise``, or each of ``if X is None or Y is None:
+    raise``, as a statement of the body itself, X not given a value before
+    it; and the same of ``checks``, the class's ``check_inputs``, for the
+    arguments ``fn`` passes on to it. A test that joins others by ``and`` or
+    lies in another block is raised for some calls only, and is not read."""
+    [body] = ast.parse(textwrap.dedent(inspect.getsource(fn))).body
+    assert isinstance(body, ast.FunctionDef)
+    open_, found = set(given_none), []
+    for statement in body.body:
+        if isinstance(statement, ast.If) and isinstance(statement.body[0], ast.Raise):
+            test = statement.test
+            either = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or)
+            for part in test.values if either else [test]:
+                if (
+                    isinstance(part, ast.Compare) and isinstance(part.ops[0], ast.Is)
+                    and isinstance(part.left, ast.Name) and part.left.id in open_
+                    and ast.unparse(part.comparators[0]) == "None"
+                ):  # fmt: skip
+                    found.append(part.left.id)
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                open_.discard(node.id)
+        call = statement.value if isinstance(statement, ast.Expr) else None
+        if checks is None or not isinstance(call, ast.Call):
+            continue
+        if ast.unparse(call.func) == "self.check_inputs":
+            named = {k.arg: k.value for k in call.keywords if k.arg}
+            bound = inspect.signature(checks).bind(None, *call.args, **named).arguments
+            passed = {
+                there: value.id for there, value in bound.items()
+                if isinstance(value, ast.Name) and value.id in open_
+            }  # fmt: skip
+            found += [passed[there] for there in _raised_without(checks, set(passed))]
+    return found
+
+
+def _never_given(host: Any, cls: Any) -> list[str]:
+    """The arguments the call of ``cls`` cannot do without and no agent
+    gives: those its signature has no default for, and those it raises
+    without (`_raised_without`); less what ``options["extra"]`` can carry,
+    but only of a class that takes a ``prompt``, since wfpy's call gives one
+    and fails on any other whatever ``extra`` says."""
+    takes = host._call_parameters(cls)
+    given = ("prompt",) if host._makes_sound(cls) else host._GIVEN_ARGUMENTS
+    needs = host._arguments_never_given(cls)
+    left_out = {a for a, p in takes.items() if p.default is None and a not in given}
+    checks = getattr(cls, "check_inputs", None)
+    needs += _raised_without(cls.__call__, left_out, checks)
+    if checks is not None and "check_inputs" not in inspect.getsource(cls.__call__):
+        # VisualCloze's call hands its arguments to a pipeline inside it,
+        # whose check is the one its own class writes too.
+        needs += _raised_without(checks, left_out & set(inspect.signature(checks).parameters))
+    return [
+        a for a in dict.fromkeys(needs)
+        if "prompt" not in takes or not host._extra_gives(takes[a].annotation)
+    ]  # fmt: skip
+
+
+def _never_given_hold(host: Any) -> list[str]:
+    """`_model_host.NEVER_GIVEN` against the library: of each pipeline class
+    diffusers exports that the load's rule of its class (`_check_class`)
+    would run for some task with that table empty, the arguments its call
+    raises without and no agent gives (`_never_given`): what the signature
+    does not say. And `WHAT_IT_DOES`, whose words are of classes whose call
+    takes no ``prompt``. A class whose package this interpreter lacks is not
+    read."""
+    import diffusers
+
+    table = dict(host.NEVER_GIVEN)
+    found: dict[str, tuple[str, ...]] = {}
+    said = []
+    host.NEVER_GIVEN.clear()
+    try:
+        for name in sorted(dir(diffusers)):
+            if not name.endswith("Pipeline") or name == "DiffusionPipeline":
+                continue
+            try:
+                cls = getattr(diffusers, name)
+                if not isinstance(cls, type) or not inspect.isfunction(cls.__call__):
+                    continue
+            except Exception:  # noqa: BLE001 - a dummy of a missing backend
+                continue
+            for task in host._tasks_run(diffusers, {"_class_name": name}):
+                called = host._check_class(diffusers, name, task, "")
+                never = tuple(_never_given(host, called))
+                if never:
+                    found[called.__name__] = never
+    finally:
+        host.NEVER_GIVEN.update(table)
+    for name in sorted(set(found) | set(table)):
+        if found.get(name) != table.get(name):
+            said.append(
+                f"{name}: the call wfpy makes raises without {found.get(name)}, NEVER_GIVEN "
+                f"says {table.get(name)}"
+            )
+    for name in sorted(host.WHAT_IT_DOES):
+        cls = getattr(diffusers, name, None)
+        if cls is None or "prompt" in host._call_parameters(cls):
+            said.append(f"{name}: WHAT_IT_DOES holds it, and its call takes a prompt or is gone")
+    return said
 
 
 def _unguarded_packages_hold(host: Any) -> list[str]:
@@ -892,8 +1047,20 @@ def _unguarded_packages_hold(host: Any) -> list[str]:
     for name, packages in _UNGUARDED_OFF_WFPYS_CALL.items():
         if library.get(name) == set(packages):
             library.pop(name)
+    # A class wfpy refuses before any weight, by the load's rule of its
+    # class, needs no entry.
+    for name in list(library):
+        cls = getattr(diffusers, name, None)
+        if cls is not None and host._arguments_never_given(cls):
+            library.pop(name)
     table = {name: {module for module, _ in needs} for name, needs in host.CLASS_PACKAGES.items()}
     said = []
+    # `MADE_AT_THE_LOAD`, whose words say the class a pipeline makes at its
+    # start: each package of the second reading, with its class.
+    seen = {package: sorted(classes) for package, classes in _STAND_INS_SEEN.items()}
+    named = {package: [cls] for package, cls in host.MADE_AT_THE_LOAD.items()}
+    if seen != named:
+        said.append(f"diffusers makes {seen} at a pipeline's start, MADE_AT_THE_LOAD says {named}")
     for name in sorted(set(library) | set(table)):
         if library.get(name) != table.get(name):
             said.append(
@@ -1046,6 +1213,8 @@ def _wan_defaults_hold(host: Any) -> list[str]:
         "image_dim": diffusers.WanTransformer3DModel,
         "z_dim": diffusers.AutoencoderKLWan,
         "scale_factor_temporal": diffusers.AutoencoderKLWan,
+        "scale_factor_spatial": diffusers.AutoencoderKLWan,
+        "patch_size": diffusers.WanTransformer3DModel,
         "expand_timesteps": diffusers.WanImageToVideoPipeline,
     }
     said = []
@@ -1058,6 +1227,21 @@ def _wan_defaults_hold(host: Any) -> list[str]:
             if not hasattr(diffusers, name):
                 said.append(f"diffusers has no {name}")
     said += _image_form_made_as_from_pipe(host)
+    # `wan_size_factor`: the call's own reading of the two configs, and its
+    # rounding down with a warning only.
+    from diffusers.pipelines.wan import pipeline_wan, pipeline_wan_i2v
+
+    for module in (pipeline_wan, pipeline_wan_i2v):
+        text = inspect.getsource(module)
+        for line in (
+            "self.vae_scale_factor_spatial = self.vae.config.scale_factor_spatial",
+            "h_multiple_of = self.vae_scale_factor_spatial * patch_size[1]",
+            "w_multiple_of = self.vae_scale_factor_spatial * patch_size[2]",
+            "calc_height = height // h_multiple_of * h_multiple_of",
+            "logger.warning(",
+        ):
+            if line not in text:
+                said.append(f"{module.__name__} no longer says {line!r}")
     return said
 
 

@@ -294,37 +294,61 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   does not cast to (an SDXL `vae`), and `packages` where a class the load
   makes calls a package outside diffusers' check that it is installed and
   the host's interpreter lacks it (`_model_host.CLASS_PACKAGES`: Wan's
-  image-to-video, VACE, video-to-video and Animate classes, SkyReels-V2's,
-  Helios's, ChronoEdit's, Lucy's and PRX's call `ftfy` at every prompt;
-  such a model would load whole and fail at its first prompt), with the
-  line that installs it; a package of the image-to-video form alone is said
-  under `image-to-video`, an agent that gives no reference being no
-  refusal; and `length` where a sound agent's `options["seconds"]` is past
-  the longest sound the model's configs say it makes (`longest_sound`). The packages are the host's interpreter's to say, so a model of
-  such a class is asked of its host even where its note holds. Read from the model's folder on this
+  image-to-video, VACE and video-to-video classes, SkyReels-V2's,
+  Helios's, ChronoEdit's and PRX's call `ftfy` at every prompt, and six
+  Cosmos classes build `cosmos_guardrail`'s safety checker at their start;
+  such a model would load whole and fail at its first prompt or at the end
+  of its load), with the line that installs it, and, where the package
+  downloads models itself the first time, that wfpy cannot show that; a
+  package of
+  the image-to-video form alone is said under `image-to-video`, an agent
+  that gives no reference being no refusal; `inputs` where the call wfpy
+  makes for the model's class needs an input no agent gives, or takes no
+  prompt, which wfpy always gives; `task` where the class does not do what
+  an agent asks of it (it makes videos and the agent's outputs are
+  pictures, it starts from a picture and the agent gives none, diffusers
+  makes no picture from text with it, it cannot be stopped part way
+  through): both by the load's own rule of the class
+  (`_model_host._check_class`), which reads the library, so a model with no
+  note of what its class runs, and a folder, is asked of its host (`list
+  --check`, which names no agent, does not ask it of a folder); `size`
+  where a video agent's `options["size"]` has a width or a height its model
+  does not make (`wan_size_factor`);
+  and `length` where a sound agent's `options["seconds"]` is past the
+  longest sound the model's configs say it makes (`longest_sound`). The
+  packages are the host's interpreter's to say, so a model of such a class
+  is asked of its host even where its note holds. Read from the model's folder on this
   machine or in the cache (its note's folder with the standard library;
   where the answer needs the library, a CogVideoX class, in the model's own
   process), and, for a model not in the cache, from the hub's configs as
   `inspect` reads them, no weight fetched, only where the reading may ask
-  the hub: a run's check where the run may download it (for a model its
-  agents ask a reference or a dtype of, and for every other model only
-  where the host's interpreter lacks a package of `CLASS_PACKAGES`, which
-  wfpy reads without a host (a look at the specs in that interpreter): only
-  the class in the model's index says whether its load needs it), and
-  `--sizes` (for every model not here: its index and, where asked, its
+  the hub: a run's check, for every model the run would download, and
+  `--sizes`, for every model not here (its index and, where asked, its
   configs); `refusedUnread` says why a look could not be made, and refuses
-  nothing; `hubLooked` is true where the hub was read.
-  Without `--sizes` the command asks the hub only where a host lacks such a
-  package, as the run does, so a model not here that a run may download
-  and whose load is asked something says `refusedUnread` (the hub was not
-  asked): the run's own check reads the hub and may refuse it, which
-  `--sizes` says before the run.
+  nothing; `hubLooked` is true where the hub was read. A run whose models
+  are all in the cache asks the hub nothing (a model with no note of the
+  library's verdict is looked at by its host before the run, in the
+  worker its first load then uses). A run offline (`HF_HUB_OFFLINE` in its
+  host's environment) with a model missing that it may download: the look
+  is not made (`refusedUnread`, which refuses nothing), and the firing
+  fails with `HF_HUB_OFFLINE=1 in the environment of host 'default'
+  forbids the download of the model ...`; one it may not download is
+  refused as missing before the run.
+  Without `--sizes` the command asks the hub nothing, so a model not here
+  that a run may download says `refusedUnread` (the hub was not asked):
+  the run's own check reads the hub and may refuse it, which `--sizes`
+  says before the run.
 - `refusals`: each refusal of `refusedAtLoad` in the words a person reads,
   one object each, from which the text of the run's refusal and of `list
   --check` is made (so the two never differ):
-  - `kind`: `image-to-video`, `dtype`, `packages` or `length` (a sound
-    agent's `options["seconds"]` past the most its model makes, read from
-    the model's configs);
+  - `kind`: `image-to-video`, `dtype`, `packages`, `inputs` (an input the
+    model needs and no agent gives, or a model that takes no prompt),
+    `task` (a model whose class does not do what the agent asks: it makes
+    videos and the outputs are pictures, or it needs a picture and is given
+    none), `size` (a video agent's `options["size"]` with a width or a
+    height its model does not make) or `length` (a
+    sound agent's `options["seconds"]` past the most its model makes), the
+    last two read from the model's configs;
   - `agent`: the agent refused (an agent that gives the model a picture), or
     null where the refusal is the model's own (a dtype, its class's package)
     or no agent is named (`list --check`);
@@ -416,7 +440,8 @@ a pull makes, its process notes that verdict in the model's folder of the
 cache, beside a download's notes and written as they are (beside and
 renamed): `wfpy-ready.<hex>.json`, one for each ask (the revision and
 variant asked, a LoRA's file), with the commit it resolved to, the cache the
-library read, and the snapshot's files with their sizes and blobs. The next
+library read, the snapshot's files with their sizes and blobs, and for a
+model the tasks its class runs (`tasks`, as `--task` names them). The next
 check holds the note to the disk with the standard library alone: the ref
 still names that commit (a commit asked is that commit), and every file is
 there at its size and points to its blob. Where it holds, the model is ready,
