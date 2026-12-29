@@ -1005,8 +1005,9 @@ HTML = "text/html; charset=utf-8"
         says(200, PAGE, Content_Type=HTML),
         says(200, b"\n<!DOCTYPE html>", Content_Length=16),
         says(200, PAGE),
+        says(200, b"10\r\n" + PAGE, Transfer_Encoding="chunked"),
     ],
-    ids=["its-size", "chunked", "longer", "to-its-end", "its-size-no-type", "no-type"],
+    ids=["its-size", "chunked", "longer", "to-its-end", "its-size-no-type", "no-type", "cut"],
 )
 def test_a_page_in_place_of_the_file_is_said_and_costs_nothing(
     tmp_path: Path, server: Server, answer: Answer, kept: bool

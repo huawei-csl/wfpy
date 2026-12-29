@@ -1482,12 +1482,13 @@ class _Net:
         if not page:
             tally.restart(file, "the server sent the whole file, not the rest of it")
         try:
-            for block in blocks:
-                whole.add(block)
-                if page:
-                    tally.got(len(block))
-                else:
-                    tally.wrote(file, len(block))
+            with contextlib.suppress(*[_Dropped] if page else []):  # a page cut is one
+                for block in blocks:
+                    whole.add(block)
+                    if page:
+                        tally.got(len(block))
+                    else:
+                        tally.wrote(file, len(block))
             if whole.digest is not None and whole.digest.hexdigest() == file.sha:
                 part.give_place(whole)
                 kept, written = 0, part.have
