@@ -644,7 +644,7 @@ def test_a_pull_beside_another_waits_for_it_and_says_so(project: Project) -> Non
 
 def _placed_said(project: Project, lead: str, *, indented: bool = False) -> list[str]:
     files = project.cache / "files"
-    end = "  checked 3 MB in N s" if indented else f"{lead}: checked hum: 3 MB in N s"
+    end = "  checked 3 MB in N s" if indented else f"{lead}: checked 3 MB in N s"
     return [
         f"{lead}: checking 3 MB of files placed by hand, in {files}. wfpy does this once",
         end,
@@ -683,7 +683,7 @@ def test_a_placed_file_that_is_another_is_said_and_never_used(
     (row,), beside = found["needed"], _timeless(said[end:].strip())
     assert (status, row["state"], row["reason"]) == (1, "not-cached", why)
     another = "net.bin: the file placed by hand is not the one the engine lists"
-    assert beside[1] == f"hum: checking hum: {another}"
+    assert beside[1] == f"hum: {another}"
     assert "placed" not in row
     with pytest.raises(ModelsMissing) as refused:
         _run(project.folder, tmp_path / "runs")

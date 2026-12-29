@@ -2510,7 +2510,7 @@ class _DownloadLines:
             self.planned = named
             self.say(f"{self._lead('downloading', named)}{download_plan_said(event, listed)}")
         elif kind == "downloading" and len(event.get("restarted") or []) > self.restarts:
-            self._say_restarts(event, named)
+            self._say_restarts(event, self._lead("downloading", named))
         elif kind == "downloading":
             said = download_progress_said(event)
             if event.get("filesTotal") is None and not self.noted:
@@ -2525,12 +2525,13 @@ class _DownloadLines:
             end_status_line()
             # A restart after the last progress event (a fast download has
             # none after it) is said before the end.
-            self._say_restarts(event, named)
+            self._say_restarts(event, self._lead("downloading", named))
             self.say(f"{self._lead('downloaded', named)}{download_end_said(event, listed=listed)}")
 
     def _checking(self, event: dict[str, Any], named: str) -> None:
         """An event of a check of files placed by hand, which downloads
-        nothing (``checkOnly``)."""
+        nothing (``checkOnly``). Its lines name the model or the agent once."""
+        lead = f"{self.prefix}: " if self.prefix else "  "
         if event.get("cache") is not None:
             self.last, self.restarts = time.monotonic(), 0
             self.say(
@@ -2539,12 +2540,12 @@ class _DownloadLines:
                 "once"
             )
             return
-        self._say_restarts(event, named, "checking")
+        self._say_restarts(event, lead)
         if event.get("event") == "downloaded":
             end_status_line()
             self.say(
-                f"{self._lead('checked', named)}{'' if self.prefix else 'checked '}"
-                f"{_size(event.get('bytesChecked'))} in {_duration(event.get('seconds'))}"
+                f"{lead}checked {_size(event.get('bytesChecked'))} "
+                f"in {_duration(event.get('seconds'))}"
             )
             # A download of what was not right has lines of its own.
             self.restarts = 0
@@ -2557,18 +2558,17 @@ class _DownloadLines:
             said += f" ({min(99.9, int(1000 * read / total) / 10):.1f}%)"
         if event.get("waiting"):
             said += f"; another wfpy is at work on {event['waiting']}, and this one waits for it"
-        if self.may_rewrite and status_line(f"{self._lead('checking', named)}{said}"):
+        if self.may_rewrite and status_line(f"{lead}{said}"):
             return
         if time.monotonic() - self.last >= PROGRESS_LINE_S:
             self.last = time.monotonic()
-            self.say(f"{self._lead('checking', named)}{said}")
+            self.say(f"{lead}{said}")
 
-    def _say_restarts(self, event: dict[str, Any], named: str, verb: str = "downloading") -> None:
+    def _say_restarts(self, event: dict[str, Any], lead: str) -> None:
         """Each file that could not go on and was fetched from its start,
         said once."""
         for restart in (event.get("restarted") or [])[self.restarts :]:
             end_status_line()
-            lead = self._lead(verb, named)
             self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
         self.restarts = max(self.restarts, len(event.get("restarted") or []))
 
