@@ -1054,6 +1054,10 @@ def test_an_answer_of_no_length_does_not_cost_what_is_kept(
     assert in_files(tmp_path) == [part.name] and part.read_bytes() == ONE[:400_000]
     assert model.look()["bytesKept"] == 400_000
     assert all(state["bytesDone"] <= len(ONE) for state in states)
+    # Nor a figure: a server that then gives the rest is gone on with.
+    server.answers["/1"] = [answer, ranges]
+    last = model.fetch()
+    assert (last["bytesKept"], last["written"]) == (400_000, len(ONE) - 400_000)
 
 
 @pytest.mark.parametrize(
@@ -1799,14 +1803,15 @@ def test_a_wait_for_one_that_checks_moves_with_its_read(
         whole.rename(f"{whole}.wfpy-partial")
     held = lf._Lock(f"{whole}.lock")
     assert held.take()
-    steps = [0, 300_000, 700_000, len(ONE)]
+    steps = [0, 300_000, 700_000, 900_000]  # it says how far it is once a second
 
     def progress(state: dict[str, Any]) -> None:
         states.append(state)
         if not state["waiting"] or held._fd is None:
             return
+        assert len(states) < 1000, "its figures do not move"
         if state["checked"] in steps[:-1] and state["checking"]:
-            held._beat = 0.0  # it says it once a second
+            held._beat = 0.0
             held.beat(steps[steps.index(state["checked"]) + 1])
         elif not state["checking"]:
             held.beat(0)
@@ -1826,9 +1831,28 @@ def test_a_wait_for_one_that_checks_moves_with_its_read(
     assert [state["checked"] for state in waited] == [0, *steps]
     if found == "placed":
         assert [state["bytesDone"] for state in waited] == [0, *steps]
-    assert (last["filesDone"], last["checked"], last["checking"]) == (1, len(ONE), None)
+    read_in_all = len(ONE) if found == "placed" else steps[-1]
+    assert (last["filesDone"], last["checked"], last["checking"]) == (1, read_in_all, None)
     assert last["waiting"] is None and last["bytesDone"] == len(ONE)
     assert not read and not server.asked
+
+
+def test_a_check_goes_on_alone_where_the_other_was_killed_in_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its figures begin again at the file's start, and count it once."""
+    monkeypatch.setattr(lf, "_SAY_S", 0.0)
+    model = listed(tmp_path, {"one": {**GOOD, "bytes": len(ONE), "sha256": sha(ONE)}})
+    held = lf._Lock(f"{place(tmp_path, ONE)}.lock")
+    assert held.take()
+    held.beat(300_000)
+
+    def progress(state: dict[str, Any]) -> None:
+        if state["checked"] == 300_000 and held._fd is not None:
+            held.release()
+
+    last = model.check(progress=progress)
+    assert (last["filesDone"], last["checked"], last["bytesDone"]) == (1, len(ONE), len(ONE))
 
 
 def test_a_wait_for_one_that_checks_and_stands_still_ends(tmp_path: Path) -> None:
