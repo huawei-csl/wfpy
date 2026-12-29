@@ -13,10 +13,11 @@ step, which a cancel does not end, as a pipeline's decode), ``release_ms``,
 ``fail`` with ``fail_at``, ``exit_at_step``, ``ignore_cancel``,
 ``stdout_noise``; ``gate`` (a folder) with ``gated`` (some of ``load``,
 ``generate``, ``step2`` for the end of the second step, ``release``, by
-commas) stops it at those points until a test opens them (`_gate`). ``weights_mb`` and ``call_mb`` are what it takes of the
-host's memory, as wfpy measures a model on CUDA. Three cues more are the
-host's to play and not this file's: ``crash_at_step``, ``look_ms`` and the
-word ``pool`` in ``gated`` (``_model_host._FakeCues``).
+commas) stops it at those points until a test opens them (`_gate`).
+``weights_mb`` and ``call_mb`` are what it takes of the host's memory, as wfpy
+measures a model on CUDA. Three cues more are the host's to play and not this
+file's: ``crash_at_step``, ``look_ms`` and the word ``pool`` in ``gated``
+(``_model_host._FakeCues``).
 
 It ignores ``loras``, as it ignores ``sampler`` and ``guidance``: it has no
 weights to put an adapter into, and wfpy has resolved the LoRAs' names before
