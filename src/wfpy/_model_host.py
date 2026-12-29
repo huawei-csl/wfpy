@@ -7,8 +7,10 @@ is usually another environment, one with the PyTorch build for the machine's
 GPU, in which wfpy is not installed. Running the file of the wfpy that starts
 it keeps both ends of the protocol at one version. It holds itself to the
 standard library and to the syntax of Python 3.10, wfpy's oldest: the fake
-engine runs on wfpy's own interpreter. An engine imports what it needs (torch,
-diffusers) when it is first used.
+engine runs on wfpy's own interpreter. An engine is a file apart, loaded by its
+path in the process that needs it, and imports what it needs (torch, diffusers)
+when it is first used: the driver of diffusers is
+``engines/diffusers/driver.py`` (``_driver``).
 
 The protocol is one JSON object per line: requests on stdin, replies and
 events on stdout. Every request has an ``id`` (an integer or a string) and
@@ -3326,7 +3328,7 @@ class WorkerEngine(Engine):
     ) -> None:
         self.name = name
         #: The folder of its code, and what its request says of it; "" for
-        #: the engine of this file. ``runs`` is what a worker is told.
+        #: the driver. ``runs`` is what a worker is told.
         self.folder = folder
         self.runs = folder or name
         self.about = about or {}
@@ -3454,7 +3456,7 @@ class WorkerEngine(Engine):
                 {"request": request},
                 what="estimate",
                 # An engine of a folder imports its library in its ``start``,
-                # which is asked here; the one of this file at the setup.
+                # which is asked here; the driver at the setup.
                 timeout=WORKER_START_S if self.folder else WORKER_ESTIMATE_S,
                 bound="WORKER_START_S" if self.folder else "WORKER_ESTIMATE_S",
                 end_past=True,
@@ -4652,16 +4654,39 @@ def _engine_in(folder: str) -> FolderEngine:
 
 #: The driver's name: every other engine is a folder's (`_engine_in`).
 DRIVER = "diffusers"
+#: Its code, beside this file.
+DRIVER_FILE = os.path.join(os.path.dirname(_FAKE_FOLDER), "diffusers", "driver.py")
 
 
 def _driver() -> Any:
-    """The driver of diffusers, whose code is in this file."""
-    return sys.modules[__name__]
+    """The driver of diffusers, loaded by its path the first time this
+    process asks for it: a model's process that runs it, a download from the
+    hub, the host for a check that the notes in the cache answer, and wfpy
+    for those notes and a folder's configs. Nothing else does, and nothing
+    of another engine's model. It reads this file's names from ``_host``,
+    this module itself. A file that ``WFPY_DRIVER_TRACE`` names gets a line
+    for each load: its process and its pid."""
+    name = f"{__name__}.driver"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, DRIVER_FILE)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        vars(module)["_host"] = sys.modules[__name__]
+        spec.loader.exec_module(module)
+        trace = os.environ.get("WFPY_DRIVER_TRACE")
+        if trace:
+            roles = {WORKER_ARG: "worker", DOWNLOAD_ARG: "download"}
+            role = roles.get("".join(sys.argv[1:2]), "host") if __name__ == "__main__" else "wfpy"
+            with open(trace, "a", encoding="utf-8") as lines:
+                lines.write(json.dumps({"process": role, "pid": os.getpid()}) + "\n")
+        # Of two threads that load it at once, the first to finish has it.
+        sys.modules.setdefault(name, module)
+    return sys.modules[name]
 
 
 class _DriverInTheHost(Engine):
-    """What answers in the host for the driver. Its code is asked for one
-    thing here: a check that the notes in the cache answer with no worker."""
+    """What answers in the host for the driver. Its code is loaded there for
+    one thing: a check that the notes in the cache answer with no worker."""
 
     name = DRIVER
     answers_the_hub = True
@@ -4677,14 +4702,14 @@ class _DriverInTheHost(Engine):
 
 def _in_the_host(engine: str) -> Engine:
     """What answers in the host for an engine, by its name or its folder:
-    `Engine`'s calls that say "In the host". None of a folder's code is
-    loaded for it."""
+    `Engine`'s calls that say "In the host". No engine's code is loaded for
+    it, but the driver's for a check (`_DriverInTheHost`)."""
     return _DriverInTheHost() if engine == DRIVER else _engine_in(engine)
 
 
 def _engine_of(said: Any) -> Engine:
-    """The host's side of the engine a request names: by its name, the one in
-    this file; by what wfpy says of a folder, one of its own. What is said of
+    """The host's side of the engine a request names: by its name, the
+    driver; by what wfpy says of a folder, one of its own. What is said of
     an engine is of the request's model (its files), so two models of one
     folder share nothing here."""
     if isinstance(said, dict):
