@@ -18,8 +18,9 @@ from typing import Any
 
 import pytest
 
+import fake_engine
 import wfpy
-from wfpy import File, Port, _model_host, _viewer_files, connect, runner, task, viewer, workflow
+from wfpy import File, Port, _viewer_files, connect, runner, task, viewer, workflow
 from wfpy._stop_runtime import the_process_is_the_run
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -828,7 +829,7 @@ def test_a_generation_agents_file_is_not_said_to_be_unread(
     """Its model reads it. An agent that converses is given the path, as its
     line goes on saying."""
     picture = tmp_path / "reference.png"
-    picture.write_bytes(_model_host._png(8, 8, bytes((10, 20, 30)), "{}"))
+    picture.write_bytes(fake_engine.code._png(8, 8, bytes((10, 20, 30)), "{}"))
     done = ran(PAINTED, "-i", "Subject=a fox", "-i", f"Reference={picture}")
     assert done.code == 0, done.err
     size = f"{picture.stat().st_size} B"
