@@ -1344,13 +1344,13 @@ def test_nvidia_smis_answer_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
     class Done:
         stdout = "812, 4742\n9, [N/A]\n812, 100\n77, 5\n"
 
-    monkeypatch.setattr(_engine_process.subprocess, "run", lambda *a, **k: Done())
+    monkeypatch.setattr(_engine_process._child_group, "run", lambda *a, **k: Done())
     assert [_engine_process.on_the_card(pid) for pid in (812, 77, 9, None)] == [4842, 5, None, None]
 
     def none(*args: Any, **kwargs: Any) -> None:
         raise FileNotFoundError("nvidia-smi")
 
-    monkeypatch.setattr(_engine_process.subprocess, "run", none)
+    monkeypatch.setattr(_engine_process._child_group, "run", none)
     assert _engine_process.on_the_card(812) is None
 
 

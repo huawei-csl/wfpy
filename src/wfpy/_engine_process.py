@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Iterable
 
-from wfpy import _stop_runtime
+from wfpy import _child_group, _stop_runtime
 
 #: The variable a check sets for the processes it starts, which their own
 #: programs inherit: a program is found by it once nothing else ties it to the
@@ -28,7 +28,7 @@ def on_the_card(pid: int | None) -> int | None:
     """What the NVIDIA cards hold for a process, in MB; None where nothing
     says it (another card, no card, a process it does not name)."""
     try:
-        said = subprocess.run(
+        said = _child_group.run(
             ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -55,14 +55,15 @@ def off_the_card(pid: int | None) -> int | None:
 
 def _ps(what: str, pid: int | None) -> str:
     try:
-        return subprocess.run(
+        said: str = _child_group.run(
             ["ps", "-ww", "-o", what, "-p", str(pid)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             errors="replace",
             timeout=10,
-        ).stdout.strip()
+        ).stdout
+        return said.strip()
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
