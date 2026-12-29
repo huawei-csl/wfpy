@@ -1404,6 +1404,28 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- `wfpy run` into a pipe or a file: a line reached its reader late, an
+  agent's `start` line or a task's `print` only when 8 KiB had gathered or
+  the next flush came, which in an editor was the end of a generation of a
+  minute (68 s of silence in a real run). It was so in every release. Each
+  line is now delivered as it is said: wfpy's own by a flush of its own,
+  under a program that calls `run()` too, and under `wfpy run` a task's
+  prints as well, since its streams are written a line at a time, as on a
+  terminal, a line of bytes given to `sys.stdout.buffer` too. Text whose
+  line is not ended still waits for its end or a flush. A program that
+  calls `run()` keeps its streams as they are. Its cost is a write for each
+  line: a million prints into a pipe took 8.2 s on a loaded machine, and
+  1.4 s before.
+- A `wfpy run` whose reader had stopped reading without going (a pager on
+  its first page, its pipe full) could not be stopped: two Ctrl-C did not
+  end it, nor did any number of them once its firing had ended after one,
+  since the stop, or the command's last line, waited for good behind a
+  write that was blocked. No write is now waited for so after a Ctrl-C.
+  After a second one the run's record is written and the process ends
+  within 3 seconds, the bound a stop at once has with any reader, also
+  while an agent's question is open. After one, once its firings have
+  ended, the process waits 5 seconds at most for a reader to take the
+  outputs and the last line, and another Ctrl-C ends it at once.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its
@@ -2685,6 +2707,45 @@ and Claude Code a turn as well.
 - A merge of an MCP server that the file configures copied the comment
   above its last entry above each new entry, and moved the comment on the
   last entry's line to the new last one. Each comment stays where it is.
+- The sidecar's edits left files that fail and answered `ok`. What changes,
+  with no edge refused that was written before and ran:
+  - A connection to a name the workflow binds nowhere was written when an end
+    came as an object (`from_port`/`to_port`, the form an editor sends when a
+    person draws, moves or pastes an edge), and the file failed with a
+    `NameError`. It is refused in every form: `unknown node: <name>`, or, for a
+    node the drawing shows and no line names (one of `[Take() for ...]`), a
+    sentence that says so and gives the line to write. A node whose name the
+    code uses again is refused with a sentence that says that.
+  - A connection was written above the line that makes a node it names
+    (`x: Make = Make()`, `with open_one() as x`, `x = Make()` below a
+    `connect()`), and the workflow failed with an `UnboundLocalError`. It goes
+    below what makes both nodes. Where a block that may not run makes one (an
+    `if`, a loop, a `try`, a `match`), it goes below that block, and the
+    reply has a warning that says so (code `node_not_sure` in
+    `diagnostic.warnings`). Of a name the body gives more than one node, the
+    last is connected, which is the one the drawing calls by it, above a line
+    that gives the name something else (`x = 3`, `import os as x`). A connection
+    is refused where no run has both nodes in one place: one is made below the
+    body's `return`, or the two in two branches of one `if`. An expression that
+    names a tuple's item, an alias or a loop's target, which the check of two
+    expressions refused, is taken.
+  - `wrapInIf`, `wrapInLoop` and `moveNode` left the connections of a node
+    above the block it was put in: they go below it, however many there are. An
+    edit that would leave another line above a node it uses is refused, or has
+    a warning where that line is in a block that may not run. `createIf`,
+    `createLoop` and the `expressions` of `createNode` follow the rule of a
+    connection for the names they read.
+  - `createIf`, `createLoop`, `wrapInIf` and `wrapInLoop` wrote `wfpy.if_` and
+    `wfpy.loop` in files that do not import `wfpy`, and `connect` wrote
+    `connect` in files that do not import it: a `NameError`. They use the name
+    the file imports, or add the import.
+  - An edit that added a name to a `from wfpy import (` of many lines put it on
+    one line and dropped its comments, a `# noqa` with them. The name gets a
+    line of its own, and every other line stays as it is.
+  - `checkConnection` answered `connection_ok` for every form but an id, for a
+    request with no end at all, for a file `connect` may not write and for an
+    `expectedRevision` that is no longer the file's. It answers what `connect`
+    answers to the same request.
 
 ### Documentation
 - A task's folder for the files it makes: the run's, which

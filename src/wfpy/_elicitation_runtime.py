@@ -30,6 +30,8 @@ import threading
 import unicodedata
 from typing import Any, Callable, cast
 
+from wfpy._stdio_runtime import say_at_a_stop
+
 # Serializes console prompts so concurrent agents never interleave on the tty.
 _console_lock = threading.Lock()
 
@@ -39,6 +41,8 @@ class ElicitationUnavailableError(RuntimeError):
 
 
 def _say(text: str) -> None:
+    """A firing's own write, on its thread, as any it makes: a reader that
+    does not read holds it. The cancel's is `say_at_a_stop`."""
     try:
         # What the run printed before it (a block of stdout, which is not a
         # terminal's) comes before it in a log of both (`2>&1`).
@@ -110,8 +114,10 @@ class QuestionStop:
 
     def say_when_cancelled(self, text: str | None) -> None:
         """What the cancel writes to stderr before it wakes the wait (the
-        console's prompt ended, ahead of the stop's own line); written at
-        once if the question is cancelled already. None: nothing."""
+        console's prompt ended, ahead of the stop's own line), waited for
+        `LINE_WAIT_S` at most: the stop's watcher calls it, and another
+        firing's print may be blocked with stdout's lock; written at once if
+        the question is cancelled already. None: nothing."""
         with self._guard:
             cancelled = self.cancelled
             self._said = None if cancelled else text
@@ -123,7 +129,7 @@ class QuestionStop:
             self.cancelled = True
             said, self._said = self._said, None
         if said:
-            _say(said)
+            say_at_a_stop(said, end="")
         with self._guard:
             if self._pipe is not None:
                 self._wake(self._pipe)
