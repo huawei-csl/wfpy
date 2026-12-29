@@ -3986,6 +3986,12 @@ def run(
 
     started_at = datetime.now(timezone.utc)
 
+    # What `wfpy run` says at its end is this run's, never that of a run the
+    # workflow's body or a task starts by `wfpy.run()`: claimed before either.
+    process = _stop_runtime.process_of_the_run()
+    if process is not None and not process.claim():
+        process = None
+
     # Build the graph by executing the workflow builder
     graph = _build_workflow_graph(wf_def)
 
@@ -4260,10 +4266,8 @@ def run(
             # is given again, and none is seeded).
             record_inputs = _checkpoint_runtime.recorded_inputs(checkpoint_path)
 
-    process = _stop_runtime.process_of_the_run()
-    if process is not None and process.viewer_files is None:
-        # `wfpy run` says at its end the files its viewers were given: those
-        # of its own run, not of one a task of it starts by `wfpy.run()`.
+    if process is not None:
+        # The files its viewers are given, which `wfpy run` says at its end.
         process.viewer_files = plan.options[_viewer_files.OPTION] = _viewer_files.ViewerFiles(plan)
 
     if plan.journal is not None:

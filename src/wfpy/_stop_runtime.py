@@ -116,6 +116,14 @@ class the_process_is_the_run:  # noqa: N801 - a context manager, read as a phras
 
     def __init__(self) -> None:
         self.viewer_files: ViewerFiles | None = None
+        self._claimed = False
+
+    def claim(self) -> bool:
+        """Whether the caller's run is the one ``wfpy run`` is: the first to
+        ask, which ``run()`` does before the workflow's body runs, since that
+        body, as a task, may start a run of its own."""
+        first, self._claimed = not self._claimed, True
+        return first
 
     def __enter__(self) -> the_process_is_the_run:
         self._token = _PROCESS_IS_THE_RUN.set(self)

@@ -754,6 +754,33 @@ def test_a_run_a_task_starts_says_none_of_its_files(ran: Callable[..., Ran]) -> 
     assert done.end() == f"{VIEWERS}\n  show_file: {done.folder / 'work' / 'fox.txt'}\n"
 
 
+#: The body starts it while the graph is built: it ends before the run that
+#: `wfpy run` is has a plan.
+BODY_RUNS_ANOTHER = (
+    RUNS_ANOTHER.split("@task")[0]
+    + """\
+@workflow(inputs={"Word": str})
+def top():
+    import os
+
+    wfpy.run(inner, inputs={"Word": "inner"}, out_dir=os.environ["INNER"], run_id="i")
+    write = Write()
+    show_file = Show()
+    connect("Word", write.Word)
+    connect(write.Made, show_file.In)
+"""
+)
+
+
+def test_a_run_the_body_starts_says_none_of_its_files(
+    ran: Callable[..., Ran], tmp_path: Path
+) -> None:
+    done = ran(BODY_RUNS_ANOTHER, "-i", "Word=fox", env={"INNER": str(tmp_path / "inner")})
+    assert done.code == 0, done.err
+    assert (tmp_path / "inner" / "i" / "work" / "inner.txt").is_file()
+    assert done.end() == f"{VIEWERS}\n  show_file: {done.folder / 'work' / 'fox.txt'}\n"
+
+
 def test_the_runs_files_are_as_they_were(ran: Callable[..., Ran]) -> None:
     """Said on the terminal alone: the record and the ledger, which programs
     read, have no key for it."""
