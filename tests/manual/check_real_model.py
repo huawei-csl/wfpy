@@ -171,10 +171,10 @@ def _stub_modules() -> Iterator[tuple[str, Path]]:
         if path.name == "_wfpy_stub.py":
             continue
         parts = list(path.relative_to(STUBS).with_suffix("").parts)
-        if parts[0] in ("_peft", "_video", "_sentencepiece", "_ftfy"):
+        if parts[0] in ("_peft", "_video", "_sentencepiece", "_ftfy", "_torchsde"):
             # Folders of packages a test can leave off a host's path: peft,
             # the video extra's imageio and imageio-ffmpeg, sentencepiece
-            # and protobuf, ftfy.
+            # and protobuf, ftfy, torchsde.
             parts.pop(0)
         if parts[-1] == "__init__":
             parts.pop()
@@ -211,6 +211,11 @@ def drift() -> int:
     differences: list[str] = []
     checked = 0
     for module_name, path in _stub_modules():
+        if not list(_defined(ast.parse(path.read_text(encoding="utf-8")))):
+            # A stand-in that defines nothing (torchsde's: found, never
+            # called) has nothing to hold to a library this interpreter
+            # may not have.
+            continue
         try:
             real_module = importlib.import_module(module_name)
         except ImportError as exc:
@@ -693,8 +698,14 @@ def drift() -> int:
             differences.append(f"{module_name} no longer says {text!r}")
     checked += 1
     differences += _wan_defaults_hold(host)
+    differences += _longest_sound_holds(host)
     checked += 1
     differences += _unguarded_packages_hold(host)
+    checked += 1
+    differences += _sound_pipelines_hold(host)
+    checked += 1
+    differences += _component_packages_hold(host)
+    checked += 1
     differences += _lazy_import_error_holds()
     checked += 2
     differences += _download_progress_holds()
@@ -892,6 +903,76 @@ def _unguarded_packages_hold(host: Any) -> list[str]:
     return said
 
 
+def _sound_pipelines_hold(host: Any) -> list[str]:
+    """`_model_host._makes_sound` against the library: each argument of
+    `_SECONDS_ARGUMENTS` is a length in seconds of a pipeline of diffusers
+    whose call takes no frame count, every class of diffusers' text-to-audio
+    auto mapping is one, and no class that makes frames is."""
+    import diffusers
+    from diffusers.pipelines import auto_pipeline
+
+    said = []
+    classes = [getattr(diffusers, n) for n in dir(diffusers) if n.endswith("Pipeline")]
+    for argument in host._SECONDS_ARGUMENTS:
+        if not any(
+            argument in host._call_parameters(c) and not host._makes_frames(c) for c in classes
+        ):
+            said.append(f"no sound pipeline of diffusers takes {argument}")
+    for name, cls in auto_pipeline.AUTO_TEXT2AUDIO_PIPELINES_MAPPING.items():
+        if not host._makes_sound(cls):
+            said.append(f"{cls.__name__} ({name}) is not read as a sound pipeline")
+    for cls in classes:
+        if host._makes_frames(cls) and host._makes_sound(cls):
+            said.append(f"{cls.__name__} makes frames and is read as a sound pipeline")
+    # Stable Audio's call: cancelled by its older callback (it has no
+    # callback_on_step_end), guided where guidance_scale > 1 with no
+    # attribute that says it (`_GUIDED_ABOVE_ONE`), its rate its VAE's.
+    from diffusers.pipelines.stable_audio import pipeline_stable_audio as sao
+
+    params = host._call_parameters(diffusers.StableAudioPipeline)
+    if "callback_on_step_end" in params or not {"callback", "callback_steps"} <= set(params):
+        said.append("StableAudioPipeline's call no longer takes callback and callback_steps alone")
+    text = inspect.getsource(sao)
+    for line in (
+        "do_classifier_free_guidance = guidance_scale > 1.0",
+        "callback(step_idx, t, latents)",
+        "audio = audio[:, :, waveform_start:waveform_end]",
+        "max_audio_length_in_s = self.transformer.config.sample_size * downsample_ratio / "
+        "self.vae.config.sampling_rate",
+        "is longer than the model maximum possible length",
+    ):
+        if line not in text:
+            said.append(f"pipeline_stable_audio.py no longer says {line!r}")
+    if not any(n.startswith("StableAudio") for n in host._GUIDED_ABOVE_ONE):
+        said.append("_GUIDED_ABOVE_ONE leaves Stable Audio out")
+    return said
+
+
+def _component_packages_hold(host: Any) -> list[str]:
+    """`_model_host.COMPONENT_PACKAGES` against the library: each class of
+    ``utils/dummy_torch_and_torchsde_objects.py`` (a stand-in that raises
+    without torchsde) is an entry, and each entry is such a class, with
+    the words of its error."""
+    from diffusers.utils import dummy_torch_and_torchsde_objects as dummies
+    from diffusers.utils import import_utils
+
+    library = {
+        name
+        for name, value in vars(dummies).items()
+        if isinstance(value, type) and getattr(value, "_backends", None) == ["torch", "torchsde"]
+    }
+    table = {n for n, needs in host.COMPONENT_PACKAGES.items() if ("torchsde", "torchsde") in needs}
+    said = []
+    if library != table:
+        said.append(
+            f"torchsde's stand-ins are {sorted(library)}, COMPONENT_PACKAGES {sorted(table)}"
+        )
+    words = "requires the torchsde library but it was not found in your environment"
+    if words not in import_utils.TORCHSDE_IMPORT_ERROR:
+        said.append(f"TORCHSDE_IMPORT_ERROR no longer says {words!r}")
+    return said
+
+
 def _lazy_import_error_holds() -> list[str]:
     """The stand-in's error for a class whose module imports a package that
     is present and broken (``diffusers.__getattr__`` of the stubs): the
@@ -908,6 +989,49 @@ def _lazy_import_error_holds() -> list[str]:
     for module in ("pipeline_wan", "pipeline_wan_i2v"):
         if "if is_ftfy_available():\n    import ftfy" not in (root / f"{module}.py").read_text():
             said.append(f"diffusers.pipelines.wan.{module} no longer imports ftfy where found")
+    return said
+
+
+def _longest_sound_holds(host: Any) -> list[str]:
+    """`_model_host.longest_sound`: the defaults `SOUND_CONFIG_DEFAULTS`
+    gives a config that leaves a value out, against the library's
+    ``__init__`` of each, the lines of Stable Audio's call and of its VAE
+    that compute the longest sound, and the figure on Stable Audio Open's
+    configs (47.55 s) by the engine and by the library's own expression."""
+    import diffusers
+    from diffusers.models.autoencoders import autoencoder_oobleck
+    from diffusers.pipelines.stable_audio import pipeline_stable_audio
+
+    owners = {
+        "sample_size": diffusers.StableAudioDiTModel,
+        "downsampling_ratios": diffusers.AutoencoderOobleck,
+        "sampling_rate": diffusers.AutoencoderOobleck,
+    }
+    said = []
+    for key, value in host.SOUND_CONFIG_DEFAULTS.items():
+        real = inspect.signature(owners[key].__init__).parameters[key].default
+        if (tuple(real) if isinstance(real, list) else real) != value:
+            said.append(f"{owners[key].__name__}'s {key} defaults to {real!r}, not {value!r}")
+    for name in host.LONGEST_SOUND_FROM:
+        if not hasattr(diffusers, name):
+            said.append(f"diffusers has no {name}")
+    for module, line in (
+        (pipeline_stable_audio, "downsample_ratio = self.vae.hop_length"),
+        (pipeline_stable_audio, "max_audio_length_in_s = self.transformer.config.sample_size "
+         "* downsample_ratio / self.vae.config.sampling_rate"),
+        (autoencoder_oobleck, "self.hop_length = int(np.prod(downsampling_ratios))"),
+    ):  # fmt: skip
+        if line not in inspect.getsource(module):
+            said.append(f"{module.__name__} no longer says {line!r}")
+    longest = host.longest_sound(
+        "StableAudioPipeline",
+        lambda: ({}, [{"sample_size": 1024}],
+                 {"downsampling_ratios": [2, 4, 4, 8, 8], "sampling_rate": 44100}),
+    )  # fmt: skip
+    vae = diffusers.AutoencoderOobleck()
+    library = 1024 * vae.hop_length / vae.config.sampling_rate
+    if longest is None or longest[0] != library:
+        said.append(f"longest_sound says {longest!r} of Stable Audio Open, the library {library}")
     return said
 
 

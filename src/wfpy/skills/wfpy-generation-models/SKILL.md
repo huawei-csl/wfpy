@@ -37,6 +37,7 @@ Know these before searching, and ask only for what the person has not said:
 | part of a picture repainted, inside a mask | `inpainting` |
 | a video from a text | `text-to-video` |
 | a video that starts from a picture | `image-to-video` |
+| a sound from a text | `text-to-audio` (Stable Audio Open runs; it is gated: say they accept its licence on its page and name a token's variable in `token_env`) |
 
 And whether a licence matters to them (commercial use, for one). Do not ask for a style:
 where they named one, or a family of models, put it in the search's words; where they

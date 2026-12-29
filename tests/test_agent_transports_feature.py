@@ -224,7 +224,7 @@ def test_the_refused_values_of_a_field_it_takes_are_refused() -> None:
     _class(outputValidators=[{"cmd": "true", "args": ["{file}"]}])
 
 
-@pytest.mark.parametrize("kind", ["image", "video"])
+@pytest.mark.parametrize("kind", list(gen.KINDS))
 def test_each_kind_has_its_extensions_and_its_limit(kind: str) -> None:
     said = LOCAL["kinds"][kind]
     for ext in said["extensions"]:
@@ -288,7 +288,7 @@ def test_an_option_said_taken_is_taken_with_a_value_of_its_type(transport: str, 
     # table of names to numbers: types an editor knows.
     said_as = {"sampler": "str", "loras": "table"}
     assert said["type"] == said_as.get(key, gen.OPTIONS[key].kind)
-    ext = ".png" if "image" in said["kinds"] else ".gif"
+    ext = {"image": ".png", "video": ".gif", "audio": ".wav"}[said["kinds"][0]]
     images = ("Ref",) if said["type"] == "roles" or said.get("needsRole") else ()
     options = {key: _valid(key, said)}
     if said.get("needsRole"):
@@ -337,7 +337,7 @@ def test_shift_says_its_bound_as_exclusive_and_0_is_refused_where_the_class_is_m
         for key, entry in FEATURE["transports"][t]["options"].items()
         if entry.get("minExclusive")
     ]
-    assert set(others) == {"shift"}
+    assert set(others) == {"shift", "seconds"}
 
 
 def test_a_sampler_is_one_of_the_names_said() -> None:
@@ -397,6 +397,65 @@ def test_an_option_for_video_only_is_said_so() -> None:
         _class(options={"vae_tiling": False})
 
 
+def test_the_kinds_are_one_table_the_host_holds_too() -> None:
+    """The kinds an agent can be, in the feature, the decorator and the
+    host's own table (`_model_host.KIND_EXTS`, which imports nothing of
+    wfpy): a new kind is an entry of `gen.KINDS`."""
+    assert list(LOCAL["kinds"]) == list(gen.KINDS) == list(host_program.KIND_EXTS)
+    for name, kind in gen.KINDS.items():
+        assert tuple(LOCAL["kinds"][name]["extensions"]) == kind.exts
+        assert host_program.KIND_EXTS[name] == kind.exts
+        assert gen.DEFAULT_TIMEOUT_MS[name] == kind.timeout_ms
+    with pytest.raises(TypeError) as err:
+        _class(ext=".txt")
+    for kind in gen.KINDS.values():
+        assert f"({', '.join(kind.exts)})" in str(err.value)
+
+
+def test_an_audio_agent_takes_seconds_and_no_option_of_a_picture() -> None:
+    """``seconds`` (more than 0, at most 600) is an audio agent's only option of its
+    own; a size, frames, a sampler, roles and the rest of a picture's are
+    refused in words that say it makes sounds."""
+    said = LOCAL["options"]["seconds"]
+    assert said == {
+        "type": "number", "kinds": ["audio"], "min": 0, "minExclusive": True, "max": 600
+    }  # fmt: skip
+    audio_only = sorted(k for k, s in LOCAL["options"].items() if s["kinds"] == ["audio"])
+    assert audio_only == ["seconds"]
+    for ext in gen.AUDIO_EXTS:
+        made = _class(ext=ext, options={"seconds": 4.5, "steps": 10, "seed": 3})
+        assert made._wfpy_meta.agent_spec.timeout_ms == 600_000
+    for value in (0, -1.0):
+        with pytest.raises(TypeError, match="option 'seconds' must be more than 0"):
+            _class(ext=".wav", options={"seconds": value})
+    with pytest.raises(TypeError, match="is for audio agents, and this one makes images"):
+        _class(options={"seconds": 2})
+    taken = {k for k, s in LOCAL["options"].items() if "audio" in s["kinds"]}
+    assert taken == {
+        "seed", "steps", "guidance", "negative_prompt", "revision", "variant", "shift",
+        "seconds", "extra",
+    }  # fmt: skip
+    for key, value in (
+        ("size", "64x64"), ("frames", 9), ("fps", 8), ("sampler", "euler"),
+        ("loras", {"a": 1}), ("vae_tiling", True), ("strength", 0.5),
+    ):  # fmt: skip
+        with pytest.raises(TypeError, match=f"option '{key}' is for .*this one makes sounds$"):
+            _class(ext=".wav", options={key: value})
+    with pytest.raises(TypeError, match=r"\['num_waveforms_per_prompt'\] is an argument the "
+                       "transport sets itself: use one output port for each sound"):  # fmt: skip
+        _class(ext=".wav", options={"extra": {"num_waveforms_per_prompt": 2}})
+    with pytest.raises(TypeError, match="sets itself for audio agents, and this one makes images"):
+        _class(options={"extra": {"audio_end_in_s": 2}})
+
+
+def test_an_audio_agent_takes_no_image_input_and_runs_on_local_only() -> None:
+    with pytest.raises(TypeError, match="an audio agent takes no image input"):
+        _class(ext=".wav", images=("Ref",))
+    with pytest.raises(TypeError, match="a video or audio agent runs on transport='local'"):
+        _class(transport="http-media", ext=".wav")
+    assert "audio" not in HTTP["kinds"]
+
+
 def test_vae_tiling_is_a_bool_said_on_by_default() -> None:
     """A video's decode runs out of a GPU of 32 GB untiled at CogVideoX-2b's
     defaults: the schema says the default an agent that gives none has."""
@@ -419,7 +478,7 @@ def test_a_sampler_is_for_images_and_its_refusal_on_a_video_says_why() -> None:
         "every scheduler of the table drops"
     )
     # The host refuses one in the same words.
-    assert gen._ONE_KIND_WHY["sampler"] == host_program._NO_SAMPLER
+    assert gen._ONE_KIND_WHY["video"]["sampler"] == host_program._NO_SAMPLER
 
 
 def test_loras_on_a_video_are_refused_with_the_reason() -> None:
@@ -431,7 +490,7 @@ def test_loras_on_a_video_are_refused_with_the_reason() -> None:
         "layers its file has weights for, counted against the layers that took it) is held to "
         "image pipelines, and to no video model's transformer"
     )
-    assert gen._ONE_KIND_WHY["loras"] == host_program._NO_VIDEO_LORA
+    assert gen._ONE_KIND_WHY["video"]["loras"] == host_program._NO_VIDEO_LORA
 
 
 @pytest.mark.parametrize(

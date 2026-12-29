@@ -299,7 +299,8 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   such a model would load whole and fail at its first prompt), with the
   line that installs it; a package of the image-to-video form alone is said
   under `image-to-video`, an agent that gives no reference being no
-  refusal. The packages are the host's interpreter's to say, so a model of
+  refusal; and `length` where a sound agent's `options["seconds"]` is past
+  the longest sound the model's configs say it makes (`longest_sound`). The packages are the host's interpreter's to say, so a model of
   such a class is asked of its host even where its note holds. Read from the model's folder on this
   machine or in the cache (its note's folder with the standard library;
   where the answer needs the library, a CogVideoX class, in the model's own
@@ -321,7 +322,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
 - `refusals`: each refusal of `refusedAtLoad` in the words a person reads,
   one object each, from which the text of the run's refusal and of `list
   --check` is made (so the two never differ):
-  - `kind`: `image-to-video`, `dtype` or `packages`;
+  - `kind`: `image-to-video`, `dtype`, `packages` or `length` (a sound
+    agent's `options["seconds"]` past the most its model makes, read from
+    the model's configs);
   - `agent`: the agent refused (an agent that gives the model a picture), or
     null where the refusal is the model's own (a dtype, its class's package)
     or no agent is named (`list --check`);
@@ -453,7 +456,15 @@ wfpy models inspect REPO [--revision R] [--variant V] [--task TASK] [--token-env
 ```
 
 `TASK` is one of `text-to-image` (the default of `search`), `image-to-image`,
-`inpainting`, `text-to-video` and `image-to-video`. An image-to-image or
+`inpainting`, `text-to-video`, `image-to-video` and `text-to-audio`. A model
+whose pipeline's call takes a length in seconds and no frame count is a
+sound model (`kind` `audio`, form `text-to-audio`), read as a load of an
+audio agent reads it: Stable Audio Open's layout `runs`, and its scheduler's
+package, torchsde, is among `packages` (`class` the scheduler's, `form`
+null). A gated repository whose files the hub refused says `access`
+`refused` and, in `reason`, to accept the licence on the model's page and
+give a token's variable to `--token-env`; a download the hub refuses so is
+`no-access`. An image-to-image or
 inpainting agent loads a text-to-image model and makes its form with
 diffusers' `from_pipe`, so `search` lists text-to-image models for those
 three, and says whether diffusers has the form's pipeline for each. A

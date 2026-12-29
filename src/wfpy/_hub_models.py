@@ -23,7 +23,14 @@ import re
 from typing import Any
 
 #: The forms ``--task`` takes (`_model_host.HUB_TASKS`).
-TASKS = ("text-to-image", "image-to-image", "inpainting", "text-to-video", "image-to-video")
+TASKS = (
+    "text-to-image",
+    "image-to-image",
+    "inpainting",
+    "text-to-video",
+    "image-to-video",
+    "text-to-audio",
+)
 #: A search's verdict on a row: its class is one the engine runs for the
 #: form (``candidate``; ``inspect`` reads the rest), it is not
 #: (``refused``), or the listing does not say (``unknown``).
@@ -357,6 +364,7 @@ def options_taken(
     kind: str,
     shift: dict[str, Any] | None = None,
     frames_rule: str | None = None,
+    longest_sound: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The options of ``_generation_runtime.OPTIONS`` that give an argument
     of a pipeline's call (``OWNED_ARGUMENTS``), split into those this call
@@ -365,7 +373,9 @@ def options_taken(
     the call takes. ``shift`` is the scheduler's (the host's ``shift``:
     taken where its verdict is ``takes``, not taken where ``refused``, in
     neither list where not read), said in ``shift``; ``frames_rule`` the
-    frame counts a video comes back as, said in ``forms.frames.rule``."""
+    frame counts a video comes back as, said in ``forms.frames.rule``;
+    ``longest_sound`` the most seconds of sound the model makes (the host's
+    ``longestSound``, from its configs), said in ``forms.seconds``."""
     from wfpy._generation_runtime import LOCAL_TRANSPORT, OPTIONS, OWNED_ARGUMENTS
 
     gives: dict[str, list[str]] = {}
@@ -402,6 +412,13 @@ def options_taken(
         answer["shift"] = shift
     if frames_rule and "frames" in answer["forms"]:
         answer["forms"]["frames"]["rule"] = frames_rule
+    if longest_sound and "seconds" in answer["forms"]:
+        most = longest_sound["seconds"]
+        answer["forms"]["seconds"]["max"] = most
+        answer["forms"]["seconds"]["rule"] = (
+            f"this model makes at most {most:g} seconds of sound ({longest_sound['from']}); a "
+            "longer one is refused before the run"
+        )
     return answer
 
 
@@ -608,7 +625,7 @@ def inspect(
         **{
             k: v
             for k, v in reply.items()
-            if k not in ("forms", "checks", "card", "shift", "framesRule")
+            if k not in ("forms", "checks", "card", "shift", "framesRule", "longestSound")
         },
         "verdict": verdict,
         "code": code,
@@ -617,7 +634,13 @@ def inspect(
         "forms": forms,
         "memory": memory,
         "options": (
-            options_taken(parameters, kind, reply.get("shift"), reply.get("framesRule"))
+            options_taken(
+                parameters,
+                kind,
+                reply.get("shift"),
+                reply.get("framesRule"),
+                reply.get("longestSound"),
+            )
             if verdict == "runs"
             else None
         ),

@@ -384,7 +384,7 @@ def test_inspect_of_a_gated_model_says_it_is_gated_and_reads_no_file(
     assert status == 0, err
     assert (found["gated"], found["gatedHow"]) == (True, "manual")
     assert found["verdict"] == "unknown"
-    assert "accepted its conditions on the hub" in found["reason"]
+    assert "accepted its licence, and wfpy sent no token" in found["reason"]
     # Its class from the listing, its files' names from the hub: still said.
     assert (found["pipeline"], found["pipelineFrom"]) == ("StableDiffusionXLPipeline", "listing")
     assert found["safetensors"] is True and found["variants"] == ["fp16"]
@@ -440,7 +440,9 @@ def test_inspect_of_a_gated_model_with_a_token_whose_account_has_access_answers_
         monkeypatch, capsys, "inspect", "org/vega", "--token-env", "WFPY_TEST_HUB_TOKEN",
         "--workspace", workspace, "--json",
     )  # fmt: skip
-    assert found["access"] == "refused" and "WFPY_TEST_HUB_TOKEN was refused" in found["reason"]
+    assert found["access"] == "refused"
+    said = "The hub refused the token in WFPY_TEST_HUB_TOKEN for the model org/vega"
+    assert said in found["reason"]
     assert "check that the token in WFPY_TEST_HUB_TOKEN" in found["accessSteps"][2]
     # A variable the host has not: one error line.
     status, out, err = _hub(
@@ -1418,6 +1420,42 @@ def test_the_headers_are_read_within_their_count_their_deadline_and_each_ones_ti
     said = _model_host._hub_loaded(slow, "org/m", COMMIT, weights(5), "float16", False, "open")
     assert said["loadedFrom"] == "sizes" and "longer than 0.2 s" in said["loadedWhy"]
     assert len(slow.calls) < 5 and all(c["timeout"] <= 0.2 for c in slow.calls)
+
+
+def test_inspect_and_search_read_a_sound_model_as_audio_that_runs(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pipeline whose call takes a length in seconds is a sound model
+    (``kind`` ``audio``, form ``text-to-audio``): Stable Audio Open's layout
+    runs, read from its index and configs, and its scheduler's package,
+    torchsde, is said among the packages; ``--task text-to-audio`` lists
+    the hub's text-to-audio rows."""
+    from test_generation_sound import _audio_pipeline
+
+    repo = tmp_path / "hub" / "org--sound"
+    _audio_pipeline(repo / "files")
+    (repo / "commit").write_text(COMMIT)
+    _listed(tmp_path, "org/sound", downloads=9, pipeline_tag="text-to-audio",
+            tags=["diffusers"])  # fmt: skip
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/sound", "--workspace", workspace, "--json"
+    )
+    assert status == 0, found
+    assert (found["kind"], found["form"], found["verdict"], found["code"]) == (
+        "audio", "text-to-audio", "runs", None
+    )  # fmt: skip
+    assert {"class": "CosineDPMSolverMultistepScheduler", "form": None, "package": "torchsde",
+            "installed": True} in found["packages"]  # fmt: skip
+    status, rows, _ = _hub(
+        monkeypatch, capsys, "search", "--task", "text-to-audio", "--workspace", workspace,
+        "--json",
+    )  # fmt: skip
+    assert status == 0, rows
+    assert [(r["model"], r["verdict"]) for r in rows["models"]] == [("org/sound", "candidate")]
 
 
 def test_inspect_refuses_a_sentencepiece_tokenizer_the_hosts_python_cannot_read(

@@ -1,6 +1,6 @@
 """Generation agents: an ``@agent`` whose transport runs a generation model.
 
-A generation model (an image or a video model) is an agent: the actor that
+A generation model (an image, a video or a sound model) is an agent: the actor that
 owns the model across firings (docs/proposals/generation-agents.md). It does
 not converse. Its prompt is a template filled from its text inputs, its image
 inputs reach the model by their paths, and each output port gets one file per
@@ -44,8 +44,36 @@ HTTP_MEDIA_TRANSPORT = "http-media"
 #: names one is refused (none in this version).
 _NOT_BUILT: tuple[str, ...] = ()
 
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
-VIDEO_EXTS = (".mp4", ".gif")
+
+@dataclasses.dataclass(frozen=True)
+class Kind:
+    """What a generation agent makes, decided by its output ports'
+    extensions: one kind an agent (`output_medium`)."""
+
+    #: The output ports' extensions that make an agent of this kind.
+    exts: tuple[str, ...]
+    #: ``timeout_ms`` when the agent gives none.
+    timeout_ms: int
+    #: What the kind's agents make, in a sentence: "this one makes {made}".
+    made: str
+    #: What an engine of this version makes of it from a real model
+    #: (`agent_transports`' ``status``): ``available``, or ``notBuilt`` with
+    #: ``note``, what a run says.
+    status: dict[str, str]
+
+
+#: The kinds, in the order a message lists them: the decorator's checks,
+#: the feature (`agent_transports`), the static reading of a class
+#: (`_agent_source.output_kind`) and the documents' tests read this table,
+#: so that a new kind is an entry here and its options' ``media``.
+KINDS: dict[str, Kind] = {
+    "image": Kind((".png", ".jpg", ".jpeg", ".webp"), 600_000, "images", {"status": "available"}),
+    "video": Kind((".mp4", ".gif"), 3_600_000, "videos", {"status": "available"}),
+    "audio": Kind((".wav", ".flac", ".mp3", ".ogg"), 600_000, "sounds", {"status": "available"}),
+}
+IMAGE_EXTS = KINDS["image"].exts
+VIDEO_EXTS = KINDS["video"].exts
+AUDIO_EXTS = KINDS["audio"].exts
 ROLES = ("reference", "mask", "control")
 #: The longest side ``size`` takes: eight times the 1024 of the largest image
 #: of the models the proposal names, so that a mistyped size is refused when
@@ -55,12 +83,15 @@ MAX_SIDE = 8192
 
 #: ``timeout_ms`` when the agent gives none: a conversing agent's is unchanged.
 CONVERSING_TIMEOUT_MS = 120_000
-DEFAULT_TIMEOUT_MS = {"image": 600_000, "video": 3_600_000}
+DEFAULT_TIMEOUT_MS = {name: kind.timeout_ms for name, kind in KINDS.items()}
 
 _BOTH = GENERATION_TRANSPORTS
 _LOCAL = (LOCAL_TRANSPORT,)
 _HTTP = ("http-media",)
-_MEDIA = ("image", "video")
+_MEDIA = tuple(KINDS)
+#: The kinds that make pictures, whose options (a size, roles of image
+#: inputs) a sound has no use for.
+_PICTURES = ("image", "video")
 
 
 #: The names ``options["sampler"]`` takes: wfpy's table of samplers, each a
@@ -95,15 +126,15 @@ class OptionRule:
 
 #: The keys of ``options=``, by transport and medium (the proposal's table).
 OPTIONS: dict[str, OptionRule] = {
-    "size": OptionRule("size", _BOTH),
+    "size": OptionRule("size", _BOTH, media=_PICTURES),
     "seed": OptionRule("int", _BOTH, low=0),
     "steps": OptionRule("int", _BOTH, low=1),
     "guidance": OptionRule("number", _BOTH, low=0),
     "negative_prompt": OptionRule("str", _BOTH),
-    "roles": OptionRule("roles", _BOTH),
+    "roles": OptionRule("roles", _BOTH, media=_PICTURES),
     "frames": OptionRule("int", _BOTH, media=("video",), low=1),
     "fps": OptionRule("int", _BOTH, media=("video",), low=1),
-    "strength": OptionRule("number", _LOCAL, low=0, high=1),
+    "strength": OptionRule("number", _LOCAL, media=_PICTURES, low=0, high=1),
     "revision": OptionRule("str", _LOCAL),
     "variant": OptionRule("str", _LOCAL),
     "sampler": OptionRule("sampler", _LOCAL, media=("image",)),
@@ -112,6 +143,12 @@ OPTIONS: dict[str, OptionRule] = {
     "shift": OptionRule("number", _LOCAL, low=0, low_exclusive=True),
     "loras": OptionRule("loras", _LOCAL, media=("image",)),
     "vae_tiling": OptionRule("bool", _LOCAL, media=("video",)),
+    # A sound's length in seconds, more than 0; without it, the pipeline's
+    # own (`_model_host._SECONDS_ARGUMENTS`).
+    # at most the longest sound wfpy writes (`_model_host.SOUND_MAX_SECONDS`).
+    "seconds": OptionRule(
+        "number", _LOCAL, media=("audio",), low=0, low_exclusive=True, high=600
+    ),
     "quality": OptionRule("str", _HTTP),
     "background": OptionRule("str", _HTTP),
     "moderation": OptionRule("str", _HTTP),
@@ -154,13 +191,19 @@ OWNED_ARGUMENTS = {
     "frames": "options['frames']",
     "frame_rate": "options['fps']",
     "num_videos_per_prompt": "one output port for each video",
+    "num_waveforms_per_prompt": "one output port for each sound",
+    "audio_end_in_s": "options['seconds']",
+    "audio_length_in_s": "options['seconds']",
+    "audio_duration_s": "options['seconds']",
+    "audio_duration": "options['seconds']",
+    "duration": "options['seconds']",
 }
 
-#: Why an option is for one kind only, where the kind alone does not say it:
-#: the decorator's refusal adds it (`_check_options`), and the model host
-#: refuses a video's ``sampler`` and ``loras`` in the same words
+#: Why an option is not for a kind, by kind, where the kind alone does not
+#: say it: the decorator's refusal adds it (`_check_options`), and the model
+#: host refuses a video's ``sampler`` and ``loras`` in the same words
 #: (``_model_host._NO_SAMPLER``, ``_model_host._NO_VIDEO_LORA``).
-_ONE_KIND_WHY = {
+_ONE_KIND_WHY: dict[str, dict[str, str]] = {"video": {
     "sampler": (
         "a video model takes no sampler of wfpy's table in this version: Wan's, LTX's and "
         "Sana's schedulers are of flow matching, and CogVideoX's shifts its noise schedule "
@@ -171,7 +214,7 @@ _ONE_KIND_WHY = {
         "is taken whole (the layers its file has weights for, counted against the layers that "
         "took it) is held to image pipelines, and to no video model's transformer"
     ),
-}
+}}  # fmt: skip
 
 #: The arguments ``OWNED_ARGUMENTS`` names that only one kind's pipeline
 #: takes: an agent of the other kind is told the transport sets it for that
@@ -183,6 +226,12 @@ _OWNED_BY_KIND = {
     "num_videos_per_prompt": "video",
     "num_images_per_prompt": "image",
     "mask_image": "image",
+    "num_waveforms_per_prompt": "audio",
+    "audio_end_in_s": "audio",
+    "audio_length_in_s": "audio",
+    "audio_duration_s": "audio",
+    "audio_duration": "audio",
+    "duration": "audio",
 }
 
 #: Fields that say the agent converses or uses tools, which a model would not
@@ -344,12 +393,8 @@ def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
 
 
 #: What of each kind an engine of this version makes from a real model:
-#: ``available``, or ``notBuilt`` with what a run says (none in this
-#: version: the diffusers engine makes images and videos).
-_KIND_STATUS: dict[str, dict[str, str]] = {
-    "image": {"status": "available"},
-    "video": {"status": "available"},
-}
+#: ``available``, or ``notBuilt`` with what a run says (`Kind.status`).
+_KIND_STATUS: dict[str, dict[str, str]] = {name: kind.status for name, kind in KINDS.items()}
 
 
 def agent_transports() -> dict[str, Any]:
@@ -383,7 +428,8 @@ def agent_transports() -> dict[str, Any]:
       ``textInputs``), which an agent with no text input does not have: it
       is refused when the class is made (``refusedWithoutTemplate``:
       ``noTextInput``); ``kinds``, what the output ports' extensions make
-      the agent (image or video), the limit each has when ``timeoutMs`` is
+      the agent (image, video or audio: `KINDS`), the limit each has when
+      ``timeoutMs`` is
       not given, and its ``status``: ``available``, or ``notBuilt`` when no
       engine of this version makes that kind from a model (``note`` says
       what a run does), which an editor does not offer; ``options``, each
@@ -451,7 +497,7 @@ def agent_transports() -> dict[str, Any]:
             },
             "kinds": {
                 kind: {
-                    "extensions": list(IMAGE_EXTS if kind == "image" else VIDEO_EXTS),
+                    "extensions": list(KINDS[kind].exts),
                     "timeoutMs": DEFAULT_TIMEOUT_MS[kind],
                     **_KIND_STATUS[kind],
                 }
@@ -492,16 +538,21 @@ def _ext(pd: Any) -> str:
     return str(getattr(pd, "ext", "") or "").strip().lower()
 
 
+def kind_of(exts: Any) -> str | None:
+    """The kind (`KINDS`) whose extensions hold every one of ``exts``, or
+    None: none given, or two kinds'."""
+    given = set(exts)
+    if not given:
+        return None
+    return next((name for name, kind in KINDS.items() if given <= set(kind.exts)), None)
+
+
 def output_medium(output_ports: dict[str, Any]) -> str | None:
-    """``image`` or ``video`` when every output is a file of that medium."""
-    exts = {_ext(pd) for pd in output_ports.values()}
+    """The kind (``image``, ``video``, ``audio``) when every output is a
+    file of that kind."""
     if not output_ports or not all(_is_file_port(pd) for pd in output_ports.values()):
         return None
-    if exts <= set(IMAGE_EXTS):
-        return "image"
-    if exts <= set(VIDEO_EXTS):
-        return "video"
-    return None
+    return kind_of(_ext(pd) for pd in output_ports.values())
 
 
 def default_timeout_ms(transport: Any, output_ports: dict[str, Any]) -> int:
@@ -602,9 +653,15 @@ def check_agent_class(
     medium = output_medium(meta.output_ports)
     if medium is None:
         raise no_medium(where)
-    if transport == HTTP_MEDIA_TRANSPORT and medium == "video":
+    if transport == HTTP_MEDIA_TRANSPORT and medium != "image":
         raise TypeError(
-            f"{where} makes images in this version of wfpy: a video agent runs on transport='local'"
+            f"{where} makes images in this version of wfpy: a video or audio agent runs on "
+            "transport='local'"
+        )
+    if medium == "audio" and image_roles(meta.input_ports, spec.options or {}):
+        raise TypeError(
+            f"{where} makes sounds, and an audio agent takes no image input in this version "
+            "of wfpy: its inputs are text"
         )
 
     options = spec.options or {}
@@ -625,10 +682,14 @@ def not_built(where: str) -> TypeError:
 
 def no_medium(where: str) -> TypeError:
     """The refusal of a class whose outputs say no one kind."""
+    kinds = [
+        f"{'an' if name[0] in 'aeiou' else 'a'} {name} extension ({', '.join(kind.exts)})"
+        for name, kind in KINDS.items()
+    ]
     return TypeError(
-        f"{where}: every output port must be a File port with an image extension "
-        f"({', '.join(IMAGE_EXTS)}), or every one a File port with a video extension "
-        f"({', '.join(VIDEO_EXTS)})"
+        f"{where}: every output port must be a File port with {kinds[0]}, "
+        + "".join(f"or every one a File port with {k}, " for k in kinds[1:-1])
+        + f"or every one a File port with {kinds[-1]}"
     )
 
 
@@ -668,8 +729,9 @@ def _check_options(where: str, transport: str, medium: str, options: Any, meta: 
                 f"{where}: no option {key!r}; the options it takes are {', '.join(taken)}"
             )
         if medium not in rule.media:
-            made = "images" if medium == "image" else "videos"
-            why = f": {_ONE_KIND_WHY[key]}" if key in _ONE_KIND_WHY else ""
+            made = KINDS[medium].made
+            why = _ONE_KIND_WHY.get(medium, {}).get(key)
+            why = f": {why}" if why else ""
             raise TypeError(
                 f"{where}: option {key!r} is for {' or '.join(rule.media)} agents, and this one "
                 f"makes {made}{why}"
@@ -774,7 +836,7 @@ def _check_extra(where: str, extra: dict[str, Any], medium: str = "image") -> No
         if key in OWNED_ARGUMENTS:
             kind = _OWNED_BY_KIND.get(key, medium)
             if kind != medium:
-                made = "images" if medium == "image" else "videos"
+                made = KINDS[medium].made
                 raise TypeError(
                     f"{where}: {said} is an argument the transport sets itself for {kind} "
                     f"agents, and this one makes {made}"
@@ -1380,7 +1442,8 @@ class LocalModels:
         self._said: dict[Any, Any] = {}
         #: An agent left out of the estimates, with the reason, said once.
         self.unread: list[str] = []
-        #: An agent whose model is no name the run can load (``UnknownModel``).
+        #: An agent whose model is no name the run can load (``UnknownModel``):
+        #: each refuses the run before it starts (`refuse_unknown`).
         self.unknown: list[str] = []
         #: The models loaded again in the run, by host's name: how many, and
         #: their loads' time in milliseconds.
@@ -1865,9 +1928,13 @@ def invoke_generation(
                 frames = _video_figures(item, asked, reply.get("framesRule"))
             # A video's each port is a call of its own, with its own time.
             took = item.get("ms", reply.get("inferenceMs", 0))
+            made = (
+                _sound_figures(item)
+                if medium == "audio"
+                else f"{item.get('width')}x{item.get('height')}{frames}"
+            )
             say(
-                f"[wfpy][agent] {instance} generated {port}: {item.get('width')}x"
-                f"{item.get('height')}{frames}, seed {seeds[port]}, "
+                f"[wfpy][agent] {instance} generated {port}: {made}, seed {seeds[port]}, "
                 f"{took} ms (waited {reply.get('waitMs', 0)} ms)"
             )
         debug_meta.update(
@@ -1915,8 +1982,7 @@ def invoke_generation(
         # A generation that failed, was cancelled or was killed leaves no file,
         # whole or in part, in the run's folders: by now its host has ended it,
         # or is dead.
-        for output in outputs:
-            Path(output["path"]).unlink(missing_ok=True)
+        _remove_outputs(outputs)
         if table is not None and getattr(exc, "code", None) == "not-cached":
             source = plan_options.get("source_path")
             lora = getattr(exc, "lora", None)
@@ -1930,9 +1996,21 @@ def invoke_generation(
         # An interrupt raised in this thread (a firing of a control body runs
         # on the scheduler's): the generation was ended as above, and the
         # interrupt goes on to the run.
-        for output in outputs:
-            Path(output["path"]).unlink(missing_ok=True)
+        _remove_outputs(outputs)
         raise
+
+
+def _remove_outputs(outputs: list[dict[str, Any]]) -> None:
+    """Remove what a generation that was not delivered left at its outputs'
+    paths: each file, and the hidden parts a sound is written through
+    (`_model_host.sound_parts`), which a worker killed while it wrote them
+    leaves (its ffmpeg, on Linux, is killed with it)."""
+    from wfpy._model_host import sound_parts
+
+    for output in outputs:
+        path = str(output["path"])
+        for each in (path, *sound_parts(path)):
+            Path(each).unlink(missing_ok=True)
 
 
 def parse_reply(response_text: str, output_ports: dict[str, Any]) -> dict[str, str]:
@@ -2200,6 +2278,14 @@ class _DownloadLines:
             lead = self._lead("downloading", named)
             self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
         self.restarts = max(self.restarts, len(event.get("restarted") or []))
+
+
+def _sound_figures(item: dict[str, Any]) -> str:
+    """What a sound's line says of it: its length, rate and channels, as
+    the reply gives them (``seconds``, ``sampleRate``, ``channels``)."""
+    channels = int(item.get("channels") or 0)
+    said = {1: "mono", 2: "stereo"}.get(channels, f"{channels} channels")
+    return f"{float(item.get('seconds') or 0):g} s, {item.get('sampleRate')} Hz, {said}"
 
 
 def _video_figures(item: dict[str, Any], asked: Any, rule: Any) -> str:
