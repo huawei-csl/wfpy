@@ -1528,11 +1528,13 @@ and Claude Code a turn as well.
   an output of the workflow as the source, or an input as the target, is refused
   too.
   - A port declared `direction="inout"` is accepted on either side in every
-    form. By an id or an expression it was held to the side its name gives, and
-    the graph said an error of such a connection that the file had.
+    form. By an id or an expression it was held to the side its name gives.
   - A port declared with no direction is written on either side when it is given
     as a port, as before, and the reply now warns of it
     (`port_without_direction`) and says what to write.
+- `{input_<port>}` in the `args` of an agent's `output_validators` may be the
+  attribute of an input with a name of its own, as well as the name. The
+  attribute stayed in the command as text.
 - An `@agent` or a `@tool` whose port has a name of its own (`A =
   Port[File](direction="in", name="Doc")`) fires and delivers. With such an
   input it never fired, and what it gave on such an output reached no node; a

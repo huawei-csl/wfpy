@@ -115,6 +115,24 @@ def _ports_checked(check: Any, output_ports: dict[str, Any]) -> list[str]:
     return [p for p, pd in output_ports.items() if _is_resource_type(pd.port_type)]
 
 
+def input_paths_by_word(file_inputs: dict[str, Any], input_ports: dict[str, Any]) -> dict[str, str]:
+    """The file staged for each input of an agent, under each word that a
+    validator's ``{input_<port>}`` may have for the port: its name, and an
+    attribute that holds it where no other input has that name
+    (`_action_keys.name_in`)."""
+    paths: dict[str, str] = {}
+    for name, given in file_inputs.items():
+        path = given.get("path") if isinstance(given, dict) else None
+        if path and isinstance(path, str) and os.path.isfile(path):
+            paths[name] = path
+    for port in input_ports.values():
+        for word in (port.attr_name, *port.aliases):
+            name = name_in(word, input_ports)
+            if name in paths:
+                paths[word] = paths[name]
+    return paths
+
+
 def validation_file_name(port_name: str, port: Any) -> str:
     """The file an agent saves the output of `port_name` to, to check it.
 
@@ -249,8 +267,9 @@ def _run_agent_output_validators(
 ) -> list[dict[str, Any]]:
     """Run configured output validators against materialized files.
 
-    If ``agent_input_paths`` is provided, ``{input_<PortName>}`` placeholders
-    in validator args are replaced with the staged file path for that input port.
+    If ``agent_input_paths`` is provided (`input_paths_by_word`), the
+    placeholders ``{input_<port>}`` in validator args are replaced with the
+    staged file path for that input port.
     """
 
     errors: list[dict[str, Any]] = []
@@ -299,7 +318,8 @@ def _run_cmd_validator(
     Supports the following placeholder substitutions in ``v.args``:
     - ``{file}`` → the materialized output file path
     - ``{file_dir}`` → the parent directory of the output file
-    - ``{input_<PortName>}`` → the staged file path of the named agent input port
+    - ``{input_<port>}`` → the staged file path of that agent input port, by
+      its name or by its attribute
       (only when ``agent_input_paths`` is provided and the port is present)
     """
 
