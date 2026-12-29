@@ -1311,10 +1311,25 @@ and Claude Code a turn as well.
   editor sends when a person draws, moves or pastes an edge), and the file
   then failed with a `NameError`. It checked the ends only when both came as
   expressions. An end that names no node is now refused in every form, in the
-  same words (`unknown node: <name>`), with nothing written.
+  same words, with nothing written: `unknown node: <name>` for a name that is
+  nowhere, and for a node the drawing shows and no line names (one of
+  `[Take() for ...]`) a sentence that says so and gives the line to write.
   `checkConnection` answered `connection_ok` for every form but an id, and
-  for a request with no end at all: it reads the forms `connect` takes, and
-  refuses one that leaves an end out.
+  for a request with no end at all: it now answers what `connect` answers to
+  the same request, and refuses one that leaves an end out.
+- The sidecar's `connect` wrote its line below the last plain assignment or
+  the last `connect()`, and answered `ok` when that was above the line that
+  makes a node it names (`x: Make = Make()`, `with open_one() as x`,
+  `x = Make()` below a `connect()`): the workflow then failed with an
+  `UnboundLocalError`. The line goes below what makes both nodes, however the
+  body names them. A node made inside a block that may not run (the body of a
+  `for` or a `while`, an `if`, a `try`, a `match`) is refused, with the block,
+  its line and the `connect(...)` to write there (code `node_not_sure`). The
+  same fault is gone from `wrapInIf`, `wrapInLoop` and `moveNode`, which left
+  a wrapped or moved node's connections above it, from `createIf` and
+  `createLoop`, whose condition or list could name a node made below, and from
+  `createNode`, whose expression could name a value of a block that may not
+  run.
 - A package a pipeline class calls at every prompt outside diffusers'
   check that it is installed is said before the load. Wan's image-to-video
   class (and VACE's, video-to-video's, Animate's, SkyReels-V2's, Helios's,

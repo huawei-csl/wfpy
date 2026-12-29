@@ -494,10 +494,42 @@ Use either `from_expr` / `to_expr` or structured `from_port` / `to_port`:
 }
 ```
 
-An end that names no node of the workflow is refused in every form, with
-nothing written: `unknown node: <name>`, code `parse_error`, the end in
-`details.endpoint`. `checkConnection` reads the same forms, and refuses a
-request that leaves an end out.
+The line is written below what makes both nodes, however the body names them
+(`x: Make = Make()`, `x, y = pair()`, `with open_one() as x`), in the scope
+asked for (`scope_control`, `scope_branch`), or in the workflow's own body
+where a node is made below that scope.
+
+An end no line can name is refused in every form, with nothing written, code
+`parse_error`, the end in `details.endpoint`:
+
+- a name that is nowhere: `unknown node: <name>`;
+- a node wfpy named itself, because the code gives it no name (one of
+  `[Take() for ...]`, or one made inside a `connect()`): a sentence that says
+  so and gives the line to write. The sidecar does not run the file: it says
+  this of any name wfpy would give a node of such a call, whichever number it
+  has.
+
+  ```text
+  'take_1' cannot be connected here. The code gives this node no name of its own. Give it one, for example `take_1 = Take()`, then draw the connection again.
+  ```
+
+A node that is made only inside a block that may not run (the body of a `for`
+or a `while`, an `if` without an `else` that makes it too, a `try`, a `match`)
+is refused with code `node_not_sure`, the node in `name` and the block's line
+in `line`:
+
+```text
+'x' cannot be connected here. The code makes 'x' inside the 'if' block at line 31, which may not run. Write `connect(x.Out, b.In)` in the file, inside that block and below 'x'.
+```
+
+Below a line that already reads `x`, it is connected. `wrapInIf`,
+`wrapInLoop`, `moveNode`, `createIf`, `createLoop` and the `expressions` of
+`createNode` follow the same rule and give the same code.
+
+`checkConnection` takes the same forms and gives the answer `connect` would,
+with nothing written; it also refuses a request that leaves an end out. In
+both, the direction, type and scope of the ports are checked only where both
+ends come as expressions or ids.
 
 ### Control nodes
 

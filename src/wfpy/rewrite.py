@@ -48,6 +48,7 @@ from wfpy.graph import (
     second_producer_notice,
 )
 from wfpy._source_text import python_literal, writable_between
+from wfpy._sure_names import Reading, State, bound_in, doubt_above, reads_of, sure_at
 from wfpy.types import (
     ResourceNames,
     port_side_by_name,
@@ -1162,12 +1163,54 @@ def _target_names(target: cst.BaseExpression) -> list[str]:
     return []
 
 
-def unknown_node_refusal(name: str, endpoint: str) -> tuple[str, str, dict[str, Any]]:
+#: What an expression is written as where its value is no node.
+_WRITTEN_VALUES = (
+    cst.BaseNumber,
+    cst.BaseString,
+    cst.BaseList,
+    cst.BaseSet,
+    cst.BaseDict,
+    cst.Tuple,
+    cst.GeneratorExp,
+    cst.Lambda,
+    cst.Comparison,
+    cst.UnaryOperation,
+    cst.BinaryOperation,
+)
+
+
+def _connect_calls(stmt: cst.CSTNode) -> list[cst.Call] | None:
+    """The `connect(...)` calls of a line that holds nothing else, else None."""
+    if not isinstance(stmt, cst.SimpleStatementLine):
+        return None
+    calls: list[cst.Call] = []
+    for small in stmt.body:
+        call = small.value if isinstance(small, cst.Expr) else None
+        if not isinstance(call, cst.Call) or not (
+            isinstance(call.func, cst.Name) and call.func.value == "connect"
+        ):
+            return None
+        calls.append(call)
+    return calls
+
+
+def unknown_node_refusal(
+    name: str, endpoint: str, made_by: str | None = None
+) -> tuple[str, str, dict[str, Any]]:
     """The code, message and details of a connection's refusal for its end
-    `endpoint`, whose node `name` the workflow does not have. Every form of a
-    connection is refused with these: the preflight of the sidecar and the
-    edit itself (`RewriteEngine._refuse_unknown_end`)."""
-    return "parse_error", f"unknown node: {name}", {"endpoint": endpoint}
+    `endpoint`, whose node `name` no line of the workflow can name. `made_by`
+    is the call that makes the node, where the drawing shows it under a name
+    wfpy gave it (`[Take() for ...]`: `take`, `take_1`); without it the name
+    is nowhere, in the code or in the drawing."""
+    message = f"unknown node: {name}"
+    if made_by is not None:
+        # `child = child()` would hide the workflow it calls.
+        given = f"{name}_node" if made_by.partition("(")[0] == name else name
+        message = (
+            f"'{name}' cannot be connected here. The code gives this node no name of its own. "
+            f"Give it one, for example `{given} = {made_by}`, then draw the connection again."
+        )
+    return "parse_error", message, {"endpoint": endpoint}
 
 
 def _block_bindings(body: Sequence[cst.BaseStatement]) -> dict[str, tuple[str, cst.CSTNode]]:
@@ -2773,6 +2816,157 @@ class RewriteEngine:
         updated = body[:idx] + [stmt] + body[idx:]
         return self._strip_placeholder_pass(updated)
 
+    def _place(
+        self,
+        fn: cst.FunctionDef,
+        block: cst.IndentedBlock,
+        kind: str,
+        reads: Sequence[cst.BaseExpression],
+        what: str | None,
+        by_hand: str,
+        *,
+        lines: bool = True,
+    ) -> int:
+        """The index in `block`, a block of workflow `fn`, where a new
+        statement that reads `reads` goes: where one of its `kind` goes by the
+        look of the block (`_find_insert_index`), and below every statement of
+        the block that binds a name it reads. Where a name is not sure to be
+        bound there (`_sure_names`), it goes right below the last such
+        statement, or at the first place further down where every name is.
+        Refused when there is none, since the file would be written and the
+        workflow then fail as it is built (`_refuse_in_doubt`, which takes
+        `what`, `by_hand` and `lines`)."""
+        body = list(block.body)
+        local = self._names_bound_in(fn)
+        names = [name for expr in reads for name in _free_names(expr) if name in local]
+        below = 0
+        for index, stmt in enumerate(body):
+            if not bound_in(stmt).isdisjoint(names):
+                below = index + 1
+        at = max(self._find_insert_index(body, kind), below)
+        assert isinstance(fn.body, cst.IndentedBlock)
+        places: list[int] = [at, below, *range(at + 1, len(body) + 1)]
+        for place in places if names else ():
+            sure = sure_at(fn.body, block, place, _param_names(fn))
+            if sure is not None and sure.issuperset(names):
+                return place
+        self._refuse_in_doubt(fn, block, at, names, what, by_hand, lines=lines)
+        return at
+
+    def _refuse_in_doubt(
+        self,
+        fn: cst.FunctionDef,
+        block: cst.IndentedBlock,
+        at: int,
+        names: Sequence[str],
+        what: str | None,
+        by_hand: str,
+        *,
+        lines: bool = True,
+    ) -> None:
+        """Refuse a line at index `at` of `block` that reads one of `names`,
+        names workflow `fn` binds, where it is not sure to be bound. The
+        message is what a person reads: `what` was not done (by default, that
+        the name cannot be connected), why, and `by_hand`, what to do in the
+        file. `lines` is False where `fn` is no longer as the file has it, so
+        that no line of it is said."""
+        assert isinstance(fn.body, cst.IndentedBlock)
+        local = self._names_bound_in(fn)
+        sure = sure_at(fn.body, block, at, _param_names(fn))
+        for name in names:
+            if sure is not None and name in sure:
+                continue
+            said = what or f"'{name}' cannot be connected here"
+            line: int | None = None
+            if sure is None:
+                why = (
+                    "It would go below a 'return' or a 'raise', and nothing there runs. "
+                    f"{by_hand}, above that line."
+                )
+            else:
+                where = doubt_above(fn.body, block, at, name)
+                if lines:
+                    line = self._line_of(where) if where is not None else local[name]
+                why = self._why_in_doubt(name, where, line, by_hand)
+            raise RewriteError(
+                message=f"{said}. {why}",
+                diagnostic={
+                    "code": "node_not_sure",
+                    "name": name,
+                    **({"line": line} if line is not None else {}),
+                },
+            )
+
+    def _why_in_doubt(
+        self, name: str, where: cst.CSTNode | None, line: int | None, by_hand: str
+    ) -> str:
+        """Why `name` is not sure to be bound, and what to do about it: `where`,
+        at `line`, leaves it in doubt (`doubt_above`)."""
+        from wfpy._unread_blocks import block_kind
+
+        at = f" at line {line}" if line is not None else ""
+        if where is None:
+            return (
+                f"The code makes '{name}'{at}, below where this goes. "
+                f"Move '{name}' up in the file, then try again."
+            )
+        kind = block_kind(where) or ("with" if isinstance(where, cst.With) else None)
+        if kind is None:
+            above = f"line {line}" if line is not None else "a line above"
+            return f"After {above} there may be no '{name}'. {by_hand}, where there is one."
+        runs = "may not run to its end" if kind in ("try", "with") else "may not run"
+        return (
+            f"The code makes '{name}' inside the '{kind}' block{at}, which {runs}. "
+            f"{by_hand}, inside that block and below '{name}'."
+        )
+
+    def _below_their_nodes(
+        self, fn: cst.FunctionDef, moved: set[str], what: str, *, lines: bool = True
+    ) -> cst.FunctionDef:
+        """`fn`, an edited workflow whose nodes `moved` were put further down,
+        with each `connect()` of its body that now stands above such a node
+        put below it, where a new one goes (`_place`). Refused when another
+        line reads the node there: what that line does is not known."""
+        assert isinstance(fn.body, cst.IndentedBlock)
+        early: list[tuple[cst.BaseStatement, str]] = []
+
+        def look(stmt: cst.BaseStatement, state: State) -> None:
+            for name in sorted(moved & reads_of(stmt)):
+                if state is not None and name not in state:
+                    early.append((stmt, name))
+                    return
+
+        Reading(look).suite(fn.body, frozenset(_param_names(fn)))
+        lifted: list[cst.SimpleStatementLine] = []
+        for stmt, name in early:
+            if _connect_calls(stmt) is None or not any(stmt is own for own in fn.body.body):
+                line = self._line_of(stmt) if lines else None
+                written = self.module.code_for_node(stmt).strip().splitlines()[0]
+                raise RewriteError(
+                    message=(
+                        f"{what}. `{written}`{f' at line {line}' if line is not None else ''} "
+                        f"uses '{name}', and '{name}' would then be made below it. "
+                        "Make this change in the file, and put that line below it."
+                    ),
+                    diagnostic={
+                        "code": "node_not_sure",
+                        "name": name,
+                        **({"line": line} if line is not None else {}),
+                    },
+                )
+            lifted.append(cst.ensure_type(stmt, cst.SimpleStatementLine))
+        if not lifted:
+            return fn
+        kept = [stmt for stmt in fn.body.body if not any(stmt is up for up in lifted)]
+        for stmt in lifted:
+            fn = fn.with_changes(body=fn.body.with_changes(body=kept))
+            block = cst.ensure_type(fn.body, cst.IndentedBlock)
+            ends = [arg.value for call in _connect_calls(stmt) or [] for arg in call.args]
+            by_hand = f"Write `{self.module.code_for_node(stmt).strip()}` in the file"
+            at = self._place(fn, block, "connect", ends, what, by_hand, lines=lines)
+            kept = [*kept[:at], stmt, *kept[at:]]
+        return fn.with_changes(body=block.with_changes(body=kept))
+
     def _is_workflow_def(self, fn: cst.FunctionDef) -> bool:
         for dec in fn.decorators:
             target = dec.decorator
@@ -3939,6 +4133,7 @@ class RewriteEngine:
         block_indent = self._indent_of(target_body[min(at, len(target_body) - 1)]) if target_body else ""
         args: list[cst.Arg] = []
         written: set[str] = set()
+        reads: list[str] = []
         for key in (*(params or {}), *(expressions or {})):
             self._refuse_variadic(type_name, str(key), name)
         for key, value in (params or {}).items():
@@ -3956,8 +4151,14 @@ class RewriteEngine:
                 )
             value = _rebased(_parse_user_expression(text, f"the value of {name}.{key}"), block_indent)
             self._refuse_unbound(value, fn, f"the value of {name}.{key}", landing)
+            local = self._names_bound_in(fn)
+            reads.extend(read for read in _free_names(value) if read in local)
             args.append(_keyword_arg(str(key), value))
             written.add(str(key))
+        self._refuse_in_doubt(
+            fn, target_block, at, reads, f"'{name}' was not added",
+            f"Write `{name} = {type_name}(...)` in the file",
+        )
         # Where the type comes from is settled before anything is written.
         # A task or workflow of the project wins over a builtin of the name
         # (`@workflow def filter`) unless this file binds the name itself.
@@ -6252,7 +6453,7 @@ class RewriteEngine:
         # Here every form of an end is an expression, whichever the caller
         # gave: the sidecar's preflight reads two expressions only.
         for end in (from_expr, to_expr):
-            self._refuse_unknown_end(fn, end, workflow)
+            self._refuse_unknown_end(end, workflow)
         joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
         if joined_at is not None:
             raise RewriteError(
@@ -6262,17 +6463,36 @@ class RewriteEngine:
                     "details": {"source": from_expr, "target": to_expr, "line": joined_at},
                 },
             )
-        call = cst.Call(
-            func=cst.Name("connect"),
-            args=[
-                cst.Arg(value=_parse_user_expression(from_expr, "the connection's source")),
-                cst.Arg(value=_parse_user_expression(to_expr, "the connection's target")),
-            ],
-        )
+        block, at, ends = self.connection_place(fn, target_block, from_expr, to_expr)
+        if block is not target_block:
+            target_block, target_body = block, list(block.body)
+            scope_control = scope_branch = None
+        call = cst.Call(func=cst.Name("connect"), args=[cst.Arg(value=end) for end in ends])
         stmt = cst.SimpleStatementLine([cst.Expr(call)])
-        new_stmt_body = self._insert_statement(target_body, stmt, "connect")
+        new_stmt_body = self._strip_placeholder_pass([*target_body[:at], stmt, *target_body[at:]])
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
+
+    def connection_place(
+        self, fn: cst.FunctionDef, block: cst.IndentedBlock, from_expr: str, to_expr: str
+    ) -> tuple[cst.IndentedBlock, int, list[cst.BaseExpression]]:
+        """Where a new `connect(from_expr, to_expr)` of workflow `fn` goes,
+        below both its nodes, as a block and an index in it, and the two ends
+        parsed. The block is `block`, the scope asked for, or the workflow's
+        own body where the scope has no such place: a connection runs the same
+        in both. Refused where the body has none either (`_place`)."""
+        ends = [
+            _parse_user_expression(from_expr, "the connection's source"),
+            _parse_user_expression(to_expr, "the connection's target"),
+        ]
+        by_hand = f"Write `connect({from_expr}, {to_expr})` in the file"
+        body = cst.ensure_type(fn.body, cst.IndentedBlock)
+        try:
+            return block, self._place(fn, block, "connect", ends, None, by_hand), ends
+        except RewriteError:
+            if block is body:
+                raise
+        return body, self._place(fn, body, "connect", ends, None, by_hand), ends
 
     def connection_written(
         self,
@@ -8924,26 +9144,85 @@ class RewriteEngine:
         if changed:
             self._replace_node(fn, self._with_workflow_decorator(fn, call.with_changes(args=args)))
 
-    def _refuse_unknown_end(self, fn: cst.FunctionDef, expr: str, workflow: str | None) -> None:
-        """Refuse the end `expr` (`node.port`) of a new connection of workflow
-        `fn` when its node is none of the workflow's: a name the static
-        reading does not draw and the body binds nowhere, or binds only to
-        calls known to make no node. A name bound where the static reading
-        does not see its node (`x, y = pair()`, `x = made[0]`, an alias) is
-        let through: the runtime's graph, which the IDE draws, has it."""
+    def _refuse_unknown_end(self, expr: str, workflow: str | None) -> None:
+        """Refuse the end `expr` of a new connection of `workflow` whose node
+        no line can name (`end_refusal`)."""
+        refusal = self.end_refusal(expr, workflow)
+        if refusal is not None:
+            code, message, details = refusal
+            raise RewriteError(message=message, diagnostic={"code": code, "details": details})
+
+    def end_refusal(
+        self, expr: str, workflow: str | None
+    ) -> tuple[str, str, dict[str, Any]] | None:
+        """The refusal of the end `expr` (`node.port`) of a new connection of
+        `workflow` when no line of its body can name the node: the body does
+        not bind the name, or binds it only to what is known to be no node. A
+        name bound where the static reading does not see its node
+        (`x, y = pair()`, `x = made[0]`, an alias) is not refused: the drawing
+        may be the runtime's, which has the node."""
         name, dot, _port = expr.partition(".")
         name = name.strip()
         if not dot or not name.isidentifier():
-            return  # a workflow's own port, or a node made in the call
-        known = (
-            self.list_instance_names(workflow=workflow) if workflow else self.list_instance_names()
-        )
-        if name in known:
-            return
-        if name in self._names_bound_in(fn) and not self._makes_no_node(fn, name, workflow):
-            return
-        code, message, details = unknown_node_refusal(name, expr)
-        raise RewriteError(message=message, diagnostic={"code": code, "details": details})
+            return None  # a workflow's own port, or a node made in the call
+        fn, _ = self._get_workflow_body(workflow)
+        bound = name in self._names_bound_in(fn)
+        if bound and not self._makes_no_node(fn, name, workflow, values=True):
+            return None
+        drawn = name in self.instance_types(workflow=workflow)
+        if bound:
+            return None if drawn else unknown_node_refusal(name, expr)
+        return unknown_node_refusal(name, expr, self._call_making(fn, name, drawn=drawn))
+
+    def _call_making(self, fn: cst.FunctionDef, name: str, *, drawn: bool) -> str | None:
+        """The call of workflow `fn`, or of a function of this file it calls,
+        that makes the node the runtime names `name` (`graph.register_actor`:
+        the class's name in lower case, numbered) because no line names it, as
+        a line that names it would write the call. A call that is given a name
+        (`a = Take()`) is none, unless the static reading draws `name`
+        (`drawn`: a node whose name was bound again)."""
+        engine = self
+        found: list[cst.Call] = []
+        called: set[str] = set()
+
+        class _Calls(cst.CSTVisitor):
+            def __init__(self) -> None:
+                self.named: list[cst.BaseExpression] = []
+
+            def visit_Assign(self, node: cst.Assign) -> None:
+                if any(isinstance(target.target, cst.Name) for target in node.targets):
+                    self.named.append(node.value)
+
+            def visit_AnnAssign(self, node: cst.AnnAssign) -> None:
+                if node.value is not None:
+                    self.named.append(node.value)
+
+            def visit_NamedExpr(self, node: cst.NamedExpr) -> None:
+                self.named.append(node.value)
+
+            def visit_Call(self, node: cst.Call) -> None:
+                callee = _dotted_name(node.func)
+                last = callee.rpartition(".")[2]
+                if callee:
+                    called.add(callee)
+                base, _, number = name.rpartition("_")
+                if not last or last.lower() not in (name, base if number.isdigit() else name):
+                    return
+                if not drawn and any(node is value for value in self.named):
+                    return
+                if engine._call_makes_node(callee)[0] is not False:
+                    found.append(node)
+
+        fn.visit(_Calls())
+        for stmt in self.module.body:
+            if found:
+                break
+            if isinstance(stmt, cst.FunctionDef) and stmt.name.value in called:
+                stmt.visit(_Calls())
+        if not found:
+            return None
+        call = found[0]
+        return f"{_dotted_name(call.func)}({'...' if call.args else ''})"
 
     def _refuse_no_node(self, fn: cst.FunctionDef, name: str, workflow: str | None) -> None:
         """Refuse an edit that names what makes no node (`_makes_no_node`): no
@@ -8955,10 +9234,14 @@ class RewriteEngine:
                 diagnostic={"code": "node_not_found", "name": name},
             )
 
-    def _makes_no_node(self, fn: cst.FunctionDef, name: str, workflow: str | None) -> bool:
+    def _makes_no_node(
+        self, fn: cst.FunctionDef, name: str, workflow: str | None, *, values: bool = False
+    ) -> bool:
         """Whether the body binds `name` only to calls known to make no node
-        (`len(...)`, `Path(...)`, a plain class)."""
+        (`len(...)`, `Path(...)`, a plain class), or, with `values`, to those
+        and to what is written as a value (`5`, `"a"`, `[a, b]`)."""
         calls: list[cst.Call] = []
+        written = False
         other = False
 
         class _Bound(cst.CSTVisitor):
@@ -8969,13 +9252,15 @@ class RewriteEngine:
                 return False
 
             def _value(self, target: cst.BaseExpression, value: cst.BaseExpression | None) -> None:
-                nonlocal other
+                nonlocal other, written
                 if not (isinstance(target, cst.Name) and target.value == name):
                     if name in _target_names(target):
                         other = True
                     return
                 if isinstance(value, cst.Call):
                     calls.append(value)
+                elif values and isinstance(value, _WRITTEN_VALUES):
+                    written = True
                 else:
                     other = True
 
@@ -8996,7 +9281,7 @@ class RewriteEngine:
                 self._value(node.target, None)
 
         fn.visit(_Bound())
-        if other or not calls:
+        if other or not (calls or written):
             return False
         if any(
             self._call_makes_node(self._resolve_expr_code(call.func, {}))[0] is not False
@@ -9372,9 +9657,15 @@ class RewriteEngine:
         fn, body = self._get_workflow_body(workflow)
         target_block = self._find_scope_block(body, scope_control, scope_branch)
         target_body = list(target_block.body)
+        condition = _parse_user_expression(condition_expr, "the condition")
+        self._refuse_unbound(condition, fn, "the condition")
+        at = self._place(
+            fn, target_block, "node", [condition], f"'{name}' was not added",
+            f"Write `{name} = wfpy.if_({condition_expr})` in the file",
+        )
         assign = cst.Assign(
             targets=[cst.AssignTarget(target=cst.Name(name))],
-            value=cst.Call(func=cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name("if_")), args=[cst.Arg(value=_parse_user_expression(condition_expr, "the condition"))]),
+            value=cst.Call(func=cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name("if_")), args=[cst.Arg(value=condition)]),
         )
         then_block = cst.With(
             items=[cst.WithItem(item=cst.Attribute(value=cst.Name(name), attr=cst.Name("then")))],
@@ -9384,10 +9675,15 @@ class RewriteEngine:
             items=[cst.WithItem(item=cst.Attribute(value=cst.Name(name), attr=cst.Name("else_")))],
             body=cst.IndentedBlock(body=[cst.SimpleStatementLine([cst.Pass()])]),
         )
-        stmts = [cst.SimpleStatementLine([assign]), then_block, else_block]
-        new_stmt_body = self._insert_statement(target_body, stmts[0], "node")
-        new_stmt_body = self._insert_statement(new_stmt_body, stmts[1], "node")
-        new_stmt_body = self._insert_statement(new_stmt_body, stmts[2], "node")
+        new_stmt_body = self._strip_placeholder_pass(
+            [
+                *target_body[:at],
+                cst.SimpleStatementLine([assign]),
+                else_block,
+                then_block,
+                *target_body[at:],
+            ]
+        )
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
 
@@ -9404,16 +9700,23 @@ class RewriteEngine:
         fn, body = self._get_workflow_body(workflow)
         target_block = self._find_scope_block(body, scope_control, scope_branch)
         target_body = list(target_block.body)
+        iterable = _parse_user_expression(iterable_expr, "what the loop iterates over")
+        self._refuse_unbound(iterable, fn, "what the loop iterates over")
+        at = self._place(
+            fn, target_block, "node", [iterable], f"'{name}' was not added",
+            f"Write `{name} = wfpy.loop({iterable_expr})` in the file",
+        )
         assign = cst.Assign(
             targets=[cst.AssignTarget(target=cst.Name(name))],
-            value=cst.Call(func=cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name("loop")), args=[cst.Arg(value=_parse_user_expression(iterable_expr, "what the loop iterates over"))]),
+            value=cst.Call(func=cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name("loop")), args=[cst.Arg(value=iterable)]),
         )
         loop_block = cst.With(
             items=[cst.WithItem(item=cst.Name(name))],
             body=cst.IndentedBlock(body=[cst.SimpleStatementLine([cst.Pass()])]),
         )
-        new_stmt_body = self._insert_statement(target_body, cst.SimpleStatementLine([assign]), "node")
-        new_stmt_body = self._insert_statement(new_stmt_body, loop_block, "node")
+        new_stmt_body = self._strip_placeholder_pass(
+            [*target_body[:at], cst.SimpleStatementLine([assign]), loop_block, *target_body[at:]]
+        )
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
 
@@ -9456,7 +9759,7 @@ class RewriteEngine:
         class _ExtractAssign(_WorkflowBodyTransformer):
             def __init__(self) -> None:
                 super().__init__(source_fn)
-                self.extracted: cst.BaseStatement | None = None
+                self.extracted: cst.SimpleStatementLine | None = None
 
             def leave_SimpleStatementLine(
                 self,
@@ -9482,9 +9785,22 @@ class RewriteEngine:
         fn, body = self._get_workflow_body(workflow)
         target_block = self._find_scope_block(body, target_control, target_scope)
         target_body = list(target_block.body)
-        new_stmt_body = self._insert_statement(target_body, extractor.extracted, "node")
+        what = f"'{name}' was not moved"
+        values = [s.value for s in extractor.extracted.body if isinstance(s, cst.Assign)]
+        # The body is no longer the file's: no line of it is said.
+        at = self._place(fn, target_block, "node", values, what, "Move it in the file", lines=False)
+        new_stmt_body = self._strip_placeholder_pass(
+            [*target_body[:at], extractor.extracted, *target_body[at:]]
+        )
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, target_control, target_scope, new_block)
+        # The connections of the node may stand above where it is now.
+        fn, _ = self._get_workflow_body(workflow)
+        settled = self._below_their_nodes(
+            fn, bound_in(extractor.extracted), what, lines=False
+        )
+        if settled is not fn:
+            self._replace_node(fn, settled)
 
     def _wrap_in_control(self, kind: str, workflow: str | None, node_names: list[str], expr: str) -> None:
         if not node_names:
@@ -9508,34 +9824,53 @@ class RewriteEngine:
             raise RewriteError(message="No matching nodes found")
 
         ctrl_name = self._unique_name(f"{kind}_1", self._collect_assigned_names(fn))
-        if kind == "if":
-            assign = cst.Assign(
-                targets=[cst.AssignTarget(target=cst.Name(ctrl_name))],
-                value=cst.Call(
-                    func=cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name("if_")),
-                    args=[cst.Arg(value=_parse_user_expression(expr, "the condition" if kind == "if" else "what the loop iterates over"))],
+        what = "the condition" if kind == "if" else "what the loop iterates over"
+        value = _parse_user_expression(expr, what)
+        self._refuse_unbound(value, fn, what)
+        control = cst.Name(ctrl_name)
+        assign = cst.Assign(
+            targets=[cst.AssignTarget(target=control)],
+            value=cst.Call(
+                func=cst.Attribute(
+                    value=cst.Name("wfpy"), attr=cst.Name("if_" if kind == "if" else "loop")
                 ),
-            )
-            with_block = cst.With(
-                items=[cst.WithItem(item=cst.Attribute(value=cst.Name(ctrl_name), attr=cst.Name("then")))],
-                body=cst.IndentedBlock(body=extracted),
-            )
-            new_body.extend([cst.SimpleStatementLine([assign]), with_block])
-        else:
-            assign = cst.Assign(
-                targets=[cst.AssignTarget(target=cst.Name(ctrl_name))],
-                value=cst.Call(
-                    func=cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name("loop")),
-                    args=[cst.Arg(value=_parse_user_expression(expr, "the condition" if kind == "if" else "what the loop iterates over"))],
+                args=[cst.Arg(value=value)],
+            ),
+        )
+        scope = cst.Attribute(value=control, attr=cst.Name("then")) if kind == "if" else control
+        with_block = cst.With(
+            items=[cst.WithItem(item=scope)], body=cst.IndentedBlock(body=extracted)
+        )
+        # At the end of what runs: nothing below a `return` does.
+        at = next(
+            (
+                index
+                for index, stmt in enumerate(new_body)
+                if isinstance(stmt, cst.SimpleStatementLine)
+                and any(isinstance(small, cst.Return) for small in stmt.body)
+            ),
+            len(new_body),
+        )
+        new_body[at:at] = [cst.SimpleStatementLine([assign]), with_block]
+        edited = fn.with_changes(body=body.with_changes(body=new_body))
+        block = cst.ensure_type(edited.body, cst.IndentedBlock)
+        moved: set[str] = set().union(*(bound_in(stmt) for stmt in extracted))
+        named = ", ".join(f"'{name}'" for name in sorted(moved))
+        refused = f"{named} was not put in {'an if' if kind == 'if' else 'a loop'}"
+        local = self._names_bound_in(edited)
+        reads = [name for name in _free_names(value) if name in local]
+        inside = next((name for name in reads if name in moved), None)
+        if inside is not None:
+            raise RewriteError(
+                message=(
+                    f"{refused}. {what.capitalize()} uses '{inside}', which would be inside it."
                 ),
+                diagnostic={"code": "node_not_sure", "name": inside},
             )
-            with_block = cst.With(
-                items=[cst.WithItem(item=cst.Name(ctrl_name))],
-                body=cst.IndentedBlock(body=extracted),
-            )
-            new_body.extend([cst.SimpleStatementLine([assign]), with_block])
-
-        self._update_function_body(fn, body.with_changes(body=new_body))
+        self._refuse_in_doubt(edited, block, at, reads, refused, "Write the block in the file")
+        # The connections of the wrapped nodes stand above the block.
+        edited = self._below_their_nodes(edited, moved, refused)
+        self._update_function_body(fn, cst.ensure_type(edited.body, cst.IndentedBlock))
 
 
 class _PortBaseTransformer(cst.CSTTransformer):
