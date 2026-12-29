@@ -1695,9 +1695,7 @@ def test_out_of_memory_is_said_with_what_is_loaded(
     assert "set an offload in [models.m]." in message
     if at == "generate":
         assert message.endswith(
-            "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-            "next firing loads it again; its process was ended, and all it held of the device "
-            "with it"
+            ". The model 'm' was released, and its next firing loads it again."
         )
         # The 900 MB of weights went back with the model's process.
         (built,) = _events(tmp_path, "from_pretrained")
@@ -1796,11 +1794,7 @@ def test_a_pipeline_that_raised_is_released_and_loaded_again(
         )
     else:
         assert "Loaded besides it: nothing." in message
-    assert message.endswith(
-        "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-        "next firing loads it again; its process was ended, and all it held of the device "
-        "with it"
-    )
+    assert message.endswith(". The model 'm' was released, and its next firing loads it again.")
     # Held when the decode failed: the weights, the call's and the decode's.
     assert failed["allocated_mb"] == 900 + 640 + 640
     assert len(_events(tmp_path, "from_pretrained")) == 2
@@ -8095,9 +8089,7 @@ def test_a_video_pipeline_that_raised_is_released_and_loaded_again(
     kind = "ValueError" if fails.endswith("value") else "RuntimeError"
     assert str(err.value).startswith(f"CogVideoXPipeline raised {kind}: the stand-in's ")
     assert str(err.value).endswith(
-        "wfpy does not call a pipeline again once it has raised: 'm' was released, and its "
-        "next firing loads it again; its process was ended, and all it held of the device "
-        "with it"
+        ". The model 'm' was released, and its next firing loads it again."
     )
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert reply["outputs"][0]["frames"] == 9

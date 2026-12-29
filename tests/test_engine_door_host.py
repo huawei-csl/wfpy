@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import signal
 import sys
 import time
@@ -278,7 +279,7 @@ def test_a_note_is_one_line_and_runs_nothing(tmp_path: Path, host: ModelHost) ->
     ("does", "code", "says", "kept"),
     [
         ("raise NoWords()", "failed", "failed: NoWords: (a NoWords whose text cannot be", False),
-        ("raise KeyboardInterrupt()", "failed", "failed: KeyboardInterrupt. wfpy does", False),
+        ("raise KeyboardInterrupt()", "failed", "failed: KeyboardInterrupt. The model", False),
         ("raise job.error('bad-input', NoWords())", "bad-input", "(a NoWords whose text", True),
         (
             r"raise job.error('bad-input', 'No.\nError: \x1b[2J')",
@@ -535,3 +536,25 @@ def test_a_release_that_never_ends_is_said_in_the_log(tmp_path: Path) -> None:
     assert "did not end within 8 s, its model's release included" in "\n".join(started.log_tail())
     with pytest.raises(ModelHostDied):
         started.request({"op": "release", "key": "m"}, timeout=5)
+
+
+@pytest.mark.skipif(platform.libc_ver()[0] != "glibc", reason="a rule of glibc's heap")
+def test_a_release_gives_the_computers_memory_back(tmp_path: Path, host: ModelHost) -> None:
+    """250 MB in blocks that glibc keeps for the next ones, since a few of
+    them, which the engine's library holds, lie between."""
+    code = CODE + (
+        "\nSTAY = []\n\ndef load(request, job):\n"
+        "    blocks = [bytearray(b'x') * (1 << 16) for _ in range(4000)]\n"
+        "    STAY.extend(blocks[99::100])\n"
+        "    return blocks\n"
+    )
+    loaded = host.request(_load(_engine(tmp_path / "e", code)), timeout=30)
+
+    def held() -> int:
+        """The process's own memory, in MB."""
+        status = Path(f"/proc/{loaded['pid']}/status").read_text(encoding="ascii")
+        return int(status.partition("RssAnon:")[2].split()[0]) >> 10
+
+    full = held()
+    host.request({"op": "release", "key": "m"}, timeout=30)
+    assert full > 250 and held() < full - 200

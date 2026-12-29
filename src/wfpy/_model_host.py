@@ -9138,10 +9138,25 @@ def _generate_in_the_worker(
 
 def _release_in_the_worker(engine: Engine, model: Any) -> None:
     """An engine's release of its model, and the memory it held given back
-    to the device."""
+    to the device and to the system."""
     engine.release(model)
-    if engine.torch() is not None:
-        _free_memory(engine.torch(), str(getattr(model, "device", "") or ""))
+    _free_memory(engine.torch(), str(getattr(model, "device", "") or ""))
+    _free_the_heap()
+
+
+def _free_the_heap() -> None:
+    """Have the C library give the system what nothing holds any more. glibc
+    keeps a freed block of up to 32 MB for the next one, apart for each thread,
+    and each load is on a thread of its own: MMAudio, which holds no tensor
+    after its release, kept 4 to 5 GB more of the computer's memory at each one,
+    17 GB after five, and 0.5 GB with this (2026-12-29). Another C library has
+    no such call, and nothing is done there."""
+    try:
+        import ctypes
+
+        ctypes.CDLL(None).malloc_trim(0)
+    except (AttributeError, ImportError, OSError, TypeError):
+        pass
 
 
 def _oom_of(engine: Engine) -> tuple[type[BaseException], ...]:
@@ -12953,11 +12968,7 @@ class Host:
         finally:
             with self._guard:
                 self._end_releasing(loaded)
-        return (
-            f" wfpy does not call a pipeline again once it has raised: '{loaded.name}' was "
-            "released, and its next firing loads it again; its process was ended, and all it "
-            "held of the device with it"
-        )
+        return f" The model '{loaded.name}' was released, and its next firing loads it again."
 
     def _acquire(self, lock: Any, request: Request) -> None:
         """Wait for a model or a device, and stop waiting when cancelled."""
