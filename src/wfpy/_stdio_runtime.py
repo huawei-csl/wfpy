@@ -1,4 +1,5 @@
-"""A run's output when nobody reads it any more.
+"""A run's output: a line reaches its reader when it is said, and a reader
+that goes changes nothing of the run.
 
 An IDE that closes its window, a `wfpy run x.py | head -1` whose `head` has
 had its line: the pipe that `wfpy run` writes its stdout or stderr to has no
@@ -7,28 +8,37 @@ a firing failed the firing: the firing was lost, a Ctrl-C's stop was no
 longer the stop asked, no trace was written, and the interpreter's own flush
 at exit ended the process with status 120.
 
+A reader that stays has each line as it is said. Python writes a pipe or a
+file a block (8 KiB) at a time: an agent's ``start`` line, or a task's
+``print``, reached an IDE when the block was full or the next flush came,
+which was the end of a firing of minutes.
+
 Two parts, one for each side of the line between wfpy and the program
 around it:
 
 - `say`, the `print` of wfpy's own lines, everywhere a run prints: a line
-  that cannot be written is lost, never the firing it was written in. It is
-  all a library caller of `run()` gets: wfpy does not replace the streams of
-  a process that is not its own.
+  that cannot be written is lost, never the firing it was written in. It
+  flushes its line, whatever the stream. It is all a library caller of
+  `run()` gets: wfpy neither replaces nor sets the streams of a process
+  that is not its own, whose own prints come as that program has them.
 - `status_line`, a line of wfpy's rewritten in place on a terminal (a
   download's progress), which the next write of anyone through `say` or a
   kept stream ends first with a newline, so no other line is written over
   it.
-- `keep_the_streams`, for `wfpy run` alone (the process is the run): the
-  first write that finds its reader gone points the stream's descriptor at
-  the null device, so that this write and every later one succeed, a task's
-  own prints, the bytes the stream still holds and the interpreter's flush
-  at exit included, and a child started after it inherits the null device.
+- `keep_the_streams`, for `wfpy run` alone (the process is the run): each
+  stream is written a line at a time, as on a terminal, so that a task's own
+  ``print`` is delivered as it is made; and the first write that finds its
+  reader gone points the stream's descriptor at the null device, so that
+  this write and every later one succeed, a task's own prints, the bytes the
+  stream still holds and the interpreter's flush at exit included, and a
+  child started after it inherits the null device.
 """
 
 from __future__ import annotations
 
 import _thread
 import errno
+import functools
 import os
 import shutil
 import sys
@@ -51,19 +61,24 @@ def say(
     sep: str | None = " ",
     end: str | None = "\n",
     file: Any = None,
-    flush: bool = False,
+    flush: bool = True,
 ) -> None:
-    """`print`, for a line of wfpy's own: one that cannot be written is lost.
+    """`print`, for a line of wfpy's own: delivered as it is said, and lost
+    where it cannot be written.
 
     Whatever the stream says (a reader gone, a full disk, a stream closed by
     the program), the run goes on: a line of wfpy's never fails a firing or
-    the end of a run."""
+    the end of a run. A stream of the program's that has no ``flush`` is
+    written all the same."""
     try:
         # The open status line ended and the line written in one hold of
         # the lock: no status line is written between them.
         with _status_lock:
             end_status_line()
-            print(*values, sep=sep, end=end, file=file, flush=flush)
+            print(*values, sep=sep, end=end, file=file)
+            now = getattr(sys.stdout if file is None else file, "flush", None)
+            if flush and now is not None:
+                now()
     except (OSError, ValueError):
         pass
 
@@ -261,7 +276,11 @@ def keep_the_streams() -> None:
     """Make `sys.stdout` and `sys.stderr` kept streams, for the rest of the
     process: only where the process is the run (`wfpy run`), since the
     descriptors a kept stream changes are the process's. A stream that is
-    missing, or has no descriptor, is left as it is."""
+    missing, or has no descriptor, is left as it is.
+
+    Each is written a line at a time from then on, whatever it is (a pipe, a
+    file), as Python writes a terminal: `say` flushes wfpy's own lines, and
+    a task's ``print`` is not wfpy's to flush."""
     for name, fd in (("stdout", 1), ("stderr", 2)):
         stream = getattr(sys, name)
         if stream is None or isinstance(stream, _Kept):
@@ -271,4 +290,11 @@ def keep_the_streams() -> None:
                 continue
         except (AttributeError, OSError, ValueError):
             continue
-        setattr(sys, name, _Kept(stream, fd))
+        kept = _Kept(stream, fd)
+        try:
+            # It writes out what the stream holds first: through the kept
+            # stream, for a reader gone already.
+            kept._kept(functools.partial(stream.reconfigure, line_buffering=True))
+        except (AttributeError, OSError, ValueError):
+            pass  # not a text stream of Python's own: written as it is
+        setattr(sys, name, kept)

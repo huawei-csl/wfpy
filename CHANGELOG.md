@@ -1306,6 +1306,14 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- `wfpy run` into a pipe or a file: a line reached its reader late, an
+  agent's `start` line or a task's `print` only when 8 KiB had gathered or
+  the next flush came, which in an editor was the end of a generation of a
+  minute (68 s of silence in a real run). It was so in every release. Each
+  line is now delivered as it is said: wfpy's own by a flush of its own,
+  under a program that calls `run()` too, and under `wfpy run` a task's
+  prints as well, since its streams are written a line at a time, as on a
+  terminal. A program that calls `run()` keeps its streams as they are.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its
