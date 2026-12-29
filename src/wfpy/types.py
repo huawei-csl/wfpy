@@ -12,7 +12,7 @@ import sys
 import warnings
 import types as _pytypes
 from urllib.parse import urlparse
-from typing import Any, Mapping, TypeVar
+from typing import Any, Iterable, Mapping, TypeVar
 
 __all__ = [
     "Port",
@@ -629,6 +629,61 @@ def port_side_by_name(name: str) -> str:
     """``out`` or ``in``: the side wfpy takes a port named ``name`` for when
     its declaration states neither."""
     return "out" if name.lower() in _OUTPUT_PORT_NAMES else "in"
+
+
+def port_of_key(key: Any, side: str, ports: Iterable[tuple[str, str, str]]) -> str | None:
+    """The attribute of the port a key of an action's ``consumes`` (``side``
+    ``in``) or ``produces`` (``out``) names, of ``ports``, each its attribute,
+    its name and its direction. A key is the port's name, or the attribute
+    that declares it (``A`` and ``X`` of ``A = Port[str](name="X")``): its
+    name first, as wfpy reads it in every version. A port of no stated
+    direction may be on either side, and is asked last where its name puts it
+    on the other. None where no port of that side has either word."""
+    given = list(ports)
+    there = [port for port in given if port[2] == side]
+    either = [port for port in given if port[2] not in ("in", "out")]
+    by_name = [port for port in either if port_side_by_name(port[1]) == side]
+    for among in ([*there, *by_name], either):
+        for word in (1, 0):
+            for port in among:
+                if port[word] == key:
+                    return port[0]
+    return None
+
+
+def key_fault(
+    action: str, keyword: str, key: Any, count: Any, ports: Iterable[tuple[str, str, str]]
+) -> str:
+    """What wfpy says of a key of ``keyword`` (``consumes``, ``produces``) of
+    ``action`` (``Up.go``) that names no port of its side."""
+    side, kind = ("in", "input") if keyword == "consumes" else ("out", "output")
+    other = "output" if side == "in" else "input"
+    owner = action.split(".", 1)[0]
+    given = list(ports)
+    words = list(
+        dict.fromkeys(
+            repr(name) if name == attr else f"{name!r} (or {attr!r})"
+            for attr, name, direction in given
+            if (direction if direction in ("in", "out") else port_side_by_name(name)) == side
+        )
+    )
+    wrong = any(key in port[:2] for port in given)
+    what = f"an {other} port of {owner}" if wrong else f"no port of {owner}"
+    if not words:
+        hint = f"{owner} has no {kind} port: declare one in its class Ports"
+    elif len(words) == 1:
+        hint = f"Its {kind} port is {words[0]}"
+    else:
+        hint = f"Its {kind} ports are {', '.join(words[:-1])} and {words[-1]}"
+    return f"{action}: {keyword}={{{key!r}: {count!r}}} names {what}. {hint}."
+
+
+def key_given_twice(action: str, keyword: str, first: str, second: str, name: str) -> str:
+    """What wfpy says of two keys of ``keyword`` that name one port."""
+    return (
+        f"{action}: {keyword} names the port {name!r} twice, as {first!r} and as {second!r}. "
+        "Write it once."
+    )
 
 
 def shared_name_refusal(first: str, second: str, side: str, name: str, line: int | None) -> str:

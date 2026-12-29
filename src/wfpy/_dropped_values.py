@@ -25,6 +25,7 @@ import warnings
 from typing import Any
 
 from wfpy._stdio_runtime import say
+from wfpy.types import key_fault, key_given_twice, port_of_key
 
 #: The names that make a port an output when its declaration does not say
 #: (`types._OUTPUT_PORT_NAMES`, `core._collect_actions`).
@@ -146,8 +147,17 @@ def say_of_the_class(cls: type, kind: str) -> None:
             and all(adef.name != "action" for adef in meta.actions)
         ):
             _warn_at(own, cls, _never_called_notice(owner, "action", "source"))
+    rows = [(attr, pd.name or pd.attr_name, pd.direction) for attr, pd in meta.ports.items()]
     for adef in meta.actions:
-        for port, count in (adef.produces or {}).items():
+        produces = adef.produces or {}
+        for port, count in produces.items():
+            attr = port_of_key(port, "out", rows)
+            name = next((row[1] for row in rows if row[0] == attr), None)
+            where = f"{owner}.{adef.name}"
+            if name is None:
+                _warn_at(adef.fn, cls, key_fault(where, "produces", port, count, rows))
+            elif name != port and name in produces:
+                _warn_at(adef.fn, cls, key_given_twice(where, "produces", name, port, name))
             if count != 1:
                 _warn_at(adef.fn, cls, _produces_count_notice(owner, adef.name, port, count))
     if kind == "source" or len(meta.actions) != 1:

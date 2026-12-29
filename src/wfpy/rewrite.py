@@ -50,6 +50,7 @@ from wfpy.graph import (
 from wfpy._source_text import python_literal, writable_between
 from wfpy.types import (
     ResourceNames,
+    port_of_key,
     port_side_by_name,
     port_without_direction_notice,
     resource_names,
@@ -8573,10 +8574,30 @@ class RewriteEngine:
                 diagnostic={"code": "name_shadows", "name": hidden[0], "entityType": entity},
             )
 
+    def _keys_of_port(self, cls: cst.ClassDef, port: str) -> Callable[[str | None, str], bool]:
+        """Whether a key of an action of `cls` on a side (`in` of
+        `consumes`, `out` of `produces` and of a returned dict) names the
+        port of the attribute `port`, by that word or by the port's name, as
+        a run reads it (`types.port_of_key`)."""
+        from wfpy._project_index import declared_ports
+
+        declared = declared_ports(self._project(), self.file_path, cls.name.value) or []
+        rows = [(str(p["attr"]), str(p["name"]), str(p["direction"])) for p in declared]
+        if not any(row[0] == port for row in rows):
+            return lambda key, _side: key == port  # a class the reading does not follow
+
+        def names_it(key: str | None, side: str) -> bool:
+            # A key of the other side's port names none: its word is the port's.
+            attribute = port_of_key(key, side, rows)
+            return key == port if attribute is None else attribute == port
+
+        return names_it
+
     def _action_port_mentions(self, cls: cst.ClassDef, port: str) -> list[tuple[str, str, cst.CSTNode]]:
         """The `@action(consumes=..., produces=...)` of `cls` naming `port`:
         (action, keyword, the key)."""
         found: list[tuple[str, str, cst.CSTNode]] = []
+        names_it = self._keys_of_port(cls, port)
         for stmt in cls.body.body:
             if not isinstance(stmt, cst.FunctionDef):
                 continue
@@ -8586,9 +8607,12 @@ class RewriteEngine:
                 for arg in dec.decorator.args:
                     if arg.keyword is None or arg.keyword.value not in ("consumes", "produces"):
                         continue
+                    side = "in" if arg.keyword.value == "consumes" else "out"
                     if isinstance(arg.value, cst.Dict):
                         for element in arg.value.elements:
-                            if isinstance(element, cst.DictElement) and _string_value(element.key) == port:
+                            if isinstance(element, cst.DictElement) and names_it(
+                                _string_value(element.key), side
+                            ):
                                 found.append((stmt.name.value, arg.keyword.value, element.key))
         return found
 
@@ -9857,7 +9881,8 @@ class RewriteEngine:
         # two of the name apart): a use renamed without it would name a port
         # the class no longer has. The strings followed are renamed in the
         # same pass.
-        transformer = _PortRenameTransformer(cls, direction, old, new, followed)
+        names_it = self._keys_of_port(cls, old)
+        transformer = _PortRenameTransformer(cls, direction, old, new, followed, names_it)
         renamed = self.module.visit(transformer)
         if not transformer.found:
             raise RewriteError(
@@ -10268,9 +10293,13 @@ class _PortRenameTransformer(_PortBaseTransformer):
         port_name: str,
         new_name: str,
         replacements: dict[int, cst.CSTNode] | None = None,
+        names_it: Callable[[str | None, str], bool] | None = None,
     ) -> None:
         super().__init__(target, direction, port_name)
         self.new_name = new_name
+        # Whether a key of an action names the port (`_keys_of_port`): the
+        # word may be another port's name.
+        self._names_it = names_it or (lambda key, _side: key == port_name)
         # Strings of the class's @agent the rename follows, by the `id` of
         # the string each replaces (`rename_port`).
         self._replacements = replacements or {}
@@ -10323,7 +10352,11 @@ class _PortRenameTransformer(_PortBaseTransformer):
         if not isinstance(call, cst.Call):
             return updated_node
         args = [
-            arg.with_changes(value=self._renamed_keys(arg.value))
+            arg.with_changes(
+                value=self._renamed_keys(
+                    arg.value, "in" if arg.keyword.value == "consumes" else "out"
+                )
+            )
             if arg.keyword is not None and arg.keyword.value in ("consumes", "produces") and isinstance(arg.value, cst.Dict)
             else arg
             for arg in call.args
@@ -10333,15 +10366,16 @@ class _PortRenameTransformer(_PortBaseTransformer):
     def leave_Return(self, original_node: cst.Return, updated_node: cst.Return) -> cst.Return:
         """`return {"Old": ...}` of an action of the class."""
         if self._in_entity and self._action_depth > 0 and isinstance(updated_node.value, cst.Dict):
-            return updated_node.with_changes(value=self._renamed_keys(updated_node.value))
+            return updated_node.with_changes(value=self._renamed_keys(updated_node.value, "out"))
         return updated_node
 
-    def _renamed_keys(self, mapping: cst.Dict) -> cst.Dict:
+    def _renamed_keys(self, mapping: cst.Dict, side: str) -> cst.Dict:
         elements = [
             element.with_changes(key=_quoted_like(element.key, self.new_name))
             if isinstance(element, cst.DictElement)
             and isinstance(element.key, cst.SimpleString)
             and _string_value(element.key) == self.port_name
+            and self._names_it(self.port_name, side)
             else element
             for element in mapping.elements
         ]

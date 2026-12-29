@@ -19,6 +19,9 @@ from wfpy.types import (
     PortInstance,
     Resource,
     extract_ports,
+    key_fault,
+    key_given_twice,
+    port_of_key,
 )
 
 __all__ = [
@@ -518,6 +521,41 @@ def _infer_direction(
     return inputs, outputs
 
 
+def _name_the_ports(cls: type, adef: ActionDef, ports: dict[str, PortDescriptor]) -> None:
+    """Make each key of the action's ``consumes`` and ``produces`` the name
+    of its port, which its queues have: a key is written with that name or
+    with the port's attribute (`types.port_of_key`), as an end of a
+    connection is. A key of ``consumes`` that names no input is refused here,
+    since such an action never fires. One of ``produces`` that names no
+    output is kept, and warned of (`_dropped_values.say_of_the_class`): the
+    action fires."""
+    rows = [(attr, pd.name or pd.attr_name, pd.direction) for attr, pd in ports.items()]
+    names = {attr: name for attr, name, _direction in rows}
+    where = f"{cls.__name__}.{adef.name}"
+    if isinstance(adef.consumes, dict):
+        consumed: dict[str, int] = {}
+        written: dict[str, str] = {}
+        for key, count in adef.consumes.items():
+            attr = port_of_key(key, "in", rows)
+            if attr is None:
+                raise TypeError(key_fault(where, "consumes", key, count, rows))
+            name = names[attr]
+            if name in written:
+                raise TypeError(key_given_twice(where, "consumes", written[name], key, name))
+            written[name] = key
+            consumed[name] = count
+        adef.consumes = consumed
+    if isinstance(adef.produces, dict):
+        produced: dict[str, int] = {}
+        for key, count in adef.produces.items():
+            attr = port_of_key(key, "out", rows)
+            name = key if attr is None else names[attr]
+            # Two keys of one port: the one that is its name has it.
+            taken = name in produced or (name != key and name in adef.produces)
+            produced[key if taken else name] = count
+        adef.produces = produced
+
+
 def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[ActionDef]:
     """Collect @action-decorated methods from a class, or auto-wrap a single 'action' method."""
     actions: list[ActionDef] = []
@@ -547,6 +585,8 @@ def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[Action
                 order += 1
 
     if actions:
+        for adef in actions:
+            _name_the_ports(cls, adef, ports)
         return actions
 
     # Check for a single method named "action"

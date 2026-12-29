@@ -11,6 +11,7 @@ class, or the class is refused.
 from __future__ import annotations
 
 import textwrap
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -47,8 +48,9 @@ def _file(folder: Path, body: str, name: str = "ends.py") -> str:
     return str(path)
 
 
-def _ask(path: str, op: str, **args: Any) -> Any:
-    return _handle_request({"file": path, "op": f"wfpy.{op}", "args": {"workflow": "flow", **args}})
+def _ask(path: str, op: str, workflow: str | None = "flow", **args: Any) -> Any:
+    of = {"workflow": workflow} if workflow else {}
+    return _handle_request({"file": path, "op": f"wfpy.{op}", "args": {**of, **args}})
 
 
 def _run(path: str, **inputs: str) -> dict[str, Any]:
@@ -442,3 +444,240 @@ def test_a_failed_connection_by_getattr_marks_its_node(tmp_path: Path) -> None:
     marked = {node["label"]: bool(node["meta"].get("isErrored")) for node in graph["nodes"]}
     assert marked == {"a": True, "b": False}
     assert [edge["meta"]["isErrored"] for edge in graph["edges"]] == [True]
+
+
+# ── A key of an action's consumes and produces ─────────────────────────
+
+SHOWN = """
+@task
+class Shown:
+    class Ports:
+        A = Port[str](direction="in", name="X")
+        B = Port[str](direction="in")
+        C = Port[str](direction="out", name="Y")
+        D = Port[str](direction="out")
+
+    @action(consumes=CONSUMES, produces=PRODUCES)
+    def go(self, x: str, b: str) -> dict:
+        return RETURNS
+
+
+@workflow(inputs={"In": str, "Other": str}, outputs={"R": str, "S": str})
+def flow():
+    n = Shown()
+    connect("In", n.A)
+    connect("Other", n.B)
+    connect(n.C, "R")
+    connect(n.D, "S")
+"""
+
+
+def _keys(
+    consumes: str = '{"X": 1, "B": 1}',
+    produces: str = '{"Y": 1, "D": 1}',
+    returns: str = '{"Y": x, "D": b}',
+) -> str:
+    text = SHOWN.replace("CONSUMES", consumes).replace("PRODUCES", produces)
+    return text.replace("RETURNS", returns)
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {},
+        {"consumes": '{"A": 1, "B": 1}'},
+        {"produces": '{"C": 1, "D": 1}'},
+        {"returns": '{"C": x, "D": b}'},
+        {"produces": '{"C": 1, "D": 1}', "returns": '{"C": x, "D": b}'},
+        {"produces": '{"C": 1, "D": 1}', "returns": "(x, b)"},
+    ],
+    ids=["names", "consumes", "produces", "returned", "both", "a tuple"],
+)
+def test_a_key_of_an_action_is_the_ports_name_or_its_attribute(
+    tmp_path: Path, keys: dict[str, str], capfd: pytest.CaptureFixture[str]
+) -> None:
+    path = _file(tmp_path, _keys(**keys))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        outputs = _run(path, In="x", Other="b")
+    assert outputs == {"R": ["x"], "S": ["b"]}
+    assert "went nowhere" not in capfd.readouterr().out
+
+
+def test_a_key_that_is_a_name_is_not_another_ports_attribute(tmp_path: Path) -> None:
+    """`B` of `A = Port(name="B")` beside `B = Port(name="A")` is the port
+    named so, as before attributes were read."""
+    path = _file(
+        tmp_path,
+        """
+        @task
+        class Crossed:
+            class Ports:
+                A = Port[str](direction="in", name="B")
+                B = Port[str](direction="in", name="A")
+                Out = Port[str](direction="out")
+
+            @action(consumes={"A": 1, "B": 1}, produces={"Out": 1})
+            def go(self, a: str, b: str) -> str:
+                return a + b
+
+
+        @workflow(inputs={"One": str, "Two": str}, outputs={"R": str})
+        def flow():
+            n = Crossed()
+            connect("One", n.A)
+            connect("Two", n.B)
+            connect(n.Out, "R")
+        """,
+    )
+    assert _run(path, One="1", Two="2") == {"R": ["21"]}
+
+
+def test_a_returned_key_that_is_a_name_is_not_another_ports_attribute(tmp_path: Path) -> None:
+    """The same of a dict that gives one of two ports: `C` is the port named
+    so, whose attribute is `D`."""
+    text = _keys(produces='{"C": 1, "D": 1}', returns='{"C": x}')
+    text = text.replace('direction="out")', 'direction="out", name="C")').replace('"Y"', '"D"')
+    assert _run(_file(tmp_path, text), In="x", Other="b") == {"R": None, "S": ["x"]}
+
+
+@pytest.mark.parametrize(
+    ("consumes", "words"),
+    [
+        (
+            '{"Nope": 1, "B": 1}',
+            "Shown.go: consumes={'Nope': 1} names no port of Shown. "
+            "Its input ports are 'X' (or 'A') and 'B'.",
+        ),
+        (
+            '{"D": 1}',
+            "Shown.go: consumes={'D': 1} names an output port of Shown. "
+            "Its input ports are 'X' (or 'A') and 'B'.",
+        ),
+        (
+            '{"A": 1, "X": 1}',
+            "Shown.go: consumes names the port 'X' twice, as 'A' and as 'X'. Write it once.",
+        ),
+    ],
+    ids=["none", "an output", "twice"],
+)
+def test_a_key_of_consumes_that_names_no_input_is_refused(
+    tmp_path: Path, consumes: str, words: str
+) -> None:
+    path = _file(tmp_path, _keys(consumes=consumes))
+    with pytest.raises(TypeError) as refused:
+        _runtime(path)
+    assert str(refused.value) == words
+
+
+def test_an_action_with_no_input_to_name_says_so(tmp_path: Path) -> None:
+    path = _file(
+        tmp_path,
+        """
+        @task
+        class Source:
+            class Ports:
+                Out = Port[str](direction="out")
+
+            @action(consumes={"In": 1}, produces={"Out": 1})
+            def go(self, x: str) -> str:
+                return x
+
+
+        @workflow
+        def flow():
+            s = Source()
+        """,
+    )
+    with pytest.raises(TypeError) as refused:
+        _runtime(path)
+    assert str(refused.value) == (
+        "Source.go: consumes={'In': 1} names no port of Source. "
+        "Source has no input port: declare one in its class Ports."
+    )
+
+
+@pytest.mark.parametrize(
+    ("produces", "words"),
+    [
+        (
+            '{"Nope": 1, "D": 1}',
+            "Shown.go: produces={'Nope': 1} names no port of Shown. "
+            "Its output ports are 'Y' (or 'C') and 'D'.",
+        ),
+        (
+            '{"C": 1, "Y": 1}',
+            "Shown.go: produces names the port 'Y' twice, as 'Y' and as 'C'. Write it once.",
+        ),
+    ],
+)
+def test_a_key_of_produces_that_names_no_output_is_warned_of(
+    tmp_path: Path, produces: str, words: str
+) -> None:
+    """The action fires and its other ports are served, so it stays."""
+    path = _file(tmp_path, _keys(produces=produces))
+    with pytest.warns(UserWarning) as warned:
+        assert _run(path, In="x", Other="b")
+    assert words in [str(w.message) for w in warned]
+
+
+def test_a_port_of_no_direction_is_read_by_its_action(tmp_path: Path) -> None:
+    """`Report` is an output by its name, and an input to an action that
+    reads it, as such classes run."""
+    path = _file(
+        tmp_path,
+        """
+        @task
+        class Reader:
+            class Ports:
+                Report = Port[str]()
+                Out = Port[str](direction="out")
+
+            @action(consumes={"Report": 1}, produces={"Out": 1})
+            def go(self, text: str) -> str:
+                return text
+
+
+        @workflow(inputs={"In": str}, outputs={"R": str})
+        def flow():
+            n = Reader()
+            connect("In", n.Report)
+            connect(n.Out, "R")
+        """,
+    )
+    assert _run(path, In="x") == {"R": ["x"]}
+
+
+def test_the_edits_read_an_actions_keys_as_a_run_does(tmp_path: Path) -> None:
+    """A port is found by the key that is its name as by the one that is its
+    attribute, and a word that is another port's name stays."""
+    path = _file(tmp_path, _keys(consumes='{"A": 1, "B": 1}'))
+    for name, action_key in (("A", "read"), ("C", "written")):
+        answer = _ask(path, "deleteEntityPort", None, entityType="Shown", portName=name)
+        assert answer.diagnostic["code"] == "port_in_use"
+        assert f"is {action_key} by action 'go'" in answer.message
+
+    assert (
+        _ask(path, "renamePort", None, entity="Shown", portName="A", newValue="First").status
+        == "ok"
+    )
+    assert (
+        _ask(path, "renamePort", None, entity="Shown", portName="C", newValue="Last").status == "ok"
+    )
+    text = Path(path).read_text(encoding="utf-8")
+    assert '@action(consumes={"First": 1, "B": 1}, produces={"Y": 1, "D": 1})' in text
+    assert 'return {"Y": x, "D": b}' in text
+    assert _run(path, In="x", Other="b") == {"R": ["x"], "S": ["b"]}
+
+    # The output `A` is the port of the attribute `D`.
+    crossed = _keys('{"A": 1, "B": 1}', '{"Y": 1, "A": 1}', '{"Y": x, "A": b}')
+    crossed = crossed.replace("D = Port[str](", 'D = Port[str](name="A", ')
+    path = _file(tmp_path, crossed)
+    assert _run(path, In="x", Other="b") == {"R": ["x"], "S": ["b"]}
+    of = {"entity": "Shown", "portName": "A", "portDirection": "input"}
+    answer = _ask(path, "renamePort", None, **of, newValue="First")
+    assert answer.status == "ok", answer.message
+    text = Path(path).read_text(encoding="utf-8")
+    assert '@action(consumes={"First": 1, "B": 1}, produces={"Y": 1, "A": 1})' in text
+    assert 'return {"Y": x, "A": b}' in text
+    assert _run(path, In="x", Other="b") == {"R": ["x"], "S": ["b"]}

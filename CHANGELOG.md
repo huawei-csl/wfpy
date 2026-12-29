@@ -1414,6 +1414,19 @@ and Claude Code a turn as well.
   on the graph and on its nodes says so (`end_not_read`).
   - `connect`, `deleteEdge` and `deleteNode` find a connection written with
     `getattr`.
+- An action whose `consumes` names a port by its attribute fires:
+  `consumes={"A": 1}` for `A = Port[str](direction="in", name="X")`. Only the
+  name `X` was read, and with `A` the action never fired, without a word. The
+  same holds for `produces` and for the keys of a dict the action returns.
+  - A key of `consumes` that names no input port of its class is refused where
+    the class is made: `Up.go: consumes={'Inn': 1} names no port of Up. Its
+    input port is 'In'.` Before, such an action never fired. An action of a
+    base class that carries `@task` is held to this too: declare the ports it
+    reads in that class, or leave `@task` off it.
+  - A key of `produces` that names no output port is warned of where the class
+    is made. The action still fires, as before.
+  - `deleteEntityPort` and `renamePort` find the port an action's key names by
+    the same rule.
 - In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
   from `e1` again in the scope of each `loop` or `if_`, so a graph with a
   connection in two of them was refused by an editor, as above. The ids run

@@ -64,6 +64,10 @@ An **action** declares its token rates explicitly:
   tokens bind to the method's parameters **by position, in port order** — the
   parameter names are documentation, not a lookup key.
 - `produces={"Out": 1}` emits one token on `Out`, valued by the return.
+- A key is the name of a port of the class: the word it is declared with, or
+  the one its `name=` gives. wfpy refuses a class whose `consumes` names no
+  input port of it, since the action would never fire, and warns of a key of
+  `produces` that names no output port.
 
 State the direction of every port: `direction="in"` or `direction="out"`. A
 port declared without one (`Port[int]()`, which is `direction="inout"`) is

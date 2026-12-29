@@ -82,9 +82,11 @@ file that does not import. It is one a reader can draw:
   too: two inputs of one class with one `name=`, which wfpy refuses where the
   class is made, are drawn as two ports, each with an id of its own.
 - A port has a name and an attribute, one word unless the class gives the
-  name: `A = Port[str](name="X")` is reached as `node.A`, and drawn, and named
-  in an action's `consumes`, as `X`. `name` is the name. The `<port>` of the
-  id here is the attribute (`n:<node>:p:A`), and in `wfpy plan --format graph`
+  name: `A = Port[str](name="X")` is reached as `node.A`, and drawn as `X`. An
+  action's `consumes` and `produces` may use either word, and where a word is
+  one port's name and another's attribute it is the name. The edits that
+  rename or delete a port read those keys the same way. `name` is the name.
+  The `<port>` of the id here is the attribute (`n:<node>:p:A`), and in `wfpy plan --format graph`
   the name. Two attributes of one port (`Input = In` in `class Ports`) are
   that port, drawn once.
 - `wfpy plan --format graph` has ids of its own, by the same rule:
