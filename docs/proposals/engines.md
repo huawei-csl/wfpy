@@ -1234,10 +1234,20 @@ wfpy's. When a look says yes, wfpy writes in its own cache folder
 - what was asked: the engine's folder and the times of its files (but
   any `__pycache__`), the table without `token_env`, the
   host's Python, the variables of `cache_env`;
-- the size of each path in `files`, where it links to, and the hash of those up
-  to 64 KB;
+- the size of each path in `files`, where it links to, the hash of those up to
+  64 KB and the time of the larger ones;
 - apart from these, which asks were answered with no refusal: of each its
   `kind`, its inputs and the options of `look_reads`, and nothing else of it.
+
+The folder follows `XDG_CACHE_HOME`. What was asked is kept as a hash, since a
+table and an environment may hold what is nobody's to read. Nothing is noted, and
+the look is asked each time, where wfpy could not hold the note to the disk:
+
+- the look named no `files`, or one that is no file;
+- one of them changed after the look began;
+- the engine's folder or the model has more than 5,000 files.
+
+A note that cannot be read or written costs one more look and is no error.
 
 Later, wfpy holds the note to the disk with the standard library. Two questions
 are kept apart:
