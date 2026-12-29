@@ -7,9 +7,11 @@ downloaded, and what is made goes to a folder that is removed at the end."""
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import time
@@ -156,8 +158,12 @@ class Trial:
         spec: HostSpec,
         given: dict[str, str],
         tell: Callable[[str], None] = lambda line: None,
+        workspace: str = ".",
     ) -> None:
         self.programs = Programs()
+        self.workspace = workspace
+        #: The host as the person has it, without what this check adds.
+        self.theirs = spec
         # Nothing is downloaded by a check.
         env = {"HF_HUB_OFFLINE": "1", **dict(spec.env), **self.programs.env}
         self.engine, self.table, self.given, self.tell = engine, table, given, tell
@@ -268,16 +274,56 @@ class Trial:
             )
 
     def _files_here(self) -> Check | None:
+        """What is wrong with the files the engine lists of the model, None
+        where they are here. Those that somebody put there by hand are read
+        for their hash first, as each command does: no load has them before.
+        Nothing is downloaded, whatever the person's settings allow."""
         from wfpy._generation_runtime import on_disk
+        from wfpy._model_host_client import Generations
+        from wfpy._models_needed import NOT_HERE, placed_checked
 
-        found = on_disk(self.table, dict(self.spec.env))
-        if found is None or found["state"] != "not-cached":
+        name = self.table.name
+        found = on_disk(self.table, self.theirs.env)
+        if found is not None and found.get("placed"):
+            read = placed_checked(
+                self.table, self.spec, Generations(), prefix=name, say_line=self.tell
+            )
+            if read["state"] not in ("ready", NOT_HERE):
+                said = f"The files of the model '{name}' could not be checked."
+                return failed("load", f"{said} {sentence(str(read['reason']))}")
+            # Asked anew by the person's own settings: that this check uses no
+            # network is no reason for them to change one.
+            found = on_disk(self.table, self.theirs.env)
+        if found is None or found["state"] != NOT_HERE:
             return None
         lines = [
-            f"The model '{self.table.name}' is not on this computer: {found['reason']}.",
-            *(found.get("fix") or []),
+            f"The model '{name}' is not on this computer: {found['reason']}.",
+            *(found.get("fix") or self._how_to_fetch()),
         ]
         return failed("load", "\n".join(lines))
+
+    def _how_to_fetch(self) -> list[str]:
+        """The command that downloads the model, a line each. It takes the
+        name of a model's table: one that the project lacks is written first."""
+        from wfpy._engines import _shown
+        from wfpy._generation_runtime import _BARE_KEY
+        from wfpy.connectors import file_to_write
+
+        name, engine = self.table.name, self.engine
+        at = [] if self.workspace == "." else ["--workspace", self.workspace]
+        pull = shlex.join(["wfpy", "models", "pull", name, *at])
+        if self.table.origin:
+            return [f"Download it, then check again: {pull}"]
+        key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
+        its = [] if engine.where else [f"  [engines.{engine.name}]",
+                                       f"  path = {json.dumps(str(engine.folder))}"]  # fmt: skip
+        return [
+            f"To download it, write this in {_shown(file_to_write(self.workspace))}:",
+            *its,
+            f"  [models.{key}]",
+            f"  engine = {json.dumps(engine.name)}",
+            f"Then run this, and check again: {pull}",
+        ]
 
     # Its requests -------------------------------------------------------
 

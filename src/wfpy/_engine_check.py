@@ -258,7 +258,7 @@ def check(
         return
     from wfpy._engine_trial import Trial
 
-    yield from Trial(engine, table, spec, dict(given or {}), tell).checks()
+    yield from Trial(engine, table, spec, dict(given or {}), tell, workspace).checks()
 
 
 def _data_checks(aim: Target) -> Iterator[Check]:

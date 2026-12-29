@@ -20,6 +20,9 @@ from typing import Any, Iterator
 
 import pytest
 
+from test_listed_files import Server
+from test_listed_files import new_server as new_server
+from test_listed_files import server as server
 from wfpy import (
     _engine_check,
     _engine_outputs,
@@ -47,7 +50,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     model host left behind."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    for name in ("WFPY_MODEL_CACHE", "WFPY_MODEL_PYTHON"):
+    for name in ("WFPY_MODEL_CACHE", "WFPY_MODEL_PYTHON", "HF_HUB_OFFLINE"):
         monkeypatch.delenv(name, raising=False)
     folder = tmp_path / "project"
     (folder / ".wfpy").mkdir(parents=True)
@@ -1132,26 +1135,125 @@ def test_a_model_that_is_not_there_is_asked_for(
     assert any(one["name"] == "load" and one["outcome"] == "passed" for one in found["checks"])
 
 
-def test_a_listed_model_is_looked_for_before_it_is_loaded(
-    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import hashlib
-
-    sha = hashlib.sha256(b"abc").hexdigest()
+def _lists_a_file(project: Path, server: Server, cache: Path) -> Path:
+    """The engine ``mine`` with a model of one listed file, which ``server``
+    has. Its memory and its load are of that file. The place of the file."""
+    file = server.put("/w.bin", b"abc")
     data = DATA + (
         '[models.small]\nfiles = ["w.bin"]\n[files."w.bin"]\n'
-        f'url = "https://example.org/w.bin"\nbytes = 3\nsha256 = "{sha}"\n'
+        f'url = "{file["url"]}"\nbytes = 3\nsha256 = "{file["sha256"]}"\n'
     )
-    code = CODE.replace("return {}", "return open(request['folder'] + '/w.bin').read()")
-    _engine(project, code, data)
-    monkeypatch.setenv("WFPY_MODEL_CACHE", str(project / "cache"))
-    found = _checks(capsys, "--real")
-    assert "The model 'm' is not on this computer: 1 of its 1 files" in _said(found, "failed")
-    (project / "cache" / "files").mkdir(parents=True)
-    (project / "cache" / "files" / sha).write_bytes(b"abc")
-    found = _checks(capsys, "--real")
-    assert found["ok"], found
-    assert "Missing model files: the engine says so, and loads nothing." in _said(found, "passed")
+    code = CODE.replace("return {}", "return open(request['folder'] + '/w.bin').read()") + (
+        "\ndef weights_mb(request, job):\n"
+        "    return len(open(request['folder'] + '/w.bin').read())\n"
+    )
+    _engine(project, code, data, 'model = "small"\n')
+    return cache / "files" / str(file["sha256"])
+
+
+@pytest.mark.parametrize("asked", ["its table", "its table, from elsewhere", "no table"])
+def test_a_listed_model_is_downloaded_by_what_the_check_says(
+    project: Path,
+    server: Server,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    asked: str,
+) -> None:
+    """The check downloads nothing, whatever the person's settings allow. Then
+    nothing is done here but what its text says, and it passes."""
+    cache = project.parent / "cache"
+    monkeypatch.setenv("WFPY_MODEL_CACHE", str(cache))
+    _lists_a_file(project, server, cache)
+    allowed = connectors.user_file()
+    allowed.parent.mkdir(parents=True)
+    allowed.write_text("[models.m]\ndownload = true\n", encoding="utf-8")
+    check = ["engines", "check", "mine", "--real"]
+    if asked == "its table, from elsewhere":
+        monkeypatch.chdir(project.parent)
+        check += ["--workspace", str(project)]
+    elif asked == "no table":
+        _tables(project, "")
+        check[2] = "engines/mine"
+    status, said = _wfpy(capsys, *check)
+    name = "small" if asked == "no table" else "m"
+    assert status == 1 and not server.asked, said
+    assert f"The model '{name}' is not on this computer: 1 of its 1 files is missing" in said
+    assert "Missing model files: the engine says so, and loads nothing." in said
+    assert "HF_HUB_OFFLINE" not in said, "a variable of the check's own"
+    wanted = re.search(r"write this in (\S+):\n(.+?)\n +Then run this", said, re.S)
+    assert bool(wanted) is (asked == "no table"), said
+    if wanted:
+        with open(wanted.group(1), "a", encoding="utf-8") as tables:
+            tables.write(wanted.group(2) + "\n")
+    command = re.search(r"check again: wfpy (.+)$", said, re.M)
+    assert command, said
+    status, pulled = _wfpy(capsys, *shlex.split(command.group(1)))
+    assert status == 0 and len(server.asked) == 1, pulled
+    status, said = _wfpy(capsys, *check)
+    assert status == 0 and " 0 failed," in said, said
+    assert len(server.asked) == 1
+
+
+@pytest.mark.parametrize("content", [b"abc", b"abd"], ids=["the file", "another file"])
+def test_a_file_placed_by_hand_is_read_for_its_hash_before_the_load(
+    project: Path,
+    server: Server,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    content: bytes,
+) -> None:
+    cache = project.parent / "cache"
+    monkeypatch.setenv("WFPY_MODEL_CACHE", str(cache))
+    file = _lists_a_file(project, server, cache)
+    file.parent.mkdir(parents=True)
+    file.write_bytes(content)
+    status, said = _wfpy(capsys, "engines", "check", "mine", "--real")
+    assert said.count("m: checking 1 KB of files placed by hand") == 1, said
+    assert not server.asked and file.read_bytes() == content
+    if content == b"abc":
+        # Its weights_mb, asked before the load, has the folder too.
+        assert status == 0 and " 0 failed," in said, said
+        assert "it says the memory the model takes: 3 MB." in said
+        return
+    assert status == 1 and "Making" not in said, said
+    assert "1 of its 1 files is not the right one (w.bin)" in said
+    assert f"The file {file} is not w.bin" in said and "wfpy models pull m\n" in said
+
+
+def test_a_file_that_cannot_be_read_for_its_hash_is_said(
+    project: Path,
+    server: Server,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = project.parent / "cache"
+    monkeypatch.setenv("WFPY_MODEL_CACHE", str(cache))
+    file = _lists_a_file(project, server, cache)
+    file.parent.mkdir(parents=True)
+    file.write_bytes(b"abc")
+    from wfpy import _generation_runtime
+
+    def ended(*args: Any, **kwargs: Any) -> Any:
+        raise _model_host_client.ModelHostError("failed", "the disk gave no more of 'w.bin'")
+
+    monkeypatch.setattr(_generation_runtime, "check_placed", ended)
+    status, said = _wfpy(capsys, "engines", "check", "mine", "--real")
+    words = "The files of the model 'm' could not be checked. The disk gave no more of 'w.bin'"
+    assert status == 1 and words in said and "Making" not in said, said
+
+
+def test_a_person_who_uses_no_network_is_told_which_variable_says_so(
+    project: Path,
+    server: Server,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WFPY_MODEL_CACHE", str(project.parent / "cache"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    _lists_a_file(project, server, project.parent / "cache")
+    status, said = _wfpy(capsys, "engines", "check", "mine", "--real")
+    assert status == 1 and "HF_HUB_OFFLINE=1 says to use no network" in said, said
+    assert "wfpy models pull" not in said
 
 
 @pytest.mark.parametrize(
