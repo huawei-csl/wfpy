@@ -6681,9 +6681,9 @@ def _continued_at_the_hosts_end(pid: int) -> bool:
 
 
 def _download_main(host: int) -> None:
-    """A download process (``DiffusersEngine._download``): reads its request
-    on stdin, downloads into the Hugging Face cache, and writes one JSON line,
-    its answer, on the stdout it was given. What a library prints goes to its
+    """A download process: reads its request on stdin, fetches what it asks
+    for (``_fetch_listed``, ``_hub_download``), and writes one JSON line, its
+    answer, on the stdout it was given. What a library prints goes to its
     stderr, the host's. It ends with its host, pid ``host``: its parent is
     watched, as a host watches wfpy. The host gives its pid rather than this
     reading it, since a host that died before this read it would leave the
@@ -6693,8 +6693,8 @@ def _download_main(host: int) -> None:
     answer_fd = os.dup(1)
     os.dup2(2, 1)
     _print_by_lines()
-    # The cache the download writes in, once the hub is imported: until
-    # then it has opened no partial file.
+    # Where the download's partial files are, once it says so: until then
+    # it has opened none.
     caches: list[PartialFiles] = []
 
     def remove_own() -> None:
@@ -6708,21 +6708,38 @@ def _download_main(host: int) -> None:
     ).start()
     out = os.fdopen(answer_fd, "w", encoding="utf-8")
     out_lock = threading.Lock()
-    tally: _Tally | None = None
 
     def send(line: dict[str, Any]) -> None:
         with out_lock:
             out.write(json.dumps(line) + "\n")
             out.flush()
 
+    with _own_stdin() as asked:
+        request = json.loads(asked.read().decode("utf-8") or "{}")
+    if request.get("files"):
+        caches.append(PartialFiles(str(request["cache"]), str(request["partials"])))
+        answer = _fetch_listed(request, lambda state: send({"progress": state}))
+    else:
+        answer = _hub_download(request, send, caches)
     try:
-        with _own_stdin() as asked:
-            request = json.loads(asked.read().decode("utf-8") or "{}")
-        if request.get("files"):
-            caches.append(PartialFiles(str(request["cache"]), str(request["partials"])))
-            send(_fetch_listed(request, lambda state: send({"progress": state})))
-            sys.stderr.flush()
-            os._exit(0)
+        send(answer)
+    except (OSError, ValueError):
+        pass  # the host is gone: no one reads the answer
+    _flush_prints()
+    os._exit(0)
+
+
+def _hub_download(
+    request: dict[str, Any],
+    send: Callable[[dict[str, Any]], None],
+    caches: list[PartialFiles],
+) -> dict[str, Any]:
+    """In the download process (``DiffusersEngine._download``): a model's or
+    a LoRA's files from the Hugging Face hub into its cache, and the
+    process's answer. How far it is goes to ``send``, and where its partial
+    files are into ``caches``, before it opens the first."""
+    tally: _Tally | None = None
+    try:
         if os.environ.get("WFPY_DOWNLOAD_XET") != "1":
             # A model's or a LoRA's files over plain HTTP, which a download goes on
             # from (`_continued`); the Xet downloader keeps nothing of a
@@ -6775,11 +6792,9 @@ def _download_main(host: int) -> None:
         # download's whole.
         if tally is not None:
             tally.stop()
-        send(answer)
     except (OSError, ValueError):
-        pass  # the host is gone: no one reads the answer
-    _flush_prints()
-    os._exit(0)
+        pass  # the host is gone: no one reads them
+    return answer
 
 
 def _fetch_listed(
