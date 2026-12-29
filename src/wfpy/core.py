@@ -14,7 +14,7 @@ import sys as _sys
 from pathlib import Path as _Path
 from typing import Any, Callable
 
-from wfpy._action_keys import keys_by_name, rows_of
+from wfpy._action_keys import keys_by_name, name_in, rows_of
 from wfpy.types import (
     PortDescriptor,
     PortInstance,
@@ -1516,11 +1516,17 @@ def streamblocks(
         }
         if isinstance(network, str) and network.strip() != "":
             viewer_annotation["path"] = network
+        # Each port by its name, which the graph has: the IDE finds a port of
+        # the node by it.
         if inputs:
-            viewer_annotation["inputs"] = list(inputs)
+            given = [name_in(word, meta.input_ports) for word in inputs]
+            viewer_annotation["inputs"] = [
+                name if name in meta.input_ports else name_in(name, meta.output_ports)
+                for name in given
+            ]
         elif facade == "design":
             # Fall back to the outputs, since a design's target is what it made.
-            viewer_annotation["inputs"] = [pd.attr_name for pd in meta.output_ports.values()]
+            viewer_annotation["inputs"] = list(meta.output_ports)
         meta.annotations["viewer"] = viewer_annotation
         return klass
 

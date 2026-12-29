@@ -7,6 +7,7 @@ design rewritten inside one run keeps every version instead of overwriting
 itself.
 """
 
+import json
 import os
 from pathlib import Path
 
@@ -413,6 +414,36 @@ class TestExport:
         assert args["source"] == '"declared"'
         assert args["path"] == '"designs/adder.py"'
         assert args["viewType"] == '"calpy.networkDiagram"'
+
+    @pytest.mark.parametrize(
+        ("written", "said"),
+        [
+            pytest.param({}, ["Network", "Log"], id="its outputs"),
+            pytest.param({"inputs": ["spec"]}, ["Design"], id="an attribute"),
+            pytest.param({"inputs": ["Design", "log"]}, ["Design", "Log"], id="either word"),
+            pytest.param({"inputs": ["back"]}, ["net"], id="a name another port has for attribute"),
+        ],
+    )
+    def test_a_design_names_what_it_opens_as_the_graph_does(self, written, said):
+        """The IDE looks for `<node>_port_<name>`, the name the graph gives."""
+
+        @streamblocks(facade="design", **written)
+        class Design:
+            class Ports:
+                spec = Port[str](direction="in", name="Design")
+                back = Port[str](direction="in", name="net")
+                net = Port[str](direction="out", name="Network")
+                log = Port[str](direction="out", name="Log")
+
+        def build(connect):
+            d = Design()
+            connect("In", d.spec)
+
+        node = next(n for n in self._export(build)["graph"]["nodes"] if n["kind"] == "streamblocks")
+        (viewer,) = [a for a in node["meta"]["definitionAnnotations"] if a["name"] == "viewer"]
+        (inputs,) = [a["value"] for a in viewer["arguments"] if a["name"] == "inputs"]
+        assert json.loads(inputs) == said
+        assert set(said) <= {port["name"] for port in node["ports"]}
 
     def test_it_declares_itself_external(self):
         """The platform does not know the word `streamblocks`, and should not
