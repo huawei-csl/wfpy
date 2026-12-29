@@ -268,13 +268,15 @@ Public API is re-exported from `src/wfpy/__init__.py`.
   The words of a fault of `engine.toml` are the reader's (`_engines.faults`).
   The check asks an engine only what its data file allows
   (`_engine_trial.allowed`, `two_values`): a new thing it tries goes through
-  them, or a right engine fails. What it cannot know is `not checked` with the
-  true reason, never `passed`. What a process keeps of the computer's memory
-  after a release says something of the engine only because the worker has glibc
-  give back what is free (`_model_host._free_the_heap`): without it MMAudio, which
-  holds nothing, kept 4 to 5 GB more at each load. The check finds the programs
-  an engine leaves by a variable of their environment (`_engine_process.MARK`)
-  and by their parents.
+  them, or a right engine fails. What it asks of the person's settings it asks
+  by the host's table as they wrote it (`Trial.theirs`), never by its own
+  (`Trial.spec`), whose `HF_HUB_OFFLINE` they did not set. What it cannot know
+  is `not checked` with the true reason, never `passed`. What a process keeps of
+  the computer's memory after a release says something of the engine only
+  because the worker has glibc give back what is free
+  (`_model_host._free_the_heap`): without it MMAudio, which holds nothing, kept
+  4 to 5 GB more at each load. The check finds the programs an engine leaves by
+  a variable of their environment (`_engine_process.MARK`) and by their parents.
 - `tests/test_examples.py` runs every tutorial example (`examples/NN_*.py`)
   and `tests/test_examples_advanced.py` every one in `examples/advanced/`
   (workflows that write and run workflows, each child a `wfpy run`
