@@ -453,8 +453,11 @@ def test_a_stopped_pulls_last_line_says_what_the_disk_keeps(
     project.part().parent.mkdir(parents=True)
     project.part().write_bytes(NET[:1000])
     with _in_a_pull(project, "--json-lines", kept=1000) as (proc, _, _):
+        assert proc.stdout is not None
+        # Its figures are those it has said: the disk can be ahead of them.
+        assert any(json.loads(line)["event"] == "progress" for line in proc.stdout)
         proc.send_signal(signal.SIGINT)
-        said, _ = proc.communicate(timeout=LONG)
+        said = proc.stdout.read()
     end = json.loads(said.splitlines()[-1])
     assert (end["event"], end["outcome"], end["bytesKept"]) == ("end", "stopped", PART)
     assert (end["filesTotal"], end["bytesTotal"]) == (2, TOTAL)

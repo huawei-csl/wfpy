@@ -1624,9 +1624,7 @@ def token_fault(table: ModelTable) -> list[str]:
     if engine is None or users is None or not table.token_env:
         return []
     named = users.gave(table.token_env_file)
-    known = engine.source not in ("project", "user") or (
-        not users.inside and users.names_engine(engine.folder)
-    )
+    known = engine.source not in ("project", "user") or users.names_engine(engine.folder)
     if named and known:
         return []
     said = f"wfpy sent your token ({table.token_env}) to no one, and downloaded nothing."
@@ -1638,7 +1636,7 @@ def token_fault(table: ModelTable) -> list[str]:
             "which of your variables is sent."
         )
         wanted.append(("models", table.name, f'token_env = "{table.token_env}"'))
-    if not known and not users.names_engine(engine.folder):
+    if not known:
         said += (
             f" The engine '{engine.name}' says which server gets it, and "
             + ("your settings name its folder by a link in this project, which the project can "
