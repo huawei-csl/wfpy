@@ -296,7 +296,7 @@ def test_a_sound_that_runs_out_of_memory_releases_its_model(
         with pytest.raises(ModelHostError) as err:
             host.request(_sound_request(tmp_path, folder, {"steps": 2}), timeout=60)
     assert err.value.code == "out-of-memory"
-    assert "was released, and its next firing loads it again" in str(err.value)
+    assert err.value.released
 
 
 def test_a_compressed_sound_needs_the_hosts_ffmpeg_and_a_wav_does_not(

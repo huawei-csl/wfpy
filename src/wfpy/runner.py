@@ -4377,6 +4377,7 @@ def run(
         error_message = str(exc).strip() or type(exc).__name__
         error_info: dict[str, Any] = {
             "message": error_message,
+            **_run_finalization.engine_code_of(exc),
         }
         # Where it failed: the failing firing's own instance path, under every
         # nested workflow it is in (an IDE goes there from the root). Without
@@ -4409,6 +4410,7 @@ def run(
             error_info["cause"] = {
                 "type": type(cause).__name__,
                 "message": str(cause).strip() or type(cause).__name__,
+                **_run_finalization.engine_code_of(cause),
             }
             cause_path = failed_instance_path(cause)
             if cause_path:

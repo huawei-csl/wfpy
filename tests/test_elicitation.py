@@ -702,11 +702,11 @@ def test_a_cancel_never_writes_into_a_descriptor_the_close_gave_back(monkeypatch
     stop.say_when_cancelled("the run is stopping")
     other: list[tuple[int, int]] = []
 
-    def say(text):
+    def say(text, end):
         stop.close()
         other.append(os.pipe())
 
-    monkeypatch.setattr(rt, "_say", say)
+    monkeypatch.setattr(rt, "say_at_a_stop", say)
     stop.cancel()
     read, write = other[0]
     try:

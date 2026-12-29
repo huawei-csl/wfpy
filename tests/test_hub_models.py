@@ -347,7 +347,7 @@ def _hub_models_card_bytes() -> int:
             "unsafe-model",
             "wfpy runs no code that comes with a model",
         ),
-        ({"cls": "NoSuchPipeline"}, "unsafe-model", "which diffusers 0.43.0+stub does not define"),
+        ({"cls": "NoSuchPipeline"}, "unsafe-model", "has no pipeline 'NoSuchPipeline', which"),
         ({"cls": "StubPipelineWithoutCallback"}, "unsupported-pipeline", "callback_on_step_end"),
     ],
     ids=["pickle", "gguf", "onnx", "custom-pipeline", "unknown-class", "not-cancellable"],
@@ -1103,7 +1103,7 @@ def test_the_loads_words_show_a_models_names_with_their_escapes() -> None:
         _model_host._check_classes(
             {"_class_name": "StableDiffusionXLPipeline", "r": ["my_code", "R"]}, "m", diffusers
         )
-    assert "names my_code.R for r," in err.value.message
+    assert "has my_code.R, which the model's model_index.json names for r." in err.value.message
 
 
 def test_every_line_of_the_hub_commands_is_said_through_the_door() -> None:
@@ -1179,7 +1179,7 @@ def test_a_repository_the_load_refuses_for_its_index_is_refused_without_a_models
     assert (found["verdict"], found["code"], found["table"]) == ("refused", "failed", None)
     words = {
         "not-json": "no model_index.json can be read in the repository: ",
-        "not-an-object": "the model_index.json in the repository is not an object",
+        "not-an-object": "model_index.json is not an object, in the repository",
         "deep": "no model_index.json can be read in the repository: it nests deeper",
     }.get(case, "no model_index.json can be read in the repository: it has none")
     assert found["reason"].startswith(f"org/odd: {words}")

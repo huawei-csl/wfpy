@@ -1424,7 +1424,9 @@ def test_a_failure_the_engine_reports_names_the_agent_model_and_host(tmp_path: P
     with pytest.raises(Exception) as err:
         _run(flow, tmp_path, source)
     assert getattr(err.value, "code", None) == "out-of-memory"
-    assert "i: model 'broken' on host 'default'" in str(err.value)
+    message = str(err.value)
+    assert message.startswith("i: the fake engine was told to fail with out-of-memory")
+    assert "This was the engine 'fake' with the model 'broken', on the host 'default'." in message
 
 
 def test_a_model_table_naming_an_undeclared_host_is_an_error(tmp_path: Path) -> None:
@@ -2882,7 +2884,7 @@ def test_a_host_interpreter_that_cannot_start_names_the_agent_and_the_table(
     with pytest.raises(ModelHostStartError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
     message = str(err.value)
-    assert "i: model 'fake:test' on host 'default'" in message
+    assert "This was the engine 'fake' with the model 'fake:test', on the host 'default'" in message
     assert "cannot start '/nonexistent/bin/python'" in message
     assert ".wfpy/connectors.toml: [hosts.default] python" in message
 
@@ -3197,7 +3199,7 @@ def test_a_load_has_a_limit_of_its_own_and_its_models_process_is_killed_past_it(
         match="loading took longer than load_timeout_s = 0.5 s",
     ) as err:
         _run(_flow(_illustrator(model="heavy", timeout_ms=60_000)), tmp_path, source)
-    assert str(err.value).endswith("; the model's process was stopped, and the host kept")
+    assert "; the model's process was stopped, and the host kept. This was the " in str(err.value)
     (host,) = _started_since(count)
     assert host._proc.returncode == 0
 
