@@ -766,10 +766,10 @@ def test_a_reference_whose_white_is_unknown_is_refused(
         _run(flow, tmp_path, source, {"Reference": picture})
     assert err.value.code == "bad-input"
     assert f"the reference image {picture} {said}" in str(err.value)
-    assert str(err.value).endswith(
+    assert (
         "and wfpy cannot know which value is white: save it as an 8-bit or 16-bit greyscale "
-        "image, or as RGB"
-    )
+        "image, or as RGB. This was the engine "
+    ) in str(err.value)
     assert _events(tmp_path, "pipe.call") == []
 
 
@@ -1694,9 +1694,7 @@ def test_out_of_memory_is_said_with_what_is_loaded(
     assert f"host 'default' (cuda:0) ran out of memory {doing}: CUDA out of memory" in message
     assert "set an offload in [models.m]." in message
     if at == "generate":
-        assert message.endswith(
-            ". The model 'm' was released, and its next firing loads it again."
-        )
+        assert message.endswith(". The model was unloaded, and loads again at its next use.")
         # The 900 MB of weights went back with the model's process.
         (built,) = _events(tmp_path, "from_pretrained")
         assert _gone_within([built["pid"]], 15)
@@ -1785,16 +1783,16 @@ def test_a_pipeline_that_raised_is_released_and_loaded_again(
     message = str(err.value)
     if fails == "error":
         assert message.startswith(
-            "StableDiffusionXLPipeline raised RuntimeError: the stand-in's decode failed. "
+            "StableDiffusionXLPipeline raised RuntimeError: the stand-in's decode failed"
         )
     elif fails == "value":
         assert message.startswith(
             "StableDiffusionXLPipeline raised ValueError: the stand-in's decode refused its "
-            "latents. "
+            "latents"
         )
     else:
         assert "Loaded besides it: nothing." in message
-    assert message.endswith(". The model 'm' was released, and its next firing loads it again.")
+    assert err.value.released and "loads" not in message
     # Held when the decode failed: the weights, the call's and the decode's.
     assert failed["allocated_mb"] == 900 + 640 + 640
     assert len(_events(tmp_path, "from_pretrained")) == 2
@@ -1965,12 +1963,16 @@ def test_a_firing_says_when_its_model_is_loaded_again(
         (
             "",
             {"WFPY_STUB_CAPABILITY": "6.1", "WFPY_STUB_ARCHES": "sm_70,sm_80"},
-            "has kernels for sm_70, sm_80, and none for the device, a Stub GPU of compute "
-            "capability 6.1 (sm_61). Name an interpreter with a PyTorch build for this GPU in "
-            "[hosts.default] python =",
+            "no kernels for the GPU of host 'default'. cuda:0 is a Stub GPU of compute "
+            "capability 6.1 (sm_61), and torch 2.14.1+stub has kernels for sm_70, sm_80. Name an "
+            "interpreter with a PyTorch build for this GPU in [hosts.default] python =",
         ),
         ('device = "cuda"', {"WFPY_STUB_CUDA": "0"}, "sees no CUDA device"),
-        ('device = "cuda:2"', {}, "asks for cuda:2, and this PyTorch sees 1 CUDA device(s)"),
+        (
+            'device = "cuda:2"',
+            {},
+            "this PyTorch sees 1 CUDA device(s), and host 'default' asks for cuda:2",
+        ),
         ('device = "mps"', {}, "has no MPS device"),
         ('device = "tpu"', {}, "device 'tpu' is none of cuda, cuda:N, mps, cpu and auto"),
     ],
@@ -2127,15 +2129,15 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == "engine-missing"
     message = str(err.value)
-    assert "i: model 'm' on host 'default'" in message
-    assert (
-        "the diffusers engine needs torch, diffusers, transformers, accelerate, safetensors, "
-        "Pillow, which are not installed for this interpreter"
-    ) in message
+    assert message.startswith("i: the diffusers engine needs ")
+    assert " This was the engine 'diffusers' with the model 'm', on the host 'default' (" in message
+    names = "torch, diffusers, transformers, accelerate, safetensors, Pillow"
+    assert names in message
     assert "[hosts.default] python =" in message
     if sys.version_info < (3, 11):
-        assert "wfpy[local] installs nothing on 3.10" in message
+        assert "this host runs on Python 3.10, without torch" in message
     else:
+        assert f"needs {names}, which are not installed for this interpreter" in message
         assert "then wfpy[local]" in message
 
 
@@ -2157,14 +2159,16 @@ def test_an_interpreter_without_diffusers_is_engine_missing(
             "the weights of unet (model.onnx) are not safetensors but ONNX, and wfpy reads "
             "safetensors and no other kind",
         ),
-        ({"cls": "MyOwnPipeline"}, "names the pipeline 'MyOwnPipeline', which diffusers"),
+        ({"cls": "MyOwnPipeline"}, "has no pipeline 'MyOwnPipeline', which the model's"),
         (
             {"extra": {"refiner": ["my_code", "Refiner"]}},
-            "names my_code.Refiner for refiner, which neither diffusers nor transformers",
+            "neither diffusers nor transformers has my_code.Refiner, which the model's "
+            "model_index.json names for refiner",
         ),
         (
             {"extra": {"refiner": ["diffusers", "NoSuchModel"]}},
-            "names diffusers.NoSuchModel for refiner",
+            "neither diffusers nor transformers has diffusers.NoSuchModel, which the model's "
+            "model_index.json names for refiner",
         ),
     ],
 )
@@ -2203,7 +2207,7 @@ def test_a_folder_that_lacks_weights_is_not_loaded(tmp_path: Path, stub_python: 
     source = _project(tmp_path, stub_python, tables)
     with pytest.raises(ModelHostError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
-    assert err.value.code == "failed" and "lacks the weights of vae" in str(err.value)
+    assert err.value.code == "failed" and "weights are missing for vae" in str(err.value)
 
 
 def test_a_hub_model_without_safetensors_is_refused_before_a_byte(
@@ -5572,8 +5576,9 @@ def test_a_size_the_pipeline_cannot_make_is_bad_options_in_a_run(
         _run(_flow(_illustrator(options={"size": "100x60"})), tmp_path, source)
     assert err.value.code == "bad-options"
     assert str(err.value) == (
-        "i: model 'm' on host 'default': StableDiffusionXLPipeline makes images whose width "
-        "and height divide by 8, and size = 100x60 does not: give 96x56 or 104x64"
+        "i: StableDiffusionXLPipeline makes images whose width and height divide by 8, and "
+        "size = 100x60 does not: give 96x56 or 104x64. This was the engine 'diffusers' with the "
+        "model 'm', on the host 'default'."
     )
     assert not list((tmp_path / "out").rglob("*.png"))
 
@@ -5615,7 +5620,9 @@ def test_each_error_code_names_the_agent_the_model_and_the_host(
     with pytest.raises(ModelHostError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
     assert err.value.code == code
-    assert str(err.value).startswith("i: model 'm' on host 'default': ")
+    message = str(err.value)
+    assert message.startswith(f"i: the fake engine was told to fail with {code}")
+    assert "This was the engine 'fake' with the model 'm', on the host 'default'." in message
 
 
 def test_not_cached_names_the_three_ways_to_allow_the_download(tmp_path: Path) -> None:
@@ -6022,7 +6029,7 @@ def test_a_lora_of_another_model_is_refused_and_the_model_kept(
     assert err.value.code == "lora-mismatch" and err.value.lora == "style"
     message = str(err.value)
     assert message.startswith(
-        f"LoRA 'style' ({lora}) does not fit model 'm' (StableDiffusionXLPipeline): "
+        "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline): "
     )
     if how == "shapes":
         assert "diffusers refused it with RuntimeError: Error(s) in loading state_dict" in message
@@ -6109,7 +6116,7 @@ def test_a_folder_of_several_loras_needs_its_weight_name(tmp_path: Path, stub_py
             host.request(_lora_request(tmp_path, folder, loras), timeout=60)
         host.request(_lora_request(tmp_path, folder, loras, weightName="b.safetensors"), timeout=60)
     assert err.value.code == "bad-options"
-    assert "holds 2 .safetensors files at its top (a.safetensors, b.safetensors)" in str(err.value)
+    assert "has 2 .safetensors files at its top (a.safetensors, b.safetensors)" in str(err.value)
     (loaded,) = _events(tmp_path, "pipe.load_lora")
     assert loaded["weight_name"] == "b.safetensors"
 
@@ -6347,10 +6354,10 @@ def test_a_lora_the_model_takes_in_part_is_refused_and_taken_out(
         host.request(_lora_request(tmp_path, folder, whole), timeout=60)
     assert err.value.code == "lora-mismatch" and err.value.lora == "style"
     assert str(err.value) == (
-        f"LoRA 'style' ({part}) does not fit model 'm' (StableDiffusionXLPipeline) whole: 8 of "
+        "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline) whole: 8 of "
         "the 16 layers it has weights for are in the model, and diffusers found no place for "
-        "the weights of 8, so it would act in part; it is a LoRA of another model. The model "
-        "is kept, without the LoRA"
+        "the weights of 8, so it would act in part; it is a LoRA of another model. The LoRA is "
+        f"{part}. The model is kept, without the LoRA"
     )
     loads = _events(tmp_path, "pipe.load_lora")
     assert [event["folder"] for event in loads] == [str(part.parent)] * 2 + [str(whole.parent)]
@@ -6374,9 +6381,10 @@ def test_a_lora_none_of_whose_layers_is_in_the_model_says_so_without_the_list(
         host.request(_generate(tmp_path, folder, 2), timeout=60)
     assert err.value.code == "lora-mismatch"
     assert str(err.value) == (
-        f"LoRA 'style' ({other}) does not fit model 'm' (StableDiffusionXLPipeline): none of "
+        "LoRA 'style' does not fit model 'm' (StableDiffusionXLPipeline): none of "
         "the 16 layers it has weights for is in the model (peft's NoMatchingPeftModuleError), "
-        "so it is a LoRA of another kind of model. The model is kept, without the LoRA"
+        f"so it is a LoRA of another kind of model. The LoRA is {other}. The model is kept, "
+        "without the LoRA"
     )
     assert _loras(tmp_path) == [{}]
 
@@ -6394,7 +6402,7 @@ def test_a_shape_refusal_keeps_the_line_that_names_the_sizes(
         "diffusers refused it with RuntimeError: Error(s) in loading state_dict for "
         "UNet2DConditionModel: size mismatch for lora_unet_down_blocks_1_attentions_0_proj_0"
         ".lora_down.weight: copying a param with shape torch.Size([128, 320]) from checkpoint, "
-        "the shape in current model is torch.Size([128, 640]). The model is kept"
+        "the shape in current model is torch.Size([128, 640]). The LoRA is "
     ) in str(err.value)
 
 
@@ -6960,7 +6968,7 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
     assert "options['vae_tiling'], on unless the agent turns it off" in str(err.value)
     assert 'an offload in [models.m] (offload = "model", then "sequential")' in str(err.value)
     # Raised by the pipeline's own call: it is not called again.
-    assert "'m' was released, and its next firing loads it again" in str(err.value)
+    assert err.value.released
 
 
 def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) -> None:
@@ -8129,9 +8137,7 @@ def test_a_video_pipeline_that_raised_is_released_and_loaded_again(
     assert err.value.code == "failed"
     kind = "ValueError" if fails.endswith("value") else "RuntimeError"
     assert str(err.value).startswith(f"CogVideoXPipeline raised {kind}: the stand-in's ")
-    assert str(err.value).endswith(
-        ". The model 'm' was released, and its next firing loads it again."
-    )
+    assert err.value.released
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert reply["outputs"][0]["frames"] == 9
 
@@ -8967,9 +8973,8 @@ def test_an_offload_on_mps_is_refused_before_anything_is_loaded(
             host.request(_load(folder, offload="model"), timeout=60)
     assert err.value.code == "bad-options"
     assert (
-        "offload = 'model' keeps the weights in the CPU's memory between uses of a GPU, and "
-        f"host 'stub-{tmp_path.name}' runs on mps: set offload = \"none\" in [models.m], or "
-        "name a CUDA host for it"
+        f"offload = 'model' needs a CUDA GPU, and host 'stub-{tmp_path.name}' runs on mps. "
+        'Set offload = "none" in [models.m], or name a CUDA host for it'
     ) in str(err.value)
     assert _events(tmp_path, "from_pretrained") == []
     assert _events(tmp_path, "pipe.to") == []
@@ -9019,7 +9024,7 @@ def test_a_download_whose_models_process_dies_ends_with_its_partial_files(
         assert host.wait_until(rid, lambda p: p.done, 10).done
         with pytest.raises(ModelHostError) as err:
             host.wait(rid, 1)
-        assert f"its process (pid {worker}) ended by signal 9 (SIGKILL) during its load" in str(
+        assert f"process (pid {worker}) ended by signal 9 (SIGKILL) during its load" in str(
             err.value
         )
         assert _gone_within(download, 10)

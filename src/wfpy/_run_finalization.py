@@ -355,6 +355,14 @@ def append_ledger_line(base_out_dir: Path, log_entry: dict[str, Any]) -> None:
         pass
 
 
+def engine_code_of(error: BaseException) -> dict[str, str]:
+    """``engineCode`` of a record's error: the code an engine gave that wfpy
+    does not have (`ModelHostError.engine_code`), for whoever writes the
+    engine. Not ``code``, which would read as one of wfpy's own."""
+    code = getattr(error, "engine_code", None)
+    return {"engineCode": code} if isinstance(code, str) else {}
+
+
 def _write_error_overlay(
     plan: Any,
     overlay_base: _ViewerOverlayBase,

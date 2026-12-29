@@ -60,6 +60,15 @@ and Claude Code a turn as well.
   sixth shipped skill, `wfpy-engine-authoring`, leads a chat through it. `wfpy
   engines list --json --workspace FOLDER` gives an editor every engine by name,
   one that cannot be used with its `fault`; the guide writes its fields down.
+- **A failure of a model says its reason first**: "painter: The moon is full.
+  This was the engine 'mine' with the model 'mine', on the host 'default'. The
+  model was unloaded, and loads again at its next use." An editor's row and
+  notification show the first 65 characters or so, which held the model and the
+  host and not the reason. A code that an engine gives and wfpy does not have is
+  no longer in the line: the run's record keeps it (`error.engineCode`), and
+  `wfpy run --verbose` and `wfpy engines check` say it. In the host's protocol an
+  error has two more optional fields, `engineCode` and `released`. About twenty
+  sentences of the diffusers engine now begin with what is wrong.
 - A model that is released gives the computer's memory back too, on Linux: the C
   library kept what was freed, 4 to 5 GB more at each load of a model of 5 GB.
   The error of a model that raised says in fewer words that it was released.

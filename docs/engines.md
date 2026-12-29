@@ -290,7 +290,9 @@ other file: one that you write beside them stays in the person's folder.
 ### Saying no
 
 `raise job.error(code, message)` ends the firing with your message. Write it for
-the person: what is wrong, then what to do. The codes you will use:
+the person: what is wrong, then what to do. Say what is wrong in the first 50
+characters: an editor shows little more in its list of agents. wfpy adds which
+engine, model and host it was. The codes you will use:
 
 | Code | For |
 |---|---|
@@ -301,7 +303,9 @@ the person: what is wrong, then what to do. The codes you will use:
 | `blank-output` | a model that made nothing |
 
 Use these codes and no word of your own. A code that wfpy does not have, as
-`job.error("bad-text", ...)`, is taken for a fault, and ends the process.
+`job.error("bad-text", ...)`, is taken for a fault, and ends the process. The
+person is not told the code. `wfpy engines check` tells you, and so does
+`wfpy run --verbose`.
 
 Any other exception is a fault: wfpy says its class and its words, and ends the
 model's process. PyTorch's out-of-memory error is said as one, with what to do.
