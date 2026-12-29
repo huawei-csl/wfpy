@@ -12,8 +12,8 @@ from typing import Any, Iterator
 
 import pytest
 
-from test_engine_door import CODE, DATA, _engine, _load, _log
-from wfpy import _models_needed
+from test_engine_door import _ABC, _LISTED, CODE, DATA, _engine, _load, _log
+from wfpy import _engines, _models_needed
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 
 _LOOKS = 'answers = ["look"]\n' + DATA
@@ -23,6 +23,7 @@ _LOOKS = 'answers = ["look"]\n' + DATA
 def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("WFPY_MODEL_CACHE", str(tmp_path / "cache"))
 
 
 @pytest.fixture
@@ -182,6 +183,30 @@ def test_a_load_goes_on_where_the_look_cannot_tell(tmp_path: Path, host: ModelHo
     folder = _that(tmp_path, "return {'unknown': 'the hub is away'}")
     host.request(_load(folder), timeout=30)
     assert _log(folder, "load")
+
+
+def test_a_check_of_files_the_engine_lists_runs_none_of_its_code(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """The host answers it from the list, whether or not the engine looks for
+    its other models itself. The look comes at the load, with their folder."""
+    code = f"{CODE}\ndef look(request, job):\n    log('look', request=request)\n    return {{}}\n"
+    folder = _engine(tmp_path / "e", code, 'answers = ["look"]\n' + _LISTED)
+    about = _engines.read("tones", folder).host_said("small")
+    asked = _check(folder, model="small", engine=about, asks=_TWO)
+    reply = host.request(asked, timeout=30)
+    assert (reply["cached"], reply["reason"]) == (
+        False,
+        "1 of its 1 files is missing (w.bin), 1 KB",
+    )
+    placed = tmp_path / "cache" / "files" / _ABC
+    placed.parent.mkdir(parents=True)
+    placed.write_bytes(b"abc")
+    assert host.request(asked, timeout=30)["cached"] is True
+    assert _log(folder) == []
+    host.request({**asked, "op": "load"}, timeout=30)
+    [entry] = _log(folder, "look")
+    assert (Path(entry["request"]["folder"]) / "w.bin").read_bytes() == b"abc"
 
 
 def test_an_engine_with_no_look_has_nothing_to_look_for(tmp_path: Path, host: ModelHost) -> None:
