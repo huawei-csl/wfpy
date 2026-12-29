@@ -257,8 +257,11 @@ def test_no_two_ports_share_an_id_in_any_reading(tmp_path: Path, form: str) -> N
         # at `to` (a workflow's own input is where tokens come out, inside it).
         for source, target in _ends(graph):
             assert source.endswith(" out") and target.endswith(" in"), (reading, source, target)
-        edge_ids = [edge.get("edgeId", edge["id"]) for edge in graph["edges"]]
-        assert len(edge_ids) == len(set(edge_ids)), reading
+        # Nor two edges: the sidecar's `id`, by which an editor names the
+        # edge, counted from `e1` again in each scope of an `if_` or a `loop`.
+        for key in ("id", "edgeId"):
+            edge_ids = [edge[key] for edge in graph["edges"] if key in edge]
+            assert len(edge_ids) == len(set(edge_ids)), (reading, key)
     assert _ports(readings["static"]) == _ports(readings["runtime"])
     assert sorted(e["id"] for e in readings["static"]["edges"]) == sorted(
         e["id"] for e in readings["runtime"]["edges"]

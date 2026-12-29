@@ -5228,6 +5228,9 @@ class RewriteEngine:
                 pairs.add(edge["edgeId"])
             kept.append(edge)
         edges[:] = kept
+        # Each scope's edges are numbered from `e1`: one of a graph is its own.
+        for number, edge in enumerate(edges, start=1):
+            edge["id"] = f"e{number}"
         visited = set(_visited_workflows or set())
         visited.add(workflow_name)
 

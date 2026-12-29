@@ -1327,6 +1327,10 @@ and Claude Code a turn as well.
     (`ambiguous_port`): the request does not say which port, and both were
     renamed. `deletePort` of one of the two is refused only while that one is
     connected where the workflow is used, not while the other is.
+- In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
+  from `e1` again in the scope of each `loop` or `if_`, so a graph with a
+  connection in two of them was refused by an editor, as above. The ids run
+  over the whole graph now, in the order of the edges.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its
