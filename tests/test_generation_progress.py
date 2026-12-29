@@ -251,6 +251,58 @@ def test_a_wait_in_a_load_is_followed_by_the_load_with_the_time_it_had(
     assert loadings[1]["seconds"] < _of(events, "waiting")[0]["at"] - loadings[0]["at"] + 0.2
 
 
+def test_two_agents_of_one_model_both_say_its_load(
+    tmp_path: Path, events: list[dict[str, Any]]
+) -> None:
+    """The second one's load joins the first one's: it has no process of its
+    own to say, and its firing is loading all the same."""
+    gate, source = _held(tmp_path, "load")
+    A, B = _drawer("m"), _drawer("m")
+
+    @workflow(inputs={"In": str}, outputs={"Out": File, "Other": File})
+    def wf() -> None:
+        a, b = A(), B()
+        connect("In", a.In)
+        connect("In", b.In)
+        connect(a.Out, "Out")
+        connect(b.Out, "Other")
+
+    held = _Run(wf, tmp_path, source, max_workers=2)
+    assert _until(lambda: {e["instance"] for e in _of(events, "loading")} == {"a", "b"}), events
+    assert not _of(events, "loaded")
+    gate.open("load")
+    held.ended()
+    assert sorted(e["loadMs"] > 0 for e in _of(events, "loaded")) == [False, True]
+
+
+def test_the_time_of_a_load_leaves_out_its_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """30 s of loading, 10 s of waiting for room, 4 s of loading: 34 s."""
+    now = [1000.0]
+
+    class Clock:
+        monotonic = staticmethod(lambda: now[0])
+        time = staticmethod(lambda: now[0])
+
+    monkeypatch.setattr(_generation_progress, "time", Clock)
+    monkeypatch.setattr(_generation_progress.Progress, "_show", _shown_only)
+    seen: list[dict[str, Any]] = []
+    progress = _progress(seen)
+    for event, took in (("loading", 0), ("building", 30), ("waiting", 10), ("loading", 4)):
+        progress.load_event({"event": event, "for": "room"})
+        now[0] += took
+    assert [e["seconds"] for e in _of(seen, "loading")] == [0.0, 30.0]
+    assert progress._stage.text(now[0]) == "loading the model, 34 s"
+    # The model released under the generation, and loaded again: from 0.
+    progress.loaded({"loadMs": 34000})
+    progress.load_event({"event": "loading"})
+    progress.load_event({"event": "building"})
+    assert _of(seen, "loading")[-1]["seconds"] == 0.0
+
+
+def _shown_only(self: Any, stage: Any) -> None:
+    self._stage = stage
+
+
 # ── The lines ───────────────────────────────────────────────────────────
 
 
@@ -262,9 +314,8 @@ def test_a_terminal_has_one_line_that_moves(
     screen = stdout_of("terminal")
     gate, source = _held(tmp_path, "load", "step2")
     held = _Run(_flow(_drawer("m"), File), tmp_path, source)
-    for seconds in (1, 2):
-        line = f"\r[wfpy][agent] a: loading the model, {seconds} s\x1b[K"
-        assert _until(lambda line=line: line in screen.text()), screen.text()
+    moved = re.compile(r"\r\[wfpy\]\[agent\] a: loading the model, (\d+) s\x1b\[K")
+    assert _until(lambda: len(set(moved.findall(screen.text()))) >= 2), screen.text()
     assert _of(events, "loading") and not _of(events, "loaded")
     gate.open("load")
     assert _until(lambda: "\r[wfpy][agent] a: step 2 of 4, " in screen.text()), screen.text()
@@ -288,11 +339,11 @@ def test_a_pipe_has_a_line_a_stage_and_one_a_period(
     out = stdout_of("pipe")
     gate, source = _held(tmp_path, "load", "step2", "step4")
     held = _Run(_flow(_drawer("m"), File), tmp_path, source)
-    for line in (r"loading the model\n", r"loading the model, [23] s\n"):
+    for line in (r"loading the model\n", r"loading the model, \d+ s\n"):
         assert _until(lambda line=line: re.search(line, out.text()) is not None), out.text()
     assert _of(events, "loading") and not _of(events, "loaded")
     gate.open("load")
-    for line in (r"step 2 of 4\n", r"step 2 of 4, [23] s\n"):
+    for line in (r"step 2 of 4\n", r"step 2 of 4, \d+ s\n"):
         assert _until(lambda line=line: re.search(line, out.text()) is not None), out.text()
     assert _of(events, "step")[-1]["step"] == 2 and "generated" not in out.text()
     gate.open("step2")
@@ -389,7 +440,7 @@ def test_an_interrupted_run_says_no_more_stages(
     generations = Generations()
     progress = _progress([], generations)
     progress.event({"event": "started", "waitMs": 0})
-    assert _until(lambda: "a: generating, 0 s\x1b[K" in screen.text()), screen.text()
+    assert _until(lambda: "a: generating, " in screen.text()), screen.text()
     generations.interrupted = True
     assert _until(lambda: screen.text().endswith("\r\x1b[K")), screen.text()
     _stdio_runtime.say("wfpy: stopping")

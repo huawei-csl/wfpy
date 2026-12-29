@@ -2180,8 +2180,8 @@ def invoke_generation(
                 frames = _video_figures(item, asked, reply.get("framesRule"))
             # A video's each port is a call of its own, with its own time.
             took = item.get("ms", reply.get("inferenceMs", 0))
-            if table.runs_on is not None and not {"width", "seconds"} & set(item):
-                # An engine that said nothing of what it wrote.
+            if table.runs_on is not None and _SAID_FIRST[medium] not in item:
+                # An engine that did not say what it wrote.
                 made = _size(item.get("sizeBytes"))
             elif medium == "audio":
                 made = _sound_figures(item)
@@ -2196,7 +2196,9 @@ def invoke_generation(
             waitMs=reply.get("waitMs"),
             inferenceMs=reply.get("inferenceMs"),
             steps=reply.get("steps"),
-            outputs=list(written.values()),
+            outputs=[
+                _with_its_length(item) if medium == "video" else item for item in written.values()
+            ],
         )
         for field in (
             "pipeline", "weightsMb", "device", "dtype", "dtypeParts", "offload", "packages"
@@ -2578,12 +2580,30 @@ def _sound_figures(item: dict[str, Any]) -> str:
     return f"{round(seconds, 2) or seconds:g} s, {item.get('sampleRate')} Hz, {said}"
 
 
+#: The fact the line of an output begins with, by medium.
+_SAID_FIRST = {"image": "width", "video": "width", "audio": "seconds"}
+
+
+def _with_its_length(item: dict[str, Any]) -> dict[str, Any]:
+    """A video's facts with its length in ``seconds``, so that a reader of
+    the run's events tells it from a picture: as its engine said it, else of
+    the frames it made and their rate, where it said both."""
+    frames = item.get("framesMade", item.get("frames"))
+    rate = item.get("fileFps", item.get("fps"))
+    if "seconds" in item or not frames or not rate:
+        return item
+    return {**item, "seconds": round(frames / rate, 3)}
+
+
 def _video_figures(item: dict[str, Any], asked: Any, rule: Any) -> str:
     """The figures of a video on its run line, as its file holds them: the
     frames (a GIF's read back, which Pillow merges where two that follow are
     equal), the rate (a GIF's from its frame time in hundredths of a second,
     and wfpy's own default said as such), and a count asked that the
     pipeline changed, with the rule where one holds for every count."""
+    if item.get("frames") is None:
+        # An engine that said no count: its length, where it said that.
+        return f", {item['seconds']:g} s" if item.get("seconds") else ""
     said = f", {item.get('frames')} frames"
     made = item.get("framesMade", item.get("frames"))
     if made != item.get("frames"):

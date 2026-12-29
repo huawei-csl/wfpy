@@ -6820,7 +6820,11 @@ def test_a_firing_of_the_driver_says_where_it_is(
     ]
     steps = [(e["step"], e["steps"]) for e in of_f if e["type"] == "agent.generation.step"]
     assert steps == [(1, 4), (2, 4), (3, 4), (4, 4)]
-    assert [made["port"] for made in of_f[-1]["generated"]] == ["Video", "Video1"]
+    mp4, gif = of_f[-1]["generated"]
+    names = ("port", "width", "height", "frames", "fps", "seconds")
+    assert [mp4[name] for name in names] == ["Video", 64, 48, 9, 8, 1.125]
+    # A GIF's frames last 12 hundredths of a second each, not 12.5.
+    assert [gif[name] for name in names] == ["Video1", 64, 48, 9, 8, 1.08]
 
 
 def test_the_load_goes_on_after_its_download(
@@ -8318,6 +8322,8 @@ def test_a_gif_says_the_rate_and_the_frames_its_file_holds(
     assert (replies[8]["fps"], replies[8]["fileFps"]) == (8, 8.33)
     assert replies[10]["fps"] == 10 and "fileFps" not in replies[10]
     assert (replies[8]["frames"], replies[8]["framesMade"]) == (1, 9)
+    # The length the file plays: every frame made, the merged ones in it.
+    assert replies[8]["seconds"] == 1.08
     # Nine frames of 125 ms merged: 1125 ms, held as 112 hundredths.
     assert [g["centiseconds"] for g in _events(tmp_path, "gif.save")] == [[112], [90]]
     assert err.value.code == "bad-options"

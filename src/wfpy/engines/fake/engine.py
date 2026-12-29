@@ -230,7 +230,7 @@ def _write(
     # past `_MAX_PIXELS` each frame is written smaller (`_written_size`).
     if output["ext"] == ".png":
         width, height = _size(options, (64, 64))
-        frames = 1
+        frames, rate = 1, {}
         written = _written_size(width, height, frames)
         data = _png(*written, _colour(seed, 0), text)
     else:
@@ -238,13 +238,21 @@ def _write(
         frames = int(options.get("frames") or 8)
         colours = [_colour(seed, index) for index in range(frames)]
         written = _written_size(width, height, frames, _GIF_MAX_SIDE)
-        data = _gif(*written, colours, max(1, round(100 / int(options.get("fps") or 8))), text)
+        fps = int(options.get("fps") or 8)
+        centis = max(1, round(100 / fps))
+        data = _gif(*written, colours, centis, text)
+        # The rate asked, the file's where its hundredths of a second make
+        # another, and the length, as the real engine says them.
+        rate = {"fps": fps, "seconds": round(frames * centis / 100, 3)}
+        if centis * fps != 100:
+            rate["fileFps"] = round(100 / centis, 2)
     with open(path, "wb") as fp:
         fp.write(data)
     return {
         "width": width,
         "height": height,
         "frames": frames,
+        **rate,
         **({"written": list(written)} if written != (width, height) else {}),
     }
 

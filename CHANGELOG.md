@@ -50,9 +50,10 @@ and Claude Code a turn as well.
   model called 'nosuch'.", with the models there are and the table to add, and
   `wfpy models needed --json` gives it as a `refusal`, as it does the others.
 - **A run's record and events say what a generation made**: a picture's width
-  and height, a sound's length, rate and channels, in `generated` of
-  `run.wf-run.json` and of `agent.message.end`. A process that took a second or
-  more to start before its model's load is said in a line of its own.
+  and height, a video's with its length, frames and rate, a sound's length, rate
+  and channels, in `generated` of `run.wf-run.json` and of `agent.message.end`.
+  A process that took a second or more to start before its model's load is said
+  in a line of its own.
 - A generation agent's lines say each time in seconds: how long a load, a LoRA's
   load, a generation and its wait took.
 - `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` in every model's process: PyTorch reads a

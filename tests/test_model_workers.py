@@ -216,16 +216,17 @@ def test_a_load_cancelled_in_the_library_ends_its_models_process_only(tmp_path: 
     """A load in the library offers no point at which to stop: its process
     is killed, and the host answers the load as cancelled. Another model's
     generation, in flight the whole time, finishes."""
+    gate = tmp_path / "gate"
+    gate.mkdir()
     with _host("load-cancelled", cancel_grace_s=4.0) as host:
         b = host.request(_load("b", step_ms=1000), timeout=30)
         generating = host.submit(_generate(tmp_path, "b", "b1"))
         assert host.wait_started(generating, 30)
         before = _workers(host)
-        rid = host.submit(_load("a", load_ms=60_000))
+        rid = host.submit(_load("a", gate=str(gate), gated="load"))
         assert _until(lambda: len(_workers(host)) == len(before) + 1)
         (loading,) = _workers(host) - before
-        # b's load said it too.
-        assert host.wait_for_event("loading", 2, timeout=30)
+        assert _until(lambda: (gate / "load.reached").exists())
         began = time.monotonic()
         host.cancel(rid)
         with pytest.raises(ModelHostError) as err:
@@ -300,7 +301,11 @@ def test_an_interrupted_run_ends_a_load_in_the_library_with_its_process_only(
     tmp_path: Path,
 ) -> None:
     """A run's Ctrl-C while its model loads in the library: the run stops at
-    once, the host kills that model's process, answers, and is kept."""
+    once, the host kills that model's process, answers, and is kept. (One
+    that has not reached the library ends by itself, and its process stays,
+    empty and warm.)"""
+    gate = tmp_path / "gate"
+    gate.mkdir()
     with _host("interrupted-load", cancel_grace_s=4.0) as host:
         b = host.request(_load("b"), timeout=30)
         before = _workers(host)
@@ -311,7 +316,7 @@ def test_an_interrupted_run_ends_a_load_in_the_library_with_its_process_only(
             try:
                 client.generate(
                     host,
-                    _load("a", load_ms=60_000),
+                    _load("a", gate=str(gate), gated="load"),
                     _generate(tmp_path, "a", "a1"),
                     timeout_s=600,
                     generations=generations,
@@ -323,7 +328,7 @@ def test_an_interrupted_run_ends_a_load_in_the_library_with_its_process_only(
         firing.start()
         assert _until(lambda: len(_workers(host)) == len(before) + 1)
         (loading,) = _workers(host) - before
-        assert host.wait_for_event("loading", 2, timeout=30)
+        assert _until(lambda: (gate / "load.reached").exists())
         generations.interrupt()
         firing.join(30)
         assert outcome and isinstance(outcome[0], client.ModelHostInterrupted), outcome

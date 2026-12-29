@@ -40,7 +40,7 @@ event or a field a reader does not know is left alone.
 | `agent.generation.started` | the generation has the model and the device | `waitMs`, how long it waited for them | `generating, 3 s` until the first step (an engine need not say its steps) |
 | `agent.generation.step` | a step has ended | `step`, `steps` (all the outputs of the firing counted together; `steps` 0: not known) | `step 12 of 25` |
 | (nothing) | after the last step (`step` equal to `steps`) the picture, video or sound is decoded and written, which can take a while | | `finishing, 4 s` |
-| `agent.message.end` | the firing has ended | `fire`, `outcome` (`ended`, `failed`, `stopped`), `error`, `stopReason`, `generated`: a list, an object a file, with `port`, and `width` and `height`, or `seconds`, `sampleRate` and `channels` | what was made |
+| `agent.message.end` | the firing has ended | `fire`, `outcome` (`ended`, `failed`, `stopped`), `error`, `stopReason`, `generated`: a list, an object a file (What was made, below) | what was made |
 
 A model that another firing's error released while this one waited for it is
 loaded again: the events go back to `starting` or `loading`, and `loaded`
@@ -85,6 +85,29 @@ A download in the middle of a load:
 {"instance": "sound", "type": "agent.generation.downloaded", "at": 1798531260.00}
 {"instance": "sound", "type": "agent.generation.loading", "at": 1798531260.00, "name": "foley", "seconds": 1.1}
 ```
+
+## What was made
+
+An object of `generated` has the output's `port`, its file's `path`, and:
+
+| File | Fields |
+| --- | --- |
+| a picture | `width`, `height`; no `seconds` |
+| a video | `width`, `height`, `seconds` (how long the file plays), `frames` (in the file), `fps` (asked). `framesMade` where it is known: a GIF merges a frame equal to the one before it, so its `frames` can be fewer. `fileFps` where a GIF's own rate is not the one asked |
+| a sound | `seconds`, `sampleRate`, `channels` |
+
+`seconds` beside `width` is a video, `seconds` beside `sampleRate` a sound.
+wfpy's own drivers say all of them, and more beside (`seed`, `ms`).
+An engine of a project says these facts itself (`job.wrote`), so any of them can
+be missing: for a video, wfpy works `seconds` out where the engine said
+`frames` and `fps`. Where a video's engine said only its size, or nothing, the
+extension of `path` says what it is.
+
+```json
+{"port": "Clip", "path": "/runs/r1/work/generated/clip.mp4", "width": 832, "height": 480, "frames": 81, "framesMade": 81, "fps": 16, "seconds": 5.062}
+```
+
+The run's record lists the same objects in its own `generated`.
 
 ## The lines a person reads
 
