@@ -182,6 +182,12 @@ _EARLY_CANCELS = 256
 #: thousand by two thousand, which a test never needs, and a mistyped size
 #: would otherwise ask of the memory.
 _FAKE_MAX_PIXELS = 2048 * 2048
+#: The most frames the fake engine writes to a file: every frame asked is
+#: written, so that a later node may rely on the count, and a count past
+#: this is refused before the steps (more than any model's card asks).
+_FAKE_MAX_FRAMES = 1024
+#: A GIF's side is two bytes.
+_GIF_MAX_SIDE = 65535
 #: How often a download says how far it is (the event ``downloading``).
 DOWNLOAD_REPORT_S = 1.0
 #: How often a download process tells its host what it has written.
@@ -676,15 +682,29 @@ def _check_fake_output(output: dict[str, Any], options: dict[str, Any]) -> None:
             f"the fake engine writes .png and .gif files, and output port {port!r} asks for "
             f"{ext or 'no extension'}",
         )
-    width, height = _size(options, (64, 64) if ext == ".png" else (32, 32))
     frames = int(options.get("frames") or 8) if ext == ".gif" else 1
-    if width * height * frames > _FAKE_MAX_PIXELS:
-        each = f" by {frames} frames" if ext == ".gif" else ""
+    if frames > _FAKE_MAX_FRAMES:
         raise HostError(
             "bad-options",
-            f"the fake engine writes at most {_FAKE_MAX_PIXELS:,} pixels to a file (2048 by "
-            f"2048); output port {port!r} asks for {width}x{height}{each}",
+            f"the fake engine writes at most {_FAKE_MAX_FRAMES:,} frames to a file, each frame "
+            f"asked, and output port {port!r} asks for {frames:,}",
         )
+
+
+def _written_size(
+    width: int, height: int, frames: int, side: int | None = None
+) -> tuple[int, int]:
+    """The size the fake engine writes each frame at: the size asked where
+    the file holds at most `_FAKE_MAX_PIXELS` (its frames counted
+    together), else that size scaled down on both sides, at least 1 by 1;
+    the frame count is always the one asked."""
+    scale = min(1.0, (_FAKE_MAX_PIXELS / (width * height * frames)) ** 0.5)
+    if side is not None:
+        # A GIF's side is two bytes.
+        scale = min(scale, side / max(width, height))
+    if scale >= 1.0:
+        return width, height
+    return max(1, int(width * scale)), max(1, int(height * scale))
 
 
 def _block(ms: int, cancel: Request | None, *, ignore_cancel: bool) -> None:
@@ -753,10 +773,12 @@ def _write_fake(
     steps: int,
     references: dict[str, Any],
 ) -> dict[str, Any]:
+    options: dict[str, Any] = request.get("options") or {}
+    # Its bounds hold whatever calls it, not only the check before the steps.
+    _check_fake_output(output, options)
     path = str(output["path"])
     ext = os.path.splitext(path)[1].lower()
     seed = int(output["seed"])
-    options: dict[str, Any] = request.get("options") or {}
     facts = {
         "model": model,
         "prompt": request.get("prompt", ""),
@@ -768,16 +790,20 @@ def _write_fake(
         **(request.get("parameters") or {}),
     }
     text = json.dumps(facts, sort_keys=True)
+    # The size and the frames asked are said as the real engine says them;
+    # past `_FAKE_MAX_PIXELS` each frame is written smaller (`_written_size`).
     if ext == ".png":
         width, height = _size(options, (64, 64))
-        data = _png(width, height, _colour(seed, 0), text)
         frames = 1
+        written = _written_size(width, height, frames)
+        data = _png(*written, _colour(seed, 0), text)
     elif ext == ".gif":
         width, height = _size(options, (32, 32))
         frames = int(options.get("frames") or 8)
         fps = int(options.get("fps") or 8)
         colours = [_colour(seed, index) for index in range(frames)]
-        data = _gif(width, height, colours, max(1, round(100 / fps)), text)
+        written = _written_size(width, height, frames, _GIF_MAX_SIDE)
+        data = _gif(*written, colours, max(1, round(100 / fps)), text)
     else:  # pragma: no cover - refused before the steps (_check_fake_output)
         raise HostError("bad-options", f"the fake engine writes .png and .gif files, not {ext}")
     with open(path, "wb") as fp:
@@ -788,6 +814,7 @@ def _write_fake(
         "width": width,
         "height": height,
         "frames": frames,
+        **({"written": list(written)} if written != (width, height) else {}),
     }
 
 
@@ -890,11 +917,13 @@ _FROM_PIPE = {
 }
 #: The options the engine maps onto an image pipeline's call (``extra``: its
 #: arguments as written), and the sampler.
-_IMAGE_OPTIONS = ("size", "steps", "guidance", "strength", "sampler", "extra")
+_IMAGE_OPTIONS = ("size", "steps", "guidance", "strength", "sampler", "shift", "extra")
 #: The options the engine maps onto a video pipeline's call, the frame rate
 #: of the file, and the VAE's tiling of the call (on unless the agent turns
 #: it off). A video model takes no sampler of wfpy's table (``_NO_SAMPLER``).
-_VIDEO_OPTIONS = ("size", "steps", "guidance", "frames", "fps", "strength", "vae_tiling", "extra")
+_VIDEO_OPTIONS = (
+    "size", "steps", "guidance", "frames", "fps", "strength", "vae_tiling", "shift", "extra"
+)  # fmt: skip
 #: Why a video agent takes no ``sampler``: refused by the decorator as by the
 #: host, in these words.
 _NO_SAMPLER = (
@@ -1006,6 +1035,51 @@ _FLOAT_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 _DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2}
 _OFFLOADS = ("none", "model", "sequential", "group")
 _HEADER_LIMIT = 100 * _MIB
+#: The parts of a pipeline class that a table may load at a dtype of their
+#: own (``dtype = { default = "bfloat16", vae = "float32" }``), each with
+#: the lines of the libraries' code that cast what goes into that part to its
+#: dtype and what comes out of it to the next part's, as diffusers 0.43.0 and
+#: transformers 5.27.1 write them (module, line): only there does a part at
+#: another dtype run. diffusers gives each part its own dtype at the load
+#: (``dtype.get(name, dtype.get("default", torch.float32))``), but a
+#: pipeline that does not cast between its parts fails at the first call
+#: (SDXL's decode, on CUDA) or casts the part back (SDXL's on ``mps``). Every
+#: other class, and every other part of these, takes the model's one dtype.
+#: The drift check holds each line to the library.
+PART_DTYPES: dict[str, dict[str, tuple[tuple[str, str], ...]]] = {
+    "WanPipeline": {
+        "vae": (
+            (
+                "diffusers.pipelines.wan.pipeline_wan",
+                "latents = latents.to(get_module_execution_device(self.vae), dtype=self.vae.dtype)",
+            ),
+        ),
+    },
+    "WanImageToVideoPipeline": {
+        "vae": (
+            (
+                "diffusers.pipelines.wan.pipeline_wan_i2v",
+                "video_condition = video_condition.to(device=get_module_execution_device(self.vae)"
+                ", dtype=self.vae.dtype)",
+            ),
+            (
+                "diffusers.pipelines.wan.pipeline_wan_i2v",
+                "latents = latents.to(device=get_module_execution_device(self.vae), "
+                "dtype=self.vae.dtype)",
+            ),
+        ),
+        "image_encoder": (
+            (
+                "transformers.models.clip.modeling_clip",
+                "patch_embeds = self.patch_embedding(pixel_values.to(dtype=target_dtype))",
+            ),
+            (
+                "diffusers.pipelines.wan.pipeline_wan_i2v",
+                "image_embeds = image_embeds.to(transformer_dtype)",
+            ),
+        ),
+    },
+}
 
 
 class DiffusersModel:
@@ -1024,11 +1098,14 @@ class DiffusersModel:
         weights_mb: int,
         notes: list[str],
         kind: str = "image",
+        dtype_parts: dict[str, str] | None = None,
     ) -> None:
         self.host = host
         self.label = label
         self.device = device
         self.dtype = dtype
+        #: The parts the table loads at a dtype of their own (`PART_DTYPES`).
+        self.dtype_parts = dict(dtype_parts or {})
         self.offload = offload
         self.kind = kind
         #: The form of the pipeline loaded: the others are made from it.
@@ -1075,6 +1152,7 @@ class DiffusersModel:
             "weightsMb": self.weights_mb,
             "device": self.device,
             "dtype": self.dtype,
+            "dtypeParts": self.dtype_parts,
             "offload": self.offload,
             "packages": packages,
             "notes": self.notes,
@@ -1340,9 +1418,23 @@ class DiffusersEngine(Engine):
         self._modules(job.host)
         if request.get("kind") == "lora":
             return self._pull_lora(request, job)
-        if os.path.isabs(str(request.get("model") or "")):
-            raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
         label = _model_label(request)
+        model = str(request.get("model") or "")
+        if os.path.isabs(model):
+            if not asks_the_load(request) or request.get("download") or request.get("discard"):
+                raise HostError("bad-request", "a folder is loaded where it is, and is not pulled")
+            # A check of the forms its agents ask (a run's check, `models
+            # needed`), read where it is: nothing is fetched.
+            if not os.path.isdir(model):
+                return {"cached": False, "reason": "a folder that does not exist"}
+            said: dict[str, Any] = {"cached": True, "path": model}
+            index = _model_index(model, label)
+            refused = refused_before_load(
+                self._diffusers, request, index, lambda: _folder_configs(model, index), label
+            )
+            if refused:
+                said["refusedAtLoad"] = refused
+            return said
         if request.get("discard"):
             return _discard(request, label)
         folder, why = self._cached(request)
@@ -1362,6 +1454,14 @@ class DiffusersEngine(Engine):
             unfinished = _unfinished(_hub_cache(), request)
             if unfinished is not None:
                 reply["unfinished"] = unfinished
+            if request.get("hubLook") and asks_the_load(request):
+                # A run that may download it: what its load would refuse,
+                # read from the hub's configs, no weight fetched.
+                looked = _hub_refusals(self, request, job, label)
+                if isinstance(looked, str):
+                    reply["refusedUnread"] = looked
+                elif looked:
+                    reply["refusedAtLoad"] = looked
             _dry_look(self, request, job)
             return reply
         index = _model_index(folder, label)
@@ -1371,7 +1471,7 @@ class DiffusersEngine(Engine):
         # The library's verdict, for a look without it (`noted_ready`).
         _note_ready(_hub_cache(), request, folder)
         files, size = _folder_size(folder)
-        return {
+        said = {
             "cached": True,
             "path": folder,
             "files": files,
@@ -1379,6 +1479,14 @@ class DiffusersEngine(Engine):
             "downloaded": downloaded,
             "cache": _hub_cache(),
         }
+        # What its load would refuse of the forms and dtypes its agents ask.
+        read = folder
+        refused = refused_before_load(
+            self._diffusers, request, index, lambda: _folder_configs(read, index), label
+        )
+        if refused:
+            said["refusedAtLoad"] = refused
+        return said
 
     def _pull_lora(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
         if os.path.isabs(str(request.get("model") or "")):
@@ -1444,20 +1552,32 @@ class DiffusersEngine(Engine):
         # agent is told when it names a video pipeline (no weight read yet).
         named = getattr(diffusers, str(index.get("_class_name")))
         _check_kind(named, kind, label)
+        _check_reference(diffusers, request, folder, index, label)
+        parts = _part_dtypes(request, device, named.__name__, components, label)
         _check_tokenizers(host, folder, index, label)
         if not os.path.isabs(str(request.get("model") or "")):
             # The library's verdict, for a look without it (`noted_ready`).
             _note_ready(_hub_cache(), request, folder)
         variant = str(request.get("variant") or "") or None
-        weights_mb = _weights_mb(folder, components, variant, _DTYPE_BYTES[dtype_name])
+        weights_mb = _weights_mb(
+            folder, components, variant, _DTYPE_BYTES[dtype_name], _part_bytes(parts)
+        )
         if offload == "none":
             # A model with an offload keeps its weights off the device. The
             # room is made, or the load refused, before any weight is read.
             host.make_room(job, weights_mb, torch=torch, device=device)
         if job.cancel.cancelled.is_set():
             raise Cancelled()
+        torch_dtype: Any = getattr(torch, dtype_name)
+        if parts:
+            # diffusers loads a part the dict does not name at float32: the
+            # default is always given.
+            torch_dtype = {
+                "default": torch_dtype,
+                **{part: getattr(torch, dtype) for part, dtype in parts.items()},
+            }
         kwargs: dict[str, Any] = {
-            "torch_dtype": getattr(torch, dtype_name),
+            "torch_dtype": torch_dtype,
             "use_safetensors": True,
             "local_files_only": True,
             "trust_remote_code": False,
@@ -1517,7 +1637,7 @@ class DiffusersEngine(Engine):
             _free_memory(torch, device)
             raise failed
         return DiffusersModel(
-            host, label, device, dtype_name, offload, pipe, weights_mb, notes, kind
+            host, label, device, dtype_name, offload, pipe, weights_mb, notes, kind, parts
         )
 
     def describe(self, model: Any) -> dict[str, Any]:
@@ -1560,7 +1680,14 @@ class DiffusersEngine(Engine):
         call = _call_arguments(pipe, request, options, images, outputs, model.device, torch)
         _check_size(pipe, options)
         _check_strength(pipe, call, options)
-        sampler = _sampler(self._diffusers, pipe, options)
+        # A sampler of wfpy's table, or the model's own scheduler with the
+        # shift asked: the one a flow-matching model refuses, the other is
+        # refused by any other, so that at most one is made.
+        # The shift first: it refuses every scheduler that is not flow
+        # matching, and `_sampler` every one that is, so at most one is made
+        # and neither option is dropped without a word.
+        shifted = _shifted(pipe, options)
+        sampler = _sampler(self._diffusers, pipe, options) or shifted
         # The LoRAs: each loaded into the model at its first call, kept,
         # turned on for this call at its weight, and off again after it.
         loras = list(request.get("loras") or [])
@@ -1764,10 +1891,15 @@ class DiffusersEngine(Engine):
         count = len(outputs)
         written: list[dict[str, Any]] = []
         steps: Any = None
-        # The VAE's tiling is this call's: the load's state is back after it.
+        # The VAE's tiling and the shift's scheduler are this call's: the
+        # load's state is back after it.
         held = bool(getattr(vae, "use_tiling", False)) if tiles else False
+        shifted = _shifted(pipe, options)
+        own = pipe.scheduler if shifted is not None else None
         try:
             _set_tiling(vae, tiles, tiled, name)
+            if shifted is not None:
+                pipe.scheduler = shifted
             for index, (output, (call, fps, origin)) in enumerate(zip(outputs, calls)):
                 if cancel.cancelled.is_set():
                     # Between two ports, as at the end of a step.
@@ -1848,6 +1980,8 @@ class DiffusersEngine(Engine):
             raise
         finally:
             _set_tiling(vae, tiles, held, name)
+            if shifted is not None:
+                pipe.scheduler = own
         reply: dict[str, Any] = {
             "outputs": written,
             "steps": steps,
@@ -2068,12 +2202,22 @@ class DiffusersEngine(Engine):
                         "why": f"not in the host's Hugging Face cache ({why})",
                     }
             index = _model_index(str(folder), label)
+            _check_reference(self._diffusers, request, str(folder), index, label)
             dtype = _dtype_name(str(request.get("dtype") or "auto"), device)
+            components = list(_components(index))
+            parts = _part_dtypes(
+                request, device, str(index.get("_class_name")), components, label
+            )
         except HostError as exc:
             return {"weightsMb": None, "why": exc.message}
         variant = str(request.get("variant") or "") or None
-        weights = _weights_mb(str(folder), list(_components(index)), variant, _DTYPE_BYTES[dtype])
-        return {"weightsMb": weights, "cached": True, "device": device, "dtype": dtype}
+        weights = _weights_mb(
+            str(folder), components, variant, _DTYPE_BYTES[dtype], _part_bytes(parts)
+        )
+        said = {"weightsMb": weights, "cached": True, "device": device, "dtype": dtype}
+        if parts:
+            said["dtypeParts"] = parts
+        return said
 
     def room_device(self, host: Host) -> tuple[Any, str]:
         if self._torch is None:
@@ -2133,6 +2277,61 @@ def _has_kernels(arches: list[str], major: int, minor: int) -> bool:
         if match.group(1) == "compute" and value <= major * 10 + minor:
             return True
     return False
+
+
+def _part_refusal(pipeline: str, part: str, name: str) -> str:
+    """Why ``part`` of a pipeline of the class ``pipeline`` takes no dtype
+    of its own (`PART_DTYPES`), and what the table writes instead."""
+    takes = sorted(PART_DTYPES.get(pipeline, {}))
+    can = (
+        f"of its parts only {', '.join(takes)} can have a dtype of its own"
+        if takes
+        else "none of its parts can have a dtype of its own"
+    )
+    return (
+        f"{pipeline} takes no dtype of its own for its {part}: its code does not cast between "
+        f"that part and the next, so a part at another dtype fails at the first call or is cast "
+        f"back, and {can}. Give the model one dtype instead (dtype = \"float32\", "
+        f'"bfloat16" or "float16" in [models.{name}])'
+    )
+
+
+def _part_dtypes(
+    request: dict[str, Any],
+    device: str,
+    pipeline: str,
+    components: list[str] | None,
+    label: str,
+) -> dict[str, str]:
+    """The dtype of each part the table's ``dtype`` names beside its
+    ``default`` (``dtypeParts``), resolved for ``device``; refused
+    (``bad-options``), before any weight is read, for a part the pipeline
+    has not (``components``, where known) or one its class does not cast to
+    (`PART_DTYPES`)."""
+    parts = request.get("dtypeParts") or {}
+    if not isinstance(parts, dict):
+        raise HostError("bad-request", "dtypeParts is not an object")
+    name = str(request.get("name") or request.get("model") or "")
+    resolved: dict[str, str] = {}
+    for part, value in sorted(parts.items()):
+        if components is not None and part not in components:
+            raise HostError(
+                "bad-options",
+                f"{label}: dtype names the part {part!r}, which its pipeline has not: its parts "
+                f"are {', '.join(sorted(components))}",
+            )
+        if part not in PART_DTYPES.get(pipeline, {}):
+            raise HostError("bad-options", f"{label}: {_part_refusal(pipeline, part, name)}")
+        resolved[part] = _dtype_name(str(value), device)
+    return resolved
+
+
+def _dtype_said(default: str, parts: dict[str, str]) -> str:
+    """A model's dtypes as the run's lines say them: ``float16``, or
+    ``bfloat16, vae at float32``."""
+    if not parts:
+        return default
+    return default + "".join(f", {part} at {dtype}" for part, dtype in sorted(parts.items()))
 
 
 def _dtype_name(dtype: str, device: str) -> str:
@@ -3076,15 +3275,28 @@ def _variant_of(name: str) -> str | None:
     return parts[1] if len(parts) > 1 else None
 
 
-def _weights_mb(folder: str, components: list[str], variant: str | None, itemsize: int) -> int:
+def _weights_mb(
+    folder: str,
+    components: list[str],
+    variant: str | None,
+    itemsize: int,
+    parts: dict[str, int] | None = None,
+) -> int:
     """The memory the weights a load reads take once loaded, in MiB: their
-    tensors' sizes, from each safetensors header, at the loaded dtype."""
+    tensors' sizes, from each safetensors header, at the loaded dtype, a
+    part's own where ``parts`` gives it (its bytes an element)."""
     total = 0
     for component in components:
         safe, _ = _weights_of(folder, component)
+        size = (parts or {}).get(component, itemsize)
         for name in _chosen_weights(safe, variant):
-            total += _tensor_bytes(os.path.join(folder, component, name), itemsize)
+            total += _tensor_bytes(os.path.join(folder, component, name), size)
     return int(round(total / _MIB))
+
+
+def _part_bytes(parts: dict[str, str]) -> dict[str, int]:
+    """The bytes an element of each part's dtype."""
+    return {part: _DTYPE_BYTES[dtype] for part, dtype in parts.items()}
 
 
 def _chosen_weights(safe: list[str], variant: str | None) -> list[str]:
@@ -3808,6 +4020,9 @@ def _frames_rule(pipe: Any) -> str | None:
     tiled or not (measured on the VAE of diffusers 0.43.0). So 1, 8, 9, 16,
     17, ... come back as asked, and 5 gives 8, 10 gives 9, 13 gives 16."""
     vae = getattr(pipe, "vae", None)
+    wan = _wan_frames_rule(type(pipe).__name__, getattr(vae, "config", None) or {})
+    if wan is not None:
+        return wan
     if (
         type(vae).__name__ == "AutoencoderKLCogVideoX"
         and getattr(vae, "num_latent_frames_batch_size", None) == 2
@@ -3818,6 +4033,32 @@ def _frames_rule(pipe: Any) -> str | None:
             "more (1, 8, 9, 16, 17, ..., 48, 49), and changes any other"
         )
     return None
+
+
+#: The pipelines whose call rounds a frame count that is not ``t * k + 1``
+#: to ``n // t * t + 1``, ``t`` their VAE's ``scale_factor_temporal``
+#: (``pipeline_wan.py`` and ``pipeline_wan_i2v.py`` of diffusers 0.43.0,
+#: whose line the drift check holds); the VAE decodes ``k + 1`` latent
+#: frames to ``t * k + 1`` frames.
+ROUNDS_FRAMES = ("WanPipeline", "WanImageToVideoPipeline")
+
+
+def _wan_frames_rule(pipeline: str, vae: Any) -> str | None:
+    """`_frames_rule` of a pipeline of `ROUNDS_FRAMES`, from its VAE's
+    config alone (which ``inspect`` reads on the hub), or None."""
+    if pipeline not in ROUNDS_FRAMES:
+        return None
+    try:
+        t = _config_number(vae, "scale_factor_temporal", "VAE's")
+    except ConfigNotRead:
+        return None
+    if t < 1:
+        return None
+    counts = ", ".join(str(t * k + 1) for k in range(4))
+    return (
+        f"{pipeline} gives back as asked a count that is {t} times a whole number plus one "
+        f"({counts}, ..., {t * 20 + 1}), and makes n // {t} * {t} + 1 of any other"
+    )
 
 
 #: A video pipeline whose call takes no image, and the class of its family
@@ -3911,6 +4152,146 @@ def _image_form_refused(
     return None
 
 
+#: The form a request names (``forms``) for an agent that gives a video
+#: model a reference image.
+IMAGE_TO_VIDEO = "image-to-video"
+
+
+def _reference_refused(
+    diffusers: Any, name: str, configs: Callable[[], tuple[Any, list[Any], Any]]
+) -> str | None:
+    """The one rule of a reference given to a video model of the class
+    ``name``: None where its call takes an image, or where its family's
+    image-to-video class runs its weights by its configs (`configs`, read
+    only then: the loaded pipeline's, its folder's, or the hub's); else why
+    not. Asked by the generation, the load, the estimate, the check of the
+    cache (a run's check before it starts, ``models needed``, ``list
+    --check``) and ``inspect``. A config of another type raises
+    `ConfigNotRead`."""
+    named = getattr(diffusers, name, None) if diffusers is not None else None
+    if named is not None and "image" in _call_parameters(named):
+        return None
+    form = VIDEO_IMAGE_FORMS.get(name)
+    if form is None:
+        return f"the engine makes no image-to-video form of {name}"
+    return _image_form_refused(form, *configs())
+
+
+def _reference_refusal(label: str, name: str, why: str) -> HostError:
+    return HostError(
+        "unsupported-pipeline",
+        f"{label}: {name} takes no image, which a reference image gives, and {why}",
+    )
+
+
+def _folder_configs(folder: str, index: dict[str, Any]) -> tuple[Any, list[Any], Any]:
+    """The configs `_image_form_refused` reads, from a model's folder: its
+    ``model_index.json`` (read already), each transformer's ``config.json``
+    and the VAE's; no weight is read. One not there, or not a JSON object,
+    raises `ConfigNotRead`."""
+    names = []
+    for component in ("transformer", "transformer_2"):
+        entry = index.get(component)
+        if entry is None:
+            continue
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ConfigNotRead(
+                f"its model_index.json's {component} is not a [library, class] pair"
+            )
+        if entry[0] is not None:
+            names.append(component)
+    read: dict[str, Any] = {}
+    for component in [*names, "vae"]:
+        path = os.path.join(folder, component, "config.json")
+        try:
+            with open(path, encoding="utf-8") as fp:
+                value = json.load(fp)
+        except (OSError, ValueError) as exc:
+            raise ConfigNotRead(f"its {component}/config.json was not read: {exc}") from None
+        if not isinstance(value, dict):
+            raise ConfigNotRead(f"its {component}/config.json is not a JSON object")
+        read[component] = value
+    return index, [read[c] for c in names], read["vae"]
+
+
+def asks_the_load(request: dict[str, Any]) -> bool:
+    """Whether a check's ``pull`` asks what a load of it would refuse before
+    any weight is read: a form (a reference) or a dtype by part."""
+    return bool(request.get("forms") or request.get("dtypeParts"))
+
+
+def refused_before_load(
+    diffusers: Any,
+    request: dict[str, Any],
+    index: dict[str, Any],
+    configs: Callable[[], tuple[Any, list[Any], Any]],
+    label: str,
+) -> dict[str, str] | None:
+    """What a load of ``request`` would refuse of the model whose
+    ``model_index.json`` is ``index``, before any weight is read, by the
+    load's own rules: a dtype by part (`_part_dtypes`), as ``dtype``, and a
+    reference its class cannot take (`_reference_refused`, on ``configs``),
+    as ``image-to-video``; each with the load's words. Without ``diffusers``
+    (the host's look or wfpy's, no library imported), None where the answer
+    needs the library: a reference asked of a class `VIDEO_IMAGE_FORMS` does
+    not name (with ``formsWhereNamed``, as ``list --check`` asks, such a
+    class is not asked). The standard library only."""
+    said: dict[str, str] = {}
+    name = str(index.get("_class_name"))
+    try:
+        _part_dtypes(request, "cpu", name, list(_components(index)), label)
+    except HostError as exc:
+        said["dtype"] = exc.message
+    if IMAGE_TO_VIDEO not in list(request.get("forms") or []):
+        return said
+    if name not in VIDEO_IMAGE_FORMS:
+        if request.get("formsWhereNamed"):
+            return said
+        if diffusers is None:
+            return None
+        named = getattr(diffusers, name, None)
+        if named is None or not _makes_frames(named):
+            return said  # not a video model: its kind is the load's to refuse
+    try:
+        why = _reference_refused(diffusers, name, configs)
+    except ConfigNotRead as exc:
+        why = f"its configs do not say whether its image-to-video form runs its weights: {exc}"
+    if why is not None:
+        said[IMAGE_TO_VIDEO] = _reference_refusal(label, name, why).message
+    return said
+
+
+def folder_refusals(folder: str, request: dict[str, Any], label: str) -> dict[str, str] | None:
+    """`refused_before_load` of a folder on this machine's disk (a folder a
+    table names, a model's snapshot in the cache), without the library;
+    None where it needs it, or where the folder has no index to read."""
+    try:
+        index = _model_index(folder, label)
+    except HostError:
+        return None
+    return refused_before_load(None, request, index, lambda: _folder_configs(folder, index), label)
+
+
+def _check_reference(
+    diffusers: Any, request: dict[str, Any], folder: str, index: dict[str, Any], label: str
+) -> None:
+    """Refuse (``unsupported-pipeline``), before any weight is read, a load
+    or an estimate whose request names the image-to-video form (an agent
+    that gives a reference) of a video model the rule refuses."""
+    if IMAGE_TO_VIDEO not in list(request.get("forms") or []):
+        return
+    name = str(index.get("_class_name"))
+    named = getattr(diffusers, name, None)
+    if named is None or not _makes_frames(named):
+        return
+    try:
+        why = _reference_refused(diffusers, name, lambda: _folder_configs(folder, index))
+    except ConfigNotRead as exc:
+        why = f"its configs do not say whether its image-to-video form runs its weights: {exc}"
+    if why is not None:
+        raise _reference_refusal(label, name, why)
+
+
 def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:
     """The image-to-video form of a loaded text-to-video pipeline, made of
     its modules (shared, `_made_of_its_modules`), or ``unsupported-pipeline``
@@ -3919,14 +4300,11 @@ def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:
     name = type(pipe).__name__
     form = VIDEO_IMAGE_FORMS.get(name)
     try:
-        why = _image_form_why(name, form, pipe)
+        why = _reference_refused(diffusers, name, lambda: _pipe_configs(pipe))
     except ConfigNotRead as exc:
         why = f"its configs do not say whether {form} runs its weights: {exc}"
     if form is None or why is not None:
-        raise HostError(
-            "unsupported-pipeline",
-            f"{label}: {name} takes no image, which a reference image gives, and {why}",
-        )
+        raise _reference_refusal(label, name, why or f"no {form} is made of it")
     try:
         made = _made_of_its_modules(getattr(diffusers, form), pipe)
     except (TypeError, ValueError) as exc:
@@ -3936,21 +4314,16 @@ def _image_form_of(diffusers: Any, pipe: Any, label: str) -> Any:
     return made
 
 
-def _image_form_why(name: str, form: str | None, pipe: Any) -> str | None:
-    """`_image_form_refused` of a loaded pipeline's configs."""
+def _pipe_configs(pipe: Any) -> tuple[Any, list[Any], Any]:
+    """The configs `_image_form_refused` reads, of a loaded pipeline."""
     return (
-        f"the engine makes no image-to-video form of {name}"
-        if form is None
-        else _image_form_refused(
-            form,
-            getattr(pipe, "config", {}),
-            [
-                getattr(t, "config", {})
-                for t in (getattr(pipe, "transformer", None), getattr(pipe, "transformer_2", None))
-                if t is not None
-            ],
-            getattr(getattr(pipe, "vae", None), "config", {}),
-        )
+        getattr(pipe, "config", {}),
+        [
+            getattr(t, "config", {})
+            for t in (getattr(pipe, "transformer", None), getattr(pipe, "transformer_2", None))
+            if t is not None
+        ],
+        getattr(getattr(pipe, "vae", None), "config", {}),
     )
 
 
@@ -4238,6 +4611,22 @@ _WARNINGS_LOCK = threading.Lock()
 _WARNINGS_HELD: list[int] = []
 
 
+def _dtype_of(model: Any) -> str:
+    """A loaded model's dtypes, said (`_dtype_said`)."""
+    return _dtype_said(str(model.dtype), dict(getattr(model, "dtype_parts", None) or {}))
+
+
+def _parts_hint(model: Any, pipeline: str) -> str:
+    """Where the pipeline takes a dtype for a part (`PART_DTYPES`), the
+    part a blank output's words can name: the model's one dtype is the cure
+    otherwise."""
+    takes = sorted(PART_DTYPES.get(pipeline, {}))
+    if not takes:
+        return ""
+    example = f'dtype = {{ default = "{model.dtype}", {takes[-1]} = "float32" }}'
+    return f", or only a part of it ({', '.join(takes)}), as in {example}"
+
+
 def _check_not_blank(
     image: Any, output: dict[str, Any], options: dict[str, Any], model: Any, pipeline: str
 ) -> None:
@@ -4257,9 +4646,9 @@ def _check_not_blank(
         "blank-output",
         f"{pipeline} made an image of one colour for output {output.get('port')!r} (every pixel "
         f"{value}), and it was not delivered. Either the model's numbers were not finite at "
-        f'{model.dtype}: set dtype = "float32" (or "bfloat16", where the device runs it) '
-        f"in [models.{table}]; or {suits} does not suit the model: remove it. The model stays "
-        "loaded",
+        f'{_dtype_of(model)}: set dtype = "float32" (or "bfloat16", where the device runs it) '
+        f"in [models.{table}]{_parts_hint(model, pipeline)}; or {suits} does not suit the "
+        "model: remove it. The model stays loaded",
     )
 
 
@@ -4319,8 +4708,9 @@ def _check_not_blank_video(
         "blank-output",
         f"{name} made a video whose {len(frames)} frames are each of one colour for output "
         f"{output.get('port')!r} (the first every pixel {value}), and it was not delivered: the "
-        f'model\'s numbers were not finite at {model.dtype}; set dtype = "float32" (or '
-        f'"bfloat16", where the device runs it) in [models.{table}]. The model stays loaded',
+        f"model's numbers were not finite at {_dtype_of(model)}; set dtype = \"float32\" (or "
+        f'"bfloat16", where the device runs it) in [models.{table}]{_parts_hint(model, name)}. '
+        "The model stays loaded",
     )
 
 
@@ -4374,6 +4764,110 @@ def _sampler(diffusers: Any, pipe: Any, options: dict[str, Any]) -> Any:
             f"{', '.join(taken) or 'none'}",
         )
     return getattr(diffusers, entry[0]).from_config(own.config, **entry[1])
+
+
+#: The schedulers whose configuration a flow ``shift`` is read from, by
+#: class: the key it is read as, whether the scheduler reads it only with
+#: ``use_flow_sigmas`` true, and the library's line that reads it, which the
+#: drift check holds. A scheduler with ``use_dynamic_shifting`` shifts by the
+#: picture's size (``mu``, which the pipeline computes) and reads none.
+SHIFTS: dict[str, tuple[str, bool, tuple[str, str]]] = {
+    "FlowMatchEulerDiscreteScheduler": (
+        "shift",
+        False,
+        (
+            "diffusers.schedulers.scheduling_flow_match_euler_discrete",
+            "sigmas = self.shift * sigmas / (1 + (self.shift - 1) * sigmas)",
+        ),
+    ),
+    "UniPCMultistepScheduler": (
+        "flow_shift",
+        True,
+        (
+            "diffusers.schedulers.scheduling_unipc_multistep",
+            "sigmas = self.config.flow_shift * sigmas / (1 + (self.config.flow_shift - 1) * "
+            "sigmas)",
+        ),
+    ),
+    "DPMSolverMultistepScheduler": (
+        "flow_shift",
+        True,
+        (
+            "diffusers.schedulers.scheduling_dpmsolver_multistep",
+            "sigmas = np.flip(self.config.flow_shift * sigmas / (1 + (self.config.flow_shift - 1) "
+            "* sigmas))[:-1].copy()",
+        ),
+    ),
+}
+
+
+#: The flags of a scheduler's config that its ``set_timesteps`` reads before
+#: ``use_flow_sigmas``, each a branch that then reads no ``flow_shift``
+#: (diffusers 0.43.0; the drift check holds the order).
+SHIFT_BEFORE: dict[str, tuple[str, ...]] = {
+    "UniPCMultistepScheduler": (
+        "use_karras_sigmas", "use_exponential_sigmas", "use_beta_sigmas"
+    ),
+    "DPMSolverMultistepScheduler": (
+        "use_karras_sigmas", "use_lu_lambdas", "use_exponential_sigmas", "use_beta_sigmas"
+    ),
+}  # fmt: skip
+
+
+def _shift_refused(cls: str, config: Any) -> str | None:
+    """Why a scheduler of the class ``cls`` and the configuration ``config``
+    reads no ``shift`` (`SHIFTS`), or None where it reads one."""
+    entry = SHIFTS.get(cls)
+    if entry is None:
+        return (
+            f"it runs {cls}, which reads no flow shift; a shift is read by "
+            "FlowMatchEulerDiscreteScheduler, and by UniPCMultistepScheduler and "
+            "DPMSolverMultistepScheduler with use_flow_sigmas"
+        )
+    try:
+        sigmas, dynamic = config.get("use_flow_sigmas"), config.get("use_dynamic_shifting")
+    except AttributeError:
+        return f"its {cls} has no configuration wfpy reads"
+    if entry[1] and sigmas is not True:
+        return f"it runs {cls} without use_flow_sigmas, which then reads no flow_shift"
+    # Read before use_flow_sigmas by `set_timesteps` (`SHIFT_BEFORE`), so
+    # that flow_shift is then not read.
+    before = [flag for flag in SHIFT_BEFORE.get(cls, ()) if config.get(flag) is True]
+    if before:
+        return (
+            f"its {cls} sets {' and '.join(before)}, which its set_timesteps reads before "
+            "use_flow_sigmas, and then reads no flow_shift"
+        )
+    if dynamic is True:
+        return (
+            f"its {cls} sets use_dynamic_shifting: it shifts by the picture's size (mu), which "
+            "the pipeline computes, and reads no shift"
+        )
+    return None
+
+
+def _shifted(pipe: Any, options: dict[str, Any]) -> Any:
+    """The scheduler of ``options["shift"]`` for one call of ``pipe``, or
+    None without the option: the pipeline's own, made again from its
+    configuration with the shift under the key its class reads (`SHIFTS`).
+    Refused (``bad-options``), before any step, where the scheduler reads
+    none, and for a shift that is not more than 0."""
+    if options.get("shift") is None:
+        return None
+    value = options["shift"]
+    name = type(pipe).__name__
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        raise HostError("bad-options", f"shift must be a number more than 0, not {value!r}")
+    own: Any = getattr(pipe, "scheduler", None)
+    cls = type(own).__name__
+    why = (
+        _shift_refused(cls, getattr(own, "config", None) or {})
+        if own is not None
+        else "it has no scheduler"
+    )
+    if why is not None:
+        raise HostError("bad-options", f"{name} takes no shift: {why}; remove options['shift']")
+    return type(own).from_config(own.config, **{SHIFTS[cls][0]: float(value)})
 
 
 #: A scheduler that lists this one as compatible is of the discrete-time
@@ -6256,10 +6750,8 @@ def _form_verdict(
         elif form == "image-to-video" and "image" not in _call_parameters(named):
             made_of = VIDEO_IMAGE_FORMS.get(named.__name__)
             if made_of is None:
-                raise HostError(
-                    "unsupported-pipeline",
-                    f"{label}: {named.__name__} takes no image, which a reference image gives",
-                )
+                why = _reference_refused(diffusers, named.__name__, lambda: ({}, [], {}))
+                raise _reference_refusal(label, named.__name__, str(why))
             read = configs() if configs is not None else "inspect reads them"
             if isinstance(read, str):
                 return {
@@ -6269,7 +6761,8 @@ def _form_verdict(
                     "class": made_of,
                 }
             try:
-                why = _image_form_refused(made_of, *read)
+                configs_read = read
+                why = _reference_refused(diffusers, named.__name__, lambda: configs_read)
             except ConfigNotRead as exc:
                 return {
                     "verdict": "unknown",
@@ -6278,11 +6771,7 @@ def _form_verdict(
                     "class": made_of,
                 }
             if why is not None:
-                raise HostError(
-                    "unsupported-pipeline",
-                    f"{label}: {named.__name__} takes no image, which a reference image gives, "
-                    f"and {why}",
-                )
+                raise _reference_refusal(label, named.__name__, why)
             called = getattr(diffusers, made_of)
     except HostError as exc:
         return {"verdict": "refused", "code": exc.code, "reason": exc.message}
@@ -6364,6 +6853,89 @@ def _hub_configs(
     return index, [read[c] for c in names], read["vae"]
 
 
+def _hub_shift(
+    hub: Any, model: str, revision: str, token: Any, index: dict[str, Any], sizes: dict[str, Any]
+) -> dict[str, Any]:
+    """Whether the repository's scheduler reads ``options["shift"]``, from its
+    ``scheduler/scheduler_config.json`` on the hub: ``takes`` with the key
+    its class reads and the value its config gives (the library's default,
+    1.0, where it gives none), ``refused`` with why, or ``unknown`` with
+    why it was not read."""
+    entry = index.get("scheduler")
+    if not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[1], str):
+        return {"verdict": "unknown", "reason": "its model_index.json names no scheduler class"}
+    cls = entry[1]
+    if cls not in SHIFTS:
+        return {"verdict": "refused", "class": cls, "reason": _shift_refused(cls, {})}
+    path = "scheduler/scheduler_config.json"
+    size = sizes.get(path)
+    if not isinstance(size, int) or size > HUB_FILE_MOST:
+        return {
+            "verdict": "unknown",
+            "class": cls,
+            "reason": f"its {path} is not listed within the HUB_FILE_MOST = {HUB_FILE_MOST} "
+            "bytes inspect fetches",
+        }
+    try:
+        config = json.loads(_hub_file(hub, model, path, revision, HUB_FILE_MOST, token))
+    except Exception as exc:  # noqa: BLE001 - not read, said
+        return {"verdict": "unknown", "class": cls, "reason": f"its {path} was not read: {exc}"}
+    if not isinstance(config, dict):
+        return {"verdict": "unknown", "class": cls, "reason": f"its {path} is not a JSON object"}
+    why = _shift_refused(cls, config)
+    if why is not None:
+        return {"verdict": "refused", "class": cls, "reason": why}
+    key = SHIFTS[cls][0]
+    default = config.get(key, 1.0)
+    if isinstance(default, bool) or not isinstance(default, (int, float)):
+        return {
+            "verdict": "unknown",
+            "class": cls,
+            "reason": f"its {path} gives {key} as {json.dumps(default)}, not a number",
+        }
+    return {"verdict": "takes", "class": cls, "key": key, "default": default}
+
+
+def _hub_refusals(
+    engine: Any, request: dict[str, Any], job: Job, label: str
+) -> dict[str, str] | str:
+    """`refused_before_load` of a model not in the cache, from its
+    repository's ``model_index.json`` and configs on the hub, as ``inspect``
+    reads them (no weight fetched); or why they were not read."""
+    hub = importlib.import_module("huggingface_hub")
+    _keep_off_xet()
+    model = str(request.get("model") or "")
+    revision = str(request.get("revision") or "") or None
+    try:
+        token = _hub_token(request, job.host, label)
+        info = _bounded(
+            lambda: hub.HfApi().model_info(
+                model, revision=revision, files_metadata=True, token=token, timeout=INFO_S
+            ),
+            INFO_S + 5,
+            "INFO_S",
+            model,
+        )
+        commit = str(getattr(info, "sha", "") or "") or revision or "main"
+        sizes = {
+            str(s.rfilename): getattr(s, "size", None)
+            for s in getattr(info, "siblings", None) or []
+        }
+        index = _hub_index(hub, model, commit, token, label)
+    except HostError as exc:
+        return f"the hub's files were not read: {exc.message}"
+    except Exception as exc:  # noqa: BLE001 - not read, said
+        return f"the hub's files were not read: {_first_line(exc)}"
+
+    def configs() -> tuple[Any, list[Any], Any]:
+        read = _hub_configs(hub, model, commit, token, index, sizes)
+        if isinstance(read, str):
+            raise ConfigNotRead(read)
+        return read
+
+    return refused_before_load(engine._diffusers, request, index, configs, label) or {}
+
+
 def _hub_index(hub: Any, model: str, revision: str, token: Any, label: str) -> dict[str, Any]:
     """A repository's ``model_index.json``, read as a load reads it
     (`_model_index`, its words), through a cache of its own, removed
@@ -6427,16 +6999,21 @@ def _hub_loaded(
     dtype: Any,
     token: Any,
     access: Any,
+    parts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """``loadedBytes``: the bytes the weights take loaded at ``dtype``, from
+    """``loadedBytes``: the bytes the weights take loaded at ``dtype`` (a
+    part's own where ``parts`` gives it), from
     the headers of the files a load reads, each read on the hub without its
     weights (the hub library's ``parse_safetensors_file_metadata``) and
     counted as a load counts a file in the cache (`_header_bytes`);
     ``loadedFrom`` ``headers``. Where they cannot all be read within
     ``HEADERS_S``, ``loadedBytes`` is null, ``loadedFrom`` ``sizes`` and
     ``loadedWhy`` says why."""
+    parts = parts or {}
+    at = _dtype_said(dtype, parts) if isinstance(dtype, str) else dtype
+
     def rough(why: str) -> dict[str, Any]:
-        return {"loadedBytes": None, "loadedAt": dtype, "loadedFrom": "sizes", "loadedWhy": why}
+        return {"loadedBytes": None, "loadedAt": at, "loadedFrom": "sizes", "loadedWhy": why}
 
     if not isinstance(dtype, str) or dtype not in _DTYPE_BYTES:
         return rough("the host's device, and so the dtype a load takes, is not known")
@@ -6463,15 +7040,18 @@ def _hub_loaded(
                 key: {"dtype": t.dtype, "data_offsets": list(t.data_offsets)}
                 for key, t in meta.tensors.items()
             }
-            size = _header_bytes(header, _DTYPE_BYTES[dtype])
+            component = name.split("/", 1)[0]
+            size = _header_bytes(header, _DTYPE_BYTES[parts.get(component, dtype)])
         except Exception as exc:  # noqa: BLE001 - the sizes, said why
             return rough(f"the header of {name} was not read: {_first_line(exc)}")
         total += size
-        component = name.split("/", 1)[0]
         by_component[component] = by_component.get(component, 0) + size
     for component, size in by_component.items():
         weights[component]["loadedBytes"] = size
-    return {"loadedBytes": total, "loadedAt": dtype, "loadedFrom": "headers"}
+    said: dict[str, Any] = {"loadedBytes": total, "loadedAt": at, "loadedFrom": "headers"}
+    if parts:
+        said["loadedAtParts"] = {"default": dtype, **parts}
+    return said
 
 
 def _licence_named(info: Any, model: str, revision: str) -> dict[str, Any]:
@@ -6744,15 +7324,30 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
         configs: Callable[[], tuple[Any, list[Any], Any] | str] | None = None
         if index is not None and checked["verdict"] == "runs":
             read_index = index
-            configs = lambda: _hub_configs(  # noqa: E731
-                hub, model, commit or "main", token, read_index, sizes
-            )
+            once: list[tuple[Any, list[Any], Any] | str] = []
+
+            def configs() -> tuple[Any, list[Any], Any] | str:
+                # Read once, for the image-to-video form and the frames.
+                if not once:
+                    once.append(
+                        _hub_configs(hub, model, commit or "main", token, read_index, sizes)
+                    )
+                return once[0]
         for form, (_tag, of_kind) in HUB_TASKS.items():
             if of_kind == kind:
                 forms[form] = _form_verdict(diffusers, pipeline, form, label, configs)
     reply["kind"] = kind
     reply["forms"] = forms
     reply["checks"] = checked
+    if index is not None and checked["verdict"] == "runs" and kind is not None:
+        # The shift its scheduler reads (`SHIFTS`), from the scheduler's
+        # config on the hub, and the frame counts a video comes back as.
+        reply["shift"] = _hub_shift(hub, model, commit or "main", token, index, sizes)
+        if isinstance(pipeline, str) and pipeline in ROUNDS_FRAMES:
+            read = configs() if configs is not None else "not read"
+            rule = None if isinstance(read, str) else _wan_frames_rule(pipeline, read[2])
+            if rule is not None:
+                reply["framesRule"] = rule
     # Its weights: safetensors only, by component, and their variants.
     safetensors = True
     variants: set[str] = set()
@@ -6808,12 +7403,22 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
     except Exception as exc:  # noqa: BLE001 - the memory unknown, said
         machine["why"] = f"{type(exc).__name__}: {exc}"
     reply["machine"] = machine
+    # The parts of its pipeline a table may give a dtype of their own
+    # (`PART_DTYPES`), among those it has.
+    takes = PART_DTYPES.get(str(pipeline), {}) if isinstance(pipeline, str) else {}
+    reply["partsWithDtype"] = [p for p in sorted(takes) if not components or p in components]
     # The memory the weights take once loaded, at the dtype a load takes
-    # there (the table's ``auto``), from each file's header on the hub.
+    # there (the table's ``auto``), or at the dtype asked (``--dtype``),
+    # from each file's header on the hub.
+    dtype = request.get("dtype") or machine.get("loadDtype")
+    parts: dict[str, str] = {}
+    if request.get("dtypeParts"):
+        parts = _part_dtypes(
+            request, str(machine.get("device") or "cpu"), str(pipeline),
+            components or None, label,
+        )  # fmt: skip
     reply["weights"].update(
-        _hub_loaded(
-            hub, model, commit, weights, machine.get("loadDtype"), token, reply.get("access")
-        )
+        _hub_loaded(hub, model, commit, weights, dtype, token, reply.get("access"), parts)
     )
     # The card: the publisher's text, cut.
     card = None
@@ -7905,8 +8510,10 @@ class WorkerEngine(Engine):
         host = job.host
         label = str(request.get("name") or request.get("model") or "")
         key = str(request.get("key") or "")
-        if key and not request.get("download") and not request.get("discard"):
-            # A run's check (``wfpy models needed``, ``run()``). A note of the
+        listed = bool(request.get("formsWhereNamed"))
+        if (key or listed) and not request.get("download") and not request.get("discard"):
+            # A run's check (``wfpy models needed``, ``run()``), or ``list
+            # --check``'s (``formsWhereNamed``, no key). A note of the
             # library's verdict that holds, or no folder of the model in the
             # cache at all, answers it here: no worker, no library. A host
             # whose interpreter lacks the engine's packages says that first,
@@ -7916,7 +8523,33 @@ class WorkerEngine(Engine):
                 if missing:
                     raise HostError("engine-missing", _missing_message(host, missing))
                 cache = hub_cache_of(os.environ)
+                # What its load would refuse (a form, a dtype by part) is
+                # read from the noted folder without the library where it
+                # can be (`refused_before_load`), else in the worker; a
+                # folder is read where it is.
+                asks = asks_the_load(request)
+                folder_read = os.path.isabs(str(request.get("model") or ""))
                 noted = noted_ready(cache, request)
+                if noted is not None and request.get("kind") != "lora":
+                    # A tokenizer this interpreter cannot read is said as the
+                    # worker would (the note is the library's verdict in
+                    # another interpreter, maybe); the standard library only.
+                    try:
+                        noted_index = _model_index(str(noted["path"]), label)
+                    except HostError:
+                        noted = None
+                    else:
+                        _check_tokenizers(host, str(noted["path"]), noted_index, label)
+                if noted is not None and asks:
+                    refused = folder_refusals(str(noted["path"]), request, label)
+                    noted = None if refused is None else {
+                        **noted, **({"refusedAtLoad": refused} if refused else {})
+                    }  # fmt: skip
+                if folder_read and asks:
+                    refused = folder_refusals(str(request.get("model")), request, label)
+                    if refused is not None and os.path.isdir(str(request.get("model"))):
+                        return {"cached": True, "path": request.get("model"),
+                                **({"refusedAtLoad": refused} if refused else {})}  # fmt: skip
                 if noted is not None:
                     return {
                         "cached": True,
@@ -7926,16 +8559,27 @@ class WorkerEngine(Engine):
                         "noted": True,
                     }
                 folder = _repo_folder(cache, str(request.get("model") or ""))
-                if not request.get("sizes") and not os.path.isdir(folder):
+                hub_look = bool(request.get("hubLook")) and asks
+                if (
+                    not folder_read
+                    and not hub_look
+                    and not request.get("sizes")
+                    and not os.path.isdir(folder)
+                ):
                     return {
                         "cached": False,
                         "reason": f"the cache has no folder of it ({folder})",
                         "cache": cache,
                     }
-                only = None if request.get("sizes") else _index_only(folder)
+                only = (
+                    None
+                    if request.get("sizes") or folder_read or hub_look
+                    else _index_only(folder)
+                )
                 if only is not None:
                     # As the library's look would say it (`_cached`).
                     return {"cached": False, "reason": only, "cache": cache}
+        if key and not request.get("download") and not request.get("discard"):
             # Else the library's look, in the model's own worker, which
             # stays, empty and warm, for its load.
             owned = host.worker_for(key, self.name, label, None)

@@ -265,8 +265,9 @@ def test_inspect_says_a_model_that_runs_and_the_table_to_write(
     assert all(e["revision"] == COMMIT and e["token"] is False for e in headers)
     assert (found["options"]["taken"], found["options"]["notTaken"]) == (
         ["guidance", "negative_prompt", "seed", "size", "steps"],
-        ["strength"],
+        ["shift", "strength"],
     )
+    assert found["options"]["shift"]["verdict"] == "refused"  # its EulerDiscreteScheduler
     card = found["card"]
     assert card["by"] == "publisher" and card["is"] == _hub_models.CARD_IS
     assert card["text"] == CARD and card["cut"] is False
@@ -600,6 +601,128 @@ def test_inspect_holds_every_transformer_and_a_strangers_config_to_the_rule(
     assert says in form["reason"]
     assert found["forms"]["text-to-video"]["verdict"] == "runs"
     _nothing_in_the_cache(tmp_path)
+
+
+def test_inspect_counts_the_weights_at_a_dtype_asked_and_says_which_parts_take_one(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--dtype``: the weights counted at the dtype asked, a part's own
+    where it names one (as on another machine), and the table's lines say
+    it; ``partsWithDtype`` names the parts its pipeline takes a dtype for.
+    A part its class does not cast to is refused in the load's words."""
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **diffusers_tests.WAN_TI2V)
+    _image(tmp_path, "org/vega", 9)
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, err = _hub(
+        monkeypatch, capsys, "inspect", "org/ti2v", "--dtype", "float16", "--dtype",
+        "vae=float32", "--workspace", workspace, "--json",
+    )  # fmt: skip
+    assert status == 0, err
+    assert found["partsWithDtype"] == ["vae"]
+    weights = found["weights"]
+    assert (weights["loadedAt"], weights["loadedFrom"]) == ("float16, vae at float32", "headers")
+    assert weights["loadedAtParts"] == {"default": "float16", "vae": "float32"}
+    sizes = {c: w["loadedBytes"] for c, w in weights["components"].items()}
+    assert sizes == {"transformer": 4 << 20, "vae": 2 << 20, "text_encoder": 1 << 20}
+    assert weights["loadedBytes"] == 7 << 20
+    assert 'dtype = { default = "float16", vae = "float32" }\n' in found["table"]["lines"]
+    status, plain, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--dtype", "float32", "--workspace",
+        workspace, "--json",
+    )  # fmt: skip
+    assert status == 0 and plain["weights"]["loadedAt"] == "float32"
+    assert plain["partsWithDtype"] == [] and 'dtype = "float32"\n' in plain["table"]["lines"]
+    status, out, err = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--dtype", "vae=float32", "--workspace",
+        workspace,
+    )  # fmt: skip
+    assert status == 1 and out == ""
+    assert (
+        "StableDiffusionXLPipeline takes no dtype of its own for its vae: its code does not cast"
+    ) in err
+    assert "[models.vega]" in err
+    status, _, err = _hub(
+        monkeypatch, capsys, "inspect", "org/vega", "--dtype", "half", "--workspace", workspace
+    )
+    assert status == 1 and "--dtype 'half': the dtype is none of float16, bfloat16, float32" in err
+    _nothing_in_the_cache(tmp_path)
+
+
+def test_inspect_says_the_shift_its_scheduler_reads_and_wans_frames_rule(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """From the scheduler's config on the hub, no weight: Wan's UniPC on
+    flow sigmas takes ``shift`` as flow_shift (5.0 its own), CogVideoX's
+    scheduler reads none; Wan's frame rule from its VAE's config."""
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **diffusers_tests.WAN_TI2V)
+    _video(tmp_path, "org/cog", 9)
+    workspace = _workspace(tmp_path, stub_python)
+    said = {}
+    for model in ("org/ti2v", "org/cog"):
+        status, said[model], err = _hub(
+            monkeypatch, capsys, "inspect", model, "--workspace", workspace, "--json"
+        )
+        assert status == 0, err
+    wan, cog = said["org/ti2v"]["options"], said["org/cog"]["options"]
+    assert "shift" in wan["taken"] and "shift" not in wan["own"]
+    assert wan["shift"] == {
+        "verdict": "takes", "class": "UniPCMultistepScheduler", "key": "flow_shift",
+        "default": 5.0,
+    }  # fmt: skip
+    assert wan["forms"]["shift"]["type"] == "number"
+    assert wan["forms"]["frames"]["rule"] == (
+        "WanPipeline gives back as asked a count that is 4 times a whole number plus one "
+        "(1, 5, 9, 13, ..., 81), and makes n // 4 * 4 + 1 of any other"
+    )
+    assert "shift" in cog["notTaken"] and cog["shift"]["verdict"] == "refused"
+    assert "rule" not in cog["forms"]["frames"]
+    status, lines, _ = _hub(monkeypatch, capsys, "inspect", "org/ti2v", "--workspace", workspace)
+    assert "  shift: its UniPCMultistepScheduler reads it as flow_shift, 5 in its config" in lines
+    _nothing_in_the_cache(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("config", "verdict", "says"),
+    [
+        ({"flow_shift": None}, "unknown", "gives flow_shift as null, not a number"),
+        ({"flow_shift": "3.0"}, "unknown", 'gives flow_shift as "3.0", not a number'),
+        ({"flow_shift": [3]}, "unknown", "gives flow_shift as [3], not a number"),
+        ({"use_karras_sigmas": True}, "refused", "reads before use_flow_sigmas"),
+    ],
+    ids=["null", "string", "list", "karras"],
+)
+def test_inspect_says_a_strangers_shift_config_as_it_is(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    config: dict[str, Any],
+    verdict: str,
+    says: str,
+) -> None:
+    """A scheduler config whose flow_shift is not a number is ``unknown``
+    with the reason, and one whose set_timesteps reads another branch first
+    (Karras) ``refused``; the text says each without failing."""
+    layout = dict(diffusers_tests.WAN_TI2V)
+    name, own = layout["scheduler"]
+    layout["scheduler"] = (name, {**own, **config})
+    _video(tmp_path, "org/odd", 9, cls="WanPipeline", **layout)
+    workspace = _workspace(tmp_path, stub_python)
+    status, said, err = _hub(
+        monkeypatch, capsys, "inspect", "org/odd", "--workspace", workspace, "--json"
+    )
+    assert status == 0, err
+    shift = said["options"]["shift"]
+    assert shift["verdict"] == verdict and says in shift["reason"], shift
+    status, lines, err = _hub(monkeypatch, capsys, "inspect", "org/odd", "--workspace", workspace)
+    assert status == 0, err
+    assert f"  shift: {verdict}, " in lines, lines
 
 
 def test_inspect_says_a_model_too_large_for_this_machine(

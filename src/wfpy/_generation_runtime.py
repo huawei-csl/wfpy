@@ -105,6 +105,9 @@ OPTIONS: dict[str, OptionRule] = {
     "revision": OptionRule("str", _LOCAL),
     "variant": OptionRule("str", _LOCAL),
     "sampler": OptionRule("sampler", _LOCAL, media=("image",)),
+    # A flow-matching scheduler's shift of its noise schedule, read under
+    # the key its class reads (``_model_host.SHIFTS``); more than 0.
+    "shift": OptionRule("number", _LOCAL, low=0),
     "loras": OptionRule("loras", _LOCAL, media=("image",)),
     "vae_tiling": OptionRule("bool", _LOCAL, media=("video",)),
     "quality": OptionRule("str", _HTTP),
@@ -1294,16 +1297,37 @@ def _model_key(table: ModelTable, medium: str, revision: Any, variant: Any) -> s
     """What makes two loaded models different. A call's options (prompt, size,
     steps, seed) are not in it: two agents that differ only by them share one."""
     fields = [table.engine, _model_id(table), revision, variant, table.dtype, medium]
-    return json.dumps([*fields, table.offload, table.vae_tiling, list(table.settings)], default=str)
+    fields += [table.offload, table.vae_tiling, list(table.settings)]
+    if table.dtype_parts:
+        # A part at a dtype of its own is another load (the weights differ).
+        fields.append([list(part) for part in table.dtype_parts])
+    return json.dumps(fields, default=str)
+
+
+def load_forms(medium: str, input_ports: dict[str, Any], options: dict[str, Any]) -> list[str]:
+    """The forms an agent asks of its model beyond its own class's: the
+    image-to-video form for a video agent that gives a reference, which the
+    host refuses before any weight is read where the model cannot take one
+    (`_model_host._reference_refused`)."""
+    if medium == "video" and "reference" in image_roles(input_ports, options).values():
+        return ["image-to-video"]
+    return []
 
 
 def load_request(
-    resolved: Resolved, medium: str, revision: Any, variant: Any, download: bool
+    resolved: Resolved,
+    medium: str,
+    revision: Any,
+    variant: Any,
+    download: bool,
+    forms: list[str] | None = None,
 ) -> dict[str, Any]:
     """The ``load`` request of a model: what a firing sends, and what the
-    run's estimate sends of each model it can ask for."""
+    run's estimate sends of each model it can ask for. ``forms`` are not in
+    the model's key: the agents of both forms share one load."""
     table = resolved.model
     return {
+        **({"forms": list(forms)} if forms else {}),
         "op": "load",
         "key": _model_key(table, medium, revision, variant),
         "engine": table.engine,
@@ -1312,6 +1336,7 @@ def load_request(
         "revision": revision,
         "variant": variant,
         "dtype": table.dtype,
+        "dtypeParts": dict(table.dtype_parts),
         "kind": medium,
         "offload": table.offload,
         "vaeTiling": table.vae_tiling,
@@ -1390,14 +1415,20 @@ class LocalModels:
                 medium = output_medium(actor.meta.output_ports) or "image"
                 revision = resolved.model.revision or agent_options.get("revision")
                 variant = resolved.model.variant or agent_options.get("variant")
-                load = load_request(resolved, medium, revision, variant, False)
+                forms = load_forms(medium, actor.meta.input_ports, agent_options)
+                load = load_request(resolved, medium, revision, variant, False, forms)
             except UnknownModel as exc:
                 self.unknown.append(f"agent '{within}{actor.name}' ({actor.meta.name}): {exc}")
                 continue
             except Exception as exc:  # noqa: BLE001 - said once; its firing fails with it
                 self.unread.append(f"agent '{within}{actor.name}' ({spec.model}): {exc}")
                 continue
-            self.by_host.setdefault(resolved.host, {})[load["key"]] = (load, resolved)
+            models = self.by_host.setdefault(resolved.host, {})
+            if load["key"] in models:
+                # Two agents of one model: the forms of both.
+                both = sorted({*models[load["key"]][0].get("forms", []), *forms})
+                load = {**load, **({"forms": both} if both else {})}
+            models[load["key"]] = (load, resolved)
 
     def refuse_unknown(self) -> None:
         """Refuse the run, before anything fires, when an agent of it names
@@ -1688,7 +1719,8 @@ def invoke_generation(
         # A download needs one of three permissions: the table's, this run's,
         # or a `wfpy models pull` before the run (which leaves nothing to do).
         download = bool(table.download or plan_options.get("allow_model_download"))
-        load = load_request(resolved, medium, revision, variant, download)
+        forms = load_forms(medium, input_ports, options)
+        load = load_request(resolved, medium, revision, variant, download, forms)
         key = str(load["key"])
         local = plan_options.get("_wf_local_models")
         if isinstance(local, LocalModels):
@@ -1837,7 +1869,9 @@ def invoke_generation(
             steps=reply.get("steps"),
             outputs=list(written.values()),
         )
-        for field in ("pipeline", "weightsMb", "device", "dtype", "offload", "packages"):
+        for field in (
+            "pipeline", "weightsMb", "device", "dtype", "dtypeParts", "offload", "packages"
+        ):
             if field in loaded:
                 debug_meta[field] = loaded[field]
         if "peakMb" in reply:
@@ -2258,7 +2292,11 @@ def _load_details(loaded: dict[str, Any]) -> str:
         details.append(str(loaded["pipeline"]))
     if loaded.get("device"):
         offload = loaded.get("offload")
-        placed = f"{loaded.get('dtype')} on {loaded['device']}"
+        parts = loaded.get("dtypeParts") or {}
+        dtypes = str(loaded.get("dtype")) + "".join(
+            f", {part} at {dtype}" for part, dtype in sorted(parts.items())
+        )
+        placed = f"{dtypes} on {loaded['device']}"
         details.append(placed + (f", offload {offload}" if offload not in (None, "none") else ""))
     if loaded.get("weightsMb"):
         details.append(f"{int(loaded['weightsMb']):,} MB of weights")
@@ -2361,6 +2399,7 @@ def pull_model(
     progress: Any = None,
     discard: bool = False,
     watch: Any = None,
+    asks: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """``wfpy models pull``: the model an agent's ``model=name`` would load,
     put in its host's cache (or, with ``download`` false, whether it is
@@ -2383,7 +2422,7 @@ def pull_model(
     if table.engine == "fake":
         return {"cached": True, "engine": "fake", "files": 0, "bytes": 0, "downloaded": False}
     model_id = _model_id(table)
-    if Path(model_id).is_absolute():
+    if Path(model_id).is_absolute() and (download or discard or not asks):
         raise ValueError(
             f"model {name!r} is the folder {model_id}, which a run loads where it is: a folder is "
             "not pulled"
@@ -2404,6 +2443,7 @@ def pull_model(
             host,
             {
                 **_pull_request(table, revision, download and not discard),
+                **(asks or {}),
                 # ``--discard``: what an unfinished download kept removed
                 **({"discard": True} if discard else {}),
             },
@@ -2535,6 +2575,7 @@ def model_tables(workspace: str) -> dict[str, Any]:
                 "revision": t.revision,
                 "variant": t.variant,
                 "dtype": t.dtype,
+                "dtypeParts": dict(t.dtype_parts),
                 "offload": t.offload,
                 "host": t.host,
                 "download": t.download,

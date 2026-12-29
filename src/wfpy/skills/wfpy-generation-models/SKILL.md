@@ -102,7 +102,13 @@ What to read:
   which no argument of the call gives (`roles`, `sampler`, `loras`, and for a video
   `vae_tiling`). `options.forms`: for each of `taken` and `own`, its type and bounds,
   and `written`, how its value is written in `options=`, with an example its bounds
-  take.
+  take; `options.forms.frames.rule`, where there is one, the frame counts the model
+  gives back as asked (Wan's `4k + 1`: write one of them). `options.shift`: whether
+  the scheduler reads a flow shift, under which key, and its own value.
+- **A card's flow shift is `options["shift"]`** (Wan's cards: 5.0 at 720p, 3.0 at
+  480p), written only where `options.shift.verdict` is `takes`, and only when the
+  card's value differs from `options.shift.default`. Elsewhere it is refused: leave it
+  out and say the card's setting is not one this model's scheduler reads.
 - `card.text`: the model's card, as its publisher wrote it (see Trust).
 - `table.lines`: the exact table to write. `existing`: tables of this project that
   already name the model.
@@ -158,9 +164,19 @@ folder with `pyproject.toml` or `.git`; make `.wfpy/` if it is not there), as
 - **Never add `download = true`.** In a project's file it is refused: the permission to
   download is the person's own, in their user file, and not the project's to give
   itself.
-- **Nothing else goes in.** `inspect` adds `offload = "model"` where the weights fit
-  only in the machine's memory, and `token_env` for a gated model inspected with a
-  token. The host, its device and its limits belong to the machine, not to the model.
+- **Nothing else goes in**, but a part's dtype (next). `inspect` adds `offload = "model"`
+  where the weights fit only in the machine's memory, and `token_env` for a gated model
+  inspected with a token. The host, its device and its limits belong to the machine, not
+  to the model.
+- **A card that loads a part at another dtype** (Wan's cards: the VAE in float32, and
+  the image-to-video one its image encoder too): write that part, and only a part that
+  `inspect`'s `partsWithDtype` names, as `dtype = { vae = "float32" }`; add `default`
+  only where the card names the whole model's dtype and the person's device runs it. A
+  part not in `partsWithDtype` is refused before the load: leave it out, and say the
+  card's setting is not one wfpy takes for that model. `inspect --dtype float16 --dtype
+  vae=float32` counts the weights at those dtypes and writes the line for you; give it
+  too for a model the person will run on another machine (its `memory` stays this
+  machine's verdict).
 
 ## How wfpy runs the model
 

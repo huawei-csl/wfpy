@@ -13,6 +13,33 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- `options["shift"]` on a `local` agent: the shift of a flow-matching
+  model's noise schedule for its calls (a card's "flow shift", Wan's 5.0 at
+  720p), set under the key its scheduler's class reads (`shift` for
+  `FlowMatchEulerDiscreteScheduler`, `flow_shift` for UniPC and DPM-Solver
+  on flow sigmas) and put back after the call; refused by any other
+  scheduler, under `use_dynamic_shifting`, and under a flag UniPC's or
+  DPM-Solver's `set_timesteps` reads before its flow sigmas (Karras,
+  exponential, beta, LU), and checked before a `sampler`, so that neither
+  is dropped without a word. `wfpy models inspect` says
+  whether a model takes it, under which key and at what value
+  (`options.shift`, from its scheduler's config on the hub), and Wan's
+  frame rule (`4k + 1`) in `options.forms.frames.rule`; a run that asks
+  Wan for another count says the rule beside the count made.
+- A dtype for a part: a `[models.*]` table's `dtype` may be a table by
+  part, `dtype = { default = "bfloat16", vae = "float32" }`, as the Wan
+  cards load their VAE (and the image-to-video one its image encoder).
+  Taken only for a pipeline class and part whose code casts to that part's
+  dtype (`WanPipeline`'s `vae`; `WanImageToVideoPipeline`'s `vae` and
+  `image_encoder`), each held to the library's line by the drift check;
+  every other part, SDXL's VAE among them (its decode does not cast, so a
+  float32 VAE fails on CUDA and is cast back on `mps`), is refused before
+  any weight is read, naming the parts that can. A workspace overrides the
+  user's file part by part. The parts are in the model's key, the weights
+  are counted at each part's dtype, and the load's line says them.
+  `wfpy models inspect --dtype float16 [--dtype vae=float32]` counts the
+  weights at the dtype of another machine and writes it in the table's
+  lines; `partsWithDtype` says which parts take one.
 - Image to video from a text-to-video model whose configs allow it: a video
   agent with a reference on a model whose class takes no image (Wan 2.2 TI2V
   5B's `WanPipeline`) runs its family's image-to-video class
@@ -22,8 +49,13 @@ and Claude Code a turn as well.
   runs the weights (the
   pipeline config's `expand_timesteps`, the transformer's channels and
   `image_dim`); otherwise the reference is refused in words that say why
-  (Wan 2.1 T2V's transformer of 16 channels), at the generation, the model
-  loaded first. One table gives both tasks
+  (Wan 2.1 T2V's transformer of 16 channels), before any weight is read:
+  by a run's check before it starts (the agent named, as for a missing
+  model), by the load and the estimate (from the folder's configs), and
+  said by `wfpy models needed` and `list --check`; a model not in the
+  cache that the run may download is read on the hub first, as `inspect`
+  reads it. A table's dtype for a part its class does not cast to is
+  refused the same way, before a download. One table gives both tasks
   and one load serves both. `wfpy models inspect --task image-to-video`
   says it from the repository's configs, no weight fetched; a search row
   says `unknown`. A text-to-video model of a family with no such class
@@ -193,7 +225,10 @@ and Claude Code a turn as well.
   the agent's first firing and keeps for the run
   (docs/proposals/generation-agents.md). This part has the fake engine
   only, which writes a PNG or an animated GIF from the seed with the
-  standard library, at most 2048 by 2048 pixels a file; the diffusers
+  standard library, at most 2048 by 2048 pixels and 1,024 frames a file
+  (a call past the pixels, a real model's own size and frame count, is
+  written with the frames asked, each smaller, and its reply says what was
+  asked; past the frames it is refused); the diffusers
   engine is the second part (below). A workflow whose output ports ask for another extension
   (`.jpg`, `.webp`, `.mp4`) does not run on the fake engine: its firing
   fails with `bad-options`, naming the port.

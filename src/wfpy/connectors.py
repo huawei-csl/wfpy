@@ -553,6 +553,9 @@ DOWNLOAD_STALL_MIN_S = 2.0
 _FAKE_FAILS_AT = ("load", "generate")
 
 _NUMBER = (int, float)
+#: A table's ``dtype``: one dtype for the whole model, or a table of them by
+#: part, ``default`` for the parts it does not name.
+_DTYPE_VALUE = (str, dict)
 #: ``threads``, ``memory_mb`` and ``headroom_mb`` are the diffusers engine's:
 #: PyTorch's CPU threads, and the memory budget of a load on CUDA.
 _HOST_KEYS: dict[str, Any] = {
@@ -576,7 +579,7 @@ _MODEL_KEYS: dict[str, Any] = {
     "model": str,
     "revision": str,
     "variant": str,
-    "dtype": str,
+    "dtype": _DTYPE_VALUE,
     "offload": str,
     "vae_tiling": bool,
     "host": str,
@@ -679,6 +682,9 @@ class ModelTable:
     revision: str | None = None
     variant: str | None = None
     dtype: str = "auto"
+    #: The parts loaded at a dtype of their own (a table's ``dtype`` by
+    #: part), sorted, so the table hashes; ``dtype`` is the default part's.
+    dtype_parts: tuple[tuple[str, str], ...] = ()
     offload: str = "none"
     vae_tiling: bool = False
     host: str = "default"
@@ -738,8 +744,50 @@ def _merged_tables(
             combined = {**base, **table}
             if isinstance(base.get("env"), dict) and isinstance(table.get("env"), dict):
                 combined["env"] = {**base["env"], **table["env"]}
+            if (
+                kind == "models"
+                and "dtype" in base
+                and "dtype" in table
+                and (isinstance(base["dtype"], dict) or isinstance(table["dtype"], dict))
+            ):
+                # Part by part: a string is the default part, and the
+                # workspace's part replaces the user's.
+                combined["dtype"] = {
+                    **_dtype_parts_of(base["dtype"]),
+                    **_dtype_parts_of(table["dtype"]),
+                }
             merged[name] = (combined, source, {**files, **dict.fromkeys(table, path)})
     return merged
+
+
+def _dtype_parts_of(value: Any) -> dict[str, Any]:
+    """A table's ``dtype`` as a table by part: a string is its default."""
+    return dict(value) if isinstance(value, dict) else {"default": value}
+
+
+def _read_dtype(read: _Table) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """A model table's ``dtype``: its default and its parts, each one of
+    ``_DTYPES``; a part's name is a component's (a folder of the model), so
+    one that names no such folder is refused by the load, which knows
+    them."""
+    value = read.table.get("dtype", "auto")
+    if not isinstance(value, dict):
+        return read.one_of("dtype", "auto", _DTYPES), ()
+    parts: list[tuple[str, str]] = []
+    for part, given in value.items():
+        if not isinstance(given, str) or given not in _DTYPES:
+            raise SettingRefused(
+                f"{read.where('dtype')}: dtype.{part} must be one of {', '.join(_DTYPES)}, "
+                f"not {given!r}"
+            )
+        if part != "default" and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(part)):
+            raise SettingRefused(
+                f"{read.where('dtype')}: dtype names the part {part!r}, which is no part's "
+                "name (a folder of the model: vae, text_encoder, transformer)"
+            )
+        if part != "default":
+            parts.append((str(part), given))
+    return str(value.get("default", "auto")), tuple(sorted(parts))
 
 
 class _Table:
@@ -810,6 +858,9 @@ class _Table:
 def _type_name(expected: Any) -> str:
     if expected is _NUMBER:
         return "a number"
+    if expected is _DTYPE_VALUE:
+        return 'a string or a table of strings by part ({ default = "float16", vae = "float32" })'
+
     return {str: "a string", int: "an integer", bool: "true or false", dict: "a table"}[expected]
 
 
@@ -969,12 +1020,13 @@ def _models(
             # is refused wherever it is, never left to the model it joins.
             read.check({**_MODEL_KEYS, **_HTTP_MODEL_KEYS})
             for key, allowed in (
-                ("dtype", _DTYPES),
                 ("offload", _OFFLOADS),
                 ("residency", RESIDENCIES),
             ):
                 if key in table:
                     read.one_of(key, allowed[0], allowed)
+            if "dtype" in table:
+                _read_dtype(read)
             grants.append(
                 _grant(
                     read,
@@ -1000,6 +1052,7 @@ def _models(
         if "fail_at" in table:
             read.one_of("fail_at", "generate", _FAKE_FAILS_AT)
         token_env = _token_env(read)
+        dtype, dtype_parts = _read_dtype(read)
         found[name] = ModelTable(
             name=name,
             source=source,
@@ -1007,7 +1060,8 @@ def _models(
             model=table.get("model", ""),
             revision=table.get("revision"),
             variant=table.get("variant"),
-            dtype=read.one_of("dtype", "auto", _DTYPES),
+            dtype=dtype,
+            dtype_parts=dtype_parts,
             offload=read.one_of("offload", "none", _OFFLOADS),
             vae_tiling=bool(table.get("vae_tiling", False)),
             host=table.get("host", "default"),

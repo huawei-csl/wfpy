@@ -951,6 +951,9 @@ def cmd_models(args: argparse.Namespace) -> None:
         if "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        for what, why in (row.get("refusedAtLoad") or {}).items():
+            whom = "an agent that gives it a reference image" if what != "dtype" else "its dtype"
+            print(f"{'':<47} {whom} is refused at its load: {why}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<47} {_unfinished_said(row['name'], row['unfinished'])}")
         print(f"{'':<47} {row['file']}")
@@ -1071,6 +1074,9 @@ def _needed_said(needed: Any) -> None:
             f"{row['kind']} {row['name']} ({row['model']}{revision}), host {row['host']}, "
             f"for {agents}: {said}" + (f": {row['reason']}" if row.get("reason") else "")
         )
+        for what, why in (row.get("refusedAtLoad") or {}).items():
+            whom = row.get("referenceFrom") if what != "dtype" else row["agents"]
+            print(f"    refused at its load for {', '.join(whom or [])}: {why}")
         if isinstance(row.get("unfinished"), dict):
             print(f"    {_unfinished_said(row['name'], row['unfinished'])}")
         if row.get("filesTotal") is not None:
@@ -1201,6 +1207,7 @@ def _models_hub(args: argparse.Namespace) -> None:
                 workspace=args.workspace,
                 host=args.host,
                 token_env=args.token_env,
+                dtype=args.dtype,
             )
             said = _hub_models.inspect_said
     except KeyboardInterrupt:
@@ -1449,14 +1456,26 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
 
         state, ready, reason = check_served(row["name"], workspace)
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
+    from wfpy._model_host import folder_refusals
+
+    # The states of a host's answer (`_models_needed.asked`), as `wfpy
+    # models needed` says them too; and what the load would refuse before
+    # any weight is read, said, a table being no agent: its dtype by part,
+    # and a reference, asked only of a class whose image-to-video form is
+    # made of it (`formsWhereNamed`), so that every other model is answered
+    # from its note, with no process of its own.
+    asks = {"forms": ["image-to-video"], "formsWhereNamed": True, "name": row["name"],
+            **({"dtypeParts": row["dtypeParts"]} if row.get("dtypeParts") else {})}  # fmt: skip
     folder = Path(str(row["model"]))
     if folder.is_absolute():
-        if folder.is_dir():
-            return said("ready", "a folder, loaded where it is", True)
-        return said("not-cached", "a folder that does not exist", False)
-    # The states of a host's answer (`_models_needed.asked`), as `wfpy
-    # models needed` says them too.
-    return asked(lambda: pull_model(row["name"], workspace=workspace, download=False))
+        if not folder.is_dir():
+            return said("not-cached", "a folder that does not exist", False)
+        found = said("ready", "a folder, loaded where it is", True)
+        refused = folder_refusals(str(folder), asks, str(row["name"]))
+        if refused:
+            found["refusedAtLoad"] = refused
+        return found
+    return asked(lambda: pull_model(row["name"], workspace=workspace, download=False, asks=asks))
 
 
 def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
@@ -2204,6 +2223,14 @@ def main() -> None:
         default=None,
         help="A variable of the host's environment that holds a hub token, for a gated "
         "model, as a table's token_env (default: no token)",
+    )
+    models_inspect.add_argument(
+        "--dtype",
+        action="append",
+        default=None,
+        help="The dtype the weights are counted at and the table says (float16, bfloat16, "
+        "float32), or a part's (vae=float32), as on another machine; may be given for each "
+        "part (default: the dtype a load takes here)",
     )
     models_inspect.add_argument(
         "--workspace", default=".", help="A path inside the workspace (default: .)"

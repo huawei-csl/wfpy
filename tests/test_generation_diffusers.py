@@ -1106,6 +1106,106 @@ def test_a_flow_matching_model_takes_no_sampler_and_is_kept(
     assert (tmp_path / "a.png").is_file()
 
 
+@pytest.mark.parametrize(
+    ("scheduler", "config", "key"),
+    [
+        ("FlowMatchEulerDiscreteScheduler", {"shift": 3.0}, "shift"),
+        ("DPMSolverMultistepScheduler", _SANA_SCHEDULER, "flow_shift"),
+    ],
+)
+def test_a_shift_is_this_calls_under_the_key_its_scheduler_reads(
+    tmp_path: Path, stub_python: str, scheduler: str, config: dict[str, Any], key: str
+) -> None:
+    """``shift``: the model's own scheduler made again with the shift under
+    the key its class reads, for that call only; the next call has the
+    config's own."""
+    folder = _pipeline(tmp_path / "models" / "m", extra={"scheduler": ["diffusers", scheduler]})
+    (folder / "scheduler" / "scheduler_config.json").write_text(json.dumps(config))
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        shifted = _generate(tmp_path, folder, 2)
+        shifted["options"]["shift"] = 6
+        host.request(shifted, timeout=60)
+        host.request(_generate(tmp_path, folder, 2), timeout=60)
+    first, second = (c["scheduler"] for c in _events(tmp_path, "pipe.call"))
+    assert (first["_class_name"], first[key], second[key]) == (scheduler, 6.0, config[key])
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "config", "shift", "says"),
+    [
+        (
+            "EulerDiscreteScheduler",
+            {},
+            2.0,
+            "StableDiffusionXLPipeline takes no shift: it runs EulerDiscreteScheduler, which "
+            "reads no flow shift; a shift is read by FlowMatchEulerDiscreteScheduler, and by "
+            "UniPCMultistepScheduler and DPMSolverMultistepScheduler with use_flow_sigmas; "
+            "remove options['shift']",
+        ),
+        (
+            "UniPCMultistepScheduler",
+            {},
+            2.0,
+            "it runs UniPCMultistepScheduler without use_flow_sigmas, which then reads no "
+            "flow_shift",
+        ),
+        (
+            "FlowMatchEulerDiscreteScheduler",
+            {"use_dynamic_shifting": True},
+            2.0,
+            "its FlowMatchEulerDiscreteScheduler sets use_dynamic_shifting: it shifts by the "
+            "picture's size (mu), which the pipeline computes, and reads no shift",
+        ),
+        ("FlowMatchEulerDiscreteScheduler", {}, 0, "shift must be a number more than 0, not 0"),
+        # Beside a sampler the shift is read first, never dropped.
+        (
+            "EulerDiscreteScheduler",
+            {},
+            {"shift": 2.0, "sampler": "euler"},
+            "StableDiffusionXLPipeline takes no shift: it runs EulerDiscreteScheduler, which "
+            "reads no flow shift",
+        ),
+        # Branches its set_timesteps reads before use_flow_sigmas.
+        (
+            "UniPCMultistepScheduler",
+            {"use_flow_sigmas": True, "use_karras_sigmas": True},
+            2.0,
+            "its UniPCMultistepScheduler sets use_karras_sigmas, which its set_timesteps reads "
+            "before use_flow_sigmas, and then reads no flow_shift",
+        ),
+        (
+            "DPMSolverMultistepScheduler",
+            {"use_flow_sigmas": True, "use_lu_lambdas": True},
+            2.0,
+            "its DPMSolverMultistepScheduler sets use_lu_lambdas, which its set_timesteps reads "
+            "before use_flow_sigmas, and then reads no flow_shift",
+        ),
+    ],
+    ids=["discrete", "no-flow-sigmas", "dynamic", "zero", "beside-a-sampler", "karras", "lu"],
+)
+def test_a_shift_its_scheduler_does_not_read_is_refused_and_the_model_kept(
+    tmp_path: Path,
+    stub_python: str,
+    scheduler: str,
+    config: dict[str, Any],
+    shift: Any,
+    says: str,
+) -> None:
+    folder = _pipeline(tmp_path / "models" / "m", extra={"scheduler": ["diffusers", scheduler]})
+    (folder / "scheduler" / "scheduler_config.json").write_text(json.dumps(config))
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        refused = _generate(tmp_path, folder, 2)
+        refused["options"].update(shift if isinstance(shift, dict) else {"shift": shift})
+        with pytest.raises(ModelHostError) as error:
+            host.request(refused, timeout=60)
+        assert host.request(_load(folder), timeout=60)["loadMs"] == 0
+    assert error.value.code == "bad-options"
+    assert says in str(error.value)
+    assert not _events(tmp_path, "pipe.call")
+
+
 def test_an_image_of_one_colour_is_not_delivered_and_the_model_is_kept(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -6486,6 +6586,7 @@ def _video_pipeline(
     vae: dict[str, Any] | None = None,
     pipeline: dict[str, Any] | None = None,
     transformer_2: dict[str, Any] | None = None,
+    scheduler: tuple[str, dict[str, Any]] | None = None,
 ) -> Path:
     """A video pipeline's folder as diffusers saves CogVideoX-2b's: a T5
     tokenizer of one SentencePiece file (``spiece``) and no tokenizer.json,
@@ -6513,7 +6614,7 @@ def _video_pipeline(
         "vae": ["diffusers", vae_class],
         "text_encoder": ["transformers", "T5EncoderModel"],
         "tokenizer": ["transformers", "T5Tokenizer"],
-        "scheduler": ["diffusers", "CogVideoXDDIMScheduler"],
+        "scheduler": ["diffusers", (scheduler or ("CogVideoXDDIMScheduler", {}))[0]],
         **(pipeline or {}),
     }
     root.mkdir(parents=True, exist_ok=True)
@@ -6538,7 +6639,9 @@ def _video_pipeline(
     if tokenizer == "json":
         (root / "tokenizer" / "tokenizer.json").write_text("{}")
     (root / "scheduler").mkdir(exist_ok=True)
-    (root / "scheduler" / "scheduler_config.json").write_text("{}")
+    (root / "scheduler" / "scheduler_config.json").write_text(
+        json.dumps((scheduler or ("", {}))[1])
+    )
     return root
 
 
@@ -6647,15 +6750,23 @@ def test_a_frame_count_the_model_does_not_make_is_said(
 
 
 def test_a_frame_count_rule_is_said_only_where_it_holds(tmp_path: Path, stub_python: str) -> None:
-    """Wan rounds a count with a warning of its own, and wfpy holds no rule
-    of its VAE: the count asked and the count written, and no rule."""
+    """Wan rounds a count with a warning of its own, by its VAE's temporal
+    factor (`ROUNDS_FRAMES`): the count asked, the count written and the
+    rule. LTX's count is made as asked here, and no rule is said."""
     folder = _video_pipeline(tmp_path / "models" / "w", cls="WanPipeline")
+    ltx = _video_pipeline(tmp_path / "models" / "l", cls="LTXPipeline")
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_video_load(folder), timeout=60)
         options = {"steps": 1, "frames": 10, "size": "64x64"}
         reply = host.request(_video_generate(tmp_path, folder, options), timeout=60)
+        host.request(_video_load(ltx), timeout=60)
+        plain = host.request(
+            _video_generate(tmp_path, ltx, {"steps": 1, "frames": 9, "size": "64x64"}),
+            timeout=60,
+        )
     assert reply["framesAsked"] == 10 and reply["outputs"][0]["frames"] == 9
-    assert "framesRule" not in reply
+    assert reply["framesRule"].startswith("WanPipeline gives back as asked a count that is 4")
+    assert "framesRule" not in plain and "framesAsked" not in plain
 
 
 @pytest.mark.parametrize(
@@ -6847,15 +6958,20 @@ def test_image_to_video_takes_the_reference_as_its_first_frame(
     assert mask.value.code == "bad-options" and "not mask, reference" in str(mask.value)
 
 
+#: Wan's scheduler, as its repositories configure it: UniPC on flow sigmas,
+#: its shift read as flow_shift (5.0 for the 5B, 3.0 for the 1.3B).
+WAN_SCHEDULER = {"prediction_type": "flow_prediction", "use_flow_sigmas": True}
 #: Wan 2.2 TI2V 5B's configs, as its repository writes them: the pipeline's
 #: expand_timesteps, a transformer of 48 channels, a VAE of z_dim 48.
 WAN_TI2V = {
+    "scheduler": ("UniPCMultistepScheduler", {**WAN_SCHEDULER, "flow_shift": 5.0}),
     "pipeline": {"expand_timesteps": True, "boundary_ratio": None},
     "transformer": {"in_channels": 48, "out_channels": 48, "image_dim": None},
     "vae": {"z_dim": 48, "scale_factor_temporal": 4, "scale_factor_spatial": 16},
 }
 #: Wan 2.1 T2V 1.3B's: no expand_timesteps, 16 channels, z_dim 16.
 WAN_T2V = {
+    "scheduler": ("UniPCMultistepScheduler", {**WAN_SCHEDULER, "flow_shift": 3.0}),
     "pipeline": {"boundary_ratio": None, "expand_timesteps": False},
     "transformer": {"in_channels": 16, "out_channels": 16, "image_dim": None},
     "vae": {"z_dim": 16},
@@ -6925,6 +7041,269 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
     assert not _events(tmp_path, "pipe.failed")
 
 
+#: What a load, an estimate and a check are told of an agent that gives
+#: its video model a reference (`_generation_runtime.load_forms`).
+REFERENCE = {"forms": ["image-to-video"]}
+#: The end of each refusal of a reference, the generation's words.
+CANNOT_TAKE = {
+    "t2v": "WanPipeline takes no image, which a reference image gives, and its transformer "
+    "takes 16 channels, and WanImageToVideoPipeline gives it 36: the latents, the first "
+    "frame's mask and the reference's latents (its model_index.json sets no expand_timesteps)",
+    "cog": "CogVideoXPipeline takes no image, which a reference image gives, and the engine "
+    "makes no image-to-video form of CogVideoXPipeline",
+}
+
+
+def test_a_reference_its_model_cannot_take_is_refused_before_any_weight_is_read(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A load and an estimate told that an agent gives the model a reference
+    ask the generation's rule of the folder's configs: Wan 2.1 T2V (16
+    channels) and CogVideoX-2b (no image-to-video form) are refused with no
+    weight read; Wan 2.2 TI2V loads, and so does the 1.3B for an agent of
+    text alone."""
+    folders = {
+        "t2v": _video_pipeline(tmp_path / "models" / "t2v", cls="WanPipeline", **WAN_T2V),
+        "cog": _video_pipeline(tmp_path / "models" / "cog"),
+        "ti2v": _video_pipeline(tmp_path / "models" / "ti2v", cls="WanPipeline", **WAN_TI2V),
+    }
+    refused: dict[str, ModelHostError] = {}
+    with _stub_host(tmp_path, stub_python) as host:
+        estimate = host.request(
+            {
+                "op": "estimate",
+                "models": [
+                    _video_load(f, key=name, name=name, **REFERENCE) for name, f in folders.items()
+                ],
+            },
+            timeout=60,
+        )
+        for name in ("t2v", "cog"):
+            with pytest.raises(ModelHostError) as error:
+                host.request(_video_load(folders[name], **REFERENCE), timeout=60)
+            refused[name] = error.value
+        host.request(_video_load(folders["ti2v"], **REFERENCE), timeout=60)
+        host.request(_video_load(folders["t2v"]), timeout=60)
+    assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [
+        str(folders["ti2v"]), str(folders["t2v"])
+    ]  # fmt: skip
+    for name, said in CANNOT_TAKE.items():
+        assert refused[name].code == "unsupported-pipeline"
+        assert str(refused[name]).endswith(said), refused[name]
+    t2v, cog, ti2v = estimate["models"]
+    assert t2v["weightsMb"] is None and t2v["why"].endswith(CANNOT_TAKE["t2v"])
+    assert cog["weightsMb"] is None and cog["why"].endswith(CANNOT_TAKE["cog"])
+    assert ti2v["weightsMb"] is not None
+
+
+def test_a_run_that_gives_a_model_a_reference_it_cannot_take_is_refused_before_it_starts(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """The check before a run knows each agent's roles: an agent that gives
+    Wan 2.1 T2V (in the cache) or CogVideoX-2b (a folder) a reference is
+    refused as a missing model is, before the run's folder is made and with
+    no weight read, whatever the run may download; ``models needed`` says
+    the same and exits 1, and ``list --check`` says it of each table."""
+    from wfpy._models_needed import ModelsMissing
+
+    t2v = tmp_path / "hub" / "org--wan-t2v"
+    _video_pipeline(t2v / "files", cls="WanPipeline", **WAN_T2V)
+    (t2v / "commit").write_text(COMMIT)
+    tables = '[models.wan]\nmodel = "org/wan-t2v"\n' + _video_model(tmp_path, "cog")
+    source = _project(tmp_path, stub_python, tables)
+    assert _cli(monkeypatch, "models", "pull", "wan", "--workspace", source) == 0
+    capsys.readouterr()
+    options = {"steps": 1, "frames": 9, "size": "64x48"}
+    picture = _picture(tmp_path, "cabin", 64, 48)
+    for model in ("wan", "cog"):
+
+        @agent(prompt="the cabin", transport="local", model=model, options=options)
+        class Animate:
+            class Ports:
+                Reference = Port[File](direction="in", ext=".png")
+                Video = Port[File](direction="out", ext=".gif")
+
+        @workflow(inputs={"Reference": File}, outputs={"Video": File})
+        def moved() -> None:
+            a = Animate()
+            connect("Reference", a.Reference)
+            connect(a.Video, "Video")
+
+        for leave in (False, True):
+            with pytest.raises(ModelsMissing) as error:
+                _run(moved, tmp_path, source, {"Reference": picture},
+                     allow_model_download=leave)  # fmt: skip
+            said = str(error.value)
+            assert said.startswith(
+                "this run asks of a model what its load refuses before reading any weight:\n"
+                f"  agent a gives model '{model}' a reference: "
+            ), said
+            assert said.splitlines()[1].endswith(CANNOT_TAKE["t2v" if model == "wan" else "cog"])
+        assert not (tmp_path / "out").exists()
+    # A text-to-video agent of the same model is no refusal.
+    assert _run(_video_flow(_director("wan", options=options)), tmp_path, source)["Video"]
+    assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [
+        str(_snapshot(tmp_path, "org/wan-t2v"))
+    ]
+    capsys.readouterr()
+    # `models needed` reads the same agents.
+    Path(source).write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        '@agent(prompt="the cabin", transport="local", model="wan")\n'
+        "class Animate:\n    class Ports:\n"
+        '        Reference = Port[File](direction="in", ext=".png")\n'
+        '        Video = Port[File](direction="out", ext=".gif")\n\n\n'
+        '@workflow(inputs={"Reference": File}, outputs={"Video": File})\n'
+        "def moved():\n    a = Animate()\n"
+        '    connect("Reference", a.Reference)\n    connect(a.Video, "Video")\n'
+    )
+    assert _cli(monkeypatch, "models", "needed", source, "--json") == 1
+    needed = json.loads(capsys.readouterr().out)
+    assert needed["refused"] == ["wan"] and needed["startsRun"] is False
+    (row,) = needed["needed"]
+    assert row["referenceFrom"] == ["a"] and row["state"] == "ready"
+    assert row["refusedAtLoad"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
+    assert len(_events(tmp_path, "from_pretrained")) == 1
+
+
+def _published_video(tmp_path: Path, model: str, **layout: Any) -> None:
+    repo = tmp_path / "hub" / model.replace("/", "--")
+    _video_pipeline(repo / "files", **layout)
+    (repo / "commit").write_text(COMMIT)
+
+
+def test_list_check_reads_what_a_load_refuses_with_no_process_of_a_model(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """``list --check`` over models whose notes hold, an image model, a video
+    model with no image-to-video form (CogVideoX-2b) and one with it (Wan
+    2.1 T2V), and a folder: each answered from its note or its folder with
+    the standard library, no model's process started (no library
+    imported); the Wan table says that a reference is refused at its load,
+    a table being no agent, and the status is kept."""
+    _publish(tmp_path, "org/vega")
+    _published_video(tmp_path, "org/cog")
+    _published_video(tmp_path, "org/wan-t2v", cls="WanPipeline", **WAN_T2V)
+    tables = (
+        '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+        '[models.cog]\nmodel = "org/cog"\n[models.wan]\nmodel = "org/wan-t2v"\n'
+        + _video_model(tmp_path, "folder", cls="WanPipeline", **WAN_T2V)
+    )
+    source = _project(tmp_path, stub_python, tables)
+    for name in ("vega", "cog", "wan"):
+        assert _cli(monkeypatch, "models", "pull", name, "--workspace", source) == 0
+    capsys.readouterr()
+    imported = len(_events(tmp_path, "diffusers.imported"))
+    monkeypatch.chdir(Path(source).parent)
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
+    rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
+    assert len(_events(tmp_path, "diffusers.imported")) == imported
+    assert all(rows[n]["ready"] for n in rows), rows
+    assert "refusedAtLoad" not in rows["vega"] and "refusedAtLoad" not in rows["cog"]
+    for name in ("wan", "folder"):
+        assert rows[name]["refusedAtLoad"]["image-to-video"].endswith(CANNOT_TAKE["t2v"])
+    assert rows["folder"]["reason"] == "a folder, loaded where it is"
+    assert _cli(monkeypatch, "models", "list", "--check") == 0
+    out = capsys.readouterr().out
+    said = "an agent that gives it a reference image is refused at its load: "
+    assert out.count(said) == 2, out
+
+
+def _moved_by(model: str) -> Any:
+    @agent(prompt="the cabin", transport="local", model=model,
+           options={"steps": 1, "frames": 9, "size": "64x48"})  # fmt: skip
+    class Animate:
+        class Ports:
+            Reference = Port[File](direction="in", ext=".png")
+            Video = Port[File](direction="out", ext=".gif")
+
+    @workflow(inputs={"Reference": File}, outputs={"Video": File})
+    def moved() -> None:
+        a = Animate()
+        connect("Reference", a.Reference)
+        connect(a.Video, "Video")
+
+    return moved
+
+
+def test_a_reference_to_a_model_not_in_the_cache_is_refused_before_the_download(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A run that may download a model its agent gives a reference it
+    cannot take reads the hub's configs (as inspect does, no weight) and is
+    refused before the download; a run that may not download it is told
+    first that the model is missing, as before, and the hub is not asked."""
+    from wfpy._models_needed import ModelsMissing
+
+    _published_video(tmp_path, "org/wan-t2v", cls="WanPipeline", **WAN_T2V)
+    source = _project(tmp_path, stub_python, '[models.wan]\nmodel = "org/wan-t2v"\n')
+    picture = _picture(tmp_path, "cabin", 64, 48)
+    with pytest.raises(ModelsMissing) as error:
+        _run(_moved_by("wan"), tmp_path, source, {"Reference": picture},
+             allow_model_download=True)  # fmt: skip
+    said = str(error.value).splitlines()
+    assert said[0] == "this run asks of a model what its load refuses before reading any weight:"
+    assert said[1].startswith("  agent a gives model 'wan' a reference: ")
+    assert said[1].endswith(CANNOT_TAKE["t2v"])
+    assert not _snapshot(tmp_path, "org/wan-t2v").exists()
+    assert not _events(tmp_path, "from_pretrained")
+    with pytest.raises(ModelsMissing) as missing:
+        _run(_moved_by("wan"), tmp_path, source, {"Reference": picture})
+    said = str(missing.value)
+    assert said.startswith("this run needs models that are not on this machine"), said
+    assert "a reference" not in said
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_part_at_a_dtype_its_class_does_not_take_refuses_the_run_before_any_weight(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """A table whose dtype names a part its class does not cast to (an SDXL
+    VAE) is refused by the check before a run, in a folder and before a
+    download alike, by the load's words; `models needed` and `list --check`
+    say it."""
+    from wfpy._models_needed import ModelsMissing
+
+    _publish(tmp_path, "org/vega")
+    parts = 'dtype = { vae = "float32" }\n'
+    hub = f'[models.hub]\nmodel = "org/vega"\nvariant = "fp16"\n{parts}'
+    tables = hub + _folder_model(tmp_path, "here", parts)
+    source = _project(tmp_path, stub_python, tables)
+    for model in ("here", "hub"):
+        with pytest.raises(ModelsMissing) as error:
+            _run(_flow(_illustrator(model)), tmp_path, source, allow_model_download=True)
+        said = str(error.value).splitlines()
+        assert said[1].startswith(f"  model '{model}', for i: "), said
+        assert "takes no dtype of its own for its vae" in said[1]
+    assert not _snapshot(tmp_path, "org/vega").exists()
+    assert not _events(tmp_path, "from_pretrained")
+    monkeypatch.chdir(Path(source).parent)
+    # 1: the hub's table is not in the cache; the folder's is, and its
+    # dtype is said, a table being no agent.
+    assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
+    rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
+    assert rows["here"]["ready"] and not rows["hub"]["ready"]
+    assert "takes no dtype of its own for its vae" in rows["here"]["refusedAtLoad"]["dtype"]
+
+
+def test_two_orders_of_the_same_dtype_parts_are_one_key(tmp_path: Path) -> None:
+    """A table's parts written in two orders are one load: one key."""
+    from wfpy import _generation_runtime as gen
+    from wfpy import connectors
+
+    keys = set()
+    for order in ('vae = "float32", image_encoder = "float32"',
+                  'image_encoder = "float32", vae = "float32"'):  # fmt: skip
+        root = tmp_path / str(len(keys)) / "project"
+        (root / ".wfpy").mkdir(parents=True)
+        (root / ".wfpy" / "connectors.toml").write_text(
+            f'[models.w]\nmodel = "org/w"\ndtype = {{ default = "float16", {order} }}\n'
+        )
+        table = connectors.load_models(str(root))["w"]
+        keys.add(gen._model_key(table, "video", None, None))
+    assert len(keys) == 1, keys
+
+
 def _animate(options: dict[str, Any]) -> Any:
     @agent(prompt="the cabin, snow falling", transport="local", model="v", options=options)
     class Animate:
@@ -6966,6 +7345,119 @@ def test_a_text_to_video_and_an_image_to_video_agent_of_one_table_share_one_load
     # each call's steps and decode end before the other call begins.
     said = [e["event"] for e in _log(tmp_path) if e["event"] in ("pipe.call", "pipe.decoded")]
     assert said == ["pipe.call", "pipe.decoded"] * 2
+
+
+def test_a_part_at_a_dtype_of_its_own_is_loaded_where_the_pipeline_casts_to_it(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Wan's VAE in float32, the rest in float16: the load gives diffusers a
+    dtype by part with its default, the weights are counted at each part's
+    dtype, the reply says the parts, and the call decodes in float32. A part
+    the pipeline has not, a part its class does not cast to, and a part of
+    a class that casts to none (SDXL's VAE) are refused before any weight is
+    read, in words naming the parts that can."""
+    wan = _video_pipeline(tmp_path / "models" / "wan", cls="WanPipeline", **WAN_T2V)
+    xl = _pipeline(tmp_path / "models" / "xl")
+    refused: dict[str, ModelHostError] = {}
+    with _stub_host(tmp_path, stub_python) as host:
+        whole = host.request(_video_load(wan, dtype="float16"), timeout=60)
+        parted = host.request(
+            _video_load(wan, key="parted", dtype="float16", dtypeParts={"vae": "float32"}),
+            timeout=60,
+        )
+        request = _video_generate(tmp_path, wan, {"steps": 1, "size": "64x48", "frames": 5})
+        host.request({**request, "key": "parted"}, timeout=60)
+        for name, folder, load in (
+            ("absent", wan, _video_load(wan, key="a", dtypeParts={"image_encoder": "float32"})),
+            ("uncast", wan, _video_load(wan, key="b", dtypeParts={"text_encoder": "float32"})),
+            ("xl", xl, _load(xl, key="c", dtype="float16", dtypeParts={"vae": "float32"})),
+        ):
+            with pytest.raises(ModelHostError) as error:
+                host.request(load, timeout=60)
+            refused[name] = error.value
+    # Stored in float16: the VAE's 1 MiB is 2 at float32.
+    assert (whole["weightsMb"], parted["weightsMb"]) == (6, 7)
+    assert parted["dtype"] == "float16" and parted["dtypeParts"] == {"vae": "float32"}
+    loads = _events(tmp_path, "from_pretrained")
+    assert len(loads) == 2  # the refused ones read no weight
+    assert loads[1]["torch_dtype"] == {"default": "torch.float16", "vae": "torch.float32"}
+    (call,) = _events(tmp_path, "pipe.call")
+    assert (call["dtype"], call["vae_dtype"]) == ("torch.float16", "torch.float32")
+    assert {e.code for e in refused.values()} == {"bad-options"}
+    assert str(refused["absent"]).endswith(
+        "dtype names the part 'image_encoder', which its pipeline has not: its parts are "
+        "scheduler, text_encoder, tokenizer, transformer, vae"
+    )
+    assert (
+        "WanPipeline takes no dtype of its own for its text_encoder: its code does not cast "
+        "between that part and the next, so a part at another dtype fails at the first call or "
+        "is cast back, and of its parts only vae can have a dtype of its own. Give the model one "
+        'dtype instead (dtype = "float32", "bfloat16" or "float16" in [models.m])'
+    ) in str(refused["uncast"])
+    assert (
+        "StableDiffusionXLPipeline takes no dtype of its own for its vae: its code does not "
+        "cast between that part and the next, so a part at another dtype fails at the first call "
+        "or is cast back, and none of its parts can have a dtype of its own"
+    ) in str(refused["xl"])
+
+
+def test_a_tables_dtype_by_part_reaches_the_load_and_its_line(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table = 'dtype = { default = "float16", vae = "float32" }'
+    source = _project(
+        tmp_path, stub_python, _video_model(tmp_path, cls="WanPipeline", table=table, **WAN_T2V)
+    )
+    options = {"steps": 1, "frames": 5, "size": "64x48"}
+    _run(_video_flow(_director(exts=(".gif",), options=options), (".gif",)), tmp_path, source)
+    (load,) = _events(tmp_path, "from_pretrained")
+    assert load["torch_dtype"] == {"default": "torch.float16", "vae": "torch.float32"}
+    (call,) = _events(tmp_path, "pipe.call")
+    assert call["vae_dtype"] == "torch.float32"
+    assert "float16, vae at float32 on " in capsys.readouterr().out
+
+
+def test_a_blank_video_names_the_dtypes_in_force_and_the_parts_that_can_differ(
+    tmp_path: Path, stub_python: str
+) -> None:
+    wan = _video_pipeline(tmp_path / "models" / "wan", cls="WanPipeline", **WAN_T2V)
+    with _stub_host(tmp_path, stub_python, WFPY_STUB_NONFINITE="overflow") as host:
+        host.request(_video_load(wan, dtype="float16", dtypeParts={"vae": "bfloat16"}), timeout=60)
+        request = _video_generate(tmp_path, wan, {"steps": 1, "size": "64x48", "frames": 5})
+        with pytest.raises(ModelHostError) as blank:
+            host.request({**request, "prompt": "overflow"}, timeout=60)
+    assert blank.value.code == "blank-output"
+    assert (
+        "the model's numbers were not finite at float16, vae at bfloat16; set dtype = "
+        '"float32" (or "bfloat16", where the device runs it) in [models.m], or only a part of '
+        'it (vae), as in dtype = { default = "float16", vae = "float32" }. The model stays loaded'
+    ) in str(blank.value)
+
+
+def test_a_video_shift_is_its_calls_and_wans_frames_rule_is_said(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """Wan's UniPC on flow sigmas reads the shift as flow_shift: the calls of
+    one generation have it, the next generation the config's own (3.0).
+    A frame count Wan rounds is said with its rule."""
+    wan = _video_pipeline(tmp_path / "models" / "wan", cls="WanPipeline", **WAN_T2V)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(wan), timeout=60)
+        options = {"steps": 1, "size": "64x48", "frames": 8, "shift": 8.0}
+        shifted = host.request(
+            _video_generate(tmp_path, wan, options, exts=(".gif", ".gif")), timeout=60
+        )
+        host.request(_video_generate(tmp_path, wan, {"steps": 1, "size": "64x48"}), timeout=60)
+    calls = [c["scheduler"] for c in _events(tmp_path, "pipe.call")]
+    assert [(c["_class_name"], c["flow_shift"]) for c in calls] == [
+        ("UniPCMultistepScheduler", 8.0), ("UniPCMultistepScheduler", 8.0),
+        ("UniPCMultistepScheduler", 3.0),
+    ]  # fmt: skip
+    assert shifted["framesAsked"] == 8 and shifted["outputs"][0]["framesMade"] == 9
+    assert shifted["framesRule"] == (
+        "WanPipeline gives back as asked a count that is 4 times a whole number plus one "
+        "(1, 5, 9, 13, ..., 81), and makes n // 4 * 4 + 1 of any other"
+    )
 
 
 def test_the_image_form_rule_is_the_librarys(tmp_path: Path, stub_python: str) -> None:

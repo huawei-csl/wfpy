@@ -64,6 +64,8 @@ from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
 __version__ = "0.43.0+stub"
 
 stub.noise("import")
+# Each process that imports the library: a worker (the host imports none).
+stub.record("diffusers.imported")
 
 _WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".msgpack")
 
@@ -363,8 +365,12 @@ class DPMSolverMultistepScheduler(SchedulerMixin, ConfigMixin):
         "solver_order": 2,
         "algorithm_type": "dpmsolver++",
         "use_karras_sigmas": False,
+        "use_lu_lambdas": False,
+        "use_exponential_sigmas": False,
+        "use_beta_sigmas": False,
         "use_flow_sigmas": False,
         "flow_shift": 1.0,
+        "use_dynamic_shifting": False,
     }
 
 
@@ -374,8 +380,11 @@ class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
         **_COMMON,
         "solver_order": 2,
         "use_karras_sigmas": False,
+        "use_exponential_sigmas": False,
+        "use_beta_sigmas": False,
         "use_flow_sigmas": False,
         "flow_shift": 1.0,
+        "use_dynamic_shifting": False,
     }
 
 
@@ -388,7 +397,7 @@ class FlowMatchEulerDiscreteScheduler(SchedulerMixin, ConfigMixin):
     """FLUX's and Stable Diffusion 3's: it lists no other scheduler."""
 
     _compatibles: list[str] = []
-    _defaults = {"num_train_timesteps": 1000, "shift": 1.0}
+    _defaults = {"num_train_timesteps": 1000, "shift": 1.0, "use_dynamic_shifting": False}
 
 
 class EDMEulerScheduler(SchedulerMixin, ConfigMixin):
@@ -1216,7 +1225,10 @@ class _VideoPipeline(DiffusionPipeline):
             callback=call.get("callback_on_step_end") is not None,
             tiling=getattr(self.vae, "use_tiling", False),
             binned=[width, height] if resized else None,
+            scheduler=dict(self.scheduler.config) if self.scheduler is not None else None,
             dtypes=self._module_dtypes,
+            dtype=repr(self.dtype),
+            vae_dtype=repr(self.vae.dtype),
         )
         fails = stub.setting("VIDEO_FAILS")
         if not (fails and frames > stub.number("VIDEO_FAILS_ABOVE", 0)):
@@ -1698,10 +1710,18 @@ def _load(cls: Any, path: str, kwargs: dict[str, Any]) -> Any:
     stub.noise("from_pretrained")
     with builtins.open(os.path.join(path, "model_index.json")) as fp:
         index = json.load(fp)
+    # A dtype by part, as diffusers' from_pretrained reads it: each part at
+    # its own, a part the dict does not name at the default, and float32
+    # without a default (``dtype.get(name, dtype.get("default", torch.float32))``).
+    dtype = kwargs.get("torch_dtype")
+    parts = dtype if isinstance(dtype, dict) else {}
+    default = parts.get("default", torch.float32) if isinstance(dtype, dict) else dtype
     with stub.building(path):
         time.sleep(stub.number("LOAD_S", 0))
-        made = cls._from_folder(path, kwargs.get("torch_dtype"))
+        made = cls._from_folder(path, default)
     made._module_names = [k for k, v in index.items() if isinstance(v, list)]
+    if "vae" in parts:
+        made.vae.dtype = parts["vae"]
     # Its configuration: the values of model_index.json that are not modules.
     made.config = _FrozenDict(
         {k: v for k, v in index.items() if not isinstance(v, list) and not k.startswith("_")}

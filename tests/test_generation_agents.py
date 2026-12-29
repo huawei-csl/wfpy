@@ -2459,6 +2459,60 @@ def test_the_workspace_overrides_the_user_file_key_by_key(tmp_path: Path) -> Non
     )
 
 
+def test_a_dtype_by_part_is_merged_part_by_part(tmp_path: Path) -> None:
+    """``dtype`` is a string or a table by part, ``default`` for the parts
+    it does not name; the workspace's part replaces the user's, and a
+    string is the default part. The parts are in the model's key."""
+    from wfpy import _generation_runtime as gen
+    from wfpy import connectors
+
+    user, ws = _tables(
+        tmp_path,
+        '[models.a]\nmodel = "o/a"\ndtype = { vae = "float32" }\n'
+        '[models.b]\nmodel = "o/b"\ndtype = "bfloat16"\n'
+        '[models.c]\nmodel = "o/c"\ndtype = { default = "float16", vae = "float32" }\n'
+        '[models.d]\nmodel = "o/d"\n',
+        '[models.a]\ndtype = "float16"\n[models.b]\ndtype = { vae = "float32" }\n'
+        '[models.c]\ndtype = { vae = "bfloat16" }\n'
+        '[models.d]\ndtype = { default = "bfloat16", image_encoder = "float32" }\n',
+    )
+    models = connectors.load_models(user=user, workspace=ws)
+    said = {name: (t.dtype, dict(t.dtype_parts)) for name, t in models.items()}
+    assert said == {
+        "a": ("float16", {"vae": "float32"}),
+        "b": ("bfloat16", {"vae": "float32"}),
+        "c": ("float16", {"vae": "bfloat16"}),
+        "d": ("bfloat16", {"image_encoder": "float32"}),
+    }
+    plain = connectors.ModelTable(name="x", model="o/x", dtype="float16")
+    parted = connectors.ModelTable(
+        name="x", model="o/x", dtype="float16", dtype_parts=(("vae", "float32"),)
+    )
+    assert gen._model_key(plain, "video", None, None) != gen._model_key(
+        parted, "video", None, None
+    )
+    # A table without parts keeps the key it had.
+    assert gen._model_key(plain, "video", None, None) == (
+        '["diffusers", "o/x", null, null, "float16", "video", "none", false, []]'
+    )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "says"),
+    [
+        ('{ vae = "half" }', "dtype.vae must be one of auto, float16, bfloat16, float32"),
+        ('{ "vae/x" = "float32" }', "dtype names the part 'vae/x', which is no part's name"),
+        ("16", "dtype must be a string or a table of strings by part"),
+    ],
+)
+def test_a_dtype_by_part_written_wrong_is_refused(tmp_path: Path, dtype: str, says: str) -> None:
+    from wfpy import connectors
+
+    user, ws = _tables(tmp_path, "", f'[models.a]\nmodel = "o/a"\ndtype = {dtype}\n')
+    with pytest.raises(connectors.SettingRefused, match=re.escape(says)):
+        connectors.load_models(user=user, workspace=ws)
+
+
 @pytest.mark.parametrize(
     ("user", "workspace", "says"),
     [
@@ -2572,11 +2626,83 @@ def test_the_fake_engine_writes_png_and_gif_only(tmp_path: Path) -> None:
     assert "writes .png and .gif files, and output port 'Image' asks for .jpg" in str(err.value)
 
 
-def test_the_fake_engine_has_a_pixel_cap(tmp_path: Path) -> None:
-    flow = _flow(_illustrator(options={"size": "4096x4096"}))
-    with pytest.raises(ModelHostError, match="at most 4,194,304 pixels") as err:
-        _run(flow, tmp_path, _project(tmp_path))
-    assert "output port 'Image' asks for 4096x4096" in str(err.value)
+def test_the_fake_engine_takes_a_real_models_call_and_bounds_what_it_writes(
+    tmp_path: Path,
+) -> None:
+    """A size and a frame count a real model is called at (Wan 2.1 1.3B's
+    832x480 with 81 frames, an image at 4096x4096) run on the fake engine:
+    the frames asked are written, each smaller where the file would hold
+    more than 2048 by 2048 pixels, and the reply says what was asked, as
+    the real engine's does. A size within the bound is written as asked."""
+
+    @agent(prompt="{in.Subject}", transport="local", model="fake",
+           options={"frames": 81, "size": "832x480"})  # fmt: skip
+    class Clip:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Video = Port[File](direction="out", ext=".gif")
+
+    Subjects = _subjects("waves")
+
+    @workflow(outputs={"Video": File, "Image": File, "Small": File})
+    def flow() -> None:
+        s = Subjects()
+        c, i, j = Clip(), _illustrator(options={"size": "4096x4096"})(), _illustrator()()
+        for node in (c, i, j):
+            connect(s.Out, node.Subject)
+        connect(c.Video, "Video")
+        connect(i.Image, "Image")
+        connect(j.Image, "Small")
+
+    out = _run(flow, tmp_path, _project(tmp_path))
+    assert _gif_frames(out["Video"][0]) == 81
+    width, height = struct.unpack("<HH", Path(out["Video"][0]).read_bytes()[6:10])
+    assert width * height * 81 <= 2048 * 2048 and (width, height) == (299, 172)
+    assert _png_facts(out["Image"][0])["size"] == (2048, 2048)
+    assert _png_facts(out["Small"][0])["size"] == (64, 64)
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    assert "Error" not in json.dumps(record.get("error"))
+
+
+@pytest.mark.parametrize(
+    ("options", "says"),
+    [
+        ({"frames": 1025, "size": "16x16"},
+         "the fake engine writes at most 1,024 frames to a file, each frame asked, and output "
+         "port 'Video' asks for 1,025"),
+        ({"frames": 1024, "size": "8192x8192"}, None),
+    ],
+    ids=["frames", "the-most"],
+)  # fmt: skip
+def test_the_fake_engine_bounds_what_it_writes_in_every_dimension(
+    tmp_path: Path, options: dict[str, Any], says: str | None
+) -> None:
+    """A frame count past 1,024 is refused before the steps, in words, so
+    that every frame asked is written; the most it takes is written within
+    2048 by 2048 pixels in all."""
+
+    @agent(prompt="{in.Subject}", transport="local", model="fake", options=options)
+    class Clip:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Video = Port[File](direction="out", ext=".gif")
+
+    Subjects = _subjects("waves")
+
+    @workflow(outputs={"Video": File})
+    def flow() -> None:
+        s, c = Subjects(), Clip()
+        connect(s.Out, c.Subject)
+        connect(c.Video, "Video")
+
+    if says is not None:
+        with pytest.raises(ModelHostError) as err:
+            _run(flow, tmp_path, _project(tmp_path))
+        assert err.value.code == "bad-options" and says in str(err.value)
+        return
+    out = _run(flow, tmp_path, _project(tmp_path))
+    width, height = struct.unpack("<HH", Path(out["Video"][0]).read_bytes()[6:10])
+    assert width * height * 1024 <= 2048 * 2048 and _gif_frames(out["Video"][0]) == 1024
 
 
 # ── Review: the tables ──────────────────────────────────────────────────
