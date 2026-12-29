@@ -266,7 +266,9 @@ def _valid(key: str, said: dict[str, Any]) -> Any:
         return said["values"][0]
     return {
         "int": said.get("min", 1),
-        "number": said.get("max", said.get("min", 0.5)),
+        "number": said.get(
+            "max", said["min"] + 0.5 if said.get("minExclusive") else said.get("min", 0.5)
+        ),
         "bool": not said.get("default", False),
         "str": "x",
         "size": "64x64",
@@ -295,8 +297,17 @@ def test_an_option_said_taken_is_taken_with_a_value_of_its_type(transport: str, 
     assert made._wfpy_meta.agent_spec.options == options
     if "min" in said:
         below = said["min"] - 1 if said["type"] == "int" else said["min"] - 0.5
-        with pytest.raises(TypeError, match=f"option '{key}' must be at least"):
+        words = "more than" if said.get("minExclusive") else "at least"
+        with pytest.raises(TypeError, match=f"option '{key}' must be {words}"):
             _class(transport=transport, ext=ext, images=images, options={**options, key: below})
+        if said.get("minExclusive"):
+            # The bound itself is refused where the class is made.
+            with pytest.raises(TypeError, match=f"option '{key}' must be more than"):
+                _class(transport=transport, ext=ext, images=images,
+                       options={**options, key: said["min"]})  # fmt: skip
+        else:
+            _class(transport=transport, ext=ext, images=images,
+                   options={**options, key: said["min"]})  # fmt: skip
     if "max" in said:
         with pytest.raises(TypeError, match=f"option '{key}' must be at most"):
             _class(
@@ -308,6 +319,25 @@ def test_an_option_said_taken_is_taken_with_a_value_of_its_type(transport: str, 
     elif said["type"] in ("int", "number"):
         # No bound said is no bound: a large value is taken.
         _class(transport=transport, ext=ext, images=images, options={**options, key: 10**6})
+
+
+def test_shift_says_its_bound_as_exclusive_and_0_is_refused_where_the_class_is_made() -> None:
+    """The proposal's "more than 0": the feature says ``min`` 0 with
+    ``minExclusive``, and a class of ``shift = 0`` is refused when it is
+    made, not at its firing."""
+    said = FEATURE["transports"]["local"]["options"]["shift"]
+    assert said["min"] == 0 and said["minExclusive"] is True
+    for value in (0, 0.0, -1):
+        with pytest.raises(TypeError, match="option 'shift' must be more than 0"):
+            _class(transport="local", ext=".png", images=(), options={"shift": value})
+    assert _class(transport="local", ext=".png", images=(), options={"shift": 0.01})
+    others = [
+        key
+        for t in GENERATION
+        for key, entry in FEATURE["transports"][t]["options"].items()
+        if entry.get("minExclusive")
+    ]
+    assert set(others) == {"shift"}
 
 
 def test_a_sampler_is_one_of_the_names_said() -> None:

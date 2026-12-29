@@ -133,6 +133,7 @@ extra:
 | `wfpy[local]` | `peft` | `>=0.22`, on Python 3.11 and newer | loading a LoRA (`options["loras"]`); a host without it says so only for an agent that names one |
 | `wfpy[local]` | `sentencepiece` | `>=0.2.3`, on Python 3.11 and newer | reading a tokenizer that is one SentencePiece file with no `tokenizer.json` (the T5 tokenizer of CogVideoX) |
 | `wfpy[local]` | `protobuf` | `>=7.37`, on Python 3.11 and newer | the same tokenizers, which transformers reads through it |
+| `wfpy[local]` | `ftfy` | `>=6.3`, on Python 3.11 and newer | the prompt's clean-up that Wan's image-to-video class (and a few others) calls at every prompt without checking it is installed; a host without it is told before the load |
 | `wfpy[video]` | `imageio` | `>=2.39`, on Python 3.11 and newer | writing a video agent's `.mp4` files |
 | `wfpy[video]` | `imageio-ffmpeg` | `>=0.8.2`, on Python 3.11 and newer | the ffmpeg program those files are encoded with |
 | `wfpy[dev]` | `pytest`, `pytest-asyncio`, `mypy`, `ruff` | | the tests, the type check, the lint |
@@ -246,7 +247,7 @@ https://pytorch.org first; on a Volta or older NVIDIA GPU that is
 `torch==2.14.1` from the CUDA 12.6 index. Its packages need Python 3.11 or
 newer, so on Python 3.10 `pip install "wfpy[local]"` installs nothing more.
 There, make an environment of Python 3.11 or newer with PyTorch and
-`diffusers transformers accelerate safetensors Pillow sentencepiece protobuf`, and
+`diffusers transformers accelerate safetensors Pillow sentencepiece protobuf ftfy`, and
 `imageio imageio-ffmpeg` for video (wfpy need not be
 installed in it), and name its interpreter in `[hosts.<name>] python` of
 `connectors.toml`: the model host runs on that interpreter, and wfpy on 3.10.

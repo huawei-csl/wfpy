@@ -61,6 +61,29 @@ from PIL import Image
 
 from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
 
+# As diffusers 0.43.0's Wan modules: ftfy imported only where it is
+# installed; ``WanPipeline`` checks it before its use, its image-to-video
+# class does not (``pipeline_wan_i2v.py``'s ``basic_clean``), and fails at
+# its first prompt without it (`_model_host.CLASS_PACKAGES`).
+_FTFY_BROKEN: Exception | None = None
+try:
+    import ftfy
+except Exception as _exc:  # noqa: BLE001 - present and broken: the lazy module's error
+    import importlib.util as _util
+
+    if _util.find_spec("ftfy") is not None:
+        _FTFY_BROKEN = _exc
+
+
+def _basic_clean(text: Any, guarded: bool) -> Any:
+    if not isinstance(text, str):
+        return text
+    if not guarded:
+        return ftfy.fix_text(text)
+    import importlib.util
+
+    return ftfy.fix_text(text) if importlib.util.find_spec("ftfy") else text
+
 __version__ = "0.43.0+stub"
 
 stub.noise("import")
@@ -1391,6 +1414,7 @@ class WanPipeline(_VideoPipeline):
         callback_on_step_end_tensor_inputs: Any = None,
         max_sequence_length: int = 512,
     ) -> _VideoOutput:
+        prompt = _basic_clean(prompt, guarded=True)
         call = dict(locals())
         call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
         if num_frames % self.vae_scale_factor_temporal != 1:
@@ -1479,6 +1503,7 @@ class WanImageToVideoPipeline(_VideoPipeline):
         callback_on_step_end_tensor_inputs: Any = None,
         max_sequence_length: int = 512,
     ) -> _VideoOutput:
+        prompt = _basic_clean(prompt, guarded=False)
         call = dict(locals())
         call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
         config = self.transformer.config
@@ -1732,3 +1757,24 @@ def _load(cls: Any, path: str, kwargs: dict[str, Any]) -> Any:
         with builtins.open(config, encoding="utf-8") as fp:
             made.scheduler = globals()[scheduler[1]].from_config(json.load(fp))
     return made
+
+
+# A package present but broken at its import: the library finds its spec
+# (``is_ftfy_available``), and each module that imports it raises at its
+# first use, through the lazy module (``utils/import_utils.py``'s
+# ``_LazyModule._get_module``, whose words the drift check holds).
+_LAZY_MODULES = {
+    "WanPipeline": "pipelines.wan.pipeline_wan",
+    "WanImageToVideoPipeline": "pipelines.wan.pipeline_wan_i2v",
+}
+if _FTFY_BROKEN is not None:
+    for _name in _LAZY_MODULES:
+        globals().pop(_name, None)
+
+    def __getattr__(name: str) -> Any:
+        if name in _LAZY_MODULES:
+            raise RuntimeError(
+                f"Failed to import diffusers.{_LAZY_MODULES[name]} because of the following "
+                f"error (look up to see its traceback):\n{_FTFY_BROKEN}"
+            )
+        raise AttributeError(f"module diffusers has no attribute {name}")

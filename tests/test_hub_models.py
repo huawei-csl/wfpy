@@ -44,6 +44,7 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environmen
 
 stub_python = diffusers_tests.stub_python
 no_sentencepiece_python = diffusers_tests.no_sentencepiece_python
+no_ftfy_python = diffusers_tests.no_ftfy_python
 _no_model_host_left = diffusers_tests._no_model_host_left
 _no_host_interpreter_from_the_tester = diffusers_tests._no_host_interpreter_from_the_tester
 _user_connectors_file = diffusers_tests._user_connectors_file
@@ -490,7 +491,7 @@ def test_inspect_of_a_video_model_says_its_forms_and_frames(
     assert status == 0, err
     assert (found["kind"], found["form"], found["verdict"]) == ("video", "text-to-video", "runs")
     assert found["forms"]["image-to-video"]["verdict"] == "refused"
-    assert "takes no image" in found["forms"]["image-to-video"]["reason"]
+    assert "takes no input image" in found["forms"]["image-to-video"]["reason"]
     assert "frames" in found["options"]["taken"] and "fps" in found["options"]["taken"]
     assert found["variants"] == [] and "variant" not in found["table"]["lines"]
     # A variant it has not: one error line, no table that names it.
@@ -538,7 +539,8 @@ def test_inspect_says_image_to_video_of_a_text_to_video_model_from_its_configs(
     assert {"frames", "fps", "size"} <= set(ti2v["options"]["taken"])
     assert (t2v["verdict"], t2v["code"]) == ("refused", "unsupported-pipeline")
     assert t2v["reason"] == (
-        "org/t2v: WanPipeline takes no image, which a reference image gives, and its transformer "
+        "org/t2v: this model makes video from text only: it cannot make video from a picture. "
+        "Detail: WanPipeline takes no input image, and its transformer "
         "takes 16 channels, and WanImageToVideoPipeline gives it 36: the latents, the first "
         "frame's mask and the reference's latents (its model_index.json sets no expand_timesteps)"
     )
@@ -641,8 +643,10 @@ def test_inspect_counts_the_weights_at_a_dtype_asked_and_says_which_parts_take_o
     )  # fmt: skip
     assert status == 1 and out == ""
     assert (
-        "StableDiffusionXLPipeline takes no dtype of its own for its vae: its code does not cast"
+        "the table sets a dtype for the part 'vae', but this model cannot run that part at a "
+        "dtype of its own"
     ) in err
+    assert "Detail: StableDiffusionXLPipeline does not cast between its vae" in err
     assert "[models.vega]" in err
     status, _, err = _hub(
         monkeypatch, capsys, "inspect", "org/vega", "--dtype", "half", "--workspace", workspace
@@ -1433,6 +1437,64 @@ def test_inspect_refuses_a_sentencepiece_tokenizer_the_hosts_python_cannot_read(
     )
     assert (status, found["verdict"], found["code"]) == (0, "refused", "engine-missing")
     assert found["table"] is None
+
+
+def test_inspect_says_the_packages_a_class_calls_unguarded_and_whether_the_host_has_them(
+    tmp_path: Path,
+    stub_python: str,
+    no_ftfy_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``packages``: what a class and its image-to-video form call beyond
+    the engine's packages (`CLASS_PACKAGES`), and whether the host's
+    interpreter has it; a class that needs one the host lacks is refused
+    (``engine-missing``), and its form's need alone refuses nothing."""
+    wan = diffusers_tests.WAN_TI2V
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **wan)
+    _video(tmp_path, "org/i2v", 9, cls="WanImageToVideoPipeline", tag="image-to-video", **wan)
+    for python, installed in ((no_ftfy_python, False), (stub_python, True)):
+        workspace = _workspace(tmp_path, python)
+        status, ti2v, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/ti2v", "--workspace", workspace, "--json"
+        )
+        assert (status, ti2v["verdict"]) == (0, "runs"), ti2v
+        # The form of an agent that gives it a picture is refused as its
+        # load is, on a host without the package (one rule with the run's).
+        _, form, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/ti2v", "--task", "image-to-video",
+            "--workspace", workspace, "--json",
+        )  # fmt: skip
+        said = form["forms"]["image-to-video"]
+        if installed:
+            assert (form["verdict"], said["verdict"]) == ("runs", "runs"), form
+        else:
+            assert (form["verdict"], said["verdict"], said["code"]) == (
+                "refused", "refused", "engine-missing"
+            ), form  # fmt: skip
+            assert "is missing the Python package 'ftfy'" in said["reason"]
+        assert ti2v["packages"] == [
+            {"class": "WanImageToVideoPipeline", "form": "image-to-video", "package": "ftfy",
+             "installed": installed}
+        ]  # fmt: skip
+        status, i2v, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/i2v", "--workspace", workspace, "--json"
+        )
+        assert i2v["packages"] == [
+            {"class": "WanImageToVideoPipeline", "form": None, "package": "ftfy",
+             "installed": installed}
+        ]  # fmt: skip
+        if installed:
+            assert i2v["verdict"] == "runs", i2v
+        else:
+            assert (i2v["verdict"], i2v["code"]) == ("refused", "engine-missing")
+            assert "WanImageToVideoPipeline calls ftfy at every prompt" in i2v["reason"]
+            assert "is missing the Python package 'ftfy', which this model needs." in i2v["reason"]
+            _, lines, _ = _hub(monkeypatch, capsys, "inspect", "org/ti2v", "--workspace", workspace)
+            assert (
+                "needs the Python package ftfy to make video from a picture: not installed in "
+                "the model host's Python (detail: WanImageToVideoPipeline calls it)" in lines
+            ), lines
 
 
 @pytest.mark.parametrize(

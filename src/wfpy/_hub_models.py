@@ -710,6 +710,13 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
         f"  safetensors {'yes' if found.get('safetensors') else 'no'}; variants "
         f"{', '.join(found.get('variants') or []) or 'none'}"
     )
+    for need in found.get("packages") or []:
+        purpose = " to make video from a picture" if need.get("form") else ""
+        has = "installed" if need.get("installed") else "not installed"
+        lines.append(
+            f"  needs the Python package {need['package']}{purpose}: {has} in the model "
+            f"host's Python (detail: {need['class']} calls it)"
+        )
     fetch = found.get("fetch") or {}
     if fetch.get("bytes") is not None:
         lines.append(f"  a pull fetches {fetch['files']} files, {_size(fetch['bytes'])}")
