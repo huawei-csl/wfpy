@@ -69,6 +69,20 @@ and Claude Code a turn as well.
   `wfpy run --verbose` and `wfpy engines check` say it. In the host's protocol an
   error has two more optional fields, `engineCode` and `released`. About twenty
   sentences of the diffusers engine now begin with what is wrong.
+- **A failed generation says itself in fields**, beside its line, so that an
+  editor offers what mends it without reading the sentence: `code`, `engine`,
+  `model`, `lora`, `host`, `reason`, `fix`, `command` and `detail`; the `pull`
+  and the `store` of a model that is not here; the `page` of a gated model; and
+  the `case`, the `packages` and the `python` of a library the host lacks. They
+  are in the run's record (`error`, `error.cause` and each of
+  `error.firingsFailedOrStopped`) and in the firing's `agent.message.end`. The
+  failed end of `wfpy models pull --json-lines` has the `page`, or the `address`
+  and `file` of a file a server keeps back, and a row of `wfpy models needed
+  --json` the `refusedUnreadCode` and the `page`. An edit that the sidecar
+  refuses says the `argument` and the `option` it is of. docs/model-downloads.md
+  and docs/sidecar.md have the tables. In the host's protocol an error has one
+  more optional field, `parts`. The lines are as they were, but that `wfpy
+  models pull` quotes a name with a space.
 - A model that is released gives the computer's memory back too, on Linux: the C
   library kept what was freed, 4 to 5 GB more at each load of a model of 5 GB.
   The error of a model that raised says in fewer words that it was released.

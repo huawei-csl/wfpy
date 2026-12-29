@@ -831,6 +831,8 @@ therefore reads the exception and not its class:
   is the last line of the engine's before a library's, and a refusal has none.
   A run's message does not repeat it; `engines check` prints it. A `release`
   that raised is said the same way, in `failed` of the release's reply.
+- A run's record and events say an engine's refusal in fields too: its `code`,
+  and its message as `reason` (docs/model-downloads.md).
 - A code the contract does not have is in `engineCode`, as the engine gave it. It
   is a mistake for whoever writes the engine, so a run's message does not say it:
   the run's record has it (`error.engineCode`), and `wfpy run --verbose` and
