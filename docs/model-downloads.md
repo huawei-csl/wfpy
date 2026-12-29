@@ -221,7 +221,9 @@ generation agent at every depth (nested workflows, the bodies of `if_` and
 workflow's project, or of `--workspace`), and checks each as `wfpy models
 list --check` checks one: its host, started once for the whole check, looks
 into its cache, in the model's own process. The fake engine and the
-`http-media` transport fetch nothing and are left out. Nothing is fetched;
+`http-media` transport fetch nothing and are left out. A model of an engine of
+a folder (docs/proposals/engines.md) is looked for by wfpy itself, on the disk,
+with no host and none of the engine's code. Nothing is fetched;
 with `--sizes` the hub is asked what a model or a LoRA not in the cache would
 fetch (its dry run, in a download process that stops once the hub has
 answered): the network, and nothing else. The host's events of such a look
@@ -284,6 +286,17 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     them), for an entry not in the cache; `bytesTotal` null where a file's
     size is unknown; both null without `--sizes`. An unfinished download
     says its own in `unfinished`.
+- A model whose engine lists its files (`[models.<id>]` of its `engine.toml`)
+  has the state its files give, `ready` or `not-cached`, with `reason` naming
+  those missing; `filesTotal` and `bytesTotal` always, since the list says
+  them; `path`, its folder, where it is here; and `fix`, what to do as a list
+  of lines, where it is not. This wfpy does not fetch such files yet, so `pull`
+  is null, `mayDownload` is never allowed, `--allow-model-download` included,
+  and a run whose files are missing is refused as for every other model. An
+  engine that looks for its files itself (`answers` has `look`) gives its model
+  the state `unchecked`, which refuses nothing: its code runs only in a run
+  that loads the model. An engine that lists no files and has no `look` needs
+  none, and is left out. `list --check` says the same of the model's table.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any

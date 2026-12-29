@@ -25,9 +25,12 @@ and Claude Code a turn as well.
   host lacks is named with the command that installs it. `engine =
   "diffusers"`, and a table with no `engine`, are as before. The fake engine
   is the first such folder, `wfpy/engines/fake`. The contract is
-  docs/proposals/engines.md. Not in this step: the download of an engine's
-  files, its video and sound inputs, and the check of an agent against its
-  engine before the run.
+  docs/proposals/engines.md. A model whose engine lists its files is loaded
+  from `WFPY_MODEL_CACHE` (`~/.cache/wfpy/models`); where some are not there,
+  the run is refused before it starts, and `wfpy models needed`, `list --check`
+  and `pull` say which, and where each goes. Not in this step: the commands that
+  download them, an engine's video and sound inputs, and the check of an agent
+  against its engine before the run.
 - `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` in every model's process: PyTorch reads a
   pickled file as data and runs no code of it. A host's `env` table changes
   it.

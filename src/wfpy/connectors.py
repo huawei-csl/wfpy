@@ -1087,13 +1087,13 @@ def _models(
             found[name] = _http_model(read, source, user_path)
             continue
         runs_on, fault = _engine_of(name, engine, start, user, workspace)
-        _check_download(read, user_path, project if user_in_project else None, "model")
         model, values = table.get("model", ""), ""
         if runs_on is not None:
             model, values = _held_to_its_engine(read, runs_on)
-        elif fault is None:
+        _check_download(read, user_path, project if user_in_project else None, "model")
+        if runs_on is None and fault is None:
             read.check(_MODEL_KEYS)
-        else:
+        elif runs_on is None:
             # Its engine cannot say its keys: wfpy's own are held to it.
             _Table("models", name, {k: v for k, v in table.items() if k in _MODEL_KEYS}, files
                    ).check(_MODEL_KEYS)  # fmt: skip

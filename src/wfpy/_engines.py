@@ -51,7 +51,7 @@ ANSWERS = ("look", "fetch", "discard", "search", "inspect")
 
 _TOP = (
     "contract", "version", "about", "python", "answers", "look_reads", "cache_env", "tasks",
-    "makes", "options", "extra", "table", "packages", "models", "files",
+    "token_origin", "makes", "options", "extra", "table", "packages", "models", "files",
 )  # fmt: skip
 #: The types of an engine's own option or table key, as Python's.
 _TYPES: dict[str, Any] = {
@@ -85,10 +85,11 @@ SHARED_KEYS = {
 }
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-_HERE = re.compile(r"http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/")
+_ORIGIN = re.compile(
+    r"https://[A-Za-z0-9.-]+(:\d+)?|http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?"
+)
 _MODULE = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*")
 _PYTHON = re.compile(r">=\s*3\.(\d+)")
-_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class EngineRefused(SettingRefused):
@@ -260,6 +261,10 @@ def _rule(entry: Any, where: str, base: dict[str, Any] | None, kinds: list[str])
         if "type" in said and said["type"] != base["type"]:
             raise _Fault(f"{where}: its type is {base['type']}, in every engine. Leave type out.")
         said = {**base, **said}
+        if "min" in entry and "minExclusive" not in entry and entry["min"] != base.get("min"):
+            # wfpy's own bound may leave its end out (more than 0 seconds);
+            # an engine's is the least it takes, unless it says otherwise.
+            said.pop("minExclusive", None)
     kind = said.get("type")
     if kind is None:
         raise _Fault(f"{where} must say its type: {', '.join(_TYPES)}.")
@@ -404,23 +409,24 @@ def _packages(found: dict[str, Any]) -> list[dict[str, str]]:
     return read
 
 
+def _held_together(files: Mapping[str, Any]) -> None:
+    """The files of one model, or one file, held to the rules of the store
+    that keeps them (`_listed_files`): names become paths there."""
+    from wfpy import _listed_files
+
+    try:
+        _listed_files.check_files(files)
+    except _listed_files.Refused as exc:
+        raise _Fault(exc.message) from None
+
+
 def _files(found: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     files: dict[str, Any] = {}
     for name, entry in _is_table(found.get("files", {}), "[files]").items():
         where = f'[files."{name}"]'
-        parts = name.replace("\\", "/").split("/")
-        if "\\" in name or os.path.isabs(name) or any(p in ("", ".", "..") for p in parts):
-            raise _Fault(f"{where}: a file's name is a path inside the model's folder.")
         _known(_is_table(entry, where), ("url", "bytes", "sha256"), where)
-        url = _is_text(entry.get("url", ""), f"{where}: url")
-        if not url.startswith("https://") and not _HERE.match(url):
-            raise _Fault(f"{where}: url must start with https://.")
-        size = entry.get("bytes")
-        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
-            raise _Fault(f"{where}: bytes must be the file's size, a whole number, not {size!r}.")
-        if not _SHA256.fullmatch(str(entry.get("sha256"))):
-            raise _Fault(f"{where}: sha256 must be the file's SHA-256: 64 digits, 0-9 and a-f.")
-        files[name] = {"url": url, "bytes": size, "sha256": entry["sha256"]}
+        _held_together({name: entry})
+        files[name] = {**entry, "sha256": entry["sha256"].lower()}
     models: dict[str, Any] = {}
     listed: set[str] = set()
     for model, entry in _is_table(found.get("models", {}), "[models]").items():
@@ -434,12 +440,34 @@ def _files(found: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         for name in names:
             if name not in files:
                 raise _Fault(f"{where} lists '{name}', which no [files.\"{name}\"] describes.")
+        _held_together({name: files[name] for name in names})
         listed.update(names)
         models[model] = {"files": names}
     for name in files:
         if name not in listed:
             raise _Fault(f'[files."{name}"]: no model lists it. Add it to the files of one.')
     return models, files
+
+
+def _token_origin(found: dict[str, Any], lists: bool, takes_token: bool) -> str | None:
+    """The one server a person's token may be sent to for the listed files.
+    Every other address is asked without it."""
+    origin = found.get("token_origin")
+    if origin is None:
+        if lists and takes_token:
+            raise _Fault(
+                "[table] token_env: say which server a token is for, as "
+                'token_origin = "https://huggingface.co".'
+            )
+        return None
+    if not isinstance(origin, str) or not _ORIGIN.fullmatch(origin):
+        raise _Fault(
+            f'token_origin must be a server with no path, as "https://huggingface.co", not '
+            f"{origin!r}."
+        )
+    if not lists or not takes_token:
+        raise _Fault("token_origin is for the files of [models], with token_env = {} in [table].")
+    return origin
 
 
 def _parsed(text: bytes) -> dict[str, Any]:
@@ -497,6 +525,7 @@ def _data(text: bytes, name: str) -> dict[str, Any]:
     for key in look_reads:
         if key not in options and "refused" in own.get(key, {"refused": ""}):
             raise _Fault(f"look_reads has '{key}', which is no option of [options] or [extra].")
+    table = _table_keys(found)
     return {
         "contract": contract,
         "version": version,
@@ -506,10 +535,11 @@ def _data(text: bytes, name: str) -> dict[str, Any]:
         "look_reads": look_reads,
         "cache_env": _texts(found.get("cache_env", []), "cache_env"),
         "tasks": _texts(found.get("tasks", []), "tasks"),
+        "token_origin": _token_origin(found, bool(models), "token_env" in table),
         "makes": makes,
         "options": options,
         "extra": own,
-        "table": _table_keys(found),
+        "table": table,
         "packages": _packages(found),
         "models": models,
         "files": files,

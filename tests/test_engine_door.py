@@ -6,6 +6,7 @@ No test here imports a model's library: the engines are a few lines each."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import pytest
 from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
 from wfpy import _model_host as host_program
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
+from wfpy._models_needed import ModelsMissing
 
 DOCUMENT = Path(__file__).resolve().parents[1] / "docs" / "proposals" / "engines.md"
 
@@ -30,6 +32,13 @@ version = "1"
 extensions = [".wav"]
 inputs = ["text"]
 """
+
+#: One with a model whose one file it lists: ``abc``.
+_ABC = hashlib.sha256(b"abc").hexdigest()
+_LISTED = DATA + (
+    '[models.small]\nfiles = ["w.bin"]\n[files."w.bin"]\n'
+    f'url = "https://example.org/w.bin"\nbytes = 3\nsha256 = "{_ABC}"\n'
+)
 
 #: An engine that writes a second of a tone, and what a test adds to it.
 CODE = """
@@ -112,16 +121,32 @@ def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         (DATA + '[models.m]\nfiles = ["a"]\n', "[models.m] lists 'a', which no [files.\"a\"]"),
         (
             DATA + '[files."../a"]\nurl = "https://h/a"\nbytes = 1\nsha256 = "x"\n',
-            "a file's name is a path inside the model's folder",
+            "The file '../a' of the engine's list cannot be used: its name must not have ..",
         ),
         (
-            DATA + '[files.a]\nurl = "file:///etc/passwd"\nbytes = 1\nsha256 = "x"\n',
-            '[files."a"]: url must start with https://.',
+            DATA + '[files.a]\nurl = "https://h/a"\nbytes = 0\nsha256 = "x"\n',
+            "The file 'a' of the engine's list: bytes must be",
         ),
         (
             DATA + '[files.a]\nurl = "https://h/a"\nbytes = 1\nsha256 = "x"\n',
-            "sha256 must be the file's SHA-256: 64 digits",
+            "The file 'a' of the engine's list: sha256 must be 64 hexadecimal digits.",
         ),
+        (
+            _LISTED.replace("https://example.org", "file:///etc"),
+            "its url must begin with https://.",
+        ),
+        (
+            _LISTED.replace('files = ["w.bin"]', 'files = ["w.bin", "W.bin"]')
+            + _LISTED.partition("[files")[1]
+            + _LISTED.partition("[files")[2].replace("w.bin", "W.bin"),
+            "differ only in capital letters",
+        ),
+        (_LISTED + "[table.token_env]\n", "[table] token_env: say which server a token is for"),
+        (
+            'token_origin = "https://huggingface.co/x"\n' + _LISTED + "[table.token_env]\n",
+            "token_origin must be a server with no path",
+        ),
+        ('token_origin = "https://h.co"\n' + DATA, "token_origin is for the files of [models]"),
     ],
 )
 def test_a_mistake_in_a_data_file_is_said_with_what_to_write(
@@ -152,6 +177,25 @@ def test_the_documents_data_files_and_the_fake_engines_are_read(tmp_path: Path) 
     for index, block in enumerate(blocks):
         _engines.read("e", _engine(tmp_path / str(index), data=block))
     assert _engines.fake().data["makes"].keys() == {"image", "video", "audio"}
+
+
+@pytest.mark.parametrize(
+    ("rule", "least", "refused"),
+    [
+        ("{}", None, "more than 0"),
+        ("{ min = 0.64 }", 0.64, "0.64 or more"),
+        ("{ min = 0.64, minExclusive = true }", None, "more than 0.64"),
+        # wfpy's own bound is not made wider.
+        ("{ min = 0 }", None, "more than 0"),
+    ],
+)
+def test_an_engines_least_value_is_one_it_takes(
+    tmp_path: Path, rule: str, least: float | None, refused: str
+) -> None:
+    folder = _engine(tmp_path / "e", data=DATA + f"[options]\nseconds = {rule}\n")
+    seconds = _engines.read("tones", folder).data["options"]["seconds"]
+    assert _engines.value_fault(seconds, seconds["min"]) == (None if least else refused)
+    assert _engines.value_fault(seconds, seconds["min"] - 0.01) == refused
 
 
 # ── Finding an engine ───────────────────────────────────────────────────
@@ -249,6 +293,7 @@ def test_an_installed_packages_engine_is_found_and_none_of_its_code_is_run(
         ("voice = 3", '[table.voice]\ntype = "str"\n', "voice"),
         ('voice = "x"', '[table.voice]\ntype = "str"\nvalues = ["a", "b"]\n', "one of a, b"),
         ('token_env = "T"', "", "the tones engine downloads nothing: remove it"),
+        ("download = true", "", "the tones engine downloads nothing: remove it"),
     ],
 )
 def test_a_models_table_is_held_to_what_its_engine_reads(
@@ -475,6 +520,27 @@ def test_an_estimate_loads_nothing_and_says_an_engines_words(
     assert not _log(folder, "load")
 
 
+def test_a_file_says_the_steps_of_its_own_and_not_of_every_output(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    code = CODE.replace(
+        '    for output in request["outputs"]:\n',
+        '    for done, output in enumerate(request["outputs"], 1):\n'
+        '        job.step(25 * done, 25 * len(request["outputs"]))\n',
+    )
+    folder = _engine(tmp_path / "e", code, DATA + "[options.steps]\ndefault = 25\n")
+    host.request(_load(folder), timeout=30)
+    outputs = [
+        {"port": f"S{n}", "ext": ".wav", "seed": n, "path": str(tmp_path / f"{n}.wav")}
+        for n in (1, 2, 3)
+    ]
+    reply = host.request(_generate(tmp_path, outputs=outputs), timeout=30)
+    assert reply["steps"] == 25
+    for n in (1, 2, 3):
+        written = (tmp_path / f"{n}.wav").read_bytes()
+        assert b'"steps": 25' in written and b'"steps": 75' not in written
+
+
 def test_a_file_an_engine_does_not_write_is_refused_before_it_is_asked(
     tmp_path: Path, host: ModelHost
 ) -> None:
@@ -518,31 +584,86 @@ def test_what_an_engine_is_given(tmp_path: Path, host: ModelHost) -> None:
 
 
 def test_a_model_of_listed_files_is_loaded_only_where_they_are(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tones_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    data = DATA + (
-        '[models.small]\nfiles = ["w.bin"]\n[files."w.bin"]\n'
-        f'url = "https://example.org/w.bin"\nbytes = 3\nsha256 = "{"a" * 64}"\n'
-    )
-    folder = _engine(tmp_path / "e", data=data)
-    monkeypatch.setenv("WFPY_MODEL_CACHE", str(tmp_path / "cache"))
-    said = _engines.read("tones", folder).host_said("small")
-    load = _load(folder, engine=said, model="small")
-    REGISTRY.run_started()
-    try:
-        host, _ = REGISTRY.host_for(HostSpec(name="listed", python=sys.executable))
-        with pytest.raises(ModelHostError) as err:
-            host.request(load, timeout=30)
-        assert err.value.code == "not-cached" and "'w.bin'" in str(err.value)
-        place = Path(str(err.value).rpartition("Its place is ")[2])
-        assert place.is_relative_to(tmp_path / "cache" / "tones")
-        assert not _log(folder, "load")
-        place.parent.mkdir(parents=True)
-        place.write_bytes(b"abc")
-        host.request(load, timeout=30)
-        assert _log(folder, "load")[0]["request"]["folder"] == str(place.parent)
-    finally:
-        REGISTRY.run_finished()
+    """The run is refused before it starts and says which are missing and
+    where each goes, as `models needed`, `list --check`, `pull` and the
+    firing do, no host and none of the engine's code asked before the
+    firing; once they are there, the engine is given the model's folder,
+    made of them, with nothing to set."""
+    folder, cache = tones_project / "engines" / "tones", tmp_path / "cache"
+    _engine(folder, CODE, _LISTED)
+    workflow = tones_project / "flow.py"
+    workflow.write_text(_FLOW)
+    monkeypatch.setenv("WFPY_MODEL_CACHE", str(cache))
+    started: list[Any] = []
+    monkeypatch.setattr(REGISTRY, "on_start", [*REGISTRY.on_start, started.append])
+    fix = [
+        f"This wfpy cannot fetch them itself. Save each one in {cache / 'files'} under its "
+        "sha256 as its name.",
+        f"Their addresses and sha256 are in {folder / 'engine.toml'}",
+    ]
+    with pytest.raises(ModelsMissing) as refused:
+        _run(tones_project, tmp_path / "runs")
+    assert str(refused.value).splitlines() == [
+        "this run cannot start. Nothing was downloaded or loaded.",
+        "  The model 'hum' (small) is not on this machine. Agent 'hum' needs it.",
+        "    Detail: 1 of its 1 files is missing (w.bin).",
+        *(f"    {line}" for line in fix),
+        "  Then start the run again. Or do this:",
+        "    Run without this check:  wfpy run flow.py --allow-missing-models "
+        "(an agent whose model is missing fails when it runs)",
+    ]
+    assert not (tmp_path / "runs").exists()
+    status, needed = _wfpy(capsys, "models", "needed", str(workflow), "--json")
+    row = json.loads(needed)["needed"][0]
+    assert (status, json.loads(needed)["missing"]) == (1, ["hum"])
+    assert {k: row[k] for k in ("state", "pull", "fix", "filesTotal", "bytesTotal")} == {
+        "state": "not-cached", "pull": None, "fix": fix, "filesTotal": 1, "bytesTotal": 3
+    }  # fmt: skip
+    assert row["mayDownload"]["allowed"] is False
+    for argv in (("needed", str(workflow)), ("list", "--check"), ("pull", "hum")):
+        status, said = _wfpy(capsys, "models", *argv)
+        assert status == 1 and "1 of its 1 files is missing (w.bin)" in said
+        assert all(line in said for line in fix), said
+    assert not started and not (folder / "log.jsonl").exists()
+
+    # A run told to go on without the check: the firing says the same.
+    with pytest.raises(ModelHostError) as err:
+        _run(tones_project, tmp_path / "runs", allow_missing_models=True)
+    assert err.value.code == "not-cached"
+    assert "the model 'small' is not on this machine: 1 of its 1 files is" in str(err.value)
+    assert all(f"\n  {line}" in str(err.value) for line in fix)
+    assert "Hugging Face" not in str(err.value) and not _log(folder, "load")
+
+    (cache / "files").mkdir(parents=True)
+    (cache / "files" / _ABC).write_bytes(b"abc")
+    started.clear()
+    status, said = _wfpy(capsys, "models", "needed", str(workflow))
+    assert status == 0 and "model hum (small), host default, for hum: in the cache" in said
+    assert _wfpy(capsys, "models", "list", "--check")[0] == 0
+    assert "hum: in the cache already: 1 files" in _wfpy(capsys, "models", "pull", "hum")[1]
+    assert not started
+    assert _run(tones_project, tmp_path / "runs")["Sound"]
+    given = Path(_log(folder, "load")[0]["request"]["folder"])
+    assert given.parent == cache / "tones" and given.name.startswith("small-")
+    assert (given / "w.bin").read_bytes() == b"abc"
+
+
+def test_an_engine_that_looks_for_its_files_itself_is_said_not_checked(
+    tones_project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """wfpy runs none of its code before a run, so it never says that
+    nothing is missing; a check that was not made refuses nothing."""
+    _engine(tones_project / "engines" / "tones", CODE, 'answers = ["look"]\n' + DATA)
+    workflow = tones_project / "flow.py"
+    workflow.write_text(_FLOW)
+    status, said = _wfpy(capsys, "models", "needed", str(workflow))
+    assert status == 0
+    assert "for hum: not checked: only a run that loads the model looks for its files" in said
 
 
 @pytest.mark.parametrize(
@@ -620,10 +741,31 @@ def tones_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return folder
 
 
-def _run(project: Path, runs: Path) -> dict[str, Any]:
+def _wfpy(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
+    """The exit status and the text of ``wfpy <argv>``, run in this process."""
+    status = 0
+    capsys.readouterr()
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(sys, "argv", ["wfpy", *argv])
+        try:
+            cli.main()
+        except SystemExit as exc:
+            status = int(exc.code or 0)
+    said = capsys.readouterr()
+    return status, said.out + said.err
+
+
+def _run(project: Path, runs: Path, **more: Any) -> dict[str, Any]:
     source = str(project / "flow.py")
     inputs = {"Text": ["a low hum"]}
-    return run(tone_workflow, inputs=inputs, out_dir=str(runs), source_path=source)
+    return run(
+        tone_workflow,
+        inputs=inputs,
+        out_dir=str(runs),
+        source_path=source,
+        agent_debug=True,
+        **more,
+    )
 
 
 def test_the_documents_engine_runs_in_a_workflow(
@@ -634,6 +776,8 @@ def test_the_documents_engine_runs_in_a_workflow(
         assert sound.getnframes() / sound.getframerate() == 1.5
     said = capfd.readouterr()
     assert "engine=tones" in said.out + said.err
+    recorded = "".join(f.read_text() for f in (tmp_path / "runs").rglob("agent-debug/*.json"))
+    assert '"engineVersion": "1"' in recorded
     assert not [f for f in (tmp_path / "runs").rglob("*") if ".part" in f.name]
 
 
@@ -699,17 +843,10 @@ def test_wfpy_run_says_an_engines_fault_without_a_traceback(tones_project: Path)
 
 
 def test_models_list_and_pull_say_an_engines_state(
-    tones_project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tones_project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def wfpy(*argv: str) -> tuple[int, str]:
-        monkeypatch.setattr(sys, "argv", ["wfpy", *argv])
-        status = 0
-        try:
-            cli.main()
-        except SystemExit as exc:
-            status = int(exc.code or 0)
-        said = capsys.readouterr()
-        return status, said.out + said.err
+        return _wfpy(capsys, *argv)
 
     status, said = wfpy("models", "list", "--check")
     assert status == 0 and "the tones engine downloads nothing" in said, said

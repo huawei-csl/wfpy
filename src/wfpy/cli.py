@@ -963,6 +963,8 @@ def cmd_models(args: argparse.Namespace) -> None:
         elif "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        for line in row.get("fix") or []:
+            print(f"{'':<47} {line}")
         from wfpy._models_needed import refusal_lines
 
         for line in refusal_lines(row.get("refusals") or []):
@@ -1112,6 +1114,8 @@ def _needed_said(needed: Any) -> None:
                 print(f"    a run may download it ({may['by']}: {may['file']})")
             elif row["pull"]:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
+            for line in row.get("fix") or []:
+                print(f"    {line}")
     for unread in needed.unread:
         refuses = " (a run is refused)" if unread.get("refusesRun") else ""
         print(f"agent {unread['agent']}: model {unread['model']} not read{refuses}: "
@@ -1481,14 +1485,13 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
         state, ready, reason = check_served(row["name"], workspace)
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
     from wfpy import connectors
-    from wfpy._generation_runtime import nothing_to_pull
+    from wfpy._generation_runtime import nothing_to_pull, on_disk
 
     table = connectors.load_models(workspace).get(str(row["name"]))
     if table is not None and table.runs_on is not None:
-        nothing = nothing_to_pull(table)
-        if nothing:
-            return said("ready", nothing, True)
-        return said("unchecked", f"wfpy cannot look for the files of '{table.engine}' yet")
+        host = connectors.load_hosts(workspace).get(str(row["host"]))
+        found = on_disk(table, host.env if host is not None else ())
+        return found or said("ready", str(nothing_to_pull(table)), True)
     from wfpy._model_host import folder_refusals
 
     # The states of a host's answer (`_models_needed.asked`), as `wfpy

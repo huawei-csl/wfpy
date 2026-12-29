@@ -22,6 +22,7 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -1914,6 +1915,7 @@ def invoke_generation(
         }
         if table.runs_on is not None:
             request.update(name=table.name, model=_model_id(table), kind=medium)
+            debug_meta["engineVersion"] = table.runs_on.data["version"]
         if loras:
             request["loras"] = [
                 {
@@ -2083,7 +2085,9 @@ def invoke_generation(
         # whole or in part, in the run's folders: by now its host has ended it,
         # or is dead.
         _remove_outputs(outputs)
-        if table is not None and getattr(exc, "code", None) == "not-cached":
+        # An engine of a folder says itself what is not here, and what to do.
+        ours = table is not None and table.runs_on is None
+        if table is not None and ours and getattr(exc, "code", None) == "not-cached":
             source = plan_options.get("source_path")
             lora = getattr(exc, "lora", None)
             if lora:
@@ -2581,6 +2585,46 @@ def nothing_to_pull(table: ModelTable) -> str | None:
     return f"the {table.engine} engine downloads nothing"
 
 
+def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
+    """Whether a model of an engine of a folder is on this machine, read from
+    the disk with no host (``env``, of its table) and none of the engine's
+    code: the fields of
+    ``wfpy models list --check`` (``state``, ``ready``, ``cached``,
+    ``reason``), ``fix`` (what to do, a line each) where it is not, and the
+    files' count and bytes. None where nothing is said to be needed: an
+    engine that lists no files of the model and does not look itself."""
+    from wfpy import _listed_files
+    from wfpy._model_host import listed_missing
+
+    engine, model = table.runs_on, _model_id(table)
+    if engine is None:
+        return None
+
+    def said(state: str, reason: str, here: bool | None, **more: Any) -> dict[str, Any]:
+        return {"state": state, "ready": state == "ready", "cached": here, "reason": reason, **more}
+
+    if Path(model).is_absolute():
+        if Path(model).is_dir():
+            return said("ready", "a folder, loaded where it is", True,
+                        path=model, filesTotal=None, bytesTotal=None)  # fmt: skip
+        return said("not-cached", "a folder that does not exist", False)
+    files = engine.host_said(model)["files"]
+    if not files:
+        if "look" not in engine.data["answers"]:
+            return None
+        return said("unchecked", "only a run that loads the model looks for its files", None)
+    cache = _listed_files.cache_root({**os.environ, **dict(env)})
+    try:
+        found = _listed_files.Listed(engine.name, model, files, cache).look()
+    except _listed_files.Refused as exc:
+        return said("unchecked", exc.message, None)
+    size = {"filesTotal": found["filesTotal"], "bytesTotal": found["bytesTotal"]}
+    if found["here"]:
+        return said("ready", "", True, path=found["folder"], **size)
+    reason, fix = listed_missing(found, cache, engine.folder)
+    return said("not-cached", reason, False, fix=fix, **size)
+
+
 def _pull_request(table: ModelTable, revision: str | None, download: bool) -> dict[str, Any]:
     return {
         "op": "pull",
@@ -2627,10 +2671,15 @@ def pull_model(
         return {"cached": True, "engine": table.engine, "files": 0, "bytes": 0,
                 "downloaded": False, "nothingToPull": True}  # fmt: skip
     if table.runs_on is not None:
-        raise ValueError(
-            f"this wfpy cannot fetch the files of the engine '{table.engine}' yet: put them in "
-            "the model's folder yourself"
-        )
+        found = on_disk(table, resolved.host.env)
+        if found is None or found["state"] == "unchecked":
+            raise ValueError(f"this wfpy cannot fetch the files of the engine '{table.engine}' yet")
+        if found["state"] != "ready":
+            why = f"the model '{name}' is not on this machine: {found['reason']}"
+            raise ValueError("\n  ".join([why, *found.get("fix", [])]))
+        return {"cached": True, "engine": table.engine, "downloaded": False,
+                "path": found["path"], "files": found["filesTotal"],
+                "bytes": found["bytesTotal"]}  # fmt: skip
     model_id = _model_id(table)
     if Path(model_id).is_absolute() and (download or discard or not asks):
         raise ValueError(

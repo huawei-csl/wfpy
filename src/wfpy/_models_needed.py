@@ -65,6 +65,9 @@ class Entry:
     #: What a load of it would be asked beyond the model: ``forms`` (an
     #: agent gives it a reference), ``dtypeParts``; `refused_before_load`.
     asks: dict[str, Any] = dataclasses.field(default_factory=dict)
+    #: For a model of an engine of a folder, or a LoRA of one: its state read
+    #: from the disk, no host and none of the engine's code asked.
+    on_disk: Callable[[], dict[str, Any]] | None = None
 
     @property
     def held_back(self) -> bool:
@@ -207,11 +210,10 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                      "refusesRun": False}
                 )  # fmt: skip
                 continue
-            if table.runs_on is not None:
-                # An engine of a folder: one that lists no files fetches
-                # nothing, and for the others the load says what is not here.
-                continue
             key = str(load["key"])
+            if table.runs_on is not None:
+                _of_an_engine(models, loras, key, resolved, instance, load, found_loras, source)
+                continue
             entry = models.get(key)
             if entry is None:
                 entry = models[key] = _model_entry(
@@ -263,6 +265,43 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
     walk(plan, set(), "")
     needed.entries = [*models.values(), *loras.values()]
     return needed
+
+
+def _of_an_engine(
+    models: dict[str, Entry],
+    loras: dict[tuple[Any, ...], Entry],
+    key: str,
+    resolved: Any,
+    instance: str,
+    load: dict[str, Any],
+    found_loras: list[tuple[Any, float]],
+    source: str,
+) -> None:
+    """What an agent needs whose model runs on an engine of a folder. wfpy
+    fetches none of it yet, so no permission lets a run download it; an
+    engine that lists no files, and does not look itself, needs nothing."""
+    from wfpy import _generation_runtime as gen
+
+    table = resolved.model
+    if gen.on_disk(table, resolved.host.env) is None:
+        return
+    if key not in models:
+        entry = _model_entry(table, resolved, None, None, load, source, False)
+        entry.request, entry.host = None, resolved.host
+        entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or {}
+        models[key] = entry
+    models[key].row["agents"].append(instance)
+    for lora, _weight in found_loras:
+        lora_key = (resolved.host, lora.name, key)
+        if lora_key not in loras:
+            entry = _lora_entry(lora, resolved, key, source, False)
+            if entry.request is not None:
+                entry.request, unread = None, "only a run that loads the model looks for its files"
+                entry.on_disk = lambda: _said("unchecked", unread)
+            loras[lora_key] = entry
+        loras[lora_key].row["agents"].append(instance)
+    for entry in (models[key], *(e for k, e in loras.items() if k[-1] == key)):
+        entry.row.update(pull=None, mayDownload={"allowed": False, "by": None, "file": None})
 
 
 def _model_entry(
@@ -577,6 +616,9 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
         ):
             continue
         row = entry.row
+        if entry.on_disk is not None:
+            row.update(entry.on_disk())
+            continue
         if entry.request is None:
             path = Path(str(row["model"]))
             if row["kind"] == "lora":
@@ -737,6 +779,7 @@ def refusal(needed: Needed, source: str) -> str:
             )
         else:
             lines.append(f"    Detail: {_size_said(entry)}.")
+        lines += [f"    {line}" for line in row.get("fix") or []]
         if row["pull"]:
             pulls.append(shlex.join(_short_pull(row["pull"], source, here)))
             name = str(row["name"])
@@ -745,7 +788,12 @@ def refusal(needed: Needed, source: str) -> str:
     if missing:
         workflow = _shown_path(str(source)) if source else "<workflow>.py"
         them = "it" if len(missing) == 1 else "them"
-        lines.append("  This run may not download models. Do one of these:")
+        told = all(entry.row.get("fix") for entry in missing)
+        lines.append(
+            "  Then start the run again. Or do this:"
+            if told
+            else "  This run may not download models. Do one of these:"
+        )
         ways: list[tuple[str, str]] = []
         if pulls:
             # The ways the firing's refusal gives (`_generation_runtime._not_cached`),

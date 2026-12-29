@@ -382,7 +382,7 @@ wrong is never silently ignored.
 | `inputs` in it | yes | what it can be given: `text`, `reference`, `mask`, `video`, `sound` |
 | `needs` in it | no | those it cannot do without |
 | `writes` in it | no | `[makes.audio]` only: `true` for an engine that writes its sound files itself, without `job.write_sound` |
-| `[options]` | no | which of wfpy's options it takes: `steps = {}`, narrowed by `kinds`, `min`, `max`, `values`; `default` and `note` for a reader |
+| `[options]` | no | which of wfpy's options it takes: `steps = {}`, narrowed by `kinds`, `min`, `minExclusive`, `max`, `values`; `default` and `note` for a reader. A `min` is the least it takes, itself included; `minExclusive = true` leaves it out, as wfpy's own bound of `seconds` does (more than 0) |
 | `[extra]` | no | the engine's own options, reached as `options["extra"]`: `type`, and the same keys. `refused = "..."` names one it does not take and what to use. `"*" = {}` passes names it does not list on to `generate`, which checks them |
 | `[table]` | no | the keys of `[models.*]` it reads, beside wfpy's: `type`, `min`, `max`, `values`, `default`. `parts = true` lets `dtype` be a table by part |
 | `[[packages]]` | no | what the host's Python must have: `module`, and `pip` (what to install) or `say` (a sentence, where a command would be wrong). A package that only some models or files need is the engine's to ask for |
@@ -763,7 +763,7 @@ of the three engines need it, or if the driver could not be moved without it.
 | `job.holds(weights_mb=, call_mb=)` | what the model takes in all, for an engine without PyTorch, or after `generate` added a LoRA to it. In a `generate` the measured peak begins anew here, so that what was added is not counted twice |
 | `job.room(mb, what, advice="")` | asks for room in the middle of a generation (a LoRA), or refuses with `no-memory`, `advice` at its end |
 | `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels` |
-| `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the prompt, the seed and the steps in the file; refuses silence and samples that are no numbers (`blank-output`), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. Its range is -1 to 1, and what is past it is cut there |
+| `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the prompt, the seed and the agent's `steps` in the file (of one output, not the total `job.step` counts); refuses silence and samples that are no numbers (`blank-output`), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. Its range is -1 to 1, and what is past it is cut there |
 | `job.note(text, once=False)` | one line under the agent's name in the run's log; with `once`, one time a run for each agent |
 | `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
 | `job.host` | `name`, `device`, `threads`, `memory_mb`, `headroom_mb` of the host's table |
@@ -1046,7 +1046,9 @@ They are kept in the host's `WFPY_MODEL_CACHE`, or `~/.cache/wfpy/models`:
 
 ```
 files/<sha256>                         the bytes, once for every model that lists them
-files/<sha256>.wfpy-partial            a download that did not finish
+files/<sha256>.wfpy-partial            a download that did not finish: kept, and gone on with
+files/<sha256>.lock                    held by the process that fetches it
+files/<sha256>.<hex>.incomplete        the same download on a disk without locks: removed
 mmaudio/large_44k_v2-3f1c09aa/net.pth  a link to them, by the names of the data file
 ```
 
@@ -1058,12 +1060,23 @@ kept once.
 - **The fetch is wfpy's**, with the standard library, in the download process.
   It goes on where a stopped one ended, checks the hash, starts a file again
   once if it does not match, and only then gives it its name.
-- `token_env` is sent to the address's own host and not past a redirect to
-  another. Python's own redirect would carry it along, so ours removes it. Whose
+- **A token goes to one server**, which the data file names: `token_origin =
+  "https://huggingface.co"`. Every other address of the list is asked without
+  it, and a redirect to another server loses it: Python's own would carry it
+  along. An engine that lists files and takes a `token_env` must name it. Whose
   token goes where is under Trust and safety.
 - **The names are not trusted.** A name of a file, an id of a model and a hash
   become paths, so each is checked again where it does: a name that would leave
-  the folder, and an address that is not `https`, are refused.
+  the folder, and an address that is not `https`, are refused. `engine.toml` is
+  held to the same rules by the same code when it is read.
+- **Whether they are here is said before a run**, from the disk: `wfpy run`
+  refuses to start without them, and `models needed`, `list --check` and `pull`
+  say which are missing. An engine with a `look` of its own and no list is said
+  `not checked` there, never that nothing is missing.
+- **The code is `_listed_files.py`**, of the standard library alone: wfpy
+  imports it, and the host's processes load it by its path. Until the commands
+  are there (pull request 3), those places also say the folder each file is
+  saved in, as does a load of the model.
 - **Nothing else is fetched.** The model's process of such an engine has
   `HF_HUB_OFFLINE=1`, unless the person set that variable in `[hosts.*] env`,
   which wins. A library that wants a file the list lacks then says so at the
@@ -1324,7 +1337,8 @@ What limits who runs what:
 - `download = true` stays the user's to give.
 - **A token goes only where the file that names it points**, by the rule the
   `http-media` transport has (`key_fault`). A variable the user's file names in
-  `token_env` is sent to an address that the user's file names, or an engine the
+  `token_env` is sent to an address that the user's file names, or an engine
+  (its `token_origin`, for listed files) the
   user has: one of the user's file or an installed package. It is not sent to
   an address that a project's own engine folder chose, unless the user's file
   names that folder too. The run says so and asks for nothing. A variable the
@@ -1341,8 +1355,8 @@ network; that a file is what its author says it is. A hash proves only that it
 is the file the engine's author listed.
 
 Weights in Python's pickle format can run code when they are read. The driver
-loads safetensors only. Other models have nothing else, MMAudio among them. We
-propose that each model's process has `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1`, with
+loads safetensors only. Other models have nothing else, MMAudio among them.
+Each model's process therefore has `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1`, with
 which PyTorch reads such a file as data and refuses the rest, whatever the
 library asked. `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`, with which PyTorch would
 refuse every load beside it, is taken out of that process. Whoever sets either

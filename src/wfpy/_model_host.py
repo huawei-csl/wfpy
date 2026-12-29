@@ -9448,8 +9448,6 @@ class _NeedContext(Exception):
 #: The package a model's process makes of an engine's folder, so that
 #: ``engine.py`` imports a file beside it with a dot.
 _ENGINE_PACKAGE = "wfpy_engine"
-#: The codes that are the host's to give: an engine that gives one failed.
-_HOSTS_CODES = ("bad-request", "cancelled", "released")
 #: wfpy's own engine, beside this file.
 _FAKE_FOLDER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "engines", "fake")
 
@@ -9573,6 +9571,12 @@ class _EngineJob:
     def record(self, **facts: Any) -> None:
         self.facts.update(facts)
 
+    def steps_asked(self) -> int | None:
+        """The steps of one output, where the engine takes the option: what
+        `step` counts is all of them together."""
+        steps = self.option("steps")
+        return steps if isinstance(steps, int) and not isinstance(steps, bool) else None
+
     def wrote(self, output: dict[str, Any], **facts: Any) -> None:
         self.written[str(output["port"])] = facts
 
@@ -9595,7 +9599,7 @@ class _EngineJob:
             )
         made = _write_sound(
             sound, int(rate), output, self._asked["_message"], self._asked["options"],
-            str(self._asked["name"]), self.steps or None, self._cancel.cancelled.is_set,
+            str(self._asked["name"]), self.steps_asked(), self._cancel.cancelled.is_set,
         )  # fmt: skip
         self.wrote(output, **{k: v for k, v in made.items() if k not in ("port", "path", "bytes")})
 
@@ -9635,6 +9639,9 @@ def _sound_of_numbers(samples: Any, port: Any) -> _Sound:
 class FolderEngine(Engine):
     """The engine of a folder, in a model's process: `Engine`'s calls made
     of the functions of its ``engine.py``."""
+
+    #: The codes that are the host's to give: an engine that gives one failed.
+    hosts_codes: tuple[str, ...] = ("bad-request", "cancelled", "released")
 
     def __init__(self, folder: str) -> None:
         self.folder = folder
@@ -9731,7 +9738,7 @@ class FolderEngine(Engine):
         if isinstance(code, str) and code in ERROR_CODES and isinstance(message, str):
             lora = getattr(exc, "lora", None)
             untrusted = bool(getattr(exc, "untrusted", False))
-            if code in _HOSTS_CODES:
+            if code in self.hosts_codes:
                 code, untrusted = "failed", True
             return HostError(
                 code, message, untrusted=untrusted, lora=lora if isinstance(lora, str) else None
@@ -9807,7 +9814,9 @@ class FolderEngine(Engine):
         if os.path.isabs(asked["model"]):
             asked["folder"] = asked["model"]
         elif files:
-            asked["folder"] = _listed_folder(self.name, asked["model"], files)
+            asked["folder"] = _listed_folder(
+                self.name, asked["model"], files, self.folder, job.cancelled
+            )
         if "look" not in (self.about.get("answers") or []):
             return
         found = self._call("look", {**asked, "what": "model", "remote": False}, job) or {}
@@ -9945,7 +9954,8 @@ class FolderEngine(Engine):
             for o in outputs:
                 if os.path.exists(o["path"]):
                     os.remove(o["path"])
-        reply: dict[str, Any] = {"outputs": written, "steps": door.steps or None}
+        steps = door.steps_asked() or door.steps or None
+        reply: dict[str, Any] = {"outputs": written, "steps": steps}
         for key, value in (("notes", door.notes), ("notesOnce", door.notes_once)):
             if value:
                 reply[key] = value
@@ -10005,23 +10015,54 @@ def _lora_asked(lora: dict[str, Any]) -> dict[str, Any]:
     return {to: lora[key] for key, to in names.items() if key in lora}
 
 
-def _listed_folder(engine: str, model: str, files: dict[str, Any]) -> str:
-    """The folder of a model whose files the engine lists, in this host's
-    ``WFPY_MODEL_CACHE``, every one of its files there. They are put there by
-    hand until wfpy fetches them itself."""
-    root = os.environ.get("WFPY_MODEL_CACHE") or os.path.join("~", ".cache", "wfpy", "models")
-    key = json.dumps(sorted([name, str(entry["sha256"])] for name, entry in files.items()))
-    of_list = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
-    folder = os.path.join(os.path.abspath(os.path.expanduser(root)), engine, f"{model}-{of_list}")
-    for name, entry in files.items():
-        path = os.path.join(folder, *name.split("/"))
-        if not os.path.isfile(path) or os.path.getsize(path) != entry["bytes"]:
-            raise HostError(
-                "not-cached",
-                f"the file '{name}' of the model '{model}' is not on this machine, or is not "
-                f"whole. Its place is {path}",
-            )
-    return folder
+def _listed_files() -> Any:
+    """wfpy's store of the files an engine lists, ``_listed_files.py`` beside
+    this file, loaded by its path: a host's Python has no wfpy."""
+    name = "wfpy_listed_files"
+    if name not in sys.modules:
+        file = os.path.join(os.path.dirname(os.path.realpath(__file__)), "_listed_files.py")
+        spec = importlib.util.spec_from_file_location(name, file)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
+def _listed_folder(
+    engine: str, model: str, files: dict[str, Any], folder: str, cancelled: Callable[[], bool]
+) -> str:
+    """The folder of a model whose files the engine lists, every one of them
+    in it, or a refusal that says which are not here and where they go."""
+    store = _listed_files()
+    try:
+        listed = store.Listed(engine, model, files, store.cache_root(os.environ))
+        found = listed.look()
+        if found["here"]:
+            made: str = listed.make_folder(cancelled=cancelled)
+            return made
+    except store.Cancelled:
+        raise Cancelled() from None
+    except store.Refused as exc:
+        raise HostError(exc.code, exc.message) from None
+    reason, fix = listed_missing(found, listed.cache, folder)
+    raise HostError(
+        "not-cached",
+        "\n  ".join([f"the model '{model}' is not on this machine: {reason}", *fix]),
+    )
+
+
+def listed_missing(found: dict[str, Any], cache: str, folder: str) -> tuple[str, list[str]]:
+    """What is not here of the files an engine lists, by the store's look,
+    and what to do, a line each: said by a load, and by wfpy before a run."""
+    missing = [str(name) for name in found["missing"]]
+    names = ", ".join(missing[:3]) + (f" and {len(missing) - 3} more" if missing[3:] else "")
+    are = "is" if len(missing) == 1 else "are"
+    return f"{len(missing)} of its {found['filesTotal']} files {are} missing ({names})", [
+        "This wfpy cannot fetch them itself. Save each one in "
+        f"{os.path.join(cache, 'files')} under its sha256 as its name.",
+        f"Their addresses and sha256 are in {os.path.join(folder, 'engine.toml')}",
+    ]
 
 
 def _where_it_failed(exc: BaseException, folder: str) -> str:
@@ -10039,6 +10080,9 @@ class _FakeCues(FolderEngine):
     """Test hooks of wfpy's own ``fake`` engine, outside the contract: what
     its table asks that is about the host or about a look, and not about a
     model. Only its folder gets them (`_engine_in`)."""
+
+    #: ``fail`` gives every code, so that a test sees what wfpy says of each.
+    hosts_codes = ()
 
     def loras_missing(self, request: dict[str, Any], host: Host) -> bool:
         """``look_ms``: a slow look at the LoRAs' files (a cold cache)."""
