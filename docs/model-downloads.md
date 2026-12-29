@@ -18,7 +18,7 @@ raises.
 
 A download first asks the hub what it will fetch (huggingface_hub's own
 `dry_run`): the files, the size of each, and which are in the cache already.
-From then on every `downloading` event (one a second) carries:
+Once it has answered, every `downloading` event (one a second) carries:
 
 | Field | Type | What it is |
 | --- | --- | --- |
@@ -53,9 +53,11 @@ measured by the host whatever the hub says, so another process writing
 there at the same time is counted too), and `seconds` its time so far. The
 first event, which has `cache`, `model` and `revision`, says 0 of both. A
 LoRA's events add `lora` and `weightName`. Before the hub has answered (the
-first event), and with a huggingface_hub that has no `dry_run`, the fields of
-the table are absent, and `bytes` is the only figure, but for `bytesChecked`
-and `checking`, which such a hub's events have too once wfpy has begun to
+first event, and one more for each second its answer takes, the start of the
+download's process included), and with a huggingface_hub that has no
+`dry_run`, the fields of the table are absent, and `bytes` is the only
+figure, but for `bytesChecked` and
+`checking`, which such a hub's events have too once wfpy has begun to
 hold a continued file to its hash (nothing arrives during it, and it is
 progress all the same); once they are there,
 `bytesDone` is the one that says how far the download is, and `bytes` can
@@ -466,10 +468,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   the run (a host no `[hosts.*]` table declares, a LoRA name of no table,
   folder or hub id, a model no table defines): `agent`, `model`, `reason`,
   and `refusesRun`, true only for a model no table defines, which a run
-  refuses as it did before, and for one whose engine cannot be used, which
-  has a `refusal` too, an object as those of `refusals`, with the `command`
-  that installs the engine where there is one. Any other refuses nothing:
-  its firing fails with the same words.
+  refuses as it did before, and for one whose engine cannot be used. Each of
+  these two has a `refusal` too, an object as those of `refusals`, of `kind`
+  `model` or `engine`: its `reason` ("There is no model called 'nosuch'."),
+  its `fix` (the models there are, and the table to add), the `command` that
+  installs an engine where there is one, and its `detail`. Any other refuses
+  nothing: its firing fails with the same words.
 - `startsRun`: `missing` and `refused` empty and no `unread` entry that
   refuses a run.
 

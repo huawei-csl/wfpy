@@ -22,7 +22,10 @@ and Claude Code a turn as well.
   group `wfpy.engines`. A model whose engine is not there, or whose
   `engine.toml` has a mistake, is refused before the run, with what to write;
   the other models of the file are read. A package an engine needs and the
-  host lacks is named with the command that installs it. `engine =
+  host lacks is named with the command that installs it. An engine that cannot
+  be used stops nothing but the models that name it, and `[engines.fake]` is
+  refused, since `fake` is wfpy's own. A project's engine that takes the place
+  of an installed one, or of `diffusers`, is said once a run. `engine =
   "diffusers"`, and a table with no `engine`, are as before. The fake engine
   is the first such folder, `wfpy/engines/fake`. The contract is
   docs/proposals/engines.md.
@@ -44,7 +47,14 @@ and Claude Code a turn as well.
   class, since only an engine can make them: a sampler's name, a name of `extra`
   the engine sets itself, a picture given to a sound agent, and a picture with no
   text. An editor writes such an edit. The feature `agentTransports` has one
-  field more, `engines`: what each engine takes.
+  field more, `engines`: what each engine takes, or its `fault`. Its option
+  `roles` lists `video` and `sound`, for every kind, and says in `byExtension`
+  the role an extension has by itself. A prompt that names an input with the
+  extension of a video or a sound as text (`{in.Clip}`) is refused where the
+  class is made.
+- **A model name that is no model is refused in plain words**, "There is no
+  model called 'nosuch'.", with the models there are and the table to add, and
+  `wfpy models needed --json` gives it as a `refusal`, as it does the others.
 - **A run's record and events say what a generation made**: a picture's width
   and height, a sound's length, rate and channels, in `generated` of
   `run.wf-run.json` and of `agent.message.end`. A process that took a second or
@@ -1347,6 +1357,27 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- What wfpy does around a model's load and generation is now one code for
+  every engine, and six things differ from before:
+  - After a picture, the free memory held to `headroom_mb` is read once its
+    file is written, as after a video or a sound, not before. The figure in
+    the warning can differ by what other programs took or gave back meanwhile.
+  - A picture refused as `blank-output` no longer counts as the model's
+    largest generation, as a refused video already did not.
+  - A generation that made nothing (refused, cancelled or failed) and leaves
+    the model loaded gives PyTorch's cache back where one that ended well
+    does: on a Mac, under `memory_mb`, and past the budget. On a Mac the next
+    generation was measured from the memory the refused one had left, so its
+    `peakMb` was too low, and the check that two models fit could rest on it.
+  - Out of memory raised outside the pipeline's own call (while an output is
+    written, say) is said as `out-of-memory`, with what to do about it. It
+    was `failed`. The model stays loaded, as before.
+  - A load that fails gives its memory back whatever the reason. It did so
+    only where the device was out of memory or the library raised.
+  - An engine that names its unfinished downloads by a pattern wfpy does not
+    take (anything but `*.` and an ending, or the ending of a model's own
+    files, as `*.safetensors`) is told so once in the host's log: a stopped
+    download then leaves its unfinished files. No engine of wfpy's does.
 - Wan 2.2 TI2V-5B's sides are multiples of 32, not 16: its VAE's
   `scale_factor_spatial` is 16, and the pipeline would make 1280x704 of
   1280x720 with a warning only. The engine refused it already; `inspect`

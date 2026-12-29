@@ -2421,10 +2421,15 @@ def test_a_long_download_says_how_far_it_is(
     # model_index.json is in the cache before the hub's dry run: diffusers
     # fetched it first.
     index = (_snapshot(tmp_path, "org/vega") / "model_index.json").stat().st_size
-    assert (
+    plan = (
         f"i: downloading vega: 9 files, {gen._size(whole)}; 1 of them, {gen._size(index)}, "
         f"in the cache already; {gen._size(whole - index)} to fetch"
-    ) in printed, printed
+    )
+    # A hub that takes its time to answer has a line or more before the plan,
+    # with the bytes on disk alone (docs/model-downloads.md): what is said of
+    # how far it is, is said after it.
+    assert plan in printed, printed
+    printed = printed.partition(plan)[2]
     assert re.search(
         r"i: downloading vega: [\d,.]+ [KMG]B of [\d,.]+ [KMG]B \(\d+\.\d%\), \d of 9 files",
         printed,
@@ -5375,7 +5380,7 @@ def test_models_list_check_says_whether_each_model_would_load(
     assert _cli(monkeypatch, "models", "list", "--check") == 1
     said = capsys.readouterr().out
     assert "in the cache, and refused: org/pickled: the weights of unet " in said
-    assert "not checked: its host cannot run the diffusers engine: host 'bare'" in said
+    assert "not checked: its engine cannot be used: host 'bare'" in said
     assert "not checked: its host cannot start: model host 'lost' cannot start" in said
     # wfpy's words, as the fast path says them; never the hub's advice to
     # its caller ("pass 'local_files_only=False'").
@@ -6424,6 +6429,21 @@ def test_a_loras_adapter_counts_in_its_models_weights(tmp_path: Path, stub_pytho
     assert after - before == LORA_MB
 
 
+def test_a_loras_first_load_is_not_in_its_generations_figure(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The generation that loads a LoRA adds what the next one adds: the
+    LoRA's weights are the model's."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        first = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        second = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+    assert first["adaptersLoaded"] and "adaptersLoaded" not in second
+    assert first["peakMb"] == second["peakMb"]
+
+
 def test_release_forgets_the_models_adapters() -> None:
     """A released model's pipelines and adapters go together: an adapter
     left recorded would be taken as loaded into the pipeline made again."""
@@ -6937,6 +6957,8 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
     assert err.value.code == "out-of-memory"
     assert "options['vae_tiling'], on unless the agent turns it off" in str(err.value)
     assert 'an offload in [models.m] (offload = "model", then "sequential")' in str(err.value)
+    # Raised by the pipeline's own call: it is not called again.
+    assert "'m' was released, and its next firing loads it again" in str(err.value)
 
 
 def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) -> None:
@@ -8902,6 +8924,35 @@ def test_a_video_on_mps_gives_its_cache_back(tmp_path: Path, stub_python: str) -
     assert reply["peakMb"] - loaded["weightsMb"] == 330
 
 
+def test_a_refused_picture_on_mps_leaves_the_next_ones_figure_its_own(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A black picture, from numbers that are not finite at float16, is made
+    whole before it is refused: its cache goes back to the Mac as another's
+    does. Kept, it was the next picture's ground, which then measured
+    nothing, and an estimate under memory_mb = 900 said that this model of
+    1,002 MB fits."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 900},
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_DECODE_MB=200,
+        WFPY_STUB_NONFINITE="overflows",
+    ) as host:
+        host.request(_load(folder), timeout=60)
+        black = {**_generate(tmp_path, folder, 2), "prompt": "a lighthouse that overflows"}
+        with pytest.raises(ModelHostError) as err:
+            host.request(black, timeout=60)
+        reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+        estimate = host.request({"op": "estimate", "models": [_load(folder)]}, timeout=60)
+    assert err.value.code == "blank-output"
+    assert reply["peakMb"] == 1002
+    assert estimate["models"][0]["callMb"] == 500
+
+
 def test_an_offload_on_mps_is_refused_before_anything_is_loaded(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -9373,9 +9424,11 @@ def test_a_pull_of_a_name_that_only_has_a_grant_asks_no_hub(
     assert _cli(monkeypatch, "models", "pull", "vega32") == 1
     err = capsys.readouterr().err
     user = str(tmp_path / "config" / "wfpy" / "connectors.toml")
-    assert err.startswith("Error: model 'vega32' is no [models.*] table that defines a model")
-    assert f"[models.vega32] of {user} grants download" in err
-    assert len(err.splitlines()) == 1
+    lines = err.splitlines()
+    assert lines[0] == "Error: there is no model called 'vega32'."
+    assert lines[1].startswith("  The models here are vega. To add this one, say which model it")
+    assert lines[2:4] == ["    [models.vega32]", '    model = "org/name"']
+    assert f"[models.vega32] of {user} grants download" in lines[-1] and len(lines) == 6
     assert _asked_for(tmp_path, "vega32") == []
     assert not _snapshot(tmp_path, "vega32").exists()
 
@@ -9400,7 +9453,7 @@ def test_a_run_reads_a_grant_only_for_the_model_the_project_defines(
             source_path=source,
             allow_model_download=True,
         )
-    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert str(err.value).startswith("there is no model called 'vega32'. Agent ")
     assert _asked_for(tmp_path, "vega32") == []
 
 
@@ -9411,7 +9464,7 @@ def test_the_estimate_reads_no_table_that_only_grants(tmp_path: Path, stub_pytho
     source = _mac_project(tmp_path, stub_python)
     with pytest.raises(ValueError) as err:
         _run(_flow(_illustrator("vega"), _illustrator("vega32")), tmp_path, source)
-    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert str(err.value).startswith("there is no model called 'vega32'. Agent ")
     assert _asked_for(tmp_path, "vega32") == []
 
 
@@ -9589,8 +9642,8 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     """A run names its local agents' models before it starts: one that no
     table defines (here vega32, which only a grant names), inside a nested
     workflow, and on an agent no token would ever reach, refuses the run
-    before any firing, the project's vega not loaded, in one line that names
-    the agent, the name and the files read. ``wfpy run`` prints that line."""
+    before any firing, the project's vega not loaded, in words that name
+    the agent, the name and the files read. ``wfpy run`` prints them."""
     source = _mac_project(tmp_path, stub_python)
     Vega, Vega32 = _illustrator("vega"), _illustrator("vega32")
 
@@ -9616,14 +9669,13 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     assert type(err.value).__name__ == "Refusal"
     user = tmp_path / "config" / "wfpy" / "connectors.toml"
     workspace = Path(source).parent / ".wfpy" / "connectors.toml"
-    (line,) = str(err.value).splitlines()
-    assert line.startswith(
-        f"agent 'c/never' (Illustrate): model 'vega32' is no [models.*] table that defines a model "
-        f"(the run's connectors files, {user} and {workspace}, define vega)"
-    )
-    assert f"[models.vega32] of {user} grants download" in line
+    lines = str(err.value).splitlines()
+    assert lines[0] == "there is no model called 'vega32'. Agent 'c/never' uses it."
+    assert lines[1].startswith("  The models here are vega. ")
+    assert lines[-1].startswith(f"  Detail: wfpy read {user} and {workspace}; ")
+    assert f"[models.vega32] of {user} grants download" in lines[-1]
     assert _log(tmp_path) == []
-    # wfpy run: the same line, after "Error: ", and no traceback.
+    # wfpy run: the same, after "Error: ", and no traceback.
     flow = Path(source).parent / "named.py"
     flow.write_text(
         "from wfpy import File, Port, agent, connect, workflow\n"
@@ -9640,8 +9692,8 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     capsys.readouterr()
     assert _cli(monkeypatch, "run", str(flow)) == 1
     printed = capsys.readouterr().err
-    assert printed.startswith("Error: agent 'p' (P): model 'vega32' is no [models.*] table")
-    assert "Traceback" not in printed and len(printed.strip().splitlines()) == 1
+    assert printed.startswith("Error: there is no model called 'vega32'. Agent 'p' uses it.\n")
+    assert "Traceback" not in printed and len(printed.strip().splitlines()) == len(lines)
     assert _log(tmp_path) == []
 
 

@@ -76,7 +76,7 @@ else:  # Python 3.10: the standard library has no tomllib
 from wfpy._stdio_runtime import say
 
 if TYPE_CHECKING:
-    from wfpy._engines import Engine
+    from wfpy._engines import Engine, Finder
 
 #: The agents wfpy knows how to spawn without being told.
 KNOWN: dict[str, dict[str, Any]] = {
@@ -262,6 +262,40 @@ def files_read(start: str | Path | None) -> str:
         if path is not None:
             said.append(str(path) + ("" if path.is_file() else " (missing)"))
     return " and ".join(said)
+
+
+class Told(SettingRefused):
+    """A refusal in plain words that an editor shows in parts: ``reason`` says
+    what is wrong, ``fix`` what to do, ``command`` is a command to copy and
+    ``detail`` the technical facts. Its text is made of them, one to a line."""
+
+    def __init__(
+        self, reason: str, fix: str = "", *, command: str | None = None, detail: str | None = None
+    ) -> None:
+        self.reason, self.fix, self.command, self.detail = reason, fix, command, detail
+        super().__init__(self.said())
+
+    def said(self, more: str = "") -> str:
+        """The text, ``more`` a sentence after the reason."""
+        reason = self.reason
+        if reason.startswith(("The ", "There ")):  # after "Error: "
+            reason = reason[:1].lower() + reason[1:]
+        lines = [f"{reason} {more}".rstrip()]
+        lines += [f"  {line}" for line in self.fix.splitlines()]
+        if self.command and self.command not in self.fix:
+            lines.append(f"  {self.command}")
+        if self.detail:
+            lines.append(f"  Detail: {self.detail}")
+        return "\n".join(lines)
+
+
+def file_to_write(
+    start: str | Path | None, *, user: Path | None = None, workspace: Path | None = None
+) -> Path:
+    """The connectors file a person adds a table to, for a run from
+    ``start``: the project's, or their own where there is no project."""
+    file = workspace if workspace is not None else workspace_file(workspace_root(start))
+    return file or (user if user is not None else user_file())
 
 
 class Refusal(SettingRefused):
@@ -944,8 +978,12 @@ def load_engines(
     for name, (table, source, files) in _merged_tables("engines", start, user, workspace).items():
         read = _Table("engines", name, table, files)
         if name in RESERVED:
+            its = {
+                "fake": "wfpy's own engine, for tests and examples",
+                "http": "the engine of a model that a server runs",
+            }[name]
             raise SettingRefused(
-                f"{read.where('path')}: '{name}' is wfpy's own name. Give the engine another"
+                f"{read.where('path')}: '{name}' is {its}. Give yours another name"
             )
         read.check(_ENGINE_KEYS)
         text = os.path.expanduser(str(table.get("path") or ""))
@@ -1058,8 +1096,11 @@ def _grant(read: _Table, keys: dict[str, Any], what: str) -> Grant:
 def _models(
     start: str | Path | None, user: Path | None, workspace: Path | None
 ) -> tuple[dict[str, ModelTable], list[Grant]]:
+    from wfpy import _engines
+
     found: dict[str, ModelTable] = {}
     grants: list[Grant] = []
+    engines = _engines.Finder(start, user=user, workspace=workspace)
     user_path = user if user is not None else user_file()
     ws_path = workspace if workspace is not None else _workspace_of(start)
     project = _project_of(ws_path)
@@ -1097,7 +1138,7 @@ def _models(
         if engine == "http":
             found[name] = _http_model(read, source, user_path)
             continue
-        runs_on, fault = _engine_of(name, engine, start, user, workspace)
+        runs_on, fault = _engine_of(engines, name, engine)
         model, values = table.get("model", ""), ""
         if runs_on is not None:
             model, values = _held_to_its_engine(read, runs_on)
@@ -1138,14 +1179,14 @@ def _models(
 
 
 def _engine_of(
-    model: str, engine: str, start: str | Path | None, user: Path | None, workspace: Path | None
+    engines: Finder, model: str, engine: str
 ) -> tuple[Engine | None, Exception | None]:
     """The engine of the table ``model``, or why there is none to use; None
     and None for the default one, whose keys are ``_MODEL_KEYS``."""
     from wfpy import _engines
 
     try:
-        return _engines.find(engine, start, model=model, user=user, workspace=workspace), None
+        return engines.find(engine, model), None
     except _engines.EngineRefused as exc:
         return None, exc
 

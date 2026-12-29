@@ -226,6 +226,31 @@ def test_a_pull_fetches_the_files_and_a_second_one_asks_for_nothing(
     assert not _log(project.engine), "a pull ran the engine's code"
 
 
+def test_an_engine_that_cannot_be_used_stops_no_other_models_files(
+    project: Project, capsys: pytest.CaptureFixture[str], hosts: list[ModelHost]
+) -> None:
+    """A mistake is its engine's alone: its own model's pull says it, with
+    no host, and the files of another engine's model are fetched, checked and
+    said as if it were not there."""
+    _engine(project.folder / "engines" / "horn", CODE, DATA + "[options.stpes]\n")
+    project.tables("[engines.horn]", 'path = "engines/horn"', "[models.toot]", 'engine = "horn"')
+    fault = "the engine 'horn' has a mistake in its engine.toml."
+    status, said = _wfpy(capsys, "models", "pull", "toot")
+    assert status == 1 and said.startswith("Error: ") and fault in said, said
+    assert "wfpy has no option of that name." in said and "Traceback" not in said
+    assert not hosts
+    project.place()
+    status, said = _wfpy(capsys, "models", "list", "--check")
+    assert status == 1 and said.count(fault) == 1, said
+    assert "checking 3 MB of files placed by hand" in said and "hum" in said
+    (project.cache / "files" / sha(VOICE)).unlink()
+    status, said = _wfpy(capsys, "models", "pull", "hum")
+    assert status == 0 and "hum: pulled: 2 files, 3 MB, in " in said, said
+    assert len(project.server.asked) == 1
+    status, said = _wfpy(capsys, "models", "needed", "flow.py")
+    assert status == 0 and "for hum: in the cache" in said and "horn" not in said, said
+
+
 def test_a_pull_says_the_fields_of_the_contract(project: Project) -> None:
     """Every line of ``--json-lines`` is one of the three the document has,
     with its fields, those of a hub's download among them. The server sends
@@ -479,7 +504,9 @@ def test_the_end_of_a_hosts_group_by_wfpy_keeps_what_arrived(
     thread, ended = _pulling(project, [])
     until(lambda: ended or lf._size(str(project.part())) == PART)
     (host,) = hosts
-    assert host.pid is not None and str(project.cache) in host._download_caches
+    assert host.pid is not None
+    # The only files its end removes: the store's own that no fetch goes on from.
+    assert host._download_caches == {(str(project.cache), "*" + lf.OWN_SUFFIX)}
     (download,) = _processes(host.pid).values()
     host.kill()
     assert not _alive(download) and not _alive(host.pid)

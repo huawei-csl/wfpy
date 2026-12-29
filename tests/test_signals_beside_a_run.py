@@ -30,18 +30,23 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
 SRC = Path(wfpy.__file__).resolve().parent.parent
 
 
+#: A child as a terminal starts it: SIGINT's handler Python's own. A job a
+#: script puts in the background, its pytest too, starts with SIGINT ignored,
+#: and so do its children; ``run()`` then takes no wakeup descriptor.
+_BOOT = (
+    "import signal, sys, runpy; signal.signal(signal.SIGINT, signal.default_int_handler); "
+    "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+)
+
+
 def _python(tmp_path: Path, script: str, *args: str) -> dict:
     """Run ``script`` in a child Python with SIGINT's default Python handler,
     and the JSON its last line prints."""
     path = tmp_path / "probe.py"
     path.write_text(script)
     env = {**os.environ, "PYTHONPATH": str(SRC)}
-    boot = (
-        "import signal, sys, runpy; signal.signal(signal.SIGINT, signal.default_int_handler); "
-        "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
-    )
     done = subprocess.run(
-        [sys.executable, "-c", boot, str(path), *args],
+        [sys.executable, "-c", _BOOT, str(path), *args],
         capture_output=True,
         text=True,
         cwd=tmp_path,
@@ -317,14 +322,12 @@ print(json.dumps({"run": result, "back": signal.set_wakeup_fd(-1) == write_end})
 """
 
 
-def test_a_program_s_quiet_descriptor_is_put_back_with_the_default_flag(tmp_path: Path) -> None:
-    """What a run cannot keep: Python has no call that reads a descriptor's
-    ``warn_on_full_buffer``, so the program's descriptor is put back with
-    the default, and a full buffer is said after the run, not before."""
+def _quiet(tmp_path: Path, boot: str) -> tuple[str, str]:
+    """What the script says on stderr before its run, and after it."""
     path = tmp_path / "quiet.py"
     path.write_text(_QUIET)
     done = subprocess.run(
-        [sys.executable, str(path)],
+        [sys.executable, "-c", boot, str(path)],
         capture_output=True,
         text=True,
         cwd=tmp_path,
@@ -333,7 +336,21 @@ def test_a_program_s_quiet_descriptor_is_put_back_with_the_default_flag(tmp_path
     )
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout.strip().splitlines()[-1]) == {"run": {"Out": [1]}, "back": True}
-    before = done.stderr.split("-- before")[0]
-    after = done.stderr.split("-- after")[1].split("-- end")[0]
+    before, after = done.stderr.split("-- before")[0], done.stderr.split("-- after")[1]
+    return before, after.split("-- end")[0]
+
+
+def test_a_program_s_quiet_descriptor_is_put_back_with_the_default_flag(tmp_path: Path) -> None:
+    """What a run cannot keep: Python has no call that reads a descriptor's
+    ``warn_on_full_buffer``, so the program's descriptor is put back with
+    the default, and a full buffer is said after the run, not before."""
+    before, after = _quiet(tmp_path, _BOOT)
     assert "signal wakeup fd" not in before
     assert "signal wakeup fd" in after
+
+
+def test_a_program_that_ignores_sigint_keeps_its_descriptor_as_it_is(tmp_path: Path) -> None:
+    """A run takes no descriptor where SIGINT is ignored (a job a script put
+    in the background): the program's stays, its flag too."""
+    before, after = _quiet(tmp_path, _BOOT.replace("default_int_handler", "SIG_IGN"))
+    assert "signal wakeup fd" not in before + after

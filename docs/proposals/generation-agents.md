@@ -1107,13 +1107,13 @@ reads a `cancel` while a generation runs.
 | `{"op": "search", "request": ...}`, `{"op": "inspect", "request": ...}` | the host's `search` and `inspect`, in a process of their own that loads nothing and ends with them: the hub's library and diffusers imported, the hub asked, a dry look asked of the host's downloads (`ask` `download`, `dryRun`) | as the host's |
 | `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go; and, without `memory_mb`, before another model generates, for an idle process that kept the cache of its own last generation) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device`; on `mps`, once the process has asked for room, `free` null, `contextMb` 0, `contextFrom` `mps` and `device`, and no other figure (the room there is `memory_mb`'s, counted from the `figures` of each process's last load, generation or release), and `trim` is not read (the process gives its cache back after each generation and release); on the CPU, or a process that has asked for none, `freeMb` null, and `device` when `create` (the estimate's line names it) |
 | `{"op": "cancel", "target": ...}` | marks request `target` | none |
-| `{"op": "answer", "target": ..., ...}` | the host's answer to an `ask` | none |
+| `{"op": "answer", "target": ..., "number": ..., ...}` | the host's answer to the `ask` of that number: two threads of an engine may ask at once | none |
 
 | event (worker to host) | when |
 | --- | --- |
 | the events of a load, a generation or a pull (`loading`, `step`, `checking`) | as the host's own; the host sends them on to wfpy with the id of wfpy's request |
-| `ask` (`room`, with `weightsMb`, `device`, `lora`, and `contextMb` and `contextFrom` once the worker holds a context) | before a load's or a LoRA's weights go to the device; the host answers once the room is made, or that the worker should make its context first (`context`), or with the error |
-| `ask` (`download`, with the request and the cache) | before a download; the host answers when its download process has ended |
+| `ask` (each with its `number`; `room`, with `weightsMb`, `device`, `lora`, and `contextMb` and `contextFrom` once the worker holds a context) | before a load's or a LoRA's weights go to the device; the host answers once the room is made, or that the worker should make its context first (`context`), or with the error |
+| `ask` (`download`, with the request, the cache, the pattern of its partial files there, `partials`, and the folder whose bytes are what it has fetched, `written`) | before a download; the host answers when its download process has ended |
 | `crash` (wfpy's own fake engine only) | the fake engine's `crash_at_step`: the host ends with the status given |
 
 A worker is started for an engine by its name (`--worker diffusers <host
@@ -1123,7 +1123,13 @@ what wfpy read of its `engine.toml` (the `engine` of the request): the
 packages and the Python looked for before the code is run, the functions the
 file says it has, the defaults of its options and its listed files. A worker
 reads its requests from a descriptor of its own, and descriptor 0 is the null
-device: a program that an engine starts reads none of them.
+device: a program that an engine starts reads none of them. A process that an
+engine forks has the null device in place of both pipes, since the host reads a
+worker's end as the end of its pipe. A worker whose engine closed the pipe is
+killed after `WORKER_END_S` where its read of the next request already waited,
+and otherwise ends by itself with status 88 (`PIPE_CLOSED`), which no `sys.exit`
+of an engine gives: that is caught, and said as the engine's failure. Both are
+said with "after its code closed the pipe to the host".
 
 **What it costs, measured on the GV100** (the host's Python 3.14.4, torch
 2.14.1+cu126, diffusers 0.43.0):
@@ -1201,7 +1207,7 @@ that wfpy does not see (see Each model in a process of its own).
 | `{"op": "estimate", "models": [<load request>...]}` | loads nothing: for each model, its weights as the load's check estimates them (from its files, without a download), its largest generation and its load's time if it has run in this host, and whether the set fits the room (see Residency) | `models` (`key`, `name`, `offload`, `residency`, `loaded`, `weightsMb`, `callMb`, `loadMs`, and `why` where the weights are not known), `contextMb` (on CUDA, the context each model's process holds, counted in `needMb`), `capacityMb` (the room, less the weights of the host's models that the request does not name: another run's), `capacity` (the room in words), `needMb`, `fits` (`null` when not known), `device` (`null` for an engine that reads none, as the fake one), `maxConcurrent` |
 | `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}], "firing": ...}` | waits for the model's lock and a slot on the device, and, without its `firing`'s token, behind a load that waits for its model's room; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can; a video with one call for each output, the step events counted across them, and a cancel taken at the end of a step or between two outputs); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames, and for a video `fps`, `seed`, `framesMade` (the frames the pipeline made; `frames` is the file's, a GIF's read back), `fileFps` (a GIF's rate when its frame time does not give `fps`), `fpsFrom` (`agent`, `call`, `family` or `wfpy`) and `ms` (the port's own call and write)), for a video `vaeTiling` (whether its VAE tiled), `framesAsked` when the frames made are not `options.frames`, and `framesRule` where a rule holds for every count, and `notes`, `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it, in the model's own process, for a model without an offload; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `othersMb` (what the host's other model processes held, counted against `memory_mb`), `freeMb` for the headroom, `device`, `message`); `releasedAfter` (`name`, `weightsMb`, `idleS`, `residency`, and `callMb` and `memoryNow` where the engine gives them) for a model released after its firing (`residency = "firing"`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
-| `{"op": "release", "key": ...}` | drops the model inside its process and empties PyTorch's cache there; the process stays, empty, for the model's next load | `released`, and `memoryNow` where the engine gives it: what PyTorch in the model's process holds of the device now |
+| `{"op": "release", "key": ...}` | drops the model inside its process and empties PyTorch's cache there; the process stays, empty, for the model's next load | `released`, and `memoryNow` where the engine gives it: what PyTorch in the model's process holds of the device now; `failed`, an error's object (see below), where the engine's own release raised, for which the process was ended |
 | `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "discard": ..., "kind": "lora", "weightName": ..., "key": ..., "sizes": ..., "forms": ["image-to-video"], "tasks": {"<agent>": "text-to-image", ...}}` | of an engine of a folder that lists its files, `engine` is the object of a `load`, with `name`, `model`, `download`, `tokenEnv` and `tokenOrigin` beside it and nothing else: the files are looked for in wfpy's cache and downloaded where `download` is true, with no model's process and none of the engine's code; of the hub: with `forms`, `dtypeParts` or `tasks` (what each agent asks of the model's class), what a load would refuse of them is asked too (`refused_before_load`: from the noted folder with the standard library where it can be, else in the model's own process; with `formsWhereNamed`, `list --check`'s, a form only of a class `VIDEO_IMAGE_FORMS` names; with `hubLook`, for a model not in the cache, from the hub's configs), and a folder (`model` a path) is read where it is, `download` false; says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); with `discard` (a model's), removes what a download that did not finish kept and looks no further; with `key` (a model's load key, `wfpy models needed` and a run's check before it starts) and no `download`, is answered by the host alone where the note of the library's verdict holds (`noted` true; docs/model-downloads.md) or the cache has no folder of the model, and otherwise looks in the model's own process, which stays, empty and warm, for its load; with `sizes`, and the model or LoRA not in the cache, asks the hub what a download would fetch (a download process run with `dryRun`, which stops once the hub has said it, fetches nothing and writes no note) and says it in the event `planned` (the fields of `downloading` that say what a download fetches: `filesTotal`, `bytesTotal`, `sizesUnknown`, ...), none where the look fails, then `downloaded` with `bytes` 0, each of the look's events with `dryRun` true (no download state in the client: the look is bounded by `load_timeout_s`, not `download_stall_s`); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`, and `unfinished` (`filesTotal`, `filesHave`, `bytesTotal`, `bytesHave`, `sizesUnknown`, `partialsKept`, `bytesKept`, `startedAt`); `refusedAtLoad` (`{"image-to-video": <why>, "dtype": <why>, "packages": <why>, "inputs": <why>, "task": <why>, "size": <why>, "length": <why>}`) for what the load would refuse, with `refusedAtLoadParts`, the facts of each by the same key (`case`: `no-image`, `unread`, `package`, `no-such-part`, `part-takes-no-dtype`; `packages`, `host`, `install`, `part`, `parts`, `takes`, `dtype`), from which wfpy makes the person's words (`refusals`, docs/model-downloads.md), `refusedUnread` where the hub's configs could not be read, `hubLooked` where they were asked; with `discard`, `discarded` (that `unfinished`, or null) where the note of a download of wfpy's is beside it (see Downloads); `cache` |
 | `{"op": "search", "engine": "diffusers", "words": [...], "task": ..., "limit": ...}` | `wfpy models search`: the hub's listing of diffusers models for the words, under the task's pipeline tag (`HUB_TASKS`), most downloaded first, in a worker of its own; each with the engine's verdict on the class the listing names (`_form_verdict`: the load's checks of the class, and the class the auto pipelines make by diffusers' `_get_task_class`); no weight fetched, nothing written | `task`, `words`, `models` (docs/model-downloads.md) |
 | `{"op": "inspect", "engine": "diffusers", "model": ..., "revision": ..., "variant": ..., "preferVariant": ..., "tokenEnv": ...}` | `wfpy models inspect`: one repository's facts, its `model_index.json` and card read through a cache of their own (removed after), the load's checks applied to that index and the hub's file listing (`_check_listing`, `_check_tokenizers`), the host's device and memory, the weights' bytes once loaded from each file's safetensors header on the hub (`_header_bytes`, as a load counts them), a token given as a pull gives it (`tokenEnv`, else none), and what a pull would fetch, all for `variant`, else for `preferVariant` where the repository has it by the dry look of `sizes` (said in the event `planned`; through a cache of its own where the model has no folder in the host's cache), in a worker of its own; no weight fetched, nothing written | the repository's facts, `forms`, `checks`, `weights`, `machine`, `card` (docs/model-downloads.md) |
@@ -1210,10 +1216,12 @@ The host answers every request at once, with its reply or with an event, so
 that wfpy can tell a host that works from one that does not answer. A `load`
 that loads sends `loading` first, and a `pull` sends `checking`. A download,
 in a load or a pull, sends `downloading` when it starts (with the model, the
-revision and the cache, the only folder in which wfpy's end of the host's
-group removes partial files; for a LoRA its `lora` name and `weightName` too; for the files an engine lists
-the cache is wfpy's own, and only parts nobody can go on from are removed),
-then every second with `bytes` and `seconds` so far,
+revision, the cache, `cache`, the only folder in which wfpy's end of the host's
+group removes partial files, and the pattern of their names, `partials`, which
+the engine gives, `*.incomplete` for the Hugging Face hub's; for the files an
+engine lists the two are those of wfpy's own cache, where that pattern names
+only parts nobody can go on from; for a LoRA its `lora` name and `weightName`
+too), then every second with `bytes` and `seconds` so far,
 and `downloaded` at its end. Once the hub has said what the download will
 fetch (its `dry_run`, before the first byte), each `downloading` also has
 `filesTotal`, `filesCached`, `filesDone`, `bytesTotal`, `sizesUnknown`,
@@ -1257,7 +1265,13 @@ something, it outlasts it many times over (a start of 20 s against one of under
 expected.
 
 An error is `{"id": ..., "ok": false, "error": {"code": ..., "message": ...}}`,
-and `lora` beside them names the LoRA an error is of, where it is one.
+and `lora` beside them names the LoRA an error is of, where it is one. `where`
+beside them, `{"file": "engine.py", "line": 12, "function": "load"}`, is the line
+of an engine's own code that failed (engines.md), for whoever writes the engine:
+`file` is its path in the engine's folder, and a file Python cannot read has no
+`function`. The message a person reads does not repeat it. `ended`, true
+beside `cancelled`, says that the request did not stop by itself, so that its
+model's process was ended; wfpy says so in place of "at the end of a step".
 Each code comes with a message written for the person who reads the run's log:
 
 | code | when |
@@ -1271,7 +1285,7 @@ Each code comes with a message written for the person who reads the run's log:
 | `download-failed` | the download was allowed and failed (the network error is quoted) |
 | `unsafe-model` | the model has no safetensors weights for each of its parts, asks for code of its own, or names a pipeline or a component class that diffusers and transformers do not define (see Safety) |
 | `no-memory` | a load that does not fit, with every model its residency allows released (see The pool in the host and Residency) |
-| `out-of-memory` | the device ran out of memory during a load or a generation; after a generation's, the model is released (see Engines) |
+| `out-of-memory` | the device ran out of memory during a load or a generation; where the pipeline's own call raised it the model is released (see Engines), and where another step of the generation did (an output's writing) it is kept |
 | `bad-input` | a reference or a mask that cannot be read as an image, or whose white wfpy cannot know (32-bit integers beyond 0..65,535, floating point) |
 | `cancelled` | the request was cancelled |
 | `lora-mismatch` | a LoRA does not fit the model whole: diffusers refused its file while loading it (matrices of other sides, or none of its layers in the model), loaded it into no part of the model (no key of the model's parts), or loaded it in part (some of its layers in the model, the message gives the counts). What was put in is taken out; the model is kept, without the LoRA (see LoRAs) |
@@ -1708,7 +1722,9 @@ peak would start from it: once the files of a generation past the budget
 are written, or of any generation under `memory_mb` (above), the model's
 process gives the cache back (a collection, then `torch.cuda.empty_cache`),
 so that a later generation is said only if its own peak goes past the
-budget. A generation past it still gives its files,
+budget. A generation that was refused, cancelled or failed, and leaves the
+model loaded, gives it back at the same places: on a Mac the next one would
+be measured from what it left. A generation past the budget still gives its files,
 and its reply carries `overBudget`: the setting, the limit, the peak held
 and allocated, by how much, what the host holds once the cache is given
 back, and a message with those figures. The run says it in one line, with the host, the setting
@@ -2483,8 +2499,12 @@ until each of its processes is stopped (`GROUP_STOPPED_WAIT_S`, 0.5 s),
 reads which partial files they have open, kills the group, removes those
 files, and waits for the killed processes to be gone (`GROUP_GONE_WAIT_S`,
 2 s, after which it logs a warning naming them). It removes a file only in
-a cache the host named for a download (the `cache` of its `downloading`
-event, kept for each host), and only while its path names the file the
+a cache the host named for a download, and named as the host said (the
+`cache` and the `partials` of its `downloading` event, kept for each host; a
+pattern that is not `*.` and a suffix, or whose suffix is a model file's, as
+`.safetensors` or `.json` (`MODEL_FILE_ENDS`), removes nothing, since it could
+name weights a model's process has open, and the host says so once in its
+log), and only while its path names the file the
 process held when it was stopped (the same device and inode): a process of
 the group can hold open a link to a user's file whose name ends in
 `.incomplete`, which the first version removed. `WFPY_GROUP_END_TRACE`
@@ -4494,7 +4514,7 @@ token's value.
 The IDE draws an agent's fields from the export. For a generation agent, most
 of them mean nothing (see The decorator).
 
-- **The sidecar gives the feature `agentTransports`**, in `sidecar.FEATURES`
+- **The sidecar gives the feature `agentTransports`**, in `sidecar.features()`
   (`sidecar.py`, built by `_generation_runtime.agent_transports`). It is not
   a flag: an IDE that reads flags as `features[name] === true` reads it as
   no flag. Its content, versioned (`version`), is:
