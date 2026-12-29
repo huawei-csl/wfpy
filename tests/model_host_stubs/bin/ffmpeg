@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""A stand-in for imageio-ffmpeg's ffmpeg, for the sound writer: reads a
+16-bit WAV given by ``-i``, and writes the file named last with the head
+of the format its extension names (fLaC, ID3, OggS), then the facts it was
+given as JSON (the WAV's rate, channels and frames, and ``-metadata``'s
+``comment``), as the real one chooses its format by the extension. Records
+its call and its pid in ``WFPY_STUB_LOG``; ``WFPY_STUB_FFMPEG_FAILS``
+makes it fail as ffmpeg does, a line on stderr and status 1 (``bytes``: a
+line that is not UTF-8, as ffmpeg writes a file name in the system's own
+encoding); ``WFPY_STUB_FFMPEG_SLEEP`` makes it wait that many seconds
+first, as a long encode does."""
+
+import json
+import os
+import sys
+import time
+import wave
+
+HEADS = {".flac": b"fLaC", ".mp3": b"ID3\x04", ".ogg": b"OggS"}
+
+
+def main(argv):
+    given = argv[argv.index("-i") + 1]
+    comment = None
+    if "-metadata" in argv:
+        comment = argv[argv.index("-metadata") + 1].partition("=")[2]
+    out = argv[-1]
+    log = os.environ.get("WFPY_STUB_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps({"event": "ffmpeg", "argv": argv[1:], "pid": os.getpid()}) + "\n")
+    time.sleep(float(os.environ.get("WFPY_STUB_FFMPEG_SLEEP") or 0))
+    fails = os.environ.get("WFPY_STUB_FFMPEG_FAILS")
+    if fails == "bytes":
+        sys.stderr.buffer.write(b"/runs/caf\xe9.ogg: Invalid argument\n")
+        return 1
+    if fails:
+        sys.stderr.write(f"{out}: Invalid argument\n")
+        return 1
+    ext = os.path.splitext(out)[1].lower()
+    if ext not in HEADS:
+        sys.stderr.write(f"Unable to choose an output format for '{out}'\n")
+        return 1
+    with wave.open(given, "rb") as read:
+        facts = {
+            "rate": read.getframerate(),
+            "channels": read.getnchannels(),
+            "frames": read.getnframes(),
+            "comment": comment,
+        }
+    with open(out, "wb") as fp:
+        fp.write(HEADS[ext] + json.dumps(facts).encode())
+    return 0
+
+
+sys.exit(main(sys.argv))

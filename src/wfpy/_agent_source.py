@@ -55,9 +55,8 @@ from typing import TYPE_CHECKING, Any
 
 from wfpy._generation_runtime import (
     DEFAULT_TIMEOUT_MS,
-    IMAGE_EXTS,
-    VIDEO_EXTS,
     generation_transport,
+    kind_of,
 )
 
 if TYPE_CHECKING:
@@ -754,13 +753,7 @@ def output_kind(ports: Sequence[dict[str, Any]]) -> tuple[str | None, str | None
         if not port["isFile"]:
             return None, None
         exts.append(str(port.get("ext") or "").strip().lower())
-    if not exts:
-        return None, None
-    if all(ext in IMAGE_EXTS for ext in exts):
-        return "image", None
-    if all(ext in VIDEO_EXTS for ext in exts):
-        return "video", None
-    return None, None
+    return kind_of(exts), None
 
 
 def static_agent_meta(

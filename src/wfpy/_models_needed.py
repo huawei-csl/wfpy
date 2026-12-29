@@ -16,8 +16,8 @@ nothing: the entry says its state, and the firing says it as before. An
 agent whose model the reading cannot resolve (its host table missing, a
 LoRA's name of no table, folder or hub id) is an ``unread`` entry, and
 refuses nothing either: its firing fails with the same words. Only a model
-no table defines refuses the run (``LocalModels.refuse_unknown``), as
-before; ``unread`` says it with ``refusesRun``.
+no table defines refuses the run (``LocalModels.refuse_unknown``);
+``unread`` says it with ``refusesRun``.
 """
 
 from __future__ import annotations
@@ -224,6 +224,12 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 sizes = dict(entry.asks.get("frameSizes") or {})
                 sizes[instance] = str(agent_options["size"])
                 entry.asks["frameSizes"] = sizes
+            if medium == "audio" and agent_options.get("seconds") is not None:
+                # A length the model may not make: its configs say before
+                # any weight (`_model_host.longest_sound`).
+                lengths = dict(entry.asks.get("seconds") or {})
+                lengths[instance] = float(agent_options["seconds"])
+                entry.asks["seconds"] = lengths
             if entry.asks_the_load:
                 # Asked with the model: what its load would refuse refuses
                 # the run as a missing model does.
@@ -711,12 +717,12 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
     """Each refusal of a model's load (``refusedAtLoad``) as a person reads
     it, one object each (``refusals`` in ``models needed --json`` and
     ``list --check --json``): ``kind`` (``image-to-video``, ``dtype``,
-    ``packages``, ``inputs``, ``size``), ``agent`` (the agent refused, or None where the refusal
-    is the model's, any agent of it, or no agent is named, as in ``list
-    --check``), ``agents`` (the model's agents in the workflow), ``model``
-    (the table's name), ``reason`` (plain sentences: who, and what is
-    wrong), ``fix`` (what to do), ``command`` (a command to copy that
-    fixes it, or None), ``check`` (a command that checks a model, or None)
+    ``packages``, ``inputs``, ``size``, ``length``), ``agent`` (the agent
+    refused, or None where the refusal is the model's, any agent of it, or
+    no agent is named, as in ``list --check``), ``agents`` (the model's
+    agents in the workflow), ``model`` (the table's name), ``reason`` (plain
+    sentences: who, and what is wrong), ``fix`` (what to do), ``command``
+    (a command to copy that fixes it, or None), ``check`` (a command that checks a model, or None)
     and ``detail`` (the technical facts: the load's own words). Made from
     the host's facts (``refusedAtLoadParts``); the text of a refusal is
     made from these (`refusal_lines`), so the two never differ."""
@@ -817,17 +823,42 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
             listed = " and ".join(repr(a) for a in facts.get("arguments") or [])
             one(kind, None,
                 f"{who(None, '')} It needs {listed} every time it makes something, which a "
-                "wfpy agent cannot give: an agent gives a prompt, and a picture or a mask.",
+                "wfpy agent cannot give: "
+                + ("a sound agent gives a prompt." if facts.get("sound")
+                   else "an agent gives a prompt, and a picture or a mask."),
                 "Choose another model.")  # fmt: skip
         elif kind == "size":
             multiple = facts.get("multiple")
             nearest = dict(facts.get("takes") or {})
-            for agent, size in sorted(dict(facts.get("asked") or {}).items()):
+            wanted = sorted(dict(facts.get("asked") or {}).items())
+            for agent, size in wanted if by_agent else [(None, None)]:
+                if agent is None:
+                    reason = (
+                        f"{who(None, '')} This model makes frames whose sides are multiples "
+                        f"of {multiple}."
+                    )
+                    fix = f"Use sides that are multiples of {multiple} in options['size']."
+                    one(kind, None, reason, fix)
+                    continue
                 use = " or ".join(nearest.get(agent) or [])
                 one(kind, agent,
                     f"{who(agent)} This model makes frames whose sides are multiples of "
                     f"{multiple}, and '{agent}' asks for {size}.",
                     f"Use {use} in options['size'] of '{agent}'.")  # fmt: skip
+        elif kind == "length":
+            most = facts.get("longest")
+            asked = dict(facts.get("asked") or {})
+            for agent, seconds in sorted(asked.items()) if by_agent else [(None, None)]:
+                if agent is None:
+                    reason = f"{who(None, '')} This model makes at most {most} seconds of sound."
+                    fix = f"Ask for {most} seconds or less in options['seconds']."
+                else:
+                    reason = (
+                        f"{who(agent)} This model makes at most {most} seconds of sound, and "
+                        f"'{agent}' asks for {seconds:g}."
+                    )
+                    fix = f"Ask for {most} seconds or less in options['seconds'] of '{agent}'."
+                one(kind, agent, reason, fix)
         else:
             one(kind, None, f"{who(None)}", "Read the detail.")
     return said

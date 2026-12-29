@@ -326,12 +326,22 @@ def _hub_models_card_bytes() -> int:
 @pytest.mark.parametrize(
     ("layout", "code", "words"),
     [
-        ({"unet": "bin"}, "unsafe-model", "are not safetensors, and wfpy reads safetensors "
-         "and no other kind, since only pickle reads them"),
-        ({"unet": "gguf"}, "unsafe-model", "are not safetensors but GGUF, and wfpy reads "
-         "safetensors and no other kind"),
-        ({"unet": "onnx"}, "unsafe-model", "are not safetensors but ONNX, and wfpy reads "
-         "safetensors and no other kind"),
+        (
+            {"unet": "bin"},
+            "unsafe-model",
+            "are not safetensors, and wfpy reads safetensors "
+            "and no other kind, since only pickle reads them",
+        ),
+        (
+            {"unet": "gguf"},
+            "unsafe-model",
+            "are not safetensors but GGUF, and wfpy reads safetensors and no other kind",
+        ),
+        (
+            {"unet": "onnx"},
+            "unsafe-model",
+            "are not safetensors but ONNX, and wfpy reads safetensors and no other kind",
+        ),
         (
             {"code": "pipeline.py", "cls": ["pipeline", "MyPipeline"]},
             "unsafe-model",
@@ -384,7 +394,7 @@ def test_inspect_of_a_gated_model_says_it_is_gated_and_reads_no_file(
     assert status == 0, err
     assert (found["gated"], found["gatedHow"]) == (True, "manual")
     assert found["verdict"] == "unknown"
-    assert "accepted its conditions on the hub" in found["reason"]
+    assert "accepted its licence, and wfpy sent no token" in found["reason"]
     # Its class from the listing, its files' names from the hub: still said.
     assert (found["pipeline"], found["pipelineFrom"]) == ("StableDiffusionXLPipeline", "listing")
     assert found["safetensors"] is True and found["variants"] == ["fp16"]
@@ -440,7 +450,9 @@ def test_inspect_of_a_gated_model_with_a_token_whose_account_has_access_answers_
         monkeypatch, capsys, "inspect", "org/vega", "--token-env", "WFPY_TEST_HUB_TOKEN",
         "--workspace", workspace, "--json",
     )  # fmt: skip
-    assert found["access"] == "refused" and "WFPY_TEST_HUB_TOKEN was refused" in found["reason"]
+    assert found["access"] == "refused"
+    said = "The hub refused the token in WFPY_TEST_HUB_TOKEN for the model org/vega"
+    assert said in found["reason"]
     assert "check that the token in WFPY_TEST_HUB_TOKEN" in found["accessSteps"][2]
     # A variable the host has not: one error line.
     status, out, err = _hub(
@@ -920,9 +932,7 @@ def test_each_option_taken_says_its_form_from_the_schema_editors_read() -> None:
     forms = taken["forms"]
     assert set(forms) == set(taken["taken"]) | set(taken["own"])
     for option, form in forms.items():
-        assert {k: v for k, v in form.items() if k not in ("written", "example")} == schema[
-            option
-        ]
+        assert {k: v for k, v in form.items() if k not in ("written", "example")} == schema[option]
         assert form["written"]
     assert forms["size"]["written"].startswith('a string "WIDTHxHEIGHT"')
     assert forms["steps"]["min"] == 1 and forms["guidance"]["type"] == "number"
@@ -1337,9 +1347,7 @@ def test_a_limit_below_one_is_refused_and_a_search_gives_at_most_its_rows(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     workspace = _workspace(tmp_path, stub_python)
-    status, out, err = _hub(
-        monkeypatch, capsys, "search", "--limit", "0", "--workspace", workspace
-    )
+    status, out, err = _hub(monkeypatch, capsys, "search", "--limit", "0", "--workspace", workspace)
     assert (status, out) == (1, "") and "--limit" in err
 
 
@@ -1418,6 +1426,42 @@ def test_the_headers_are_read_within_their_count_their_deadline_and_each_ones_ti
     said = _model_host._hub_loaded(slow, "org/m", COMMIT, weights(5), "float16", False, "open")
     assert said["loadedFrom"] == "sizes" and "longer than 0.2 s" in said["loadedWhy"]
     assert len(slow.calls) < 5 and all(c["timeout"] <= 0.2 for c in slow.calls)
+
+
+def test_inspect_and_search_read_a_sound_model_as_audio_that_runs(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pipeline whose call takes a length in seconds is a sound model
+    (``kind`` ``audio``, form ``text-to-audio``): Stable Audio Open's layout
+    runs, read from its index and configs, and its scheduler's package,
+    torchsde, is said among the packages; ``--task text-to-audio`` lists
+    the hub's text-to-audio rows."""
+    from test_generation_sound import _audio_pipeline
+
+    repo = tmp_path / "hub" / "org--sound"
+    _audio_pipeline(repo / "files")
+    (repo / "commit").write_text(COMMIT)
+    _listed(tmp_path, "org/sound", downloads=9, pipeline_tag="text-to-audio",
+            tags=["diffusers"])  # fmt: skip
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/sound", "--workspace", workspace, "--json"
+    )
+    assert status == 0, found
+    assert (found["kind"], found["form"], found["verdict"], found["code"]) == (
+        "audio", "text-to-audio", "runs", None
+    )  # fmt: skip
+    assert {"class": "CosineDPMSolverMultistepScheduler", "form": None, "package": "torchsde",
+            "installed": True} in found["packages"]  # fmt: skip
+    status, rows, _ = _hub(
+        monkeypatch, capsys, "search", "--task", "text-to-audio", "--workspace", workspace,
+        "--json",
+    )  # fmt: skip
+    assert status == 0, rows
+    assert [(r["model"], r["verdict"]) for r in rows["models"]] == [("org/sound", "candidate")]
 
 
 def test_inspect_refuses_a_sentencepiece_tokenizer_the_hosts_python_cannot_read(
@@ -1566,12 +1610,21 @@ def _reply(
         (_reply("cuda:0", 32 * GIB, 5 * GIB, ram=4 * GIB), _spec(memory_mb=4096), "too-large"),
         (_reply("cuda:0", 32 * GIB, 3 * GIB, ram=4 * GIB), _spec(memory_mb=4096), "fits"),
         # From the files' sizes, an fp16 variant loaded at float32 is doubled.
-        (_reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float32"),
-         _spec(), "too-large"),  # fmt: skip
-        (_reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float16"),
-         _spec(), "fits"),  # fmt: skip
-        (_reply("cpu", 10 * GIB, 6 * GIB, headers=True, variant="fp16", load="float32"),
-         _spec(), "fits"),  # fmt: skip
+        (
+            _reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float32"),
+            _spec(),
+            "too-large",
+        ),  # fmt: skip
+        (
+            _reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float16"),
+            _spec(),
+            "fits",
+        ),  # fmt: skip
+        (
+            _reply("cpu", 10 * GIB, 6 * GIB, headers=True, variant="fp16", load="float32"),
+            _spec(),
+            "fits",
+        ),  # fmt: skip
         # Offload on CUDA only: on mps the machine's memory does not hold it.
         (_reply("mps", 12 * GIB, 20 * GIB), _spec(), "too-large"),
         (_reply("cuda:0", 12 * GIB, 20 * GIB), _spec(), "fits-with-offload"),
@@ -1737,20 +1790,26 @@ def test_a_class_no_agent_can_call_or_a_size_its_model_cannot_make_refuses_befor
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     """The check before a run reads the hub for every model it may
-    download: a class in `NEVER_GIVEN` (``inputs``) and a Wan size that is
-    not a multiple of the sides its configs give (``size``) refuse the run
+    download: a class in `NEVER_GIVEN` (``inputs``), a Wan size that is
+    not a multiple of the sides its configs give (``size``) and a sound
+    longer than its model makes (``length``) refuse the run together,
     before any download, and ``models needed --sizes`` says the same;
     ``models needed`` without it asks the hub nothing and says
     ``refusedUnread``."""
     import test_generation_diffusers as gd
+    import test_generation_sound
 
     _video(tmp_path, "org/animate", 9, cls="WanPipeline")
     index = tmp_path / "hub" / "org--animate" / "files" / "model_index.json"
     index.write_text(index.read_text().replace('"WanPipeline"', '"WanAnimatePipeline"'))
     _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **gd.WAN_TI2V)
+    sound = tmp_path / "hub" / "org--sao"
+    test_generation_sound._audio_pipeline(sound / "files")
+    (sound / "commit").write_text(gd.COMMIT)
     workspace = _workspace(
         tmp_path, stub_python,
-        '[models.animate]\nmodel = "org/animate"\n[models.ti2v]\nmodel = "org/ti2v"\n',
+        '[models.animate]\nmodel = "org/animate"\n[models.ti2v]\nmodel = "org/ti2v"\n'
+        '[models.sao]\nmodel = "org/sao"\n',
         download=True,
     )  # fmt: skip
     flow = Path(workspace) / "flow.py"
@@ -1762,9 +1821,12 @@ def test_a_class_no_agent_can_call_or_a_size_its_model_cannot_make_refuses_befor
         '@agent(prompt="waves", transport="local", model="ti2v", options={"size": "1280x720"})\n'
         "class Wide:\n    class Ports:\n"
         '        Video = Port[File](direction="out", ext=".mp4")\n\n\n'
-        '@workflow(outputs={"A": File, "W": File})\n'
-        "def film():\n    a, w = Animate(), Wide()\n"
-        '    connect(a.Video, "A")\n    connect(w.Video, "W")\n'
+        '@agent(prompt="rain", transport="local", model="sao", options={"seconds": 60})\n'
+        "class Rain:\n    class Ports:\n"
+        '        Sound = Port[File](direction="out", ext=".wav")\n\n\n'
+        '@workflow(outputs={"A": File, "W": File, "S": File})\n'
+        "def film():\n    a, w, s = Animate(), Wide(), Rain()\n"
+        '    connect(a.Video, "A")\n    connect(w.Video, "W")\n    connect(s.Sound, "S")\n'
     )
     capsys.readouterr()
     status = _cli(monkeypatch, "models", "needed", str(flow), "--sizes", "--json")
@@ -1783,10 +1845,15 @@ def test_a_class_no_agent_can_call_or_a_size_its_model_cannot_make_refuses_befor
         "multiples of 32, and 'w' asks for 1280x720."
     )
     assert refusals["size"]["fix"] == "Use 1280x704 or 1280x736 in options['size'] of 'w'."
+    assert set(refusals) == {"inputs", "size", "length"}
+    assert refusals["length"]["agent"] == "s"
+    assert refusals["length"]["reason"].endswith("47.55 seconds of sound, and 's' asks for 60.")
     status = _cli(monkeypatch, "models", "needed", str(flow), "--json")
     unasked = json.loads(capsys.readouterr().out)
     assert {row["name"]: row.get("refusedUnread", "")[:21] for row in unasked["needed"]} == {
-        "animate": "the hub was not asked", "ti2v": "the hub was not asked"
+        "animate": "the hub was not asked",
+        "ti2v": "the hub was not asked",
+        "sao": "the hub was not asked",
     }
     sys.path.insert(0, workspace)
     try:
@@ -1798,9 +1865,12 @@ def test_a_class_no_agent_can_call_or_a_size_its_model_cannot_make_refuses_befor
 
     with pytest.raises(Exception) as refused:
         run(module.film, out_dir=str(tmp_path / "out"), run_id="r", source_path=str(flow))
-    assert "It needs 'pose_video' and 'face_video' every time it makes something" in str(
-        refused.value
-    ), str(refused.value)
+    for words in (
+        "It needs 'pose_video' and 'face_video' every time it makes something",
+        "frames whose sides are multiples of 32",
+        "at most 47.55 seconds of sound",
+    ):
+        assert words in str(refused.value), str(refused.value)
     fetched = [
         e for e in _log(tmp_path)
         if e.get("event") == "from_pretrained"

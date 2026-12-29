@@ -191,6 +191,16 @@ cannot be interrupted: a cancel after the last step waits for it (about 15 to
 video that wfpy does not catch: CogVideoX-2b made a nearly flat pale frame at
 8 steps.
 
+An audio agent (its output ports `.wav`, `.flac`, `.mp3` or `.ogg`) is a
+third kind, with `options["seconds"]` for a sound's length. It runs on the
+fake engine (`model="fake"`, which writes a `.wav`) and on the diffusers
+engine: Stable Audio Open (`stabilityai/stable-audio-open-1.0`, gated: accept
+its licence on its page and name a token's variable in its table,
+`token_env = "HF_TOKEN"`) makes stereo sound at 44.1 kHz, 47 s at most. A
+`.wav` is written by wfpy itself; a `.flac`, `.mp3` or `.ogg` needs the
+`video` extra's ffmpeg, and Stable Audio Open's scheduler needs `pip install
+torchsde` in the host's Python.
+
 A workflow that uses more than one local model on one host says, before the
 host's first load, what its models take and whether they fit together: one
 line with each model's weights (read from its files, nothing loaded), its

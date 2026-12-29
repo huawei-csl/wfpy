@@ -23,7 +23,14 @@ import re
 from typing import Any
 
 #: The forms ``--task`` takes (`_model_host.HUB_TASKS`).
-TASKS = ("text-to-image", "image-to-image", "inpainting", "text-to-video", "image-to-video")
+TASKS = (
+    "text-to-image",
+    "image-to-image",
+    "inpainting",
+    "text-to-video",
+    "image-to-video",
+    "text-to-audio",
+)
 #: A search's verdict on a row: its class is one the engine runs for the
 #: form (``candidate``; ``inspect`` reads the rest), it is not
 #: (``refused``), or the listing does not say (``unknown``).
@@ -358,6 +365,7 @@ def options_taken(
     shift: dict[str, Any] | None = None,
     frames_rule: str | None = None,
     size_multiple_of: int | None = None,
+    longest_sound: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The options of ``_generation_runtime.OPTIONS`` that give an argument
     of a pipeline's call (``OWNED_ARGUMENTS``), split into those this call
@@ -366,7 +374,9 @@ def options_taken(
     the call takes. ``shift`` is the scheduler's (the host's ``shift``:
     taken where its verdict is ``takes``, not taken where ``refused``, in
     neither list where not read), said in ``shift``; ``frames_rule`` the
-    frame counts a video comes back as, said in ``forms.frames.rule``."""
+    frame counts a video comes back as, said in ``forms.frames.rule``;
+    ``longest_sound`` the most seconds of sound the model makes (the host's
+    ``longestSound``, from its configs), said in ``forms.seconds``."""
     from wfpy._generation_runtime import LOCAL_TRANSPORT, OPTIONS, OWNED_ARGUMENTS
 
     gives: dict[str, list[str]] = {}
@@ -417,6 +427,13 @@ def options_taken(
         if width % size_multiple_of or height % size_multiple_of:
             size["example"] = f"{size_multiple_of * 32}x{size_multiple_of * 18}"
             size["written"] = _python(size["example"])
+    if longest_sound and "seconds" in answer["forms"]:
+        most = longest_sound["seconds"]
+        answer["forms"]["seconds"]["max"] = most
+        answer["forms"]["seconds"]["rule"] = (
+            f"this model makes at most {most:g} seconds of sound ({longest_sound['from']}); a "
+            "longer one is refused before the run"
+        )
     return answer
 
 
@@ -623,7 +640,10 @@ def inspect(
         **{
             k: v
             for k, v in reply.items()
-            if k not in ("forms", "checks", "card", "shift", "framesRule", "sizeMultipleOf")
+            if k
+            not in (
+                "forms", "checks", "card", "shift", "framesRule", "sizeMultipleOf", "longestSound",
+            )
         },
         "verdict": verdict,
         "code": code,
@@ -638,6 +658,7 @@ def inspect(
                 reply.get("shift"),
                 reply.get("framesRule"),
                 reply.get("sizeMultipleOf"),
+                reply.get("longestSound"),
             )
             if verdict == "runs"
             else None
