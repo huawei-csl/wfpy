@@ -1439,6 +1439,10 @@ and Claude Code a turn as well.
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
   such a connection. A string that names an output of the workflow as the
   source, or an input as the target, is refused too.
+- A file an action gives on a port with a name of its own (`Out =
+  Port[File](direction="out", name="Named")`) is copied into the run's `work/`
+  folder, as the file of any other port is. The next node was given the path
+  the action wrote to, which a later firing could write over.
 - In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
   from `e1` again in the scope of each `loop` or `if_`, so a graph with a
   connection in two of them was refused by an editor, as above. The ids run

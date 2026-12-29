@@ -660,7 +660,7 @@ def test_an_action_of_a_base_may_name_the_ports_of_a_subclass(tmp_path: Path) ->
         "Base.go: consumes={'In': 1} names no port of Base. "
         "Base has no input port: declare one in its class Ports."
     )
-    with pytest.raises(TypeError) as refused:
+    with pytest.warns(UserWarning, match="^Base.go: produces"), pytest.raises(TypeError) as refused:
         _runtime(path)
     assert str(refused.value) == words
     assert words in str(_sidecar(path)["errors"])
@@ -977,3 +977,93 @@ def test_a_port_given_on_its_side_is_connected(
     answer = _ask(path, "connect", **ends)
     assert answer.status == "ok", answer.message
     assert f"    {line}\n" in Path(path).read_text(encoding="utf-8")
+
+
+# ── A file an action gives, by the name of its port ────────────────────
+
+FILES = """
+from wfpy import File
+
+
+@task
+class Writer:
+    class Ports:
+        In = Port[str](direction="in")
+        A = Port[File](direction="out", name="B")
+        B = Port[str](direction="out", name="A")
+
+    @action(consumes={"In": 1}, produces=PRODUCES)
+    def go(self, folder: str):
+        written = f"{folder}/written.txt"
+        with open(written, "w") as out:
+            out.write("text")
+        return RETURNS
+
+
+@task
+class Where:
+    class Ports:
+        In = Port[File](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, given: File) -> str:
+        return f"at {given.path}"
+
+
+@task
+class Told:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, given: str) -> str:
+        return f"at {given}"
+
+
+@workflow(inputs={"In": str}, outputs={"File": File, "Path": str, "Text": str})
+def flow():
+    w = Writer()
+    at = Where()
+    told = Told()
+    connect("In", w.In)
+    connect(w.A, at.In)
+    connect(w.A, "File")
+    connect(at.Out, "Path")
+    connect(w.B, told.In)
+    connect(told.Out, "Text")
+"""
+
+
+@pytest.mark.parametrize(
+    ("produces", "returns"),
+    [
+        ('{"B": 1, "A": 1}', '{"B": File(written), "A": written}'),
+        ('{"B": 1, "A": 1}', "(File(written), written)"),
+        ('{"B": 1}', "File(written)"),
+        ('{"Report": 1}', '{"File": File(written)}'),
+    ],
+    ids=["a dict", "a tuple", "alone", "by its attribute"],
+)
+def test_a_file_of_a_named_port_is_copied_into_the_run(
+    tmp_path: Path, produces: str, returns: str
+) -> None:
+    """As the file of a port with no `name=` is: a later firing that writes
+    the same path must not change what this one gave. A path on a `str` port
+    is text, though its attribute is the file port's name."""
+    text = FILES.replace("PRODUCES", produces).replace("RETURNS", returns)
+    if "Report" in produces:  # the port `File = Port[File](name="Report")`
+        text = text.replace('A = Port[File](direction="out", name="B")', "REPORT")
+        text = text.replace("REPORT", 'File = Port[File](direction="out", name="Report")')
+        text = text.replace("w.A,", "w.File,")
+    path = _file(tmp_path, text)
+
+    given = _run(path, In=str(tmp_path))
+
+    copied = Path(given["Path"][0].removeprefix("at "))
+    assert copied.name in ("w__B__0.txt", "w__Report__0.txt")
+    assert (tmp_path / "out") in copied.parents
+    assert copied.read_text() == "text"
+    if '"A"' in produces:
+        assert given["Text"] == [f"at {tmp_path}/written.txt"]
