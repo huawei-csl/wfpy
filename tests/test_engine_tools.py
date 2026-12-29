@@ -716,11 +716,15 @@ ALONE = PROGRAM.replace("'])", "'], start_new_session=True)")
          "an empty text and a broken file do not end the process"),
         (CODE.replace(READ, READ + "    if not request['prompt']:\n"
                       "        raise job.error('bad-text', 'x')\n"),
-         DATA, "refusal", "It gave the code 'bad-text', which wfpy does not have",
+         DATA, "refusal", "The engine gave the code 'bad-text', which wfpy does not have",
          "is taken for a fault, and ends the process"),
         # Its memory.
         (CODE + "\ndef weights_mb(request, job):\n    return 1 / 0\n", DATA, "weights",
          "weights_mb gives no number.", ""),
+        (CODE + "\ndef weights_mb(request, job):\n    raise job.error('moon', 'It hides')\n", DATA,
+         "weights", "It hides. The engine gave the code 'moon', which wfpy does not have.", ""),
+        (CODE + "\ndef release(model, job):\n    raise job.error('moon', 'It stays')\n", DATA,
+         "release", "It stays. The engine gave the code 'moon', which wfpy does not have.", ""),
         (CODE + "\ndef release(model, job):\n    raise OSError('x')\n", DATA, "release",
          "the library has to be read again. The engine 'mine' failed: OSError: x\nIn engine.py, "
          "line ", ""),

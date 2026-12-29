@@ -494,6 +494,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
     except Exception as exc:
+        from wfpy._model_host_client import ModelHostError
         from wfpy._validation_runtime import told_to_the_person
 
         # wfpy's message to the person (a refusal of the command, a setting,
@@ -511,6 +512,9 @@ def cmd_run(args: argparse.Namespace) -> None:
             pass
         if args.verbose:
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+            # A mistake for whoever writes the engine, not for the person.
+            its_code = exc.code_said() if isinstance(exc, ModelHostError) else ""
+            said += f" {its_code}" if its_code else ""
         print(f"Error: {said}", file=sys.stderr, flush=True)
         sys.exit(1)
     _print_outputs(outputs, process.viewer_files)

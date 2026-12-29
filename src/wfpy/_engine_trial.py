@@ -10,7 +10,6 @@ import dataclasses
 import json
 import math
 import os
-import re
 import shlex
 import shutil
 import tempfile
@@ -594,8 +593,9 @@ class Trial:
                 "weights_mb function, and wfpy makes room first.",
             )
         else:
-            why = row.get("why") or reply.get("said") or "no answer"
-            yield failed("weights", f"weights_mb gives no number. {sentence(str(why))}")
+            why = str(row.get("why") or reply.get("said") or "no answer")
+            why = _with_its_code(why, row.get("engineCode"))
+            yield failed("weights", f"weights_mb gives no number. {sentence(why)}")
 
     def _facts(self, made: list[_Made]) -> Check:
         """What `job.wrote` said, of each file of each generation so far."""
@@ -1027,7 +1027,8 @@ class Trial:
             )
         if self.pid != pid:
             why = said.get("failed") or {}
-            words = sentence(str(why.get("message") or "It took too long."))
+            words = str(why.get("message") or "It took too long.")
+            words = sentence(_with_its_code(words, why.get("engineCode")))
             place = _place(why.get("where"))
             return failed(
                 "release",
@@ -1097,11 +1098,20 @@ def _named(path: str, made: _Made) -> str:
 
 
 def _said(exc: Any) -> str:
-    """What the host said, and for a mistake of the engine's code the line it
-    is on."""
-    said = re.sub(r" The model '[^']*' was released, and its next firing.*", "", str(exc))
+    """What the host said, a code of the engine's that wfpy does not have,
+    and for a mistake of the engine's code the line it is on."""
+    said = _with_its_code(str(exc), exc.engine_code)
     place = _place(exc.where) if exc.code == "failed" else ""
     return f"{said}\n{place}" if place else said
+
+
+def _with_its_code(said: str, code: Any) -> str:
+    from wfpy._model_host_client import engine_code_said
+
+    its = engine_code_said(code)
+    if not its:
+        return said
+    return f"{said}{'' if said.endswith(('.', '!', '?')) else '.'} {its}"
 
 
 def _place(where: Any) -> str:

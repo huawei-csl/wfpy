@@ -2030,6 +2030,7 @@ def invoke_generation(
     outputs: list[dict[str, Any]] = []
     table: ModelTable | None = None
     revision: Any = None
+    loras: list[tuple[LoraTable, float]] = []
     try:
         payload = json.loads(payload_text)
         instance = str(plan_options.get("_wf_instance_path") or payload.get("instance") or "")
@@ -2342,7 +2343,7 @@ def invoke_generation(
             else:
                 error = _not_cached(exc, instance, table, revision, host_name, source)
             return "", [], error, debug_meta
-        return "", [], _with_context(exc, instance, name, host_name), debug_meta
+        return "", [], _with_context(exc, instance, table, revision, loras, host_name), debug_meta
     except BaseException:
         # An interrupt raised in this thread (a firing of a control body runs
         # on the scheduler's): the generation was ended as above, and the
@@ -2412,8 +2413,67 @@ def cancelled_by_an_interrupt(error: BaseException) -> bool:
     )
 
 
-def _with_context(exc: Exception, instance: str, model: str, host: str) -> Exception:
-    """The same error, saying which agent, model and host it is of."""
+def _reason_first(
+    text: str,
+    instance: str,
+    table: ModelTable,
+    revision: Any,
+    loras: list[tuple[LoraTable, float]],
+    host: str,
+    released: bool,
+) -> str:
+    """What a person reads of a host's error: the agent, the reason, which
+    engine, model and host it was, and what wfpy did about it. The reason is
+    first because a row and a notification of an IDE show the first 65
+    characters or so. The one place these are put in order: what a message
+    has before its reason (the engine's failure, the repository of the model
+    or of a LoRA, the host with its interpreter) is said behind it.
+
+    An IDE reads some of the reasons by their words (a package the host
+    lacks, a model that is not here, a gated one), so they go through whole."""
+    from wfpy._model_host import _lora_label, _model_label
+
+    model, on, reason = f"the model '{table.name}'", f"the host '{host}'", text.strip()
+    its_label = _model_label({"model": _model_id(table), "revision": revision})
+    failed = f"the engine '{table.engine}' failed: "
+    its_host = re.compile(rf"host '{re.escape(host)}'( \([^()]*\))?: ")
+    while True:
+        said = its_host.match(reason)
+        if said is not None:
+            on += said.group(1) or ""
+            reason = reason[said.end() :]
+        elif reason.startswith(f"{its_label}: "):
+            model += f" ({its_label})" if its_label != table.name else ""
+            reason = reason[len(its_label) + 2 :]
+        elif reason.startswith(failed):
+            reason = reason[len(failed) :]
+        else:
+            break
+    for lora, _ in loras:
+        its_label = _lora_label(
+            {"model": _lora_id(lora), "revision": lora.revision, "weightName": lora.weight_name}
+        )
+        if reason.startswith(f"{its_label}: "):
+            model += f" and the LoRA '{lora.name}' ({its_label})"
+            reason = reason[len(its_label) + 2 :]
+            break
+    which = f"This was the engine '{table.engine}' with {model}, on {on}."
+    if released:
+        which += " The model was unloaded, and loads again at its next use."
+    if "\n" in reason:  # its last line may be a command, or the end of a log
+        return f"{instance}: {reason}\n  {which}"
+    return f"{instance}: {reason}{'' if reason.endswith(('.', '!', '?')) else '.'} {which}"
+
+
+def _with_context(
+    exc: Exception,
+    instance: str,
+    table: ModelTable | None,
+    revision: Any,
+    loras: list[tuple[LoraTable, float]],
+    host: str,
+) -> Exception:
+    """The same error, in the words a person reads (`_reason_first`)."""
     from wfpy._model_host_client import (
         ModelHostDied,
         ModelHostError,
@@ -2422,17 +2482,18 @@ def _with_context(exc: Exception, instance: str, model: str, host: str) -> Excep
         ModelHostTimeout,
     )
 
-    where = f"{instance}: model '{model}'" + (f" on host '{host}'" if host else "")
+    hosts = (ModelHostTimeout, ModelHostDied, ModelHostStartError, ModelHostInterrupted)
+    if table is None or not isinstance(exc, (ModelHostError, *hosts)):
+        return exc
+    released = isinstance(exc, ModelHostError) and exc.released
+    said = _reason_first(str(exc), instance, table, revision, loras, host, released)
     if isinstance(exc, ModelHostError):
         error: Exception = ModelHostError(
-            exc.code, f"{where}: {exc}", lora=exc.lora, where=exc.where
-        )
-    elif isinstance(exc, (ModelHostTimeout, ModelHostDied, ModelHostStartError)):
-        error = type(exc)(f"{where}: {exc}")
-    elif isinstance(exc, ModelHostInterrupted):
-        error = ModelHostInterrupted(f"{where}: {exc}")
+            exc.code, said, lora=exc.lora, where=exc.where, released=released,
+            engine_code=exc.engine_code,
+        )  # fmt: skip
     else:
-        return exc
+        error = type(exc)(said)
     error.__cause__ = exc
     return error
 
