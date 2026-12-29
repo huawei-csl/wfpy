@@ -7,16 +7,27 @@ model's library is imported, and nothing is downloaded."""
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import shlex
 import sys
+import time
 from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
 
-from wfpy import _engine_check, _engine_outputs, _engine_tools, _engine_trial, _engines, cli
+from wfpy import (
+    _engine_check,
+    _engine_outputs,
+    _engine_tools,
+    _engine_trial,
+    _engines,
+    _model_host,
+    cli,
+    connectors,
+)
 from wfpy._engine_faults import faults
 from wfpy._generation_runtime import agent_transports
 from wfpy._model_host_client import REGISTRY
@@ -476,6 +487,8 @@ def test_the_engines_wfpy_shows_pass_every_check(
     wfpy's own: nothing failed. A stop reaches each but the contract's, which
     calls job.step before its work and not during it."""
     name = "fake"
+    # Its steps take no time of their own: given some, a stop has one to meet.
+    _tables(project, '[models.f]\nengine = "fake"\nstep_ms = 5\n')
     if what != "fake":
         document = "docs/engines.md" if what == "the guide's" else "docs/proposals/engines.md"
         data = next(b for b in _blocks(ROOT / document, "toml") if "A tone, its pitch" in b)
@@ -715,3 +728,127 @@ def test_the_functions_a_check_knows_are_the_contracts() -> None:
     table = (ROOT / "docs/proposals/engines.md").read_text(encoding="utf-8")
     for call in _engine_check.CALLS.values():
         assert f"`{call}`" in table, call
+
+
+# ── The guide ─────────────────────────────────────────────────────────────
+
+GUIDE = ROOT / "docs" / "engines.md"
+
+
+def _table(heading: str) -> set[str]:
+    """The names in the first column of the first table below a heading of
+    the guide, without what they are given."""
+    below = GUIDE.read_text(encoding="utf-8").partition(f"\n{heading}\n")[2]
+    rows = re.search(r"\n\|[- |]+\|\n((?:\|.*\n)+)", below)
+    assert rows, heading
+    firsts = [row.split("|")[1] for row in rows.group(1).splitlines()]
+    return {name for first in firsts for name in re.findall(r"`(?:job\.)?([\w.-]+)", first)}
+
+
+def test_the_guide_names_what_this_wfpy_calls_and_gives() -> None:
+    """Each function wfpy calls, each member of the job, each key it gives,
+    each key of the data file, and each code: none left out, none promised."""
+    host = (ROOT / "src/wfpy/_model_host.py").read_text(encoding="utf-8")
+    assert _table("## `engine.py`") == set(re.findall(r'_call\("(\w+)"', host))
+    members = {name for name in vars(_model_host._EngineJob) if name[0] != "_"}
+    # What wfpy itself reads of the job, and no engine has a use for.
+    assert _table("### `job`") == members - {"steps_asked"}
+    assert _table("### Saying no") <= set(_model_host.ERROR_CODES)
+    given = re.findall(r"^`generate` is given:\n\n((?:\|.*\n)+)", GUIDE.read_text("utf-8"), re.M)
+    keys = set(re.findall(r"`(\w+)`", "".join(r.split("|")[1] for r in given[0].splitlines())))
+    assert keys == {"prompt", "negative_prompt", "inputs", "options", "outputs", "agent", "fire",
+                    "attempt"}  # fmt: skip
+
+
+def test_an_engine_is_given_what_the_guide_says(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The keys of both requests, on a thread that is not the main one, with
+    descriptor 0 at its end, and its prints in the log of the host."""
+    code = """
+import json, os, sys, threading
+SEEN = {}
+
+def load(request, job):
+    SEEN["load"] = sorted(request)
+    return {}
+
+def generate(model, request, job):
+    SEEN["generate"] = sorted(request)
+    SEEN["output"] = sorted(request["outputs"][0])
+    SEEN["main"] = threading.current_thread() is threading.main_thread()
+    SEEN["stdin"] = os.read(0, 10).decode()
+    SEEN["path"] = os.path.dirname(__file__) in sys.path
+    SEEN["host"] = sorted(job.host)
+    SEEN["default"] = [request["options"], job.option("seconds"), job.option("size")]
+    print("a word of the engine")
+    raise job.error("bad-input", json.dumps(SEEN))
+"""
+    data = DATA.replace("default = 4 }", "default = 4 }\nseconds = { default = 3 }")
+    _engine(project, code, data)
+    found = _checks(capsys, "--real")
+    said = next(one["said"] for one in found["checks"] if one["name"] == "make")
+    seen = json.loads(said.partition(": ")[2])
+    text = GUIDE.read_text(encoding="utf-8")
+    assert set(seen["load"]) == {"name", "model", "kind", "table", "folder", "asks", "loras",
+                                 "token"}  # fmt: skip
+    assert {"prompt", "outputs", "inputs", "agent", "fire", "attempt"} < set(seen["generate"])
+    assert seen["output"] == ["ext", "path", "port", "seed"]
+    assert (seen["main"], seen["stdin"], seen["path"]) == (False, "", False)
+    assert all(f"`{key}`" in text for key in seen["host"])
+    assert seen["default"] == [{"steps": 4}, 3, None]
+
+
+@pytest.mark.parametrize("ends", ["by itself", "with a failure", "by a stop"])
+def test_the_guides_way_to_run_a_program(tmp_path: Path, ends: str) -> None:
+    """A program an engine starts: run to its end whatever it prints, its
+    failure said, and ended by a stop that comes while it runs."""
+    helper = next(b for b in _blocks(GUIDE, "python") if b.startswith("def run_program("))
+    scope: dict[str, Any] = {}
+    exec(helper, scope)
+    begun = tmp_path / "pid"
+    does = {
+        "by itself": "print('x' * 200000)",
+        "with a failure": "sys.exit('no such codec')",
+        "by a stop": "time.sleep(600)",
+    }[ends]
+    program = (
+        f"import os, sys, time; open({str(begun)!r} + '.part', 'w').write(str(os.getpid())); "
+        f"os.rename({str(begun)!r} + '.part', {str(begun)!r}); {does}"
+    )
+
+    class Job:
+        Cancelled = _model_host.Cancelled
+
+        def cancelled(self, wait: float = 0) -> bool:
+            time.sleep(wait)
+            return ends == "by a stop" and begun.exists()
+
+        def error(self, code: str, message: str) -> Exception:
+            return _model_host.HostError(code, message)
+
+    command = [sys.executable, "-c", program]
+    if ends == "by itself":
+        scope["run_program"](Job(), command)
+    elif ends == "with a failure":
+        with pytest.raises(_model_host.HostError, match="failed: no such codec"):
+            scope["run_program"](Job(), command)
+    else:
+        with pytest.raises(_model_host.Cancelled):
+            scope["run_program"](Job(), command)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(begun.read_text()), 0)
+
+
+def test_the_guides_other_files_are_right(project: Path) -> None:
+    tables = next(b for b in _blocks(GUIDE, "toml") if "[models.beeps]" in b)
+    data = next(b for b in _blocks(GUIDE, "toml") if "A tone, its pitch" in b)
+    code = next(b for b in _blocks(GUIDE, "python") if b.startswith('"""Tones'))
+    _engine(project, code, data)
+    (project / "engines" / "mine").rename(project / "engines" / "tones")
+    _tables(project, tables)
+    table = connectors.load_models(".")["beeps"]
+    assert table.runs_on is not None, table.engine_fault
+    scope: dict[str, Any] = {}
+    exec(next(b for b in _blocks(GUIDE, "python") if "class Beeper" in b), scope)
+    assert scope["Beeper"] is not None

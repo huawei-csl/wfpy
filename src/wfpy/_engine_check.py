@@ -376,17 +376,19 @@ def check_lines(one: Check, making: str = "") -> list[str]:
     return [*head, f"{one.outcome:<12} {first}", *(f"{'':<12} {line}" for line in rest)]
 
 
-def end_lines(aim: Target, found: list[Check], real: bool) -> list[str]:
-    """What follows the checks: how many of each outcome, and with ``--real``
-    what a writer needs to know of seeds."""
+def end_lines(found: list[Check]) -> list[str]:
+    """What follows the checks: how many of each outcome, and once a model was
+    used, what a writer needs to know of seeds."""
     counts = [
         f"{sum(one.outcome == outcome for one in found)} {outcome}"
         for outcome in (PASSED, FAILED, NOT_CHECKED)
     ]
     said = [f"{', '.join(counts)}."]
-    if real:
-        said.append(f"Good to know: {SEEDS_SAID}")
-    return said
+    return [*said, *(f"Good to know: {note}" for note in _notes(found))]
+
+
+def _notes(found: list[Check]) -> list[str]:
+    return [SEEDS_SAID] if any(one.kind for one in found) else []
 
 
 def as_json(aim: Target, found: list[Check], real: bool) -> dict[str, Any]:
@@ -397,7 +399,7 @@ def as_json(aim: Target, found: list[Check], real: bool) -> dict[str, Any]:
         "real": real,
         "ok": not any(one.outcome == FAILED for one in found),
         "checks": [dataclasses.asdict(one) for one in found],
-        "notes": [SEEDS_SAID] if real else [],
+        "notes": _notes(found),
     }
 
 

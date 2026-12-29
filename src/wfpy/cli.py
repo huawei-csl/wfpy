@@ -939,7 +939,7 @@ def cmd_engines(args: argparse.Namespace) -> None:
     if args.json:
         print(_json.dumps(_engine_check.as_json(aim, checks, args.real), indent=1))
     else:
-        print("\n".join(["", *_engine_check.end_lines(aim, checks, args.real)]))
+        print("\n".join(["", *_engine_check.end_lines(checks)]))
     if any(one.outcome == _engine_check.FAILED for one in checks):
         sys.exit(1)
 
