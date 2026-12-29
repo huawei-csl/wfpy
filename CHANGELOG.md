@@ -13,6 +13,24 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- Engines outside wfpy: what runs a `local` agent's model can be a folder of
+  two files, `engine.toml` (what it makes, takes and needs, which wfpy reads)
+  and `engine.py` (`load` and `generate`, which only the model's own process
+  runs). A project names it in `.wfpy/connectors.toml`
+  (`[engines.tones] path = "engines/tones"`, then `engine = "tones"` in a
+  model's table), or an installed package gives it by an entry point of the
+  group `wfpy.engines`. A model whose engine is not there, or whose
+  `engine.toml` has a mistake, is refused before the run, with what to write;
+  the other models of the file are read. A package an engine needs and the
+  host lacks is named with the command that installs it. `engine =
+  "diffusers"`, and a table with no `engine`, are as before. The fake engine
+  is the first such folder, `wfpy/engines/fake`. The contract is
+  docs/proposals/engines.md. Not in this step: the download of an engine's
+  files, its video and sound inputs, and the check of an agent against its
+  engine before the run.
+- `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` in every model's process: PyTorch reads a
+  pickled file as data and runs no code of it. A host's `env` table changes
+  it.
 - Audio as a third kind of generation agent: an agent whose output ports
   are all `.wav`, `.flac`, `.mp3` or `.ogg` makes sounds, takes
   `options["seconds"]` (more than 0, at most 600, refused where the class

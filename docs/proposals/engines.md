@@ -418,6 +418,7 @@ extensions = [".gif"]
 inputs = ["text", "reference", "mask", "video", "sound"]
 [makes.audio]
 extensions = [".wav"]
+writes = true
 inputs = ["text", "reference", "mask", "video", "sound"]
 
 [options]
@@ -693,11 +694,10 @@ for another agent.
 
 | Function | Limit |
 | --- | --- |
-| `start` | 300 s for an estimate; else the load's |
-| `weights_mb` | 60 s for an estimate; else the load's |
+| `start`, `weights_mb` | 300 s together for an estimate; else the load's |
 | `load` | `load_timeout_s` of the host's table, 900 s |
 | `generate` | the agent's `timeout_ms`, then `cancel_grace_s` |
-| `release` | 10 s |
+| `release` | 10 s. Past it, or where it raises, the model's process is ended |
 | `look` | the load's for a model; 10 s for a LoRA of a loaded model |
 | `fetch` | none, as long as bytes arrive: `download_stall_s` |
 | `search`, `inspect`, `discard` | 180 s |
@@ -726,7 +726,7 @@ the first rows, `table` made of the command's flags, and `prefer_variant`: true
 where the variant is a wish and not a demand.
 
 For `generate`: `name`, `model`, `kind`; `agent`, `fire` (which firing of the
-agent, from 1) and `attempt`; `prompt`, a text, empty where the agent gives
+agent, from 0) and `attempt` (from 0); `prompt`, a text, empty where the agent gives
 none; `negative_prompt`, `None` where it gives none; `options`, without `seed`,
 `roles`, `revision`, `variant`, `negative_prompt` and `loras`, which are
 elsewhere here; `inputs` (role to path); `loras` (with `file` and `weight`);
@@ -784,10 +784,12 @@ therefore reads the exception and not its class:
   about 67 functions, and they keep their class. The `message` is asked for
   because a library's exceptions may have a `code` of their own.
 - `job.Cancelled` ends the generation as cancelled. If a library swallows it,
-  wfpy sees the cancel when `generate` returns, and delivers nothing.
+  wfpy delivers nothing of what `generate` returns after a cancel, removes its
+  files, and says that it ended late, as today.
 - PyTorch's out-of-memory error becomes `out-of-memory`. Its advice names what
   the engine lists: `offload` and a smaller `dtype` where they are in
-  `[table]`, a smaller `size` or `vae_tiling` where they are in `[options]`.
+  `[table]`, a smaller `size` or `seconds` where they are in `[options]`. The
+  model's process is ended, since the error can leave tensors on the device.
 - **Any other exception is `failed`**, `SystemExit` and `KeyboardInterrupt`
   included, which command-line code reused as a library raises. The model is
   not used again: its process is ended, and its next firing loads it anew, as
@@ -824,7 +826,9 @@ For a load, in the model's process:
 For a generation, wfpy measures the peak, gives PyTorch's cache back where the
 room needs it, and checks and renames the files. Where an output is a `.flac`,
 `.mp3` or `.ogg`, it looks before the first step whether this Python has the
-program that writes one, unless the data file says `writes = true`. None of
+program that writes one, unless the data file says `writes = true`. An output
+whose extension is in none of the data file's `extensions` is refused there
+too, so that no file is of another kind than its name says. None of
 this is asked of an engine. Today the driver calls these helpers itself, and an
 engine that forgot to would be counted wrong.
 
@@ -896,11 +900,14 @@ process.
 ### What the host is told
 
 Every request that names an engine carries `engine`: its `name`, the real path
-of its `folder`, its `contract`, `python`, `packages`, `answers`, and the files
-of the model where the data file lists them. The host needs no table of engines
-of its own, and its first greeting (`hello`) does not change. A model's process
-is started as `_model_host.py --worker <folder> <host pid>`, one for each
-model, as today. The download process gets the same `engine` with its request.
+of its `folder`, its `contract`, `version`, `python`, `packages`, `answers`,
+the `defaults` of its options, the `extensions` it writes, `writesSound` (its
+`writes`), `takes` (the names of its options and table keys, for the advice of
+an error), and the `files` of the model where the data file lists them. The
+host needs no table of engines of its own, and its first greeting (`hello`)
+does not change. A model's process is started as
+`_model_host.py --worker <folder> <host pid>`, one for each model, as today.
+The download process gets the same `engine` with its request.
 
 ### The contract's number
 
