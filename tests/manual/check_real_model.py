@@ -695,6 +695,7 @@ def drift() -> int:
     differences += _wan_defaults_hold(host)
     checked += 1
     differences += _unguarded_packages_hold(host)
+    differences += _lazy_import_error_holds()
     checked += 2
     differences += _download_progress_holds()
     differences += _hub_cache_rule_holds()
@@ -888,6 +889,25 @@ def _unguarded_packages_hold(host: Any) -> list[str]:
                 f"{name} uses {sorted(library.get(name, ()))} outside diffusers' guard, and "
                 f"CLASS_PACKAGES says {sorted(table.get(name, ()))}"
             )
+    return said
+
+
+def _lazy_import_error_holds() -> list[str]:
+    """The stand-in's error for a class whose module imports a package that
+    is present and broken (``diffusers.__getattr__`` of the stubs): the
+    lazy module's words, and the two Wan modules that import ftfy where its
+    spec is found."""
+    import diffusers
+    import diffusers.utils.import_utils as import_utils
+
+    said = []
+    words = "because of the following error (look up to see its"
+    if words not in inspect.getsource(import_utils._LazyModule):
+        said.append(f"_LazyModule no longer says {words!r}")
+    root = Path(diffusers.__file__).parent / "pipelines" / "wan"
+    for module in ("pipeline_wan", "pipeline_wan_i2v"):
+        if "if is_ftfy_available():\n    import ftfy" not in (root / f"{module}.py").read_text():
+            said.append(f"diffusers.pipelines.wan.{module} no longer imports ftfy where found")
     return said
 
 

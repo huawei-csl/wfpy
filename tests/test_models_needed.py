@@ -292,21 +292,21 @@ def test_a_run_that_needs_a_model_not_here_is_refused_before_it_starts(
         REGISTRY.on_start.remove(seen.append)
     said = str(refused.value)
     assert said.startswith(
-        "this run needs models that are not on this machine, and it may not download them:\n"
-        "  model 'absent' (org/absent), for agent i: not in the Hugging Face cache of host "
-        "'default'\n"
-        "Fetch them first:               wfpy models pull absent"
+        "this run cannot start. Nothing was downloaded or loaded.\n"
+        "  The model 'absent' (org/absent) is not on this machine. Agent 'i' needs it.\n"
+        "    Detail: not in the Hugging Face cache of host 'default'.\n"
+        "  This run may not download models. Do one of these:\n"
+        "    Download it now:           wfpy models pull absent"
     ), said
-    assert "Or let this run download them:  wfpy run " in said
     # The ways the firing gives, in its order (`_generation_runtime._not_cached`).
     lines = said.splitlines()
-    assert lines[3].startswith("Or let this run download them:  wfpy run "), lines
-    assert lines[4].startswith(
-        "Or allow them on this machine:  download = true in [models.absent] of "
+    assert lines[5].startswith("    Let this run download it:  wfpy run "), lines
+    assert lines[6].startswith(
+        "    Allow it on this machine:  set download = true in [models.absent] of "
     ), lines
-    assert lines[5].startswith("Or run without this check:      wfpy run "), lines
+    assert lines[7].startswith("    Run without this check:    wfpy run "), lines
     assert said.rstrip().endswith(
-        "--allow-missing-models (a firing that needs one fails as before)"
+        "--allow-missing-models (an agent whose model is missing fails when it runs)"
     )
     assert told_to_the_person(refused.value) == said
     # Nothing was made, and the host the check started has ended.
@@ -716,8 +716,8 @@ def test_a_lora_read_where_it_is_and_not_there_refuses_the_run_with_no_host(
     gone = {e.row["name"]: e for e in needed.entries}["gone"]
     assert gone.row["state"] == "not-cached" and gone.row["pull"] is None
     text = _models_needed.refusal(needed, source)
-    assert "lora 'gone' (" in text and "no such folder or file on this machine" in text
-    assert "Fetch them first" not in text
+    assert "The LoRA 'gone' (" in text and "no such folder or file on this machine" in text
+    assert "Download it now" not in text
 
 
 def _plan_of(flow: Any) -> Any:
@@ -800,14 +800,15 @@ def test_wfpy_run_says_the_refusal_as_an_error_and_exit_1(
     status = _cli(monkeypatch, "run", source, "--out-dir", str(tmp_path / "out"))
     err = capsys.readouterr().err
     assert status == 1
-    assert err.startswith(
-        "Error: this run needs models that are not on this machine, and it may not download them:\n"
-    ), err
-    assert "  model 'vega' (org/vega), for agent paint: not in the Hugging Face cache" in err
-    assert "  model 'absent' (org/absent), for agent nested/paint: " in err
-    assert "  lora 'style' (org/style), for agent paint: " in err
+    assert err.startswith("Error: this run cannot start. Nothing was downloaded or loaded.\n"), err
+    assert (
+        "  The model 'vega' (org/vega) is not on this machine. Agent 'paint' needs it.\n"
+        "    Detail: not in the Hugging Face cache of host 'default'.\n"
+    ) in err
+    assert "  The model 'absent' (org/absent) is not on this machine. Agent 'nested/paint' " in err
+    assert "  The LoRA 'style' (org/style) is not on this machine. Agent 'paint' needs it." in err
     # The current folder reads the workflow's tables: the pulls as typed.
-    assert "Fetch them first:               wfpy models pull vega; wfpy models pull absent; " \
+    assert "    Download them now:           wfpy models pull vega; wfpy models pull absent; " \
         "wfpy models pull --lora style\n" in err  # fmt: skip
     assert "Traceback" not in err
     assert not (tmp_path / "out").exists()
@@ -976,7 +977,8 @@ def test_a_pull_stopped_after_the_index_leaves_a_folder_said_as_not_cached(
     with pytest.raises(ModelsMissing) as refused:
         _run(_flow(_illustrator("absent")), tmp_path, source)
     words = str(refused.value)
-    assert "model 'absent' (org/absent), for agent i: not in the Hugging Face cache" in words
+    assert "The model 'absent' (org/absent) is not on this machine. Agent 'i' needs it." in words
+    assert "Detail: not in the Hugging Face cache" in words
     assert "did not finish" not in words, words
     assert _cli(monkeypatch, "models", "pull", "absent", "--discard") == 0
     assert "nothing to remove" in capsys.readouterr().out

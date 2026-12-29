@@ -306,13 +306,36 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   process), and, for a model not in the cache, from the hub's configs as
   `inspect` reads them, no weight fetched, only where the reading may ask
   the hub: a run's check where the run may download it (for a model its
-  agents ask a reference or a dtype of), and `--sizes` (for every model
-  not here: its index and, where asked, its configs);
-  `refusedUnread` says why a look could not be made, and refuses nothing.
-  Without `--sizes` the command asks the hub nothing, so a model not here
-  that a run may download and whose load is asked something says
-  `refusedUnread` (the hub was not asked): the run's own check reads the
-  hub and may refuse it, which `--sizes` says before the run.
+  agents ask a reference or a dtype of, and for every other model only
+  where the host's interpreter lacks a package of `CLASS_PACKAGES`, which
+  wfpy reads without a host (a look at the specs in that interpreter): only
+  the class in the model's index says whether its load needs it), and
+  `--sizes` (for every model not here: its index and, where asked, its
+  configs); `refusedUnread` says why a look could not be made, and refuses
+  nothing; `hubLooked` is true where the hub was read.
+  Without `--sizes` the command asks the hub only where a host lacks such a
+  package, as the run does, so a model not here that a run may download
+  and whose load is asked something says `refusedUnread` (the hub was not
+  asked): the run's own check reads the hub and may refuse it, which
+  `--sizes` says before the run.
+- `refusals`: each refusal of `refusedAtLoad` in the words a person reads,
+  one object each, from which the text of the run's refusal and of `list
+  --check` is made (so the two never differ):
+  - `kind`: `image-to-video`, `dtype` or `packages`;
+  - `agent`: the agent refused (an agent that gives the model a picture), or
+    null where the refusal is the model's own (a dtype, its class's package)
+    or no agent is named (`list --check`);
+  - `agents`: the model's agents in the workflow (`[]` in `list --check`);
+  - `model`: the table's name;
+  - `reason`: plain sentences, the person's agent or model first, then what
+    is wrong in words of what they were doing;
+  - `fix`: what to do;
+  - `command`: a command to copy that fixes it (the line that installs a
+    package), or null;
+  - `check`: a command that checks a model (`wfpy models inspect <org/name>
+    --task image-to-video`), or null;
+  - `detail`: the technical facts (the library's classes, channels, config
+    keys), said last and marked `Detail:` in the text.
   A run that may not download a model not here is told it is missing first,
   as before; what the load refuses is said after what is missing. `wfpy
   models list --check` says `refusedAtLoad` of each table (`image-to-video`
@@ -351,13 +374,20 @@ exit 1 under `wfpy run`, `wfpy._models_needed.ModelsMissing` (a
 `connectors.SettingRefused`) under `run()`:
 
 ```
-Error: this run needs models that are not on this machine, and it may not download them:
-  model 'vega' (segmind/Segmind-Vega), for agents paint, inner/paint: not in the Hugging Face cache of host 'default'
-  lora 'ink' (org/ink-lora), for agent paint: a download that did not finish, 1.2 GB of 3.4 GB here
-Fetch them first:               wfpy models pull vega; wfpy models pull --lora ink
-Or let this run download them:  wfpy run flow.py --allow-model-download
-Or allow them on this machine:  download = true in [models.vega], [loras.ink] of ~/.config/wfpy/connectors.toml
-Or run without this check:      wfpy run flow.py --allow-missing-models (a firing that needs one fails as before)
+Error: this run cannot start. Nothing was downloaded or loaded.
+  The model 'vega' (segmind/Segmind-Vega) is not on this machine. Agents 'paint', 'inner/paint' need it.
+    Detail: not in the Hugging Face cache of host 'default'.
+  The LoRA 'ink' (org/ink-lora) is not on this machine. Agent 'paint' needs it.
+    Its download did not finish: 1.2 GB of 3.4 GB are here.
+  This run may not download models. Do one of these:
+    Download them now:           wfpy models pull vega; wfpy models pull --lora ink
+    Let this run download them:  wfpy run flow.py --allow-model-download
+    Allow them on this machine:  set download = true in [models.vega], [loras.ink] of ~/.config/wfpy/connectors.toml
+    Run without this check:      wfpy run flow.py --allow-missing-models (an agent whose model is missing fails when it runs)
+  Agent 'animate' cannot use the model 'wan'. This model makes video from text only, and 'animate' gives it a picture.
+    Give 'animate' a model that makes video from a picture, or remove its picture input.
+    To check a model: wfpy models inspect <org/name> --task image-to-video
+    Detail: wan: WanPipeline takes no input image, and its transformer takes 16 channels, and WanImageToVideoPipeline gives it 36: the latents, the first frame's mask and the reference's latents (its model_index.json sets no expand_timesteps)
 ```
 
 The ways are the firing's, in its order: the pull of each, the run's leave,

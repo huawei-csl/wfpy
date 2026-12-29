@@ -1286,7 +1286,26 @@ and Claude Code a turn as well.
   run, `wfpy models needed`, `wfpy models list --check` (`refusedAtLoad`'s
   `packages`, or `image-to-video` for the form's need alone) and `wfpy
   models inspect` (`packages`: each class, its form, the package and
-  whether the host has it). `ftfy` is in `wfpy[local]`.
+  whether the host has it; a form whose class lacks it is refused as its
+  load is). `ftfy` is in `wfpy[local]`. A run's check of a model it may
+  download reads the hub's index of it where its host's interpreter lacks
+  such a package (read without a host: a look at the specs in that
+  interpreter), so a text agent of such a
+  class is refused before the download, as `models needed` says with and
+  without `--sizes`. A package present but broken at its import, which a
+  look at its spec passes, is said by the load before any weight: it
+  imports its classes first.
+- The words of a run refused before it starts, and of `models needed` and
+  `models list --check` for what a load refuses, are plain: the person's
+  agent or model first, what is wrong in words of what they were doing (a
+  picture, a dtype, a Python package), what to do with the command to
+  copy, then the library's facts after `Detail:`. The same parts are
+  fields for a product, `refusals` (`kind`, `agent`, `agents`, `model`,
+  `reason`, `fix`, `command`, `check`, `detail`), beside `refusedAtLoad`
+  (docs/model-downloads.md); the host gives the facts as
+  `refusedAtLoadParts`. The load's refusals of a dtype by part, of
+  `options["shift"]`, of a package and of a reference say what to do first
+  and the library's facts after.
 - `wfpy models needed --sizes` asks the hub what a load of a model not
   here would refuse, as a run that may download it does: it said
   `startsRun: true` where `wfpy run` was refused. Without `--sizes`, which

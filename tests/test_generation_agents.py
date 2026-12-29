@@ -2624,7 +2624,10 @@ def test_the_fake_engine_writes_png_and_gif_only(tmp_path: Path) -> None:
     with pytest.raises(ModelHostError) as err:
         _run(_flow(Photo), tmp_path, _project(tmp_path))
     assert err.value.code == "bad-options"
-    assert "writes .png and .gif files, and output port 'Image' asks for .jpg" in str(err.value)
+    assert (
+        "output port 'Image' asks for a .jpg file, but the fake engine writes only .png and .gif "
+        "files. Give the port one of those extensions."
+    ) in str(err.value)
 
 
 def test_the_fake_engine_takes_a_real_models_call_and_bounds_what_it_writes(
