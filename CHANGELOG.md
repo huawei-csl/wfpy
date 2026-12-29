@@ -1314,6 +1314,11 @@ and Claude Code a turn as well.
   under a program that calls `run()` too, and under `wfpy run` a task's
   prints as well, since its streams are written a line at a time, as on a
   terminal. A program that calls `run()` keeps its streams as they are.
+- Two Ctrl-C did not end a `wfpy run` whose reader had stopped reading
+  without going (a pager on its first page, its pipe full): the stop waited
+  for good to write its own lines behind the blocked print. It now waits
+  for each at most half a second: the record is written and the process
+  ends as with any reader.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its

@@ -8,22 +8,27 @@ under ``wfpy run`` the streams are written a line at a time, a task's prints
 too (`keep_the_streams`).
 
 Each row holds a firing until the test lets it go, and lets it go only once
-it has read the line.
+it has read the line. The last rows are a reader that stops reading and
+keeps its pipe open (a pager on its first page): a write to it blocks, and
+two Ctrl-C end the run all the same.
 """
 
 from __future__ import annotations
 
+import io
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import test_run_without_a_reader as harness
-from test_run_without_a_reader import _Piped, _project, _release, _until
+from test_run_without_a_reader import _Piped, _project, _record, _release, _until
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="pipes and SIGINT to a group")
 
@@ -204,3 +209,101 @@ def test_what_stdout_held_when_its_reader_went_does_not_stop_the_start(tmp_path:
     said = child.stderr.read().decode()
     child.stderr.close()
     assert (child.wait(60), said) == (0, "(True, True)")
+
+
+# ── A reader that stops reading ──────────────────────────────────────────
+
+#: A task that prints more than a pipe holds, on the stream named.
+_FLOODS = """
+
+@task
+class Floods:
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def go(self, In: str) -> str:
+        (MARKS / "flooding").touch()
+        for _ in range(4096):
+            print("x" * 255, file=getattr(sys, os.environ["FLOODED"]))
+        (MARKS / "flooded").touch()
+        return In
+
+
+@workflow(inputs={"Text": str}, outputs={"Out": str})
+def floods() -> None:
+    a = Floods()
+    connect("Text", a.In)
+    connect(a.Out, "Out")
+"""
+
+
+def _bytes_waiting(stream: Any) -> int:
+    import array
+    import fcntl
+    import termios
+
+    held = array.array("i", [0])
+    fcntl.ioctl(stream.fileno(), termios.FIONREAD, held)
+    return held[0]
+
+
+@pytest.mark.parametrize("flooded", ["stdout", "stderr"])
+def test_two_ctrl_c_end_a_run_whose_reader_stopped_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flooded: str
+) -> None:
+    """The firing is blocked in its print, with the stream's lock: the
+    stop's own lines do not wait for it, the run's record is written, and
+    the process ends by SIGINT. The lines are read on the stream that is
+    still read."""
+    monkeypatch.setattr(harness, "_FLOW", harness._FLOW + _FLOODS)
+    monkeypatch.setenv("FLOODED", flooded)
+    child = _run(tmp_path, "floods")
+    stuck = getattr(child.proc, flooded)
+    other = _Read(child.proc.stderr if flooded == "stdout" else child.proc.stdout)
+    _until((tmp_path / "marks" / "flooding").exists, child, "the prints")
+    seen = [-1]
+
+    def _full() -> bool:
+        # No more comes into the pipe: the print that would is blocked.
+        before, seen[0] = seen[0], _bytes_waiting(stuck)
+        time.sleep(0.2)
+        return seen[0] > 4096 and before == seen[0]
+
+    _until(_full, child, "the pipe full")
+    assert not (tmp_path / "marks" / "flooded").exists()
+    harness._requests(child, tmp_path, 2)
+    assert child.proc.wait(30) == -signal.SIGINT
+    error = _record(tmp_path / "out" / "r")["error"]
+    assert error["stoppedAtOnce"] is True and error["resumeBy"] == "journal", error
+    if flooded == "stdout":
+        said = other.whole()
+        assert "wfpy: stopping: waiting for a (an action) to end" in said, said
+        assert "--resume-from=" in said, said
+
+
+def test_a_line_on_a_stream_that_is_read_does_not_wait_for_one_that_is_not() -> None:
+    """`say` holds no lock across its write where no status line can be."""
+    from wfpy import _stdio_runtime
+
+    let_go, writing = threading.Event(), threading.Event()
+
+    class Stuck(io.StringIO):
+        def write(self, text: str) -> int:
+            writing.set()
+            let_go.wait(60)
+            return len(text)
+
+    first = threading.Thread(target=_stdio_runtime.say, args=("x",), kwargs={"file": Stuck()})
+    read = io.StringIO()
+    second = threading.Thread(target=_stdio_runtime.say, args=("y",), kwargs={"file": read})
+    first.start()
+    try:
+        assert writing.wait(30)
+        second.start()
+        second.join(30)
+        assert read.getvalue() == "y\n"
+    finally:
+        let_go.set()
+        first.join(30)

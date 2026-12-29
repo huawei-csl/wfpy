@@ -58,7 +58,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from wfpy._stdio_runtime import say
+from wfpy._stdio_runtime import flush_stdout, say, within
 
 #: The longest the main thread sleeps between two looks at the run: the
 #: time a request takes to be seen when the signal woke another thread.
@@ -943,15 +943,18 @@ def _watch(control: RunControl) -> None:
             pass
 
 
-def _flush_stdout() -> None:
-    """Write out what stdout holds (a block, unless it is a terminal), so
-    that in a log of both streams each line of the stop on stderr comes
-    after what the run printed before it: called before every such line
+#: How long a line of the stop is waited for, and what stdout holds before
+#: it: a reader that has stopped reading holds back the line, never the stop.
+LINE_WAIT_S = 0.2
+
+
+def _say(text: str) -> None:
+    """A line of the stop, on stderr, after what stdout holds (a line not
+    ended yet, or a library caller's block), so that in a log of both
+    streams it comes after what the run printed before it
     (`tests/test_run_interrupts.py::test_a_line_of_the_stop_comes_after_what_stdout_held`)."""
-    try:
-        sys.stdout.flush()
-    except (OSError, ValueError):
-        pass
+    within(LINE_WAIT_S, flush_stdout)
+    within(LINE_WAIT_S, lambda: say(text, file=sys.stderr))
 
 
 #: What each kind of firing is, for the line of the first stop.
@@ -979,14 +982,7 @@ def _say_waiting(firings: list[Firing]) -> None:
     names = ", ".join(f"{f.instance} ({describe(f.actor)})" for f in firings[:6])
     if len(firings) > 6:
         names += f" and {len(firings) - 6} more"
-    # What the run printed before it comes before it in a log of both
-    # streams (stdout is a block, not a line, unless it is a terminal).
-    _flush_stdout()
-    say(
-        f"wfpy: stopping: waiting for {names} to end; press Ctrl-C again to stop at once",
-        file=sys.stderr,
-        flush=True,
-    )
+    _say(f"wfpy: stopping: waiting for {names} to end; press Ctrl-C again to stop at once")
 
 
 # ── A stop at once ───────────────────────────────────────────────────────
@@ -1081,14 +1077,11 @@ def hard_stop(control: RunControl) -> None:
             except Exception:  # noqa: BLE001 - the stop still ends
                 pass
         if not wrote and alive and not (control.run_dir / "run.wf-run.json").is_file():
-            _flush_stdout()  # what the run printed comes before, in a log of both
-            say(
+            _say(
                 f"wfpy: the run's record and trace were not written within {STOP_WAITS_S} s "
                 "(STOP_WAITS_S of a stop at once: a slow disk, or a trace too large to "
                 "write in it): what was not written is left out, nothing half written is "
-                "kept, and the run's journal holds every firing that ended",
-                file=sys.stderr,
-                flush=True,
+                "kept, and the run's journal holds every firing that ended"
             )
 
 
@@ -1117,8 +1110,7 @@ def _start_writing(
 
             if isinstance(exc, WritesGivenUp):
                 return  # past the deadline: `hard_stop` says the writes given up
-            _flush_stdout()  # what the run printed comes before, in a log of both
-            say(f"wfpy: the run's record was not written: {exc}", file=sys.stderr, flush=True)
+            _say(f"wfpy: the run's record was not written: {exc}")
 
     writer = threading.Thread(target=_write, name="wfpy-stop-record", daemon=True)
     try:
@@ -1153,12 +1145,7 @@ def end_the_processes(deadline: float) -> None:
         killer.start()
     term_wait_s = min(TERM_WAIT_S, max(0.0, deadline - time.monotonic() - 0.1))
     if end_descendants(term_wait_s, spare=spared) is None:
-        _flush_stdout()  # what the run printed comes before, in a log of both
-        say(
-            "wfpy: the processes this run started could not be listed: none of them was ended",
-            file=sys.stderr,
-            flush=True,
-        )
+        _say("wfpy: the processes this run started could not be listed: none of them was ended")
     for killer in killers:
         killer.join(max(0.0, deadline - time.monotonic()))
 

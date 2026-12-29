@@ -37,12 +37,14 @@ around it:
 from __future__ import annotations
 
 import _thread
+import contextlib
 import errno
 import functools
 import os
 import shutil
 import sys
-from typing import Any
+import threading
+from typing import Any, Callable
 
 #: The errors of a write that say its reader is gone: a pipe or a socket
 #: closed at the other end (EPIPE, ECONNRESET), a terminal hung up (EIO,
@@ -72,8 +74,10 @@ def say(
     written all the same."""
     try:
         # The open status line ended and the line written in one hold of
-        # the lock: no status line is written between them.
-        with _status_lock:
+        # the lock: no status line is written between them. Only where one
+        # can be open: a line held back by a reader that does not read keeps
+        # no line of another stream waiting.
+        with _status_lock if _status_line_possible() else contextlib.nullcontext():
             end_status_line()
             print(*values, sep=sep, end=end, file=file)
             now = getattr(sys.stdout if file is None else file, "flush", None)
@@ -81,6 +85,40 @@ def say(
                 now()
     except (OSError, ValueError):
         pass
+
+
+def flush_stdout() -> None:
+    """Write out what stdout holds: a line not ended yet, or the block of a
+    library caller's pipe."""
+    try:
+        sys.stdout.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def within(seconds: float, write: Callable[[], object]) -> None:
+    """Make a stop's write to a stream on a thread of its own, waited for
+    *seconds* at most.
+
+    A reader that has stopped reading (a pager on its first page) is not one
+    that is gone: its pipe fills, a write to it blocks for as long as it
+    likes, and so does every other write and flush of that stream, which
+    wait for the first. A stop never waits so; past the bound the write is
+    left to its thread, and is made if the reader reads again."""
+
+    def _write() -> None:
+        try:
+            write()
+        except (OSError, ValueError):
+            pass
+
+    writer = threading.Thread(target=_write, name="wfpy-stop-line", daemon=True)
+    try:
+        writer.start()
+    except RuntimeError:  # "can't start new thread"
+        _write()
+        return
+    writer.join(seconds)
 
 
 class _StatusGuard(_thread.RLock):  # type: ignore[misc]  # final in typeshed alone
@@ -109,6 +147,18 @@ _status_lock = _StatusGuard()
 #: ``print`` writes its text, then its newline): no status line is written
 #: into it (`status_line` leaves that rewrite out).
 _lines_open: set[int] = set()
+
+
+def _status_line_possible() -> bool:
+    """Whether a status line is open, or stdout is where one is written."""
+    if _status_on is not None:
+        return True
+    if isinstance(sys.stdout, _Kept):
+        return sys.stdout.terminal
+    try:
+        return bool(sys.stdout.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 def _raw(stream: Any) -> Any:
