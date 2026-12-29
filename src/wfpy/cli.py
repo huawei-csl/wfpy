@@ -978,19 +978,32 @@ def cmd_models(args: argparse.Namespace) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     if args.check:
-        try:
-            for row in tables["models"]:
-                row.update(_model_check(row, args.workspace))
-                # The host's facts become the refusals' plain words.
-                parts = row.pop("refusedAtLoadParts", None)
-                if row.get("refusedAtLoad"):
-                    from wfpy._models_needed import refusals_of
+        from wfpy._generation_progress import Looking
 
-                    row["refusals"] = refusals_of(
-                        {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
-                    )
-            for row in tables["loras"]:
-                row.update(_lora_check(row, args.workspace))
+        # Its hosts start, and their libraries are imported: a check of
+        # seconds says on a terminal what it looks for, on stderr alone.
+        looking = Looking(sys.stderr)
+        try:
+            try:
+                for row in tables["models"]:
+                    looking.at("model", str(row["name"]))
+                    row.update(_model_check(row, args.workspace))
+                    # The host's facts become the refusals' plain words.
+                    parts = row.pop("refusedAtLoadParts", None)
+                    if row.get("refusedAtLoad"):
+                        from wfpy._models_needed import refusals_of
+
+                        row["refusals"] = refusals_of(
+                            {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
+                        )
+                for row in tables["loras"]:
+                    looking.at("lora", str(row["name"]))
+                    row.update(_lora_check(row, args.workspace))
+            finally:
+                # Set here too: an interrupt as `close` is entered leaves no
+                # thread that goes on saying it.
+                looking.closed = True
+                looking.close()
         except KeyboardInterrupt:
             print("interrupted: the check was stopped", file=sys.stderr)
             _end_as_python_does(again_at_once=False)
@@ -1080,6 +1093,7 @@ def _models_needed(args: argparse.Namespace) -> None:
     import json as _json
 
     from wfpy import _models_needed
+    from wfpy._generation_progress import Looking
     from wfpy._model_host_client import REGISTRY
 
     def no_plan(message: str) -> NoReturn:
@@ -1121,13 +1135,26 @@ def _models_needed(args: argparse.Namespace) -> None:
             _models_needed._look_on_the_hub(needed, asked=False)
         # A folder on the disk, and a model whose note of the library's
         # verdict holds, are said without a host.
-        left = _models_needed.look_here(needed, only_held_back=False)
-        if left:
-            # One count of runs for the rest: its hosts are started once,
-            # and end with it (`atexit` closes them after a Ctrl-C).
-            REGISTRY.run_started()
-            _models_needed.ask_hosts(needed, left, sizes=args.sizes)
-            REGISTRY.run_finished()
+        # What it looks for is said on a terminal, as a run's check says it,
+        # on stderr alone: stdout is the answer.
+        looking = Looking(sys.stderr)
+
+        def at(entry: _models_needed.Entry) -> None:
+            looking.at(str(entry.row["kind"]), str(entry.row["name"]))
+
+        try:
+            left = _models_needed.look_here(needed, only_held_back=False, on_entry=at)
+            if left:
+                # One count of runs for the rest: its hosts are started once,
+                # and end with it (`atexit` closes them after a Ctrl-C).
+                REGISTRY.run_started()
+                _models_needed.ask_hosts(needed, left, sizes=args.sizes, on_entry=at)
+                REGISTRY.run_finished()
+        finally:
+            # Set here too: an interrupt as `close` is entered leaves no
+            # thread that goes on saying it.
+            looking.closed = True
+            looking.close()
         if not args.sizes:
             _models_needed.hub_not_asked(needed)
     except KeyboardInterrupt:

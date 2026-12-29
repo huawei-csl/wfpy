@@ -216,11 +216,16 @@ and Claude Code a turn as well.
   far, `step 12 of 25`, and for a server's model (`http-media`) that it waits
   for the server. On a terminal it is one line that moves; in a file or an
   editor's output, a line as a stage has lasted a second, then one every
-  10 s. The run's events say each stage as it begins, for an IDE:
+  10 s. Two agents or more that have something to say at once, a download's
+  progress included, take turns on the terminal's line, two seconds each.
+  The run's events say each stage as it begins, for an IDE:
   `agent.generation.starting`, `loading`, `loaded` and `requested` are new,
   and every `agent.generation.*` event has the time it was said, `at`
   (docs/generation-progress.md). The check of a run's models before it starts
-  says which one it looks for in the same way, in a line alone.
+  says which one it looks for in the same way, in a line alone, and so do
+  `wfpy models needed` and `wfpy models list --check`, which said nothing for
+  the seconds a host's library takes to import: on stderr, where that is a
+  terminal, so that stdout is what it was.
 - A model's download says how far it is. Before its first byte it asks the
   hub what it will fetch (huggingface_hub's `dry_run`): the files, their
   size, those in the cache already. `wfpy models pull` and a run then say

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -277,6 +277,16 @@ def clean_agent_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clear all agent-related environment variables."""
     for var in _AGENT_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_turn_left_on_the_terminal() -> Iterator[None]:
+    """The writers of the terminal's one line are the process's: one that a
+    test leaves in its middle holds no turn of the next test's."""
+    yield
+    from wfpy import _stdio_runtime
+
+    _stdio_runtime._saying.clear()
 
 
 _TESTER_XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME")

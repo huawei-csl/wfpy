@@ -2984,14 +2984,14 @@ def test_a_status_line_is_written_in_place_on_a_terminal_only(
     elif where == "no TERM":
         monkeypatch.delenv("TERM")
     monkeypatch.setattr(sys, "stdout", stream)
-    assert _stdio_runtime.status_line("1 MB of 3 MB") is False
+    assert _stdio_runtime.status_line("1 MB of 3 MB", "a download") is False
     _stdio_runtime.say("a line")
     assert stream.getvalue() == "a line\n"
     # A real terminal: in place.
     monkeypatch.setenv("TERM", "xterm-256color")
     terminal = _Terminal()
     monkeypatch.setattr(sys, "stdout", terminal)
-    assert _stdio_runtime.status_line("1 MB of 3 MB") is True
+    assert _stdio_runtime.status_line("1 MB of 3 MB", "a download") is True
     _stdio_runtime.end_status_line()
     assert terminal.getvalue() == "\r1 MB of 3 MB\x1b[K\n"
 
@@ -3007,7 +3007,7 @@ def test_a_status_line_is_cut_to_the_terminals_width(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(
         _stdio_runtime.shutil, "get_terminal_size", lambda fallback: os.terminal_size((20, 24))
     )
-    assert _stdio_runtime.status_line("x" * 50)
+    assert _stdio_runtime.status_line("x" * 50, "a download")
     _stdio_runtime.end_status_line()
     assert terminal.getvalue() == "\r" + "x" * 18 + "…\x1b[K\n"
 
@@ -3025,7 +3025,7 @@ def test_a_kept_stream_ends_an_open_status_line_first(
     terminal = _BinaryTerminal()
     kept = _stdio_runtime._Kept(terminal, 1)
     monkeypatch.setattr(sys, "stdout", kept)
-    assert _stdio_runtime.status_line("1 MB of 3 MB")
+    assert _stdio_runtime.status_line("1 MB of 3 MB", "a download")
     if how == "write":
         kept.write("a task's line\n")
     elif how == "writelines":
@@ -3071,7 +3071,8 @@ def test_a_status_line_written_inside_a_print_waits_for_its_line(
                 # Inside the print's write, after its look: the status
                 # written now, by another thread, if it can be.
                 status = threading.Thread(
-                    target=_stdio_runtime.status_line, args=("  1 MB of 52 MB",)
+                    target=_stdio_runtime.status_line,
+                    args=("  1 MB of 52 MB", "a download"),
                 )
                 statuses.append(status)
                 status.start()
@@ -3088,7 +3089,7 @@ def test_a_status_line_written_inside_a_print_waits_for_its_line(
     statuses[0].join(10)
     assert not statuses[0].is_alive()
     # The next rewrite, once the line is ended, is in place again.
-    assert _stdio_runtime.status_line("  2 MB of 52 MB")
+    assert _stdio_runtime.status_line("  2 MB of 52 MB", "a download")
     _stdio_runtime.end_status_line()
     monkeypatch.undo()
     screen = [line for line in _screen(terminal.getvalue()) if line]

@@ -14,6 +14,7 @@ pseudo-terminal, or a pipe, that stands for the program's stdout.
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 import re
 import signal
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 import pytest
@@ -34,6 +36,8 @@ from wfpy import (
     File,
     Port,
     _generation_progress,
+    _generation_runtime,
+    _model_host_client,
     _stdio_runtime,
     action,
     connect,
@@ -42,6 +46,7 @@ from wfpy import (
     task,
     workflow,
 )
+from wfpy.connectors import ModelTable
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="pseudo-terminals")
 
@@ -504,19 +509,212 @@ def test_an_interrupted_run_says_no_more_stages(
     assert _until(lambda: screen.text().endswith("wfpy: stopping\n")), screen.text()
 
 
-def test_the_line_of_another_agent_is_not_taken_away(
-    stdout_of: Callable[[str], _Reader],
+class _Clock:
+    """The time of the turns, moved by the test."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 1000.0
+        monkeypatch.setattr(_stdio_runtime, "time", SimpleNamespace(monotonic=lambda: self.now))
+
+
+class _Screen(io.StringIO):
+    """A terminal: `line` is what a person sees on its last line."""
+
+    def isatty(self) -> bool:
+        return True
+
+    def line(self) -> str:
+        return self.getvalue().rpartition("\n")[2].rpartition("\r")[2].removesuffix("\x1b[K")
+
+
+def _on_a_screen(monkeypatch: pytest.MonkeyPatch) -> _Screen:
+    made = _Screen()
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(sys, "stdout", made)
+    return made
+
+
+def _download(lines: Any, megabytes: int) -> None:
+    """A download's event, about one a second."""
+    known = {"filesTotal": 3, "filesCached": 0, "bytesTotal": 90 * 1024**2, "sizesUnknown": 0}
+    done = {"filesDone": 0, "bytesDone": megabytes * 1024**2, "percent": float(megabytes)}
+    lines.event({"event": "downloading", **known, **done})
+
+
+def _download_lines(instance: str) -> Any:
+    lines = _generation_runtime._DownloadLines(
+        f"[wfpy][agent] {instance}", ModelTable(name="m", model="org/m"), "h"
+    )
+    lines.event({"event": "downloading", "cache": "/c"})
+    _download(lines, 0)  # what it will fetch: a line, no status
+    return lines
+
+
+def test_those_that_have_something_to_say_take_turns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two generations, whose lines are said again every quarter of a second,
+    and a download, whose events come once a second: each holds the one line
+    for two seconds, and what is seen of each is what it says then."""
+    screen = _on_a_screen(monkeypatch)
+    clock = _Clock(monkeypatch)
+    download = _download_lines("get")
+    seen: list[tuple[str, float]] = []
+    for tick in range(4 * 24):
+        clock.now = 1000.0 + tick / 4
+        for name in ("draw", "paint"):
+            _stdio_runtime.status_line(f"{name}: step {tick}", name)
+        if tick % 4 == 0:
+            _download(download, tick // 4 + 1)
+        line = screen.line()
+        who, _, said = line.removeprefix("[wfpy][agent] ").partition(": ")
+        if who == "get":
+            # The last thing the download said, a second old at most.
+            assert said.startswith(f"downloading m: {tick // 4 + 1} MB of 90 MB"), line
+        else:
+            # The second generation's text is of the last look, or this one's.
+            assert int(said.removeprefix("step ")) in (tick - 1, tick), line
+        if not seen or seen[-1][0] != who:
+            seen.append((who, clock.now - 1000))
+    assert seen == [(who, 2.0 * turn) for turn, who in enumerate(("draw", "paint", "get") * 4)], (
+        seen
+    )
+    assert screen.getvalue().count("\n") == 2, "a turn starts no line"
+
+
+@pytest.mark.parametrize("term", ["xterm-256color", "dumb"])
+def test_a_command_whose_stdout_is_its_answer_looks_on_a_terminals_stderr(
+    monkeypatch: pytest.MonkeyPatch, term: str
 ) -> None:
-    """Two agents want the one line: the last to write has it, as with two
-    downloads, and the end of the first takes away nothing of the second's."""
-    screen = stdout_of("terminal")
-    first, second = object(), object()
-    assert _stdio_runtime.status_line("a: step 1", first)
-    assert _stdio_runtime.status_line("b: step 1", second)
-    _stdio_runtime.remove_status_line(first)
+    """``wfpy models needed`` and ``models list --check``: nothing on stdout,
+    and nothing at all on a stderr that a program reads."""
+    monkeypatch.setattr(_generation_progress, "SAID_AFTER_S", 0.0)
+    monkeypatch.setattr(_generation_progress, "_TICK_S", 0.01)
+    stdout = _on_a_screen(monkeypatch)
+    monkeypatch.setenv("TERM", term)
+    piped = io.StringIO()
+    silent = _generation_progress.Looking(piped)
+    silent.at("model", "vega")
+    assert not silent._running
+    stderr = _Screen()
+    looking = _generation_progress.Looking(stderr)
+    looking.at("lora", "style")
+    try:
+        told = "\r[wfpy] looking for the LoRA style, 0 s\x1b[K"
+        told = told if term != "dumb" else "[wfpy] looking for the LoRA style\n"
+        assert _until(lambda: stderr.getvalue() == told), stderr.getvalue()
+    finally:
+        looking.close()
+    assert _until(lambda: not looking._running)
+    assert stderr.getvalue() == told + ("\r\x1b[K" if term != "dumb" else "")
+    assert stdout.getvalue() == piped.getvalue() == ""
+
+
+def test_one_alone_keeps_the_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    screen = _on_a_screen(monkeypatch)
+    clock = _Clock(monkeypatch)
+    for tick in range(40):
+        clock.now += 0.25
+        _stdio_runtime.status_line(f"a: step {tick}", "a")
+        assert screen.line() == f"a: step {tick}"
+    # Its turn was over long ago: one that comes has the line at once.
+    _stdio_runtime.status_line("b: step 1", "b")
+    assert screen.line() == "b: step 1"
+
+
+def test_the_end_of_one_gives_its_turn_to_the_next_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The clock stands still: no turn is over. The line said of an end takes
+    the place of the words it ends, as with one agent alone."""
+    screen = _on_a_screen(monkeypatch)
+    _Clock(monkeypatch)
+    for name in "abc":
+        _stdio_runtime.status_line(f"{name}: step 1", name)
+    assert screen.line() == "a: step 1"
+    _stdio_runtime.remove_status_line("b")  # one that waits: nothing is seen of it
+    assert screen.line() == "a: step 1"
+    _stdio_runtime.remove_status_line("a")
     _stdio_runtime.say("a generated")
-    assert _until(lambda: screen.text().endswith("a generated\n"))
-    assert screen.text() == "\ra: step 1\x1b[K\rb: step 1\x1b[K\na generated\n"
+    assert screen.getvalue() == "\ra: step 1\x1b[K\r\x1b[Ka generated\n"
+    _stdio_runtime.status_line("c: step 2", "c")
+    assert screen.line() == "c: step 2"
+    # A download's end, and one that failed: its last words stay, as they do
+    # with one alone, and its turn does not.
+    for closes in (False, True):
+        _stdio_runtime.remove_status_line("c")
+        download = _download_lines("get")
+        _download(download, 9)
+        _stdio_runtime.status_line("c: step 3", "c")
+        assert "9 MB of 90 MB" in screen.line()
+        if closes:
+            download.close()
+            _download(download, 10)  # an event that was on its way
+        else:
+            download.event({"event": "downloaded", "bytes": 9, "seconds": 1})
+            assert "9 MB of 90 MB" in screen.getvalue().splitlines()[-2]
+            assert "downloaded m: " in screen.getvalue().splitlines()[-1]
+        _stdio_runtime.status_line("c: step 4", "c")
+        assert screen.line() == "c: step 4"
+
+
+def test_a_firing_whose_download_failed_holds_no_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The firing's end gives up the turn of a download that had none."""
+    source = _project(tmp_path, '[models.m]\nengine = "fake"\n')
+    said: list[bool] = []
+
+    def generate(*args: Any, on_load_event: Any, **kwargs: Any) -> Any:
+        for event in ({"cache": "/c"}, {"filesTotal": 1}, {"filesTotal": 1, "percent": 5.0}):
+            on_load_event({"event": "downloading", **event})
+        said.append(len(_stdio_runtime._saying) == 1)
+        raise RuntimeError("the hub is gone")
+
+    monkeypatch.setattr(_model_host_client, "generate", generate)
+    screen = _on_a_screen(monkeypatch)
+    failure = firing_tests._ran(_flow(_drawer("m"), File), tmp_path, source_path=source)
+    assert said == [True] and "the hub is gone" in str(failure), screen.getvalue()
+    assert not _stdio_runtime._saying
+
+
+def test_one_that_went_without_a_word_holds_no_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    screen = _on_a_screen(monkeypatch)
+    clock = _Clock(monkeypatch)
+    _stdio_runtime.status_line("gone: 1 MB", "gone")
+    shown = set()
+    for _ in range(80):
+        clock.now += 0.25
+        _stdio_runtime.status_line("a: step", "a")
+        _stdio_runtime.status_line("b: step", "b")
+        if clock.now > 1000 + 2 * _stdio_runtime._GONE_S:
+            shown.add(screen.line())
+    assert shown == {"a: step", "b: step"}
+
+
+def test_a_stage_that_ends_gives_its_turn_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The firings' own threads, where a turn is never over by its time: the
+    second is seen when the first has nothing to say yet of its next stage,
+    and the first again when the second has made its picture."""
+    screen = _on_a_screen(monkeypatch)
+    monkeypatch.setattr(_stdio_runtime, "TURN_S", 1e9)
+    monkeypatch.setattr(_generation_progress, "SAID_AFTER_S", 0.0)
+    first, second = (_generation_progress.Progress(name, "m", None) for name in "ab")
+    try:
+        first.event({"event": "started"})
+        first.event({"event": "step", "step": 1, "steps": 2})
+        assert _until(lambda: "a: step 1 of 2" in screen.line()), screen.getvalue()
+        second.event({"event": "started"})
+        assert _until(lambda: second in _stdio_runtime._saying)
+        assert "a: step 1 of 2" in screen.line()
+        monkeypatch.setattr(_generation_progress, "SAID_AFTER_S", 1.0)
+        first.event({"event": "step", "step": 2, "steps": 2})
+        assert _until(lambda: "b: generating" in screen.line()), screen.getvalue()
+        assert _until(lambda: first in _stdio_runtime._saying)  # "finishing", a second later
+        assert "b: generating" in screen.line()
+        second.close()
+        assert _until(lambda: "a: finishing" in screen.line()), screen.getvalue()
+    finally:
+        second.close()
+        first.close()
+    assert _until(lambda: screen.line() == "" and not _stdio_runtime._saying)
 
 
 _CHILD = (

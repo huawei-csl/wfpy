@@ -11,9 +11,10 @@ reads a model host, nor by the firing's: a reader that has stopped reading
 holds back that line and nothing else.
 
 On a terminal the line is rewritten in place, the time moving; the firing's
-next line takes its place. Elsewhere (a pipe, a file) a line is said when a
-stage has lasted ``SAID_AFTER_S``, and one every ``PROGRESS_LINE_S`` while it
-lasts, however many its steps."""
+next line takes its place, and the agents that have something to say at once
+take turns on it (`_stdio_runtime.status_line`). Elsewhere (a pipe, a file) a
+line is said when a stage has lasted ``SAID_AFTER_S``, and one every
+``PROGRESS_LINE_S`` while it lasts, however many its steps."""
 
 from __future__ import annotations
 
@@ -21,7 +22,13 @@ import _thread
 import time
 from typing import Any, Callable
 
-from wfpy._stdio_runtime import remove_status_line, say, status_line
+from wfpy._stdio_runtime import (
+    give_up_turn,
+    is_terminal,
+    remove_status_line,
+    say,
+    status_line,
+)
 
 #: How long a stage lasts before a line says it: a model that is loaded in an
 #: instant, or a picture made in one, says its end alone.
@@ -81,10 +88,12 @@ class _Lines:
     thread of its own from the first stage to `close`. Every wait here can be
     the main thread's, which a Ctrl-C interrupts (`_Wakers`)."""
 
-    def __init__(self, prefix: str) -> None:
+    def __init__(self, prefix: str, stream: Any = None) -> None:
         from wfpy._model_host_client import _Wakers
 
         self.prefix = prefix
+        #: Where its lines go: stdout, as it is when a line is said, or this.
+        self.stream = stream
         #: Replaced whole, never changed under the thread that reads it (but
         #: for its steps, one tuple).
         self._stage: _Stage | None = None
@@ -140,7 +149,6 @@ class _Lines:
     def _say(self) -> None:
         """The thread of the lines."""
         shown: _Stage | None = None
-        drawn = ""
         said_at: float | None = None
         while True:
             asked, closed, stage = self._quiet_asked, self.closed, self._stage
@@ -160,15 +168,18 @@ class _Lines:
                 continue
             now = time.monotonic()
             if stage is not shown:
-                shown, drawn = stage, ""
+                # A new stage has nothing to say yet: the last one's turn ends.
+                give_up_turn(self)
+                shown = stage
                 said_at = stage.at if stage.announced else None
             if now - stage.at >= stage.after:
                 text = self.prefix + stage.text(now)
-                if text != drawn and status_line(text, self):
-                    drawn = text
-                elif text != drawn and (said_at is None or now - said_at >= PROGRESS_LINE_S):
+                if status_line(text, self, self.stream):
+                    pass  # said again at each look, so that the turns go on
+                elif said_at is None or now - said_at >= PROGRESS_LINE_S:
                     # Its first line says no time: it has just begun.
-                    say(text if said_at is not None else self.prefix + stage.text(now, timed=False))
+                    first = self.prefix + stage.text(now, timed=False)
+                    say(first if said_at is None else text, file=self.stream)
                     said_at = now
             self._wakers.wait_for(lambda: self.closed or self._stage is not stage, _TICK_S)
 
@@ -290,15 +301,19 @@ class Progress(_Lines):
 
 
 class Looking(_Lines):
-    """The lines of a run's check of its models before it starts
-    (`_models_needed.check_before_run`): which one it looks for, by the rule
-    of a stage, once the check has lasted ``SAID_AFTER_S``. The run has no
-    folder and no events yet, so they are lines alone. The check is on the
-    caller's thread, the main one under `wfpy run`."""
+    """The lines of a check of models: which one it looks for, by the rule of
+    a stage, once the check has lasted ``SAID_AFTER_S``. A run's, before it
+    starts (`_models_needed.check_before_run`): the run has no folder and no
+    events yet, so they are lines alone. A command's whose stdout is its
+    answer (``wfpy models needed``, ``wfpy models list --check``) names
+    ``stream``, its stderr, and says them where that is a terminal alone: a
+    program reads there what went wrong. The check is on the caller's thread,
+    the main one of a command."""
 
-    def __init__(self) -> None:
-        super().__init__("[wfpy] ")
+    def __init__(self, stream: Any = None) -> None:
+        super().__init__("[wfpy] ", stream)
         self._began = time.monotonic()
+        self.closed = stream is not None and not is_terminal(stream)
 
     def at(self, kind: str, name: str) -> None:
         """The check comes to the ``kind`` (``model``, ``lora``) ``name``."""

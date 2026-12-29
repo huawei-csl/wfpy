@@ -135,10 +135,13 @@ one every 10 s with where it is, however many its steps:
 The time beside a step is the generation's, from `started`. The lines are for a
 person: a program reads the events.
 
-A terminal has one such line for the whole run, so of two agents that generate
-at once (or two downloads) only the last to write is seen, and one of them can
-be out of sight nearly all the time: the events, and the lines elsewhere, say
-both.
+A terminal has one such line for the whole run. Where two agents or more have
+something to say at once, of a generation, a load or a download, they take turns
+on it: each is seen for about two seconds, saying where it is then, and after it
+the next. An agent alone keeps the line. One whose stage or download ends gives
+its turn up at once, and what it says of the end (`loaded`, `generated`,
+`downloaded`) is a line of its own, as with one agent. The events, and the lines
+elsewhere, say every agent at any time.
 
 ## Before the run: the check of its models
 
@@ -158,5 +161,7 @@ every 10 s.
 [wfpy] looking for the LoRA style
 ```
 
-The line is on stdout, and is said by `run()` alone: `wfpy models needed` says
-its answer only.
+The run's line is on stdout. `wfpy models needed` and `wfpy models list --check`
+say the same words while they look, on stderr and only where that is a terminal:
+stdout is their answer alone, and a program that reads their stderr finds there
+what went wrong and nothing else.

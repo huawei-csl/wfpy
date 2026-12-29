@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wfpy._generation_progress import PROGRESS_LINE_S, Progress
-from wfpy._stdio_runtime import end_status_line, say, status_line
+from wfpy._stdio_runtime import end_status_line, give_up_turn, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
 
 if TYPE_CHECKING:
@@ -2149,17 +2149,20 @@ def invoke_generation(
             again = "again" if times == 1 else f"again ({times} times)"
             say(f"[wfpy][agent] {instance}: {said}; loading it {again}")
 
-        loaded, reply = generate(
-            host,
-            load,
-            request,
-            timeout_s=timeout_s,
-            on_event=on_event,
-            on_loaded=on_loaded,
-            generations=generations,
-            on_load_event=on_load_event,
-            on_released=on_released,
-        )
+        try:
+            loaded, reply = generate(
+                host,
+                load,
+                request,
+                timeout_s=timeout_s,
+                on_event=on_event,
+                on_loaded=on_loaded,
+                generations=generations,
+                on_load_event=on_load_event,
+                on_released=on_released,
+            )
+        finally:
+            said.close()
         # The lines of what it made take the place of the line of its steps.
         progress.close()
         load_ms = int(loaded.get("loadMs") or 0)
@@ -2478,8 +2481,9 @@ def download_end_said(event: dict[str, Any]) -> str:
 class _DownloadLines:
     """The lines a download writes: one before it starts, naming the model
     and the host, one with what it will fetch once the hub has said, how far
-    it is (on a terminal one line rewritten in place at each event, else a
-    line every ``PROGRESS_LINE_S``), and one at its end. A run's lines
+    it is (on a terminal one line rewritten in place at each event, in turn
+    with the run's others, `_stdio_runtime.status_line`; else a line every
+    ``PROGRESS_LINE_S``), and one at its end. A run's lines
     (``prefix`` its agent's) name the model on each; ``wfpy models pull``'s
     (no prefix) are indented under the first."""
 
@@ -2504,7 +2508,13 @@ class _DownloadLines:
         self.noted = False
         self.restarts = 0
         self.last = 0.0
-        self.in_place = False
+        self.closed = False
+
+    def close(self) -> None:
+        """No more of it, whether it ended or not: its turn on the terminal's
+        line goes to the next. Waits for nothing."""
+        self.closed = True
+        give_up_turn(self)
 
     def _lead(self, verb: str, named: str) -> str:
         return f"{self.prefix}: {verb} {named}: " if self.prefix else "  "
@@ -2548,12 +2558,13 @@ class _DownloadLines:
             if event.get("filesTotal") is None and not self.noted:
                 self.noted = True
                 said += f"; {ON_DISK_NOTE}"
-            if status_line(f"{self._lead('downloading', named)}{said}"):
-                self.in_place = True
+            if self.closed or status_line(f"{self._lead('downloading', named)}{said}", self):
+                pass  # closed: an event that was on its way as its firing ended
             elif time.monotonic() - self.last >= PROGRESS_LINE_S:
                 self.last = time.monotonic()
                 self.say(f"{self._lead('downloading', named)}{said}")
         elif kind == "downloaded":
+            give_up_turn(self)
             end_status_line()
             # A restart after the last progress event (a fast download has
             # none after it) is said before the end.
