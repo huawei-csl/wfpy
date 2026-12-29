@@ -1017,6 +1017,12 @@ def _given_text(given: str) -> str:
         return given
 
 
+#: The id of a port of a graph the sidecar draws: of a node's, and of the
+#: workflow's own.
+_NODE_PORT_ID = re.compile(r"n:([^:]+):(?:(in|out):)?p:(.+)", re.S)
+_OWN_PORT_ID = re.compile(r"wf:(?:(in|out|input|output):)?(.+)", re.S)
+
+
 def own_port_name(expr: str) -> str | None:
     """The name of the workflow's own port an end written `expr` is: a string
     names one, whatever it holds (`"a.b"` is the port `a.b`, never the port
@@ -4138,8 +4144,8 @@ class RewriteEngine:
         another one (of a diagram drawn before an edit) is no such port's."""
         fn, _body = self._get_workflow_body(workflow)
         text = given.strip()
-        of_node = re.fullmatch(r"n:([^:]+):(?:(in|out):)?p:(.+)", text, re.S)
-        of_workflow = re.fullmatch(r"wf:(?:(in|out|input|output):)?(.+)", text, re.S)
+        of_node = _NODE_PORT_ID.fullmatch(text)
+        of_workflow = _OWN_PORT_ID.fullmatch(text)
         said: str | None = None
         if of_node is not None:
             owner, said, word = of_node.groups()
@@ -4253,6 +4259,7 @@ class RewriteEngine:
         ports = (declared_ports(index, self.file_path, ref) if ref else None) or []
         found_as = declared_as(index, self.file_path, ref) if ref else None
         workflow = found_as is not None and found_as[0] == "workflow"
+
         def by_its_name() -> list[str]:
             if given.isidentifier() and not keyword.iskeyword(given):
                 return [given]
@@ -6882,20 +6889,48 @@ class RewriteEngine:
             raise RewriteError(message=f"Node not found: {name}", diagnostic={"code": "node_not_found"})
         self._replace_node(fn, updated)
 
-    def delete_edge(self, *, workflow: str | None = None, from_expr: str, to_expr: str) -> None:
+    def _end_to_delete(
+        self, workflow: str | None, expr: str | None, port: Any, side: str
+    ) -> tuple[str, tuple[bool, ...]]:
+        """One end of a connection to delete, given as `connect` takes one, as
+        an expression, and the readings to try of it (`shown` of
+        `port_as_written`). An editor names a port as it is drawn, another
+        caller as the file writes it: an expression is read both ways, and
+        what is written decides. An id of the graph says the attribute, and a
+        port (`from_port`) the name."""
+        if expr:
+            text = str(expr).strip()
+            if _NODE_PORT_ID.fullmatch(text) or _OWN_PORT_ID.fullmatch(text):
+                return self.end_given(text, side, workflow)[0], (False,)
+            return text, (False, True)
+        if port is not None:
+            return self._port_expr_from_spec(port), (True,)
+        raise RewriteError(
+            message="missing source or target endpoint", diagnostic={"code": "parse_error"}
+        )
+
+    def delete_edge(
+        self,
+        *,
+        workflow: str | None = None,
+        from_expr: str | None = None,
+        to_expr: str | None = None,
+        from_port: Any = None,
+        to_port: Any = None,
+    ) -> None:
         fn, _ = self._get_workflow_body(workflow)
-        # An editor names a port as it is drawn, another caller as the file
-        # writes it: each end is read both ways, and what is written decides.
+        from_text, from_readings = self._end_to_delete(workflow, from_expr, from_port, "out")
+        to_text, to_readings = self._end_to_delete(workflow, to_expr, to_port, "in")
         # An end the wrong way round is on the port of the other side.
         meant = [
             [
                 (
-                    self._texts_of_end(fn, from_expr, source, shown=by_name),
-                    self._texts_of_end(fn, to_expr, target, shown=name_too),
+                    self._texts_of_end(fn, from_text, source, shown=by_name),
+                    self._texts_of_end(fn, to_text, target, shown=name_too),
                 )
                 for source, target in sides
-                for by_name in (False, True)
-                for name_too in (False, True)
+                for by_name in from_readings
+                for name_too in to_readings
             ]
             for sides in ([("out", "in")], [("in", "in"), ("out", "out"), ("in", "out")])
         ]
@@ -6954,10 +6989,10 @@ class RewriteEngine:
             lines = " and ".join(str(self._line_of(statement)) for statement in found.values())
             raise RewriteError(
                 message=(
-                    f"{from_expr} to {to_expr} may be either of two connections (lines {lines}): "
+                    f"{from_text} to {to_text} may be either of two connections (lines {lines}): "
                     "delete the one you mean in the file"
                 ),
-                diagnostic={"code": "ambiguous_port", "source": from_expr, "target": to_expr},
+                diagnostic={"code": "ambiguous_port", "source": from_text, "target": to_text},
             )
         self._replace_node(fn, without)
 

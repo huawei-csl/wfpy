@@ -1427,6 +1427,10 @@ and Claude Code a turn as well.
     is made. The action still fires, as before.
   - `deleteEntityPort` and `renamePort` find the port an action's key names by
     the same rule.
+- `deleteEdge` takes the ends of a connection as `connect` does: by the ids of
+  the graph (`sourceId`, `targetId`, or an id in `from_expr` and `to_expr`)
+  and as ports (`from_port`, `to_port`), besides an expression. An id was
+  refused as `edge_not_found`, or with an internal error.
 - In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
   from `e1` again in the scope of each `loop` or `if_`, so a graph with a
   connection in two of them was refused by an editor, as above. The ids run

@@ -809,6 +809,8 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
             )
 
         # Accept canonical / shorthand connection args (sourceId/targetId/source/target).
+        if op == "deleteEdge":
+            args = _normalize_connect_args(args)
         if op == "connect":
             args, wrong_side = _read_ends(engine, args)
             workflow = str(args["workflow"]) if args.get("workflow") else None

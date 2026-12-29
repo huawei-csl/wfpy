@@ -371,6 +371,13 @@ workflow whose name Python cannot write after a dot, as `a-b` or `in`
 (`invalid_expression`: give the port another name, or write the connection in
 the file with `getattr`).
 
+`deleteEdge` takes an end in every form `connect` does (`sourceId` and
+`targetId`, `from_port` and `to_port`, `from_expr` and `to_expr`). By the ids
+of its ends it deletes the connection those two ports have, and no other. An
+expression is read as a diagram's name too, and is refused where it may be
+either of two connections (`ambiguous_port`). A connection the wrong way round
+can be deleted, and one that names no connection is `edge_not_found`.
+
 An end given by an id is the port that has that id, whatever its name holds.
 An id, or an expression, of a port that is declared on the other side is
 refused (`invalid_source_direction`, `invalid_target_direction`), with an id

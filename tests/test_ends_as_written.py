@@ -681,3 +681,86 @@ def test_the_edits_read_an_actions_keys_as_a_run_does(tmp_path: Path) -> None:
     assert '@action(consumes={"First": 1, "B": 1}, produces={"Y": 1, "A": 1})' in text
     assert 'return {"Y": x, "A": b}' in text
     assert _run(path, In="x", Other="b") == {"R": ["x"], "S": ["b"]}
+
+
+# ── The ends of an edit ────────────────────────────────────────────────
+
+CROSSED = (
+    NAMED
+    + """
+@task
+class Crossed:
+    class Ports:
+        A = Port[str](direction="in", name="B")
+        B = Port[str](direction="in", name="A")
+        Out = Port[str](direction="out")
+
+    @action(consumes={"A": 1, "B": 1}, produces={"Out": 1})
+    def go(self, a: str, b: str) -> str:
+        return a + b
+
+"""
+    + ODD
+    + """
+@workflow(inputs={"Go": str, "a.b": str, "R": str}, outputs={"R": str})
+def flow():
+    a = Up()
+    n = Named()
+    x = Crossed()
+    c = child()
+    connect("Go", a.In)
+    connect("a.b", n.A)
+    connect(a.Out, x.A)
+    connect(a.Out, x.B)
+    connect(n.B, getattr(c, "a-b"))
+    connect(getattr(c, "c.d"), "R")
+    connect(n.A, a.Out)
+"""
+)
+
+
+def test_a_connection_is_deleted_by_the_ids_of_its_ends(tmp_path: Path) -> None:
+    """Each of them, and that one alone: two names that stand crossed, a
+    name with a dot, one no Python word is, an end the wrong way round."""
+    path = _file(tmp_path, CROSSED)
+    whole = Path(path).read_text(encoding="utf-8")
+    edges = _sidecar(path)["edges"]
+    assert len(edges) == 7
+    for edge in edges:
+        line = whole.splitlines()[edge["location"]["line"] - 1]
+        for source, target in (("sourceId", "targetId"), ("from_expr", "to_expr")):
+            ids = {source: edge["from"]["portId"], target: edge["to"]["portId"]}
+            answer = _ask(path, "deleteEdge", **ids)
+            assert answer.status == "ok", (answer.message, line)
+            left = Path(path).read_text(encoding="utf-8")
+            assert left == whole.replace(line + "\n", ""), line
+            Path(path).write_text(whole, encoding="utf-8")
+
+
+def test_a_connection_is_deleted_by_its_ports(tmp_path: Path) -> None:
+    path = _file(tmp_path, CROSSED)
+    a_out = {"type": "actor", "actor": "a", "port": "Out"}
+    # The name a diagram shows: `B` is the attribute `A`.
+    shown = {"type": "actor", "actor": "x", "port": "B"}
+    assert _ask(path, "deleteEdge", from_port=a_out, to_port=shown).status == "ok"
+    text = Path(path).read_text(encoding="utf-8")
+    assert "connect(a.Out, x.A)" not in text and "connect(a.Out, x.B)" in text
+
+    dotted = {"type": "workflow", "name": "a.b"}
+    assert _ask(path, "deleteEdge", from_port=dotted, to_expr="n.A").status == "ok"
+    assert 'connect("a.b", n.A)' not in Path(path).read_text(encoding="utf-8")
+
+
+def test_a_deletion_that_names_no_connection_writes_nothing(tmp_path: Path) -> None:
+    path = _file(tmp_path, CROSSED)
+    before = Path(path).read_text(encoding="utf-8")
+    for ends, code in (
+        ({"sourceId": "n:a:p:Out", "targetId": "n:n:p:A"}, "edge_not_found"),
+        ({"sourceId": "wf:in:R", "targetId": "n:a:p:In"}, "edge_not_found"),
+        ({"sourceId": "n:a:p:Out"}, "parse_error"),
+        # By its names, `x.A` may be either.
+        ({"from_expr": "a.Out", "to_expr": "x.A"}, "ambiguous_port"),
+    ):
+        answer = _ask(path, "deleteEdge", **ends)
+        assert (answer.status, answer.diagnostic["code"]) == ("error", code), ends
+    assert Path(path).read_text(encoding="utf-8") == before
