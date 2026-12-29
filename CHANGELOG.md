@@ -1346,6 +1346,23 @@ and Claude Code a turn as well.
   host once.
 - LTX-2 makes sound with its video, which a video agent does not keep: the
   run says once, and `inspect` says, that the agent's .mp4 has no sound.
+- `wfpy run` no longer ends with `=== Workflow outputs ===` over nothing: a
+  workflow with no output port has no such heading. A run whose viewers
+  were given files says them, under `=== Files shown by viewers ===` and
+  before the outputs, one a line with the viewer's instance path
+  (`show_video: /abs/path/fox.mp4`, `child/show: ...` for a viewer in a
+  nested workflow). They are read from what the run keeps, its journal and
+  the last token of each connection: where only the last is kept (a file
+  from a nested workflow's own input, or from a `loop`) the line says
+  `(the last of 3)`. A run resumed from a checkpoint says the files its
+  viewers were given since. A viewer given a text says nothing, and a run
+  that failed or was stopped prints what it did. The outputs' lines, their
+  heading and the run's files are as they were.
+- The line of a file given to a `local` generation agent says its size and
+  kind alone (`sound.Video: 266.6 KB (video/mp4)`). It ended `binary: given
+  by path, not read`, which is a conversing agent's, though the model reads
+  the file. A conversing agent's line and an `http-media` agent's (`read
+  and sent to the server`) are as they were.
 - A package a pipeline class calls at every prompt outside diffusers'
   check that it is installed is said before the load. Wan's image-to-video
   class (and VACE's, video-to-video's, SkyReels-V2's, Helios's,

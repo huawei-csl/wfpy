@@ -483,11 +483,11 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     try:
         # The process is this run: a stop at once ends what it started.
-        with the_process_is_the_run():
+        with the_process_is_the_run() as process:
             outputs = _run_from_cli(run, target, inputs, agent_tool_registry, args)
     except RunStopped as exc:
         if exc.finished and exc.outputs is not None:
-            _print_outputs(exc.outputs)
+            _print_outputs(exc.outputs, process.viewer_files)
         _interrupted(args, exc, _stopped_line(exc, args))
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
@@ -511,11 +511,19 @@ def cmd_run(args: argparse.Namespace) -> None:
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
         print(f"Error: {said}", file=sys.stderr, flush=True)
         sys.exit(1)
-    _print_outputs(outputs)
+    _print_outputs(outputs, process.viewer_files)
 
 
-def _print_outputs(outputs: dict[str, Any]) -> None:
-    print("\n=== Workflow outputs ===")
+def _print_outputs(outputs: dict[str, Any], viewer_files: list[str]) -> None:
+    """What a finished run gave: the files its viewers were given, then its
+    outputs, each under a heading of its own, and no heading over nothing.
+    The outputs come last: a program reads what follows their heading."""
+    if viewer_files:
+        print("\n=== Files shown by viewers ===")
+        for line in viewer_files:
+            print(f"  {line}")
+    if outputs:
+        print("\n=== Workflow outputs ===")
     for port_name, values in outputs.items():
         if values is None:
             print(f"  {port_name}: (no output)")

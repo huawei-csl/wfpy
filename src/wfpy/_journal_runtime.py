@@ -335,6 +335,39 @@ def load_journal(run_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return header, entries
 
 
+def tokens_of(
+    run_dir: Path, queues: set[tuple[str, str]]
+) -> dict[tuple[str, str], tuple[int, list[Any]]]:
+    """Of each of *queues*, by the instance path of the plan it is in and its
+    id: how many tokens the firings of *run_dir*'s journal took from it, and
+    the tokens they put on it, in order. The two differ where something else
+    than a journalled firing puts a token there: the run's inputs, a nested
+    workflow's feed, a ``loop``. Only the lines that name one are parsed."""
+    taken = dict.fromkeys(queues, 0)
+    put: dict[tuple[str, str], list[Any]] = {queue: [] for queue in queues}
+    named = [json.dumps(queue_id)[1:-1] for _, queue_id in queues]
+    with open(run_dir / JOURNAL, encoding="utf-8") as lines:
+        for line in lines:
+            if not any(name in line for name in named):
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                break  # a line cut short: the last
+            home = str(entry.get("actor", "")).rpartition("/")[0]
+            for queue_id, count, _digest_of in entry.get("consumed", ()):
+                if (home, queue_id) in taken:
+                    taken[home, queue_id] += count
+            for name, tokens in entry.get("produced", ()):
+                queue = (home, name)
+                if queue not in put:  # one of another plan (`_output_names`)
+                    where, _, queue_id = name.partition(":")
+                    queue = (where, queue_id)
+                if queue in put:
+                    put[queue].extend(decode(token) for token in tokens)
+    return {queue: (taken[queue], put[queue]) for queue in queues}
+
+
 def _whole_seq(entries: list[dict[str, Any]]) -> int:
     """The last firing the journal holds whole: its entries are written in
     order, one line each, so a line cut short by a process ended in its

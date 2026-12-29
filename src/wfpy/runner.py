@@ -2331,6 +2331,9 @@ def _step_agent(
             if cli_transport == "http-media":
                 # The transport reads the file and sends it to the server.
                 trunc = f" ({fi_meta['mediaType']}, binary: read and sent to the server)"
+            elif cli_transport in GENERATION_TRANSPORTS:
+                # The model of this machine reads the file it is given.
+                trunc = f" ({fi_meta['mediaType']})"
         say(f"[wfpy][agent] {actor.name}.{port_name_fi}: {size_str}{trunc}")
 
     # Resolve prior history for stateful agents
@@ -4644,6 +4647,10 @@ def run(
         finally:
             control.record_written = True
             _cleanup_live_files()
+        process = _stop_runtime.process_of_the_run()
+        if process is not None:
+            # `wfpy run` says them once the run has ended.
+            process.viewer_files = _run_finalization.files_of_viewers(plan, run_out_dir)
 
         return outputs
 
