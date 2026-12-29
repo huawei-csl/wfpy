@@ -377,6 +377,13 @@ def test_a_lora_that_is_not_here_is_named_beside_its_model() -> None:
     assert fields["reason"] == "LoRA 'ink' (org/ink) is not in the cache"
     assert fields["command"] == "wfpy models pull --lora ink"
     assert fields["pull"][:5] == ["wfpy", "models", "pull", "--lora", "ink"]
+    # Into the cache of the host that lacks it.
+    said = _generation_runtime._with_context(
+        exc, "painter", ModelTable("vega", model="org/vega"), None, [], "big", not_here=True
+    )
+    pull = ["wfpy", "models", "pull", "--lora", "ink", "--host", "big"]
+    assert (fields_of(said)["pull"], fields_of(said)["command"]) == (pull, " ".join(pull))
+    assert " ".join(pull) in str(said)
     # A LoRA the message alone names, by its repository, is the same one.
     fields = fields_of(_failed(ModelHostError("failed", "org/ink, ink.safetensors: it is empty")))
     assert (fields["lora"], fields["reason"]) == ({"name": "ink", "id": "org/ink"}, "it is empty")
