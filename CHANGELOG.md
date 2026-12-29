@@ -22,7 +22,10 @@ and Claude Code a turn as well.
   group `wfpy.engines`. A model whose engine is not there, or whose
   `engine.toml` has a mistake, is refused before the run, with what to write;
   the other models of the file are read. A package an engine needs and the
-  host lacks is named with the command that installs it. `engine =
+  host lacks is named with the command that installs it. An engine that cannot
+  be used stops nothing but the models that name it, and `[engines.fake]` is
+  refused, since `fake` is wfpy's own. A project's engine that takes the place
+  of an installed one, or of `diffusers`, is said once a run. `engine =
   "diffusers"`, and a table with no `engine`, are as before. The fake engine
   is the first such folder, `wfpy/engines/fake`. The contract is
   docs/proposals/engines.md. A model whose engine lists its files is loaded
@@ -38,7 +41,14 @@ and Claude Code a turn as well.
   class, since only an engine can make them: a sampler's name, a name of `extra`
   the engine sets itself, a picture given to a sound agent, and a picture with no
   text. An editor writes such an edit. The feature `agentTransports` has one
-  field more, `engines`: what each engine takes.
+  field more, `engines`: what each engine takes, or its `fault`. Its option
+  `roles` lists `video` and `sound`, for every kind, and says in `byExtension`
+  the role an extension has by itself. A prompt that names an input with the
+  extension of a video or a sound as text (`{in.Clip}`) is refused where the
+  class is made.
+- **A model name that is no model is refused in plain words**, "There is no
+  model called 'nosuch'.", with the models there are and the table to add, and
+  `wfpy models needed --json` gives it as a `refusal`, as it does the others.
 - **A run's record and events say what a generation made**: a picture's width
   and height, a sound's length, rate and channels, in `generated` of
   `run.wf-run.json` and of `agent.message.end`. A process that took a second or

@@ -172,11 +172,12 @@ def test_an_agents_ask_names_its_task(
 ) -> None:
     """By which the driver holds a model's class (`_model_host._check_class`)."""
     meta = _agent(inputs, out, options={"roles": roles} if roles else {})._wfpy_meta
-    ask = gen.ask_of("bark", meta.agent_spec, meta.input_ports, meta.output_ports)
+    engine = _engines.driver()
+    ask = gen.ask_of("bark", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
     assert ask.task == task and task in HUB_TASKS
 
 
-_ANOTHER = "Give 'bark' a model of another engine"
+_ANOTHER = "choose another model for 'bark'"
 
 
 @pytest.mark.parametrize(
@@ -185,47 +186,45 @@ _ANOTHER = "Give 'bark' a model of another engine"
         (
             _ask("image", ext=".png"),
             "engine",
-            "Agent 'bark' makes pictures, and the engine 'foley' makes sound only.",
-            f"{_ANOTHER}.",
+            "Agent 'bark' makes pictures, and its model 'steps' makes sound only.",
+            "Choose a model that makes pictures for 'bark'.",
         ),
         (
             _ask(ext=".mp3"),
             "engine",
-            "Agent 'bark' writes a .mp3 file, and the engine 'foley' writes .wav only.",
-            f"Give its output Out the extension .wav, or g{_ANOTHER[1:]}.",
+            "Agent 'bark' writes a .mp3 file, and its model 'steps' writes .wav only.",
+            f"Give its output Out the extension .wav, or {_ANOTHER}.",
         ),
         (
             _ask(inputs=("text", "reference")),
             "inputs",
-            "Agent 'bark' gives its model a picture, and the engine 'foley' makes sound from text "
-            "or a video.",
-            f"{_ANOTHER}, or remove its input Reference.",
+            "Agent 'bark' gives its model a picture, and 'steps' makes sound from text or a video.",
+            "Choose a model that makes sound from a picture for 'bark', or remove its input "
+            "Reference.",
         ),
         (
             _ask(guidance=3),
             "options",
-            "Agent 'bark' sets options['guidance'], which the engine 'foley' does not take.",
-            f"Remove it, or g{_ANOTHER[1:]}.",
+            "Agent 'bark' sets options['guidance'], which its model 'steps' does not take.",
+            f"Remove it, or {_ANOTHER}.",
         ),
         (
             _ask(steps=80),
             "options",
-            "Agent 'bark' sets options['steps'] to 80, and the engine 'foley' does not take that.",
+            "Agent 'bark' sets options['steps'] to 80, which its model 'steps' does not take.",
             "It must be 50 or less.",
         ),
         (
             _ask(extra={"moood": "soft"}),
             "options",
-            "Agent 'bark' sets options['extra']['moood'], and the engine 'foley' has no such "
-            "option.",
+            "Agent 'bark' sets options['extra']['moood'], which its model 'steps' does not have.",
             "Remove it. It has mode.",
         ),
         (
             _ask(extra={"seed_noise": 1}),
             "options",
-            "Agent 'bark' sets options['extra']['seed_noise'], which the engine 'foley' sets "
-            "itself.",
-            "Use options['seed'] in its place.",
+            "Agent 'bark' sets options['extra']['seed_noise'], which wfpy sets itself.",
+            "Remove it, and use options['seed'] instead.",
         ),
     ],
 )
@@ -254,28 +253,23 @@ def test_what_an_engine_does_is_not_refused(tmp_path: Path, ask: Any) -> None:
     [
         (
             _ask(inputs=("text", "video")),
-            "Agent 'bark' gives its model a video, and the engine 'diffusers' makes sound from "
-            "text only.",
+            "Agent 'bark' gives its model a video, and 'm' makes sound from text only.",
         ),
         (
             _ask(inputs=("text", "reference")),
-            "Agent 'bark' gives its model a picture, and the engine 'diffusers' makes sound from "
-            "text only.",
+            "Agent 'bark' gives its model a picture, and 'm' makes sound from text only.",
         ),
         (
             _ask("image", ("reference",), ".png"),
-            "Agent 'bark' gives its model no text, and the engine 'diffusers' needs one to make "
-            "pictures.",
+            "Agent 'bark' gives its model no text, and 'm' needs one to make pictures.",
         ),
         (
             _ask("image", ext=".png", sampler="dpmpp_2m"),
-            "Agent 'bark' sets options['sampler'] to 'dpmpp_2m', and the engine 'diffusers' does "
-            "not take that.",
+            "Agent 'bark' uses the sampler 'dpmpp_2m', which does not exist.",
         ),
         (
             _ask("image", ext=".png", extra={"num_inference_steps": 3}),
-            "Agent 'bark' sets options['extra']['num_inference_steps'], which the engine "
-            "'diffusers' sets itself.",
+            "Agent 'bark' sets options['extra']['num_inference_steps'], which wfpy sets itself.",
         ),
     ],
 )
@@ -452,10 +446,8 @@ def test_a_run_whose_engine_takes_no_video_is_refused_before_it_starts(
     monkeypatch.setattr(REGISTRY, "on_start", [*REGISTRY.on_start, started.append])
     data = project / "engines" / "foley" / "engine.toml"
     data.write_text(DATA.replace('"text", "video"', '"text"'))
-    reason = (
-        "Agent 'foley' gives its model a video, and the engine 'foley' makes sound from text only."
-    )
-    fix = "Give 'foley' a model of another engine, or remove its input Clip."
+    reason = "Agent 'foley' gives its model a video, and 'steps' makes sound from text only."
+    fix = "Choose a model that makes sound from a video for 'foley', or remove its input Clip."
     with pytest.raises(connectors.Refusal) as err:
         _run(project, tmp_path / "runs")
     assert str(err.value).splitlines() == [

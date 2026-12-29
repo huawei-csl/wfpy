@@ -1452,7 +1452,7 @@ _CHECK_SAID = {
     "not-cached": "not in the cache",
     "refused": "in the cache, and refused",
     "no-host": "not checked: its host cannot start",
-    "no-engine": "not checked: its host cannot run the diffusers engine",
+    "no-engine": "not checked: its engine cannot be used",
     "unchecked": "not checked",
     # A server's model (engine = "http"), asked for its list of models.
     "served": "served",

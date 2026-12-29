@@ -5347,7 +5347,7 @@ def test_models_list_check_says_whether_each_model_would_load(
     assert _cli(monkeypatch, "models", "list", "--check") == 1
     said = capsys.readouterr().out
     assert "in the cache, and refused: org/pickled: the weights of unet " in said
-    assert "not checked: its host cannot run the diffusers engine: host 'bare'" in said
+    assert "not checked: its engine cannot be used: host 'bare'" in said
     assert "not checked: its host cannot start: model host 'lost' cannot start" in said
     # wfpy's words, as the fast path says them; never the hub's advice to
     # its caller ("pass 'local_files_only=False'").
@@ -9391,9 +9391,11 @@ def test_a_pull_of_a_name_that_only_has_a_grant_asks_no_hub(
     assert _cli(monkeypatch, "models", "pull", "vega32") == 1
     err = capsys.readouterr().err
     user = str(tmp_path / "config" / "wfpy" / "connectors.toml")
-    assert err.startswith("Error: model 'vega32' is no [models.*] table that defines a model")
-    assert f"[models.vega32] of {user} grants download" in err
-    assert len(err.splitlines()) == 1
+    lines = err.splitlines()
+    assert lines[0] == "Error: there is no model called 'vega32'."
+    assert lines[1].startswith("  The models here are vega. To add this one, say which model it")
+    assert lines[2:4] == ["    [models.vega32]", '    model = "org/name"']
+    assert f"[models.vega32] of {user} grants download" in lines[-1] and len(lines) == 6
     assert _asked_for(tmp_path, "vega32") == []
     assert not _snapshot(tmp_path, "vega32").exists()
 
@@ -9418,7 +9420,7 @@ def test_a_run_reads_a_grant_only_for_the_model_the_project_defines(
             source_path=source,
             allow_model_download=True,
         )
-    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert str(err.value).startswith("there is no model called 'vega32'. Agent ")
     assert _asked_for(tmp_path, "vega32") == []
 
 
@@ -9429,7 +9431,7 @@ def test_the_estimate_reads_no_table_that_only_grants(tmp_path: Path, stub_pytho
     source = _mac_project(tmp_path, stub_python)
     with pytest.raises(ValueError) as err:
         _run(_flow(_illustrator("vega"), _illustrator("vega32")), tmp_path, source)
-    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert str(err.value).startswith("there is no model called 'vega32'. Agent ")
     assert _asked_for(tmp_path, "vega32") == []
 
 
@@ -9607,8 +9609,8 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     """A run names its local agents' models before it starts: one that no
     table defines (here vega32, which only a grant names), inside a nested
     workflow, and on an agent no token would ever reach, refuses the run
-    before any firing, the project's vega not loaded, in one line that names
-    the agent, the name and the files read. ``wfpy run`` prints that line."""
+    before any firing, the project's vega not loaded, in words that name
+    the agent, the name and the files read. ``wfpy run`` prints them."""
     source = _mac_project(tmp_path, stub_python)
     Vega, Vega32 = _illustrator("vega"), _illustrator("vega32")
 
@@ -9634,14 +9636,13 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     assert type(err.value).__name__ == "Refusal"
     user = tmp_path / "config" / "wfpy" / "connectors.toml"
     workspace = Path(source).parent / ".wfpy" / "connectors.toml"
-    (line,) = str(err.value).splitlines()
-    assert line.startswith(
-        f"agent 'c/never' (Illustrate): model 'vega32' is no [models.*] table that defines a model "
-        f"(the run's connectors files, {user} and {workspace}, define vega)"
-    )
-    assert f"[models.vega32] of {user} grants download" in line
+    lines = str(err.value).splitlines()
+    assert lines[0] == "there is no model called 'vega32'. Agent 'c/never' uses it."
+    assert lines[1].startswith("  The models here are vega. ")
+    assert lines[-1].startswith(f"  Detail: wfpy read {user} and {workspace}; ")
+    assert f"[models.vega32] of {user} grants download" in lines[-1]
     assert _log(tmp_path) == []
-    # wfpy run: the same line, after "Error: ", and no traceback.
+    # wfpy run: the same, after "Error: ", and no traceback.
     flow = Path(source).parent / "named.py"
     flow.write_text(
         "from wfpy import File, Port, agent, connect, workflow\n"
@@ -9658,8 +9659,8 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     capsys.readouterr()
     assert _cli(monkeypatch, "run", str(flow)) == 1
     printed = capsys.readouterr().err
-    assert printed.startswith("Error: agent 'p' (P): model 'vega32' is no [models.*] table")
-    assert "Traceback" not in printed and len(printed.strip().splitlines()) == 1
+    assert printed.startswith("Error: there is no model called 'vega32'. Agent 'p' uses it.\n")
+    assert "Traceback" not in printed and len(printed.strip().splitlines()) == len(lines)
     assert _log(tmp_path) == []
 
 

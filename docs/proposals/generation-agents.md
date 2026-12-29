@@ -4501,7 +4501,7 @@ token's value.
 The IDE draws an agent's fields from the export. For a generation agent, most
 of them mean nothing (see The decorator).
 
-- **The sidecar gives the feature `agentTransports`**, in `sidecar.FEATURES`
+- **The sidecar gives the feature `agentTransports`**, in `sidecar.features()`
   (`sidecar.py`, built by `_generation_runtime.agent_transports`). It is not
   a flag: an IDE that reads flags as `features[name] === true` reads it as
   no flag. Its content, versioned (`version`), is:

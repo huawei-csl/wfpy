@@ -170,7 +170,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
     at every depth, whether or not a firing reaches them, resolved as a run
     resolves them; nothing is asked of a host here."""
     from wfpy import _generation_runtime as gen
-    from wfpy._engines import EngineRefused, misfits_of, refusal_of
+    from wfpy._engines import EngineRefused, engine_of, misfits_of, refusal_of
     from wfpy.connectors import ModelTable
 
     needed = Needed(file=str(Path(source).resolve()) if source else "", workflow="")
@@ -204,13 +204,13 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 forms = gen.load_forms(medium, actor.meta.input_ports, agent_options)
                 load = gen.load_request(resolved, medium, revision, variant, False, forms)
                 found_loras = gen.resolve_loras(agent_options, source)
-                ask = gen.ask_of(instance, spec, actor.meta.input_ports, actor.meta.output_ports)
+                ins, outs = actor.meta.input_ports, actor.meta.output_ports
+                ask = gen.ask_of(instance, spec, ins, outs, engine_of(table))
                 unfit = misfits_of(table, ask)
             except (gen.UnknownModel, EngineRefused) as exc:
                 unread = {"agent": instance, "model": str(spec.model), "reason": str(exc),
-                          "refusesRun": True}  # fmt: skip
-                if isinstance(exc, EngineRefused):
-                    unread["refusal"] = refusal_of(exc, instance, str(spec.model))
+                          "refusesRun": True,
+                          "refusal": refusal_of(exc, instance, str(spec.model))}  # fmt: skip
                 needed.unread.append(unread)
                 continue
             except Exception as exc:  # noqa: BLE001 - its firing fails with it
@@ -222,8 +222,9 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
             key = str(load["key"])
             if table.runs_on is not None:
                 _of_an_engine(
-                    models, loras, key, resolved, instance, load, found_loras, source, unfit
-                )
+                    models, loras, key, resolved, instance, load, found_loras, source, unfit,
+                    revision, variant,
+                )  # fmt: skip
                 continue
             entry = models.get(key)
             if entry is None:
@@ -305,6 +306,8 @@ def _of_an_engine(
     found_loras: list[tuple[Any, float]],
     source: str,
     unfit: list[dict[str, Any]],
+    revision: Any,
+    variant: Any,
 ) -> None:
     """What an agent needs whose model runs on an engine of a folder. wfpy
     fetches none of it yet, so no permission lets a run download it; an
@@ -317,7 +320,7 @@ def _of_an_engine(
         return
     nothing = _said("ready", f"the {table.engine} engine downloads nothing", True)
     if key not in models:
-        entry = _model_entry(table, resolved, None, None, load, source, False)
+        entry = _model_entry(table, resolved, revision, variant, load, source, False)
         entry.request, entry.host = None, resolved.host
         entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
         models[key] = entry

@@ -1,6 +1,6 @@
 """The sidecar's `agentTransports`: what an editor is told of each transport.
 
-The feature (`sidecar.FEATURES["agentTransports"]`, built by
+The feature (`agentTransports` of `sidecar.features`, built by
 `_generation_runtime.agent_transports`) lets an editor draw an agent's form
 from the node's transport without knowing wfpy's code, and never offer what
 the decorator refuses. These tests hold every part of it to the decorator:
@@ -28,7 +28,7 @@ from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy._agent_cli_runtime import TRANSPORT_ALIASES, _normalize_cli_tools_mode
 from wfpy.core import AgentSpec
-from wfpy.sidecar import FEATURES, _handle_request
+from wfpy.sidecar import FEATURES, _handle_request, features
 
 FEATURE = gen.agent_transports()
 LOCAL = FEATURE["transports"]["local"]
@@ -59,8 +59,9 @@ def _unfit(made: Any) -> list[str]:
     """What the default engine does not do for an agent of class ``made``,
     said before a run."""
     meta = made._wfpy_meta
-    ask = gen.ask_of("a", meta.agent_spec, meta.input_ports, meta.output_ports)
-    return _engines.lines(_engines.misfits(_engines.driver(), ask, "m"))
+    engine = _engines.driver()
+    ask = gen.ask_of("a", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
+    return _engines.lines(_engines.misfits(engine, ask, "m"))
 
 
 def _snake(name: str) -> str:
@@ -71,16 +72,12 @@ def _snake(name: str) -> str:
 
 
 def test_the_sidecar_reports_the_feature_beside_its_flags() -> None:
-    assert FEATURES["agentTransports"] == FEATURE
+    assert features() == {**FEATURES, "agentTransports": FEATURE}
     assert json.loads(json.dumps(FEATURE)) == FEATURE
     response = _handle_request({"op": "getCapabilities"})
     assert response.diagnostic["features"]["agentTransports"] == FEATURE
-    # Every other feature is still a flag: a reader of flags reads this one as none.
-    assert all(
-        value is True or value is False
-        for key, value in FEATURES.items()
-        if key != "agentTransports"
-    )
+    # Every other feature is a flag: a reader of flags reads this one as none.
+    assert all(value is True or value is False for value in FEATURES.values())
 
 
 def test_every_transport_the_decorator_takes_is_listed_with_its_spellings() -> None:
@@ -441,7 +438,7 @@ def test_an_audio_agent_takes_seconds_and_no_option_of_a_picture() -> None:
     taken = {k for k, s in LOCAL["options"].items() if "audio" in s["kinds"]}
     assert taken == {
         "seed", "steps", "guidance", "negative_prompt", "revision", "variant", "shift",
-        "seconds", "extra",
+        "seconds", "extra", "roles",
     }  # fmt: skip
     for key, value in (
         ("size", "64x64"), ("frames", 9), ("fps", 8), ("sampler", "euler"),
@@ -450,9 +447,8 @@ def test_an_audio_agent_takes_seconds_and_no_option_of_a_picture() -> None:
         with pytest.raises(TypeError, match=f"option '{key}' is for .*this one makes sounds$"):
             _class(ext=".wav", options={key: value})
     assert _unfit(_class(ext=".wav", options={"extra": {"num_waveforms_per_prompt": 2}})) == [
-        "Agent 'a' sets options['extra']['num_waveforms_per_prompt'], which the engine "
-        "'diffusers' sets itself.",
-        "  Use one output port for each sound in its place.",
+        "Agent 'a' sets options['extra']['num_waveforms_per_prompt'], which wfpy sets itself.",
+        "  Remove it, and use one output port for each sound instead.",
     ]
     assert _unfit(_class(options={"extra": {"audio_end_in_s": 2}})) == [
         "Agent 'a' sets options['extra']['audio_end_in_s'], which is for sound, and it makes "
@@ -464,8 +460,7 @@ def test_an_audio_agent_takes_seconds_and_no_option_of_a_picture() -> None:
 def test_an_audio_agent_takes_no_image_input_and_runs_on_local_only() -> None:
     """The image input is the default engine's to refuse, before the run."""
     assert _unfit(_class(ext=".wav", images=("Ref",)))[0] == (
-        "Agent 'a' gives its model a picture, and the engine 'diffusers' makes sound from text "
-        "only."
+        "Agent 'a' gives its model a picture, and 'm' makes sound from text only."
     )
     with pytest.raises(TypeError, match="a video or audio agent runs on transport='local'"):
         _class(transport="http-media", ext=".wav")
@@ -518,8 +513,12 @@ def test_loras_on_a_video_are_refused_with_the_reason() -> None:
         (".png", "frame_rate", "which is for video, and it makes pictures."),
         (".mp4", "num_images_per_prompt", "which is for pictures, and it makes video."),
         # An argument of the agent's own kind: the option to use instead.
-        (".mp4", "num_frames", "Use options['frames'] in its place."),
-        (".png", "num_images_per_prompt", "Use one output port for each image in its place."),
+        (".mp4", "num_frames", "Remove it, and use options['frames'] instead."),
+        (
+            ".png",
+            "num_images_per_prompt",
+            "Remove it, and use one output port for each image instead.",
+        ),
     ],
 )
 def test_an_owned_argument_in_extra_is_said_for_the_agent_s_kind(
@@ -558,7 +557,16 @@ def test_a_size_is_bounded_and_an_mp4_s_a_multiple() -> None:
 
 def test_the_roles_offered_are_those_a_run_takes() -> None:
     said = LOCAL["options"]["roles"]
-    assert said["roles"] == ["reference", "mask"]
+    assert said["roles"] == ["reference", "mask", "video", "sound"]
+    assert said["kinds"] == ["image", "video", "audio"]
+    for ext, role in said["byExtension"].items():
+        port = {"P": Port[File](direction="in", ext=ext)}
+        assert gen.given_roles(port, {}) == {"P": role}
+    for role in ("video", "sound"):
+        _class(images=("Any",), ext=".wav", options={"roles": {"Any": role}})
+    served = FEATURE["transports"]["http-media"]["options"]["roles"]
+    assert served["roles"] == ["reference", "mask"] and served["kinds"] == ["image"]
+    assert set(served["byExtension"].values()) == {"reference"}
     _class(images=("Ref",), options={"roles": {"Ref": "reference"}})
     _class(images=("Ref", "Mask"), options={"roles": {"Ref": "reference", "Mask": "mask"}})
     assert said["needs"] == {"mask": "reference"}

@@ -23,6 +23,7 @@ from wfpy import (
     Port,
     _engines,
     _generation_runtime,
+    _models_needed,
     agent,
     cli,
     connect,
@@ -33,6 +34,7 @@ from wfpy import (
 from wfpy import _model_host as host_program
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 from wfpy._models_needed import ModelsMissing
+from wfpy.runner import _build_workflow_graph, build_plan
 
 DOCUMENT = Path(__file__).resolve().parents[1] / "docs" / "proposals" / "engines.md"
 
@@ -127,6 +129,20 @@ def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         ),
         (DATA + '[table.host]\ntype = "str"\n', "[table] host: wfpy reads that key itself."),
         (DATA + '[table.dtype]\nvalues = ["fp8"]\n', "[table] dtype: values has 'fp8'."),
+        (DATA + '[table.endpoint]\ntype = "str"\n', "[table] endpoint: wfpy reads that key"),
+        (DATA + "[table.dtype]\nkinds = []\n", "[table] dtype: kinds is for an option: a table"),
+        ('answers = ["look", "fetch"]\n' + _LISTED, "answers has 'fetch', and wfpy fetches the"),
+        ('answers = ["look\\u001b[31m"]\n' + DATA, "It has a control character: 'look\\x1b[31m'."),
+        (DATA + "[options.size]\nmin = 3\n", "[options] size: min is for a number, and this is a"),
+        (DATA + "[extra.x]\ntype = {}\n", "[extra] x: type must be one of int, number, str, bool"),
+        (
+            DATA + '[extra.x]\ntype = "table"\ndefault = { d = 1979-05-27 }\n',
+            "[extra] x: default holds a date, which JSON does not have.",
+        ),
+        (DATA + f"[extra.x]\ndefault = {'[' * 30}{']' * 30}\n", "nest more than 20 deep."),
+        (DATA + f"[extra.x]\ndefault = {'[' * 9000}{']' * 9000}\n", "nest more than 20 deep."),
+        (DATA + "[options.steps]\nmax = 0x1ffffffffffffffff\n", "max has a number of more than 64"),
+        (f"# {'x' * 1_000_000}\n" + DATA, "It is larger than 1 MB, the most wfpy reads of it."),
         (DATA + '[[packages]]\nmodule = "numpy"\n', "[[packages]] numpy: say how to install it"),
         ('answers = ["fetch"]\n' + DATA, "answers has 'fetch' and no 'look'"),
         ('answers = ["train"]\n' + DATA, "answers has 'train'. It takes look, fetch"),
@@ -393,6 +409,9 @@ def test_an_engines_least_value_is_one_it_takes(
     seconds = _engines.read("tones", folder).data["options"]["seconds"]
     assert _engines.value_fault(seconds, seconds["min"]) == (None if least else refused)
     assert _engines.value_fault(seconds, seconds["min"] - 0.01) == refused
+    # The most is one it takes too.
+    assert seconds["max"] == 600 and _engines.value_fault(seconds, 600) is None
+    assert _engines.value_fault(seconds, 600.01) == "600 or less"
 
 
 # ── Finding an engine ───────────────────────────────────────────────────
@@ -427,10 +446,43 @@ def test_a_relative_path_in_the_users_file_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("name", ["fake", "http"])
-def test_wfpys_own_names_are_not_an_engines(tmp_path: Path, name: str) -> None:
-    own, workspace = _tables(tmp_path, f'[engines.{name}]\npath = "x"\n')
-    with pytest.raises(connectors.SettingRefused, match=f"'{name}' is wfpy's own name"):
-        connectors.load_engines(user=own, workspace=workspace)
+@pytest.mark.parametrize("engine", ["fake", "diffusers"])
+def test_wfpys_own_names_are_not_an_engines(tmp_path: Path, name: str, engine: str) -> None:
+    """Refused whatever the models name: a run would use wfpy's own fake
+    engine, and the person's would be passed over without a word."""
+    text = f'[engines.{name}]\npath = "x"\n[models.m]\nengine = "{engine}"\nmodel = "a/b"\n'
+    own, workspace = _tables(tmp_path, text)
+    says = f"[engines.{name}]: '{name}' is "
+    with pytest.raises(connectors.SettingRefused, match=re.escape(says)) as err:
+        connectors.load_models(user=own, workspace=workspace)
+    assert str(err.value).endswith("Give yours another name")
+
+
+def test_a_run_says_once_that_an_engine_takes_the_place_of_another(
+    tones_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A project's folder of the name of an installed engine, or of wfpy's
+    own, runs in its place: the name alone would not say which ran."""
+    _package(tmp_path / "site", "tones-engine", "tones_pkg", "tones")
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    file = tones_project / ".wfpy" / "connectors.toml"
+    folder = Path("engines") / "tones"
+    _run(tones_project, tmp_path / "runs", inputs={"Text": ["a hum", "another"]})
+    line = "[wfpy][agent] the engine 'tones' is this project's, {}, in place of the installed "
+    said = capfd.readouterr().out
+    assert said.count(line.format(folder) + "tones-engine 1.2\n") == 1, said
+    file.write_text('[engines.diffusers]\npath = "engines/tones"\n[models.hum]\nmodel = "a/b"\n')
+    _run(tones_project, tmp_path / "runs")
+    said = capfd.readouterr().out
+    line = f"the engine 'diffusers' is this project's, {folder}, in place of wfpy's own\n"
+    assert said.count(line) == 1, said
+    # One in no other's place says nothing.
+    file.write_text('[engines.hums]\npath = "engines/tones"\n[models.hum]\nengine = "hums"\n')
+    _run(tones_project, tmp_path / "runs")
+    assert "in place of" not in capfd.readouterr().out
 
 
 def test_an_engine_nobody_has_refuses_the_model_and_not_the_file(tmp_path: Path) -> None:
@@ -441,9 +493,28 @@ def test_an_engine_nobody_has_refuses_the_model_and_not_the_file(tmp_path: Path)
     assert _model(tmp_path, text, "other").runs_on is not None
     assert isinstance(fault, _engines.EngineRefused)
     assert str(fault).splitlines()[0] == (
-        "the model 'm' names the engine 'nope', and there is none of that name."
+        "the model 'm' needs the engine 'nope', which this project does not have."
     )
     assert "  [engines.nope]" in str(fault) and '  path = "engines/nope"' in str(fault)
+    # A typing mistake is seen beside the names there are.
+    assert str(fault).splitlines()[1] == "  The engines here are diffusers and fake."
+    fault = _model(tmp_path, '[models.m]\nengine = "../../etc\\u001b[31m"\n').engine_fault
+    assert "needs the engine '../../etc\\x1b[31m', which" in str(fault)
+    assert str(fault).endswith("\n  An engine's name is letters, digits, _ and -.")
+
+
+def test_one_reading_of_the_tables_reads_each_engine_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _engine(tmp_path / "engines" / "tones")
+    text = '[engines.tones]\npath = "engines/tones"\n'
+    text += "".join(f'[models.m{n}]\nengine = "tones"\n' for n in range(30))
+    read: list[str] = []
+    reader = _engines.read
+    monkeypatch.setattr(_engines, "read", lambda n, *a: (read.append(n), reader(n, *a))[1])
+    monkeypatch.setattr(_engines, "_shipped", lambda: (read.append("packages"), {})[1])
+    assert _model(tmp_path, text, "m29").runs_on is not None
+    assert sorted(read) == ["packages", "tones"]
 
 
 def _package(site: Path, dist: str, module: str, engine: str) -> Path:
@@ -481,6 +552,80 @@ def test_an_installed_packages_engine_is_found_and_none_of_its_code_is_run(
     fault = _model(tmp_path, '[models.m]\nengine = "tones"\n').engine_fault
     assert "wo packages have an engine 'tones': " in str(fault)
     assert "tones-engine" in str(fault) and "other-tones" in str(fault)
+
+
+#: What a reader that takes only what it looks for would raise on.
+_BROKEN = {
+    "a bound of a size": "[options.size]\nmax = 4\n",
+    "a type that is a list": '[extra.x]\ntype = ["str"]\n',
+    "a date in a table": '[extra.x]\ntype = "table"\ndefault = { d = 1979-05-27 }\n',
+    "a value too deep": f'[extra.x]\ntype = "table"\ndefault = {"[" * 9000}{"]" * 9000}\n',
+    "a number too large": f'[extra.x]\ntype = "int"\nmax = 0x{"f" * 5000}\n',
+    "a file too large": f"# {'x' * 1_000_000}\n",
+}
+
+
+@pytest.mark.parametrize("mistake", list(_BROKEN))
+def test_a_faulty_engine_never_breaks_wfpy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mistake: str
+) -> None:
+    """The mistake of an installed package is its engine's: the sidecar
+    starts, the feature says it, a model of it is refused in words, and all
+    the others work."""
+    site = tmp_path / "site"
+    folder = _package(site, "tones-engine", "tones_pkg", "tones")
+    _package(site, "good-engine", "good_pkg", "good")
+    (folder / "engine.toml").write_text(DATA + _BROKEN[mistake])
+    monkeypatch.syspath_prepend(str(site))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([*sys.path[:1], *sys.path])}
+    asks = json.dumps({"id": "1", "op": "getCapabilities", "args": {}}) + "\n"
+    argv = [sys.executable, "-m", "wfpy.sidecar"]
+    done = subprocess.run(argv, input=asks, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and not done.stderr, done.stderr
+    engines = json.loads(done.stdout)["diagnostic"]["features"]["agentTransports"]["engines"]
+    assert list(engines) == ["diffusers", "fake", "good", "tones"]
+    assert set(engines["tones"]) == {*engines["good"], "fault"} and "fault" not in engines["good"]
+    assert engines["tones"]["kinds"] == {} and engines["good"]["kinds"]["audio"]
+    says = "the engine 'tones' has a mistake in its engine.toml.\n  "
+    assert engines["tones"]["fault"].startswith(says) and len(engines["tones"]["fault"]) < 2000
+    text = '[models.m]\nengine = "tones"\n[models.other]\nengine = "good"\n'
+    assert str(_model(tmp_path, text).engine_fault) == engines["tones"]["fault"]
+    assert _model(tmp_path, text, "other").runs_on is not None
+
+
+def test_a_fault_of_the_reader_itself_is_said_of_the_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fails(*_: Any) -> None:
+        raise KeyError("size")
+
+    monkeypatch.setattr(_engines, "_content", fails)
+    with pytest.raises(_engines.EngineRefused) as err:
+        _engines.read("tones", _engine(tmp_path / "e"))
+    assert "wfpy cannot read the file engine.toml of the engine 'tones'." in str(err.value)
+    assert "KeyError: 'size'" in str(err.value)
+
+
+def test_no_module_of_wfpy_reads_an_engine_as_it_is_imported() -> None:
+    """A package with a mistake would end what imports it before it can say
+    so."""
+    code = (
+        "import importlib, pkgutil, sys\n"
+        "read = []\n"
+        "sys.addaudithook(lambda e, a: read.append(a[0]) if e == 'open' and "
+        "str(a[0]).endswith(('engine.toml', 'entry_points.txt')) else None)\n"
+        "import wfpy\n"
+        "for found in pkgutil.iter_modules(wfpy.__path__):\n"
+        "    if found.name != '__main__':\n"
+        "        try:\n"
+        "            importlib.import_module(f'wfpy.{found.name}')\n"
+        "        except ImportError:\n"
+        "            pass  # an optional extra\n"
+        "assert 'wfpy.sidecar' in sys.modules\n"
+        "print(read)\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert (done.returncode, done.stdout) == (0, "[]\n"), done.stderr
 
 
 @pytest.mark.parametrize(
@@ -1063,12 +1208,11 @@ def _wfpy(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
     return status, said.out + said.err
 
 
-def _run(project: Path, runs: Path, **more: Any) -> dict[str, Any]:
+def _run(project: Path, runs: Path, inputs: Any = None, **more: Any) -> dict[str, Any]:
     source = str(project / "flow.py")
-    inputs = {"Text": ["a low hum"]}
     return run(
         tone_workflow,
-        inputs=inputs,
+        inputs=inputs or {"Text": ["a low hum"]},
         out_dir=str(runs),
         source_path=source,
         agent_debug=True,
@@ -1089,6 +1233,67 @@ def test_the_documents_engine_runs_in_a_workflow(
     assert not [f for f in (tmp_path / "runs").rglob("*") if ".part" in f.name]
 
 
+def test_what_an_engine_records_as_usage_is_no_chat_models_tokens(
+    tones_project: Path, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The runner reads ``usage`` as those, whatever an engine means by it."""
+    code = CODE + "    job.record(usage={'total_tokens': 9})\n"
+    data = DATA + "[options.seconds]\n[options.steps]\n"
+    _engine(tones_project / "engines" / "tones", code, data)
+    _run(tones_project, tmp_path / "runs")
+    assert "tokens" not in capfd.readouterr().out
+    recorded = "".join(f.read_text() for f in (tmp_path / "runs").rglob("agent-debug/*.json"))
+    assert '"engineUsage"' in recorded and '"usage"' not in recorded
+
+
+def test_a_revision_reaches_the_engine_and_is_in_the_models_key(
+    tones_project: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """What an agent or its table says of the weights reaches the engine's
+    `look` and `load`, and makes another model of it; the variable of a token
+    is a download's alone, and two folders are never one engine."""
+
+    @agent(transport="local", model="hum", options={"revision": "R1", "variant": "fp16"})
+    class Pinned:
+        class Ports:
+            Text = Port[str](direction="in")
+            Sound = Port[File](direction="out", ext=".wav")
+
+    @workflow(inputs={"Text": str}, outputs={"Sound": File(ext=".wav")})
+    def pinned() -> None:
+        hum = Pinned()
+        connect("Text", hum.Text)
+        connect(hum.Sound, "Sound")
+
+    looks = """
+def look(request, job):
+    log("look", request=request)
+    return {"ready": True}
+"""
+    data = 'answers = ["look"]\n' + DATA + "[table]\nrevision = {}\nvariant = {}\ntoken_env = {}\n"
+    data += "[options]\nrevision = {}\nvariant = {}\n"
+    folder = _engine(tones_project / "engines" / "tones", CODE + looks, data)
+    source = str(tones_project / "flow.py")
+    run(pinned, inputs={"Text": ["x"]}, out_dir=str(tmp_path / "runs"), source_path=source)
+    for what in ("look", "load"):
+        said = [entry["request"]["table"] for entry in _log(folder, what)]
+        assert said and all(t == {"revision": "R1", "variant": "fp16"} for t in said), what
+    definition: Any = getattr(pinned, "_wfpy_workflow")
+    plan = build_plan(_build_workflow_graph(definition), definition)
+    [entry] = _models_needed.of_plan(plan, source).entries
+    assert (entry.row["revision"], entry.row["variant"]) == ("R1", "fp16")
+
+    def key(revision: str | None = None, more: str = "", engine: str = "tones") -> str:
+        text = f'[engines.tones]\npath = "engines/{engine}"\n[models.hum]\nengine = "tones"\n'
+        (tones_project / ".wfpy" / "connectors.toml").write_text(text + more)
+        table = connectors.load_models(source)["hum"]
+        return _generation_runtime._model_key(table, "audio", revision, None)
+
+    _engine(tones_project / "engines" / "other", CODE, data)
+    assert key("R1") == key("R1", 'token_env = "HUM"\n') == key(more='revision = "R1"\n')
+    assert len({key(), key("R1"), key("R2"), key(engine="other")}) == 4
+
+
 def test_a_run_whose_engine_is_not_there_is_refused_before_it_starts(
     tones_project: Path, tmp_path: Path
 ) -> None:
@@ -1096,7 +1301,7 @@ def test_a_run_whose_engine_is_not_there_is_refused_before_it_starts(
     runs = tmp_path / "runs"
     with pytest.raises(connectors.Refusal) as err:
         _run(tones_project, runs)
-    assert "the model 'hum' names the engine 'tones', and there is none of" in str(err.value)
+    assert "the model 'hum' needs the engine 'tones', which this project does" in str(err.value)
     assert "  [engines.tones]" in str(err.value)
     assert not runs.exists() or not list(runs.glob("*"))
 
@@ -1166,4 +1371,5 @@ def test_models_list_and_pull_say_an_engines_state(
         assert status == len(check)
         assert "the engine 'tones' has a mistake in its engine.toml." in said, said
         assert "[options] stpes: wfpy has no option of that name." in said
+        assert "Traceback" not in said
         assert "diffusers engine" not in said

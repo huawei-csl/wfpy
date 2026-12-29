@@ -205,14 +205,21 @@ FEATURES: dict[str, Any] = {
     # `listTypeTemplates {kind}` lists the templates a class can be made from,
     # and createTaskType takes `template: <id>` (`wfpy.type_templates`).
     "typeTemplates": True,
-    # Not a flag: the transports an @agent takes and what each takes (its
+}
+
+
+def features() -> dict[str, Any]:
+    """`FEATURES`, and what is no flag: read as it is asked for, since it says
+    what each installed engine takes, and a package with a mistake must not
+    end the sidecar as it starts."""
+    # The transports an @agent takes and what each takes (its
     # fields used, ignored and refused, a generation agent's options and
     # kinds), so that an editor draws the form of the node's transport and
     # never offers what the decorator refuses. A reader that only asks for
     # flags (`features[name] === true`) reads it as no flag.
     # `_generation_runtime.agent_transports` says what each part is.
-    "agentTransports": agent_transports(),
-}
+    return {**FEATURES, "agentTransports": agent_transports()}
+
 
 SIDECAR_CONTRACTS = {
     "sidecarOperation": "wf.sidecar-op/v1",
@@ -229,7 +236,7 @@ def _capabilities_response() -> "SidecarResponse":
         diagnostic={
             "protocolVersion": PROTOCOL_VERSION,
             "supportedOps": SUPPORTED_OPS,
-            "features": FEATURES,
+            "features": features(),
             "contracts": SIDECAR_CONTRACTS,
         },
     )

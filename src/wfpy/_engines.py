@@ -29,12 +29,18 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 from wfpy import connectors
-from wfpy.connectors import ModelTable, SettingRefused
+from wfpy._agent_text import visible
+from wfpy.connectors import ModelTable, Told
 
 #: The numbers of the contract this wfpy knows (``contract`` of a data file).
 CONTRACTS = (1,)
 DATA_FILE = "engine.toml"
 CODE_FILE = "engine.py"
+#: The most wfpy reads of a data file (a list of some thousand files), how deep
+#: its tables and lists may nest, and the most a line says of what is in it.
+MOST_BYTES = 1_000_000
+_DEEPEST = 20
+_LONGEST_SAID = 1000
 #: The entry points of a package that ships an engine: the engine's name, and
 #: the package whose folder holds the two files.
 ENTRY_POINTS = "wfpy.engines"
@@ -105,23 +111,8 @@ _MODULE = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*")
 _PYTHON = re.compile(r">=\s*3\.(\d+)")
 
 
-class EngineRefused(SettingRefused):
-    """An engine that cannot be used, in plain words: ``reason`` says what is
-    wrong, ``fix`` what to do, ``command`` is a command to copy, ``detail`` the
-    file. Its text is made of them, one to a line."""
-
-    def __init__(
-        self, reason: str, fix: str = "", *, command: str | None = None, detail: str | None = None
-    ) -> None:
-        self.reason, self.fix, self.command, self.detail = reason, fix, command, detail
-        lines = [reason[:1].lower() + reason[1:] if reason.startswith("The ") else reason]
-        if fix:
-            lines += [f"  {line}" for line in fix.splitlines()]
-        if command and command not in fix:
-            lines.append(f"  {command}")
-        if detail:
-            lines.append(f"  Detail: {detail}")
-        super().__init__("\n".join(lines))
+class EngineRefused(Told):
+    """An engine that cannot be used."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -137,13 +128,21 @@ class Fault:
         return f"{DATA_FILE}{at}: {self.text}"
 
 
+def printed(text: str) -> str:
+    """``text``, with what a data file or an error put in it, for one line of
+    a terminal: its control characters shown, and cut where it is long."""
+    said = visible(text).replace("\n", "\\n").replace("\t", " ")
+    keep = _LONGEST_SAID // 2
+    return said if len(said) <= _LONGEST_SAID else f"{said[:keep]} [cut] {said[-keep:]}"
+
+
 class _Fault(Exception):
     """What is wrong in a data file, and what to write in its place. ``at`` is
     the key it is of, inside the one being read (`_Notes.of`); ``line``, the
     line of a file that is not TOML."""
 
     def __init__(self, text: str, *at: str | int, line: int | None = None) -> None:
-        super().__init__(text)
+        super().__init__(printed(text))
         self.at, self.line = at, line
 
 
@@ -157,7 +156,7 @@ class _Notes:
         self.found: list[tuple[tuple[str | int, ...], str]] = []
 
     def add(self, text: str, *path: str | int) -> None:
-        self.found.append((path, text))
+        self.found.append((path, printed(text)))
 
     @contextlib.contextmanager
     def of(self, *path: str | int) -> Iterator[None]:
@@ -183,6 +182,9 @@ class Engine:
     source: str = dataclasses.field(default="wfpy", compare=False)
     #: Where it comes from, for a person.
     where: str = dataclasses.field(default="", compare=False)
+    #: Whose engine of the same name it runs in place of: a package's, or
+    #: wfpy's own (`Finder.find`).
+    replaces: str = dataclasses.field(default="", compare=False)
 
     def listed_models(self) -> tuple[str, ...]:
         return tuple(self.data["models"])
@@ -227,6 +229,24 @@ class Engine:
             "otherExtra": "*" in own,
             "table": {k: dict(rule) for k, rule in self.data["table"].items()},
         }
+
+    def replacing(self) -> str:
+        """The line of a run whose engine is in the place of another, or
+        nothing: the name alone would not say which of the two ran."""
+        if not self.replaces:
+            return ""
+        whose = "this project's" if self.source == "project" else "your own"
+        return (
+            f"the engine '{self.name}' is {whose}, {_shown(self.folder)}, in place of "
+            f"{self.replaces}"
+        )
+
+
+def described_fault(exc: EngineRefused) -> dict[str, Any]:
+    """An installed engine that cannot be used, in the form of
+    `Engine.described`: it makes nothing, and ``fault`` says why."""
+    nothing: dict[str, Any] = {key: {} for key in ("kinds", "options", "extra", "refusedExtra")}
+    return {**nothing, "otherExtra": False, "table": {}, "fault": str(exc)}
 
 
 # ── The data file ─────────────────────────────────────────────────────────
@@ -405,6 +425,10 @@ def _rule(
         if fault_of is not None:
             its = f"default must be {fault_of}, not {said['default']!r}."
             notes.add(f"{where}: {its}", *path, "default")
+        elif (bad := _not_json(said["default"])) is not None:
+            # A table is held to no more: a date in it reaches no request.
+            its = f"default holds {bad}, which JSON does not have."
+            notes.add(f"{where}: {its}", *path, "default")
     return said
 
 
@@ -484,6 +508,8 @@ def _own_options(
             if not isinstance(entry["refused"], str):
                 its = "refused must be a text: what to use instead, or empty."
                 notes.add(f"{where}: {its}", *at, "refused")
+            if not isinstance(entry.get("note", ""), str):
+                notes.add(f"{where}: note must be a text.", *at, "note")
             if "kinds" in entry:
                 its = f"{where}: kinds"
                 _texts(entry["kinds"], its, notes, *at, "kinds", among=tuple(kinds))
@@ -500,6 +526,10 @@ def _table_keys(found: dict[str, Any], notes: _Notes) -> dict[str, dict[str, Any
             if not _NAME.fullmatch(name):
                 notes.add(f"{where}: a key's name is letters, digits, _ and -.", *at)
             entry = dict(_is_table(entry, where))
+            if "kinds" in entry:
+                its = "kinds is for an option: a table's key is of the model."
+                notes.add(f"{where}: {its}", *at, "kinds")
+                del entry["kinds"]
             parts = entry.pop("parts", None)
             if parts is not None and (name != "dtype" or not isinstance(parts, bool)):
                 notes.add(f"{where}: parts is for dtype, and is true or false.", *at, "parts")
@@ -635,9 +665,17 @@ def _token_origin(found: dict[str, Any], lists: bool, takes_token: bool) -> str 
     return origin
 
 
+def _not_json(value: Any) -> str | None:
+    from wfpy._generation_runtime import _not_json
+
+    return _not_json(value)
+
+
 def _parsed(text: bytes) -> dict[str, Any]:
+    if len(text) > MOST_BYTES:
+        raise _Fault(f"It is larger than {MOST_BYTES // 1_000_000} MB, the most wfpy reads of it.")
     try:
-        return connectors.toml_read(text.decode("utf-8"))
+        found = connectors.toml_read(text.decode("utf-8"))
     except UnicodeDecodeError as exc:
         line = text.count(b"\n", 0, exc.start) + 1
         raise _Fault("It is not a text file in UTF-8.", line=line) from None
@@ -645,6 +683,23 @@ def _parsed(text: bytes) -> dict[str, Any]:
         at = re.search(r"at line (\d+)", str(exc))
         line = int(at.group(1)) if at else len(text.splitlines())  # at the end of it
         raise _Fault(f"It is not written as TOML is: {exc}.", line=line) from None
+    except RecursionError:
+        raise _Fault(f"Its tables or lists nest more than {_DEEPEST} deep.") from None
+    left: list[tuple[tuple[str | int, ...], Any]] = [((), found)]
+    while left:
+        path, value = left.pop()
+        if len(path) > _DEEPEST:
+            raise _Fault(f"Its tables or lists nest more than {_DEEPEST} deep.", *path)
+        if isinstance(value, int) and abs(value) >= 2**64:
+            raise _Fault(f"{path[-1]} has a number of more than 64 bits.", *path)
+        for text_of in (value, *path[-1:]):
+            # What a terminal or an editor would run, not show.
+            if isinstance(text_of, str) and visible(text_of) != text_of:
+                raise _Fault(f"It has a control character: {text_of!r}.", *path)
+        inside = dict(enumerate(value)) if isinstance(value, list) else value
+        if isinstance(inside, dict):
+            left += [((*path, key), item) for key, item in inside.items()]
+    return found
 
 
 def _content(found: dict[str, Any], name: str, notes: _Notes) -> dict[str, Any]:
@@ -747,7 +802,9 @@ def faults(text: bytes, name: str) -> list[Fault]:
         found = _parsed(text)
         _content(found, name, notes)
     except _Fault as fault:
-        return [Fault(fault.line, str(fault))]
+        if not fault.at:
+            return [Fault(fault.line, str(fault))]
+        notes.found = [(fault.at, str(fault))]
     except EngineRefused as newer:
         said = " ".join(filter(None, (newer.reason, newer.fix, newer.command)))
         notes.found = [(("contract",), said)]
@@ -793,10 +850,14 @@ def _lines(text: str) -> dict[tuple[str | int, ...], int]:
     return at
 
 
+_MAY_END = re.compile("[]}\"'][ \t\r]*$|#")
+
+
 def _statement(rows: list[str], start: int, end: int) -> dict[str, Any] | None:
     """The keys of the rows from ``start`` to ``end``, or None where the value
-    goes on past them. One that spans rows ends with a bracket or a quote."""
-    if end - start > 1 and end < len(rows) and not re.search("[]}\"']", rows[end - 1]):
+    goes on past them. One that spans rows ends with a bracket or a quote, and
+    a comment may follow; the row of a list's next item ends with a comma."""
+    if end - start > 1 and end < len(rows) and not _MAY_END.search(rows[end - 1]):
         return None
     try:
         return connectors.toml_read("\n".join(rows[start:end]))
@@ -840,7 +901,8 @@ def read(name: str, folder: str | Path, source: str = "project", where: str = ""
                 detail=_shown(folder),
             )
     try:
-        data = _data(path.read_bytes(), name)
+        with path.open("rb") as file_read:
+            data = _data(file_read.read(MOST_BYTES + 1), name)
     except OSError as exc:
         raise EngineRefused(
             f"wfpy cannot read the file {DATA_FILE} of the engine '{name}'.",
@@ -855,6 +917,14 @@ def read(name: str, folder: str | Path, source: str = "project", where: str = ""
         ) from None
     except EngineRefused as exc:
         raise EngineRefused(exc.reason, exc.fix, command=exc.command, detail=_shown(path)) from None
+    except Exception as exc:
+        # A fault of the reader's own: said of the engine it is met in, and
+        # never the end of what reads every engine. `--verbose` has the rest.
+        raise EngineRefused(
+            f"wfpy cannot read the file {DATA_FILE} of the engine '{name}'.",
+            f"This is a mistake of wfpy's too: {printed(f'{type(exc).__name__}: {exc}')}",
+            detail=_shown(path),
+        ) from exc
     return Engine(name, os.path.realpath(folder), data, source, where)
 
 
@@ -880,7 +950,7 @@ def _folder_of(value: str) -> str | None:
     top, *rest = value.partition(":")[0].strip().split(".")
     try:
         spec = importlib.util.find_spec(top)
-    except (ImportError, ValueError):
+    except Exception:  # noqa: BLE001 - whatever a finder of another package raises
         return None
     bases = (spec and spec.submodule_search_locations) or ()
     folders = [os.path.join(base, *rest) for base in bases]
@@ -895,15 +965,16 @@ def _shipped() -> dict[str, list[_Shipped]]:
 
     found: dict[str, list[_Shipped]] = {}
     for point in importlib.metadata.entry_points(group=ENTRY_POINTS):
-        dist = point.dist
-        found.setdefault(point.name, []).append(
-            _Shipped(
-                str(dist.metadata["Name"]) if dist is not None else point.value,
-                str(dist.version) if dist is not None else "",
-                _folder_of(point.value),
-            )
-        )
+        package, version = point.value, ""
+        if point.dist is not None:
+            with contextlib.suppress(Exception):  # a package without its metadata
+                package, version = str(point.dist.metadata["Name"]), str(point.dist.version)
+        found.setdefault(point.name, []).append(_Shipped(package, version, _folder_of(point.value)))
     return found
+
+
+def _packages_said(shipped: list[_Shipped]) -> str:
+    return _listed([f"{s.package} {s.version}".strip() for s in shipped])
 
 
 def _installed(name: str, shipped: list[_Shipped]) -> Engine:
@@ -913,7 +984,7 @@ def _installed(name: str, shipped: list[_Shipped]) -> Engine:
             f"Remove one: {sys.executable} -m pip uninstall {shipped[-1].package}",
         )
     package = shipped[0]
-    where = f"{package.package} {package.version}".strip()
+    where = _packages_said(shipped)
     if package.folder is None:
         raise EngineRefused(
             f"The package {where} names an engine '{name}' and has no folder for it.",
@@ -935,35 +1006,81 @@ def find(
     user: Path | None = None,
     workspace: Path | None = None,
 ) -> Engine | None:
-    """The engine of that name for a run starting at ``start``: a folder the
-    workspace's connectors file names, or the user's; an installed package's;
-    wfpy's own. ``model`` is the table that asks, for a message.
+    """`Finder.find`, of one engine."""
+    return Finder(start, user=user, workspace=workspace).find(name, model)
 
-    A project's folder wins over an installed package of the same name, the
-    default engine's included. None: the driver inside wfpy; a package that
-    ships ``diffusers`` is not looked for until it leaves."""
-    if name == "fake":
-        return fake()
-    tables = connectors.load_engines(start, user=user, workspace=workspace)
-    table = tables.get(name)
-    if table is not None:
-        source = "project" if table.source == "workspace" else "user"
-        return read(name, table.path, source, table.origin)
-    if name == DEFAULT:
-        return None
-    shipped = _shipped().get(name)
-    if shipped:
-        return _installed(name, shipped)
-    root = connectors.workspace_root(start)
-    file = connectors.workspace_file(root) if workspace is None else workspace
-    file = file or (user if user is not None else connectors.user_file())
-    who = f"The model '{model}' names the engine '{name}'" if model else f"A model names '{name}'"
-    raise EngineRefused(
-        f"{who}, and there is none of that name.",
-        f"An engine is a folder. Say where it is, in {_shown(file)}:\n"
-        f"  [engines.{name}]\n"
-        f'  path = "engines/{name}"',
-    )
+
+class Finder:
+    """Finds the engines the models of a run starting at ``start`` name. The
+    ``[engines.*]`` tables are read as it is made, so that a mistake in one is
+    said whatever the models name, and once for all of them, as the installed
+    packages and each engine's data file are."""
+
+    def __init__(
+        self,
+        start: str | Path | None = None,
+        *,
+        user: Path | None = None,
+        workspace: Path | None = None,
+    ) -> None:
+        self.start, self.user, self.workspace = start, user, workspace
+        self.tables = connectors.load_engines(start, user=user, workspace=workspace)
+        self._found: dict[str, Engine | EngineRefused] = {}
+
+    @functools.cached_property
+    def shipped(self) -> dict[str, list[_Shipped]]:
+        return _shipped()
+
+    def find(self, name: str, model: str = "") -> Engine | None:
+        """The engine of that name: a folder the workspace's connectors file
+        names, or the user's; an installed package's; wfpy's own. ``model`` is
+        the table that asks, for a message.
+
+        A folder of the connectors files wins over an installed package of the
+        same name, the default engine's included, and says so (``replaces``).
+        None: the driver inside wfpy; a package that ships ``diffusers`` is not
+        looked for until it leaves."""
+        if name == DEFAULT and name not in self.tables:
+            return None
+        if name != "fake" and name not in self.tables and name not in self.shipped:
+            raise self._none(name, model)
+        if name not in self._found:
+            try:
+                self._found[name] = self._read(name)
+            except EngineRefused as exc:
+                self._found[name] = exc
+        found = self._found[name]
+        if isinstance(found, EngineRefused):
+            raise found.with_traceback(None)
+        return found
+
+    def _read(self, name: str) -> Engine:
+        if name == "fake":
+            return fake()
+        table = self.tables.get(name)
+        if table is not None:
+            source = "project" if table.source == "workspace" else "user"
+            replaces = "wfpy's own" if name == DEFAULT else ""
+            if not replaces and name in self.shipped:
+                replaces = f"the installed {_packages_said(self.shipped[name])}"
+            engine = read(name, table.path, source, table.origin)
+            return dataclasses.replace(engine, replaces=replaces)
+        return _installed(name, self.shipped[name])
+
+    def _none(self, name: str, model: str) -> EngineRefused:
+        shown = printed(name)
+        here = {DEFAULT, "fake", *self.tables, *(n for n in self.shipped if n != DEFAULT)}
+        file = connectors.file_to_write(self.start, user=self.user, workspace=self.workspace)
+        add = (
+            "To add one, install the package that has it, or say where its folder is, in "
+            f'{_shown(file)}:\n  [engines.{name}]\n  path = "engines/{name}"'
+            if _NAME.fullmatch(name)
+            else "An engine's name is letters, digits, _ and -."
+        )
+        return EngineRefused(
+            f"The model '{model}' needs the engine '{shown}', which this project does not have.",
+            f"The engines here are {_listed([printed(engine) for engine in sorted(here)])}.\n{add}",
+        )
 
 
 @functools.lru_cache(maxsize=1)
@@ -976,14 +1093,17 @@ def driver() -> Engine:
     return Engine(DEFAULT, "", data, "wfpy", "wfpy's own")
 
 
-def shipped() -> list[Engine]:
-    """The engines inside wfpy and those of the installed packages. One that
-    cannot be read is left out: it is said where a model names it."""
-    found = [driver(), fake()]
+def shipped() -> dict[str, Engine | EngineRefused]:
+    """The engines inside wfpy and those of the installed packages, by name;
+    of one that cannot be used, why. The mistake of a package is its engine's
+    alone."""
+    found: dict[str, Engine | EngineRefused] = {DEFAULT: driver(), "fake": fake()}
     for name, package in sorted(_shipped().items()):
-        if name not in (*RESERVED, DEFAULT):
-            with contextlib.suppress(EngineRefused):
-                found.append(_installed(name, package))
+        if name not in found and name not in RESERVED:
+            try:
+                found[name] = _installed(name, package)
+            except EngineRefused as exc:
+                found[name] = exc
     return found
 
 
@@ -1029,9 +1149,14 @@ def _listed(items: list[str], last: str = "and") -> str:
     return f"{', '.join(items[:-1])} {last} {items[-1]}"
 
 
+def engine_of(table: ModelTable) -> Engine:
+    """The engine a model's table runs on, the driver inside wfpy included."""
+    return table.runs_on or driver()
+
+
 def misfits_of(table: ModelTable, ask: Ask) -> list[dict[str, Any]]:
     """`misfits` of the engine a model's table runs on."""
-    return misfits(table.runs_on or driver(), ask, table.name)
+    return misfits(engine_of(table), ask, table.name)
 
 
 def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
@@ -1041,7 +1166,8 @@ def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
     ``command``, ``check`` and ``detail``. Read from the data file: nothing is
     started."""
     data = engine.data
-    who, whose = f"Agent '{ask.agent}'", f"the engine '{engine.name}'"
+    who, its_model = f"Agent '{ask.agent}'", f"its model '{model}'"
+    makes_it = _MAKES_SAID[ask.kind]
     found: list[dict[str, Any]] = []
 
     def no(kind: str, reason: str, fix: str) -> None:
@@ -1050,28 +1176,29 @@ def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
             "command": None, "check": None, "detail": None,
         })  # fmt: skip
 
-    another = f"Give '{ask.agent}' a model of another engine"
     makes = data["makes"].get(ask.kind)
     if makes is None:
         made = _listed([_MAKES_SAID[kind] for kind in data["makes"]])
-        no("engine", f"{who} makes {_MAKES_SAID[ask.kind]}, and {whose} makes {made} only.",
-           f"{another}.")  # fmt: skip
+        no("engine", f"{who} makes {makes_it}, and {its_model} makes {made} only.",
+           f"Choose a model that makes {makes_it} for '{ask.agent}'.")  # fmt: skip
         return found
     for port, ext in ask.outputs.items():
         if ext not in makes["extensions"]:
             writes = _listed(makes["extensions"], "or")
-            no("engine", f"{who} writes a {ext} file, and {whose} writes {writes} only.",
-               f"Give its output {port} the extension {writes}, or {another[0].lower()}"
-               f"{another[1:]}.")  # fmt: skip
+            no("engine", f"{who} writes a {ext} file, and {its_model} writes {writes} only.",
+               f"Give its output {port} the extension {writes}, or choose another model for "
+               f"'{ask.agent}'.")  # fmt: skip
     for role, port in ask.inputs.items():
         if role in makes["inputs"]:
             continue
         takes = _listed([_INPUT_SAID[r] for r in makes["inputs"]], "or")
         only = " only" if len(makes["inputs"]) == 1 else ""
-        gives = f"gives its model {_INPUT_SAID[role]}"
+        given = _INPUT_SAID[role]
         remove = f"remove its input {port}" if port else "remove its prompt and its text inputs"
-        makes_it = f"{whose} makes {_MAKES_SAID[ask.kind]} from {takes}{only}"
-        no("inputs", f"{who} {gives}, and {makes_it}.", f"{another}, or {remove}.")
+        no("inputs", f"{who} gives its model {given}, and '{model}' makes {makes_it} from "
+           f"{takes}{only}.",
+           f"Choose a model that makes {makes_it} from {given} for '{ask.agent}', or {remove}.",
+           )  # fmt: skip
     for role in makes["needs"]:
         if role in ask.inputs:
             continue
@@ -1084,42 +1211,45 @@ def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
             "video": f"Give '{ask.agent}' a video: a File input with the extension .mp4.",
             "sound": f"Give '{ask.agent}' a sound: a File input with the extension .wav.",
         }[role]
-        no("inputs", f"{who} gives its model {missing}, and {whose} needs one to make "
-           f"{_MAKES_SAID[ask.kind]}.", fix)  # fmt: skip
+        no("inputs", f"{who} gives its model {missing}, and '{model}' needs one to make "
+           f"{makes_it}.", fix)  # fmt: skip
     for name, value in ask.options.items():
         if name in ("seed", "roles", "extra"):
             continue
         rule = data["options"].get(name)
         if rule is None or ask.kind not in rule["kinds"]:
-            made = "" if rule is None else f" for {_MAKES_SAID[ask.kind]}"
-            no("options", f"{who} sets options['{name}'], which {whose} does not take{made}.",
-               f"Remove it, or {another[0].lower()}{another[1:]}.")  # fmt: skip
-            continue
-        _held(no, who, whose, f"options['{name}']", rule, value)
+            made = "" if rule is None else f" for {makes_it}"
+            no("options", f"{who} sets options['{name}'], which {its_model} does not take{made}.",
+               f"Remove it, or choose another model for '{ask.agent}'.")  # fmt: skip
+        elif name == "sampler" and value not in rule.get("values", [value]):
+            no("options", f"{who} uses the sampler '{value}', which does not exist.",
+               f"Use one of {', '.join(rule['values'])}.")  # fmt: skip
+        else:
+            _held(no, who, its_model, f"options['{name}']", rule, value)
     own = data["extra"]
     for name, value in (ask.options.get("extra") or {}).items():
         said = f"options['extra']['{name}']"
         rule = own.get(name, own.get("*"))
         if rule is None:
             has = _listed([k for k in own if "refused" not in own[k]])
-            no("options", f"{who} sets {said}, and {whose} has no such option.",
+            no("options", f"{who} sets {said}, which {its_model} does not have.",
                f"Remove it. {f'It has {has}.' if has else 'It has none of its own.'}")  # fmt: skip
         elif "kinds" in rule and ask.kind not in rule["kinds"]:
             made = _listed([_MAKES_SAID[k] for k in rule["kinds"]])
-            no("options", f"{who} sets {said}, which is for {made}, and it makes "
-               f"{_MAKES_SAID[ask.kind]}.", "Remove it.")  # fmt: skip
+            no("options", f"{who} sets {said}, which is for {made}, and it makes {makes_it}.",
+               "Remove it.")  # fmt: skip
         elif "refused" in rule:
-            use = f"Use {rule['refused']} in its place." if rule["refused"] else "Remove it."
-            no("options", f"{who} sets {said}, which {whose} sets itself.", use)
+            use = f"Remove it, and use {rule['refused']} instead." if rule["refused"] else ""
+            no("options", f"{who} sets {said}, which wfpy sets itself.", use or "Remove it.")
         elif rule:
-            _held(no, who, whose, said, rule, value)
+            _held(no, who, its_model, said, rule, value)
     return found
 
 
-def _held(no: Any, who: str, whose: str, said: str, rule: dict[str, Any], value: Any) -> None:
+def _held(no: Any, who: str, its_model: str, said: str, rule: dict[str, Any], value: Any) -> None:
     fault = value_fault(rule, value)
     if fault is not None:
-        no("options", f"{who} sets {said} to {value!r}, and {whose} does not take that.",
+        no("options", f"{who} sets {said} to {value!r}, which {its_model} does not take.",
            f"It must be {fault}.")  # fmt: skip
 
 
@@ -1136,10 +1266,11 @@ def lines(refusals: list[dict[str, Any]]) -> list[str]:
     return said
 
 
-def refusal_of(exc: EngineRefused, agent: str | None, model: str) -> dict[str, Any]:
-    """An engine that cannot be used, as `misfits` says a refusal."""
+def refusal_of(exc: Told, agent: str | None, model: str) -> dict[str, Any]:
+    """A model or an engine that cannot be used, as `misfits` says a refusal."""
     return {
-        "kind": "engine", "agent": agent, "model": model, "reason": exc.reason, "fix": exc.fix,
+        "kind": "engine" if isinstance(exc, EngineRefused) else "model",
+        "agent": agent, "model": model, "reason": exc.reason, "fix": exc.fix,
         "command": exc.command, "check": None, "detail": exc.detail,
     }  # fmt: skip
 

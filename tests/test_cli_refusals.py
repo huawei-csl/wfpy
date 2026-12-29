@@ -275,7 +275,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         "refused by run()": (refused(ValueError("no such input")), True),
         "a connectors file's setting": (SettingRefused("residency must be ..."), True),
         "a model no table defines, before the run": (Refusal("agent 'p' (P): ..."), True),
-        "a model no table defines, at a firing": (UnknownModel("model 'm' is no ..."), True),
+        "a model no table defines, at a firing": (UnknownModel("There is no model 'm'."), True),
         "an engine that cannot be used": (EngineRefused("The engine 'e' ...", "Add ..."), True),
         "a model not here that the run may not download, before the run": (
             ModelsMissing(
@@ -554,10 +554,10 @@ def test_a_model_no_table_defines_is_refused_before_anything_is_made(tmp_path: P
     assert done.returncode == 1, done.stderr
     assert "Traceback" not in done.stderr, done.stderr
     lines = done.stderr.splitlines()
-    assert len(lines) == 2, lines
-    assert lines[0].startswith("Error: agent 'nested/paint' (Paint): model 'vega32' is no ")
-    assert lines[1].startswith("agent 'never' (Paint): model 'vega32' is no [models.*] table")
-    assert "define ok)" in lines[1], lines
+    whom = "Agents 'nested/paint' and 'never' use it."
+    assert lines[0] == f"Error: there is no model called 'vega32'. {whom}", lines
+    assert lines[1].startswith("  The models here are ok. To add this one, say which model it is")
+    assert all(line.startswith("  ") for line in lines[1:]) and len(lines) == 6, lines
     assert not (project / "out").exists() and not (project / "fired").exists()
     verbose = subprocess.run(
         [*argv, "--verbose"], capture_output=True, text=True, cwd=project, env=env, timeout=120

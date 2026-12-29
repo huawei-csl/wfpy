@@ -403,10 +403,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   the run (a host no `[hosts.*]` table declares, a LoRA name of no table,
   folder or hub id, a model no table defines): `agent`, `model`, `reason`,
   and `refusesRun`, true only for a model no table defines, which a run
-  refuses as it did before, and for one whose engine cannot be used, which
-  has a `refusal` too, an object as those of `refusals`, with the `command`
-  that installs the engine where there is one. Any other refuses nothing:
-  its firing fails with the same words.
+  refuses as it did before, and for one whose engine cannot be used. Each of
+  these two has a `refusal` too, an object as those of `refusals`, of `kind`
+  `model` or `engine`: its `reason` ("There is no model called 'nosuch'."),
+  its `fix` (the models there are, and the table to add), the `command` that
+  installs an engine where there is one, and its `detail`. Any other refuses
+  nothing: its firing fails with the same words.
 - `startsRun`: `missing` and `refused` empty and no `unread` entry that
   refuses a run.
 

@@ -2166,6 +2166,18 @@ def test_a_model_whose_class_does_not_do_what_its_agent_asks_refuses_the_run(
     after = [e for e in _log(tmp_path) if e.get("event") == "hub.snapshot"]
     assert [e for e in after[len(before):] if not (e.get("dry_run") or e.get("local_files_only"))
             ] == []  # fmt: skip
+    if where == "cache" and case == "a video from a picture, none given":
+        # Without the check, the firing's own load asks the same rule: told
+        # what the agent asks for (its task), it refuses before the weights.
+        with pytest.raises(Exception, match="WanImageToVideoPipeline makes a video from an image"):
+            run(
+                module.made,
+                out_dir=str(tmp_path / "out"),
+                run_id="s",
+                source_path=str(flow),
+                allow_missing_models=True,
+            )
+        assert [e for e in _log(tmp_path) if e.get("event") == "from_pretrained"] == []
 
 
 @pytest.mark.parametrize("asked", ["1280x720", "1280 x 720", "10x10"])
