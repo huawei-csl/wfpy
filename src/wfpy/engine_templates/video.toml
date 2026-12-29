@@ -1,0 +1,41 @@
+# What this engine makes and takes. wfpy reads this file before a run and runs
+# none of engine.py for it. The places to change are marked CHANGE.
+
+contract = 1    # wfpy's rules for engines that this one follows. Leave it.
+version = "1"   # CHANGE: raise it when the same request makes another file.
+about = "A block that moves, a stripe for each word. A first engine to change."  # CHANGE
+
+[makes.video]
+extensions = [".gif"]
+inputs = ["text"]    # What an agent may give: text, reference, mask, video, sound.
+needs = ["text"]     # What it must give.
+
+# CHANGE: the options of an agent that generate reads. An option that is not
+# here is refused before the run, so list only what you use.
+[options]
+size = { default = "128x96" }
+frames = { max = 240, default = 16 }
+fps = { default = 8 }
+steps = { max = 100, default = 4 }
+
+# Options of your own, which an agent sets in options["extra"]:
+# [extra]
+# motion = { type = "number", min = 0, max = 1, default = 0.5, note = "How much moves" }
+
+# What a [models.*] table may set. load finds it in request["table"]:
+# [table]
+# dtype = { values = ["float16", "float32"], default = "float16" }
+
+# What the model host's Python must have, once for each:
+# [[packages]]
+# module = "torch"
+# pip = "torch>=2.4"
+
+# The files of each model. wfpy looks for them before a run, and load finds
+# their folder in request["folder"]:
+# [models.small]
+# files = ["weights.safetensors"]
+# [files."weights.safetensors"]
+# url = "https://example.org/a-full-commit/weights.safetensors"
+# bytes = 1234
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
