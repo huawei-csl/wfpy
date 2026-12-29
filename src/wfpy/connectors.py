@@ -51,10 +51,11 @@ that wfpy runs, and overrides the user's tables key by key. So is a model's
 ``token_env``, which names the variable a token is read from: a project that
 chooses the host's interpreter and environment (its ``env`` can name another
 endpoint of the hub, ``HF_ENDPOINT``) could send the token anywhere anyway,
-so it is trusted as the project's own code is. A model's ``download`` is the
-exception: it counts in the user's file only, and a workspace's file that
-gives it is refused, since it would be a project allowing itself a download.
-A LoRA's ``download`` and ``token_env`` are read by the same rule.
+so it is trusted as the project's own code is. Two keys are the exception,
+the user's word alone (:class:`UsersFile`): a model's ``download``, which in a
+workspace's file would be a project allowing itself a download, and the
+``token_env`` of a model whose files an engine lists. A LoRA's ``download``
+and ``token_env`` are read as a hub's model's are.
 """
 
 from __future__ import annotations
@@ -736,6 +737,56 @@ class ModelTable:
     endpoint_file: str | None = dataclasses.field(default=None, compare=False)
     api_key_env_file: str | None = dataclasses.field(default=None, compare=False)
     user_file: str | None = dataclasses.field(default=None, compare=False)
+    # An engine of a folder only: the file that set ``token_env``, and the
+    # user's, for the rule on where a token goes
+    # (``_generation_runtime.token_fault``).
+    token_env_file: str | None = dataclasses.field(default=None, compare=False)
+    users: UsersFile | None = dataclasses.field(default=None, compare=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class UsersFile:
+    """The user's connectors file, for what only the person whose machine
+    this is may give: a download, a token. Inside the project (``project``,
+    links resolved) it gives nothing, since a project's own file could be it.
+    (docs/proposals/engines.md, Trust and safety.)"""
+
+    path: Path
+    project: Path | None
+
+    @property
+    def inside(self) -> bool:
+        return self.project is not None and _path_is_within(self.path, self.project)
+
+    def gave(self, file: str | Path | None) -> bool:
+        """Whether a key that ``file`` set is the user's word."""
+        return file is not None and Path(file) == self.path and not self.inside
+
+    def names_engine(self, folder: str) -> bool:
+        """Whether it gives an engine the folder ``folder``, under any name:
+        what its path points at now, each link followed. A path through a link
+        that is in the project says nothing, since the project can turn it."""
+        folder = os.path.realpath(folder)
+        for table in _read_kind(self.path, "engines").values():
+            path = Path(os.path.expanduser(str(table.get("path") or "")))
+            if path.is_absolute() and os.path.realpath(path) == folder:
+                if not self._is_the_projects_to_turn(path):
+                    return True
+        return False
+
+    def _is_the_projects_to_turn(self, path: Path) -> bool:
+        """Whether a link that is in the project is followed on the way to
+        ``path``, which exists: its links lead round no circle."""
+        if self.project is None:
+            return False
+        for step in (path, *path.parents):
+            if step.is_symlink():
+                at = Path(os.path.realpath(step.parent))
+                if _path_is_within(at, self.project) or self._is_the_projects_to_turn(
+                    at / os.readlink(step)
+                ):
+                    return True
+        return False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1035,10 +1086,13 @@ def load_models(
     ``.wfpy`` folder, links resolved). A
     workspace may say ``download = false``: it denies itself the download,
     and wins over the user's ``true``, as a workspace's value does over the
-    user's for every key. ``token_env`` is
+    user's for every key. ``token_env`` of a hub's model is
     read from either: it names a variable, and a project's tables already
     choose the host's interpreter and environment (whose ``env`` can name
     another endpoint of the hub), so a project is trusted as its own code is.
+    That of a model whose files an engine lists is the user's file's to give,
+    as ``download`` is, and wins there over the workspace's: a workspace's is
+    kept to be refused in words (``_generation_runtime.token_fault``).
     """
     return _models(start, user, workspace)[0]
 
@@ -1090,10 +1144,8 @@ def _models(
     found: dict[str, ModelTable] = {}
     grants: list[Grant] = []
     engines = _engines.Finder(start, user=user, workspace=workspace)
-    user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else _workspace_of(start)
-    project = _project_of(ws_path)
-    user_in_project = project is not None and _path_is_within(user_path, project)
+    users = _users_file(start, user, workspace)
+    given = _read_kind(users.path, "models")
     for name, (table, source, files) in _merged_tables("models", start, user, workspace).items():
         read = _Table("models", name, table, files)
         engine = table.get("engine", DEFAULT_ENGINE)
@@ -1120,25 +1172,28 @@ def _models(
                     "model = (a hub id, organisation/name, or a folder)",
                 )
             )
-            _check_download(read, user_path, project if user_in_project else None, "model")
+            _check_download(read, users, "model")
             _token_env(read)
             _server_keys(read)
             continue
         if engine == "http":
-            found[name] = _http_model(read, source, user_path)
+            found[name] = _http_model(read, source, users.path)
             continue
         runs_on, fault = _engine_of(engines, name, engine)
         model, values = table.get("model", ""), ""
         if runs_on is not None:
             model, values = _held_to_its_engine(read, runs_on)
-        _check_download(read, user_path, project if user_in_project else None, "model")
+        _check_download(read, users, "model")
         if runs_on is None and fault is None:
             read.check(_MODEL_KEYS)
         elif runs_on is None:
             # Its engine cannot say its keys: wfpy's own are held to it.
             _Table("models", name, {k: v for k, v in table.items() if k in _MODEL_KEYS}, files
                    ).check(_MODEL_KEYS)  # fmt: skip
-        token_env = _token_env(read)
+        token_env, token_env_file = _token_env(read), files.get("token_env")
+        if runs_on is not None and "token_env" in given.get(name, {}):
+            own = _Table("models", name, given[name], {"token_env": users.path})
+            token_env, token_env_file = _token_env(own), users.path
         dtype, dtype_parts = _read_dtype(read)
         found[name] = ModelTable(
             name=name,
@@ -1162,6 +1217,8 @@ def _models(
             runs_on=runs_on,
             engine_fault=fault,
             origin=read.origin(),
+            token_env_file=str(token_env_file) if token_env else None,
+            users=users if runs_on is not None else None,
         )
     return found, grants
 
@@ -1300,37 +1357,42 @@ def _file_of(read: _Table, key: str) -> str | None:
     return str(path) if path is not None else None
 
 
-def _check_download(read: _Table, user_path: Path, project: Path | None, what: str) -> None:
-    """Refuse ``download = true`` set by another file than the user's, or by
-    a user's file inside the project (``project``, None when it is not):
-    either would be a project allowing itself a download. ``what`` is
-    ``model`` or ``LoRA``, for the message."""
+def _users_file(
+    start: str | Path | None, user: Path | None, workspace: Path | None
+) -> UsersFile:
+    ws_path = workspace if workspace is not None else _workspace_of(start)
+    return UsersFile(user if user is not None else user_file(), _project_of(ws_path))
+
+
+def _check_download(read: _Table, users: UsersFile, what: str) -> None:
+    """Refuse ``download = true`` that is not the user's word (``UsersFile``):
+    it would be a project allowing itself a download. ``what`` is ``model`` or
+    ``LoRA``, for the message."""
     table, files, name = read.table, read.files, read.name
-    if table.get("download") is not True:
+    if table.get("download") is not True or users.gave(files.get("download")):
         return
     pull = f"wfpy models pull {'--lora ' if read.kind == 'loras' else ''}{name}"
-    if files.get("download") != user_path:
+    if files.get("download") != users.path:
         raise SettingRefused(
             f"{read.where('download')}: download = true is read from the user's connectors "
-            f"file only ({user_path}), since a project may not allow itself a download. "
+            f"file only ({users.path}), since a project may not allow itself a download. "
             f"Allow it on this machine with download = true in [{read.kind}.{name}] of the "
             f"user's connectors file, for one run with wfpy run --allow-model-download, or "
             f"download the {what} first with {pull}"
         )
-    if project is not None:
-        raise SettingRefused(
-            f"{read.where('download')}: the user's connectors file is inside the project "
-            f"at {project}, where a project's own file would allow it a download, and its "
-            f"download = true does not count. Keep the user's file outside every project "
-            f"(XDG_CONFIG_HOME names its folder; ~/.config is inside the project when the "
-            f"home folder is), allow the download for one run with wfpy run "
-            f"--allow-model-download, or download the {what} first with {pull}"
-        )
+    raise SettingRefused(
+        f"{read.where('download')}: the user's connectors file is inside the project "
+        f"at {users.project}, where a project's own file would allow it a download, and its "
+        f"download = true does not count. Keep the user's file outside every project "
+        f"(XDG_CONFIG_HOME names its folder; ~/.config is inside the project when the "
+        f"home folder is), allow the download for one run with wfpy run "
+        f"--allow-model-download, or download the {what} first with {pull}"
+    )
 
 
 def _token_env(read: _Table) -> str | None:
     token_env = read.table.get("token_env")
-    if token_env is not None and not _VARIABLE.fullmatch(token_env):
+    if token_env is not None and not _VARIABLE.fullmatch(str(token_env)):
         raise SettingRefused(
             f"{read.where('token_env')}: token_env names the environment variable that "
             f"holds a Hugging Face token, not {token_env!r}"
@@ -1363,14 +1425,11 @@ def _loras(
 ) -> tuple[dict[str, LoraTable], list[Grant]]:
     found: dict[str, LoraTable] = {}
     grants: list[Grant] = []
-    user_path = user if user is not None else user_file()
-    ws_path = workspace if workspace is not None else _workspace_of(start)
-    project = _project_of(ws_path)
-    user_in_project = project is not None and _path_is_within(user_path, project)
+    users = _users_file(start, user, workspace)
     for name, (table, source, files) in _merged_tables("loras", start, user, workspace).items():
         read = _Table("loras", name, table, files)
         read.check(_LORA_KEYS)
-        _check_download(read, user_path, project if user_in_project else None, "LoRA")
+        _check_download(read, users, "LoRA")
         weight_name = table.get("weight_name")
         if weight_name is not None:
             parts = Path(weight_name).parts
