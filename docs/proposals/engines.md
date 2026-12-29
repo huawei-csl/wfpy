@@ -1,14 +1,14 @@
 # Proposal: engines outside wfpy
 
-**Status:** proposed. Nothing of it is built. Its claims were tried with small
-programs (What was tried, near the end); where a claim was not tried, the text
-says so.
+**Status:** accepted, and being built in the order of The pull requests. An
+independent review read it against main; what the review changed is in the text
+below. Its claims were tried with small programs (What was tried, near the
+end); where a claim was not tried, the text says so.
 **Affects:** wfpy (the model host, `connectors.toml`, the `wfpy models`
 commands, a new `wfpy engines` command, the check before a run, the sidecar's
 feature `agentTransports`, by one added field); later a second package,
 `wfpy-diffusers`.
-**Release:** 1.5.0 is not out yet. Question 1 at the end asks which pull
-requests go before it.
+**Release:** 1.5.0 waits for all of it (Decisions, at the end).
 
 Today wfpy contains the code that runs diffusers models. Whoever wants another
 kind of model, such as MMAudio, which makes the sound of a video, has to change
@@ -30,7 +30,7 @@ rest follows from:
 | File | What it is | Who reads it |
 | --- | --- | --- |
 | `engine.toml` | facts: what the engine makes, its inputs, options, table keys, packages, files | wfpy, which runs no code to read it |
-| `engine.py` | the code: `load` and `generate`, and up to seven more functions | a process of the model's own, on the Python that has the model's library |
+| `engine.py` | the code: `load` and `generate`, and up to eight more functions | a process of the model's own, on the Python that has the model's library |
 
 A project names the folder and uses it:
 
@@ -199,7 +199,7 @@ The addresses were not asked again. A real file names each commit in full.
 
 ### What the engine is given
 
-`load` gets the model:
+`load` gets the model, and what the agent of this firing asks of it:
 
 ```python
 {"name": "foley", "model": "large_44k_v2", "kind": "audio",
@@ -212,7 +212,9 @@ The addresses were not asked again. A real file names each commit in full.
 `generate` gets one firing:
 
 ```python
-{"agent": "foley", "prompt": "paws crunching through deep snow", "negative_prompt": "music",
+{"name": "foley", "model": "large_44k_v2", "kind": "audio",
+ "agent": "foley", "fire": 1, "attempt": 1,
+ "prompt": "paws crunching through deep snow", "negative_prompt": "music",
  "options": {"steps": 25, "extra": {"solver": "euler"}},
  "inputs": {"video": "/runs/r1/work/clip.mp4"}, "loras": [],
  "outputs": [{"port": "Sound", "path": "/runs/r1/out/.foley-1.part.wav",
@@ -268,10 +270,10 @@ def generate(model, request, job):
     from mmaudio.eval_utils import generate as sound_of, load_video
     from mmaudio.model.flow_matching import FlowMatching
 
-    options, lengths = request["options"], model["lengths"]
-    steps, clip, sync = options.get("steps", 25), None, None
-    solver = options.get("extra", {}).get("solver", "euler")
-    seconds = float(options.get("seconds", 30.0 if "video" in request["inputs"] else 8.0))
+    lengths, clip, sync = model["lengths"], None, None
+    # What the agent wrote, or the data file's default.
+    steps, solver, guidance = (job.option(o) for o in ("steps", "solver", "guidance"))
+    seconds = float(job.option("seconds") or (30.0 if "video" in request["inputs"] else 8.0))
     if "video" in request["inputs"]:
         video = load_video(request["inputs"]["video"], seconds)
         seconds = video.duration_sec
@@ -296,9 +298,9 @@ def generate(model, request, job):
         rng = torch.Generator(device=model["device"]).manual_seed(output["seed"])
         with torch.inference_mode():
             sounds = sound_of(
-                clip, sync, [request["prompt"]], negative_text=[request["negative_prompt"]],
+                clip, sync, [request["prompt"]], negative_text=[request["negative_prompt"] or ""],
                 feature_utils=model["features"], net=model["net"],
-                fm=Steps(0, solver, steps), rng=rng, cfg_strength=options.get("guidance", 4.5))
+                fm=Steps(0, solver, steps), rng=rng, cfg_strength=guidance)
         job.write_sound(output, sounds[0], lengths.sampling_rate)
 
 
@@ -316,9 +318,9 @@ Today the diffusers code runs in six, the host's own and wfpy's among them.
 | --- | --- | --- | --- |
 | wfpy: a run, a command, the sidecar | wfpy's, 3.10 or newer | `engine.toml`; the notes and the listed files on disk | no; it runs no engine code |
 | the model host | the host's | no code: the values wfpy sends it | no |
-| a model's process (the worker) | the host's | `look`, `search`, `inspect`, `discard`, `weights_mb` | only where the answer needs it |
+| a model's process (the worker) | the host's | `look`, `weights_mb`, `search`, `inspect`, `discard` | only where the answer needs it |
 | the same process | the host's | `load`, `generate`, `release` | yes |
-| the download process | the host's | `fetch`, or wfpy's own fetch of the listed files | only what the fetch needs |
+| the download process | the host's | `fetch`, or wfpy's own fetch of the listed files; a `look` with `remote` | only what they need |
 
 ### Why wfpy and the host do not load the look
 
@@ -332,12 +334,16 @@ too. We propose that only the model's process does:
   ends that model's process and nothing else.
 - **The cache is found where it is.** A process of the host has the host's
   environment, so `HF_HOME` in `[hosts.*] env` is simply set.
-- **It costs half a second, and seldom.** A host and a worker that import no
-  library take 0.43 to 0.57 s together on this machine. A run pays it only for
-  a question its notes do not answer, and its first load then uses both
-  processes. The look must therefore not import the library where it can avoid
-  it. The driver's refusals before a load read files with the standard library,
-  but for some classes, as today.
+- **It is asked seldom.** A run asks only what its notes do not answer, and its
+  first load then uses both processes.
+
+What a look costs is the engine's to keep low. A host and a model's process
+that import no library take 0.43 to 0.57 s together on this machine. The
+driver's own library takes far longer: importing PyTorch and diffusers took 6.8
+to 7.6 s there, with the files in memory already. So the driver's `look`
+answers with the standard library first (no folder in the cache, an index
+alone, a missing package, the refusals it can read from the configs), and the
+note is not held to what a look does not read (The note).
 
 What wfpy still answers with no host started:
 
@@ -368,17 +374,20 @@ wrong is never silently ignored.
 | `about` | no | one sentence for a person |
 | `python` | no | the Python the host needs, `">=3.11"` |
 | `answers` | no | which of `look`, `fetch`, `discard`, `search`, `inspect` `engine.py` has, so that wfpy knows what it may ask without running it |
+| `look_reads` | no | the options a look reads of an agent, such as `["size", "seconds"]`. An edit of any other option asks nothing anew. The inputs and the table always count |
 | `cache_env` | no | the environment variables that say where the engine's cache is. A note holds only while they are the same |
+| `tasks` | no | the words `wfpy models search --task` takes for this engine; any, where it is left out |
 | `[makes.<kind>]` | one at least | `kind` is `image`, `video` or `audio` |
 | `extensions` in it | yes | the files it writes, among those wfpy knows for the kind |
 | `inputs` in it | yes | what it can be given: `text`, `reference`, `mask`, `video`, `sound` |
 | `needs` in it | no | those it cannot do without |
+| `writes` in it | no | `[makes.audio]` only: `true` for an engine that writes its sound files itself, without `job.write_sound` |
 | `[options]` | no | which of wfpy's options it takes: `steps = {}`, narrowed by `kinds`, `min`, `max`, `values`; `default` and `note` for a reader |
 | `[extra]` | no | the engine's own options, reached as `options["extra"]`: `type`, and the same keys. `refused = "..."` names one it does not take and what to use. `"*" = {}` passes names it does not list on to `generate`, which checks them |
 | `[table]` | no | the keys of `[models.*]` it reads, beside wfpy's: `type`, `min`, `max`, `values`, `default`. `parts = true` lets `dtype` be a table by part |
 | `[[packages]]` | no | what the host's Python must have: `module`, and `pip` (what to install) or `say` (a sentence, where a command would be wrong). A package that only some models or files need is the engine's to ask for |
-| `[models.<id>]` | no | a model with known files: `files`, a list of names |
-| `[files."<name>"]` | no | `url`, `bytes`, `sha256` of one of them |
+| `[models.<id>]` | no | a model with known files: `files`, a list of names. The id is a name, not a path |
+| `[files."<name>"]` | no | `url`, `bytes`, `sha256` of one of them, all three. The name is a path inside the model's folder: none that starts with `/`, none with `..` or `\`. The address is `https`; `http` is for this machine alone |
 
 An entry of `[options]`, `[extra]` and `[table]` is written as the feature
 `agentTransports` writes an option today, so there is one form to know. The
@@ -387,7 +396,12 @@ types are `int`, `number`, `str`, `bool` and `table`.
 `default` is what the engine uses when nothing is given. wfpy shows it and does
 not fill it in: `request["options"]` holds what the agent wrote. The driver
 needs this: it refuses `vae_tiling` where it was asked and cannot be done, and
-only notes it where it was not asked.
+only notes it where it was not asked. An engine that does not care asks
+`job.option("steps")`, which gives the agent's value or the default, so that
+the number is written once.
+
+An engine that has `fetch` has `look` too: the look says where the unfinished
+files will be (The download).
 
 ### The fake engine's
 
@@ -426,10 +440,10 @@ seconds = {}
 "*" = {}
 
 [table]
-load_ms = { type = "int", min = 0 }
-step_ms = { type = "int", min = 0 }
-decode_ms = { type = "int", min = 0 }
-release_ms = { type = "int", min = 0 }
+load_ms = { type = "int" }
+step_ms = { type = "int" }
+decode_ms = { type = "int" }
+release_ms = { type = "int" }
 weights_mb = { type = "int", min = 0 }
 call_mb = { type = "int", min = 0 }
 fail = { type = "str" }
@@ -440,12 +454,20 @@ ignore_cancel = { type = "bool" }
 stdout_noise = { type = "bool" }
 gate = { type = "str" }
 gated = { type = "str" }
+look_ms = { type = "int" }
 revision = {}
 variant = {}
 dtype = {}
 offload = {}
 vae_tiling = {}
 ```
+
+A time below zero blocks until a cancel. Three of its cues are the host's to
+play, since they are about the host and not about a model: `crash_at_step` ends
+the host, the word `pool` in `gated` holds a load between its reply and its
+place among the loaded models, and `look_ms` makes the look at a LoRA slow.
+They are not part of the contract. They live in the host file, in one class
+named `_FakeCues`, which only wfpy's own `fake` folder gets.
 
 ### The diffusers driver's
 
@@ -455,6 +477,8 @@ version = "1"
 about = "Pictures, video and sound from the diffusers models of the Hugging Face hub."
 python = ">=3.11"
 answers = ["look", "fetch", "discard", "search", "inspect"]
+look_reads = ["size", "seconds"]
+tasks = ["text-to-image", "image-to-image", "inpainting", "text-to-video", "image-to-video", "text-to-audio"]
 cache_env = ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME", "HOME"]
 
 [makes.image]
@@ -564,7 +588,7 @@ parts, and what the class can know stays where it is.
 | **Before the run starts** (`wfpy run`, `run()`, `wfpy models needed`), no host | the engine and the table | an engine that is not there, or of a newer contract; a kind the engine does not make; an input it does not take or needs; an option it does not take, or past its bounds; a name of `extra` it does not have; a table key it does not read |
 | **The same check, asking the engine** (its `look`) | the model's own files | what this model cannot do for this agent: a picture given to a model of text alone, a length past its longest, a dtype by part |
 | **The load** | the library and the weights | what only they can say: a LoRA of another model |
-| **The generation**, before its first step | the call | what the library's own check refuses, `bad-options` |
+| **The generation** | the call | what the engine refuses with a code. The driver turns a `ValueError` of its library before the first step into `bad-options`, and the model stays; that is its rule, not the contract's |
 
 Nothing is checked when the plan is built: building a plan reads no connectors
 file today, and the check before the run comes at once after it.
@@ -647,7 +671,8 @@ The Python that runs it need not have wfpy.
 | --- | --- | --- |
 | `load(request, job)` | yes | the model, any object. It is kept, and handed to `generate` |
 | `generate(model, request, job)` | yes | writes each of `request["outputs"]`; returns nothing |
-| `weights_mb(request, job)` | no | what the load will put on the device, in MiB; `0` for a model kept off it, `None` if unknown. Loads nothing. Used for the room before a load and for the run's estimate |
+| `start(job)` | no | imports the engine's library, once, before the first `weights_mb` or `load`, never for a look. Its time is said apart from the load's (`startMs`) |
+| `weights_mb(request, job)` | no | what the load will put on the device, in MiB; `0` for a model kept off it, `None` if unknown. Loads nothing. Used for the room before a load and for the run's estimate, which says the words of a `job.error` raised here |
 | `release(model, job)` | no | lets go of what dropping the object would not |
 | `look(request, job)` | no | whether a model is here, and what it would refuse (A model's files) |
 | `fetch(request, job)` | no | downloads a model, in the download process |
@@ -658,28 +683,66 @@ The Python that runs it need not have wfpy.
 A library is imported inside the functions that need it, not at the top of the
 file. Then a look costs no import.
 
+**Which functions run at the same time.** Each request runs on a thread of its
+own. A `look` for a LoRA can run beside a `generate`. Two `generate` run at once
+only where the host's table allows more than one (`max_concurrent`).
+
+**How long each may take.** Past its limit the function is given up on. The
+model's process is then ended, unless it holds a model that may be generating
+for another agent.
+
+| Function | Limit |
+| --- | --- |
+| `start` | 300 s for an estimate; else the load's |
+| `weights_mb` | 60 s for an estimate; else the load's |
+| `load` | `load_timeout_s` of the host's table, 900 s |
+| `generate` | the agent's `timeout_ms`, then `cancel_grace_s` |
+| `release` | 10 s |
+| `look` | the load's for a model; 10 s for a LoRA of a loaded model |
+| `fetch` | none, as long as bytes arrive: `download_stall_s` |
+| `search`, `inspect`, `discard` | 180 s |
+
+**Programs an engine starts**, such as ffmpeg, must stay in the process group
+they are born in (no `start_new_session`), or a stop leaves them running. They
+find nothing on their standard input.
+
 ### `request`
 
-A plain dict. For every function but `generate`:
+A plain dict. For every function but `generate`, `start` and `release`:
 
 | Key | What it holds |
 | --- | --- |
 | `name`, `model`, `kind` | the table's name, its `model`, and `image`, `video` or `audio` |
-| `table` | the table's values for the keys of `[table]`, as written |
-| `folder` | the model's folder: of its listed files, or what `look` said |
-| `asks` | what the run's agents ask of it: `agent`, `inputs` (roles), `options` |
+| `table` | the values in force for the keys of `[table]`: the table's, the user's and the workspace's files merged; and for `revision` and `variant`, where the table gives none, the agent's option |
+| `folder` | the model's folder: of its listed files, or what `look` said. A `look` is given it where a note says the model is here: then only the refusals are asked |
+| `asks` | what agents ask of it: `agent`, `inputs` (roles), `options` as written. For a `load`, the agent of this firing alone; for a `look`, the run's agents of this model. A `look` for a command that has no agent (`models list --check`) has one ask with no `agent` |
 | `loras` | the LoRAs it will be used with: `name`, `model`, `revision`, `weight_name`, `file` |
 | `what` | `look` and `fetch` only: `"model"`, or `"lora"` for one LoRA, whose `name`, `model`, `revision` and `weight_name` these then are |
-| `remote` | `look` only: true where it may ask the engine's hub, fetching no weight |
+| `remote` | `look` only: true where it may ask the engine's hub, fetching no weight. Such a look runs in the download process |
 | `token` | the variable's name of `token_env`, for `fetch`, `look`, `inspect` |
 
-For `generate`: `agent`, `prompt`, `negative_prompt`, `options`, `inputs` (role
-to path), `loras` (with `file` and `weight`), and `outputs`, each with `port`,
-`path`, `ext` and `seed`.
+`search` gets `words`, `task` and `limit` instead, and `token`. `inspect` gets
+the first rows, `table` made of the command's flags, and `prefer_variant`: true
+where the variant is a wish and not a demand.
+
+For `generate`: `name`, `model`, `kind`; `agent`, `fire` (which firing of the
+agent, from 1) and `attempt`; `prompt`, a text, empty where the agent gives
+none; `negative_prompt`, `None` where it gives none; `options`, without `seed`,
+`roles`, `revision`, `variant`, `negative_prompt` and `loras`, which are
+elsewhere here; `inputs` (role to path); `loras` (with `file` and `weight`);
+and `outputs`, each with `port`, `path`, `ext` and `seed`.
+
+**A model that is a folder** (`model = "/models/mine"`, or a path from the
+project) is loaded where it is. `model` and `folder` are then both its whole
+path, a `look` is asked for the refusals alone, and nothing is ever fetched for
+it. An engine whose data file lists its models takes no folder. A LoRA that is
+a file or a folder is the same: wfpy finds it, with no host, and `file` is its
+path.
 
 - **Seeds are wfpy's.** Each output has its own, chosen as today. The engine
   uses it and makes no other.
 - **The path is not the final one.** The engine writes a hidden file beside it.
+  Its ending is the real one, `.wav` here, for a writer that goes by it.
   wfpy checks that every output is there and not empty, then renames them all.
   A generation that fails, or is cancelled, leaves no file, whatever the engine
   did.
@@ -691,20 +754,22 @@ of the three engines need it, or if the driver could not be moved without it.
 
 | Member | What it does |
 | --- | --- |
-| `job.step(done, total)` | says a step is done, and raises `job.Cancelled` if the firing was cancelled. `total` is 0 where it is not known |
-| `job.cancelled()` | whether it was, for a loop that cannot raise |
+| `job.step(done, total)` | says a step is done, and raises `job.Cancelled` if the firing was cancelled. `total` counts the steps of all outputs, and is 0 where it is not known. In a `load` it is a point where a cancel can end it, and says nothing. On a Mac the memory is read here, since PyTorch keeps no peak there |
+| `job.cancelled(wait=0)` | whether it was, for a loop that cannot raise; it waits for a cancel up to `wait` seconds |
+| `job.option(name)` | what the agent wrote for an option of `[options]` or `[extra]`, or the data file's `default`, or `None` |
 | `job.Cancelled` | the class `step` raises, for an `except` that must let it through |
 | `job.error(code, message)` | an exception to raise: a refusal in words, the model kept. `untrusted=True` where the model can no longer be relied on; `lora=` names the LoRA at fault |
-| `job.torch_device(torch)` | the device of the host's table (`"cuda:0"`, `"mps"`, `"cpu"`), checked to run this build of PyTorch. From then on wfpy measures the process itself |
-| `job.holds(weights_mb=, call_mb=)` | what the model takes, for an engine without PyTorch, or after `generate` added to it |
-| `job.room(mb, what)` | asks for room in the middle of a generation (a LoRA), or refuses with `no-memory` |
+| `job.torch_device(torch)` | the device of the host's table (`"cuda:0"`, `"mps"`, `"cpu"`), checked to run this build of PyTorch, with the host's `threads` set. From then on wfpy measures the process itself. wfpy calls it itself before the room of a load, for an engine that lists `torch` and has not |
+| `job.holds(weights_mb=, call_mb=)` | what the model takes in all, for an engine without PyTorch, or after `generate` added a LoRA to it. In a `generate` the measured peak begins anew here, so that what was added is not counted twice |
+| `job.room(mb, what, advice="")` | asks for room in the middle of a generation (a LoRA), or refuses with `no-memory`, `advice` at its end |
 | `job.wrote(output, **facts)` | says an output is written, with what the run prints and records of it: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels` |
-| `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg` from a tensor, an array or a list of channels, refuses an empty one (`blank-output`), and says `wrote` |
-| `job.note(text)` | one line under the agent's name in the run's log |
-| `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype` |
-| `job.host` | `name`, `device`, `memory_mb`, `headroom_mb` of the host's table |
-| `job.partials(folder, pattern)` | `fetch` only: where its unfinished files are and how they are named, so that a kill removes them |
-| `job.progress(**state)` | `fetch` only: how far it is, in the fields the download process sends today |
+| `job.write_sound(output, samples, rate)` | writes `.wav`, `.flac`, `.mp3` or `.ogg`, 16 bits a sample, with the prompt, the seed and the steps in the file; refuses silence and samples that are no numbers (`blank-output`), and says `wrote`. `samples` is `(channels, samples)`, or `(samples,)` for one channel: a tensor on any device and of any float type, or an array, or a list. Its range is -1 to 1, and what is past it is cut there |
+| `job.note(text, once=False)` | one line under the agent's name in the run's log; with `once`, one time a run for each agent |
+| `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
+| `job.host` | `name`, `device`, `threads`, `memory_mb`, `headroom_mb` of the host's table |
+| `job.scratch()` | a folder to work in. The host removes it, however the process ends |
+| `job.partials(folder, remove=, keep=)` | `fetch` only, for an engine whose `look` could not say it: where its unfinished files are (The download). It returns when the host knows |
+| `job.progress(files=, files_done=, bytes_total=, bytes_done=)` | `fetch` only: how far it is; any of them may be left out |
 
 ### Errors, without a shared class
 
@@ -713,19 +778,34 @@ an engine could import. An `except` there would not catch them. The rule
 therefore reads the exception and not its class:
 
 - `job.error(...)` gives an exception of the host's own.
-- **Any exception with a `code` that is one of the contract's** is a refusal
-  too. An engine may have its own class with a `code`. The driver raises in
-  about 67 functions, and they keep their class.
+- **Any exception with a `code` that is one of the contract's, and a
+  `message`,** is a refusal too, with its `untrusted` and its `lora` where it
+  has them. An engine may have its own class with these. The driver raises in
+  about 67 functions, and they keep their class. The `message` is asked for
+  because a library's exceptions may have a `code` of their own.
 - `job.Cancelled` ends the generation as cancelled. If a library swallows it,
   wfpy sees the cancel when `generate` returns, and delivers nothing.
-- PyTorch's out-of-memory error becomes `out-of-memory`, in today's words.
-- Any other exception is `failed`. The model is not used again: its process is
-  ended, and its next firing loads it anew, as today.
+- PyTorch's out-of-memory error becomes `out-of-memory`. Its advice names what
+  the engine lists: `offload` and a smaller `dtype` where they are in
+  `[table]`, a smaller `size` or `vae_tiling` where they are in `[options]`.
+- **Any other exception is `failed`**, `SystemExit` and `KeyboardInterrupt`
+  included, which command-line code reused as a library raises. The model is
+  not used again: its process is ended, and its next firing loads it anew, as
+  today.
 
 The codes are today's (`ERROR_CODES`), the whole list open to an engine but for
-`bad-request`, `cancelled` and `released`, which are the host's.
+`bad-request`, `cancelled` and `released`, which are the host's. An engine that
+raises one of these three has `failed`, with its words. The driver raises
+`bad-request` in eight places today; they become `bad-options` or `failed` when
+it moves.
 
 ### What wfpy does around it
+
+Before an engine's code is loaded, its process puts the two pipes it speaks to
+the host by out of reach. Descriptor 1 points at standard error, as today, and
+descriptor 0 at the null device. We probed why the second is needed: a program
+that an engine started read half of a cancel from the pipe, and the cancel
+never arrived. The download process does the same.
 
 For a load, in the model's process:
 
@@ -734,15 +814,22 @@ For a load, in the model's process:
 2. The model is looked for: the listed files, then `look`. If it is not here
    and may be downloaded, the host runs the download process, and the look is
    made again. The same for each LoRA.
-3. What the look refuses, the load refuses, in the same words.
-4. `weights_mb` is asked, and the host makes the room.
-5. If the firing was cancelled meanwhile, it ends here.
-6. `load` runs. With PyTorch, wfpy then reads what the model takes.
+3. What the look refuses of this agent, the load refuses, in the same words.
+4. `start`, once.
+5. `weights_mb` is asked, and the host makes the room.
+6. If the firing was cancelled meanwhile, it ends here.
+7. `load` runs. What the model takes is `weights_mb`'s answer, else what
+   PyTorch then holds.
 
 For a generation, wfpy measures the peak, gives PyTorch's cache back where the
-room needs it, and checks and renames the files. None of this is asked of an
-engine. Today the driver calls these helpers itself, and an engine that forgot
-to would be counted wrong.
+room needs it, and checks and renames the files. Where an output is a `.flac`,
+`.mp3` or `.ogg`, it looks before the first step whether this Python has the
+program that writes one, unless the data file says `writes = true`. None of
+this is asked of an engine. Today the driver calls these helpers itself, and an
+engine that forgot to would be counted wrong.
+
+The peak of a model whose `weights_mb` is 0 is not kept: it was kept off the
+device, and what a call borrows is given back.
 
 An engine that uses no PyTorch and calls no `job.holds` is counted by its
 `weights_mb`, and by nothing if it has none. `wfpy engines check` says so.
@@ -916,14 +1003,18 @@ engine cannot give it.
 - **An engine's own key** is of the kind `own`: only the file that defines the
   model may give it.
 - **A key the engine does not read is refused**, naming the file, the table and
-  the key, as a key nobody reads is today. The fake engine refuses `download`
-  and `token_env` by this rule: it has nothing to fetch.
+  the key, as a key nobody reads is today. `download` and `token_env` are
+  refused for an engine that has nothing to fetch, as the fake one.
 - **A table is held to its engine when the engine is found.** One whose engine
   is not installed is listed with the line above, and does not stop a run that
   does not use it.
 - `model` may be left out where the data file lists exactly one.
-- Every key of `[table]` is part of the model's key, as `dtype` is now: two
-  tables that differ in one are two models.
+- The model's key is made of the engine's folder, the `kind`, the `model` and
+  the values in force of `[table]`, an agent's own `revision` and `variant`
+  included. Two agents that differ in one have two models. `token_env` is never
+  in it: it says how a model is fetched, not which it is.
+- **`model` may be a folder**, by its whole path or from the project, for an
+  engine that lists no models. It is loaded where it is (`request`).
 
 `[loras.*]` tables do not change. An engine that lists `loras` under
 `[options]` takes them, by its `look` and `fetch` with `what = "lora"`.
@@ -961,10 +1052,15 @@ kept once.
   It goes on where a stopped one ended, checks the hash, starts a file again
   once if it does not match, and only then gives it its name.
 - `token_env` is sent to the address's own host and not past a redirect to
-  another. Python's own redirect would carry it along, so ours removes it.
+  another. Python's own redirect would carry it along, so ours removes it. Whose
+  token goes where is under Trust and safety.
+- **The names are not trusted.** A name of a file, an id of a model and a hash
+  become paths, so each is checked again where it does: a name that would leave
+  the folder, and an address that is not `https`, are refused.
 - **Nothing else is fetched.** The model's process of such an engine has
-  `HF_HUB_OFFLINE=1`. A library that wants a file the list lacks then says so
-  at the load, instead of downloading 4 GB unseen.
+  `HF_HUB_OFFLINE=1`, unless the person set that variable in `[hosts.*] env`,
+  which wins. A library that wants a file the list lacks then says so at the
+  load, instead of downloading 4 GB unseen.
 - A mirror, or a file with no address, is not in contract 1.
 
 ### `look`
@@ -973,14 +1069,17 @@ It answers one of three things:
 
 ```python
 {"folder": "/…/snapshots/7714c43", "files": ["/…/refs/main", "/…/unet/….safetensors"]}
-{"why": "not in the Hugging Face cache of host 'default'", "unfinished": {"bytes": 1288490188, "of": 3650722201}}
+{"why": "not in the Hugging Face cache of host 'default'",
+ "unfinished": {"bytes": 1288490188, "of": 3650722201},
+ "partials": {"folder": "/…/hub", "remove": "*.incomplete", "keep": "*.wfpy-partial"}}
 {"unknown": "the hub did not answer"}
 ```
 
 - **It is here.** `files` is every path the answer rests on. That includes the
   small file that says which commit `main` is, and a module's own file where a
-  class needs an extra package.
+  class needs an extra package. For a LoRA, `file` is the one to load.
 - **It is not here.** With `remote`, `to_fetch` may say `files` and `bytes`.
+  An engine with a `fetch` says `partials` (The download).
 - **It cannot tell.** This refuses nothing, as today: the firing says the rest.
 
 Beside any of them, `refusals`: what a load would refuse of the `asks`, in the
@@ -993,9 +1092,11 @@ form `wfpy models needed --json` has today.
 | `reason`, `fix` | plain sentences, for a person |
 | `command`, `check` | a command to copy, or absent |
 | `detail` | the technical facts, said last |
-| `code`, `facts` | the error's code at a load; what a reader of the JSON gets as `refusedAtLoadParts` |
+| `message` | the one sentence a load raises; the JSON's `refusedAtLoad` has it by kind, the first where agents differ |
+| `code`, `facts` | the error's code at a load; what a reader of the JSON gets as `refusedAtLoadParts`, by kind |
 
-wfpy writes the head line (`Agent 'animate' cannot use the model 'wan'.`) and
+wfpy writes the head line (`Agent 'animate' cannot use the model 'wan'.`, or
+`The model 'wan' cannot load as it is set up.` where the ask had no agent) and
 adds `agents` and `model`. The engine writes the rest. Today wfpy holds the
 words for six kinds; they move with the driver, so a new kind needs no change
 in wfpy.
@@ -1006,17 +1107,29 @@ The note that a model is here (`wfpy-ready.*.json`) becomes general and becomes
 wfpy's. When a look says yes, wfpy writes in its own cache folder
 (`~/.cache/wfpy/ready/`):
 
-- what was asked: the engine's folder and its files' times, the table, the
+- what was asked: the engine's folder and the times of its files (but
+  `__pycache__`, which Python writes there), the table without `token_env`, the
   host's Python, the variables of `cache_env`;
 - the size of each path in `files`, where it links to, and the hash of those up
   to 64 KB;
-- which `asks` were answered with no refusal.
+- apart from these, which asks were answered with no refusal: of each its
+  `kind`, its inputs and the options of `look_reads`, and nothing else of it.
 
-Later, wfpy holds the note to the disk with the standard library. If all of it
-still holds, and each ask was answered before, no host is started. Otherwise
-the look is made again. So a run whose models have not changed starts no host
-for its check, as today. Unlike today, the first time an agent asks a model
-something new, a look is made. A refusal is never noted.
+Later, wfpy holds the note to the disk with the standard library. Two questions
+are kept apart:
+
+- **Is the model here?** Yes, if the first two hold.
+- **Does it suit these agents?** Yes, if each ask was answered before. If one is
+  new, a host is started and the look is given the noted `folder`: it answers
+  the refusals and looks for nothing.
+
+A refusal is never noted. What an edit of an agent costs at the next run:
+
+| The edit | Today | With the note |
+| --- | --- | --- |
+| a seed, the steps, the guidance, a prompt | nothing | nothing |
+| a size or a length (`look_reads`), an input added | nothing, but for a class the standard library cannot judge | a host and a look at the noted folder: about half a second; for such a class the 7 s of the library's import |
+| the table, the engine's own files, the host's Python | nothing, or a look | a host and a whole look: the driver's imports its library, 7 s |
 
 The notes that main writes into the Hugging Face cache are not read any more.
 No release has written any. The cost is one more look for each model. The notes
@@ -1029,17 +1142,29 @@ The rule stays: a download runs in a process of the host's, a cancel kills it,
 its model stays loaded, and its unfinished files are kept or removed as its
 engine does today. An engine's `fetch` runs in that process:
 
-1. It calls `job.partials(folder, "*.incomplete")` before it starts.
+1. wfpy knows already where its unfinished files will be, from the `partials`
+   of the look that said the model is not here.
 2. It calls `job.progress(...)` as it goes. wfpy works out the speed, the time
    left and whether it has stalled, and writes the lines.
 3. It returns when the files are here, or raises `job.error("download-failed",
    ...)`, `"no-access"` or another code.
 
-The folder and the pattern are sent on in the `downloading` event. The host
-removes such files when it ends a download, and wfpy does when it kills a host.
-Both have the pattern `*.incomplete` written into them today. The checks on
-what may be removed do not change: open in a process of the group, under the
-folder named, the same file.
+`partials` has a `folder`, the pattern of the files to `remove` when a download
+is ended, and of those to `keep` for the next one. They are sent on in the
+`downloading` event before the process starts, so that at no moment is a file
+open that neither the host nor wfpy knows of. (The event's field `cache` keeps
+its name; the patterns are added beside it.) The host removes such files when it
+ends a download, and wfpy does when it kills a host. wfpy adds up those that
+are kept from the disk, with the host gone. All of them have today's names
+written into them now.
+
+What may be removed is narrow, since a wrong pattern could take the weights
+another process is reading:
+
+- a pattern is `*.` and a plain ending, and nothing else;
+- one that matches a file of the look's `files`, or a listed one, is refused;
+- a file is removed only under the folder named, only while the path names the
+  same file, and only where the download process held it open.
 
 The host today refuses a download where `HF_HUB_OFFLINE` is set. That becomes
 the driver's own refusal, in the same words.
@@ -1056,7 +1181,8 @@ the driver's own refusal, in the same words.
 | `models search --engine mmaudio` | the models of the data file | `search` |
 | `models inspect large_44k_v2 --engine mmaudio` | kinds, inputs, options, files, sizes, the table's lines | `inspect` |
 
-Without `--engine`, `search` and `inspect` ask `diffusers`, as today. Their
+`search --task` takes the words of the engine's `tasks`. Without `--engine`,
+`search` and `inspect` ask `diffusers`, as today. Their
 JSON keeps its fields. An engine leaves out what it cannot say. Where an engine
 has no answer, the command says `The engine 'x' has no search.`
 
@@ -1092,6 +1218,9 @@ what to run it with. `--allow-model-download` lets it fetch.
 | the release | the model is dropped, loads again, and generates again |
 | memory | what `weights_mb` said against what the load took, where wfpy can measure |
 
+It runs with no `__pycache__` written or read, so that an edit made in the same
+second is what runs.
+
 It prints a line for each: `ok`, `failed` with what to do, or `not checked`
 with why (the model is not here, no package, no input given). It exits with 1
 if one failed. `--json` gives the same to a CI job. Input pictures it makes
@@ -1102,7 +1231,12 @@ the check on it, on the template and, once it is out, on the driver with the
 stand-in libraries.
 
 A page, `docs/engines.md`, tells all this to a person in the order they need
-it. This proposal is not that page.
+it. This proposal is not that page. It has to say, beside the two files: the
+limits of each function; which functions run at the same time; that a program
+the engine starts stays in its process group and has no standard input; how to
+measure `weights_mb`; which axis of a sound is the channels; and that a host
+whose `python` is a sandbox must see the engine's folder and
+`WFPY_MODEL_CACHE`.
 
 ## The diffusers driver, whole
 
@@ -1116,18 +1250,20 @@ has its place:
 | `dtype` by part | `[table] dtype` with `parts`; its refusal by `look` and `load` |
 | `folder_refusals`, `refused_before_load`, `packages_refused`, `longest_sound` | `look`, with the standard library first |
 | the hub's configs for a model not here (`hubLook`) | `look` with `remote` |
-| `--sizes` (`dryRun`, a cache of its own) | the same |
+| `--sizes` (`dryRun`, a cache of its own) | the same, in the download process, its cache in `job.scratch()` |
 | `noted_ready`, `hub_cache_of` | wfpy's note, and `cache_env` |
-| `loras_missing`, `fetch_loras` | `look` and `fetch` with `what = "lora"`, called by wfpy |
+| `loras_missing`, `fetch_loras` | `look` (its `file`) and `fetch` with `what = "lora"`, called by wfpy |
 | a LoRA attached in a generation, its room, its figures | `job.room`, then `job.holds` |
-| `adaptersLoaded` and its line | `job.note` and `job.record` |
+| `adaptersLoaded`, its line, its time | `job.note` and `job.record` |
 | `lora-mismatch`, and a model that must go | `job.error(..., lora=, untrusted=)` |
-| the continued download, its tally, its notes | `fetch`, with `job.progress` and `job.partials` |
+| the continued download, its tally, its notes | `fetch`, with `job.progress` and the look's `partials` |
 | `--discard`, the bytes a stopped pull kept | `discard`, and `unfinished` of `look` |
-| `estimate`, and an offload that counts as 0 | `weights_mb`, 0 included |
+| `estimate`, its `why`, and an offload that counts as 0 | `weights_mb`, a `job.error` in it, 0 |
+| the library imported apart from the load (`startMs`), `threads` | `start`, `job.torch_device` |
+| the facts in a file: `instance`, `fireCount`, `attempt` | `agent`, `fire`, `attempt` of the request |
 | `room_device`, `describe`, `engine._torch` | `job.torch_device`, `job.record` |
 | `_Peak`, the budget, `overBudget`, the cache given back, out of memory | wfpy's, around every engine |
-| `negativePromptUnused`, `framesAsked`, `soundDropped`, `notes` | `job.note`; the facts by `job.record`, under the names they have |
+| `negativePromptUnused`, `framesAsked`, `soundDropped`, `notes` | `job.note`, `once` for the third; the facts by `job.record`, under the names they have |
 | `sound_parts`, `_write_sound` | `job.write_sound` |
 | pictures by Pillow, video by imageio | the driver's own, to the path it is given |
 | `search`, `inspect`, their tasks | `search`, `inspect` |
@@ -1156,8 +1292,8 @@ fields of the commands' JSON.
   picture is.
 - Four mistakes are said when the run is about to start, and no longer when the
   file is imported (The inputs an agent can have).
-- The first look at a model with a new question starts a host, about half a
-  second and no library.
+- A question a model was not asked before starts a host (The note says what each
+  edit costs).
 
 **Changes for an IDE:** `refusals` may have the kinds `engine` and `options`
 beside today's, with the same fields, and later kinds of other engines. A
@@ -1179,6 +1315,15 @@ What limits who runs what:
   that a note does not answer, which runs the engine's code on the host's
   Python.
 - `download = true` stays the user's to give.
+- **A token goes only where the file that names it points**, by the rule the
+  `http-media` transport has (`key_fault`). A variable the user's file names in
+  `token_env` is sent to an address that the user's file names, or an engine the
+  user has: one of the user's file or an installed package. It is not sent to
+  an address that a project's own engine folder chose, unless the user's file
+  names that folder too. The run says so and asks for nothing. A variable the
+  workspace's file names is the project's own, and goes where the project says.
+- **A project's engine that stands in place of an installed one is said** in one
+  line of the run: `The engine 'diffusers' is this project's: engines/diffusers`.
 
 What wfpy checks: the data file; the contract; the packages; size and hash of
 each listed file; that each output is a file with something in it, at the path
@@ -1192,7 +1337,10 @@ Weights in Python's pickle format can run code when they are read. The driver
 loads safetensors only. Other models have nothing else, MMAudio among them. We
 propose that each model's process has `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1`, with
 which PyTorch reads such a file as data and refuses the rest, whatever the
-library asked. An engine can undo it: it is a safe default and not a wall.
+library asked. `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`, with which PyTorch would
+refuse every load beside it, is taken out of that process. Whoever sets either
+of the two in `[hosts.*] env` has what they set. An engine can undo it: it is a
+safe default and not a wall.
 
 wfpy says nothing about any model's licence. That is between the person, the
 engine and the model's publisher.
@@ -1206,22 +1354,25 @@ changes the same functions.
 | # | Content | Changed | Moved |
 | --- | --- | ---: | ---: |
 | 1 | **Seams.** What asks an engine's name asks the engine. The PyTorch helpers leave the driver's class and are called around it. The download's supervision, in the host and in wfpy, takes its folder and its pattern as values. No behaviour changes; the tests of today hold it | 500 | 300 |
-| 2 | **The door, the fake engine first through it.** `engine.toml` and its reader, `[engines.*]`, entry points, loading by folder, `job`, the video and sound inputs, the check of an agent against its engine before a run, the messages. The fake engine becomes `src/wfpy/engines/fake/`, shipped as package data. The driver stays as it is, beside the door | 1,900 | 430 |
+| 2a | **The door, the fake engine first through it.** `engine.toml` and its reader, `[engines.*]`, entry points, loading by folder, `job`, a missing or faulty engine said before the run. The fake engine becomes `src/wfpy/engines/fake/`, shipped as package data. The driver stays as it is, beside the door | 2,600 | 430 |
+| 2b | **An agent and its engine.** The video and sound inputs, the check of an agent against its engine before a run, the four refusals that move there, the feature's `engines`. The driver's `engine.toml` ships here, as facts beside the door, so that a wrong sampler is refused before the load and not after it | 1,400 | 0 |
 | 3 | **Listed files.** The fetch, the cache folder, and the commands and the check for such engines, with no host | 1,100 | 0 |
 | 4 | **For whoever writes an engine.** `wfpy engines new`, `check`, `list`; the template; `docs/engines.md`; a skill | 1,000 | 0 |
-| | *MMAudio in wfpy-generate: the engine, the Foley agent, a workflow. It can begin after 2 and is whole after 3. It is the proof, by somebody outside, before the driver moves* | *400* | |
-| 5 | **The look.** wfpy's notes; the asks; refusals with their words; `needed`, `list --check` and the check before a run through it. The driver answers from `src/wfpy/engines/diffusers/` | 1,000 | 1,500 |
-| 6 | **The download, the search.** `fetch`, `discard`, `search` and `inspect` through the door | 700 | 2,400 |
-| 7 | **The driver behind the door.** `load` and `generate`; the driver's data file; the closed lists go (`MODEL_ENGINES`, `SAMPLERS`, `OWNED_ARGUMENTS`, the table's values) | 800 | 2,500 |
+| | *MMAudio in wfpy-generate: the engine, the Foley agent, a workflow. It begins after 2a with a text, has its video after 2b, and is whole after 3. It is the proof, by somebody outside, before the driver moves* | *400* | |
+| 5 | **The driver moves, whole.** Its text goes to `src/wfpy/engines/diffusers/`, loaded by its path in a model's process and in the download process, behind the functions it has today. Behaviour unchanged | 500 | 6,000 |
+| 6 | **The look, the download, the search.** wfpy's notes; the asks; refusals with their words; `needed`, `list --check` and the check before a run through them; then `fetch`, `discard`, `search`, `inspect`. Opened one at a time, inside the one folder | 1,700 | 0 |
+| 7 | **The load and the generation.** `load`, `start` and `generate` behind the door; the closed lists go (`SAMPLERS`, `OWNED_ARGUMENTS`, the table's values) | 800 | 0 |
 | 8 | **The second package.** The folder moves to `engines/diffusers/`, with its `pyproject.toml`, CI for both, the release of both, the extras, and the line of a missing engine | 500 | the folder |
 | 9 | **Tests and texts.** The driver's tests and stand-ins move beside it. The tests that are not about diffusers use a test engine with a download. README, skills, `CLAUDE.md` | 800 | 3,000 or more |
 
 What each is held by:
 
-- **2.** The fake engine's tests of today, unchanged but for its import; the
-  probes of this proposal as tests; a table of faulty data files and their
-  messages; the class matrix of inputs; the feature equal to today's. The
-  owner's ruling is testable here: no test of 2 to 4 imports a model's library.
+- **2a.** The fake engine's tests of today, but for the shape of a request that
+  a test writes itself; the probes of this proposal as tests; a table of faulty
+  data files and their messages. The owner's ruling is testable here: no test of
+  2a to 4 imports a model's library.
+- **2b.** The class matrix of inputs; the feature equal to today's; the driver's
+  data file held to the lists the driver still has.
 - **3.** A server on this machine that stops, gives no ranges, sends wrong
   bytes and redirects; the cancel, and the kill of wfpy, with no partial file
   left open.
@@ -1232,8 +1383,10 @@ What each is held by:
   3.13, from built packages: plain `wfpy` with a host on another Python gets
   the line, then the package, then a picture.
 
-After 7 the move itself changes paths and nothing else. That is why it comes
-late: until then every step can be taken back.
+The driver moves as one text before any part of it is opened. Counted by name,
+a cut between its look and the rest would leave 26 names used one way and 4 the
+other, and two copies of its error classes with 33 handlers of them: that is
+where a refusal is caught by the wrong handler.
 
 ## What was tried
 
@@ -1250,6 +1403,9 @@ The programs are small and are not in the repository. Each ran on 3.10 and
 | the feature can be derived | `transports.local.options` from the driver's file, against main's | equal |
 | today's host can serve such an engine | a copy of the host file with an adapter of 161 lines; host, worker and client otherwise unchanged | loads, two seeds, room refused in words, a refusal that keeps the model, a cancel at a step that leaves no file, a fault that ends the process and loads again |
 | asking a host costs half a second | the fake engine, a host and its worker | 0.43 to 0.57 s, then 1 to 2 ms |
+| the driver's library costs more | the reviewer: PyTorch, diffusers and its pipeline class imported, no GPU | 6.8 to 7.6 s |
+| a program an engine starts can take a cancel | the reviewer: `head -c 30` in a `generate`, on today's process | it did; with descriptor 0 at the null device it did not |
+| `sys.exit` in an engine is answered | the reviewer: on today's process | no answer in 6 s; hence the rule above |
 | listed files can be fetched with the standard library | a server that redirects, stops, has no ranges, sends wrong bytes | goes on where it ended; starts again once; keeps nothing wrong |
 
 **Not tried:** the sketch of MMAudio's engine; anything of the driver behind
@@ -1257,26 +1413,21 @@ the door; `job.torch_device` and the memory helpers, which are today's code to
 be moved; macOS and Windows, where links may need a copy; the names
 `wfpy-diffusers` and `wfpy_diffusers` on PyPI; the IDE.
 
-## Questions
+## Decisions
 
-For the owner:
+Taken for the owner, who may overrule each. Each is a small change.
 
-1. **Does 1.5.0 wait for the driver to leave?** If it does not, people will
-   have installed a wfpy that contains the driver, and some will need one
-   command after an update. *We recommend that 1.5.0 waits for all nine: it is
-   the first release with local models, so nobody has to change anything. If
-   the date matters more, release after 4, with this line in the changelog.*
-2. **An engine's own options under `extra`, or beside the others?**
-   `options={"solver": "euler"}` is shorter. But a class could then no longer
-   refuse a misspelt option, for any engine. *We recommend `extra`.*
-3. **Where do listed files go?** They are large, and `~/.cache` is on the
-   system's disk. *We recommend `~/.cache/wfpy/models`, as other tools do, and
-   `WFPY_MODEL_CACHE` for another disk.*
-4. **`TORCH_FORCE_WEIGHTS_ONLY_LOAD` for every model's process?** *We recommend
-   it.* An old model whose file holds more than weights is then refused, with
-   PyTorch's own message.
-5. **May a project replace an installed engine by its own of the same name?**
-   *We recommend yes*, with the line of `wfpy engines list` that says so.
+1. **1.5.0 waits for all of it.** It is the first release with local models, so
+   nobody has to change anything.
+2. **An engine's own options are under `extra`.** `options={"solver": "euler"}`
+   would be shorter. But a class could then no longer refuse a misspelt option,
+   for any engine.
+3. **Listed files go to `~/.cache/wfpy/models`**, as other tools do, and
+   `WFPY_MODEL_CACHE` names another disk, also for one host by its `env`.
+4. **Every model's process has `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1`.** An old model
+   whose file holds more than weights is refused, with PyTorch's own message.
+5. **A project may replace an installed engine by its own of the same name.**
+   `wfpy engines list` and a line of the run say so.
 
 What we are unsure of:
 
