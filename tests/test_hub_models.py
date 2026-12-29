@@ -1735,9 +1735,9 @@ def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name(
     (Cosmos 2.5 Transfer's ``controls``, WanAnimate's ``pose_video``) is
     refused at the load, by ``inspect`` and by the check before the load, in
     words that name the input; an image class is read by the class an image
-    agent calls (Kandinsky 2.2's combined pipeline takes a prompt alone), so its own call's needs refuse
-    nothing. A Cosmos class on a host without cosmos_guardrail is said as
-    the safety checker it makes at its start, and what installing it
+    agent calls (Kandinsky 2.2's combined pipeline takes a prompt alone), so
+    its own call's needs refuse nothing. A Cosmos class on a host without
+    cosmos_guardrail is said as the safety checker it makes at its start, and what installing it
     fetches."""
     from wfpy import _model_host as host
 
@@ -1954,7 +1954,7 @@ def test_a_class_whose_call_raises_without_an_input_is_refused_before_the_downlo
         "edit": [(
             "task",
             "Agent 'edit' cannot use the model 'edit'. This model does not make pictures from "
-            "text. wfpy runs only picture models that can make a picture from text.",
+            "text, and wfpy needs one that does.",
         )],
     }  # fmt: skip
     # At the load, of a folder on this machine.
@@ -2078,8 +2078,8 @@ _CLASS_REFUSED = {
     ),
     "no auto class": (
         "CycleDiffusionPipeline", ".png", True,
-        "This model works from a picture. wfpy runs only picture models that can make a "
-        "picture from text.",
+        "This model can only change a picture. wfpy needs one that can also make a picture "
+        "from text.",
         "Give 'p' a model that makes pictures from text.",
         "text-to-image",
     ),

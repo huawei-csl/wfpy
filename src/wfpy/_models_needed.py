@@ -930,13 +930,11 @@ def _task_said(facts: dict[str, Any], agent: str | None) -> tuple[str, str, str 
             None,
         )
     if case == "not-text-to-image":
-        does = (
-            "This model works from a picture. wfpy"
-            if facts.get("fromPicture")
-            else "This model does not make pictures from text. wfpy"
-        )
         return (
-            f"{does} runs only picture models that can make a picture from text.",
+            "This model can only change a picture. wfpy needs one that can also make a picture "
+            "from text."
+            if facts.get("fromPicture")
+            else "This model does not make pictures from text, and wfpy needs one that does.",
             f"Give {who} a model that makes pictures from text.",
             "wfpy models inspect <org/name> --task text-to-image",
         )
