@@ -15,6 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import libcst as cst
+import pytest
 
 from wfpy.rewrite import RewriteEngine
 
@@ -124,3 +125,47 @@ def test_the_file_still_parses_after_repeated_creation(tmp_path: Path) -> None:
     code = engine.module.code
     compile(code, "wf.py", "exec")
     assert code.count("from wfpy import") == 1
+
+
+#: An import on many lines, the name a new viewer needs that it has not, and
+#: the import after it: every line and every comment where it was.
+MANY_LINES = {
+    "a-comment-on-each": (
+        "from wfpy import (  # all of it\n    # the ports\n    Port,  # a port\n"
+        "    # the graph\n    workflow,  # noqa: F401\n    # no more\n)\n",
+        "from wfpy import (  # all of it\n    # the ports\n    Port,  # a port\n    viewer,\n"
+        "    # the graph\n    workflow,  # noqa: F401\n    # no more\n)\n",
+    ),
+    "no-last-comma": (
+        "from wfpy import (\n    Port,\n    task  # noqa\n    # no more\n)\n",
+        "from wfpy import (\n    Port,\n    task,  # noqa\n    viewer\n    # no more\n)\n",
+    ),
+    "no-order": (
+        "from wfpy import (\n    workflow,  # w\n    Port,  # p\n)\n",
+        "from wfpy import (\n    workflow,  # w\n    Port,  # p\n    viewer,\n)\n",
+    ),
+    "order-without-case": (
+        "from wfpy import (\n    connect,\n    Port,  # p\n    workflow,\n)\n",
+        "from wfpy import (\n    connect,\n    Port,  # p\n    viewer,\n    workflow,\n)\n",
+    ),
+    "many-on-a-line": (
+        "from wfpy import (Port, connect,  # both\n                  task, workflow)\n",
+        "from wfpy import (Port, connect,  # both\n                  task, viewer, workflow)\n",
+    ),
+    "one-line-and-a-comment": (
+        "from wfpy import Port, workflow  # noqa: F401\n",
+        "from wfpy import Port, viewer, workflow  # noqa: F401\n",
+    ),
+    "in-brackets-on-one-line": (
+        "from wfpy import (Port, workflow)  # noqa: F401\n",
+        "from wfpy import (Port, viewer, workflow)  # noqa: F401\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", MANY_LINES)
+def test_an_import_on_many_lines_keeps_its_lines_and_comments(tmp_path: Path, row: str) -> None:
+    before, after = MANY_LINES[row]
+    code = _created(tmp_path, before)
+    assert after in code
+    compile(code, "wf.py", "exec")
