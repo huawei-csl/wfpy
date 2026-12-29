@@ -403,8 +403,9 @@ These rules are checked when the class is made:
   is left out. The order of the ports is the order of the prompt, so an
   editor that reorders the ports of such an agent changes its prompt. An
   agent with no template and no text input outside the negative prompt
-  would give the model no prompt at any firing, and is refused; a negative
-  prompt is not a prompt.
+  would give the model no prompt at any firing, and is refused, unless it
+  gives the model a file (whether the model does without a text is then its
+  engine's to say, before the run); a negative prompt is not a prompt.
 
 An agent fireable without input (`fireable_without_input`) can fire with no
 token on a text input. Each placeholder of that input is then the empty
@@ -516,12 +517,26 @@ The `control` role is part of the surface so that its name is fixed now. Its
 ControlNet weights are not in 1.5.0 (see What 1.5.0 does not do), so the role
 is refused when the class is made. `options["strength"]` needs a `reference`.
 
-A `File` input without an image extension and without a role is a text input.
+**A video or a sound** is an input of a `local` agent too, whatever the agent
+makes: a `File` input with a video's extension (`.mp4`, `.gif`) has the role
+`video`, one with a sound's the role `sound`, and `options["roles"]` gives
+either to a port of another extension. One of each at most. They reach the
+engine by their path, as an image does. Which inputs a model takes is its
+engine's to say (docs/proposals/engines.md): the diffusers engine takes no
+video and no sound.
+
+**What only the engine knows is refused before the run, not at the class**: an
+input the engine does not take, or a text it needs, a sampler's name, a name of
+`extra` the engine sets itself, an output's extension it does not write. `wfpy
+run` refuses to start, and `wfpy models needed` says each with what to do; an
+edit that makes one is written.
+
+A `File` input with none of these extensions and without a role is a text input.
 Whether its file is binary is known only when it fires: a binary file there
 fails the firing with a `ValueError` that names the port and the media type.
 For an image, the message names the extensions of an image input (`.png`,
 `.jpg`, `.jpeg`, `.webp`), and the port's own when it has another one, or a
-role: a GIF on a `.gif` port, which is a video extension, needs a role. An
+role. An
 image input that has no file when it fires says why: its path does not exist,
 is a directory, or cannot be read (with the system's reason).
 

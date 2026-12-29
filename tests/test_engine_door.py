@@ -36,7 +36,7 @@ inputs = ["text"]
 #: One with a model whose one file it lists: ``abc``.
 _ABC = hashlib.sha256(b"abc").hexdigest()
 _LISTED = DATA + (
-    '[models.small]\nfiles = ["w.bin"]\n[files."w.bin"]\n'
+    '[options]\nsteps = {}\nseconds = {}\n[models.small]\nfiles = ["w.bin"]\n[files."w.bin"]\n'
     f'url = "https://example.org/w.bin"\nbytes = 3\nsha256 = "{_ABC}"\n'
 )
 
@@ -602,20 +602,19 @@ def test_a_model_of_listed_files_is_loaded_only_where_they_are(
     started: list[Any] = []
     monkeypatch.setattr(REGISTRY, "on_start", [*REGISTRY.on_start, started.append])
     fix = [
-        f"This wfpy cannot fetch them itself. Save each one in {cache / 'files'} under its "
-        "sha256 as its name.",
-        f"Their addresses and sha256 are in {folder / 'engine.toml'}",
+        "This wfpy cannot download them yet, so download them yourself. Their addresses are in "
+        f"{folder / 'engine.toml'}",
+        f"Save each file in {cache / 'files'}. Name it with the sha256 that engine.toml gives "
+        "for it, with no extension.",
     ]
     with pytest.raises(ModelsMissing) as refused:
         _run(tones_project, tmp_path / "runs")
     assert str(refused.value).splitlines() == [
         "this run cannot start. Nothing was downloaded or loaded.",
         "  The model 'hum' (small) is not on this machine. Agent 'hum' needs it.",
-        "    Detail: 1 of its 1 files is missing (w.bin).",
+        "    Detail: 1 of its 1 files is missing (w.bin), 1 KB.",
         *(f"    {line}" for line in fix),
-        "  Then start the run again. Or do this:",
-        "    Run without this check:  wfpy run flow.py --allow-missing-models "
-        "(an agent whose model is missing fails when it runs)",
+        "  Then start the run again.",
     ]
     assert not (tmp_path / "runs").exists()
     status, needed = _wfpy(capsys, "models", "needed", str(workflow), "--json")
@@ -658,7 +657,11 @@ def test_an_engine_that_looks_for_its_files_itself_is_said_not_checked(
 ) -> None:
     """wfpy runs none of its code before a run, so it never says that
     nothing is missing; a check that was not made refuses nothing."""
-    _engine(tones_project / "engines" / "tones", CODE, 'answers = ["look"]\n' + DATA)
+    _engine(
+        tones_project / "engines" / "tones",
+        CODE,
+        'answers = ["look"]\n' + DATA + "[options.seconds]\n",
+    )
     workflow = tones_project / "flow.py"
     workflow.write_text(_FLOW)
     status, said = _wfpy(capsys, "models", "needed", str(workflow))

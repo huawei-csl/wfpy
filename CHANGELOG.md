@@ -29,8 +29,20 @@ and Claude Code a turn as well.
   from `WFPY_MODEL_CACHE` (`~/.cache/wfpy/models`); where some are not there,
   the run is refused before it starts, and `wfpy models needed`, `list --check`
   and `pull` say which, and where each goes. Not in this step: the commands that
-  download them, an engine's video and sound inputs, and the check of an agent
-  against its engine before the run.
+  download them.
+- **A generation agent may give its model a video or a sound.** A `File` input
+  of a `local` agent with a video's or a sound's extension, or a role `video` or
+  `sound` in `options["roles"]`, reaches the engine by its path. What the engine
+  does not do for an agent is said before the run, by `wfpy run` and `wfpy models
+  needed`, with what to do. Four refusals moved there from the making of the
+  class, since only an engine can make them: a sampler's name, a name of `extra`
+  the engine sets itself, a picture given to a sound agent, and a picture with no
+  text. An editor writes such an edit. The feature `agentTransports` has one
+  field more, `engines`: what each engine takes.
+- **A run's record and events say what a generation made**: a picture's width
+  and height, a sound's length, rate and channels, in `generated` of
+  `run.wf-run.json` and of `agent.message.end`. A process that took a second or
+  more to start before its model's load is said in a line of its own.
 - `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` in every model's process: PyTorch reads a
   pickled file as data and runs no code of it. A host's `env` table changes
   it.

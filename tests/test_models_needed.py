@@ -304,10 +304,8 @@ def test_a_run_that_needs_a_model_not_here_is_refused_before_it_starts(
     assert lines[6].startswith(
         "    Allow it on this machine:  set download = true in [models.absent] of "
     ), lines
-    assert lines[7].startswith("    Run without this check:    wfpy run "), lines
-    assert said.rstrip().endswith(
-        "--allow-missing-models (an agent whose model is missing fails when it runs)"
-    )
+    # Its one agent needs the model: nothing would run without the check.
+    assert len(lines) == 7, lines
     assert told_to_the_person(refused.value) == said
     # Nothing was made, and the host the check started has ended.
     assert not (tmp_path / "out").exists()

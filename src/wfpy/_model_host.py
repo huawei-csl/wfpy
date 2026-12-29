@@ -10058,11 +10058,24 @@ def listed_missing(found: dict[str, Any], cache: str, folder: str) -> tuple[str,
     missing = [str(name) for name in found["missing"]]
     names = ", ".join(missing[:3]) + (f" and {len(missing) - 3} more" if missing[3:] else "")
     are = "is" if len(missing) == 1 else "are"
-    return f"{len(missing)} of its {found['filesTotal']} files {are} missing ({names})", [
-        "This wfpy cannot fetch them itself. Save each one in "
-        f"{os.path.join(cache, 'files')} under its sha256 as its name.",
-        f"Their addresses and sha256 are in {os.path.join(folder, 'engine.toml')}",
+    count = f"{len(missing)} of its {found['filesTotal']} files {are} missing"
+    size = size_said(found["bytesTotal"] - found["bytesHave"])
+    return f"{count} ({names}), {size}", [
+        "This wfpy cannot download them yet, so download them yourself. Their addresses are in "
+        f"{os.path.join(folder, 'engine.toml')}",
+        f"Save each file in {os.path.join(cache, 'files')}. Name it with the sha256 that "
+        "engine.toml gives for it, with no extension.",
     ]
+
+
+def size_said(count: int) -> str:
+    """A size as a person reads it, wherever wfpy says one: KB below a MB, MB
+    below a GB, GB with two decimals, each 1024 of the one before."""
+    if count >= 1024**3:
+        return f"{count / 1024**3:,.2f} GB"
+    if 0 < count < 1024**2:
+        return f"{max(1, round(count / 1024))} KB"
+    return f"{count / 1024**2:,.0f} MB"
 
 
 def _where_it_failed(exc: BaseException, folder: str) -> str:

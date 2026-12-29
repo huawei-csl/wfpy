@@ -241,6 +241,9 @@ def _persist_run_record(
             "contextStore": plan.context_store,
         },
     }
+    generated = plan.options.get("_wf_generated")
+    if generated:
+        run_record["generated"] = list(generated)
     if error is not None:
         run_record["error"] = error
     if resumed_from is not None:

@@ -523,8 +523,8 @@ num_inference_steps = { refused = "options['steps']" }
 guidance_scale = { refused = "options['guidance']" }
 strength = { refused = "options['strength']" }
 image = { refused = "an image input with the role 'reference'" }
-mask_image = { refused = "an image input with the role 'mask'" }
-num_images_per_prompt = { refused = "one output port for each image" }
+mask_image = { refused = "an image input with the role 'mask'", kinds = ["image"] }
+num_images_per_prompt = { refused = "one output port for each image", kinds = ["image"] }
 generator = { refused = "options['seed']" }
 output_type = { refused = "the output port's extension" }
 return_dict = { refused = "" }
@@ -532,16 +532,16 @@ callback_on_step_end = { refused = "" }
 callback_on_step_end_tensor_inputs = { refused = "" }
 callback = { refused = "" }
 callback_steps = { refused = "" }
-num_frames = { refused = "options['frames']" }
-frames = { refused = "options['frames']" }
-frame_rate = { refused = "options['fps']" }
-num_videos_per_prompt = { refused = "one output port for each video" }
-num_waveforms_per_prompt = { refused = "one output port for each sound" }
-audio_end_in_s = { refused = "options['seconds']" }
-audio_length_in_s = { refused = "options['seconds']" }
-audio_duration_s = { refused = "options['seconds']" }
-audio_duration = { refused = "options['seconds']" }
-duration = { refused = "options['seconds']" }
+num_frames = { refused = "options['frames']", kinds = ["video"] }
+frames = { refused = "options['frames']", kinds = ["video"] }
+frame_rate = { refused = "options['fps']", kinds = ["video"] }
+num_videos_per_prompt = { refused = "one output port for each video", kinds = ["video"] }
+num_waveforms_per_prompt = { refused = "one output port for each sound", kinds = ["audio"] }
+audio_end_in_s = { refused = "options['seconds']", kinds = ["audio"] }
+audio_length_in_s = { refused = "options['seconds']", kinds = ["audio"] }
+audio_duration_s = { refused = "options['seconds']", kinds = ["audio"] }
+audio_duration = { refused = "options['seconds']", kinds = ["audio"] }
+duration = { refused = "options['seconds']", kinds = ["audio"] }
 
 [table]
 revision = {}
