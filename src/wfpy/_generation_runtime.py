@@ -2154,9 +2154,10 @@ def invoke_generation(
         # whole or in part, in the run's folders: by now its host has ended it,
         # or is dead.
         _remove_outputs(outputs)
-        # An engine of a folder says itself what is not here, and what to do.
-        ours = table is not None and table.runs_on is None
-        if table is not None and ours and getattr(exc, "code", None) == "not-cached":
+        # An engine of a folder says itself what is not here, and what to do;
+        # wfpy's own fake one, told to fail so, plays a model of the hub.
+        hub = table is not None and (table.runs_on is None or table.runs_on.name == "fake")
+        if table is not None and hub and getattr(exc, "code", None) == "not-cached":
             source = plan_options.get("source_path")
             lora = getattr(exc, "lora", None)
             if lora:
