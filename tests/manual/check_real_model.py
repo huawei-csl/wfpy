@@ -966,17 +966,6 @@ def _raised_without(fn: Any, given_none: set[str], checks: Any = None) -> list[s
     return found
 
 
-def _extra_gives(annotation: Any) -> bool:
-    """Whether ``options["extra"]`` can carry an argument of this type:
-    text, a number, or a list of them, as JSON has them."""
-    text = annotation if isinstance(annotation, str) else inspect.formatannotation(annotation)
-    text = re.sub(r"typing\.|\s|'|\"", "", text).replace("List[", "list[")
-    text = re.sub(r"^Optional\[(.*)\]$|^Union\[(.*)\]$", lambda m: m[1] or m[2], text)
-    simple = r"(str|int|float|bool)"
-    one = rf"({simple}|list\[{simple}\]|list\[list\[{simple}\]\])"
-    return re.search(rf"(^|[|,]){one}($|[|,])", text) is not None
-
-
 def _never_given(host: Any, cls: Any) -> list[str]:
     """The arguments the call of ``cls`` cannot do without and no agent
     gives: those its signature has no default for, and those it raises
@@ -995,67 +984,51 @@ def _never_given(host: Any, cls: Any) -> list[str]:
         needs += _raised_without(checks, left_out & set(inspect.signature(checks).parameters))
     return [
         a for a in dict.fromkeys(needs)
-        if "prompt" not in takes or not _extra_gives(takes[a].annotation)
+        if "prompt" not in takes or not host._extra_gives(takes[a].annotation)
     ]  # fmt: skip
 
 
 def _never_given_hold(host: Any) -> list[str]:
-    """`_model_host.NEVER_GIVEN` and `SOUND_NEVER_GIVEN` against the
-    library: for each pipeline class diffusers exports, the class wfpy calls
-    for it (the auto text-to-image class's where it has one, an image
-    agent's; else its own, a video or sound agent's) and the arguments that
-    call cannot do without and no agent gives (`_never_given`); and the
-    image-to-image and inpainting forms of each auto class, which need no
-    more. `NO_PROMPT` the same way: each other class whose call names no
-    ``prompt``, a ``ModularPipeline`` apart. A class whose package this
-    interpreter lacks is not read."""
+    """`_model_host.NEVER_GIVEN` against the library: of each pipeline class
+    diffusers exports that the load's rule of its class (`_check_class`)
+    would run for some task with that table empty, the arguments its call
+    raises without and no agent gives (`_never_given`): what the signature
+    does not say. And `WHAT_IT_DOES`, whose words are of classes whose call
+    takes no ``prompt``. A class whose package this interpreter lacks is not
+    read."""
     import diffusers
 
-    images: dict[str, tuple[str, ...]] = {}
-    sounds: dict[str, tuple[str, ...]] = {}
-    without_prompt: set[str] = set()
+    table = dict(host.NEVER_GIVEN)
+    found: dict[str, tuple[str, ...]] = {}
     said = []
-    for name in sorted(dir(diffusers)):
-        if not name.endswith("Pipeline") or name == "DiffusionPipeline":
-            continue
-        try:
-            cls = getattr(diffusers, name)
-            if not isinstance(cls, type) or not inspect.isfunction(cls.__call__):
+    host.NEVER_GIVEN.clear()
+    try:
+        for name in sorted(dir(diffusers)):
+            if not name.endswith("Pipeline") or name == "DiffusionPipeline":
                 continue
-        except Exception:  # noqa: BLE001 - a dummy of a missing backend
-            continue
-        called, found = cls, sounds if host._makes_sound(cls) else images
-        if found is images and not host._makes_frames(cls):
-            auto = host._auto_class(diffusers, "text-to-image", name)
-            if auto is not None:
-                called = auto
-                for form in ("image-to-image", "inpainting"):
-                    made = host._auto_class(diffusers, form, auto.__name__)
-                    if made is not None and _never_given(host, made):
-                        said.append(
-                            f"the {form} form of {name} ({made.__name__}) needs "
-                            f"{_never_given(host, made)}, which NEVER_GIVEN does not hold"
-                        )
-        never = tuple(_never_given(host, called))
-        if never:
-            found[name] = never
-        elif "prompt" not in host._call_parameters(called):
-            if not issubclass(cls, diffusers.ModularPipeline):
-                without_prompt.add(name)
-    for name in sorted(without_prompt ^ set(host.NO_PROMPT)):
-        said.append(
-            f"{name}: the call wfpy makes takes "
-            + ("no prompt, and NO_PROMPT lacks it" if name in without_prompt
-               else "a prompt, or is not read, and NO_PROMPT holds it")
-        )  # fmt: skip
-    for table, read in (("NEVER_GIVEN", images), ("SOUND_NEVER_GIVEN", sounds)):
-        holds = getattr(host, table)
-        for name in sorted(set(read) | set(holds)):
-            if read.get(name) != holds.get(name):
-                said.append(
-                    f"{name}: the call wfpy makes needs {read.get(name)}, {table} says "
-                    f"{holds.get(name)}"
-                )
+            try:
+                cls = getattr(diffusers, name)
+                if not isinstance(cls, type) or not inspect.isfunction(cls.__call__):
+                    continue
+            except Exception:  # noqa: BLE001 - a dummy of a missing backend
+                continue
+            for task in host._tasks_run(diffusers, {"_class_name": name}):
+                called = host._check_class(diffusers, name, task, "")
+                never = tuple(_never_given(host, called))
+                if never:
+                    found[called.__name__] = never
+    finally:
+        host.NEVER_GIVEN.update(table)
+    for name in sorted(set(found) | set(table)):
+        if found.get(name) != table.get(name):
+            said.append(
+                f"{name}: the call wfpy makes raises without {found.get(name)}, NEVER_GIVEN "
+                f"says {table.get(name)}"
+            )
+    for name in sorted(host.WHAT_IT_DOES):
+        cls = getattr(diffusers, name, None)
+        if cls is None or "prompt" in host._call_parameters(cls):
+            said.append(f"{name}: WHAT_IT_DOES holds it, and its call takes a prompt or is gone")
     return said
 
 
@@ -1074,10 +1047,11 @@ def _unguarded_packages_hold(host: Any) -> list[str]:
     for name, packages in _UNGUARDED_OFF_WFPYS_CALL.items():
         if library.get(name) == set(packages):
             library.pop(name)
-    # A class wfpy refuses before any weight (a call that needs an argument
-    # no agent gives) needs no entry.
+    # A class wfpy refuses before any weight, by the load's rule of its
+    # class, needs no entry.
     for name in list(library):
-        if name in host.NEVER_GIVEN:
+        cls = getattr(diffusers, name, None)
+        if cls is not None and host._arguments_never_given(cls):
             library.pop(name)
     table = {name: {module for module, _ in needs} for name, needs in host.CLASS_PACKAGES.items()}
     said = []

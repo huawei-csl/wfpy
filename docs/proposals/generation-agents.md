@@ -1170,12 +1170,12 @@ that wfpy does not see (see Each model in a process of its own).
 | request (wfpy to host) | what the host does | reply |
 | --- | --- | --- |
 | `{"op": "hello", "protocol": 1, "host": ..., "device": ..., "maxConcurrent": ..., "threads": ..., "memoryMb": ..., "headroomMb": ..., "cancelGraceS": ...}` | checks the protocol version and records the device, the number of slots, PyTorch's CPU threads, the memory budget (see The pool in the host) and wfpy's grace after a cancel, half of which a model's process that does not stop at a cancel is given before the host kills it (see Each model in a process of its own) | `python`, `pid`, `protocol`, `executable` |
-| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "dtypeParts": {...}, "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}, "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}], "residency": "auto"\|"firing"\|"run", "firing": ..., "forms": ["image-to-video"]}` | loads the model (with `forms` naming `image-to-video`, an agent that gives a video model a reference, refuses `unsupported-pipeline` before any weight is read where the rule refuses it, from the folder's configs; `forms` is not in the key), unless the key is already loaded, under the key's load lock; the event `loading` when its load starts, or when it joins another request's load of the key that has started, and `waiting` for `room` (`holders` `same-model-load`) while that other load waits for room, so that wfpy's `load_timeout_s` counts a load's own time only; makes room by releasing idle models as its `residency` allows, or waits for room (`waiting`, `for` `room`, then `loading` again), or refuses with `no-memory` (see Residency); keeps the model for the generation of the same `firing`, 30 s at most; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded; the load's own time, a release made for its room in it, as before a process a model: not its wait for room, an empty process's end for it included, not its process's start, not the reading of the other processes for its room, and not the download of its files, which the run's `downloaded` line says), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `dtypeParts`, `offload`, `packages` (torch's and diffusers' versions) and `notes`; `madeRoom` (for each model released for it: `name`, `weightsMb`, `callMb`, `idleS`, `residency`, `memoryNow`, what PyTorch in that model's process, which stays, holds once it is released), `endedEmpty` (for each empty model process ended for its room: `name`, `heldMb`, `idleS`, `pid`, `device`), `leftOut` (for each model process left out of the reading of the device for its room, having not answered within its bound: `name`, `pid`, `boundS`), `roomWaitMs` (its wait for room, an empty process's end for it included), and `reload` (`why`, `agoS`) for a model loaded again; for a load that loaded, `pid` (the model's process) and `startMs` when that process was started for it; from the diffusers engine on CUDA, `contextMb` and `contextFrom` (`nvml`, `setting` or `assumed`): the CUDA context of the model's process (on `mps`, 0 and `mps`: a Mac's process makes none) |
+| `{"op": "load", "key": ..., "engine": ..., "name": ..., "model": ..., "revision": ..., "variant": ..., "dtype": ..., "dtypeParts": {...}, "kind": "image"\|"video", "offload": ..., "vaeTiling": ..., "download": ..., "tokenEnv": ..., "settings": {...}, "loras": [{"name", "model", "revision", "weightName", "download", "tokenEnv"}], "residency": "auto"\|"firing"\|"run", "firing": ..., "forms": ["image-to-video"], "task": ...}` | loads the model (`task`, what the agent asks of its class, one of `HUB_TASKS`, not in the key: a class that does not do it is refused before any weight, `_check_class`; with `forms` naming `image-to-video`, an agent that gives a video model a reference, refuses `unsupported-pipeline` before any weight is read where the rule refuses it, from the folder's configs; `forms` is not in the key), unless the key is already loaded, under the key's load lock; the event `loading` when its load starts, or when it joins another request's load of the key that has started, and `waiting` for `room` (`holders` `same-model-load`) while that other load waits for room, so that wfpy's `load_timeout_s` counts a load's own time only; makes room by releasing idle models as its `residency` allows, or waits for room (`waiting`, `for` `room`, then `loading` again), or refuses with `no-memory` (see Residency); keeps the model for the generation of the same `firing`, 30 s at most; downloads it first when it is not in the cache and `download` is true (see Downloads); `name` is the table's, for messages; `settings` are the fake engine's table keys; then makes sure the file of each of `loras` is there, downloading it where its `download` allows (a load of a model that is loaded goes through the lock only for a LoRA that is not) | `loadMs` (0 if it was already loaded; the load's own time, a release made for its room in it, as before a process a model: not its wait for room, an empty process's end for it included, not its process's start, not the reading of the other processes for its room, and not the download of its files, which the run's `downloaded` line says), `engine`; from the diffusers engine, `pipeline` (its class), `weightsMb`, `device`, `dtype`, `dtypeParts`, `offload`, `packages` (torch's and diffusers' versions) and `notes`; `madeRoom` (for each model released for it: `name`, `weightsMb`, `callMb`, `idleS`, `residency`, `memoryNow`, what PyTorch in that model's process, which stays, holds once it is released), `endedEmpty` (for each empty model process ended for its room: `name`, `heldMb`, `idleS`, `pid`, `device`), `leftOut` (for each model process left out of the reading of the device for its room, having not answered within its bound: `name`, `pid`, `boundS`), `roomWaitMs` (its wait for room, an empty process's end for it included), and `reload` (`why`, `agoS`) for a model loaded again; for a load that loaded, `pid` (the model's process) and `startMs` when that process was started for it; from the diffusers engine on CUDA, `contextMb` and `contextFrom` (`nvml`, `setting` or `assumed`): the CUDA context of the model's process (on `mps`, 0 and `mps`: a Mac's process makes none) |
 | `{"op": "estimate", "models": [<load request>...]}` | loads nothing: for each model, its weights as the load's check estimates them (from its files, without a download), its largest generation and its load's time if it has run in this host, and whether the set fits the room (see Residency) | `models` (`key`, `name`, `offload`, `residency`, `loaded`, `weightsMb`, `callMb`, `loadMs`, and `why` where the weights are not known), `contextMb` (on CUDA, the context each model's process holds, counted in `needMb`), `capacityMb` (the room, less the weights of the host's models that the request does not name: another run's), `capacity` (the room in words), `needMb`, `fits` (`null` when not known), `device` (`null` for an engine that reads none, as the fake one), `maxConcurrent` |
 | `{"op": "generate", "key": ..., "label": ..., "prompt": ..., "negativePrompt": ..., "options": {...}, "inputs": {role: path}, "outputs": [{"port": ..., "path": ..., "ext": ..., "seed": ...}], "parameters": {...}, "loras": [{"name", "model", "revision", "weightName", "weight"}], "firing": ...}` | waits for the model's lock and a slot on the device, and, without its `firing`'s token, behind a load that waits for its model's room; loads each of `loras` the model does not hold yet into it, and turns them on at their weights for this call only (see LoRAs); generates every output (in one batch with a generator per seed, where the engine can; a video with one call for each output, the step events counted across them, and a cancel taken at the end of a step or between two outputs); writes each file; puts `parameters` into a PNG | `outputs` (port, path, width, height, frames, and for a video `fps`, `seed`, `framesMade` (the frames the pipeline made; `frames` is the file's, a GIF's read back), `fileFps` (a GIF's rate when its frame time does not give `fps`), `fpsFrom` (`agent`, `call`, `family` or `wfpy`) and `ms` (the port's own call and write)), for a video `vaeTiling` (whether its VAE tiled), `framesAsked` when the frames made are not `options.frames`, and `framesRule` where a rule holds for every count, and `notes`, `waitMs`, `inferenceMs` (the call, without the first load of a LoRA, which `adaptersLoaded` gives), `steps`; with `loras`, `loras` (name, weight) and `adaptersLoaded` (name, `loadMs`, `weightsMb`) for each it loaded; `pipeline`, `negativePromptUnused` (`pipeline`, `guidance`) when the call was given a negative prompt and ran without classifier-free guidance, and, on CUDA, `peakMb` from the diffusers engine: the model's weights on the device and what this generation allocated over what was allocated before it, in the model's own process, for a model without an offload; and `overBudget` when the generation took the host past `memory_mb` or `headroom_mb` (`setting`, `limitMb`, `overMb`, `peakMb` held, `allocatedMb`, `othersMb` (what the host's other model processes held, counted against `memory_mb`), `freeMb` for the headroom, `device`, `message`); `releasedAfter` (`name`, `weightsMb`, `idleS`, `residency`, and `callMb` and `memoryNow` where the engine gives them) for a model released after its firing (`residency = "firing"`) |
 | `{"op": "cancel", "target": <id>}` | marks request `target`; a generation stops at the end of its current step, a download at once, and a load before its download or the library's load | `ok` at once; request `target` ends with the error `cancelled` |
 | `{"op": "release", "key": ...}` | drops the model inside its process and empties PyTorch's cache there; the process stays, empty, for the model's next load | `released`, and `memoryNow` where the engine gives it: what PyTorch in the model's process holds of the device now |
-| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "discard": ..., "kind": "lora", "weightName": ..., "key": ..., "sizes": ..., "forms": ["image-to-video"]}` | with `forms` or `dtypeParts`, what a load would refuse of them is asked too (`refused_before_load`: from the noted folder with the standard library where it can be, else in the model's own process; with `formsWhereNamed`, `list --check`'s, a form only of a class `VIDEO_IMAGE_FORMS` names; with `hubLook`, for a model not in the cache, from the hub's configs), and a folder (`model` a path) is read where it is, `download` false; says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); with `discard` (a model's), removes what a download that did not finish kept and looks no further; with `key` (a model's load key, `wfpy models needed` and a run's check before it starts) and no `download`, is answered by the host alone where the note of the library's verdict holds (`noted` true; docs/model-downloads.md) or the cache has no folder of the model, and otherwise looks in the model's own process, which stays, empty and warm, for its load; with `sizes`, and the model or LoRA not in the cache, asks the hub what a download would fetch (a download process run with `dryRun`, which stops once the hub has said it, fetches nothing and writes no note) and says it in the event `planned` (the fields of `downloading` that say what a download fetches: `filesTotal`, `bytesTotal`, `sizesUnknown`, ...), none where the look fails, then `downloaded` with `bytes` 0, each of the look's events with `dryRun` true (no download state in the client: the look is bounded by `load_timeout_s`, not `download_stall_s`); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`, and `unfinished` (`filesTotal`, `filesHave`, `bytesTotal`, `bytesHave`, `sizesUnknown`, `partialsKept`, `bytesKept`, `startedAt`); `refusedAtLoad` (`{"image-to-video": <why>, "dtype": <why>, "packages": <why>}`) for what the load would refuse, with `refusedAtLoadParts`, the facts of each by the same key (`case`: `no-image`, `unread`, `package`, `no-such-part`, `part-takes-no-dtype`; `packages`, `host`, `install`, `part`, `parts`, `takes`, `dtype`), from which wfpy makes the person's words (`refusals`, docs/model-downloads.md), `refusedUnread` where the hub's configs could not be read, `hubLooked` where they were asked; with `discard`, `discarded` (that `unfinished`, or null) where the note of a download of wfpy's is beside it (see Downloads); `cache` |
+| `{"op": "pull", "engine": ..., "model": ..., "revision": ..., "variant": ..., "tokenEnv": ..., "download": ..., "discard": ..., "kind": "lora", "weightName": ..., "key": ..., "sizes": ..., "forms": ["image-to-video"], "tasks": {"<agent>": "text-to-image", ...}}` | with `forms`, `dtypeParts` or `tasks` (what each agent asks of the model's class), what a load would refuse of them is asked too (`refused_before_load`: from the noted folder with the standard library where it can be, else in the model's own process; with `formsWhereNamed`, `list --check`'s, a form only of a class `VIDEO_IMAGE_FORMS` names; with `hubLook`, for a model not in the cache, from the hub's configs), and a folder (`model` a path) is read where it is, `download` false; says whether the model, or with `kind` `lora` the LoRA's file, is in the cache, after a download when `download` is true (see Downloads); with `discard` (a model's), removes what a download that did not finish kept and looks no further; with `key` (a model's load key, `wfpy models needed` and a run's check before it starts) and no `download`, is answered by the host alone where the note of the library's verdict holds (`noted` true; docs/model-downloads.md) or the cache has no folder of the model, and otherwise looks in the model's own process, which stays, empty and warm, for its load; with `sizes`, and the model or LoRA not in the cache, asks the hub what a download would fetch (a download process run with `dryRun`, which stops once the hub has said it, fetches nothing and writes no note) and says it in the event `planned` (the fields of `downloading` that say what a download fetches: `filesTotal`, `bytesTotal`, `sizesUnknown`, ...), none where the look fails, then `downloaded` with `bytes` 0, each of the look's events with `dryRun` true (no download state in the client: the look is bounded by `load_timeout_s`, not `download_stall_s`); the event `checking` first | `cached`, and for a model in the cache `path`, `files`, `bytes`, `downloaded`; else `reason`, and `unfinished` (`filesTotal`, `filesHave`, `bytesTotal`, `bytesHave`, `sizesUnknown`, `partialsKept`, `bytesKept`, `startedAt`); `refusedAtLoad` (`{"image-to-video": <why>, "dtype": <why>, "packages": <why>, "inputs": <why>, "task": <why>, "size": <why>, "length": <why>}`) for what the load would refuse, with `refusedAtLoadParts`, the facts of each by the same key (`case`: `no-image`, `unread`, `package`, `no-such-part`, `part-takes-no-dtype`; `packages`, `host`, `install`, `part`, `parts`, `takes`, `dtype`), from which wfpy makes the person's words (`refusals`, docs/model-downloads.md), `refusedUnread` where the hub's configs could not be read, `hubLooked` where they were asked; with `discard`, `discarded` (that `unfinished`, or null) where the note of a download of wfpy's is beside it (see Downloads); `cache` |
 | `{"op": "search", "engine": "diffusers", "words": [...], "task": ..., "limit": ...}` | `wfpy models search`: the hub's listing of diffusers models for the words, under the task's pipeline tag (`HUB_TASKS`), most downloaded first, in a worker of its own; each with the engine's verdict on the class the listing names (`_form_verdict`: the load's checks of the class, and the class the auto pipelines make by diffusers' `_get_task_class`); no weight fetched, nothing written | `task`, `words`, `models` (docs/model-downloads.md) |
 | `{"op": "inspect", "engine": "diffusers", "model": ..., "revision": ..., "variant": ..., "preferVariant": ..., "tokenEnv": ...}` | `wfpy models inspect`: one repository's facts, its `model_index.json` and card read through a cache of their own (removed after), the load's checks applied to that index and the hub's file listing (`_check_listing`, `_check_tokenizers`), the host's device and memory, the weights' bytes once loaded from each file's safetensors header on the hub (`_header_bytes`, as a load counts them), a token given as a pull gives it (`tokenEnv`, else none), and what a pull would fetch, all for `variant`, else for `preferVariant` where the repository has it by the dry look of `sizes` (said in the event `planned`; through a cache of its own where the model has no folder in the host's cache), in a worker of its own; no weight fetched, nothing written | the repository's facts, `forms`, `checks`, `weights`, `machine`, `card` (docs/model-downloads.md) |
 
@@ -3109,52 +3109,70 @@ read; the drift check's second reading finds them). Installed,
 made (`nvidia/Cosmos-1.0-Guardrail`, whose face filter is a `.pth` file read
 by `torch.load`, and `Qwen/Qwen3Guard-Gen-0.6B`, by `snapshot_download` and
 `from_pretrained`, read in its source), which wfpy neither shows nor bounds:
-the refusal's fix says so (`FETCHES_AT_THE_LOAD`, the facts' `fetches`). A
-class whose call, the one wfpy makes, cannot do without an argument an
-agent never gives (a prompt, and a picture or a mask, are what it gives:
-Cosmos 2.5 Transfer's `controls`, WanAnimate's `pose_video` and
-`face_video`, Lucy Edit's and SkyReels-V2 video-to-video's `video`) is in
-`NEVER_GIVEN`, a table of the standard library the drift check holds to the
-library: to the signatures (no default), and to the source of each call and
-the `check_inputs` it calls, for an argument that is None by default and
-without which the call raises whatever else it is given:
+the refusal's fix says so (`FETCHES_AT_THE_LOAD`, the facts' `fetches`).
+
+What a model's class can do for an agent is one rule, the load's
+(`_model_host._check_class`), which the load, the check before a run (the
+look at the cache, at a folder and on the hub), `inspect` and `search` all
+ask, with the agent's task, one of `HUB_TASKS`: what it makes and from what
+(the check's request carries `tasks`, by agent). It reads the library's own
+classes, no weight and no config, and refuses a class:
+
+- that makes another kind of thing than the agent's outputs (an image agent
+  given a Wan model);
+- whose call needs an argument no agent gives, or takes no `prompt`, which
+  wfpy always gives. An agent gives a prompt, a picture and a mask; a sound
+  agent, a prompt; `options["extra"]`, text, numbers and lists of them, so
+  that an argument of such a type (`SanaWMPipeline`'s `intrinsics`, the one
+  class this is true of) is not counted;
+- that starts from a picture, for a video agent that gives none;
+- of images that diffusers' auto class for text to image has no pipeline
+  for (`FluxFillPipeline`, `QwenImageEditPlusPipeline`,
+  `CycleDiffusionPipeline`), or whose family has no form for the picture or
+  the mask the agent gives;
+- that cannot be stopped between its steps.
+
+The second is refused as `inputs`, the others as `task`.
+An image agent's call is the auto class's, so Kandinsky 2.2's, Wuerstchen's
+and Stable Cascade's combined pipelines, which take a prompt alone, are not
+refused for what their decoders need. The rule needs the library, so a look
+without it (wfpy's own, or the host's with no worker) knows the answer only
+from the model's note: the library's look notes the tasks its class runs
+(`tasks` of `wfpy-ready.<hex>.json`), and a task not there, a note without
+them or a folder is asked of the library, in the model's own worker, which
+its first load then uses. `list --check`, which names no agent, does not ask
+it of a folder, so that a folder starts no process there.
+
+One table holds what the signature does not say, a default of None without
+which the call raises whatever else it is given (`NEVER_GIVEN`):
 
 | Class | Needs | The library's line |
 |---|---|---|
-| `StableDiffusionDiffEditPipeline` | `image_latents` | `if image_latents is None: raise ValueError` |
 | `LTX2DFRTemporalRefinePipeline` | `latents`, `keyframes_latents`, `audio_latents` | `if latents is None or keyframes_latents is None or keyframe_positions is None or audio_latents is None: raise ValueError` |
-| `VisualClozePipeline`, `VisualClozeGenerationPipeline` | `task_prompt` | `if task_prompt is None: raise ValueError` |
+| `StableAudio3AudioToAudioPipeline`, `StableAudio3InpaintPipeline` | `audio` | `if audio is None: raise ValueError` |
 
-`options["extra"]` gives a call text, numbers and lists of them, so a class
-that lacks only such an argument is not in the table (`CycleDiffusionPipeline`'s
-`source_prompt`, `StableDiffusionAttendAndExcitePipeline`'s `token_indices`,
-`SanaWMPipeline`'s `intrinsics`, each to be given in `extra`); a class whose
-call takes no `prompt`, which wfpy always gives (VisualCloze's), is in it
-all the same. A check that raises only for some calls (joined by `and`, or
-inside another block) is not read. Every other class whose call takes no
-`prompt` (Marigold's three, `DDPMPipeline`, Stable Video Diffusion's, the
-image variations and the upsamplers) is in `NO_PROMPT`, with what it is for
-where its name says it, held to the library the same way, and refused as the
-same kind, `inputs` ("This model takes no prompt, and a wfpy agent always
-gives one. It measures the depth in a picture."). Limits: the drift check
-does not read `AudioDiffusionPipeline`, `ConsisIDPipeline`,
+The drift check holds it to the source of the call of every class the rule
+lets through and of the `check_inputs` it calls. `WHAT_IT_DOES` holds only
+words: what a class without a prompt is for, where its name says it ("It
+measures the depth in a picture.").
+
+Limits. The tables of this section (`CLASS_PACKAGES`, `MADE_AT_THE_LOAD`,
+`NEVER_GIVEN`) are read from diffusers 0.43.0. With another version a model
+may be refused that would run, or let through and fail at its load or its
+first prompt; what holds the tables is the drift check, run by hand with the
+real libraries, which CI does not do. A check that raises only for some
+calls (joined by `and`, or inside another block) is not read. The drift
+check does not read `AudioDiffusionPipeline`, `ConsisIDPipeline`,
 `SpectrogramDiffusionPipeline` and `VersatileDiffusionPipeline`, each of
-which needs a package the interpreter it was run on had not; and a
-`ModularPipeline`, whose inputs all go by keyword, is in neither table. The
-call wfpy makes is the auto text-to-image class's
-for a class that has one, an image agent's (Kandinsky 2.2's, Wuerstchen's
-and Stable Cascade's combined pipelines take a prompt alone, so their
-decoders are not refused), and the class's own otherwise. A sound agent
-gives a prompt and no file, and a sound class checks what it cannot do
-without in its call, not in its signature (Stable Audio 3's audio-to-audio
-and inpainting classes raise without `audio`): `SOUND_NEVER_GIVEN` holds
-those, which the drift check reads in the source of each sound class's
-call. Such a class is
-refused before any weight and any download (`refused_before_load`, kind
-`inputs`), by the load (`unsupported-pipeline`), `inspect` and `search`,
-naming the input, and has no entry. A Wan size whose sides are not
-multiples of what its configs give (`wan_size_factor`) is refused the same
-way, kind `size`, for each video agent that gives `options["size"]` (the
+which needs a package the interpreter it was run on had not. That
+`SanaWMPipeline` needs `intrinsics` in `extra` is said by the call, not
+before it.
+
+A class so refused is refused before any weight and any download
+(`refused_before_load`), and by the load (`unsupported-pipeline`). A Wan
+size whose width or height does not divide by what its configs give
+(`wan_size_factor`) is refused the same way, kind `size`, for each video
+agent that gives `options["size"]` (the
 request's `frameSizes`). A run that may download a model reads the hub's
 index and configs of every model it would download, whatever its agents
 ask (a sound agent's too), and asks every refusal before the load of what

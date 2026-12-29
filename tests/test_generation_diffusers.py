@@ -61,6 +61,7 @@ from wfpy._model_host_client import (
     ModelHostTimeout,
     generate,
 )
+from wfpy.connectors import SettingRefused
 
 STUBS = Path(__file__).resolve().parent / "model_host_stubs"
 #: macOS's libproc and waitid, answered on Linux (``macos_fakes``).
@@ -850,7 +851,7 @@ def test_a_size_the_pipeline_cannot_make_is_refused_and_the_model_kept(
         "inpainting": "StableDiffusionXLInpaintPipeline",
     }[form]
     assert str(err.value) == (
-        f"{pipeline} makes images whose sides are multiples of 8, and size = 100x60 is not: "
+        f"{pipeline} makes images whose width and height divide by 8, and size = 100x60 does not: "
         "give 96x56 or 104x64"
     )
     assert len(_events(tmp_path, "pipe.call")) == 1
@@ -2088,8 +2089,11 @@ def test_a_pipeline_that_cannot_be_cancelled_is_refused(tmp_path: Path, stub_pyt
     source = _project(
         tmp_path, stub_python, _folder_model(tmp_path, cls="StubPipelineWithoutCallback")
     )
-    with pytest.raises(ModelHostError) as err:
+    # The run's check and the load, by one rule.
+    with pytest.raises(SettingRefused, match="wfpy runs only models it can stop part way"):
         _run(_flow(_illustrator()), tmp_path, source)
+    with _stub_host(tmp_path, stub_python) as host, pytest.raises(ModelHostError) as err:
+        host.request(_load(tmp_path / "models" / "m"), timeout=60)
     assert err.value.code == "unsupported-pipeline"
     assert "StubPipelineWithoutCallback takes no callback_on_step_end" in str(err.value)
 
@@ -2173,8 +2177,12 @@ def test_a_folder_wfpy_would_not_load_safely_is_refused(
     tmp_path: Path, stub_python: str, layout: dict[str, Any], said: str
 ) -> None:
     source = _project(tmp_path, stub_python, _folder_model(tmp_path, **layout))
-    with pytest.raises(ModelHostError) as err:
+    # In a run, by its check (a class) or its load (a file); and at the load.
+    with pytest.raises((ModelHostError, SettingRefused)) as refused:
         _run(_flow(_illustrator()), tmp_path, source)
+    assert said in str(refused.value)
+    with _stub_host(tmp_path, stub_python) as host, pytest.raises(ModelHostError) as err:
+        host.request(_load(tmp_path / "models" / "m"), timeout=60)
     assert err.value.code == "unsafe-model"
     assert said in str(err.value)
     assert ("pickle" in str(err.value)) is (layout.get("unet") == "bin")
@@ -2218,8 +2226,13 @@ def test_a_hub_model_without_safetensors_is_refused_before_a_byte(
 def test_a_hub_model_with_code_of_its_own_is_refused(tmp_path: Path, stub_python: str) -> None:
     _publish(tmp_path, "org/custom", cls=["my_pipeline", "MyPipeline"], code="my_pipeline.py")
     source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/custom"\n', download=True)
-    with pytest.raises(ModelHostError) as err:
+    # The check before the run reads its class on the hub, and refuses.
+    with pytest.raises(SettingRefused, match="wfpy runs no code that comes with a model"):
         _run(_flow(_illustrator()), tmp_path, source)
+    assert _events(tmp_path, "download.files") == []
+    # A pull, which no agent asks, refuses it at the download.
+    with pytest.raises(ModelHostError) as err:
+        gen.pull_model("m", workspace=str(Path(source).parent))
     assert err.value.code == "unsafe-model"
     assert "it asks to run code of its own, which wfpy never does" in str(err.value)
     # diffusers reads the model's model_index.json first, fetched into the
@@ -5434,8 +5447,12 @@ def test_a_video_agent_on_an_image_model_is_told_so(tmp_path: Path, stub_python:
         connect(c.Video, "Video")
 
     source = _project(tmp_path, stub_python, _folder_model(tmp_path))
-    with pytest.raises(ModelHostError) as err:
+    # The run's check and the load, by one rule.
+    with pytest.raises(SettingRefused, match="This model makes pictures, and the outputs of 'c'"):
         _run(flow, tmp_path, source)
+    folder = tmp_path / "models" / "m"
+    with _stub_host(tmp_path, stub_python) as host, pytest.raises(ModelHostError) as err:
+        host.request(_load(folder, kind="video"), timeout=60)
     assert err.value.code == "unsupported-pipeline"
     assert "StableDiffusionXLPipeline makes images, not videos (its call takes no num_frames)" in (
         str(err.value)
@@ -5514,8 +5531,8 @@ def test_a_size_the_pipeline_cannot_make_is_bad_options_in_a_run(
         _run(_flow(_illustrator(options={"size": "100x60"})), tmp_path, source)
     assert err.value.code == "bad-options"
     assert str(err.value) == (
-        "i: model 'm' on host 'default': StableDiffusionXLPipeline makes images whose sides "
-        "are multiples of 8, and size = 100x60 is not: give 96x56 or 104x64"
+        "i: model 'm' on host 'default': StableDiffusionXLPipeline makes images whose width "
+        "and height divide by 8, and size = 100x60 does not: give 96x56 or 104x64"
     )
     assert not list((tmp_path / "out").rglob("*.png"))
 
@@ -6623,6 +6640,7 @@ def _video_pipeline(
         "CogVideoXImageToVideoPipeline": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
         "StubVideoPipelineWithoutTiling": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
         "WanPipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
+        "SkyReelsV2Pipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
         "WanImageToVideoPipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
         "LTXPipeline": ("AutoencoderKLLTXVideo", "LTXVideoTransformer3DModel"),
         "LTX2Pipeline": ("AutoencoderKLLTXVideo", "LTXVideoTransformer3DModel"),
@@ -6853,8 +6871,8 @@ def test_a_video_size_the_pipeline_cannot_make_is_refused_before_a_step(
             host.request(_video_generate(tmp_path, folder, {"size": size}), timeout=60)
     assert err.value.code == "bad-options"
     assert (
-        f"{cls} makes frames whose sides are multiples of {factor}, and size = {size} is not: "
-        f"give {said}"
+        f"{cls} makes frames whose width and height divide by {factor}, and size = {size} "
+        f"does not: give {said}"
     ) in str(err.value)
     assert _events(tmp_path, "pipe.call") == []
 
@@ -7443,9 +7461,9 @@ def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_ever
     ftfy all three start, and ``needed`` asks the hub nothing."""
     from wfpy._models_needed import ModelsMissing
 
-    _published_video(tmp_path, "org/i2v", cls="WanImageToVideoPipeline", **WAN_TI2V)
-    folder = _video_pipeline(tmp_path / "models" / "i", cls="WanImageToVideoPipeline", **WAN_TI2V)
-    tables = f'[models.hubi]\nmodel = "org/i2v"\n[models.here]\nmodel = {json.dumps(str(folder))}\n'
+    _published_video(tmp_path, "org/sky", cls="SkyReelsV2Pipeline", **WAN_TI2V)
+    folder = _video_pipeline(tmp_path / "models" / "i", cls="SkyReelsV2Pipeline", **WAN_TI2V)
+    tables = f'[models.hubi]\nmodel = "org/sky"\n[models.here]\nmodel = {json.dumps(str(folder))}\n'
     source = _project(tmp_path, no_ftfy_python, tables, download=True)
     options = {"steps": 1, "frames": 9, "size": "64x64"}
     for model in ("hubi", "here"):
@@ -7459,7 +7477,7 @@ def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_ever
             f"    Install it with: {no_ftfy_python} -m pip install ftfy",
         ], lines
         assert lines[3].startswith("    Detail: ftfy is not installed for ")
-    assert not _snapshot(tmp_path, "org/i2v").exists()
+    assert not _snapshot(tmp_path, "org/sky").exists()
     assert not _events(tmp_path, "from_pretrained")
     monkeypatch.chdir(Path(source).parent)
     # A file of each model's own: one rewritten in place within the second,
@@ -10373,8 +10391,8 @@ def test_wan_2_2_ti2v_takes_sides_of_32_and_says_so(tmp_path: Path, stub_python:
             )
     assert err.value.code == "bad-options"
     assert str(err.value) == (
-        "WanPipeline makes frames whose sides are multiples of 32, and size = 1280x720 is not: "
-        "give 1280x704 or 1280x736"
+        "WanPipeline makes frames whose width and height divide by 32, and size = 1280x720 does "
+        "not: give 1280x704 or 1280x736"
     )
     assert _events(tmp_path, "pipe.call") == []
     from wfpy import _model_host as host_module

@@ -61,7 +61,8 @@ class Entry:
     #: asks its host, read where it is (``_model_host``'s pull of a folder).
     folder_request: dict[str, Any] | None = None
     #: What a load of it would be asked beyond the model: ``forms`` (an
-    #: agent gives it a reference), ``dtypeParts``; `refused_before_load`.
+    #: agent gives it a reference), ``dtypeParts``, ``tasks`` (what each
+    #: agent asks of its class); `refused_before_load`.
     asks: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     @property
@@ -222,7 +223,9 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 # A size its model's sides may not take: its configs say
                 # before any weight (`_model_host.wan_size_factor`).
                 sizes = dict(entry.asks.get("frameSizes") or {})
-                sizes[instance] = str(agent_options["size"])
+                # As the class was made: "1280 x 720" is a size too.
+                width, height = gen._parse_size(agent_options["size"]) or (0, 0)
+                sizes[instance] = f"{width}x{height}"
                 entry.asks["frameSizes"] = sizes
             if medium == "audio" and agent_options.get("seconds") is not None:
                 # A length the model may not make: its configs say before
@@ -260,6 +263,13 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                         lora, resolved, key, source, allow_model_download
                     )
                 lora_entry.row["agents"].append(instance)
+            # What this agent asks of the model's class: what it makes, from
+            # what (`_model_host._check_class`), whichever host is asked.
+            asked_of = entry.request if entry.request is not None else entry.folder_request
+            tasks = entry.asks.setdefault("tasks", {})
+            tasks[instance] = gen.agent_task(medium, actor.meta.input_ports, agent_options)
+            if asked_of is not None:
+                asked_of["tasks"] = tasks
 
     walk(plan, set(), "")
     needed.entries = [*models.values(), *loras.values()]
@@ -539,21 +549,27 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
         noted = _model_host.noted_ready(cache, entry.request)
         # Read of every noted model, asked or not: a package a class of it
         # calls unguarded is its host's interpreter's to say (`_refused_here`).
-        if noted is not None and _refused_here(row, str(noted["path"]), entry.request):
+        if noted is not None and _refused_here(
+            row, str(noted["path"]), entry.request, noted.get("tasks")
+        ):
             row.update(_said("ready", "", True))
             continue
         left.append(entry)
     return left
 
 
-def _refused_here(row: dict[str, Any], folder: str, request: dict[str, Any]) -> bool:
+def _refused_here(
+    row: dict[str, Any], folder: str, request: dict[str, Any], runs: list[str] | None = None
+) -> bool:
     """What a load of ``request`` would refuse, read from ``folder`` here
-    (`_model_host.folder_refusals`), put in ``row``; False where it needs
+    (`_model_host.folder_refusals`), put in ``row``; ``runs``, what the
+    model's note says its class runs; False where it needs
     the library or the host's interpreter (a class that calls a package
     unguarded, `_model_host.CLASS_PACKAGES`), and the host is to be asked."""
     from wfpy import _model_host
 
-    refused = _model_host.folder_refusals(folder, request, _model_host._model_label(request))
+    label = _model_host._model_label(request)
+    refused = _model_host.folder_refusals(folder, request, label, runs=runs)
     if refused is None:
         return False
     if refused:
@@ -717,8 +733,8 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
     """Each refusal of a model's load (``refusedAtLoad``) as a person reads
     it, one object each (``refusals`` in ``models needed --json`` and
     ``list --check --json``): ``kind`` (``image-to-video``, ``dtype``,
-    ``packages``, ``inputs``, ``size``, ``length``), ``agent`` (the agent
-    refused, or None where the refusal is the model's, any agent of it, or
+    ``packages``, ``inputs``, ``task``, ``size``, ``length``), ``agent``
+    (the agent refused, or None where the refusal is the model's, any agent of it, or
     no agent is named, as in ``list --check``), ``agents`` (the model's
     agents in the workflow), ``model`` (the table's name), ``reason`` (plain
     sentences: who, and what is wrong), ``fix`` (what to do), ``command``
@@ -775,8 +791,12 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
                 install = facts.get("install")
                 fix = f"Install {them} with: {install}" if install else f"Install {them}."
                 if facts.get("fetches"):
-                    # "Install it" is not the end of it: said before it.
-                    fix += f" {facts['fetches']}"
+                    # Said before the command, which ends the line: what is
+                    # copied from it is the command alone.
+                    fix = (
+                        "This package downloads more models by itself the first time, and wfpy "
+                        f"cannot show that download. To install it: {install}"
+                    )
                 one(kind, None, f"{who(None, '')} {missing}.", fix, command=install)
         elif kind == "image-to-video":
             check = "wfpy models inspect <org/name> --task image-to-video"
@@ -821,6 +841,11 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
             one(kind, None, reason, fix)
         elif kind == "inputs":
             one(kind, None, f"{who(None, '')} {facts.get('reason')}", "Choose another model.")
+        elif kind == "task":
+            of_agents = dict(facts.get("agents") or {}) if by_agent else {}
+            for agent, asked_of in sorted(of_agents.items()) or [(None, facts)]:
+                reason, fix, to_check = _task_said(asked_of, agent)
+                one(kind, agent, f"{who(agent, '')} {reason}", fix, check=to_check)
         elif kind == "size":
             multiple = facts.get("multiple")
             nearest = dict(facts.get("takes") or {})
@@ -828,15 +853,18 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
             for agent, size in wanted if by_agent else [(None, None)]:
                 if agent is None:
                     reason = (
-                        f"{who(None, '')} This model makes frames whose sides are multiples "
-                        f"of {multiple}."
+                        f"{who(None, '')} This model makes videos whose width and height "
+                        f"divide by {multiple}."
                     )
-                    fix = f"Use sides that are multiples of {multiple} in options['size']."
+                    fix = (
+                        f"Use a width and a height that divide by {multiple} in "
+                        "options['size']."
+                    )
                     one(kind, None, reason, fix)
                     continue
                 use = " or ".join(nearest.get(agent) or [])
                 one(kind, agent,
-                    f"{who(agent)} This model makes frames whose sides are multiples of "
+                    f"{who(agent)} This model makes videos whose width and height divide by "
                     f"{multiple}, and '{agent}' asks for {size}.",
                     f"Use {use} in options['size'] of '{agent}'.")  # fmt: skip
         elif kind == "length":
@@ -856,6 +884,84 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
         else:
             one(kind, None, f"{who(None)}", "Read the detail.")
     return said
+
+
+#: What a model makes, and the file types of the ports an agent makes it at.
+_MAKES = {
+    "image": ("pictures", ".png, .jpg or .webp"),
+    "video": ("videos", ".mp4 or .gif"),
+    "audio": ("sounds", ".wav, .flac, .mp3 or .ogg"),
+}
+
+
+def _task_said(facts: dict[str, Any], agent: str | None) -> tuple[str, str, str | None]:
+    """Why a model's class does not do what an agent asks of it
+    (`_model_host._check_class`), what to do, and the command that checks
+    another model: what the model is for first, then the agent."""
+    from wfpy._model_host import HUB_TASKS
+
+    case, task = facts.get("case"), str(facts.get("task") or "")
+    who = f"'{agent}'" if agent is not None else "the agent"
+    check = f"wfpy models inspect <org/name> --task {task}" if task in HUB_TASKS else None
+    if case == "makes":
+        wanted, _ = _MAKES[HUB_TASKS[task][1]]
+        if facts.get("makes") is None:
+            return (
+                f"wfpy cannot make {wanted} with this model.",
+                f"Give {who} a model that makes {wanted}.",
+                check,
+            )
+        makes, exts = _MAKES[str(facts.get("makes"))]
+        return (
+            f"This model makes {makes}, and the outputs of {who} are {wanted}.",
+            f"Give {who} a model that makes {wanted}, or make its outputs {makes} ({exts}).",
+            check,
+        )
+    if case == "needs-picture":
+        return (
+            f"This model makes a video from a picture, and {who} gives it none.",
+            f"Give {who} a picture input, or a model that makes video from text.",
+            check,
+        )
+    if case == "not-text-to-image" and agent is None:
+        return (
+            "wfpy cannot make a picture, a video or a sound with this model.",
+            "Choose another model.",
+            None,
+        )
+    if case == "not-text-to-image":
+        does = (
+            "This model works from a picture. wfpy"
+            if facts.get("fromPicture")
+            else "This model does not make pictures from text. wfpy"
+        )
+        return (
+            f"{does} runs only picture models that can make a picture from text.",
+            f"Give {who} a model that makes pictures from text.",
+            "wfpy models inspect <org/name> --task text-to-image",
+        )
+    if case == "no-such-form":
+        mask = facts.get("form") == "inpainting"
+        cannot = "repaint a part of a picture" if mask else "start from a picture"
+        given = "a picture and a mask" if mask else "a picture"
+        remove = "mask" if mask else "picture"
+        return (
+            f"This model cannot {cannot}, and {who} gives it {given}.",
+            f"Give {who} a model that can, or remove its {remove} input.",
+            check,
+        )
+    if case == "not-cancellable":
+        return (
+            "wfpy runs only models it can stop part way through, and it cannot stop this one.",
+            "Choose another model.",
+            check,
+        )
+    return (
+        "The diffusers library of its model host does not have the code this model needs, and "
+        "wfpy runs no code that comes with a model.",
+        "Choose another model, or install a newer diffusers in the Python of the model host.",
+        check,
+    )
 
 
 def refusal_lines(refusals: list[dict[str, Any]]) -> list[str]:
