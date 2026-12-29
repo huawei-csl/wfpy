@@ -13,6 +13,20 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- Audio as a third kind of generation agent: an agent whose output ports
+  are all `.wav`, `.flac`, `.mp3` or `.ogg` makes sounds, takes
+  `options["seconds"]` (more than 0) and none of a picture's options (a
+  size, frames, a sampler, roles, LoRAs), no image input, and runs on
+  `local` only; its default limit is 600 s. The fake engine writes a mono
+  16-bit `.wav` at 16 kHz whose pitch comes from the seed, and the run's
+  line says `1.5 s, 16000 Hz, mono`. The diffusers engine of this version
+  makes no sound: `agentTransports` says the kind `notBuilt`, an audio
+  agent on it refuses the run before it starts (`wfpy models needed` says
+  it under `unread`, `refusesRun`) and its load (`unsupported-pipeline`),
+  and `wfpy models search`/`inspect` read a sound model (`kind` `audio`,
+  `--task text-to-audio`) and say the engine refuses it. The kinds are one
+  table (`_generation_runtime.KINDS`), which the checks, the feature and
+  the static reading of a class read.
 - `options["shift"]` on a `local` agent: the shift of a flow-matching
   model's noise schedule for its calls (a card's "flow shift", Wan's 5.0 at
   720p), set under the key its scheduler's class reads (`shift` for

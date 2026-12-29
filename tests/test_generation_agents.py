@@ -1449,6 +1449,95 @@ def test_a_video_agent_writes_an_animated_gif(tmp_path: Path) -> None:
     assert _gif_frames(out["Video"][0]) == 5
 
 
+def _wav_facts(path: str | Path) -> dict[str, Any]:
+    """A WAV's format, its samples and the facts of its ``ICMT`` chunk."""
+    import wave
+
+    with wave.open(str(path), "rb") as read:
+        facts: dict[str, Any] = {
+            "rate": read.getframerate(),
+            "channels": read.getnchannels(),
+            "width": read.getsampwidth(),
+            "samples": read.getnframes(),
+            "frames": read.readframes(read.getnframes()),
+        }
+    data = Path(path).read_bytes()
+    assert struct.unpack("<I", data[4:8])[0] == len(data) - 8
+    at = data.index(b"ICMT")
+    (length,) = struct.unpack("<I", data[at + 4 : at + 8])
+    facts.update(json.loads(data[at + 8 : at + 8 + length].rstrip(b"\x00")))
+    return facts
+
+
+def test_an_audio_agent_writes_a_wav_of_the_seconds_asked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An agent with a ``.wav`` output port makes sounds: the fake engine
+    writes a mono 16-bit WAV at 16 kHz, ``seconds`` long (2 s where not
+    given), its pitch from the seed; the run's line says its length, rate
+    and channels, and the agent's limit is a sound's."""
+
+    @agent(prompt="{in.Subject}", transport="local", model="fake",
+           options={"seconds": 1.5, "seed": 7, "steps": 2})  # fmt: skip
+    class Sound:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Sound = Port[File](direction="out", ext=".wav")
+
+    @agent(prompt="{in.Subject}", transport="local", model="fake", options={"seed": 8})
+    class Plain:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Sound = Port[File](direction="out", ext=".wav")
+
+    assert Sound._wfpy_meta.agent_spec.timeout_ms == 600_000
+    Subjects = _subjects("rain on a tin roof")
+
+    @workflow(outputs={"Sound": File, "Plain": File})
+    def flow() -> None:
+        s = Subjects()
+        a, b = Sound(), Plain()
+        connect(s.Out, a.Subject)
+        connect(s.Out, b.Subject)
+        connect(a.Sound, "Sound")
+        connect(b.Sound, "Plain")
+
+    out = _run(flow, tmp_path, _project(tmp_path))
+    sound, plain = _wav_facts(out["Sound"][0]), _wav_facts(out["Plain"][0])
+    assert (sound["rate"], sound["channels"], sound["width"]) == (16_000, 1, 2)
+    assert sound["samples"] == 24_000 and plain["samples"] == 32_000
+    seed = gen.firing_seed(7, "a", 0, 0, "Sound")
+    assert (sound["prompt"], sound["seed"], sound["steps"]) == ("rain on a tin roof", seed, 2)
+    assert sound["frames"][:4000] != plain["frames"][:4000]
+    said = capsys.readouterr().out
+    assert f"generated Sound: 1.5 s, 16000 Hz, mono, seed {seed}, " in said, said
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    assert record.get("error") is None
+
+
+def test_an_audio_agent_on_a_fake_model_is_bounded_and_writes_wav_only(tmp_path: Path) -> None:
+    @agent(prompt="{in.Subject}", transport="local", model="fake", options={"seconds": 601})
+    class Long:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".wav")
+
+    @agent(prompt="{in.Subject}", transport="local", model="fake")
+    class Flac:
+        class Ports:
+            Subject = Port[str](direction="in")
+            Image = Port[File](direction="out", ext=".flac")
+
+    for made, said in (
+        (Long, "writes a sound of more than 0 and at most 600 seconds, and output port 'Image' "
+               "asks for 601"),
+        (Flac, "writes .png, .gif and .wav files, and output port 'Image' asks for .flac"),
+    ):  # fmt: skip
+        with pytest.raises(ModelHostError) as err:
+            _run(_flow(made), tmp_path, _project(tmp_path), run_id=made.__name__)
+        assert err.value.code == "bad-options" and said in str(err.value), str(err.value)
+
+
 def test_an_agent_with_no_input_fires_once_on_its_template(tmp_path: Path) -> None:
     @agent(prompt="a quiet harbour", transport="local", model="fake")
     class Still:
@@ -2614,7 +2703,7 @@ def test_a_generation_agent_reads_no_tool_registry(tmp_path: Path, caplog: Any) 
     assert "agent tool registry" not in caplog.text
 
 
-def test_the_fake_engine_writes_png_and_gif_only(tmp_path: Path) -> None:
+def test_the_fake_engine_writes_png_gif_and_wav_only(tmp_path: Path) -> None:
     @agent(prompt="{in.Subject}", transport="local", model="fake")
     class Photo:
         class Ports:
@@ -2624,7 +2713,9 @@ def test_the_fake_engine_writes_png_and_gif_only(tmp_path: Path) -> None:
     with pytest.raises(ModelHostError) as err:
         _run(_flow(Photo), tmp_path, _project(tmp_path))
     assert err.value.code == "bad-options"
-    assert "writes .png and .gif files, and output port 'Image' asks for .jpg" in str(err.value)
+    assert "writes .png, .gif and .wav files, and output port 'Image' asks for .jpg" in str(
+        err.value
+    )
 
 
 def test_the_fake_engine_takes_a_real_models_call_and_bounds_what_it_writes(

@@ -2983,7 +2983,7 @@ class TestGenerationModels:
         forms = _hub_models.option_forms(sorted(schema))
         assert set(forms) == set(schema)
         for option, form in forms.items():
-            ext = ".png" if "image" in form["kinds"] else ".mp4"
+            ext = {"image": ".png", "video": ".mp4", "audio": ".wav"}[form["kinds"][0]]
             example = form["example"]
             if option == "roles":
                 ports = {"Picture": ".png", "Mask": ".png"}

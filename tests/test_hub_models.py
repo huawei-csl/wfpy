@@ -1417,6 +1417,34 @@ def test_the_headers_are_read_within_their_count_their_deadline_and_each_ones_ti
     assert len(slow.calls) < 5 and all(c["timeout"] <= 0.2 for c in slow.calls)
 
 
+def test_inspect_and_search_read_a_sound_model_as_audio_and_say_the_engine_makes_none(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pipeline whose call takes a length in seconds is a sound model
+    (``kind`` ``audio``, form ``text-to-audio``), refused by the engine of
+    this version, in the words of the agent's load; ``--task text-to-audio``
+    lists the hub's text-to-audio rows."""
+    _video(tmp_path, "org/sound", 9, cls="StableAudioPipeline", tag="text-to-audio")
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/sound", "--workspace", workspace, "--json"
+    )
+    assert status == 0, found
+    assert (found["kind"], found["form"], found["verdict"], found["code"]) == (
+        "audio", "text-to-audio", "refused", "unsupported-pipeline"
+    )  # fmt: skip
+    assert "the diffusers engine of this version makes no sound" in found["reason"]
+    status, rows, _ = _hub(
+        monkeypatch, capsys, "search", "--task", "text-to-audio", "--workspace", workspace,
+        "--json",
+    )  # fmt: skip
+    assert status == 0, rows
+    assert [(r["model"], r["verdict"]) for r in rows["models"]] == [("org/sound", "refused")]
+
+
 def test_inspect_refuses_a_sentencepiece_tokenizer_the_hosts_python_cannot_read(
     tmp_path: Path,
     no_sentencepiece_python: str,

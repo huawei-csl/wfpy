@@ -423,7 +423,11 @@ wfpy models inspect REPO [--revision R] [--variant V] [--task TASK] [--token-env
 ```
 
 `TASK` is one of `text-to-image` (the default of `search`), `image-to-image`,
-`inpainting`, `text-to-video` and `image-to-video`. An image-to-image or
+`inpainting`, `text-to-video`, `image-to-video` and `text-to-audio`. A model
+whose pipeline's call takes a length in seconds and no frame count is a
+sound model (`kind` `audio`, form `text-to-audio`); the engine of this
+version makes no sound, so its verdict is `refused` (`unsupported-pipeline`)
+in the words an audio agent's load says. An image-to-image or
 inpainting agent loads a text-to-image model and makes its form with
 diffusers' `from_pipe`, so `search` lists text-to-image models for those
 three, and says whether diffusers has the form's pipeline for each. A

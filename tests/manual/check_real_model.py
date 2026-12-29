@@ -695,6 +695,8 @@ def drift() -> int:
     differences += _wan_defaults_hold(host)
     checked += 1
     differences += _unguarded_packages_hold(host)
+    checked += 1
+    differences += _sound_pipelines_hold(host)
     checked += 2
     differences += _download_progress_holds()
     differences += _hub_cache_rule_holds()
@@ -888,6 +890,30 @@ def _unguarded_packages_hold(host: Any) -> list[str]:
                 f"{name} uses {sorted(library.get(name, ()))} outside diffusers' guard, and "
                 f"CLASS_PACKAGES says {sorted(table.get(name, ()))}"
             )
+    return said
+
+
+def _sound_pipelines_hold(host: Any) -> list[str]:
+    """`_model_host._makes_sound` against the library: each argument of
+    `_SECONDS_ARGUMENTS` is a length in seconds of a pipeline of diffusers
+    whose call takes no frame count, every class of diffusers' text-to-audio
+    auto mapping is one, and no class that makes frames is."""
+    import diffusers
+    from diffusers.pipelines import auto_pipeline
+
+    said = []
+    classes = [getattr(diffusers, n) for n in dir(diffusers) if n.endswith("Pipeline")]
+    for argument in host._SECONDS_ARGUMENTS:
+        if not any(
+            argument in host._call_parameters(c) and not host._makes_frames(c) for c in classes
+        ):
+            said.append(f"no sound pipeline of diffusers takes {argument}")
+    for name, cls in auto_pipeline.AUTO_TEXT2AUDIO_PIPELINES_MAPPING.items():
+        if not host._makes_sound(cls):
+            said.append(f"{cls.__name__} ({name}) is not read as a sound pipeline")
+    for cls in classes:
+        if host._makes_frames(cls) and host._makes_sound(cls):
+            said.append(f"{cls.__name__} makes frames and is read as a sound pipeline")
     return said
 
 

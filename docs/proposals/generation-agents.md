@@ -249,9 +249,19 @@ it takes.
 ### The decorator
 
 A generation agent is an `@agent` whose `transport` is `local` or `http-media`.
-Its kind, image or video, comes from its output ports. Either all of them have
-an image extension, or all of them have a video extension, or the decorator
-refuses the class.
+Its kind, image, video or audio, comes from its output ports. All of them have
+an image extension, or all of them a video extension, or all of them an audio
+extension (`.wav`, `.flac`, `.mp3`, `.ogg`), or the decorator refuses the
+class. The kinds are one table (`_generation_runtime.KINDS`: each kind's
+extensions, its default `timeout_ms`, its status), which the checks, the
+sidecar's `agentTransports` and the static reading of a class read, and the
+host holds the same extensions (`_model_host.KIND_EXTS`). An audio agent is
+built in this version on the fake engine only: its `status` in
+`agentTransports` is `notBuilt`, and an audio agent on the diffusers engine
+refuses the run before it starts (`LocalModels.refuse_unknown`; `wfpy models
+needed` says it under `unread`, `refusesRun` true) and its load
+(`unsupported-pipeline`). An audio agent takes no image input and runs on
+`local` only.
 
 ```python
 @agent(
@@ -411,16 +421,17 @@ The options are one dictionary, `options=`, checked when the class is made:
 
 | key | type | transports | meaning |
 | --- | --- | --- | --- |
-| `size` | `"WIDTHxHEIGHT"` | both | the size of the image or of the frames; the model's or the server's default if absent |
+| `size` | `"WIDTHxHEIGHT"` | both, image and video | the size of the image or of the frames; the model's or the server's default if absent |
 | `seed` | int | both | the base seed (see Seeds); default 0; on `http-media` the option is refused where the dialect sends no seed (OpenAI), whose firings still derive and record one |
 | `steps` | int | both | denoising steps; on `http-media`, where the dialect takes it (not OpenAI) |
 | `guidance` | float | both | classifier-free guidance scale; on `http-media`, where the dialect takes it |
 | `negative_prompt` | str (template) | both | what the model should avoid; on `http-media`, where the dialect takes it |
-| `roles` | `{port: role}` | both | what each image input is (see Inputs) |
+| `roles` | `{port: role}` | both, image and video | what each image input is (see Inputs) |
 | `frames` | int | `local`, video | the number of frames; a pipeline may make another count, and the run says the count written beside the count asked, with the rule where one holds for every count: CogVideoX gives back 1, 8, 9, 16, 17, ... (a multiple of 8, or one more) as asked, and changes any other (5 gives 8, 10 gives 9, 13 gives 16; see Video); the model's default if absent (49 for CogVideoX-2b) |
 | `fps` | int | `local`, video | frames per second of the file written, and the pipeline's `frame_rate` where its call takes one (LTX); without it, the call's `frame_rate` default (LTX's 25), else the rate diffusers' own example of the family writes (CogVideoX 8, Wan 16, Sana Video 16, Kandinsky 5 24, Motif 24; see Video), else 8, which the run line names as wfpy's default. A `.gif` holds a frame's time in hundredths of a second, truncated (`export_to_gif` writes `1000 // fps` ms): 8 fps is 12 hundredths, 8.33 in the file, 30 is 33.3, 60 is 100, and above 100 is refused; the run says the file's rate when it is not the one asked |
 | `vae_tiling` | bool, default true | `local`, video | whether the VAE decodes the frames in tiles; on unless the agent turns it off, since CogVideoX-2b's decode at its defaults does not fit a GPU of 32 GB untiled (see Video). For a video agent the model table's `vae_tiling = false` has no effect: the call's own default is on |
-| `strength` | float, 0 to 1 | `local` | how far an image-to-image result goes from its reference |
+| `seconds` | float, more than 0 | `local`, audio | the length of a sound, given to the call's argument of a length in seconds (`_SECONDS_ARGUMENTS`: `audio_end_in_s`, `audio_length_in_s`, `audio_duration_s`, `audio_duration`, `duration`); the pipeline's default if absent. The fake engine writes a mono 16-bit WAV at 16 kHz, 2 s where absent, at most 600 s |
+| `strength` | float, 0 to 1 | `local`, image and video | how far an image-to-image result goes from its reference |
 | `revision`, `variant` | str | `local` | the revision and the weight variant of a hub id named in `model=` |
 | `sampler` | str, a name of wfpy's table | `local`, image | the scheduler of one call (see Engines): `euler`, `euler-a`, `heun`, `dpm++-2m`, `dpm++-2m-karras`, `dpm++-2m-sde`, `dpm++-2m-sde-karras`, `unipc`, `ddim`, `lcm`; the model's own if absent |
 | `shift` | float, more than 0 | `local` | the shift of a flow-matching model's noise schedule for this agent's calls: its scheduler made again from its own config with the shift under the key its class reads (`SHIFTS`: `shift` for `FlowMatchEulerDiscreteScheduler`, `flow_shift` for `UniPCMultistepScheduler` and `DPMSolverMultistepScheduler` with `use_flow_sigmas`, Wan's and Sana's), and put back after the call. Refused (`bad-options`, the model kept) by any other scheduler, by one with `use_dynamic_shifting` (FLUX's: it shifts by the picture's size), and by UniPC or DPM-Solver with a flag their `set_timesteps` reads before `use_flow_sigmas` (`use_karras_sigmas`, `use_exponential_sigmas`, `use_beta_sigmas`, DPM-Solver's `use_lu_lambdas`: `SHIFT_BEFORE`, held by the drift check), each of which then reads no `flow_shift`; beside a `sampler` the shift is checked first, so neither is dropped; the model's own if absent. A card's "flow shift" (Wan's 5.0 at 720p, 3.0 at 480p) is this option; `inspect` says whether a model takes it (`options.shift`) |
@@ -519,7 +530,11 @@ is a directory, or cannot be read (with the system's reason).
 ### Outputs
 
 Each output port is a `File` port with an image extension (`.png`, `.jpg`,
-`.jpeg`, `.webp`) or a video extension (`.mp4`, `.gif`). One firing puts one
+`.jpeg`, `.webp`), a video extension (`.mp4`, `.gif`) or an audio extension
+(`.wav`, `.flac`, `.mp3`, `.ogg`). A sound's item of the reply says
+`seconds`, `sampleRate`, `channels`, `samples` and `format` in place of
+`width` and `height`, and the run's line its length, rate and channels
+(`generated Sound: 1.5 s, 16000 Hz, mono, seed ...`). One firing puts one
 token on each port, as every firing in wfpy does
 (`tests/test_shipped_skill_claims.py`,
 `test_one_firing_is_one_token_whatever_produces_counts`).

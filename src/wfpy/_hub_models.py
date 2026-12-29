@@ -23,7 +23,14 @@ import re
 from typing import Any
 
 #: The forms ``--task`` takes (`_model_host.HUB_TASKS`).
-TASKS = ("text-to-image", "image-to-image", "inpainting", "text-to-video", "image-to-video")
+TASKS = (
+    "text-to-image",
+    "image-to-image",
+    "inpainting",
+    "text-to-video",
+    "image-to-video",
+    "text-to-audio",
+)
 #: A search's verdict on a row: its class is one the engine runs for the
 #: form (``candidate``; ``inspect`` reads the rest), it is not
 #: (``refused``), or the listing does not say (``unknown``).

@@ -191,6 +191,12 @@ cannot be interrupted: a cancel after the last step waits for it (about 15 to
 video that wfpy does not catch: CogVideoX-2b made a nearly flat pale frame at
 8 steps.
 
+An audio agent (its output ports `.wav`, `.flac`, `.mp3` or `.ogg`) is a
+third kind, with `options["seconds"]` for a sound's length. In this version
+it runs on the fake engine only (`model="fake"`, which writes a `.wav`): an
+audio agent on a real model refuses the run before it starts, and `wfpy
+models needed` says so.
+
 A workflow that uses more than one local model on one host says, before the
 host's first load, what its models take and whether they fit together: one
 line with each model's weights (read from its files, nothing loaded), its

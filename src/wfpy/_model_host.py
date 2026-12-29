@@ -144,6 +144,17 @@ ERROR_CODES = (
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 VIDEO_EXTS = (".mp4", ".gif")
+AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg")
+#: The kinds of agent and their outputs' extensions, as
+#: ``_generation_runtime.KINDS`` says them (this file imports nothing of
+#: wfpy; `tests/test_agent_transports_feature.py` holds the two equal).
+KIND_EXTS = {"image": IMAGE_EXTS, "video": VIDEO_EXTS, "audio": AUDIO_EXTS}
+#: Why the diffusers engine refuses an audio agent's model in this version
+#: (``_generation_runtime.KINDS["audio"].status``'s note says the same).
+_NO_SOUND = (
+    "the diffusers engine of this version makes no sound: an audio agent runs on the fake "
+    "engine (model='fake')"
+)
 
 #: How long a fake step or load told to block (a negative time) blocks: long
 #: past any test's limit, and still an end, so a host nobody stops ends too.
@@ -188,6 +199,14 @@ _FAKE_MAX_PIXELS = 2048 * 2048
 _FAKE_MAX_FRAMES = 1024
 #: A GIF's side is two bytes.
 _GIF_MAX_SIDE = 65535
+#: The longest sound the fake engine writes, in seconds: ten minutes, 19.2 MB
+#: at its rate, past any test's need; a longer one is refused before the
+#: steps, as a frame count past `_FAKE_MAX_FRAMES` is.
+_FAKE_MAX_SECONDS = 600
+#: The fake engine's sound: mono, 16-bit, at this rate, and this long where
+#: ``options["seconds"]`` is not given.
+_FAKE_RATE = 16_000
+_FAKE_SECONDS = 2.0
 #: How often a download says how far it is (the event ``downloading``).
 DOWNLOAD_REPORT_S = 1.0
 #: How often a download process tells its host what it has written.
@@ -545,14 +564,16 @@ class FakeModel:
 
 
 class FakeEngine(Engine):
-    """Writes a PNG, or an animated GIF, whose colours come from the seed.
+    """Writes a PNG, an animated GIF, or a WAV sound, whose colours or
+    pitch come from the seed.
 
     It loads nothing and needs nothing beyond the standard library, so wfpy's
     tests run the whole process path (the protocol, a cancel, the death of a
-    host, the seeds) on every Python of CI. It writes ``.png`` and ``.gif``
-    files only. Its table's keys make it slow, fail or die on cue:
-    ``load_ms`` and ``step_ms`` (a negative time blocks), ``decode_ms`` (the
-    time after the last step, which a cancel does not end, as a pipeline's
+    host, the seeds) on every Python of CI. It writes ``.png``, ``.gif`` and
+    ``.wav`` files only: a sound is a sine of one pitch, mono, 16-bit at
+    16 kHz, ``options["seconds"]`` long (2 s where not given). Its table's
+    keys make it slow, fail or die on cue: ``load_ms`` and ``step_ms`` (a
+    negative time blocks), ``decode_ms`` (the time after the last step, which a cancel does not end, as a pipeline's
     decode), ``release_ms``, ``fail`` with ``fail_at``, ``crash_at_step``,
     ``ignore_cancel``, ``stdout_noise``, ``look_ms`` (a load's look at its
     LoRAs' files); ``gate`` (a folder) with ``gated``
@@ -676,12 +697,21 @@ def _told_to_fail(settings: dict[str, Any]) -> str:
 def _check_fake_output(output: dict[str, Any], options: dict[str, Any]) -> None:
     port = output.get("port")
     ext = os.path.splitext(str(output.get("path") or ""))[1].lower()
-    if ext not in (".png", ".gif"):
+    if ext not in (".png", ".gif", ".wav"):
         raise HostError(
             "bad-options",
-            f"the fake engine writes .png and .gif files, and output port {port!r} asks for "
-            f"{ext or 'no extension'}",
+            f"the fake engine writes .png, .gif and .wav files, and output port {port!r} asks "
+            f"for {ext or 'no extension'}",
         )
+    if ext == ".wav":
+        seconds = float(options.get("seconds") or _FAKE_SECONDS)
+        if not 0 < seconds <= _FAKE_MAX_SECONDS:
+            raise HostError(
+                "bad-options",
+                f"the fake engine writes a sound of more than 0 and at most "
+                f"{_FAKE_MAX_SECONDS} seconds, and output port {port!r} asks for {seconds:g}",
+            )
+        return
     frames = int(options.get("frames") or 8) if ext == ".gif" else 1
     if frames > _FAKE_MAX_FRAMES:
         raise HostError(
@@ -804,8 +834,20 @@ def _write_fake(
         colours = [_colour(seed, index) for index in range(frames)]
         written = _written_size(width, height, frames, _GIF_MAX_SIDE)
         data = _gif(*written, colours, max(1, round(100 / fps)), text)
+    elif ext == ".wav":
+        seconds = float(options.get("seconds") or _FAKE_SECONDS)
+        samples = _write_wav(path, seconds, _pitch(seed), text)
+        return {
+            "port": output.get("port"),
+            "path": path,
+            "seconds": round(samples / _FAKE_RATE, 6),
+            "sampleRate": _FAKE_RATE,
+            "channels": 1,
+            "samples": samples,
+            "format": "wav",
+        }
     else:  # pragma: no cover - refused before the steps (_check_fake_output)
-        raise HostError("bad-options", f"the fake engine writes .png and .gif files, not {ext}")
+        raise HostError("bad-options", f"the fake engine writes .png, .gif and .wav, not {ext}")
     with open(path, "wb") as fp:
         fp.write(data)
     return {
@@ -816,6 +858,45 @@ def _write_fake(
         "frames": frames,
         **({"written": list(written)} if written != (width, height) else {}),
     }
+
+
+def _pitch(seed: int) -> float:
+    """The fake sound's pitch, from the seed: 220 to 880 Hz."""
+    return 220.0 + int.from_bytes(_colour(seed, 0)[:2], "big") % 661
+
+
+def _write_wav(path: str, seconds: float, pitch: float, text: str) -> int:
+    """A mono 16-bit WAV at `_FAKE_RATE` of a sine at ``pitch``, at half
+    the full scale, ``seconds`` long (one sample at least), with the facts
+    in a ``LIST``/``ICMT`` chunk; written a second at a time. Its samples."""
+    import wave
+
+    samples = max(1, round(seconds * _FAKE_RATE))
+    step = 2 * math.pi * pitch / _FAKE_RATE
+    with wave.open(path, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(_FAKE_RATE)
+        for start in range(0, samples, _FAKE_RATE):
+            count = min(_FAKE_RATE, samples - start)
+            out.writeframes(
+                struct.pack(
+                    f"<{count}h",
+                    *(round(16383 * math.sin(step * (start + i))) for i in range(count)),
+                )
+            )
+    comment = text.encode("ascii", "replace") + b"\x00"
+    if len(comment) % 2:
+        comment += b"\x00"
+    chunk = b"ICMT" + struct.pack("<I", len(comment)) + comment
+    listed = b"LIST" + struct.pack("<I", 4 + len(chunk)) + b"INFO" + chunk
+    with open(path, "r+b") as fp:
+        fp.seek(0, os.SEEK_END)
+        fp.write(listed)
+        size = fp.tell()
+        fp.seek(4)
+        fp.write(struct.pack("<I", size - 8))
+    return samples
 
 
 def _png(width: int, height: int, rgb: bytes, text: str) -> bytes:
@@ -992,6 +1073,12 @@ _OWNED_ARGUMENTS = (
     "frames",
     "frame_rate",
     "num_videos_per_prompt",
+    "num_waveforms_per_prompt",
+    "audio_end_in_s",
+    "audio_length_in_s",
+    "audio_duration_s",
+    "audio_duration",
+    "duration",
 )
 #: Arguments of a video call the engine sets itself and an image call may
 #: take: Sana Video's ``use_resolution_binning`` is false, so that the size
@@ -1543,8 +1630,11 @@ class DiffusersEngine(Engine):
         label = _model_label(request)
         name = str(request.get("name") or request.get("model") or "")
         kind = str(request.get("kind") or "image")
-        if kind not in ("image", "video"):
-            raise HostError("bad-request", f"kind {kind!r} is neither image nor video")
+        if kind not in KIND_EXTS:
+            raise HostError("bad-request", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
+        if kind == "audio":
+            # Before the model's files are looked for, or downloaded.
+            raise HostError("unsupported-pipeline", f"{label}: {_NO_SOUND}")
         device = self._device(host)
         offload = str(request.get("offload") or "none")
         if offload not in _OFFLOADS:
@@ -3654,11 +3744,40 @@ def _makes_frames(pipe: Any) -> bool:
     return any(arg in params for arg in _FRAME_ARGUMENTS)
 
 
+#: The arguments of a sound pipeline's call that take its length in
+#: seconds (``options["seconds"]``): Stable Audio's ``audio_end_in_s``,
+#: AudioLDM's and MusicLDM's ``audio_length_in_s``, LongCat's
+#: ``audio_duration_s``, ACE-Step's ``audio_duration``, Stable Audio 3's
+#: ``duration``. The drift check holds each to a class of diffusers.
+_SECONDS_ARGUMENTS = (
+    "audio_end_in_s",
+    "audio_length_in_s",
+    "audio_duration_s",
+    "audio_duration",
+    "duration",
+)
+
+
+def _makes_sound(pipe: Any) -> bool:
+    """Whether a pipeline (or its class) makes sounds: its call takes a
+    length in seconds, and no frame count."""
+    params = _call_parameters(pipe)
+    return not _makes_frames(pipe) and any(arg in params for arg in _SECONDS_ARGUMENTS)
+
+
 def _check_kind(named: Any, kind: str, label: str) -> None:
     """Refuse (``unsupported-pipeline``) the class a model names for an
     agent of ``kind``: a video agent's must make frames, take a prompt and
     be cancellable between its steps; an image agent's must not make
     frames. A load's check, and ``wfpy models search`` and ``inspect``'s."""
+    if kind == "audio":
+        raise HostError("unsupported-pipeline", f"{label}: {_NO_SOUND}")
+    if _makes_sound(named):
+        raise HostError(
+            "unsupported-pipeline",
+            f"{label}: it is a sound model ({named.__name__}), and the agent's output ports "
+            f"are {kind}s: give the agent audio output ports ({', '.join(AUDIO_EXTS)})",
+        )
     if kind == "video":
         _check_cancellable(named, label)
         _check_video_pipeline(named, label)
@@ -6644,6 +6763,7 @@ HUB_TASKS = {
     "inpainting": ("text-to-image", "image"),
     "text-to-video": ("text-to-video", "video"),
     "image-to-video": ("image-to-video", "video"),
+    "text-to-audio": ("text-to-audio", "audio"),
 }
 #: The mapping of diffusers' ``auto_pipeline`` each auto pipeline of the
 #: engine makes its class by: ``AutoPipelineForText2Image.from_pretrained``
@@ -7444,6 +7564,8 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
     if isinstance(pipeline, str) or isinstance(pipeline, list):
         named = getattr(diffusers, str(pipeline), None) if isinstance(pipeline, str) else None
         kind = "video" if named is not None and _makes_frames(named) else "image"
+        if named is not None and _makes_sound(named):
+            kind = "audio"
         configs: Callable[[], tuple[Any, list[Any], Any] | str] | None = None
         if index is not None and checked["verdict"] == "runs":
             read_index = index
@@ -10642,8 +10764,8 @@ def _check_output(output: Any) -> None:
         raise HostError("bad-request", f"output path {path!r} is not absolute")
     if not ext or not path.lower().endswith(ext):
         raise HostError("bad-request", f"output path {path!r} does not end in {ext!r}")
-    if ext not in IMAGE_EXTS + VIDEO_EXTS:
-        raise HostError("bad-request", f"{ext!r} is neither an image nor a video extension")
+    if ext not in IMAGE_EXTS + VIDEO_EXTS + AUDIO_EXTS:
+        raise HostError("bad-request", f"{ext!r} is no image, video or audio extension")
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
 

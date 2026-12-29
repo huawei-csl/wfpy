@@ -1706,6 +1706,38 @@ class HunyuanVideo15Pipeline(_VideoPipeline):
         return self._video(call, self._frames_made(num_frames), width or 848, height or 480)
 
 
+class StableAudioPipeline(_VideoPipeline):
+    """A sound pipeline: its call takes a length in seconds
+    (``audio_end_in_s``) and no frame count, as the library's does. Built
+    of a video pipeline's modules, since no call of wfpy's reaches it in
+    this version: the engine refuses an audio agent before its load."""
+
+    def __call__(
+        self,
+        prompt: Any = None,
+        audio_end_in_s: float | None = None,
+        audio_start_in_s: float | None = 0.0,
+        num_inference_steps: int = 100,
+        guidance_scale: float = 7.0,
+        negative_prompt: Any = None,
+        num_waveforms_per_prompt: int | None = 1,
+        eta: float = 0.0,
+        generator: Any = None,
+        latents: Any = None,
+        initial_audio_waveforms: Any = None,
+        initial_audio_sampling_rate: Any = None,
+        prompt_embeds: Any = None,
+        negative_prompt_embeds: Any = None,
+        attention_mask: Any = None,
+        negative_attention_mask: Any = None,
+        return_dict: bool = True,
+        callback: Any = None,
+        callback_steps: int | None = 1,
+        output_type: str | None = "pt",
+    ) -> Any:
+        raise NotImplementedError("the stand-in makes no sound: wfpy calls no sound pipeline")
+
+
 class _NoTilingVae(_AutoencoderMixin):
     """A VAE that cannot tile: it holds no ``use_tiling``, and its
     ``enable_tiling`` (the mixin's) raises, as a real one's does."""

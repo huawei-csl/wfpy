@@ -16,8 +16,9 @@ nothing: the entry says its state, and the firing says it as before. An
 agent whose model the reading cannot resolve (its host table missing, a
 LoRA's name of no table, folder or hub id) is an ``unread`` entry, and
 refuses nothing either: its firing fails with the same words. Only a model
-no table defines refuses the run (``LocalModels.refuse_unknown``), as
-before; ``unread`` says it with ``refusesRun``.
+no table defines, and an audio agent on the diffusers engine, which makes
+no sound in this version, refuse the run (``LocalModels.refuse_unknown``);
+``unread`` says it with ``refusesRun``.
 """
 
 from __future__ import annotations
@@ -197,6 +198,14 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 continue
             if table.engine == "fake":
                 continue  # nothing to fetch
+            if medium == "audio" and table.engine == "diffusers":
+                # The engine of this version makes no sound: its load would
+                # refuse it before its files are looked for.
+                needed.unread.append(
+                    {"agent": instance, "model": str(spec.model), "reason": gen.NO_SOUND,
+                     "refusesRun": True}
+                )  # fmt: skip
+                continue
             key = str(load["key"])
             entry = models.get(key)
             if entry is None:
