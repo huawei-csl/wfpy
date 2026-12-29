@@ -518,6 +518,16 @@ def test_all_of_an_agent_that_is_not_read(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("servers", ['[{"command": "x", "args": ["{input_A}"]}]', "made()"])
+def test_a_language_server_s_arguments_take_no_input(tmp_path: Path, servers: str) -> None:
+    """A run gives them as they are written."""
+    text = HEAD + GIVENS + CHECKED.replace("WRITTEN", f"lsp_servers={servers},")
+    path = _file(tmp_path, text)
+    assert _rename(path, "A", "Doc", "Asked").status == "ok"
+    assert path.read_text() == text.replace("        A = Port", "        Doc = Port")
+    assert _left(_delete(path, "Doc")) == []
+
+
 @pytest.mark.parametrize("word", ["{input_A}", "{input_Text}"])
 def test_a_check_that_reads_a_deleted_input_is_said(tmp_path: Path, word: str) -> None:
     written = f'output_validators=[{{"cmd": "x", "args": ["{{file}}", "-i={word}"]}}],'
@@ -703,7 +713,7 @@ def test_what_an_agent_says_of_a_deleted_port_goes_with_it(
     text = HEAD + CONSTANTS + ASKED.replace("WRITTEN", written) + FLOW.replace("CLASS", "Asked")
     path = _file(tmp_path, text)
 
-    assert _delete(path, "Gone").status == "ok"
+    assert _left(_delete(path, "Gone")) == []
 
     expected = text.replace(written, after)
     line = '        Gone = Port[File](direction="out", name="Text")\n'
@@ -831,7 +841,7 @@ def test_a_check_left_with_no_port_is_said(
 def test_an_input_is_no_word_of_an_agent_s_outputs(tmp_path: Path, written: str) -> None:
     text = HEAD + NAMING + ASKED.replace("WRITTEN", written)
     path = _file(tmp_path, text)
-    assert _delete(path, "A").status == "ok"
+    assert _left(_delete(path, "A")) == []
     assert written in path.read_text()
 
 
@@ -839,7 +849,7 @@ def test_a_subclass_s_own_mock_loses_the_port_too(tmp_path: Path) -> None:
     sub = '\n\n@agent(prompt="y", transport="mock", mock_outputs={"Text": "t", "B": "b"})\n'
     text = HEAD + ASKED.replace("WRITTEN", "") + sub + "class Again(Asked):\n    pass\n"
     path = _file(tmp_path, text)
-    assert _delete(path, "Gone").status == "ok"
+    assert _left(_delete(path, "Gone")) == []
     assert 'mock_outputs={"B": "b"})\nclass Again' in path.read_text()
 
 
@@ -910,14 +920,14 @@ def test_a_port_no_command_names_is_deleted(tmp_path: Path) -> None:
     more = COPY.replace('"{in.A}", ', '"{in.A}", *EXTRA, ') + '        C = Port[File]("in")\n'
     text = HEAD + '\nEXTRA = ["{in.B}", "{param.C}"]\n' + more.replace('("in")', '(direction="in")')
     path = _file(tmp_path, text)
-    assert _delete(path, "C", "Copy").status == "ok"
+    assert _left(_delete(path, "C", "Copy")) == []
     assert path.read_text() == text.replace('        C = Port[File](direction="in")\n', "")
 
 
 def test_the_bare_word_of_two_inputs_is_no_port(tmp_path: Path) -> None:
     more = COPY.replace("{in.A}", "{in}") + '        C = Port[File](direction="in")\n'
     path = _file(tmp_path, HEAD + more)
-    assert _delete(path, "C", "Copy").status == "ok"
+    assert _left(_delete(path, "C", "Copy")) == []
     assert path.read_text() == HEAD + COPY.replace("{in.A}", "{in}")
 
 
@@ -941,14 +951,15 @@ def test_a_subclass_in_another_file_is_said_with_its_file(tmp_path: Path) -> Non
     assert other.read_text() == text + FLOW.replace("CLASS", "Asked")
 
 
-def test_a_class_that_may_have_the_port_is_said(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bases", ["Unknown, Asked", "made(Asked)"])
+def test_a_class_that_may_have_the_port_is_said(tmp_path: Path, bases: str) -> None:
     sub = '\n\n@agent(prompt="y", transport="mock", mock_outputs={"Text": "t"})\n'
     text = (
         HEAD
-        + "from nowhere import Unknown"
+        + "from nowhere import Unknown, made"
         + ASKED.replace("WRITTEN", "")
         + sub
-        + "class Again(Unknown, Asked):\n    pass\n"
+        + f"class Again({bases}):\n    pass\n"
     )
     path = _file(tmp_path, text)
     left = _left(_delete(path, "Gone"))
