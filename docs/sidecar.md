@@ -602,10 +602,17 @@ tell.
 
 `deleteEntityPort` (`{"entityType": "TaskA", "portName": "Out"}`) takes the port
 out of its agent's `mock_outputs`, and out of the `ports` of its
-`output_validators` and `lsp_servers`. It is refused in the same way where a part
-of these is computed and names the port or may, where a check would be left with
-no port (such a check reads every `File` output), and where a tool's command
-names the port, which wfpy does not take a word out of.
+`output_validators` and `lsp_servers`. A word it cannot take out does not refuse
+it. The edit is written, and `diagnostic.warnings` has one entry of code
+`deleted_port_named` for each place that still names the port: a tool's `cmd` or
+`args`, or a part of these settings that the file computes. An entry has the
+`entity` (the class), the `port`, the `line` in the edited file, the `file` where
+it is another, and a `message` for the person:
+
+    The command of 'Copy' still uses {in.Doc}, on line 12. Change it: a run gives
+    the tool that text in place of a file.
+
+A check left with no port reads every `File` output, and is said in the same way.
 
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws
 them: the lines of a class's `class Ports`, each with its comments, or the

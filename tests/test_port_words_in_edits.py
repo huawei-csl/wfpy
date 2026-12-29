@@ -2,8 +2,9 @@
 its class's decorator: a tool's command, an agent's `mock_outputs` and the
 `ports` of what checks its outputs.
 
-An edit changes the words it can, in the same step, and is refused at the
-line of one it cannot: never `ok` with the old word left.
+Both change the words they can, in the same step. Of a word it cannot change,
+a rename is refused at the line, never `ok` with the old word left. A deletion
+is written, and its reply says each place the word is left in.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from typing import Any
 import pytest
 
 from wfpy import run
+from wfpy._agent_validation_runtime import _ports_checked
 from wfpy.cli import _find_workflows, _load_module
 from wfpy.sidecar import _handle_request
 
@@ -64,6 +66,19 @@ def _refused(path: Path, answer: Any, line: int, *words: str) -> dict[str, Any]:
     for word in words:
         assert word in said
     return diagnostic
+
+
+def _left(answer: Any) -> list[tuple[int, str]]:
+    """The line and the words of each warning of a word a deletion left."""
+    assert answer.status == "ok", answer
+    said = [
+        warning
+        for warning in (answer.diagnostic or {}).get("warnings", [])
+        if warning["code"] == "deleted_port_named"
+    ]
+    for warning in said:
+        assert f", on line {warning['line']}" in warning["message"]
+    return [(warning["line"], warning["message"]) for warning in said]
 
 
 def _line(text: str, start: str) -> int:
@@ -555,67 +570,62 @@ def test_what_an_agent_says_of_a_deleted_port_goes_with_it(
         assert len(run(flow, {"Given": str(path)}, out_dir=tmp_path / "out")["Said"]) == 1
 
 
-# What the decorator writes, the start of the line the refusal names, and its words.
-STOPS = {
-    "the only port of a check": (
-        'output_validators=[{"cmd": "true", "ports": ["Gone"]}],',
-        "    output_validators",
-        "only port",
-    ),
-    "both words of a check's only port": (
-        'output_validators=[{"cmd": "true", "ports": ["Gone", "Text"]}],',
-        "    output_validators",
-        "only port",
-    ),
-    "a dict of the file": ("mock_outputs=NAMING,", "NAMING", "is named in mock_outputs"),
+NAMES = "'Asked' still names '{}' in {}, on line {}. Take it out: the agent has no output '{}'."
+MAY = (
+    "'Asked' may still name 'Gone' in {}, on line {}. wfpy cannot read that part: look there, "
+    "and take the port out if it is named."
+)
+# What the decorator writes, the start of the line the warning names, the word
+# it names there (None where it cannot be told), and the part it is in.
+LEFT = {
+    "a dict of the file": ("mock_outputs=NAMING,", "NAMING", "Gone", "mock_outputs"),
     "a dict of dicts": (
         'mock_outputs={"B": "b", **NAMING},',
         "NAMING",
-        "is named in mock_outputs",
+        "Gone",
+        "mock_outputs",
     ),
-    "a key that is a name": (
-        'mock_outputs={WORD: "g"},',
-        "WORD",
-        "is named in mock_outputs",
-    ),
-    "a dict put together": (
-        'mock_outputs=dict(Gone="g"),',
-        "    mock_outputs",
-        "cannot tell",
-    ),
-    "a dict that is not read": ("mock_outputs=made(),", "    mock_outputs", "cannot tell"),
+    "a key that is a name": ('mock_outputs={WORD: "g"},', "WORD", "Text", "mock_outputs"),
+    "a dict put together": ('mock_outputs=dict(Gone="g"),', "    mock_", None, "mock_outputs"),
+    "a dict that is not read": ("mock_outputs=made(),", "    mock_", None, "mock_outputs"),
     "a check of the file": (
         "output_validators=[CHECKING],",
         "CHECKING",
-        "is named in output_validators",
+        "Gone",
+        "output_validators",
     ),
     "checks that are not read": (
         "output_validators=made(),",
-        "    output_validators",
-        "cannot tell",
+        "    output_",
+        None,
+        "output_validators",
     ),
     "a check's ports": (
         'output_validators=[{"cmd": "true", "ports": made()}],',
-        "    output_validators",
-        "cannot tell",
+        "    output_",
+        None,
+        "output_validators",
     ),
     "a port of a check": (
         'output_validators=[{"cmd": "true", "ports": ["B", WORD]}],',
         "WORD",
-        "is named in output_validators",
+        "Text",
+        "output_validators",
     ),
     "a text spread into its letters": (
         'output_validators=[{"cmd": "true", "ports": ["B", *"Gone"]}],',
-        "    output_validators",
-        "is named in output_validators",
+        "    output_",
+        "Gone",
+        "output_validators",
     ),
     "a check made of another": (
         'output_validators=[{**CHECKING, "cmd": "true"}],',
         "CHECKING",
-        "is named in output_validators",
+        "Gone",
+        "output_validators",
     ),
-    "a language server": ("lsp_servers=made(),", "    lsp_servers", "cannot tell"),
-    "all of the decorator": ("**made(),", "    **made", "cannot tell"),
+    "a language server": ("lsp_servers=made(),", "    lsp_", None, "lsp_servers"),
+    "all of the decorator": ("**made(),", "    **made", None, "the @agent"),
 }
 NAMING = """
 WORD = "Text"
@@ -628,14 +638,50 @@ def made():
 """
 
 
-@pytest.mark.parametrize(("written", "at", "says"), STOPS.values(), ids=STOPS.keys())
-def test_what_a_deletion_cannot_take_out_refuses_it(
-    tmp_path: Path, written: str, at: str, says: str
+@pytest.mark.parametrize(("written", "at", "word", "part"), LEFT.values(), ids=LEFT.keys())
+def test_what_a_deletion_leaves_is_said(
+    tmp_path: Path, written: str, at: str, word: str | None, part: str
 ) -> None:
     text = HEAD + NAMING + ASKED.replace("WRITTEN", written)
     path = _file(tmp_path, text)
-    _refused(path, _delete(path, "Gone"), _line(text, at), "port 'Gone' of 'Asked'", says)
-    assert path.read_text() == text
+    line = _line(text, at)
+    said = MAY.format(part, line) if word is None else NAMES.format(word, part, line, word)
+    assert _left(_delete(path, "Gone")) == [(line, said)]
+    gone = '        Gone = Port[File](direction="out", name="Text")\n'
+    assert path.read_text() == text.replace(gone, "")
+
+
+@pytest.mark.parametrize(
+    ("ports", "after"),
+    [('["Gone"]', "[]"), ('("Text",)', "()"), ('[\n        "Gone", "Text",  # both\n    ]', "[]")],
+)
+@pytest.mark.parametrize("setting", ["output_validators", "lsp_servers"])
+def test_a_check_left_with_no_port_is_said(
+    tmp_path: Path, setting: str, ports: str, after: str
+) -> None:
+    """Such a check reads every File output (`_ports_checked`), and wfpy's
+    decorator takes it without a word."""
+    first = 'mock_outputs={\n        "Gone": "g",\n        "B": "b",\n    },\n    '
+    written = first + f'{setting}=[{{"cmd": "x", "command": "x", "ports": {ports}}}],'
+    text = HEAD + ASKED.replace("WRITTEN", written)
+    path = _file(tmp_path, text)
+    said = _left(_delete(path, "Gone"))
+    edited = path.read_text()
+    assert f'"ports": {after}}}],' in edited
+    # The line of the edited file: one of the text above it went.
+    line = _line(edited, f"    {setting}")
+    assert line == _line(text, f"    {setting}") - 1
+    assert said == [
+        (
+            line,
+            f"A check of 'Asked' now reads every File output, on line {line}: its only port was "
+            "'Gone'. Name another port there, or take the check out.",
+        )
+    ]
+    agent_spec = _load_module(str(path)).Asked._wfpy_meta.agent_spec
+    outputs = _load_module(str(path)).Asked._wfpy_meta.output_ports
+    (check,) = getattr(agent_spec, setting)
+    assert _ports_checked(check, outputs) == ["B", "Code"]
 
 
 @pytest.mark.parametrize("written", ["mock_outputs=made(),", 'mock_outputs={"A": "a"},'])
@@ -654,19 +700,29 @@ def test_a_subclass_s_own_mock_loses_the_port_too(tmp_path: Path) -> None:
     assert 'mock_outputs={"B": "b"})\nclass Again' in path.read_text()
 
 
+USES = (
+    "The command of 'Copy' still uses {}, on line {}. "
+    "Change it: a run gives the tool that text in place of a file."
+)
+MAY_USE = (
+    "The command of 'Copy' may still use the port 'A', on line {}. wfpy cannot read that part: "
+    "look there, and take the port out if it is named."
+)
+
+
 @pytest.mark.parametrize(
-    ("command", "words"),
+    ("command", "at", "word"),
     [
-        ('args=["{in.A}", "{out.B}"]', "{in.A}"),
-        ('args=["{in.Doc}", "{out.B}"]', "{in.Doc}"),
-        ('args=["{in}", "{out}"]', "{in}"),
-        ('args=[ONE, "{out}"]', None),
-        ('args=[f"{WORD}{{in.A}}"]', None),
-        ('args=[f"{WORD}{{in}}"]', None),
+        ('args=["{in.A}", "{out.B}"]', "@tool", "{in.A}"),
+        ('args=["x={in.Doc}", "{out.B}"]', "@tool", "{in.Doc}"),
+        ('args=["{in}", "{out}"]', "@tool", "{in}"),
+        ('args=[ONE, "{out}"]', "ONE", "{in}"),
+        ('args=[f"{WORD}{{in.A}}"]', "@tool", None),
+        ('args=[f"{WORD}{{in}}"]', "@tool", None),
     ],
 )
-def test_a_port_of_a_tool_s_command_is_not_deleted(
-    tmp_path: Path, command: str, words: str | None
+def test_a_command_that_names_a_deleted_port_is_said(
+    tmp_path: Path, command: str, at: str, word: str | None
 ) -> None:
     """A command does not lose a word by a guess."""
     copy = COPY.replace('args=["{in.A}", "{out.B}"]', command).replace(
@@ -674,11 +730,37 @@ def test_a_port_of_a_tool_s_command_is_not_deleted(
     )
     text = HEAD + '\nWORD = "x"\nONE = "{in}"\n' + copy
     path = _file(tmp_path, text)
-    line = _line(text, "ONE" if "ONE" in command else "@tool")
-    says = "cannot tell" if "WORD" in command else "is named in the command"
-    _refused(path, _delete(path, "A", "Copy"), line, "port 'A' of 'Copy'", says)
-    assert path.read_text() == text
-    assert words is None or words in text
+    line = _line(text, at)
+    said = USES.format(word, line) if word else MAY_USE.format(line)
+    assert _left(_delete(path, "A", "Copy")) == [(line, said)]
+    port = '        A = Port[File](direction="in", name="Doc")\n'
+    assert path.read_text() == text.replace(port, "")
+
+
+def test_each_place_a_deleted_port_is_named_is_said_once(tmp_path: Path) -> None:
+    """In the order of the lines, each that of the edited file, where the
+    port's own line, above the second tool, is gone."""
+    long = COPY.replace(
+        '(cmd="cp", args=["{in.A}", "{out.B}"])',
+        '(\n    cmd="{in.A}",\n    args=["{in.A}", "a={in.A}", *WORDS,\n    "{out.B}"],\n)',
+    )
+    sub = '\n\n@tool(cmd="mv", args=["{in.A}"])\nclass Move(Copy):\n    pass\n'
+    words = '\nWORDS = [\n    "{in.A}/x",\n    "{in.A}/y",\n]\n'
+    path = _file(tmp_path, HEAD + long + sub + words)
+    answer = _delete(path, "A", "Copy")
+    edited = path.read_text().splitlines()
+    held = [n for n, line in enumerate(edited, 1) if "{in.A}" in line]
+    assert [line for line, _message in _left(answer)] == held
+    assert len(held) == 5
+    assert [w["entity"] for w in answer.diagnostic["warnings"]] == ["Copy"] * 2 + ["Move"] + [
+        "Copy"
+    ] * 2
+
+
+def test_a_deletion_that_leaves_no_word_says_nothing(tmp_path: Path) -> None:
+    path = _file(tmp_path, HEAD + ASKED.replace("WRITTEN", 'mock_outputs={"Gone": "g"},'))
+    answer = _delete(path, "Gone")
+    assert (answer.status, answer.diagnostic) == ("ok", None)
 
 
 def test_a_port_no_command_names_is_deleted(tmp_path: Path) -> None:
@@ -696,21 +778,27 @@ def test_the_bare_word_of_two_inputs_is_no_port(tmp_path: Path) -> None:
     assert path.read_text() == HEAD + COPY.replace("{in.A}", "{in}")
 
 
-def test_a_subclass_in_another_file_refuses_a_deletion_by_the_name(tmp_path: Path) -> None:
-    """The word it has is the port's name, which no other check reads."""
+def test_a_subclass_in_another_file_is_said_with_its_file(tmp_path: Path) -> None:
     _file(tmp_path, "", "pyproject.toml")
-    path = _file(tmp_path, HEAD + ASKED.replace("WRITTEN", ""))
-    sub = '\n\n@agent(prompt="y", transport="mock", mock_outputs={"Text": "t"})\n'
-    text = HEAD + "from edited import Asked" + sub + "class Again(Asked):\n    pass\n"
+    shared = '\n\nLATE = {"Text": "t"}\n'
+    path = _file(tmp_path, HEAD + ASKED.replace("WRITTEN", "") + shared)
+    sub = '\n\n@agent(prompt="y", transport="mock", mock_outputs={"Text": "t", **LATE})\n'
+    text = HEAD + "from edited import LATE, Asked" + sub + "class Again(Asked):\n    pass\n"
     other = _file(tmp_path, text + FLOW.replace("CLASS", "Asked"), "other.py")
     used = [{"file": str(other), "workflow": "flow", "instances": ["c"]}]
-    before = path.read_text()
-    said = _refused(path, _delete(path, "Gone", usedIn=used), _line(text, "@agent"), "'Again'")
-    assert (said["class"], said["file"]) == ("Again", str(other))
-    assert path.read_text() == before
+    answer = _delete(path, "Gone", usedIn=used)
+    here, there = _line(path.read_text(), "LATE"), _line(text, "@agent")
+    said = "'Again' still names 'Text' in mock_outputs, on line {} of {}. "
+    said += "Take it out: the agent has no output 'Text'."
+    assert _left(answer) == [
+        (here, said.format(here, "edited.py")),
+        (there, said.format(there, "other.py")),
+    ]
+    assert [w.get("file") for w in answer.diagnostic["warnings"]] == [None, str(other)]
+    assert other.read_text() == text + FLOW.replace("CLASS", "Asked")
 
 
-def test_a_class_that_may_have_the_port_refuses_a_deletion(tmp_path: Path) -> None:
+def test_a_class_that_may_have_the_port_is_said(tmp_path: Path) -> None:
     sub = '\n\n@agent(prompt="y", transport="mock", mock_outputs={"Text": "t"})\n'
     text = (
         HEAD
@@ -720,4 +808,8 @@ def test_a_class_that_may_have_the_port_refuses_a_deletion(tmp_path: Path) -> No
         + "class Again(Unknown, Asked):\n    pass\n"
     )
     path = _file(tmp_path, text)
-    _refused(path, _delete(path, "Gone"), _line(text, '@agent(prompt="y"'), "'Again'")
+    left = _left(_delete(path, "Gone"))
+    line = _line(path.read_text(), '@agent(prompt="y"')
+    said = f"'Again' still names 'Text' in mock_outputs, on line {line}. "
+    assert left == [(line, said + "Change it if that is the port of 'Asked'.")]
+    assert sub in path.read_text()

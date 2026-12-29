@@ -5,7 +5,7 @@ that renames or deletes the port.
 ``A`` in text. The rewrite follows a text the decorator writes. What the file
 computes instead (a name, a call, an f-string) is read here, through the files
 of the project and without running anything, for the one question an edit has:
-can it name the port? (`may_name`)."""
+can it name the port, and where? (`places_named`)."""
 
 from __future__ import annotations
 
@@ -107,16 +107,16 @@ class Place:
     text: str | None
 
 
-def may_name(index: ProjectIndex, file: Path, expr: ast.expr, port: PortWords) -> Place | None:
-    """The first place where the value of ``expr``, written in ``file``, names
-    the port or may: None where it names it nowhere.
+def places_named(index: ProjectIndex, file: Path, expr: ast.expr, port: PortWords) -> list[Place]:
+    """Each place where the value of ``expr``, written in ``file``, names the
+    port or may: none where it names it nowhere.
 
     A name is followed to each value the project's files give it. A text that
     is written whole is read whole; one put together of parts may name the
     port where its parts have what a name of it is made of
     (`PortWords.made_of`), and one made of what is not read here (a function
     of the project, an installed package, a file) may."""
-    return _Reader(index, port).whole(expr, file.resolve(), frozenset())
+    return list(_Reader(index, port).whole(expr, file.resolve(), frozenset()))
 
 
 _Seen = frozenset[tuple[Path, str]]
@@ -127,11 +127,13 @@ class _Reader:
         self.index = index
         self.port = port
 
-    def whole(self, expr: ast.expr, file: Path, seen: _Seen) -> Place | None:
+    def whole(self, expr: ast.expr, file: Path, seen: _Seen) -> Iterator[Place]:
         """``expr`` as texts of its own: a string, or a display of them."""
         if isinstance(expr, ast.Constant):
             named = self.port.named_in(expr.value) if isinstance(expr.value, str) else None
-            return Place(file, expr.lineno, named) if named else None
+            if named:
+                yield Place(file, expr.lineno, named)
+            return
         parts: list[ast.expr] | None = None
         if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
             parts = list(expr.elts)
@@ -140,12 +142,13 @@ class _Reader:
         elif isinstance(expr, ast.Starred):
             parts = [expr.value]
         if parts is not None:
-            places = (self.whole(part, file, seen) for part in parts)
-            return next((place for place in places if place is not None), None)
+            for part in parts:
+                yield from self.whole(part, file, seen)
+            return
         if isinstance(expr, ast.Name):
             made = self._made(expr.id, file)
             if made == []:
-                return None
+                return
             if made is not None and len(made) == 1:
                 ((where, stmt),) = made
                 value = getattr(stmt, "value", None)
@@ -154,11 +157,11 @@ class _Reader:
                     and all(isinstance(target, ast.Name) for target in stmt.targets)
                 )
                 if written and value is not None and (where, expr.id) not in seen:
-                    return self.whole(value, where, seen | {(where, expr.id)})
+                    yield from self.whole(value, where, seen | {(where, expr.id)})
+                    return
         pieces: list[str] = []
-        if self._pieces(expr, file, pieces, seen) and not self.port.made_of(pieces):
-            return None
-        return Place(file, expr.lineno, None)
+        if not self._pieces(expr, file, pieces, seen) or self.port.made_of(pieces):
+            yield Place(file, expr.lineno, None)
 
     def _pieces(self, node: ast.AST, file: Path, pieces: list[str], seen: _Seen) -> bool:
         """Add to ``pieces`` each text ``node`` is made of; False where it is

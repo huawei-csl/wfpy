@@ -23,6 +23,7 @@ from typing import (
     Callable,
     Iterable,
     Iterator,
+    NamedTuple,
     NoReturn,
     Sequence,
     TypeVar,
@@ -1527,13 +1528,48 @@ class _PortTexts:
     """What the decorator of a class says of a port (`_texts_naming`), each
     with the part of the decorator it is in, as a person is told it."""
 
-    #: The strings of a tool's command that name the port.
-    written: list[tuple[str, cst.BaseExpression]] = dataclasses.field(default_factory=list)
+    #: The strings of a tool's command that name the port, each with what
+    #: names it there.
+    written: list[tuple[str, cst.BaseExpression, str]] = dataclasses.field(default_factory=list)
     #: The entries that name it, each with the display it is in: of an agent's
     #: ``mock_outputs``, and of the ``ports`` of what checks its outputs.
-    entries: list[tuple[str, _Entries, _Entry]] = dataclasses.field(default_factory=list)
+    entries: list[tuple[str, _Entries, _Entry, str]] = dataclasses.field(default_factory=list)
     #: Where a part the file computes names it, or may.
     places: list[tuple[str, Place]] = dataclasses.field(default_factory=list)
+
+
+class _DecoratorWords(NamedTuple):
+    """The words that name a port in the text of its class's decorators, by
+    where a run reads them (`RewriteEngine._decorator_words`)."""
+
+    #: In the ``cmd`` and ``args`` of a tool.
+    command: PortWords
+    #: In an agent's ``mock_outputs`` and the ``ports`` of what checks its
+    #: outputs. None for a rename, which is refused at each string that is
+    #: the port's word (`RewriteEngine._refuse_strings_naming`).
+    said: PortWords | None
+
+
+def _word_left(
+    what: str, holder: str, port: str, word: str | None, where: str, whose: str
+) -> str:
+    """What a deletion says of a place in the decorator of class `holder`,
+    said as `where`, that still names port `port` by `word`, or that may (no
+    `word`). `whose`: the class the port was deleted from, where `holder` is
+    not known to have had it as its own."""
+    command = what == "the command"
+    if word is None:
+        cure = "wfpy cannot read that part: look there, and take the port out if it is named."
+        if command:
+            return f"The command of '{holder}' may still use the port '{port}', {where}. {cure}"
+        return f"'{holder}' may still name '{port}' in {what}, {where}. {cure}"
+    if command:
+        cure = "Change it: a run gives the tool that text in place of a file."
+        told = f"The command of '{holder}' still uses {word}, {where}."
+    else:
+        cure = f"Take it out: the agent has no output '{word}'."
+        told = f"'{holder}' still names '{word}' in {what}, {where}."
+    return f"{told} {f'Change it if that is the port of {whose!r}.' if whose else cure}"
 
 
 class _WorkflowBodyTransformer(cst.CSTTransformer):
@@ -9222,14 +9258,13 @@ class RewriteEngine:
         port: str,
         doing: str,
         fix: str,
-        command: PortWords | None = None,
-        said: PortWords | None = None,
+        words: _DecoratorWords | None = None,
     ) -> None:
         """Refuse while a file the IDE names (one of `uses`' engines) has a
         subclass of `entity` by the name it imports it as, whose strings
-        name the port, or whose decorator does (`_texts_naming`, of the
-        words `command` and `said`): an edit does not follow a subclass in
-        another file."""
+        name the port, or whose decorator does, by one of `words`
+        (`_texts_naming`): an edit does not follow a subclass in another
+        file."""
         seen: set[int] = set()
         for use in uses:
             engine = use.engine
@@ -9238,10 +9273,11 @@ class RewriteEngine:
             seen.add(id(engine))
             derived = engine._subclasses_of_import(entity)
             strings = [(other, s) for other in derived for s in _named_strings(other, port)]
-            for other in derived if not strings else ():
-                texts = engine._texts_naming(other, command, said)
-                engine._refuse_named(self._require_class(entity), other, port, doing, texts)
             if not strings:
+                for other in derived if words is not None else ():
+                    assert words is not None
+                    texts = engine._texts_naming(other, words)
+                    engine._refuse_named(self._require_class(entity), other, port, texts)
                 continue
             sub, string = strings[0][0].name.value, strings[0][1]
             line = engine._line_of(string)
@@ -9495,8 +9531,10 @@ class RewriteEngine:
         ``options["roles"]`` of the ``@agent`` of each class that has it is
         deleted with it, where the rewrite reads it (`_generation_strings`),
         and so are its key in ``mock_outputs`` and its word in the ``ports``
-        of what checks the outputs (`_decorator_without`, which refuses a
-        port that a tool's command names)."""
+        of what checks the outputs (`_decorator_without`). A word of the
+        port that is left in the text of a decorator, in a tool's command or
+        where the file computes it, refuses nothing: the reply names each
+        place (`_warn_of_words_left`)."""
         cls = self._require_class(entityType)
         self._refuse_named_port(cls, portName, portDirection, "delete")
         if portName not in self._class_port_names(cls):
@@ -9516,11 +9554,14 @@ class RewriteEngine:
             "deletion",
             "take it out there first",
         )
-        command, said = self._command_words(cls, portName), self._said_words(cls, portName)
-        for other in unsure:
-            texts = self._texts_naming(other, command, said)
-            self._refuse_named(cls, other, portName, "deletion", texts)
+        # Read now: the class after the edit has no such port to read.
+        order = _class_statements(self.module)
+        words = [
+            (order.index(owner), self._decorator_words(cls if owner in unsure else owner, portName))
+            for owner in (cls, *heirs, *unsure)
+        ]
         dropped: dict[int, cst.CSTNode] = {}
+        emptied: list[tuple[str, cst.CSTNode]] = []
         for owner in (cls, *heirs):
             actions = self._action_port_mentions(owner, portName)
             if actions:
@@ -9536,14 +9577,14 @@ class RewriteEngine:
                     ),
                     diagnostic={"code": "port_in_use", "entityType": entityType, "portName": portName, "action": action_name},
                 )
-            dropped.update(self._decorator_without(cls, owner, portName))
+            dropped.update(self._decorator_without(owner, portName, emptied))
         uses = self._port_uses_with_heirs(entityType, heirs, usedIn)
         self._refuse_port_in_use(uses, portName, entityType=entityType)
         self._refuse_unsure_instances(
             entityType, unsure, portName, "deletion", "take it out there first"
         )
         self._refuse_subclasses_elsewhere(
-            uses, entityType, portName, "deletion", "take it out there first", command, said
+            uses, entityType, portName, "deletion", "take it out there first"
         )
         ports_cls = self._ports_class(cls)
         assert ports_cls is not None
@@ -9584,6 +9625,8 @@ class RewriteEngine:
                 diagnostic={"file": self.file_path, "code": "internal_error"},
             )
         self._set_module(updated)
+        sure = {order.index(owner) for owner in (cls, *heirs)}
+        self._warn_of_words_left(entityType, portName, words, sure, emptied, uses)
 
     @_checks_agents
     def reorder_entity_ports(
@@ -9972,12 +10015,10 @@ class RewriteEngine:
         self._refuse_unsure_instances(entity, unsure, old, "rename", "rename it there")
         # A tool's command says the attribute the rename changes, or the
         # port's name, which stays.
-        command = self._command_words(cls, old, attribute_only=True)
-        self._refuse_subclasses_elsewhere(
-            uses, entity, old, "rename", "rename it there", command
-        )
+        words = self._decorator_words(cls, old, renamed=True)
+        self._refuse_subclasses_elsewhere(uses, entity, old, "rename", "rename it there", words)
         for other in unsure:
-            self._refuse_named(cls, other, old, "rename", self._texts_naming(other, command, None))
+            self._refuse_named(cls, other, old, self._texts_naming(other, words))
         # What the class's @agent says of the port, and the @agent of each
         # class of this file that has the port as its own (`_port_holders`),
         # renamed with it: a role names an input; a placeholder names a port
@@ -10069,46 +10110,47 @@ class RewriteEngine:
                 found.append(call)
         return found
 
-    def _command_words(
-        self, cls: cst.ClassDef, port: str, attribute_only: bool = False
-    ) -> PortWords:
-        """The placeholders that are port `port` (an attribute) of `cls` in a
-        tool's command; with `attribute_only`, those that say `port` itself."""
+    def _decorator_words(
+        self, cls: cst.ClassDef, port: str, renamed: bool = False
+    ) -> _DecoratorWords:
+        """The words of port `port` (an attribute) of `cls` in the text of a
+        decorator; for a port `renamed`, those that change: the ones that say
+        `port` itself, not its name."""
         from wfpy._port_words import PortWords, words_of
 
         words = words_of(self._project(), self.file_path, cls.name.value, port)
-        if attribute_only:
+        if renamed:
             words = frozenset(word for word in words if word[1] == port)
-        return PortWords(words, placeholders=True)
+        outputs = frozenset(word for word in words if word[0] == "out" and word[1] is not None)
+        return _DecoratorWords(
+            command=PortWords(words, placeholders=True),
+            said=None if renamed else PortWords(outputs, placeholders=False),
+        )
 
-    def _texts_naming(
-        self, cls: cst.ClassDef, command: PortWords | None, said: PortWords | None
-    ) -> _PortTexts:
+    def _texts_naming(self, cls: cst.ClassDef, words: _DecoratorWords) -> _PortTexts:
         """What the ``@tool`` and the ``@agent`` of class `cls` itself say of
-        a port, read where the decorator writes it, and followed where the
-        file computes it (`_port_words.may_name`): `command` is the port in
-        a tool's ``cmd`` and ``args``, `said` in an agent's ``mock_outputs``
-        and in the ``ports`` of what checks its outputs."""
-        from wfpy._port_words import Place, may_name
+        a port, by its `words`: read where the decorator writes it, and
+        followed where the file computes it (`_port_words.places_named`)."""
+        from wfpy._port_words import Place, places_named
 
         found = _PortTexts()
         file = Path(self.file_path).resolve()
 
         def computed(what: str, part: cst.BaseExpression, words: PortWords) -> None:
             try:
-                place = may_name(self._project(), file, self._as_ast(part), words)
+                places = places_named(self._project(), file, self._as_ast(part), words)
             except (SyntaxError, ValueError, RecursionError, MemoryError):
-                place = Place(file, self._line_of(part) or 0, None)
-            if place is not None:
-                found.places.append((what, place))
+                places = [Place(file, self._line_of(part) or 0, None)]
+            found.places.extend((what, place) for place in places)
 
-        if command is not None and command.words:
-            for part in self._command_parts(cls):
-                text = _string_constant(part)
-                if text is None:
-                    computed("the command", part, command)
-                elif command.named_in(text) is not None:
-                    found.written.append(("the command", part))
+        command, said = words
+        for part in self._command_parts(cls) if command.words else ():
+            text = _string_constant(part)
+            word = command.named_in(text) if text is not None else None
+            if text is None:
+                computed("the command", part, command)
+            elif word is not None:
+                found.written.append(("the command", part, word))
         if said is None or not said.words:
             return found
 
@@ -10117,7 +10159,7 @@ class RewriteEngine:
             if text is None or not isinstance(element, (cst.DictElement, cst.Element)):
                 computed(what, word, said)
             elif said.named_in(text) is not None:
-                found.entries.append((what, display, element))
+                found.entries.append((what, display, element, text))
 
         def items(what: str, value: cst.BaseExpression) -> Iterator[tuple[_Entries, Any]]:
             """The elements of a list the decorator writes."""
@@ -10181,103 +10223,139 @@ class RewriteEngine:
         return statement.value
 
     def _refuse_named(
-        self, cls: cst.ClassDef, owner: cst.ClassDef, port: str, doing: str, texts: _PortTexts
+        self, cls: cst.ClassDef, owner: cst.ClassDef, port: str, texts: _PortTexts
     ) -> None:
-        """Refuse a rename or a deletion of port `port` of `cls` while a text
-        of `texts`, of the decorator of class `owner` of this file, names it
-        where this edit does not change it, or may name it."""
+        """Refuse a rename of port `port` of `cls` while a text of `texts`, of
+        the decorator of class `owner` of this file, names it where the
+        rename does not change it, or may name it."""
+        entity, holder = cls.name.value, owner.name.value
+        elsewhere = cls not in _class_statements(self.module)
+        for what, place in self._places_of(texts):
+            where = f"line {place.line}{self._file_said(place, elsewhere)}"
+            if place.text is None:
+                message = (
+                    f"port '{port}' of '{entity}' cannot be renamed here: {where} computes a part "
+                    f"of {what} of '{holder}', and wfpy cannot tell whether it names the port. "
+                    "Write that part out first"
+                )
+            else:
+                message = (
+                    f"port '{port}' of '{entity}' is named in {what} of '{holder}' at {where}: "
+                    "change it there first"
+                )
+            raise RewriteError(
+                message=message,
+                diagnostic={
+                    "code": "port_used_by_name",
+                    "entityType": entity,
+                    "port": port,
+                    "line": place.line,
+                    **({"class": holder} if owner is not cls else {}),
+                    **({"file": str(place.file)} if self._file_said(place, elsewhere) else {}),
+                },
+            )
+
+    def _places_of(self, texts: _PortTexts) -> list[tuple[str, Place]]:
+        """Where each of `texts` is, those the decorator writes first."""
         from wfpy._port_words import Place
 
         here = Path(self.file_path).resolve()
-        elsewhere = cls not in _class_statements(self.module)
-        words = [
+        written = [
             *texts.written,
             *(
-                (what, entry.key if isinstance(entry, cst.DictElement) else entry.value)
-                for what, _display, entry in texts.entries
+                (what, entry.key if isinstance(entry, cst.DictElement) else entry.value, word)
+                for what, _display, entry, word in texts.entries
             ),
         ]
-        written = [
-            (what, Place(here, self._line_of(node) or 0, _string_constant(node)))
-            for what, node in words
+        return [
+            *((what, Place(here, self._line_of(node) or 0, word)) for what, node, word in written),
+            *texts.places,
         ]
-        first = next(iter([*written, *texts.places]), None)
-        if first is None:
-            return
-        what, place = first
-        entity, tool = cls.name.value, owner.name.value
-        where = f"line {place.line}"
-        if elsewhere or place.file != here:
-            where += f" of {place.file.name}"
-        done = "renamed" if doing == "rename" else "deleted"
-        if place.text is None:
-            message = (
-                f"port '{port}' of '{entity}' cannot be {done} here: {where} computes a part of "
-                f"{what} of '{tool}', and wfpy cannot tell whether it names the port. "
-                "Write that part out first"
-            )
-        else:
-            fix = "change it there first" if doing == "rename" else "take it out there first"
-            message = (
-                f"port '{port}' of '{entity}' is named in {what} of '{tool}' at {where}: {fix}"
-            )
-        raise RewriteError(
-            message=message,
-            diagnostic={
-                "code": "port_used_by_name",
-                "entityType": entity,
-                "port": port,
-                "line": place.line,
-                **({"class": tool} if owner is not cls else {}),
-                **({"file": str(place.file)} if elsewhere or place.file != here else {}),
-            },
-        )
 
-    def _said_words(self, cls: cst.ClassDef, port: str) -> PortWords:
-        """The words that are the output `port` (an attribute) of `cls` as a
-        whole string: none for an input."""
-        from wfpy._port_words import PortWords, words_of
-
-        words = words_of(self._project(), self.file_path, cls.name.value, port, "out")
-        return PortWords(frozenset(w for w in words if w[1] is not None), placeholders=False)
+    def _file_said(self, place: Place, elsewhere: bool) -> str:
+        """The file of `place` as a message says it after its line, nothing
+        for the file the edit is made in (this one, unless `elsewhere`)."""
+        if elsewhere or place.file != Path(self.file_path).resolve():
+            return f" of {place.file.name}"
+        return ""
 
     def _decorator_without(
-        self, cls: cst.ClassDef, owner: cst.ClassDef, port: str
+        self, owner: cst.ClassDef, port: str, emptied: list[tuple[str, cst.CSTNode]]
     ) -> dict[int, cst.CSTNode]:
         """The displays of `owner`'s own decorator without the entries that
-        name port `port`, which `owner` has as `cls` has it: its key in
-        ``mock_outputs``, its word in the ``ports`` of what checks an agent's
-        outputs. By the `id` of the display each replaces. Refused where a
-        tool's command names the port, since a command does not lose a word
-        by a guess, where a part the file computes names it or may, and
-        where a check would be left with no port, which reads every one."""
-        texts = self._texts_naming(
-            owner, self._command_words(owner, port), self._said_words(owner, port)
-        )
-        entries, texts.entries = texts.entries, []
-        self._refuse_named(cls, owner, port, "deletion", texts)
+        name its port `port`: its key in ``mock_outputs``, its word in the
+        ``ports`` of what checks an agent's outputs. By the `id` of the
+        display each replaces. Each list of ``ports`` left with none is
+        added to `emptied`, with the class: a check without one reads every
+        File output."""
+        entries = self._texts_naming(owner, self._decorator_words(owner, port)).entries
         without: dict[int, cst.CSTNode] = {}
-        for display in {id(display): display for _what, display, _entry in entries}.values():
-            gone = [entry for _what, held, entry in entries if held is display]
-            if not isinstance(display, cst.Dict) and len(gone) == len(display.elements):
-                entity, line = cls.name.value, self._line_of(display)
-                raise RewriteError(
-                    message=(
-                        f"port '{port}' of '{entity}' is the only port that a check of the agent "
-                        f"'{owner.name.value}' reads (line {line}), and a check that names no "
-                        "port reads every File output: name another port there, or take the "
-                        "check out, first"
-                    ),
-                    diagnostic={
-                        "code": "port_used_by_name",
-                        "entityType": entity,
-                        "port": port,
-                        **({"line": line} if line is not None else {}),
-                        **({"class": owner.name.value} if owner is not cls else {}),
-                    },
-                )
-            without[id(display)] = _without_elements(display, gone)
+        for display in {id(held): held for _what, held, _entry, _word in entries}.values():
+            gone = [entry for _what, held, entry, _word in entries if held is display]
+            left = without[id(display)] = _without_elements(display, gone)
+            if not isinstance(left, cst.Dict) and not left.elements:
+                emptied.append((owner.name.value, left))
         return without
+
+    def _warn_of_words_left(
+        self,
+        entity: str,
+        port: str,
+        words: list[tuple[int, _DecoratorWords]],
+        sure: set[int],
+        emptied: list[tuple[str, cst.CSTNode]],
+        uses: list[_Use],
+    ) -> None:
+        """Say in the reply each place where the text of a decorator still
+        names port `port`, which is deleted from class `entity`, or may: of
+        the classes of this file by their order in it, each with the `words`
+        it had for the port, and of the subclasses of `entity` in the files
+        the IDE names (`uses`). `sure` are those known to have had it. And
+        each check left with no port (`emptied`). The lines are the edited
+        file's."""
+        classes = _class_statements(self.module)
+        holders = [(self, classes[at], had, at in sure) for at, had in words]
+        for engine in {id(use.engine): use.engine for use in uses}.values():
+            if engine is not self:
+                engine._project().use_text(self.file_path, self.module.code)
+                holders += [
+                    (engine, other, words[0][1], True)
+                    for other in engine._subclasses_of_import(entity)
+                ]
+        said: list[tuple[str, int, str, str]] = []
+        for engine, owner, had, known in holders:
+            holder = owner.name.value
+            for what, place in engine._places_of(engine._texts_naming(owner, had)):
+                where = f"on line {place.line}{engine._file_said(place, engine is not self)}"
+                said.append(
+                    (
+                        str(place.file),
+                        place.line,
+                        holder,
+                        _word_left(what, holder, port, place.text, where, "" if known else entity),
+                    )
+                )
+        for holder, node in emptied:
+            line = self._line_of(node) or 0
+            message = (
+                f"A check of '{holder}' now reads every File output, on line {line}: its only "
+                f"port was '{port}'. Name another port there, or take the check out."
+            )
+            said.append((str(Path(self.file_path).resolve()), line, holder, message))
+        here = str(Path(self.file_path).resolve())
+        for file, line, holder, message in sorted(
+            dict.fromkeys(said), key=lambda one: (one[0] != here, one[0], one[1])
+        ):
+            self.warnings.append(
+                {
+                    "code": "deleted_port_named",
+                    "entity": holder,
+                    "port": port,
+                    "line": line,
+                    **({"file": file} if file != here else {}),
+                    "message": message,
+                }
+            )
 
     def _command_renamed(
         self, cls: cst.ClassDef, owner: cst.ClassDef, old: str, new: str
@@ -10286,11 +10364,12 @@ class RewriteEngine:
         port `old`, which `owner` has as `cls` has it, naming `new`: by the
         `id` of the string each replaces. Refused where the command names it,
         or may, in a way this does not rename."""
-        command = self._command_words(owner, old, attribute_only=True)
-        texts = self._texts_naming(owner, command, None)
+        words = self._decorator_words(owner, old, renamed=True)
+        command, texts = words.command, self._texts_naming(owner, words)
         kinds = tuple(side for side, _word in command.words)
         renamed: dict[int, cst.CSTNode] = {}
-        for what, part in list(texts.written):
+        for one in list(texts.written):
+            _what, part, _word = one
             leaves = _string_leaves(part)
             for leaf in leaves:
                 string = _placeholders_renamed(leaf, kinds, old, new)
@@ -10298,8 +10377,8 @@ class RewriteEngine:
                     renamed[id(leaf)] = string
             text = "".join(_string_value(renamed.get(id(leaf), leaf)) or "" for leaf in leaves)
             if leaves and command.named_in(text) is None:
-                texts.written.remove((what, part))
-        self._refuse_named(cls, owner, old, "rename", texts)
+                texts.written.remove(one)
+        self._refuse_named(cls, owner, old, texts)
         return renamed
 
     def _generation_strings(

@@ -1445,9 +1445,9 @@ and Claude Code a turn as well.
 - `deleteEntityPort` takes the port out of its agent's `mock_outputs` and out of
   the `ports` of its `output_validators` and `lsp_servers`, by its name or its
   attribute. It answered `ok` and left them, and the next run of the mock agent
-  failed on the output that was gone. It is refused, at the line that says why,
-  where a tool's command names the port, where a check would be left with no
-  port, and where a computed part names the port or may.
+  failed on the output that was gone. Where the port's word stays, in a tool's
+  command or in a part the file computes, the port is deleted and the reply has a
+  warning for each place (`deleted_port_named`), with its line and what to change.
 - `renamePort` of a port of a `@tool` renames `{in.<port>}` and `{out.<port>}` in
   the tool's `cmd` and `args`, those of a subclass of the same file with a
   `@tool` of its own among them. It answered `ok` and left them, so that the
