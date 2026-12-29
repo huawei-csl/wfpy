@@ -357,9 +357,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   for every other model, and so is a run whose files are missing. One case has
   `fix`, what to do as a list of lines, with `pull` null and `mayDownload` not
   allowed, `--allow-model-download` included: its table names a token
-  (`token_env`), and the engine, which says which server gets it, is the
-  project's own and not one the user has (docs/proposals/engines.md, Trust and
-  safety). An engine that looks for its files itself (`answers` has `look`) gives its model
+  (`token_env`) that wfpy does not send, since a project's file names it, or
+  since the engine, which says which server gets it, is the project's own and
+  not one the user has (docs/proposals/engines.md, Trust and safety). An engine that looks for its files itself (`answers` has `look`) gives its model
   the state `unchecked`, which refuses nothing: its code runs only in a run
   that loads the model. An engine that lists no files and has no `look` needs
   none, and is left out. `list --check` says the same of the model's table.

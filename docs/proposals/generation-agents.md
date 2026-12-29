@@ -3262,7 +3262,8 @@ line that installs it.
   the user's token to the hub, and a workspace's host `env` can name another
   endpoint (`HF_ENDPOINT`), to which that token then goes. The trust is that
   of the project's own code, which a run executes anyway; a project not
-  trusted is not run.
+  trusted is not run. The `token_env` of a model whose files an engine lists
+  is the user's file's alone to give (engines.md, Trust and safety).
 - **No download unless allowed** (see Downloads), and a workspace's file
   cannot allow one, nor a user's file inside the project: the run's project
   root (the first folder up with a `pyproject.toml`, a `.git` or a `.wfpy`

@@ -1450,18 +1450,27 @@ What limits who runs what:
   that a note does not answer, which runs the engine's code on the host's
   Python.
 - `download = true` stays the user's to give.
-- **A token goes only where the user points.** The variable of `token_env` is
-  sent to the server (`token_origin`, for listed files) of an engine the user
-  has: one of the user's file or an installed package. It is not sent to a
-  server that a project's own engine folder chose, unless the user's file names
-  that folder too. wfpy says so and asks for nothing. The last thing said is what
-  to do: `If you trust this engine, add these two lines to
-  ~/.config/wfpy/connectors.toml:`, and the lines. A server that refuses a file
-  that was asked for without a token is said too, with how to name one. This
-  holds whichever file names the variable. It is stricter there
-  than the rule of the `http-media` transport (`key_fault`), which lets a
-  project's file name a key for the project's own endpoint: a project's file
-  can name any variable of the person's, `HF_TOKEN` as well.
+- **A token of listed files goes only where the user points, and the user says
+  which.** Two things have to hold, and wfpy sends nothing and downloads nothing
+  where one does not:
+  - the user's own file names the variable (`token_env`). A project's file can
+    name any variable of the person's, and even an installed engine's server is
+    trusted with one of them and not with all. Where both files name one, the
+    user's is the one sent;
+  - the server (`token_origin`) is that of an engine the user has: one of an
+    installed package, or one whose folder the user's file names. That folder is
+    what the path points at when it is read, each link followed. A path through
+    a link that is in the project names nothing, since the project can turn it.
+
+  The user's own file counts only outside the project, as for `download = true`
+  and by the same rule. wfpy says what was named and by which file, and that it
+  sent nothing. The last thing said is what to do: `If you trust this, add these
+  two lines to ~/.config/wfpy/connectors.toml:`, and the lines. A server that
+  refuses a file that was asked for without a token is said too, with how to
+  name one. It is stricter than the rule of the `http-media` transport
+  (`key_fault`), which lets a project's file name a key for the project's own
+  endpoint, and than that of the hub's models, whose `token_env` a project's
+  file may give (generation-agents.md, Trust and safety).
 - **A project's engine that stands in place of an installed one is said** in one
   line of the run (Finding an engine).
 

@@ -1603,30 +1603,58 @@ def _listed_download(table: ModelTable, download: bool) -> dict[str, Any]:
 def token_fault(table: ModelTable) -> list[str]:
     """Why the token a table's ``token_env`` names is not sent to the server
     its engine names (``token_origin``), and what to do, a line each; [] where
-    it may go. A token goes only where the user pointed: to the server of an
-    installed engine, or of one whose folder the user's file names. A
-    project's engine is not theirs, so its data file cannot choose the server
-    that gets their token, whichever file names the variable: a project's file
-    can name any variable of the person's, ``HF_TOKEN`` as well. (Stricter
-    than ``_http_media_runtime.key_fault``, which lets a project's file name a
-    key for a project's endpoint.)"""
+    it may go. Both are the user's to say (``connectors.UsersFile``): which of
+    their variables is sent, in their own file, and who gets it, by an engine
+    they installed or whose folder their own file names. A project's file can
+    name any variable of the person's, and a project's engine any server."""
     from wfpy import connectors
 
-    engine, user = table.runs_on, table.user_file
-    if engine is None or not table.token_env or engine.source != "project":
+    engine, users = table.runs_on, table.users
+    if engine is None or users is None or not table.token_env:
         return []
-    if user and connectors.names_engine_folder(user, engine.folder):
+    named = users.gave(table.token_env_file)
+    known = engine.source not in ("project", "user") or (
+        not users.inside and users.names_engine(engine.folder)
+    )
+    if named and known:
         return []
-    file = _home_path(Path(user) if user else connectors.user_file())
-    key = engine.name if _BARE_KEY.fullmatch(engine.name) else json.dumps(engine.name)
-    return [
-        f"wfpy sent your token ({table.token_env}) to no one, and downloaded nothing. The engine "
-        f"'{engine.name}' says which server gets it, and that engine belongs to this project and "
-        "not to you.",
-        f"If you trust this engine, add these two lines to {file}:",
-        f"  [engines.{key}]",
-        f"  path = {json.dumps(engine.folder, ensure_ascii=False)}",
-    ]
+    said = f"wfpy sent your token ({table.token_env}) to no one, and downloaded nothing."
+    wanted: list[tuple[str, str, str]] = []
+    if str(users.path) != table.token_env_file:
+        said += (
+            f" This project names that variable, in {_home_path(Path(str(table.token_env_file)))}, "
+            f"to be sent to {engine.data['token_origin']}, and only your own settings may say "
+            "which of your variables is sent."
+        )
+        wanted.append(("models", table.name, f'token_env = "{table.token_env}"'))
+    if not known and not users.names_engine(engine.folder):
+        said += (
+            f" The engine '{engine.name}' says which server gets it, and "
+            + ("your settings name its folder by a link in this project, which the project can "
+               "turn to another folder."
+               if engine.source == "user"
+               else "that engine belongs to this project and not to you.")
+        )  # fmt: skip
+        path = json.dumps(engine.folder, ensure_ascii=False)
+        wanted.append(("engines", engine.name, f"path = {path}"))
+    file, fix = _home_path(users.path), []
+    if users.inside:
+        fix.append(
+            f"Your own settings, {file}, are inside this project, which could have written them, "
+            "so they do not count. Keep them outside every project: the variable "
+            "XDG_CONFIG_HOME names the folder that holds wfpy/connectors.toml."
+        )
+    new: list[str] = []
+    for kind, name, line in wanted:
+        head = f"[{kind}.{name if _BARE_KEY.fullmatch(name) else json.dumps(name)}]"
+        if name in connectors._read_kind(users.path, kind):
+            fix += [f"If you trust this, set this line in the table {head} of {file}:", f"  {line}"]
+        else:
+            new += [f"  {head}", f"  {line}"]
+    if new:
+        count = {2: "two", 4: "four"}[len(new)]
+        fix += [f"If you trust this, add these {count} lines to {file}:", *new]
+    return [said, *fix]
 
 
 class LocalModels:
