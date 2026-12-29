@@ -61,7 +61,9 @@ def probe(host_file: str, asked: dict[str, Any]) -> dict[str, Any]:
     loaded: list[Any] = []
     said["code"] = refused(lambda: loaded.append(whole._load_code()))
     modules = {str(package["module"]) for package in about.get("packages") or []}
-    said["imported"] = sorted(name for name in modules if name in sys.modules and name not in before)
+    said["imported"] = sorted(
+        name for name in modules if name in sys.modules and name not in before
+    )
     said["functions"] = {}
     module = loaded[0] if loaded else sys.modules.get("wfpy_engine.engine")
     for name, count in asked["calls"].items():

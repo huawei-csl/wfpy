@@ -15,27 +15,15 @@ from pathlib import Path
 from typing import Any
 
 from wfpy import _engines, connectors
+from wfpy._engines import _INPUT_SAID as INPUTS
+from wfpy._engines import _MAKES_SAID as MAKES
 from wfpy._engines import CODE_FILE, DATA_FILE, Engine, EngineRefused
+from wfpy._engines import _listed as listed
 
 #: What `new` starts a person with: ``<kind>.toml`` and ``<kind>.py``.
 TEMPLATES = Path(__file__).resolve().parent / "engine_templates"
 #: The file of a new engine's folder that runs an agent on it.
 TRIAL = "try_it.py"
-MAKES = {"image": "pictures", "video": "video", "audio": "sound"}
-INPUTS = {
-    "text": "a text",
-    "reference": "a picture",
-    "mask": "a mask",
-    "video": "a video",
-    "sound": "a sound",
-}
-
-
-def listed(items: list[str], last: str = "and") -> str:
-    """``a, b and c``."""
-    if len(items) < 2:
-        return "".join(items)
-    return f"{', '.join(items[:-1])} {last} {items[-1]}"
 
 
 # ── wfpy engines list ─────────────────────────────────────────────────────
@@ -92,24 +80,8 @@ def engines(workspace: str) -> list[Found]:
                 )
             )
     if _engines.DEFAULT not in tables:
-        # The driver inside wfpy, which has no folder yet: its kinds alone.
-        found.append(Found(_engines.DEFAULT, "", "wfpy", "wfpy's own"))
+        found.append(Found(_engines.DEFAULT, "", "wfpy", "wfpy's own", _engines.driver()))
     return [*found, _read("fake", "", "wfpy", "wfpy's own", engine=_engines.fake)]
-
-
-def described(engine: Engine) -> dict[str, Any]:
-    """The engine as an editor reads it, each option in the form of the
-    feature ``agentTransports``."""
-    data = engine.data
-    own = data["extra"]
-    return {
-        "kinds": {kind: dict(makes) for kind, makes in data["makes"].items()},
-        "options": {name: dict(rule) for name, rule in data["options"].items()},
-        "extra": {k: dict(rule) for k, rule in own.items() if k != "*" and "refused" not in rule},
-        "refusedExtra": {k: rule["refused"] for k, rule in own.items() if "refused" in rule},
-        "otherExtra": "*" in own,
-        "table": {name: dict(rule) for name, rule in data["table"].items()},
-    }
 
 
 def as_json(found: list[Found]) -> dict[str, Any]:
@@ -119,7 +91,7 @@ def as_json(found: list[Found]) -> dict[str, Any]:
         entry: dict[str, Any] = {"source": one.source, "where": one.where, "folder": one.folder}
         if one.engine is not None:
             data = one.engine.data
-            entry.update(version=data["version"], about=data["about"], **described(one.engine))
+            entry.update(version=data["version"], about=data["about"], **one.engine.described())
         if one.replaces:
             entry["replaces"] = one.replaces
         if one.fault is not None:
@@ -163,12 +135,9 @@ def list_said(found: list[Found], workspace: str) -> list[str]:
                 needs = listed([INPUTS[role] for role in makes["needs"]])
                 must = f"; it needs {needs}" if needs and needs != gives else ""
                 lines.append(f"  Makes {MAKES[kind]} ({files}) from {gives}{must}.")
-        elif one.fault is None:
-            made = listed([MAKES[kind] for kind in MAKES])
-            lines.append(f"  Makes {made}. It runs the models of Hugging Face's diffusers.")
-        else:
-            lines += [f"  It cannot be used. {line}" if n == 0 else f"  {line}"
-                      for n, line in enumerate(said_whole(one.fault))]  # fmt: skip
+        elif one.fault is not None:
+            first, *rest = said_whole(one.fault)
+            lines += [f"  It cannot be used. {first}", *(f"  {line}" for line in rest)]
         if one.replaces:
             lines.append(f"  It is used in place of the '{one.name}' engine of {one.replaces}.")
     return lines

@@ -11,7 +11,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from typing import Any, Callable, Iterator
+from types import MappingProxyType
+from typing import Any, Callable, Iterator, Mapping
 
 from wfpy import _engines, connectors
 
@@ -24,8 +25,6 @@ _RIGHT: dict[str, Any] = {
     "makes": {"audio": {"extensions": [".wav"], "inputs": ["text"]}},
 }
 _A_FILE = {"url": "https://example.org/f", "bytes": 1, "sha256": "0" * 64}
-#: What an entry must have: with one of them wrong, no other key is judged.
-_NEEDED = ("type", "extensions", "inputs", "module", "files", "url", "bytes", "sha256")
 _TABLES = ("makes", "options", "extra", "table", "models", "files")
 
 
@@ -94,6 +93,9 @@ def _parts(
         if fault is not None:
             yield path, fault
 
+    def one(table: str, key: str, **part: Any) -> Callable[[Any], str | None]:
+        return lambda entry: ask({**base, **part, table: {key: entry}})
+
     def tables(key: str) -> dict[str, Any]:
         value = found.get(key, {})
         return value if isinstance(value, dict) else {}
@@ -114,20 +116,18 @@ def _parts(
         fault = ask({k: v for k, v in base.items() if k != "makes"})
         if fault is not None:
             yield ("makes",), fault
+    made: dict[str, Any] = {}
     for kind, entry in tables("makes").items():
-        yield from _each(("makes", kind), entry, lambda e, k=kind: ask({**base, "makes": {k: e}}))
-    made = {
-        kind: {"extensions": [KINDS[kind].exts[0]], "inputs": ["text"]}
-        for kind in tables("makes")
-        if kind in KINDS
-    }
+        right: dict[str, Any] = {"inputs": list(_engines.INPUTS)}
+        if kind in KINDS:
+            right["extensions"] = list(KINDS[kind].exts)
+            made[kind] = right
+        yield from _each(("makes", kind), entry, one("makes", kind), right)
     base["makes"] = made or base["makes"]
 
     for table in ("options", "extra", "table"):
         for key, entry in tables(table).items():
-            yield from _each(
-                (table, key), entry, lambda e, t=table, k=key: ask({**base, t: {k: e}})
-            )
+            yield from _each((table, key), entry, one(table, key))
 
     lists: dict[str, Any] = {}
     if tables("models"):
@@ -135,7 +135,7 @@ def _parts(
     if "answers" in found:
         yield from alone(("answers",), answers=found["answers"], **lists)
     if "look_reads" in found:
-        options = {key: {} for key in tables("options") if key in _engines.words()}
+        options: dict[str, Any] = {key: {} for key in tables("options") if key in _engines.words()}
         own = {
             key: {"refused": ""} if "refused" in entry else {"type": "str"}
             for key, entry in tables("extra").items()
@@ -143,7 +143,7 @@ def _parts(
         }
         reads = found["look_reads"]
         yield from alone(("look_reads",), look_reads=reads, options=options, extra=own)
-    token = {"token_env": {}} if "token_env" in tables("table") else {}
+    token: dict[str, Any] = {"token_env": {}} if "token_env" in tables("table") else {}
     if "token_origin" in found:
         origin = found["token_origin"]
         yield from alone(("token_origin",), token_origin=origin, table=token, **lists)
@@ -155,8 +155,10 @@ def _parts(
         yield from alone(("packages",), packages=packages)
     else:
         for number, entry in enumerate(packages):
+            module = str(entry.get("module")) if isinstance(entry, dict) else ""
+            right = {"module": "_" + re.sub(r"\W", "_", module)}
             yield from _each(
-                ("packages", number), entry, lambda e: ask({**base, "packages": [e]})
+                ("packages", number), entry, lambda e: ask({**base, "packages": [e]}), right
             )
 
     named: set[str] = set()
@@ -164,46 +166,51 @@ def _parts(
         names = entry.get("files") if isinstance(entry, dict) else None
         wanted = [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
         named.update(wanted)
-        right = {
+        # The files it lists that are there, each made right.
+        files = {
             file: {**_A_FILE, "sha256": f"{number:064x}"}
             for number, file in enumerate(tables("files"))
             if file in wanted
-        }
-        yield from _each(
-            ("models", model),
-            entry,
-            lambda e, m=model, r=right: ask({**base, "models": {m: e}, "files": r}),
-        )
+        } or {"f": _A_FILE}
+        ask_model = one("models", model, files=files)
+        yield from _each(("models", model), entry, ask_model, {"files": list(files)})
     for file, entry in tables("files").items():
         models = {"m": {"files": [file]}} if file in named else {}
-        yield from _each(
-            ("files", file),
-            entry,
-            lambda e, f=file, m=models: ask({**base, "models": m, "files": {f: e}}),
-        )
+        yield from _each(("files", file), entry, one("files", file, models=models), _A_FILE)
 
 
 def _each(
-    path: _Path, entry: Any, ask: Callable[[Any], str | None]
+    path: _Path,
+    entry: Any,
+    ask: Callable[[Any], str | None],
+    right: Mapping[str, Any] = MappingProxyType({}),
 ) -> Iterator[tuple[_Path, str]]:
-    """The mistakes of one entry: the key a mistake is in is left out, and
-    the rest asked about again."""
+    """The mistakes of one entry: the key a mistake is in is made right, or
+    left out where ``right`` has no value for it, and the rest asked about
+    again."""
     while (fault := ask(entry)) is not None:
         if not isinstance(entry, dict):
             yield path, fault
             return
-        # The key the fault names first, whose loss changes the answer.
-        named = sorted(
-            (at.start(), str(key))
-            for key in entry
-            if (at := re.search(rf"(?<!\w){re.escape(str(key))}(?!\w)", fault.split("]", 1)[-1]))
+        # The key the fault names first, whose change changes the answer.
+        mended: dict[str, dict[str, Any]] = {}
+        for key in sorted({*map(str, entry), *right}, key=lambda key: _place(key, fault)):
+            others = {k: v for k, v in entry.items() if k != key}
+            mended[key] = {**others, key: right[key]} if key in right else others
+        wrong = next(
+            (k for k, rest in mended.items() if _place(k, fault) >= 0 and ask(rest) != fault), None
         )
-        others = {key: {k: v for k, v in entry.items() if k != key} for _, key in named}
-        wrong = next((key for key, rest in others.items() if ask(rest) != fault), None)
         yield (path if wrong is None else (*path, wrong)), fault
-        if wrong is None or wrong in _NEEDED:
+        if wrong is None or wrong == "type":
+            # With no type, nothing else of an option can be judged.
             return
-        entry = others[wrong]
+        entry = mended[wrong]
+
+
+def _place(key: str, fault: str) -> int:
+    """Where a fault names ``key``, after the table it is about; -1: nowhere."""
+    at = re.search(rf"(?<!\w){re.escape(key)}(?!\w)", fault.split("]", 1)[-1])
+    return at.start() if at else -1
 
 
 def _as_toml(found: dict[str, Any]) -> str:
