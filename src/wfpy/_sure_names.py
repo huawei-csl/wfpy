@@ -550,7 +550,7 @@ class Reading:
         """The ways below a line that binds each name of `given` to a node
         (True), to a value (False) or to what is not known (None)."""
         for name, held in given.items():
-            if name not in self.names:
+            if name not in self.names or any(name in own for own in self._hidden):
                 continue
             if ways:
                 self._made.add(name)
@@ -942,8 +942,12 @@ class Reading:
             after = self._suite(stmt.orelse.body, after)
         for handler in stmt.handlers:
             name = self.given_by(handler)
-            # Python deletes the handler's name at its end.
-            after |= self._unbind(self._suite(handler.body, self._bind(raised, name)), name)
+            # Python deletes the handler's name, however the handler ends: it
+            # is gone from its first line on, and what is in it gives none.
+            gone = self._unbind(self._bind(raised, name), name)
+            self._hidden.append(set(name))
+            after |= self._suite(handler.body, gone)
+            self._hidden.pop()
         if last is not None:
             # Also on the way out of what raised, or returned, above.
             self._may_raise(self._suite(last.body, frozenset(self._raised.pop()) | after))

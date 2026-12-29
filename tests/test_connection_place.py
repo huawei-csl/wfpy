@@ -676,6 +676,68 @@ def test_a_wrap_below_the_next_use_of_the_other_node_says_so(file: Path) -> None
     )
 
 
+#: Each way out of a handler that names its exception `NAME`, `made` being the
+#: lines of its `try`. Python deletes the name by every one of them.
+HANDLER_ENDS = {
+    "falls-off": "    try:\n        {made}\n    except ValueError as NAME:\n        print(NAME)\n",
+    "break": (
+        "    while True:\n        try:\n            {made}\n        except ValueError as NAME:\n"
+        "            print(NAME)\n            break\n"
+    ),
+    "continue": (
+        "    for _ in range(1):\n        try:\n            {made}\n"
+        "        except ValueError as NAME:\n            print(NAME)\n            continue\n"
+    ),
+    "return": (
+        "    try:\n        {made}\n    except ValueError as NAME:\n        print(NAME)\n"
+        "        if NO:\n            return\n"
+    ),
+    "raise": (
+        "    with suppress(KeyError):\n        try:\n            {made}\n"
+        "        except ValueError as NAME:\n            raise KeyError(NAME)\n"
+    ),
+    "a-finally-on-the-way": (
+        "    while True:\n        try:\n            {made}\n        except ValueError as NAME:\n"
+        "            NAME = 3\n            break\n        finally:\n            print(b)\n"
+    ),
+}
+
+#: Each edit that reads a name: the name, what makes it, the request.
+READ_BY = {
+    "connect": ("x", "Make()", "connect", FORMS["by-port"]),
+    "createIf-of-a-node": ("x", "Make()", "createIf", {"name": "c", "condition_expr": "x.Out"}),
+    "createIf": ("n", '"Go"', "createIf", {"name": "c", "condition_expr": "n"}),
+    "createLoop": ("n", '"Items"', "createLoop", {"name": "c", "iterable_expr": "n"}),
+}
+
+
+@pytest.mark.parametrize("edit", READ_BY)
+@pytest.mark.parametrize("end", HANDLER_ENDS)
+def test_a_handler_s_name_is_gone_below_it_by_every_way_out(
+    file: Path, end: str, edit: str
+) -> None:
+    name, value, op, args = READ_BY[edit]
+    block = HANDLER_ENDS[end].replace("NAME", name)
+    # Made above: the line goes there, and the file builds, as main's did.
+    file.write_text(
+        HEAD + f"    {name} = {value}\n" + block.replace("{made}", "int('a')"), encoding="utf-8"
+    )
+    reply = _ask(file, op, **args)
+    assert (reply.status, _warned(reply)) == ("ok", [])
+    _graph(file)
+
+    # Made in the `try`: gone where it ends in the handler, so no `ok` is
+    # without a warning, and where it always ends there the line is refused.
+    made = f"{name} = {value}; int('a')"
+    file.write_text(HEAD + block.replace("{made}", made), encoding="utf-8")
+    reply = _ask(file, op, **args)
+    if end in ("break", "a-finally-on-the-way"):
+        assert reply.status == "error"
+        assert "the code ends or drops it" in reply.message
+    else:
+        assert (reply.status, len(_warned(reply))) == ("ok", 1)
+
+
 def test_a_line_that_fills_a_list_stays_above_whatever_is_in_doubt(file: Path) -> None:
     body = "    made = []\n    if NO:\n        del b\n    made.append(Make())\n"
     file.write_text(HEAD + body, encoding="utf-8")
