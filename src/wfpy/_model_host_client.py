@@ -1754,6 +1754,9 @@ class Generations:
         #: each by a token of its own, with the call that cancels it.
         self._cancels: dict[int, Callable[[], None]] = {}
         self.interrupted = False
+        #: What the run's lines say once a run (an agent's video model that
+        #: makes sound it does not keep), by what and whose.
+        self.said_once: set[tuple[str, str]] = set()
 
     def add_cancel(self, token: int, cancel: Callable[[], None]) -> None:
         """Count a request on no host: ``cancel`` ends it, from any thread,

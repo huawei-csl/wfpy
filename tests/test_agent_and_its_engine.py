@@ -16,6 +16,7 @@ import pytest
 
 from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
 from wfpy import _generation_runtime as gen
+from wfpy._model_host import HUB_TASKS
 from wfpy._model_host_client import REGISTRY, ModelHostError
 
 #: The one engine of these tests: a sound from a video, a text or both, whose
@@ -146,6 +147,33 @@ def _engine(tmp_path: Path, data: str = DATA) -> _engines.Engine:
 def _ask(kind: str = "audio", inputs: Any = ("text",), ext: str = ".wav", **options: Any) -> Any:
     ports = {role: "" if role == "text" else role.title() for role in inputs}
     return _engines.Ask("bark", kind, ports, {"Out": ext}, options)
+
+
+@pytest.mark.parametrize(
+    ("inputs", "out", "roles", "task"),
+    [
+        ({"Text": ""}, ".png", {}, "text-to-image"),
+        ({"Text": "", "Photo": ".png"}, ".png", {}, "image-to-image"),
+        (
+            {"Text": "", "Photo": ".png", "Hole": ".png"},
+            ".png",
+            {"Photo": "reference", "Hole": "mask"},
+            "inpainting",
+        ),
+        ({"Text": ""}, ".mp4", {}, "text-to-video"),
+        ({"Text": "", "Photo": ".png"}, ".mp4", {}, "image-to-video"),
+        ({"Text": ""}, ".wav", {}, "text-to-audio"),
+        # Its engine refuses the picture; its model is still one that makes sound.
+        ({"Text": "", "Photo": ".png"}, ".wav", {}, "text-to-audio"),
+    ],
+)
+def test_an_agents_ask_names_its_task(
+    inputs: dict[str, str], out: str, roles: dict[str, str], task: str
+) -> None:
+    """By which the driver holds a model's class (`_model_host._check_class`)."""
+    meta = _agent(inputs, out, options={"roles": roles} if roles else {})._wfpy_meta
+    ask = gen.ask_of("bark", meta.agent_spec, meta.input_ports, meta.output_ports)
+    assert ask.task == task and task in HUB_TASKS
 
 
 _ANOTHER = "Give 'bark' a model of another engine"

@@ -1110,7 +1110,7 @@ form `wfpy models needed --json` has today.
 
 | Key | What it holds |
 | --- | --- |
-| `kind` | a word of the engine's: the driver keeps `image-to-video`, `dtype`, `packages`, `inputs`, `size`, `length` |
+| `kind` | a word of the engine's: the driver keeps `image-to-video`, `dtype`, `packages`, `inputs`, `task`, `size`, `length` |
 | `agent` | the agent it is about; absent where it is the model's own |
 | `reason`, `fix` | plain sentences, for a person |
 | `command`, `check` | a command to copy, or absent |
@@ -1318,7 +1318,7 @@ the contract had not settled is settled here, for pull requests 5 to 7:
 | the folder whose bytes are counted | goes: `job.progress` says them |
 | the refusal under `HF_HUB_OFFLINE`, the label of a LoRA in the events, `HF_HUB_DISABLE_PROGRESS_BARS`, `HF_HUB_CACHE` | the driver's. Whether the variable of `token_env` is set is wfpy's to check, for every engine |
 | `inspect` reads the machine | `job.torch_device` there; its refusal is caught by the driver and becomes a `why` |
-| which task an agent is (`tasks`, by agent) | an ask's `inputs` with the request's `kind` say it. The note holds the asks that were answered, and so the tasks |
+| which task an agent is (`tasks`, by agent) | an ask's `inputs` with the request's `kind` say it (`Ask.task` in wfpy). What a model's class does of it is the engine's answer, in the `refusals` of its look; the data file says only what the engine takes for every model. The note holds the asks that were answered, and so the tasks |
 
 ## What stays and what changes
 

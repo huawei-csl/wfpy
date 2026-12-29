@@ -1487,11 +1487,13 @@ def load_request(
     download: bool,
     forms: list[str] | None = None,
     asks: list[Ask] | None = None,
+    task: str | None = None,
 ) -> dict[str, Any]:
     """The ``load`` request of a model: what a firing sends, and what the
-    run's estimate sends of each model it can ask for. ``forms`` are not in
-    the model's key: the agents of both forms share one load. Nor are
-    ``asks`` (`ask_of`), which say the same to an engine of a folder."""
+    run's estimate sends of each model it can ask for. ``forms`` and
+    ``task`` (`Ask.task`) are not in the model's key: the agents of every
+    form share one load. Nor are ``asks`` (`ask_of`), which say the same to
+    an engine of a folder."""
     table = resolved.model
     if table.runs_on is not None:
         return {
@@ -1509,6 +1511,7 @@ def load_request(
         }
     return {
         **({"forms": list(forms)} if forms else {}),
+        **({"task": task} if task else {}),
         "op": "load",
         "key": _model_key(table, medium, revision, variant),
         "engine": table.engine,
@@ -1944,7 +1947,7 @@ def invoke_generation(
         # or a `wfpy models pull` before the run (which leaves nothing to do).
         download = bool(table.download or plan_options.get("allow_model_download"))
         forms = load_forms(medium, input_ports, options)
-        load = load_request(resolved, medium, revision, variant, download, forms, [ask])
+        load = load_request(resolved, medium, revision, variant, download, forms, [ask], ask.task)
         key = str(load["key"])
         local = plan_options.get("_wf_local_models")
         if isinstance(local, LocalModels):
@@ -2147,6 +2150,18 @@ def invoke_generation(
         unused = reply.get("negativePromptUnused")
         if isinstance(unused, dict):
             say(f"[wfpy][agent] {instance}: {_negative_unused(unused)}")
+        dropped = reply.get("soundDropped")
+        if isinstance(dropped, dict):
+            # Once a run for each agent: every firing would say the same.
+            said_once = getattr(generations, "said_once", None)
+            if said_once is None or ("soundDropped", instance) not in said_once:
+                from wfpy._model_host import _sound_dropped
+
+                words = _sound_dropped(str(dropped.get("pipeline")), f"{instance}'s")
+                say(f"[wfpy][agent] {instance}: {words}")
+                if said_once is not None:
+                    said_once.add(("soundDropped", instance))
+            debug_meta["soundDropped"] = dropped
         response = {"outputs": {port: str(written[port]["path"]) for port in written}}
         return json.dumps(response), [], None, debug_meta
     except Exception as exc:  # noqa: BLE001 - the 4-tuple carries it

@@ -693,6 +693,132 @@ def test_a_sound_class_that_cannot_be_cancelled_is_refused_where_it_is_named() -
     )
 
 
+def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """The check before a run reads the hub for each sound model it would
+    download: one whose class needs a sound to start from
+    (`NEVER_GIVEN`, ``inputs``) and one asked for more seconds than it
+    makes (``length``) refuse the run before any download, each in a sound
+    agent's words; Stable Audio's own class, asked for what it makes, is not
+    refused and is downloaded."""
+    from wfpy import _model_host as host
+
+    for name in ("inpaint", "long", "sao"):
+        repo = tmp_path / "hub" / f"org--{name}"
+        _audio_pipeline(repo / "files")
+        (repo / "commit").write_text(COMMIT)
+    index = tmp_path / "hub" / "org--inpaint" / "files" / "model_index.json"
+    text = index.read_text()
+    assert '"StableAudioPipeline"' in text
+    index.write_text(text.replace('"StableAudioPipeline"', '"StableAudio3InpaintPipeline"'))
+    tables = "".join(f'[models.{n}]\nmodel = "org/{n}"\n' for n in ("inpaint", "long", "sao"))
+    source = _project(tmp_path, stub_python, tables, download=True)
+    said = {
+        "inpaint": (2, "inputs", "Agent 's' cannot use the model 'inpaint'. This model "
+                    "needs 'audio'. A wfpy sound agent can give only a prompt.",
+                    "Choose another model."),
+        "long": (60, "length", "Agent 's' cannot use the model 'long'. This model makes at most "
+                 "47.55 seconds of sound, and 's' asks for 60.",
+                 "Ask for 47.55 seconds or less in options['seconds'] of 's'."),
+    }  # fmt: skip
+    for name, (seconds, kind, reason, fix) in said.items():
+        flow = Path(source).parent / f"flow_{name}.py"
+        flow.write_text(
+            SOUND_FLOW.replace('{"seconds": 2}', f'{{"seconds": {seconds}}}').replace(
+                '"sao"', f'"{name}"'
+            )
+        )
+        capsys.readouterr()
+        assert _cli(monkeypatch, "models", "needed", str(flow), "--sizes", "--json") == 1
+        [row] = json.loads(capsys.readouterr().out)["needed"]
+        [refusal] = row["refusals"]
+        assert (refusal["kind"], refusal["reason"], refusal["fix"]) == (kind, reason, fix)
+        with pytest.raises(Exception) as refused:
+            _run(_sound_flow(_sound_agent(name, options={"seconds": seconds})), tmp_path, source)
+        # `_sound_flow` names its agent f, the file s.
+        assert reason.replace("'s'", "'f'") in str(refused.value), str(refused.value)
+
+    def fetched() -> list[Any]:
+        return [
+            e for e in _events(tmp_path, "hub.snapshot")
+            if not (e.get("dry_run") or e.get("local_files_only"))
+        ]  # fmt: skip
+
+    assert fetched() == [] and _events(tmp_path, "from_pretrained") == []
+    out = _run(_sound_flow(_sound_agent("sao", options={"seconds": 2})), tmp_path, source)
+    assert out and fetched(), "Stable Audio's own class is downloaded and run"
+    class StableAudio3AudioToAudioPipeline:
+        def __call__(self, prompt: Any = None, audio: Any = None, duration: float = 1.0) -> None:
+            pass
+
+    with pytest.raises(host.HostError) as err:
+        host._check_inputs_given(
+            StableAudio3AudioToAudioPipeline, "StableAudio3AudioToAudioPipeline", "org/x"
+        )
+    assert err.value.message == (
+        "org/x: This model needs 'audio'. A wfpy sound agent can give only a prompt. Choose "
+        "another model. Detail: StableAudio3AudioToAudioPipeline's call raises without 'audio'."
+    )
+
+
+def test_a_sound_class_that_needs_a_sound_is_refused_by_name_and_a_mismatch_first() -> None:
+    """`_check_kind`, which the load, ``inspect`` and ``search`` ask: a
+    sound class in `NEVER_GIVEN` is refused to a sound agent for what
+    it needs, and to a picture agent for making sounds; a video class
+    whose call needs more is refused to a sound agent for making videos. A sound
+    agent gives no picture, so a sound call that needs one is refused."""
+    from wfpy import _model_host as host
+
+    class StableAudio3InpaintPipeline:
+        def __call__(self, prompt: Any = None, duration: float = 10.0, audio: Any = None,
+                     callback_on_step_end: Any = None) -> None:  # fmt: skip
+            pass
+
+    class WanAnimatePipeline:
+        def __call__(self, image: Any, pose_video: Any, face_video: Any, prompt: Any = None,
+                     num_frames: int = 9, callback_on_step_end: Any = None) -> None:  # fmt: skip
+            pass
+
+    class PictureToSound:
+        def __call__(self, prompt: Any, image: Any, duration: float = 1.0) -> None:
+            pass
+
+    for cls, kind, words in (
+        (StableAudio3InpaintPipeline, "audio", "This model needs 'audio'."),
+        (StableAudio3InpaintPipeline, "image", "it is a sound model"),
+        (WanAnimatePipeline, "audio", "but this is a video model"),
+        (WanAnimatePipeline, "video", "This model needs 'pose_video' and"),
+    ):
+        with pytest.raises(host.HostError) as err:
+            host._check_kind(cls, kind, "org/x")
+        assert words in err.value.message, (cls, kind, err.value.message)
+    assert host._arguments_never_given(PictureToSound) == ["image"]
+
+
+def test_packages_of_a_class_and_of_a_component_are_said_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model whose class and whose component each lack a package
+    (`CLASS_PACKAGES`, `COMPONENT_PACKAGES`) is told of both, each with why,
+    in one line that installs both."""
+    from wfpy import _model_host as host
+
+    monkeypatch.setattr(host, "_found", lambda module: False)
+    component = "CosineDPMSolverMultistepScheduler"
+    for own, why in (
+        ("WanImageToVideoPipeline", "calls ftfy at every prompt"),
+        ("Cosmos2TextToImagePipeline", "makes cosmos_guardrail's CosmosSafetyChecker"),
+    ):
+        facts = host.packages_lacking([own, component], "default")
+        assert facts is not None and len(facts["packages"]) == 2 and "torchsde" in facts["packages"]
+        assert facts["install"].endswith(" ".join(facts["packages"]))
+        assert why in facts["detail"], facts["detail"]
+        assert f"The model's {component} needs torchsde, and without it" in facts["detail"]
+    alone = host.packages_lacking([component], "default")
+    assert alone is not None and f"The model's {component} needs it, and" in alone["detail"]
+
+
 def test_inspect_says_the_longest_sound_a_model_makes(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:

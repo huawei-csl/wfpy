@@ -1070,7 +1070,7 @@ class DiffusersEngine(Engine):
         # A tokenizer this host cannot read is said by the check too.
         _check_tokenizers(job.host, folder, index, label)
         # The library's verdict, for a look without it (`noted_ready`).
-        _note_ready(_hub_cache(), request, folder)
+        _note_ready(_hub_cache(), request, folder, _tasks_run(self._diffusers, index))
         files, size = _folder_size(folder)
         said = {
             "cached": True,
@@ -1156,14 +1156,17 @@ class DiffusersEngine(Engine):
         # The class the model names: a video agent loads it, and an image
         # agent is told when it names a video pipeline (no weight read yet).
         named = getattr(diffusers, str(index.get("_class_name")))
-        _check_kind(named, kind, label)
+        task = str(request.get("task") or "")
+        if task not in HUB_TASKS or HUB_TASKS[task][1] != kind:
+            task = {"image": "text-to-image", "audio": "text-to-audio"}.get(kind, IMAGE_TO_VIDEO)
+        _check_class(diffusers, named.__name__, task, label)
         _check_reference(diffusers, request, folder, index, label)
         _check_packages(host, request, named.__name__, label, index)
         parts = _part_dtypes(request, device, named.__name__, components, label)
         _check_tokenizers(host, folder, index, label)
         if not os.path.isabs(str(request.get("model") or "")):
             # The library's verdict, for a look without it (`noted_ready`).
-            _note_ready(_hub_cache(), request, folder)
+            _note_ready(_hub_cache(), request, folder, _tasks_run(diffusers, index))
         variant = str(request.get("variant") or "") or None
         weights_mb = _weights_mb(
             folder, components, variant, _DTYPE_BYTES[dtype_name], _part_bytes(parts)
@@ -1501,6 +1504,7 @@ class DiffusersEngine(Engine):
         oom = _oom_types(torch)
         count = len(outputs)
         written: list[dict[str, Any]] = []
+        sound_dropped = False
         steps: Any = None
         # The VAE's tiling and the shift's scheduler are this call's: the
         # load's state is back after it.
@@ -1570,6 +1574,10 @@ class DiffusersEngine(Engine):
                     # the call's frames and the tensors in them).
                     raise failed
                 frames = list((getattr(result, "frames", None) or [[]])[0])
+                if getattr(result, "audio", None) is not None:
+                    # LTX-2's call gives the sound it made with the video
+                    # (`LTX2PipelineOutput.audio`): not kept, and said.
+                    sound_dropped = True
                 del result
                 if not frames:
                     raise HostError("failed", f"{name} made no frame for output {output['port']!r}")
@@ -1594,6 +1602,7 @@ class DiffusersEngine(Engine):
             if shifted is not None:
                 pipe.scheduler = own
         reply: dict[str, Any] = {
+            **({"soundDropped": {"pipeline": name}} if sound_dropped else {}),
             "outputs": written,
             "steps": steps,
             "pipeline": name,
@@ -2474,9 +2483,13 @@ def _ref_of(ask: dict[str, Any]) -> str | None:
     return None if _COMMIT.fullmatch(str(revision)) else str(revision)
 
 
-def _note_ready(cache: str, request: dict[str, Any], found: str) -> None:
+def _note_ready(
+    cache: str, request: dict[str, Any], found: str, tasks: list[str] | None = None
+) -> None:
     """Note what the library found whole: ``found`` is the snapshot's
-    folder of a model, or a LoRA's file in it. Nothing is noted for a
+    folder of a model, or a LoRA's file in it; ``tasks``, what the library's
+    class of the model runs (`_tasks_run`), which a look without the library
+    then knows: another task is asked of the library. Nothing is noted for a
     folder outside the cache's snapshots, a ref that names another commit,
     or a cache this process cannot write (the next look is the library's)."""
     ask = _ready_ask(request)
@@ -2526,6 +2539,7 @@ def _note_ready(cache: str, request: dict[str, Any], found: str) -> None:
         "commit": commit,
         "cache": cache,
         "files": files,
+        **({"tasks": tasks} if tasks is not None else {}),
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     target = _ready_note_path(cache, request)
@@ -2554,7 +2568,8 @@ def _read_ref(repo: str, ref: str) -> str | None:
 def noted_ready(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
     """The model or the LoRA ``request`` asks for, ready by its note held to
     the disk (see above): ``path`` (a model's snapshot, a LoRA's file),
-    ``files``, ``bytes``; or None, and the library is to look. The standard
+    ``files``, ``bytes``, ``tasks`` (what its class runs, None where the
+    note does not say); or None, and the library is to look. The standard
     library only: wfpy reads it too, before it starts a host."""
     ask = _ready_ask(request)
     if not ask["model"] or os.path.isabs(ask["model"]):
@@ -2608,6 +2623,7 @@ def noted_ready(cache: str, request: dict[str, Any]) -> dict[str, Any] | None:
         "path": first if ask["kind"] == "lora" else snapshot,
         "files": len(files),
         "bytes": total,
+        "tasks": note.get("tasks") if isinstance(note.get("tasks"), list) else None,
     }
 
 
@@ -3438,14 +3454,26 @@ def _free_memory(torch: Any, device: str) -> None:
         torch.mps.empty_cache()
 
 
+class ClassRefused(HostError):
+    """A load's refusal of the class a model names, for what an agent asks
+    of it (`_check_class`), with what a check says of it: its ``kind``
+    (``inputs``, ``task``) and its facts (``refusedAtLoadParts``), the
+    ``case`` first."""
+
+    def __init__(self, message: str, case: str, kind: str = "task", **facts: Any) -> None:
+        super().__init__("unsupported-pipeline", message)
+        self.kind = kind
+        self.facts: dict[str, Any] = {"case": case, **facts}
+
+
 def _check_cancellable(pipe: Any, label: str) -> None:
     """Refuse a pipeline that cannot be cancelled between its steps: its
     call takes no ``callback_on_step_end``."""
     if "callback_on_step_end" not in _call_parameters(pipe):
-        raise HostError(
-            "unsupported-pipeline",
+        raise ClassRefused(
             f"{label}: {_class_name(pipe)} takes no callback_on_step_end, so a generation "
             "could not be cancelled between its steps, and wfpy runs only pipelines that can be",
+            "not-cancellable",
         )
 
 
@@ -3456,11 +3484,11 @@ def _check_sound_cancellable(pipe: Any, label: str) -> None:
     params = _call_parameters(pipe)
     if "callback_on_step_end" in params or ("callback" in params and "callback_steps" in params):
         return
-    raise HostError(
-        "unsupported-pipeline",
+    raise ClassRefused(
         f"{label}: wfpy cannot run this model: it could not be stopped part way through a "
         f"sound. Choose another sound model. Detail: the call of {_class_name(pipe)} takes "
         "neither callback_on_step_end nor callback with callback_steps",
+        "not-cancellable",
     )
 
 
@@ -3510,55 +3538,243 @@ def _makes_sound(pipe: Any) -> bool:
     return not _makes_frames(pipe) and any(arg in params for arg in _SECONDS_ARGUMENTS)
 
 
+def _medium_of(named: Any) -> str:
+    """What a pipeline class makes: ``video``, ``audio`` or ``image``."""
+    return "video" if _makes_frames(named) else "audio" if _makes_sound(named) else "image"
+
+
 def _check_kind(named: Any, kind: str, label: str) -> None:
     """Refuse (``unsupported-pipeline``) the class a model names for an
-    agent of ``kind``: a video agent's must make frames, take a prompt and
-    be cancellable between its steps; an image agent's must not make
-    frames. A load's check, and ``wfpy models search`` and ``inspect``'s."""
-    if kind == "audio":
-        if not _makes_sound(named):
-            what = "a video model" if _makes_frames(named) else "an image model"
-            raise HostError(
-                "unsupported-pipeline",
-                f"{label}: the agent's output ports are sounds, but this is {what} "
-                f"({named.__name__}). Give the agent a sound model, or output ports of "
-                f"{'video' if _makes_frames(named) else 'image'}s.",
+    agent of ``kind``: it must make what the agent's output ports are, and
+    a video or a sound agent's, whose call is its own, must take what an
+    agent gives (`_check_inputs_given`) and be cancellable between its
+    steps. An image agent's call is the auto class's (`_check_class`)."""
+    makes = _medium_of(named)
+    if makes != kind:
+        if kind == "audio":
+            what = "a video model" if makes == "video" else "an image model"
+            said = (
+                f"the agent's output ports are sounds, but this is {what} ({named.__name__}). "
+                f"Give the agent a sound model, or output ports of {makes}s."
             )
-        _check_sound_cancellable(named, label)
+        elif makes == "audio":
+            said = (
+                f"it is a sound model ({named.__name__}), and the agent's output ports are "
+                f"{kind}s: give the agent audio output ports ({', '.join(AUDIO_EXTS)})"
+            )
+        elif makes == "video":
+            said = (
+                f"it is a video model ({named.__name__}), and the agent's output ports are "
+                "images: give the agent video output ports (.mp4, .gif)"
+            )
+        else:
+            said = (
+                f"{_class_name(named)} makes images, not videos (its call takes no "
+                "num_frames): give the agent image output ports, or name a video model"
+            )
+        raise ClassRefused(f"{label}: {said}", "makes", makes=makes)
+    if kind == "image":
         return
-    if _makes_sound(named):
-        raise HostError(
-            "unsupported-pipeline",
-            f"{label}: it is a sound model ({named.__name__}), and the agent's output ports "
-            f"are {kind}s: give the agent audio output ports ({', '.join(AUDIO_EXTS)})",
-        )
-    if kind == "video":
+    _check_inputs_given(named, _class_name(named), label)
+    if kind == "audio":
+        _check_sound_cancellable(named, label)
+    else:
         _check_cancellable(named, label)
-        _check_video_pipeline(named, label)
-    elif _makes_frames(named):
-        raise HostError(
-            "unsupported-pipeline",
-            f"{label}: it is a video model ({named.__name__}), and the agent's output ports "
-            "are images: give the agent video output ports (.mp4, .gif)",
-        )
 
 
-def _check_video_pipeline(pipe: Any, label: str) -> None:
-    """Refuse (``unsupported-pipeline``) a video agent's model whose pipeline
-    makes images (its call takes no frame count), or takes no prompt."""
-    if not _makes_frames(pipe):
-        raise HostError(
-            "unsupported-pipeline",
-            f"{label}: {_class_name(pipe)} makes images, not videos (its call takes no "
-            "num_frames): give the agent image output ports, or name a video model",
+def _check_class(diffusers: Any, name: str, task: str, label: str) -> Any:
+    """The one rule of the class ``name`` a model names, for an agent of
+    ``task`` (`HUB_TASKS`: what it makes, and from what): the class its call
+    is, or `ClassRefused`. No weight and no config is read, so the load, the
+    check of the cache, the look on the hub before a download
+    (`refused_before_load`), ``inspect`` and ``search`` all ask it. An image
+    agent's model is loaded by diffusers' auto class for text to image, and
+    its form for a picture made by ``from_pipe``: a class without one is
+    refused. A picture given to a video class whose call takes none is
+    another rule's (`_reference_refused`), which reads the model's configs."""
+    named = getattr(diffusers, name)
+    kind = HUB_TASKS[task][1]
+    if kind != "image" and _medium_of(named) == "image":
+        if _auto_class(diffusers, "text-to-image", name) is None:
+            # Nothing says that it makes images: a video class whose call
+            # takes no frame count (Wan Animate) is read so too.
+            _check_inputs_given(named, name, label)
+            raise ClassRefused(
+                f"{label}: {name} makes no {kind} in a way wfpy knows (its call takes no "
+                f"{'length in seconds' if kind == 'audio' else 'num_frames'}): name another model",
+                "makes",
+                makes=None,
+            )
+    _check_kind(named, kind, label)
+    if kind == "video":
+        image = _call_parameters(named).get("image")
+        if (
+            task == "text-to-video"
+            and image is not None
+            and image.default is inspect.Parameter.empty
+        ):
+            raise ClassRefused(
+                f"{label}: {name} makes a video from an image: give the agent an image input, "
+                "the video's first frame",
+                "needs-picture",
+            )
+        return named
+    if kind != "image":
+        return named
+    made = _auto_class(diffusers, "text-to-image", name)
+    _check_inputs_given(made or named, name, label)
+    if made is None:
+        raise ClassRefused(
+            f"{label}: diffusers has no text-to-image pipeline for it ({name})",
+            "not-text-to-image",
+            fromPicture="image" in _call_parameters(named),
         )
-    if "prompt" not in _call_parameters(pipe):
-        # Stable Video Diffusion's: an image alone makes its video.
-        raise HostError(
-            "unsupported-pipeline",
-            f"{label}: {_class_name(pipe)} takes no prompt (its call makes a video of an image "
-            "alone), and a video agent of wfpy gives its pipeline a prompt in this version",
-        )
+    _check_cancellable(made, label)
+    if task != "text-to-image":
+        formed = _auto_class(diffusers, task, made.__name__)
+        if formed is None:
+            raise ClassRefused(
+                f"{label}: diffusers has no {task} pipeline for {made.__name__}, "
+                f"which an agent with {_FORM_INPUTS[task]} makes of it",
+                "no-such-form",
+                form=task,
+            )
+        made = formed
+    return made
+
+
+def _own_task(named: Any) -> str:
+    """The task a class is asked where no agent asks one (``models list
+    --check``, a pull): what it makes, from what its call must be given."""
+    makes = _medium_of(named)
+    if makes != "video":
+        return "text-to-audio" if makes == "audio" else "text-to-image"
+    image = _call_parameters(named).get("image")
+    needs = image is not None and image.default is inspect.Parameter.empty
+    return IMAGE_TO_VIDEO if needs else "text-to-video"
+
+
+def _tasks_run(diffusers: Any, index: dict[str, Any]) -> list[str]:
+    """The tasks the class of a model's ``index`` runs (`_check_class`), as
+    a note of the model keeps them (`_note_ready`): of what it makes only."""
+    name = str(index.get("_class_name"))
+    named = getattr(diffusers, name, None)
+    if not isinstance(named, type):
+        return []
+    runs = []
+    for task, (_tag, kind) in HUB_TASKS.items():
+        if kind == _medium_of(named):
+            try:
+                _check_class(diffusers, name, task, "")
+            except HostError:
+                continue
+            runs.append(task)
+    return runs
+
+
+#: The arguments of a pipeline's call that an agent of wfpy can give: its
+#: prompt, its reference picture, and its mask.
+_GIVEN_ARGUMENTS = ("prompt", "image", "mask_image")
+
+#: What the signature of a class's call does not say, and no other rule of
+#: the load refuses: the call has a default for the argument and raises where
+#: it is None, whatever else it is given (the library's line is beside the
+#: entry), so that it would fail after every weight is read. All else is read
+#: from the library itself (`_check_class`). The drift check holds the table
+#: to the source of each class's call and its ``check_inputs``
+#: (`tests/manual/check_real_model.py`, `_never_given_hold`).
+NEVER_GIVEN: dict[str, tuple[str, ...]] = {
+    # `if latents is None or keyframes_latents is None or keyframe_positions
+    # is None or audio_latents is None: raise ValueError`
+    "LTX2DFRTemporalRefinePipeline": ("latents", "keyframes_latents", "audio_latents"),
+    # `if audio is None: raise ValueError`
+    "StableAudio3AudioToAudioPipeline": ("audio",),
+    "StableAudio3InpaintPipeline": ("audio",),
+}
+
+#: What a class whose call takes no ``prompt`` is for, where its name says
+#: it: words for the person only, no rule (`_check_inputs_given` reads the
+#: call).
+WHAT_IT_DOES: dict[str, str] = {
+    "LDMSuperResolutionPipeline": "It enlarges a picture.",
+    "LTX2LatentUpsamplePipeline": "It enlarges a video.",
+    "LTXLatentUpsamplePipeline": "It enlarges a video.",
+    "MarigoldDepthPipeline": "It measures the depth in a picture.",
+    "MarigoldIntrinsicsPipeline": "It separates a picture into its materials and its light.",
+    "MarigoldNormalsPipeline": "It finds which way each surface in a picture faces.",
+    "RePaintPipeline": "It repaints a part of a picture.",
+    "ShapEImg2ImgPipeline": "It makes a 3D object from a picture.",
+    "StableDiffusionImageVariationPipeline": "It makes variations of a picture.",
+    "StableVideoDiffusionPipeline": "It makes a video from a picture alone.",
+    "UnCLIPImageVariationPipeline": "It makes variations of a picture.",
+    "VersatileDiffusionImageVariationPipeline": "It makes variations of a picture.",
+}
+
+
+def listed(names: Any) -> str:
+    """Names as a person reads them: ``'a'``, ``'a' and 'b'``, ``'a', 'b'
+    and 'c'``."""
+    quoted = [f"'{name}'" for name in names]
+    return " and ".join([", ".join(quoted[:-1]), quoted[-1]] if len(quoted) > 1 else quoted)
+
+
+def _check_inputs_given(called: Any, name: str, label: str) -> None:
+    """Refuse a model whose call, of the class ``called``, needs an input
+    no agent gives (`_arguments_never_given`), or takes no prompt, which
+    wfpy's call always gives; ``name`` is the class the model names."""
+    needs = _arguments_never_given(called)
+    if needs:
+        only = "sound agent can give only a prompt" if _makes_sound(called) else (
+            "agent can give only a prompt, a picture or a mask"
+        )  # fmt: skip
+        said = f"This model needs {listed(needs)}. A wfpy {only}."
+        case, detail = "never-given", f"{name}'s call raises without {listed(needs)}"
+    elif "prompt" not in _call_parameters(called):
+        said = "This model takes no prompt, and a wfpy agent always gives one."
+        said = f"{said} {WHAT_IT_DOES.get(name, '')}".rstrip()
+        case, detail = "no-prompt", f"{name}'s call takes no prompt"
+    else:
+        return
+    raise ClassRefused(
+        f"{label}: {said} Choose another model. Detail: {detail}.",
+        case, "inputs", reason=said, arguments=needs,
+    )  # fmt: skip
+
+
+def _arguments_never_given(called: Any) -> list[str]:
+    """The arguments a class's call cannot do without and that no agent of
+    wfpy gives: those its signature has no default for (Cosmos 2.5
+    Transfer's ``controls``, Lucy Edit's ``video``), and those of
+    `NEVER_GIVEN`; such a call fails at once, after every weight is read. A
+    sound agent gives a prompt alone. ``options["extra"]`` gives a call
+    text, numbers and lists of them (`_extra_gives`), so an argument of such
+    a type is not counted, but of a class that takes a ``prompt`` only: any
+    other fails whatever ``extra`` says."""
+    given = ("prompt",) if _makes_sound(called) else _GIVEN_ARGUMENTS
+    params = _call_parameters(called)
+    needs = [
+        name
+        for name, param in params.items()
+        if name != "self"
+        and param.kind not in (param.VAR_POSITIONAL, param.VAR_KEYWORD)
+        and param.default is inspect.Parameter.empty
+        and name not in given
+        and not ("prompt" in params and _extra_gives(param.annotation))
+    ]
+    return [*needs, *(a for a in NEVER_GIVEN.get(_class_name(called), ()) if a not in needs)]
+
+
+def _extra_gives(annotation: Any) -> bool:
+    """Whether ``options["extra"]`` can carry an argument of this type:
+    text, a number, or a list of them, as JSON has them."""
+    if annotation is inspect.Parameter.empty:
+        return False
+    text = annotation if isinstance(annotation, str) else inspect.formatannotation(annotation)
+    text = re.sub(r"typing\.|\s|'|\"", "", text).replace("List[", "list[")
+    text = re.sub(r"^Optional\[(.*)\]$|^Union\[(.*)\]$", lambda m: m[1] or m[2], text)
+    simple = r"(str|int|float|bool)"
+    one = rf"({simple}|list\[{simple}\]|list\[list\[{simple}\]\])"
+    return re.search(rf"(^|[|,]){one}($|[|,])", text) is not None
 
 
 def _found(module: str) -> bool:
@@ -3698,17 +3914,11 @@ def _check_size(pipe: Any, options: dict[str, Any], made: str = "images") -> Non
     factor = _size_factor(pipe)
     if width % factor == 0 and height % factor == 0:
         return
-
-    def down(side: int) -> int:
-        return max(factor, side - side % factor)
-
-    def up(side: int) -> int:
-        return side + (-side) % factor
-
+    takes = " or ".join(_sides_taken(width, height, factor))
     raise HostError(
         "bad-options",
-        f"{type(pipe).__name__} makes {made} whose sides are multiples of {factor}, and size = "
-        f"{width}x{height} is not: give {down(width)}x{down(height)} or {up(width)}x{up(height)}",
+        f"{type(pipe).__name__} makes {made} whose width and height divide by {factor}, and "
+        f"size = {width}x{height} does not: give {takes}",
     )
 
 
@@ -4341,6 +4551,43 @@ def _wan_frames_rule(pipeline: str, vae: Any) -> str | None:
     )
 
 
+def _sides_taken(width: int, height: int, factor: int) -> list[str]:
+    """The two sizes nearest ``width`` x ``height`` whose sides are
+    multiples of ``factor``: each side down, and each side up; one where
+    they are the same."""
+
+    def down(side: int) -> int:
+        return max(factor, side - side % factor)
+
+    def up(side: int) -> int:
+        return side + (-side) % factor
+
+    return list(dict.fromkeys((f"{down(width)}x{down(height)}", f"{up(width)}x{up(height)}")))
+
+
+def wan_size_factor(pipeline: Any, transformers: list[Any], vae: Any) -> int | None:
+    """The number a video's sides must be multiples of for a pipeline of
+    `ROUNDS_FRAMES`, from its configs alone (which ``inspect`` reads on the
+    hub), as the call computes it (``pipeline_wan.py``: the VAE's
+    ``scale_factor_spatial`` times the transformer's patch on each side;
+    it rounds any other size down, with a warning only). 16 for Wan 2.1 and
+    Wan 2.2 A14B, 32 for Wan 2.2 TI2V-5B, whose VAE's factor is 16. None
+    where a config is not read as the library reads it."""
+    if pipeline not in ROUNDS_FRAMES or not transformers:
+        return None
+    try:
+        spatial = _config_number(vae, "scale_factor_spatial", "VAE's")
+    except ConfigNotRead:
+        return None
+    patch = _config_value(transformers[0], "patch_size")
+    if not isinstance(patch, (list, tuple)) or len(patch) != 3:
+        return None
+    sides = [p for p in patch[1:] if isinstance(p, int) and not isinstance(p, bool) and p > 0]
+    if spatial < 1 or len(sides) != 2:
+        return None
+    return spatial * math.lcm(*sides)
+
+
 #: A video pipeline whose call takes no image, and the class of its family
 #: that makes a video from a reference out of the same modules
 #: (`_made_of_its_modules`), where the model's configs say that class can run its
@@ -4358,24 +4605,57 @@ VIDEO_IMAGE_FORMS = {"WanPipeline": "WanImageToVideoPipeline"}
 #: The drift check holds each entry to the library's unguarded use and
 #: every such class of the library to an entry
 #: (``tests/manual/check_real_model.py``, ``_unguarded_packages``).
+#: The packages of `CLASS_PACKAGES` a pipeline makes an object of when it is
+#: made, not at a prompt: Cosmos's ``CosmosSafetyChecker``, which a pipeline's
+#: ``__init__`` builds when it is given none, and which diffusers replaces,
+#: without ``cosmos_guardrail``, by a class whose ``__init__`` raises
+#: ImportError. The drift check reads it (`_unguarded_packages`'s second
+#: reading).
+MADE_AT_THE_LOAD = {"cosmos_guardrail": "CosmosSafetyChecker"}
+#: What such a package fetches itself when its object is made, which wfpy
+#: neither shows nor bounds: read in cosmos_guardrail 0.3.2's source
+#: (``CosmosSafetyChecker.__init__``: ``Blocklist`` and ``RetinaFaceFilter``
+#: call ``huggingface_hub.snapshot_download``, ``Qwen3Guard`` calls
+#: ``from_pretrained``), said by the refusal so that "install it" is not
+#: taken for the end of it.
+FETCHES_AT_THE_LOAD = {
+    "cosmos_guardrail": (
+        "Installed, cosmos_guardrail downloads models of its own from the hub when the "
+        "pipeline is made (nvidia/Cosmos-1.0-Guardrail, whose face filter is a .pth file it "
+        "reads with torch.load, and Qwen/Qwen3Guard-Gen-0.6B), which wfpy neither shows nor "
+        "bounds, outside its rule of safetensors only."
+    )
+}
+_FTFY: tuple[tuple[str, str], ...] = (("ftfy", "ftfy"),)
+_COSMOS_GUARDRAIL: tuple[tuple[str, str], ...] = (("cosmos_guardrail", "cosmos_guardrail"),)
 CLASS_PACKAGES: dict[str, tuple[tuple[str, str], ...]] = {
-    name: (("ftfy", "ftfy"),)
+    name: _FTFY
     for name in (
         "ChronoEditPipeline",
         "HeliosPipeline",
         "HeliosPyramidPipeline",
-        "LucyEditPipeline",
         "PRXPipeline",
         "PRXPixelPipeline",
         "SkyReelsV2DiffusionForcingImageToVideoPipeline",
         "SkyReelsV2DiffusionForcingPipeline",
-        "SkyReelsV2DiffusionForcingVideoToVideoPipeline",
         "SkyReelsV2ImageToVideoPipeline",
         "SkyReelsV2Pipeline",
-        "WanAnimatePipeline",
         "WanImageToVideoPipeline",
         "WanVACEPipeline",
         "WanVideoToVideoPipeline",
+    )
+} | {
+    # Each builds its safety checker at its start where the model's folder
+    # gives none: the library's stand-in of `CosmosSafetyChecker` without
+    # cosmos_guardrail raises ImportError there, once every weight is read.
+    name: _COSMOS_GUARDRAIL
+    for name in (
+        "Cosmos2TextToImagePipeline",
+        "Cosmos2VideoToWorldPipeline",
+        "Cosmos2_5_PredictBasePipeline",
+        "Cosmos3OmniPipeline",
+        "CosmosTextToWorldPipeline",
+        "CosmosVideoToWorldPipeline",
     )
 }
 
@@ -4470,22 +4750,35 @@ def packages_lacking(classes: list[str], host_name: str) -> dict[str, Any] | Non
     dists = sorted({n["package"] for n in missing})
     classes = sorted({n["class"] for n in missing})
     are = "is" if len(dists) == 1 else "are"
-    parts = [c for c in classes if c in COMPONENT_PACKAGES]
+    at_load = sorted({d for d in dists if d in MADE_AT_THE_LOAD})
+    parts = [n for n in missing if n["class"] in COMPONENT_PACKAGES]
+    of_parts = sorted({n["package"] for n in parts})
+    at_prompt = [d for d in dists if d not in MADE_AT_THE_LOAD and d not in of_parts]
+    why = []
+    if at_prompt:
+        users = sorted({n["class"] for n in missing if n["package"] in at_prompt})
+        why.append(
+            f"{' and '.join(users)} calls {' and '.join(at_prompt)} at every prompt without "
+            "checking that it is installed, so the model would load and then fail at its "
+            "first prompt."
+        )
+    if at_load:
+        users = sorted({n["class"] for n in missing if n["package"] in at_load})
+        why.append(
+            f"{' and '.join(users)} makes {' and '.join(at_load)}'s "
+            f"{' and '.join(MADE_AT_THE_LOAD[d] for d in at_load)} when the pipeline is made; "
+            "without the package, diffusers gives a stand-in of that class that raises "
+            "ImportError there, so the load would read every weight and then fail."
+        )
+        why += [FETCHES_AT_THE_LOAD[d] for d in at_load if d in FETCHES_AT_THE_LOAD]
     if parts:
         # A component's class: the library's stand-in raises at the load.
-        return {
-            "case": "package",
-            "packages": dists,
-            "host": host_name,
-            "python": sys.executable,
-            "install": f"{sys.executable} -m pip install {' '.join(dists)}",
-            "fix": f"Install it in the Python of model host '{host_name}'.",
-            "detail": (
-                f"{' and '.join(dists)} {are} not installed for {sys.executable}. The model's "
-                f"{' and '.join(parts)} needs it, and without it diffusers makes a stand-in of "
-                "that class that raises ImportError at the load."
-            ),
-        }
+        users = sorted({n["class"] for n in parts})
+        it = "it" if of_parts == dists else " and ".join(of_parts)
+        why.append(
+            f"The model's {' and '.join(users)} needs {it}, and without it diffusers makes a "
+            "stand-in of that class that raises ImportError at the load."
+        )
     return {
         "case": "package",
         "packages": dists,
@@ -4493,11 +4786,12 @@ def packages_lacking(classes: list[str], host_name: str) -> dict[str, Any] | Non
         "python": sys.executable,
         "install": f"{sys.executable} -m pip install {' '.join(dists)}",
         "fix": f"Install it in the Python of model host '{host_name}'.",
-        "detail": (
-            f"{' and '.join(dists)} {are} not installed for {sys.executable}. "
-            f"{' and '.join(classes)} calls {' and '.join(dists)} at every prompt without "
-            "checking that it is installed, so the model would load and then fail at its "
-            "first prompt."
+        "detail": f"{' and '.join(dists)} {are} not installed for {sys.executable}. "
+        + " ".join(why),
+        **(
+            {"fetches": " ".join(FETCHES_AT_THE_LOAD[d] for d in at_load)}
+            if any(d in FETCHES_AT_THE_LOAD for d in at_load)
+            else {}
         ),
     }
 
@@ -4552,6 +4846,8 @@ WAN_CONFIG_DEFAULTS = {
     "image_dim": None,
     "z_dim": 16,
     "scale_factor_temporal": 4,
+    "scale_factor_spatial": 8,
+    "patch_size": (1, 2, 2),
     "expand_timesteps": False,
 }
 
@@ -4780,9 +5076,10 @@ def _seconds_said(seconds: float) -> str:
 
 def asks_the_load(request: dict[str, Any]) -> bool:
     """Whether a check's ``pull`` asks what a load of it would refuse before
-    any weight is read: a form (a reference), a dtype by part, or a sound's
-    length (``seconds``, by agent)."""
-    return bool(request.get("forms") or request.get("dtypeParts") or request.get("seconds"))
+    any weight is read: a form (a reference), a dtype by part, a video's
+    size (``frameSizes``, by agent), or a sound's length (``seconds``, by
+    agent)."""
+    return any(request.get(k) for k in ("forms", "dtypeParts", "frameSizes", "seconds"))
 
 
 def refused_before_load(
@@ -4792,20 +5089,29 @@ def refused_before_load(
     configs: Callable[[], tuple[Any, list[Any], Any]],
     label: str,
     host_name: str | None = None,
+    runs: list[str] | None = None,
 ) -> Refusals | None:
     """What a load of ``request`` would refuse of the model whose
     ``model_index.json`` is ``index``, before any weight is read, by the
     load's own rules: a dtype by part (`_part_dtypes`), as ``dtype``, a
     reference its class cannot take (`_reference_refused`, on ``configs``),
     as ``image-to-video``, and a package a class it makes calls unguarded
-    and this interpreter lacks (`packages_refused`), as ``packages``; each
-    with the load's words. ``host_name`` is the host's whose interpreter
-    this is; without it (wfpy's own look), None where a class needs a
-    package, which only the host's interpreter can say. Without
+    and this interpreter lacks (`packages_refused`), as ``packages``, the
+    rule of its class for what each agent asks of it (`_check_class`, the
+    request's ``tasks`` by agent; where none is named, its own task), as
+    ``inputs`` (an input its call needs and no agent gives, or a call that
+    takes no prompt) or ``task`` (every other), a video's size it does not
+    make (`wan_size_factor`), as ``size``, and a sound longer than it makes
+    (`longest_sound`), as ``length``; each with the load's words.
+    ``host_name`` is the host's whose interpreter this is; without it
+    (wfpy's own look), None where a class needs a package, which only the
+    host's interpreter can say. Without
     ``diffusers`` (the host's look or wfpy's, no library imported), None
     where the answer needs the library: a reference asked of a class
     `VIDEO_IMAGE_FORMS` does not name (with ``formsWhereNamed``, as ``list
-    --check`` asks, such a class is not asked). The standard library only."""
+    --check`` asks, such a class is not asked), and a task that ``runs``,
+    what the model's note says its class runs, does not hold
+    (`_tasks_known`). The standard library only."""
     said = Refusals()
     name = str(index.get("_class_name"))
     components = list(_components(index))
@@ -4822,6 +5128,34 @@ def refused_before_load(
             part = next((p for p in parts if p not in takes), parts[0] if parts else "")
             said.add("dtype", exc.message, case="part-takes-no-dtype", part=part, takes=takes,
                      dtype=str((request.get("dtypeParts") or {}).get(part) or ""))  # fmt: skip
+    if diffusers is not None:
+        _class_refusals(said, diffusers, index, request, label)
+        if "task" in said:
+            return said
+    elif not _tasks_known(request, runs):
+        return None
+    sizes = request.get("frameSizes")
+    if isinstance(sizes, dict) and sizes and name in ROUNDS_FRAMES:
+        try:
+            read = configs()
+            factor = wan_size_factor(name, read[1], read[2])
+        except (ConfigNotRead, HostError):
+            factor = None
+        off = {}
+        for agent, size in sorted(sizes.items()):
+            width, _, height = str(size).partition("x")
+            if factor and width.isdigit() and height.isdigit():
+                if int(width) % factor or int(height) % factor:
+                    off[str(agent)] = (int(width), int(height))
+        if factor and off:
+            said.add(
+                "size",
+                f"{label}: {name} makes videos whose width and height divide by {factor}; "
+                + "; ".join(f"{a!r} asks for {w}x{h}" for a, (w, h) in off.items()),
+                case="not-a-multiple", multiple=factor,
+                asked={a: f"{w}x{h}" for a, (w, h) in off.items()},
+                takes={a: _sides_taken(w, h, factor) for a, (w, h) in off.items()},
+            )  # fmt: skip
     if packages_needed(request, name, index):
         if host_name is None:
             return None
@@ -4874,19 +5208,68 @@ def refused_before_load(
     return said
 
 
+def _class_refusals(
+    said: Refusals, diffusers: Any, index: dict[str, Any], request: dict[str, Any], label: str
+) -> None:
+    """Into ``said``, what the load's rule of the model's class refuses of
+    what each agent asks of it (`_check_class`): ``inputs``, of any agent,
+    or ``task``, with each refused agent's own facts (``agents``)."""
+    name = str(index.get("_class_name"))
+    tasks = {str(a): str(t) for a, t in (request.get("tasks") or {}).items() if t in HUB_TASKS}
+    if tasks:
+        try:
+            _check_classes(index, label, diffusers)
+        except HostError as exc:
+            said.add("task", exc.message, case="no-such-class",
+                     agents={agent: {"case": "no-such-class"} for agent in tasks})  # fmt: skip
+            return
+    elif not isinstance(getattr(diffusers, name, None), type):
+        return  # the look at its files says so
+    refused: dict[str, dict[str, Any]] = {}
+    first = ""
+    for agent, task in sorted(tasks.items()) or [("", _own_task(getattr(diffusers, name)))]:
+        try:
+            _check_class(diffusers, name, task, label)
+        except ClassRefused as exc:
+            if exc.kind == "inputs":
+                said.add("inputs", exc.message, **exc.facts)
+                return
+            first = first or exc.message
+            refused[agent] = {**exc.facts, "task": task}
+    if refused:
+        facts = next(iter(refused.values()))
+        said.add("task", first, case=facts["case"], agents=refused if tasks else {},
+                 **{k: v for k, v in facts.items() if k != "case"})  # fmt: skip
+
+
+def _tasks_known(request: dict[str, Any], runs: list[str] | None) -> bool:
+    """Whether a look without the library can say that the class of a model
+    runs what is asked of it: ``runs`` is what the library noted it runs
+    (`_note_ready`), None where nothing says (a folder, an older note). A
+    class noted to run nothing is the library's to refuse, asked by an agent
+    or not; one nothing says of, with no agent named (``list --check`` of a
+    folder), is left to a run's check and to the load."""
+    tasks = {str(task) for task in (request.get("tasks") or {}).values()}
+    return tasks <= set(runs or ()) and runs != []
+
+
 def folder_refusals(
-    folder: str, request: dict[str, Any], label: str, host_name: str | None = None
+    folder: str,
+    request: dict[str, Any],
+    label: str,
+    host_name: str | None = None,
+    runs: list[str] | None = None,
 ) -> Refusals | None:
     """`refused_before_load` of a folder on this machine's disk (a folder a
     table names, a model's snapshot in the cache), without the library;
     None where it needs it or the host's interpreter (`refused_before_load`'s
-    ``host_name``), or where the folder has no index to read."""
+    ``host_name`` and ``runs``), or where the folder has no index to read."""
     try:
         index = _model_index(folder, label)
     except HostError:
         return None
     return refused_before_load(
-        None, request, index, lambda: _folder_configs(folder, index), label, host_name
+        None, request, index, lambda: _folder_configs(folder, index), label, host_name, runs
     )
 
 
@@ -4997,6 +5380,23 @@ def _check_mp4_writer(host: Host) -> None:
         f"host '{host.name}' ({sys.executable}): an .mp4 file is written through imageio's "
         f"ffmpeg, and {why}: install wfpy[video] in it (or imageio imageio-ffmpeg, where wfpy "
         "is not installed), or give the output port the extension .gif",
+    )
+
+
+#: The components a video pipeline's index names that make sound with its
+#: frames (LTX-2's ``audio_vae`` and ``vocoder``): its call gives the sound
+#: beside the frames, which a video agent does not keep.
+VIDEO_SOUND_PARTS = ("audio_vae", "vocoder")
+
+
+def _sound_dropped(pipeline: str, whose: str = "its") -> str:
+    """The words of a video model that makes sound with its frames, which a
+    video agent does not keep: said by the run's line (``whose`` the
+    agent's name, once a run) and by ``inspect``."""
+    return (
+        f"this model makes sound with its video, but a video agent keeps only the picture, so "
+        f"{whose} .mp4 has no sound. Detail: {pipeline} gives its sound as `audio`, which wfpy "
+        "does not write."
     )
 
 
@@ -7408,31 +7808,11 @@ def _form_verdict(
     so: ``configs`` gives them (the pipeline's, each transformer's, the
     VAE's), or why they were not read; without them (a search's row) the
     verdict is ``unknown``."""
-    kind = HUB_TASKS[form][1]
     try:
         _check_classes({"_class_name": name}, label, diffusers)
         named = getattr(diffusers, str(name))
-        _check_kind(named, kind, label)
-        called = named
-        if kind == "image":
-            made = _auto_class(diffusers, "text-to-image", named.__name__)
-            if made is None:
-                raise HostError(
-                    "unsupported-pipeline",
-                    f"{label}: diffusers has no text-to-image pipeline for it ({named.__name__})",
-                )
-            _check_cancellable(made, label)
-            called = made
-            if form != "text-to-image":
-                made = _auto_class(diffusers, form, called.__name__)
-                if made is None:
-                    raise HostError(
-                        "unsupported-pipeline",
-                        f"{label}: diffusers has no {form} pipeline for {called.__name__}, "
-                        f"which an agent with {_FORM_INPUTS[form]} makes of it",
-                    )
-                called = made
-        elif form == "image-to-video" and "image" not in _call_parameters(named):
+        called = _check_class(diffusers, named.__name__, form, label)
+        if form == "image-to-video" and "image" not in _call_parameters(named):
             made_of = VIDEO_IMAGE_FORMS.get(named.__name__)
             if made_of is None:
                 why = _reference_refused(diffusers, named.__name__, lambda: ({}, [], {}))
@@ -8065,6 +8445,19 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
             rule = None if isinstance(read, str) else _wan_frames_rule(pipeline, read[2])
             if rule is not None:
                 reply["framesRule"] = rule
+            factor = None if isinstance(read, str) else wan_size_factor(pipeline, read[1], read[2])
+            if factor is not None:
+                reply["sizeMultipleOf"] = factor
+        if (
+            isinstance(pipeline, str)
+            and index is not None
+            and kind == "video"
+            and any(
+                isinstance(index.get(part), list) and index[part] and index[part][0] is not None
+                for part in VIDEO_SOUND_PARTS
+            )
+        ):
+            reply["soundDropped"] = _sound_dropped(pipeline)
         if isinstance(pipeline, str) and pipeline in LONGEST_SOUND_FROM and configs is not None:
             read = configs()
             if not isinstance(read, str):
@@ -9304,7 +9697,10 @@ class WorkerEngine(Engine):
                 if noted is not None:
                     # A package a class of it calls unguarded is said of
                     # every model, asked or not: this interpreter's to say.
-                    refused = folder_refusals(str(noted["path"]), request, label, host.name)
+                    runs = noted.pop("tasks", None)
+                    refused = folder_refusals(
+                        str(noted["path"]), request, label, host.name, runs
+                    )
                     noted = None if refused is None else put_refusals(dict(noted), refused)
                 if folder_read:
                     refused = folder_refusals(

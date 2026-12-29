@@ -664,17 +664,20 @@ def test_allow_missing_models_starts_the_run_and_the_firing_says_it_as_before(
     assert all(_gone_within([h.pid], 20) for h in seen)
 
 
-def test_allow_model_download_asks_no_host_before_the_run(
+def test_allow_model_download_reads_the_hub_before_the_run(
     tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The run may download what is missing: nothing is held back, and the
-    check starts no host (the firing downloads as before)."""
+    check asks the model's host to read the hub's index and configs of it
+    (``hubLook``, no weight) before the firing downloads it."""
     source = _project(tmp_path, stub_python, TABLES)
     asked: list[Any] = []
     monkeypatch.setattr(_models_needed, "ask_hosts", lambda *a, **k: asked.append(a))
     _publish(tmp_path, "org/absent")
     outputs = _run(_flow(_illustrator("absent")), tmp_path, source, allow_model_download=True)
-    assert outputs["Image"] and asked == [], asked
+    assert outputs["Image"]
+    [(_needed, left, *_)] = asked
+    assert [(e.row["name"], e.request["hubLook"]) for e in left] == [("absent", True)]
 
 
 def test_a_check_that_could_not_be_made_refuses_nothing(

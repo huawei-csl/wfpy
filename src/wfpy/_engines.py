@@ -761,6 +761,19 @@ class Ask:
     outputs: dict[str, str]
     options: dict[str, Any]
 
+    @property
+    def task(self) -> str:
+        """What it asks of its model in one word, what it makes and from what
+        (`_model_host.HUB_TASKS`), by which the driver holds the model's class
+        to its load's rule (`_model_host._check_class`)."""
+        if self.kind == "audio":
+            return "text-to-audio"
+        if self.kind == "video":
+            return "image-to-video" if "reference" in self.inputs else "text-to-video"
+        if "mask" in self.inputs:
+            return "inpainting"
+        return "image-to-image" if "reference" in self.inputs else "text-to-image"
+
     def said(self) -> dict[str, Any]:
         """As an engine reads it (``asks`` of a request). The seed and the
         roles are wfpy's: each output has its seed, each input its role."""
