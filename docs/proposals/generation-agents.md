@@ -1095,7 +1095,7 @@ reads a `cancel` while a generation runs.
 | --- | --- |
 | the events of a load, a generation or a pull (`loading`, `step`, `checking`) | as the host's own; the host sends them on to wfpy with the id of wfpy's request |
 | `ask` (`room`, with `weightsMb`, `device`, `lora`, and `contextMb` and `contextFrom` once the worker holds a context) | before a load's or a LoRA's weights go to the device; the host answers once the room is made, or that the worker should make its context first (`context`), or with the error |
-| `ask` (`download`, with the request and the cache) | before a download; the host answers when its download process has ended |
+| `ask` (`download`, with the request, the cache, the pattern of its partial files there, `partials`, and the folder whose bytes are what it has fetched, `written`) | before a download; the host answers when its download process has ended |
 | `crash` (fake engine only) | the fake engine's `crash_at_step`: the host ends with the status given |
 
 **What it costs, measured on the GV100** (the host's Python 3.14.4, torch
@@ -1183,8 +1183,10 @@ The host answers every request at once, with its reply or with an event, so
 that wfpy can tell a host that works from one that does not answer. A `load`
 that loads sends `loading` first, and a `pull` sends `checking`. A download,
 in a load or a pull, sends `downloading` when it starts (with the model, the
-revision and the cache, the only folder in which wfpy's end of the host's
-group removes partial files; for a LoRA its `lora` name and `weightName` too), then every second with `bytes` and `seconds` so far,
+revision, the cache, `cache`, the only folder in which wfpy's end of the host's
+group removes partial files, and the pattern of their names, `partials`, which
+the engine gives, `*.incomplete` for the Hugging Face hub's; for a LoRA its
+`lora` name and `weightName` too), then every second with `bytes` and `seconds` so far,
 and `downloaded` at its end. Once the hub has said what the download will
 fetch (its `dry_run`, before the first byte), each `downloading` also has
 `filesTotal`, `filesCached`, `filesDone`, `bytesTotal`, `sizesUnknown`,
@@ -2450,8 +2452,10 @@ until each of its processes is stopped (`GROUP_STOPPED_WAIT_S`, 0.5 s),
 reads which partial files they have open, kills the group, removes those
 files, and waits for the killed processes to be gone (`GROUP_GONE_WAIT_S`,
 2 s, after which it logs a warning naming them). It removes a file only in
-a cache the host named for a download (the `cache` of its `downloading`
-event, kept for each host), and only while its path names the file the
+a cache the host named for a download, and named as the host said (the
+`cache` and the `partials` of its `downloading` event, kept for each host; a
+pattern that is not `*.` and a suffix removes nothing, since one that matched
+more could name weights a model's process has open), and only while its path names the file the
 process held when it was stopped (the same device and inode): a process of
 the group can hold open a link to a user's file whose name ends in
 `.incomplete`, which the first version removed. `WFPY_GROUP_END_TRACE`
