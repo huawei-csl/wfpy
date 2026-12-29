@@ -70,8 +70,9 @@ An **action** declares its token rates explicitly:
   run starts. It warns of a key of `produces` that names no output port. A base
   class may name ports that only its subclasses declare.
 - The same two words name a port in a tool's `{in.<port>}` and `{out.<port>}`,
-  in `mock_outputs`, in the `ports` of a validator or a language server, and in
-  the prompt and the `roles` of a generation agent. The queues, the payload an
+  in `mock_outputs`, in the `ports` of a validator or a language server, in a
+  validator's `{input_<port>}`, and in the prompt and the `roles` of a
+  generation agent. The queues, the payload an
   agent is given and the files of a run use the name.
 
 State the direction of every port: `direction="in"` or `direction="out"`. It

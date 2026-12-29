@@ -200,6 +200,48 @@ def test_a_reply_names_a_port_by_its_name_or_its_attribute(
     assert log.read_text() == "one"
 
 
+COMPARED = """
+import sys
+from wfpy import File, Port, agent, connect, workflow
+
+SAY = "import sys; open(sys.argv[1], 'a').write(' '.join(open(p).read() for p in sys.argv[2:]))"
+WORDS = ["{input_Doc}", "{input_A}", "{input_Also}", "{input_B}", "{input_C}"]
+CHECK = {"cmd": sys.executable, "args": ["-c", SAY, LOG, *WORDS]}
+
+
+@agent(transport="mock", prompt="x", mock_outputs={"Out": "said"}, output_validators=[CHECK])
+class Asked:
+    class Ports:
+        A = Also = Port[File](direction="in", name="Doc")
+        B = Port[File](direction="in", name="C")
+        C = Port[File](direction="in", name="B")
+        Out = Port[File](direction="out")
+
+
+@workflow(inputs={"One": File, "Two": File, "Three": File}, outputs={"Said": File})
+def flow():
+    a = Asked()
+    connect("One", a.A)
+    connect("Two", a.B)
+    connect("Three", a.C)
+    connect(a.Out, "Said")
+"""
+
+
+def test_a_validator_reads_an_input_by_its_name_or_its_attribute(tmp_path: Path) -> None:
+    """A word that is one input's name and another's attribute is the name."""
+    given = {}
+    for port in ("One", "Two", "Three"):
+        given[port] = str(tmp_path / f"{port}.txt")
+        Path(given[port]).write_text(port, encoding="utf-8")
+    log = tmp_path / "checked.txt"
+    flow = _flow(tmp_path, COMPARED.replace("LOG", repr(str(log))))
+
+    run(flow, given, out_dir=tmp_path / "out")
+
+    assert log.read_text() == "One One One Three Two"
+
+
 SHOWN = """
 from wfpy import File, Port, action, connect, task, viewer, workflow
 

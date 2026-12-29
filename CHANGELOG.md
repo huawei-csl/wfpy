@@ -1439,6 +1439,9 @@ and Claude Code a turn as well.
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
   such a connection. A string that names an output of the workflow as the
   source, or an input as the target, is refused too.
+- `{input_<port>}` in the `args` of an agent's `output_validators` may be the
+  attribute of an input with a name of its own, as well as the name. The
+  attribute stayed in the command as text.
 - The direction a port declares is its side, whatever the port is called.
   `Report = Port[str](direction="in")` is an input for an inferred `action`,
   which consumes it; it was taken for an output by its name, so that the action

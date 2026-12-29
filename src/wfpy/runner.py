@@ -2703,12 +2703,8 @@ def _step_agent(
     _has_validators = bool(_lsp_configs) or bool(agent_spec.output_validators)
     _max_val_attempts = _max_validator_attempts(agent_spec) if _has_validators else 0
     
-    # Build agent input file path map for {input_<Port>} validator substitution
-    _agent_input_paths: dict[str, str] = {}
-    for _port_name, _fi_meta in file_inputs.items():
-        _path = _fi_meta.get("path") if isinstance(_fi_meta, dict) else None
-        if _path and isinstance(_path, str) and os.path.isfile(_path):
-            _agent_input_paths[_port_name] = _path
+    # The files a validator's {input_<port>} stands for
+    _agent_input_paths = _agent_val_runtime.input_paths_by_word(file_inputs, meta.input_ports)
     
     # For ACP mode, pass validators to the agent so it can validate itself
     _acp_validators = None
