@@ -115,7 +115,7 @@ import threading
 import time
 import traceback
 import zlib
-from typing import IO, Any, Callable
+from typing import IO, Any, Callable, NamedTuple
 
 PROTOCOL = 1
 
@@ -230,6 +230,9 @@ PULL_NOTE = "wfpy-pull.json"
 #: or killed in flight, which the next download goes on from (`_continued`).
 #: Never the hub's ``*.incomplete``, which every end of a download removes.
 PARTIAL_SUFFIX = ".wfpy-partial"
+#: The Hugging Face hub's own partial files, as the downloads of the
+#: diffusers engine name them to the host (``_WorkerHost.download``).
+HUB_PARTIALS = "*.incomplete"
 #: The argument that makes this file a download process (``_download_main``).
 DOWNLOAD_ARG = "--download"
 #: How long a host that ends (the end of its stdin, or its parent gone) waits,
@@ -487,8 +490,38 @@ class Engine:
 
     name = ""
 
+    #: Whether ``search`` and ``inspect`` that name no engine ask this one.
+    answers_the_hub = False
+
     def start(self, host: Host) -> None:
         """Ready a worker for its requests: its libraries imported."""
+        return None
+
+    def torch(self) -> Any:
+        """PyTorch, once the engine has imported it: what a model's process
+        holds, a generation's peak and the room are then read from it. None
+        for an engine without it."""
+        return None
+
+    def describe(self, model: Any) -> dict[str, Any]:
+        """What a load's reply says of the model."""
+        return {}
+
+    def heard(self, message: dict[str, Any]) -> bool:
+        """In the host: an event of this engine's worker that is not the
+        protocol's. Whether it was one of this engine's own."""
+        return False
+
+    def before_the_pool(self, request: dict[str, Any]) -> None:
+        """In the host: between a load's reply and its entry into the pool."""
+        return None
+
+    def checked_here(
+        self, request: dict[str, Any], host: Host, label: str
+    ) -> dict[str, Any] | None:
+        """In the host: a check's answer (a ``pull`` that neither downloads
+        nor discards) that needs no worker and no library. None where the
+        model's worker has to look."""
         return None
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
@@ -524,7 +557,7 @@ class Engine:
     def memory_now(self, model: Any) -> str:
         """What the host holds of the model's device, for a message; empty
         where the engine cannot tell."""
-        return ""
+        return _torch_memory_now(self.torch(), str(getattr(model, "device", "") or ""))
 
     def estimate(self, request: dict[str, Any], host: Host) -> dict[str, Any]:
         """What a load of ``request`` would take, without loading it:
@@ -536,7 +569,13 @@ class Engine:
     def room_device(self, host: Host) -> tuple[Any, str]:
         """PyTorch and the device a room is read on, once the engine has
         imported it; (None, "") for an engine without device figures."""
-        return None, ""
+        torch = self.torch()
+        if torch is None:
+            return None, ""
+        try:
+            return torch, _torch_device(torch, host)
+        except HostError:
+            return None, ""
 
     def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
         """A question to the hub of models (``search``, ``inspect``): no
@@ -588,6 +627,17 @@ class FakeEngine(Engine):
     """
 
     name = "fake"
+
+    def heard(self, message: dict[str, Any]) -> bool:
+        if message.get("event") != "crash":
+            return False
+        # Its crash_at_step: the host ends, as told.
+        sys.stderr.flush()
+        os._exit(int(message.get("status") or 70))
+
+    def before_the_pool(self, request: dict[str, Any]) -> None:
+        # Its gate ``pool``, in the host (``Host.load``).
+        _gate(dict(request.get("settings") or {}), "pool", None)
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         settings = dict(request.get("settings") or {})
@@ -1029,9 +1079,6 @@ DEFAULT_FPS = 8
 #: truncates (``int(duration / 10)``), and ``export_to_gif`` gives it
 #: ``1000 // fps`` ms: no rate above 100 can be held.
 GIF_MAX_FPS = 100
-#: What writing an .mp4 needs (``diffusers.utils.export_to_video``), as the
-#: modules and the distributions a message names.
-_MP4_NEEDS = (("imageio", "imageio"), ("imageio_ffmpeg", "imageio-ffmpeg"))
 #: What transformers needs to read a tokenizer that ships only a
 #: SentencePiece file (``spiece.model``, ``tokenizer.model``) and no
 #: ``tokenizer.json``: T5's, CogVideoX's.
@@ -1104,12 +1151,7 @@ SAMPLERS: dict[str, tuple[str, dict[str, Any]]] = {
 #: The files a component's weights may be in. Only safetensors are read; a
 #: component with weights in another of these only is refused.
 _WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".msgpack", ".h5", ".onnx", ".gguf")
-#: The bytes of one element of each floating type a safetensors header
-#: names, and of each dtype a table may ask for.
-_FLOAT_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
-_DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2}
 _OFFLOADS = ("none", "model", "sequential", "group")
-_HEADER_LIMIT = 100 * _MIB
 #: The parts of a pipeline class that a table may load at a dtype of their
 #: own (``dtype = { default = "bfloat16", vae = "float32" }``), each with
 #: the lines of the libraries' code that cast what goes into that part to its
@@ -1246,6 +1288,7 @@ class DiffusersEngine(Engine):
     process of its own (``_download_main``), which a cancel ends."""
 
     name = "diffusers"
+    answers_the_hub = True
 
     def __init__(self) -> None:
         self._guard = threading.Lock()
@@ -1254,6 +1297,9 @@ class DiffusersEngine(Engine):
         self.packages: dict[str, str] = {}
 
     # The packages and the device ------------------------------------------
+
+    def torch(self) -> Any:
+        return self._torch
 
     def start(self, host: Any) -> None:
         """A worker's start: PyTorch and diffusers imported before its first
@@ -1288,61 +1334,6 @@ class DiffusersEngine(Engine):
                 }
                 self._torch, self._diffusers = torch, diffusers
             return self._torch, self._diffusers
-
-    def _device(self, host: Host) -> str:
-        """The device the host's table names, checked: one this PyTorch can
-        run on, with kernels for it."""
-        torch = self._torch
-        wanted = (host.device or "auto").strip().lower()
-        if wanted == "auto":
-            if torch.cuda.is_available():
-                wanted = "cuda"
-            else:
-                return "mps" if _mps(torch) else "cpu"
-        if wanted == "cpu":
-            return "cpu"
-        if wanted == "mps":
-            if not _mps(torch):
-                raise HostError(
-                    "device-unsupported",
-                    f"host '{host.name}' asks for mps, and this PyTorch build "
-                    f"({torch.__version__}) has no MPS device",
-                )
-            return "mps"
-        if wanted != "cuda" and not re.fullmatch(r"cuda:\d+", wanted):
-            raise HostError(
-                "device-unsupported",
-                f"host '{host.name}': device {host.device!r} is none of cuda, cuda:N, mps, cpu "
-                "and auto",
-            )
-        if not torch.cuda.is_available():
-            raise HostError(
-                "device-unsupported",
-                f"host '{host.name}' asks for {wanted}, and this PyTorch build "
-                f"({torch.__version__}) sees no CUDA device (torch.cuda.is_available() is False)",
-            )
-        index = torch.cuda.current_device() if wanted == "cuda" else int(wanted[5:])
-        count = torch.cuda.device_count()
-        if index >= count:
-            raise HostError(
-                "device-unsupported",
-                f"host '{host.name}' asks for cuda:{index}, and this PyTorch sees {count} CUDA "
-                "device(s) (CUDA_VISIBLE_DEVICES renumbers them)",
-            )
-        device = f"cuda:{index}"
-        major, minor = (int(part) for part in torch.cuda.get_device_capability(index))
-        arches = [str(arch) for arch in torch.cuda.get_arch_list()]
-        if not _has_kernels(arches, major, minor):
-            raise HostError(
-                "device-unsupported",
-                f"host '{host.name}' ({device}): this PyTorch build (torch {torch.__version__}) "
-                f"has kernels for {', '.join(arches) or 'no GPU'}, and none for the device, a "
-                f"{torch.cuda.get_device_name(index)} of compute capability {major}.{minor} "
-                f"(sm_{major}{minor}). Name an interpreter with a PyTorch build for this GPU in "
-                f"[hosts.{host.name}] python =; for a Volta, Pascal or Maxwell GPU that is "
-                "torch 2.14.1 from the CUDA 12.6 index",
-            )
-        return device
 
     # The cache and the download -------------------------------------------
 
@@ -1408,7 +1399,9 @@ class DiffusersEngine(Engine):
         """Download the model into the cache: the host runs the download, in
         a process of its own (``_run_download``), and this worker waits for
         its end; a cancel ends it at once."""
-        job.host.download(request, job, _hub_cache())
+        cache = _hub_cache()
+        blobs = os.path.join(_repo_folder(cache, str(request.get("model"))), "blobs")
+        job.host.download(request, job, cache, HUB_PARTIALS, blobs)
 
     # LoRAs: their files ----------------------------------------------------
 
@@ -1572,6 +1565,74 @@ class DiffusersEngine(Engine):
         )
         return put_refusals(said, refused)
 
+    def checked_here(
+        self, request: dict[str, Any], host: Host, label: str
+    ) -> dict[str, Any] | None:
+        missing = [dist for module, dist in _DIFFUSERS_NEEDS if not _found(module)]
+        if missing:
+            raise HostError("engine-missing", _missing_message(host, missing))
+        cache = hub_cache_of(os.environ)
+        # What its load would refuse (a form, a dtype by part) is
+        # read from the noted folder without the library where it
+        # can be (`refused_before_load`), else in the worker; a
+        # folder is read where it is.
+        folder_read = os.path.isabs(str(request.get("model") or ""))
+        noted = noted_ready(cache, request)
+        if noted is not None and request.get("kind") != "lora":
+            # A tokenizer this interpreter cannot read is said as the
+            # worker would (the note is the library's verdict in
+            # another interpreter, maybe); the standard library only.
+            try:
+                noted_index = _model_index(str(noted["path"]), label)
+            except HostError:
+                noted = None
+            else:
+                _check_tokenizers(host, str(noted["path"]), noted_index, label)
+        if noted is not None:
+            # A package a class of it calls unguarded is said of
+            # every model, asked or not: this interpreter's to say.
+            runs = noted.pop("tasks", None)
+            refused = folder_refusals(str(noted["path"]), request, label, host.name, runs)
+            noted = None if refused is None else put_refusals(dict(noted), refused)
+        if folder_read:
+            refused = folder_refusals(
+                str(request.get("model")), request, label, host.name
+            )
+            if refused is not None and os.path.isdir(str(request.get("model"))):
+                return put_refusals(
+                    {"cached": True, "path": request.get("model")}, refused
+                )
+        if noted is not None:
+            return {
+                "cached": True,
+                **noted,
+                "downloaded": False,
+                "cache": cache,
+                "noted": True,
+            }
+        folder = _repo_folder(cache, str(request.get("model") or ""))
+        hub_look = bool(request.get("hubLook"))
+        if (
+            not folder_read
+            and not hub_look
+            and not request.get("sizes")
+            and not os.path.isdir(folder)
+        ):
+            return {
+                "cached": False,
+                "reason": f"the cache has no folder of it ({folder})",
+                "cache": cache,
+            }
+        only = (
+            None
+            if request.get("sizes") or folder_read or hub_look
+            else _index_only(folder)
+        )
+        if only is not None:
+            # As the library's look would say it (`_cached`).
+            return {"cached": False, "reason": only, "cache": cache}
+        return None
+
     def _pull_lora(self, request: dict[str, Any], job: Job) -> dict[str, Any]:
         if os.path.isabs(str(request.get("model") or "")):
             raise HostError("bad-request", "a LoRA's folder or file is read where it is")
@@ -1617,7 +1678,7 @@ class DiffusersEngine(Engine):
         kind = str(request.get("kind") or "image")
         if kind not in KIND_EXTS:
             raise HostError("bad-request", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
-        device = self._device(host)
+        device = _torch_device(torch, host)
         offload = str(request.get("offload") or "none")
         if offload not in _OFFLOADS:
             raise HostError("bad-request", f"offload {offload!r} is none of {', '.join(_OFFLOADS)}")
@@ -1673,7 +1734,8 @@ class DiffusersEngine(Engine):
         }
         if variant:
             kwargs["variant"] = variant
-        oom = _oom_types(torch)
+        # Out of memory is said by the worker (``_load_in_the_worker``).
+        passed: tuple[type[BaseException], ...] = (HostError, *_oom_types(torch))
         notes: list[str] = []
         pipe: Any = None
         failed: HostError | None = None
@@ -1705,10 +1767,8 @@ class DiffusersEngine(Engine):
                     notes.append(
                         f"vae_tiling: {type(pipe).__name__} has no VAE that tiles; it is not tiled"
                     )
-        except HostError:
+        except passed:
             raise
-        except oom as exc:
-            failed = HostError("out-of-memory", _oom_message(host, device, "loading", name, exc))
         except ValueError as exc:
             if kind == "image":
                 # AutoPipelineForText2Image knows no text-to-image class for it.
@@ -1724,9 +1784,9 @@ class DiffusersEngine(Engine):
             failed = HostError("failed", f"{label}: the load raised {type(exc).__name__}: {exc}")
         if failed is not None:
             # Here, once the handler has ended: the error's traceback held
-            # the load's frames, and the tensors in them.
+            # the load's frames, and the tensors in them, which the worker
+            # then gives back to the device.
             pipe = None
-            _free_memory(torch, device)
             raise failed
         return DiffusersModel(
             host, label, device, dtype_name, offload, pipe, weights_mb, notes, kind, parts
@@ -1795,13 +1855,11 @@ class DiffusersEngine(Engine):
             # Called by the pipeline after each step: a cancelled request ends
             # here, before the decode an interrupt flag would still run.
             stepped[0] = True
-            peak.sample()
             total = getattr(pipeline, "num_timesteps", None) or call.get("num_inference_steps") or 0
             on_step(int(step) + 1, int(total))
             return tensors
 
         call["callback_on_step_end"] = step_end
-        peak = _Peak(torch, model.device)
         oom = _oom_types(torch)
         name = type(pipe).__name__
         failed: HostError | None = None
@@ -1822,10 +1880,9 @@ class DiffusersEngine(Engine):
             # then a generation, on a real model: tests/manual).
             raise
         except oom as exc:
-            said = _oom_message(
-                model.host, model.device, "generating with", _name_of(model), exc, model
-            )
-            failed = HostError("out-of-memory", said, untrusted=True)
+            # Said by the worker (``_generate_in_the_worker``).
+            _not_called_again(exc)
+            raise
         except ValueError as exc:
             if stepped[0]:
                 failed = HostError("failed", f"{name} raised ValueError: {exc}", untrusted=True)
@@ -1854,16 +1911,6 @@ class DiffusersEngine(Engine):
             # traceback holds the call's frames and the tensors in them, is
             # gone when the host releases the model.
             raise failed
-        past: dict[str, Any] | None = None
-        added = 0
-        if peak.measured:
-            added = peak.added_mb()
-            if model.offload == "none":
-                # An offloaded model's generation moves its own weights onto
-                # the device and off again: its peak is not a figure the
-                # rule counts, and it is not kept (What a release keeps).
-                model.call_mb = max(model.call_mb or 0, added)
-            past = _past_the_budget(model.host, torch, model.device, peak)
         pictures = list(getattr(result, "images", None) or [])
         if len(pictures) != len(outputs):
             raise HostError(
@@ -1890,25 +1937,9 @@ class DiffusersEngine(Engine):
             ]
         if made:
             reply["adaptersLoaded"] = made
-        if peak.measured and model.offload == "none":
-            # This generation's: the model's weights on the device, and what
-            # the generation added to them.
-            reply["peakMb"] = model.device_weights_mb + added
         unused = _negative_prompt_unused(pipe, request)
         if unused is not None:
             reply["negativePromptUnused"] = unused
-        if past is not None or _gives_its_cache_back(model.host, peak):
-            # PyTorch keeps what it reserved until it is given back, and each
-            # later generation's peak would start from it: given back now,
-            # with the outputs written, a later generation is said only if
-            # its own peak goes past the budget. Under memory_mb, and on a
-            # Mac, it is given back after every generation
-            # (``_gives_its_cache_back``).
-            del result, pictures
-            _free_memory(torch, model.device)
-            if past is not None:
-                _held_after(past, torch, model.device)
-                reply["overBudget"] = past
         return reply
 
     def _generate_video(
@@ -1980,7 +2011,6 @@ class DiffusersEngine(Engine):
                 f"{name} has no VAE that tiles: remove options['vae_tiling']",
             )
         tiled = wanted and tiles
-        peak = _Peak(torch, model.device)
         oom = _oom_types(torch)
         count = len(outputs)
         written: list[dict[str, Any]] = []
@@ -2012,7 +2042,6 @@ class DiffusersEngine(Engine):
                     stepped: list[bool] = stepped,
                 ) -> Any:
                     stepped[0] = True
-                    peak.sample()
                     total = int(
                         getattr(pipeline, "num_timesteps", None)
                         or call.get("num_inference_steps")
@@ -2028,16 +2057,8 @@ class DiffusersEngine(Engine):
                 except (Cancelled, HostError):
                     raise
                 except oom as exc:
-                    said = _oom_message(
-                        model.host,
-                        model.device,
-                        "generating with",
-                        _name_of(model),
-                        exc,
-                        model,
-                        video=True,
-                    )
-                    failed = HostError("out-of-memory", said, untrusted=True)
+                    _not_called_again(exc)
+                    raise
                 except ValueError as exc:
                     if stepped[0]:
                         failed = HostError(
@@ -2099,17 +2120,6 @@ class DiffusersEngine(Engine):
         unused = _negative_prompt_unused(pipe, request, calls[0][0] if calls else None)
         if unused is not None:
             reply["negativePromptUnused"] = unused
-        if peak.measured:
-            added = peak.added_mb()
-            if model.offload == "none":
-                model.call_mb = max(model.call_mb or 0, added)
-                reply["peakMb"] = model.device_weights_mb + added
-            past = _past_the_budget(model.host, torch, model.device, peak)
-            if past is not None or _gives_its_cache_back(model.host, peak):
-                _free_memory(torch, model.device)
-            if past is not None:
-                _held_after(past, torch, model.device)
-                reply["overBudget"] = past
         return reply
 
     def _generate_audio(
@@ -2161,7 +2171,6 @@ class DiffusersEngine(Engine):
         own = pipe.scheduler if shifted is not None else None
         if shifted is not None:
             pipe.scheduler = shifted
-        peak = _Peak(torch, model.device)
         oom = _oom_types(torch)
         count = len(outputs)
         written: list[dict[str, Any]] = []
@@ -2187,7 +2196,6 @@ class DiffusersEngine(Engine):
                     # The pipeline's older callback, after each step: a
                     # cancel raises here, before the decode.
                     stepped[0] = True
-                    peak.sample()
                     on_step(index * total + int(step) + 1, total * count)
 
                 if "callback_on_step_end" in _call_parameters(pipe):
@@ -2209,10 +2217,8 @@ class DiffusersEngine(Engine):
                 except (Cancelled, HostError):
                     raise
                 except oom as exc:
-                    said = _oom_message(
-                        model.host, model.device, "generating with", _name_of(model), exc, model
-                    )
-                    failed = HostError("out-of-memory", said, untrusted=True)
+                    _not_called_again(exc)
+                    raise
                 except ValueError as exc:
                     if stepped[0]:
                         failed = HostError(
@@ -2256,23 +2262,11 @@ class DiffusersEngine(Engine):
         unused = _negative_prompt_unused(pipe, request, calls[0] if calls else None)
         if unused is not None:
             reply["negativePromptUnused"] = unused
-        if peak.measured:
-            added = peak.added_mb()
-            if model.offload == "none":
-                model.call_mb = max(model.call_mb or 0, added)
-                reply["peakMb"] = model.device_weights_mb + added
-            past = _past_the_budget(model.host, torch, model.device, peak)
-            if past is not None or _gives_its_cache_back(model.host, peak):
-                _free_memory(torch, model.device)
-            if past is not None:
-                _held_after(past, torch, model.device)
-                reply["overBudget"] = past
         return reply
 
     def release(self, model: Any) -> None:
         model.pipelines.clear()
         model.adapters.clear()
-        _free_memory(self._torch, model.device)
 
     def _lora_path(self, model: DiffusersModel, lora: dict[str, Any]) -> str:
         """The file of a call's LoRA, checked before any is loaded."""
@@ -2420,22 +2414,10 @@ class DiffusersEngine(Engine):
         model.weights_mb += mb
         if model.offload == "none":
             model.device_weights_mb += mb
+        # The model's own from now on, not what this generation adds.
+        model.host.measure_from_now()
         load_ms = int((time.monotonic() - started) * 1000)
         return adapter, {"name": name, "loadMs": max(1, load_ms), "weightsMb": mb}
-
-    def memory_now(self, model: Any) -> str:
-        torch = self._torch
-        if torch is None:
-            return ""
-        if model.device == "mps":
-            # What the MPS allocator holds, cache included; the unified
-            # memory's other users are not in it.
-            held = int(torch.mps.driver_allocated_memory()) // _MIB
-            return f"PyTorch in the model's process holds {held:,} MB of the Mac's memory (mps) now"
-        if not model.device.startswith("cuda"):
-            return ""
-        held = int(torch.cuda.memory_reserved(model.device)) // _MIB
-        return f"PyTorch in the model's process holds {held:,} MB of {model.device} now"
 
     def estimate(self, request: dict[str, Any], host: Host) -> dict[str, Any]:
         """The weights a load would put on the device, read from the files of
@@ -2443,8 +2425,8 @@ class DiffusersEngine(Engine):
         own check reads them: nothing is loaded, and nothing downloaded."""
         label = _model_label(request)
         try:
-            self._modules(host)
-            device = self._device(host)
+            torch, _ = self._modules(host)
+            device = _torch_device(torch, host)
             model = str(request.get("model") or "")
             if os.path.isabs(model):
                 if not os.path.isdir(model):
@@ -2477,14 +2459,6 @@ class DiffusersEngine(Engine):
             said["dtypeParts"] = parts
         return said
 
-    def room_device(self, host: Host) -> tuple[Any, str]:
-        if self._torch is None:
-            return None, ""
-        try:
-            return self._torch, self._device(host)
-        except HostError:
-            return None, ""
-
     def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
         if op == "search":
             return _hub_search(self, request, job)
@@ -2512,6 +2486,61 @@ def _missing_message(host: Host, missing: list[str]) -> str:
         "https://pytorch.org, then wfpy[local] (or diffusers transformers accelerate "
         "safetensors Pillow, where wfpy is not installed)"
     )
+
+
+def _torch_device(torch: Any, host: Host) -> str:
+    """The device the host's table names, checked: one this PyTorch can
+    run on, with kernels for it."""
+    wanted = (host.device or "auto").strip().lower()
+    if wanted == "auto":
+        if torch.cuda.is_available():
+            wanted = "cuda"
+        else:
+            return "mps" if _mps(torch) else "cpu"
+    if wanted == "cpu":
+        return "cpu"
+    if wanted == "mps":
+        if not _mps(torch):
+            raise HostError(
+                "device-unsupported",
+                f"host '{host.name}' asks for mps, and this PyTorch build "
+                f"({torch.__version__}) has no MPS device",
+            )
+        return "mps"
+    if wanted != "cuda" and not re.fullmatch(r"cuda:\d+", wanted):
+        raise HostError(
+            "device-unsupported",
+            f"host '{host.name}': device {host.device!r} is none of cuda, cuda:N, mps, cpu "
+            "and auto",
+        )
+    if not torch.cuda.is_available():
+        raise HostError(
+            "device-unsupported",
+            f"host '{host.name}' asks for {wanted}, and this PyTorch build "
+            f"({torch.__version__}) sees no CUDA device (torch.cuda.is_available() is False)",
+        )
+    index = torch.cuda.current_device() if wanted == "cuda" else int(wanted[5:])
+    count = torch.cuda.device_count()
+    if index >= count:
+        raise HostError(
+            "device-unsupported",
+            f"host '{host.name}' asks for cuda:{index}, and this PyTorch sees {count} CUDA "
+            "device(s) (CUDA_VISIBLE_DEVICES renumbers them)",
+        )
+    device = f"cuda:{index}"
+    major, minor = (int(part) for part in torch.cuda.get_device_capability(index))
+    arches = [str(arch) for arch in torch.cuda.get_arch_list()]
+    if not _has_kernels(arches, major, minor):
+        raise HostError(
+            "device-unsupported",
+            f"host '{host.name}' ({device}): this PyTorch build (torch {torch.__version__}) "
+            f"has kernels for {', '.join(arches) or 'no GPU'}, and none for the device, a "
+            f"{torch.cuda.get_device_name(index)} of compute capability {major}.{minor} "
+            f"(sm_{major}{minor}). Name an interpreter with a PyTorch build for this GPU in "
+            f"[hosts.{host.name}] python =; for a Volta, Pascal or Maxwell GPU that is "
+            "torch 2.14.1 from the CUDA 12.6 index",
+        )
+    return device
 
 
 def _mps(torch: Any) -> bool:
@@ -2582,14 +2611,6 @@ def _part_dtypes(
             raise HostError("bad-options", f"{label}: {_part_refusal(pipeline, part, name)}")
         resolved[part] = _dtype_name(str(value), device)
     return resolved
-
-
-def _dtype_said(default: str, parts: dict[str, str]) -> str:
-    """A model's dtypes as the run's lines say them: ``float16``, or
-    ``bfloat16, vae at float32``."""
-    if not parts:
-        return default
-    return default + "".join(f", {part} at {dtype}" for part, dtype in sorted(parts.items()))
 
 
 def _dtype_name(dtype: str, device: str) -> str:
@@ -3071,16 +3092,44 @@ def _blob_bytes(folder: str) -> int:
     return total
 
 
+class PartialFiles(NamedTuple):
+    """Where a download's unfinished files are and how they are named, as
+    its engine says: what a kill of the download removes of the files it
+    holds open."""
+
+    folder: str
+    #: ``*.`` and a suffix, nothing else (``partial_files``).
+    pattern: str = HUB_PARTIALS
+
+
+#: The endings of a model's own files, which are never a partial file's.
+MODEL_FILE_ENDS = frozenset(
+    ".bin .ckpt .gguf .json .model .msgpack .onnx .pt .pth .safetensors .txt".split()
+)
+
+
+def partial_files(where: tuple[str, str] | str) -> tuple[str, str]:
+    """The folder of ``where`` and the end its files' names have; no end,
+    which removes nothing, for a pattern that is not ``*.`` and a suffix: one
+    that matched more, or a model's own files (``MODEL_FILE_ENDS``), could
+    name weights that a process of the host's group holds open. A bare folder
+    is a Hugging Face cache."""
+    folder, pattern = PartialFiles(where) if isinstance(where, str) else where
+    if not re.fullmatch(r"\*\.[\w-]+", pattern) or pattern[1:].lower() in MODEL_FILE_ENDS:
+        return folder, ""
+    return folder, pattern[1:]
+
+
 def _partials(
-    pid: int, cache: str, files: list[tuple[int, str, int, int]] | None = None
+    pid: int, where: tuple[str, str] | str, files: list[tuple[int, str, int, int]] | None = None
 ) -> list[tuple[str, int, int]]:
-    """The partial files (``*.incomplete``) that process ``pid`` has open in
-    the Hugging Face cache ``cache``, where ``/proc`` says, or on macOS
+    """The partial files (``where``: their folder and pattern) that process
+    ``pid`` has open, where ``/proc`` says, or on macOS
     libproc (``_darwin_open_files``): those of a download in progress, each
     with the device and the inode of the file the process holds.
     huggingface_hub 2.8 gives each a name of its own and removes it if the
     download raises, but never takes one up again, so a download that is
-    killed must remove its own. A file outside the cache
+    killed must remove its own. A file outside the folder
     is none of the download's (the process can hold open a link to any
     file), and ``_remove`` takes a path only while it names the file the
     process holds: in a sandbox with a mount namespace of its own, the path
@@ -3088,12 +3137,13 @@ def _partials(
     process is stopped; on macOS from ``files`` when given (a settled read,
     ``_settled_open_files``)."""
     found = []
-    root = os.path.realpath(cache) if os.path.isabs(cache) else ""
+    folder, ending = partial_files(where)
+    root = os.path.realpath(folder) if ending and os.path.isabs(folder) else ""
     if _DARWIN:
         if files is None:
             files = _darwin_open_files(pid)
         for _fd, target, device, inode in files or []:
-            if not (target.endswith(".incomplete") and os.path.isabs(target) and root):
+            if not (target.endswith(ending) and os.path.isabs(target) and root):
                 continue
             real = os.path.realpath(target)
             if real == root or os.path.commonpath([real, root]) != root:
@@ -3110,7 +3160,7 @@ def _partials(
             target = os.readlink(fd)
         except OSError:
             continue
-        if not (target.endswith(".incomplete") and os.path.isabs(target) and root):
+        if not (target.endswith(ending) and os.path.isabs(target) and root):
             continue
         real = os.path.realpath(target)
         if real == root or os.path.commonpath([real, root]) != root:
@@ -3578,6 +3628,13 @@ def _chosen_weights(safe: list[str], variant: str | None) -> list[str]:
     return chosen or [n for n in safe if _variant_of(n) is None]
 
 
+#: The bytes of one element of each floating type a safetensors header
+#: names, and of each dtype a table may ask for.
+_FLOAT_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
+_DTYPE_BYTES = {"float32": 4, "float16": 2, "bfloat16": 2}
+_HEADER_LIMIT = 100 * _MIB
+
+
 def _safetensors_header(path: str) -> dict[str, Any]:
     """A safetensors file's header, its ``__metadata__`` left out."""
     with open(path, "rb") as fp:
@@ -3651,6 +3708,22 @@ def _process_memory(torch: Any, device: str) -> tuple[int, int] | None:
     return None
 
 
+def _torch_memory_now(torch: Any, device: str) -> str:
+    """What PyTorch in this process holds of ``device``, in words; empty
+    where that is not known."""
+    if torch is None:
+        return ""
+    if device == "mps":
+        # What the MPS allocator holds, cache included; the unified
+        # memory's other users are not in it.
+        held = int(torch.mps.driver_allocated_memory()) // _MIB
+        return f"PyTorch in the model's process holds {held:,} MB of the Mac's memory (mps) now"
+    if not device.startswith("cuda"):
+        return ""
+    held = int(torch.cuda.memory_reserved(device)) // _MIB
+    return f"PyTorch in the model's process holds {held:,} MB of {device} now"
+
+
 def _device_said(device: str) -> str:
     """A device as a line says what is held of it."""
     return "the Mac's memory (mps)" if device == "mps" else "the device"
@@ -3678,11 +3751,15 @@ class _Peak:
         self.measured = self.cuda or self.mps
         self.before = 0
         self.top = 0
+        self.begin()
+
+    def begin(self) -> None:
+        """Measure from now."""
         if self.cuda:
-            torch.cuda.reset_peak_memory_stats(device)
-            self.before = int(torch.cuda.memory_allocated(device))
+            self.torch.cuda.reset_peak_memory_stats(self.device)
+            self.before = int(self.torch.cuda.memory_allocated(self.device))
         elif self.mps:
-            self.before = self.top = int(torch.mps.driver_allocated_memory())
+            self.before = self.top = int(self.torch.mps.driver_allocated_memory())
 
     def sample(self) -> None:
         if self.mps:
@@ -3830,6 +3907,14 @@ def _oom_types(torch: Any) -> tuple[type[BaseException], ...]:
         if isinstance(oom, type) and issubclass(oom, BaseException) and oom not in found:
             found.append(oom)
     return tuple(found) or (MemoryError,)
+
+
+def _not_called_again(exc: Any) -> None:
+    """Mark an out-of-memory error the pipeline's own call raised, as a
+    ``HostError`` is (``untrusted``): the host releases the model. One raised
+    elsewhere in a generation (an output's writing) says nothing of the
+    pipeline, and the model is kept."""
+    exc.untrusted = True
 
 
 def _oom_message(
@@ -5780,6 +5865,11 @@ def _made_of_its_modules(cls: Any, pipe: Any) -> Any:
     return cls(**given)
 
 
+#: What writing an .mp4 needs (``diffusers.utils.export_to_video``), as the
+#: modules and the distributions a message names.
+_MP4_NEEDS = (("imageio", "imageio"), ("imageio_ffmpeg", "imageio-ffmpeg"))
+
+
 def _check_mp4_writer(host: Host) -> None:
     """Refuse (``engine-missing``), before any step, an .mp4 output on an
     interpreter that cannot write one: ``export_to_video`` falls back to
@@ -6049,6 +6139,14 @@ class _LibraryWarnings(logging.Handler):
 #: still running, one entry a load: the last to end puts it back.
 _WARNINGS_LOCK = threading.Lock()
 _WARNINGS_HELD: list[int] = []
+
+
+def _dtype_said(default: str, parts: dict[str, str]) -> str:
+    """A model's dtypes as the run's lines say them: ``float16``, or
+    ``bfloat16, vae at float32``."""
+    if not parts:
+        return default
+    return default + "".join(f", {part} at {dtype}" for part, dtype in sorted(parts.items()))
 
 
 def _dtype_of(model: Any) -> str:
@@ -6435,12 +6533,17 @@ def _lora_fact(lora: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_download(
-    request: dict[str, Any], job: Job, cache: str, asker: _Worker | None = None
+    request: dict[str, Any],
+    job: Job,
+    partials: PartialFiles,
+    written: str,
+    asker: _Worker | None = None,
 ) -> None:
-    """Download a model or a LoRA into the Hugging Face cache ``cache`` (the
-    one the asking worker's hub reads), in a process of the host's own that
+    """Download a model or a LoRA into the folder of ``partials`` (the
+    cache the asking worker's hub reads), in a process of the host's own that
     a cancel, or the death of the worker that asked (``asker``), ends at
-    once. The Hugging Face hub writes each file under a
+    once, with its partial files. Its bytes so far are those in the folder
+    ``written``. The Hugging Face hub writes each file under a
     temporary name and renames it once whole, so a download ended at any
     point leaves whole files and pieces, never a file that reads as whole:
     the cache check (``_cached``) then finds the model incomplete."""
@@ -6464,8 +6567,7 @@ def _run_download(
             f"token_env names {token_env}, which is not set in the environment of host "
             f"'{host.name}': set it, or remove token_env if {label} needs no token",
         )
-    blobs = os.path.join(_repo_folder(cache, str(request.get("model"))), "blobs")
-    before = _blob_bytes(blobs)
+    before = _blob_bytes(written)
     # A LoRA's events name it: the run says which download it is.
     of = (
         {"lora": _lora_name(request), "weightName": request.get("weightName")}
@@ -6481,7 +6583,8 @@ def _run_download(
         "downloading",
         model=request.get("model"),
         revision=request.get("revision"),
-        cache=cache,
+        cache=partials.folder,
+        partials=partials.pattern,
         bytes=0,
         seconds=0,
         **of,
@@ -6504,7 +6607,7 @@ def _run_download(
         env=env,
     )
     download = _Download(
-        proc, cache, scratch=str(request["dryCache"]) if request.get("dryCache") else None
+        proc, partials, scratch=str(request["dryCache"]) if request.get("dryCache") else None
     )
     assert proc.stdout is not None
     said = _DownloadSaid(proc.stdout)
@@ -6518,7 +6621,7 @@ def _run_download(
         checks = said.checks if state is None else None
         job.send(
             "downloading",
-            bytes=max(0, _blob_bytes(blobs) - before),
+            bytes=max(0, _blob_bytes(written) - before),
             seconds=round(now - started, 1),
             **_progress_fields(state, rate.per_second(), rate.seen()),
             # With no plan, the hash checks alone: progress all the same.
@@ -6596,7 +6699,7 @@ def _run_download(
     seconds = time.monotonic() - started
     job.send(
         "downloaded",
-        bytes=max(0, _blob_bytes(blobs) - before),
+        bytes=max(0, _blob_bytes(written) - before),
         seconds=round(seconds, 1),
         path=answer.get("path"),
         **_downloaded_fields(said.state, seconds),
@@ -6750,10 +6853,10 @@ class _Download:
     --sizes`` brings at once, ends the look's thread with the process."""
 
     def __init__(
-        self, proc: subprocess.Popen[bytes], cache: str, scratch: str | None = None
+        self, proc: subprocess.Popen[bytes], partials: PartialFiles, scratch: str | None = None
     ) -> None:
         self.proc = proc
-        self.cache = cache
+        self.partials = partials
         self.scratch = scratch
         self._lock = threading.Lock()
         self._ended = False
@@ -6771,7 +6874,7 @@ class _Download:
         try:
             if not self._ended:
                 self._ended = True
-                _stop_download(self.proc, timeout, self.cache)
+                _stop_download(self.proc, timeout, self.partials)
                 if self.scratch:
                     shutil.rmtree(self.scratch, ignore_errors=True)
         finally:
@@ -6785,9 +6888,11 @@ _DOWNLOADS_GUARD = threading.Lock()
 _DOWNLOADS_ENDING = threading.Event()
 
 
-def _stop_download(proc: subprocess.Popen[bytes], timeout: float, cache: str) -> None:
-    """Stop a download process that runs, remove its partial files in
-    ``cache``, and kill it. It is stopped (SIGSTOP) before its descriptors
+def _stop_download(
+    proc: subprocess.Popen[bytes], timeout: float, where: tuple[str, str] | str
+) -> None:
+    """Stop a download process that runs, remove its partial files
+    (``where``), and kill it. It is stopped (SIGSTOP) before its descriptors
     are read, so that it opens no file between the read and the kill: a
     dead process has no descriptors to read. The files go before the kill,
     while the process is stopped: a host killed between its kill of the
@@ -6812,7 +6917,7 @@ def _stop_download(proc: subprocess.Popen[bytes], timeout: float, cache: str) ->
                 if _DARWIN:
                     # Stopped, by its state: read until its files settle.
                     files = _settled_open_files(proc.pid, deadline)
-        _remove(_partials(proc.pid, cache, files))
+        _remove(_partials(proc.pid, where, files))
     finally:
         # Whatever the read raised, the download is killed: a stopped one
         # left alive would hold its partial files and its memory.
@@ -6940,7 +7045,7 @@ def _download_main(host: int) -> None:
 
     def remove_own() -> None:
         for cache in caches:
-            _remove(_partials(os.getpid(), cache))
+            _remove(_partials(os.getpid(), PartialFiles(cache, HUB_PARTIALS)))
 
     _AT_END.append(remove_own)
     _end_if_gone(parent, None, "the model host")
@@ -8931,7 +9036,7 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
     # This machine: the host's device and its memory.
     machine: dict[str, Any] = {"device": None, "memoryBytes": None, "memoryOf": None}
     try:
-        device = engine._device(job.host)
+        device = _torch_device(torch, job.host)
         total, of = _memory_of(torch, device)
         machine.update(
             device=device,
@@ -9102,6 +9207,8 @@ class _WorkerHost:
         #: the host listed them with the request.
         self.model: Any = None
         self.label = ""
+        #: The measure of the generation in flight (``_generate_in_the_worker``).
+        self.peak: _Peak | None = None
         self.besides: list[dict[str, Any]] = []
 
     def send(self, message: dict[str, Any]) -> None:
@@ -9202,6 +9309,12 @@ class _WorkerHost:
         self.torch, self.cuda = torch, device
         self.context_mb, self.context_from = _context_mb(torch, device)
 
+    def measure_from_now(self) -> None:
+        """A generation loaded weights into its model (a LoRA's): they are
+        the model's own, and the generation's peak is measured past them."""
+        if self.peak is not None:
+            self.peak.begin()
+
     def device_figures(self) -> dict[str, Any]:
         """What this process and the device hold, for the host's room."""
         torch, device = self.torch, self.cuda
@@ -9228,11 +9341,15 @@ class _WorkerHost:
             "device": device,
         }
 
-    def download(self, request: dict[str, Any], job: Job, cache: str) -> None:
+    def download(
+        self, request: dict[str, Any], job: Job, cache: str, partials: str, written: str
+    ) -> None:
         """Have the host download into ``cache`` (``_run_download``): the
-        download is the host's child, which ends with the host."""
-        answer = self.ask(job.cancel.id, {"ask": "download", "request": request, "cache": cache})
-        self._raise_for(answer)
+        download is the host's child, which ends with the host. ``partials``
+        is the pattern of its unfinished files there, which a kill removes,
+        and ``written`` the folder whose bytes are what it has fetched."""
+        fields = {"request": request, "cache": cache, "partials": partials, "written": written}
+        self._raise_for(self.ask(job.cancel.id, {"ask": "download", **fields}))
 
     def loaded_entries(self) -> list[Any]:
         """The host's models, this worker's among them, for a message."""
@@ -9329,6 +9446,129 @@ def _figures_of(whost: _WorkerHost, model: Any) -> dict[str, Any]:
     return figures
 
 
+def _without_its_frames(exc: Exception) -> HostError | Cancelled:
+    """An engine's error, for the worker to raise once its handler has
+    ended: its traceback, and that of the error it was raised in, hold the
+    engine's frames and the tensors in them, which would keep the memory the
+    worker gives back. An error the engine does not name is said as
+    ``failed``, its traceback in the log."""
+    if isinstance(exc, (HostError, Cancelled)):
+        exc.__context__ = exc.__cause__ = None
+        return exc.with_traceback(None)
+    traceback.print_exc()
+    return HostError("failed", f"{type(exc).__name__}: {exc}")
+
+
+def _load_in_the_worker(whost: _WorkerHost, engine: Engine, job: Job) -> Any:
+    """An engine's load, with what wfpy does around every engine's: PyTorch
+    out of memory said in the host's words, and the memory a load that
+    failed held given back to the device, however it failed."""
+    host: Any = whost
+    failed: HostError | Cancelled
+    try:
+        return engine.load(job.request, job)
+    except _oom_of(engine) as exc:
+        said = _oom_message(host, engine.room_device(host)[1], "loading", whost.label, exc)
+        failed = HostError("out-of-memory", said)
+    except Exception as exc:  # noqa: BLE001 - raised below
+        failed = _without_its_frames(exc)
+    torch, device = engine.room_device(host)
+    if torch is not None:
+        _free_memory(torch, device)
+    raise failed
+
+
+def _generate_in_the_worker(
+    whost: _WorkerHost,
+    engine: Engine,
+    request: dict[str, Any],
+    cancel: Request,
+    on_step: Callable[[int, int], None],
+) -> dict[str, Any]:
+    """An engine's generation, with what wfpy does around every engine's
+    that uses PyTorch: its peak measured (``peakMb``, the model's
+    ``call_mb``), the budget's check (``overBudget``), PyTorch's cache given
+    back, and out of memory said in the host's words."""
+    model = whost.model
+    torch, device = engine.torch(), str(getattr(model, "device", "") or "")
+    peak = whost.peak = _Peak(torch, device if torch is not None else "")
+
+    def step(done: int, total: int) -> None:
+        peak.sample()
+        on_step(done, total)
+
+    failed: HostError | Cancelled | None = None
+    reply: dict[str, Any] = {}
+    try:
+        reply = engine.generate(model, request, cancel, step)
+    except _oom_of(engine) as exc:
+        video = getattr(model, "kind", "") == "video"
+        host: Any = whost
+        said = _oom_message(host, device, "generating with", whost.label, exc, model, video=video)
+        # Only the engine knows whether its pipeline raised it.
+        untrusted = bool(getattr(exc, "untrusted", False))
+        if not untrusted:
+            traceback.print_exc()
+        failed = HostError("out-of-memory", said, untrusted=untrusted)
+    except Exception as exc:  # noqa: BLE001 - raised below
+        failed = _without_its_frames(exc)
+    finally:
+        whost.peak = None
+    if failed is not None:
+        # The handler has ended: the error, whose traceback held the call's
+        # frames and the tensors in them, is gone when the memory is given
+        # back, or when the host releases the model.
+        if peak.measured and not getattr(failed, "untrusted", False):
+            # The model stays: what the generation left goes back as after one
+            # that ended well (below). On a Mac the next one, which takes the
+            # same blocks, would else be measured as nothing.
+            try:
+                if _gives_its_cache_back(whost, peak) or _past_the_budget(
+                    whost, torch, device, peak
+                ):
+                    _free_memory(torch, device)
+            except Exception:  # noqa: BLE001 - the error to say is the generation's
+                traceback.print_exc()
+        raise failed
+    if not peak.measured:
+        return reply
+    added = peak.added_mb()
+    if getattr(model, "offload", "none") == "none":
+        # This generation's: the model's weights on the device, and what the
+        # generation added to them. An offloaded model's generation moves its
+        # own weights onto the device and off again: its peak is not a figure
+        # the rule counts, and it is not kept (What a release keeps).
+        model.call_mb = max(model.call_mb or 0, added)
+        reply["peakMb"] = model.device_weights_mb + added
+    past = _past_the_budget(whost, torch, device, peak)
+    if past is not None or _gives_its_cache_back(whost, peak):
+        # PyTorch keeps what it reserved until it is given back, and each
+        # later generation's peak would start from it: given back now, with
+        # the outputs written, a later generation is said only if its own
+        # peak goes past the budget. Under memory_mb, and on a Mac, it is
+        # given back after every generation (``_gives_its_cache_back``).
+        _free_memory(torch, device)
+    if past is not None:
+        _held_after(past, torch, device)
+        reply["overBudget"] = past
+    return reply
+
+
+def _release_in_the_worker(engine: Engine, model: Any) -> None:
+    """An engine's release of its model, and the memory it held given back
+    to the device."""
+    engine.release(model)
+    if engine.torch() is not None:
+        _free_memory(engine.torch(), str(getattr(model, "device", "") or ""))
+
+
+def _oom_of(engine: Engine) -> tuple[type[BaseException], ...]:
+    """PyTorch's errors of a device out of memory; none for an engine
+    without PyTorch."""
+    torch = engine.torch()
+    return _oom_types(torch) if torch is not None else ()
+
+
 def _worker_run(
     whost: _WorkerHost,
     engine: Engine,
@@ -9347,17 +9587,15 @@ def _worker_run(
         result: dict[str, Any] = {}
         if op == "load":
             whost.label = str(asked.get("name") or asked.get("model") or asked.get("key") or "")
-            model = engine.load(asked, Job(whost, request, asked))
+            model = _load_in_the_worker(whost, engine, Job(whost, request, asked))
             whost.model = model
             device = str(getattr(model, "device", "") or "")
-            torch = getattr(engine, "_torch", None)
+            torch = engine.torch()
             if whost.context_mb is None and device.startswith("cuda") and torch is not None:
                 # A model with an offload asked no room: its context, made by
                 # its load, is measured now.
                 whost.make_context(torch, device)
-            describe = getattr(engine, "describe", None)
-            if describe is not None:
-                result.update(describe(model))
+            result.update(engine.describe(model))
             result["figures"] = _figures_of(whost, model)
         elif op == "generate":
             whost.others_mb = int(message.get("othersMb") or 0)
@@ -9367,14 +9605,14 @@ def _worker_run(
                 if request.cancelled.is_set():
                     raise Cancelled()
 
-            result = engine.generate(whost.model, asked, request, on_step)
+            result = _generate_in_the_worker(whost, engine, asked, request, on_step)
             result["figures"] = _figures_of(whost, whost.model)
         elif op == "release":
             # The model dropped, the process kept: what it still holds is
             # said, and is the empty worker's hold.
             model = whost.model
             if model is not None:
-                engine.release(model)
+                _release_in_the_worker(engine, model)
                 result["memoryNow"] = engine.memory_now(model)
             if whost.model is model:
                 whost.model = None
@@ -9509,7 +9747,7 @@ def _worker_main(engine_name: str, host: int) -> None:
         # The host's end: its model released as a host released its models,
         # within the time the host waits for it (``WORKER_END_AT_EXIT_S``).
         try:
-            engine.release(whost.model)
+            _release_in_the_worker(engine, whost.model)
         except Exception:  # noqa: BLE001 - exiting anyway
             traceback.print_exc()
     sys.stderr.flush()
@@ -9794,10 +10032,8 @@ class _Worker:
                     )
                     self._write({"op": "answer", "target": wid, **answer})
                     continue
-                if event == "crash" and self.engine == "fake":
-                    # The fake engine's crash_at_step: the host ends, as told.
-                    sys.stderr.flush()
-                    os._exit(int(message.get("status") or 70))
+                if event is not None and LIBRARY_ENGINES[self.engine].heard(message):
+                    continue
                 if event is not None:
                     if on_event is not None:
                         on_event(message)
@@ -9947,10 +10183,7 @@ class WorkerEngine(Engine):
             # host killed for a cancel left none (``_Worker.call``).
             host.unclaim(worker)
         job.pid = worker.pid
-        if self.name == "fake":
-            # The fake engine's gate ``pool``, in the host, between the load's
-            # reply and its entry into the pool (``Host.load``).
-            _gate(dict(request.get("settings") or {}), "pool", None)
+        LIBRARY_ENGINES[self.name].before_the_pool(request)
         return _WorkerModel(worker, label, reply)
 
     def describe(self, model: Any) -> dict[str, Any]:
@@ -10060,72 +10293,9 @@ class WorkerEngine(Engine):
             # cache at all, answers it here: no worker, no library. A host
             # whose interpreter lacks the engine's packages says that first,
             # as the worker would (their specs found, nothing imported).
-            if self.name == "diffusers":
-                missing = [dist for module, dist in _DIFFUSERS_NEEDS if not _found(module)]
-                if missing:
-                    raise HostError("engine-missing", _missing_message(host, missing))
-                cache = hub_cache_of(os.environ)
-                # What its load would refuse (a form, a dtype by part) is
-                # read from the noted folder without the library where it
-                # can be (`refused_before_load`), else in the worker; a
-                # folder is read where it is.
-                folder_read = os.path.isabs(str(request.get("model") or ""))
-                noted = noted_ready(cache, request)
-                if noted is not None and request.get("kind") != "lora":
-                    # A tokenizer this interpreter cannot read is said as the
-                    # worker would (the note is the library's verdict in
-                    # another interpreter, maybe); the standard library only.
-                    try:
-                        noted_index = _model_index(str(noted["path"]), label)
-                    except HostError:
-                        noted = None
-                    else:
-                        _check_tokenizers(host, str(noted["path"]), noted_index, label)
-                if noted is not None:
-                    # A package a class of it calls unguarded is said of
-                    # every model, asked or not: this interpreter's to say.
-                    runs = noted.pop("tasks", None)
-                    refused = folder_refusals(
-                        str(noted["path"]), request, label, host.name, runs
-                    )
-                    noted = None if refused is None else put_refusals(dict(noted), refused)
-                if folder_read:
-                    refused = folder_refusals(
-                        str(request.get("model")), request, label, host.name
-                    )
-                    if refused is not None and os.path.isdir(str(request.get("model"))):
-                        return put_refusals(
-                            {"cached": True, "path": request.get("model")}, refused
-                        )
-                if noted is not None:
-                    return {
-                        "cached": True,
-                        **noted,
-                        "downloaded": False,
-                        "cache": cache,
-                        "noted": True,
-                    }
-                folder = _repo_folder(cache, str(request.get("model") or ""))
-                hub_look = bool(request.get("hubLook"))
-                if (
-                    not folder_read
-                    and not hub_look
-                    and not request.get("sizes")
-                    and not os.path.isdir(folder)
-                ):
-                    return {
-                        "cached": False,
-                        "reason": f"the cache has no folder of it ({folder})",
-                        "cache": cache,
-                    }
-                only = (
-                    None
-                    if request.get("sizes") or folder_read or hub_look
-                    else _index_only(folder)
-                )
-                if only is not None:
-                    # As the library's look would say it (`_cached`).
-                    return {"cached": False, "reason": only, "cache": cache}
+            answer = LIBRARY_ENGINES[self.name].checked_here(request, host, label)
+            if answer is not None:
+                return answer
         if key and not request.get("download") and not request.get("discard"):
             # Else the library's look, in the model's own worker, which
             # stays, empty and warm, for its load.
@@ -10282,6 +10452,8 @@ class Host:
         #: The worker of each model, by key (``worker_for``), and the lock
         #: that starts one of a key at a time.
         self._workers: dict[str, _Worker] = {}
+        #: The engines' patterns said to be refused (``_say_a_pattern_refused``).
+        self._patterns_said: set[tuple[str, str]] = set()
         self._starting: dict[str, threading.Lock] = {}
         #: A CUDA context of a worker of the host, as last measured, and how.
         self._context_mb: int | None = None
@@ -10461,9 +10633,17 @@ class Host:
                 # Ended at once, with its partial files, if the worker that
                 # asked for it dies: no one would read what it downloads.
                 began = time.monotonic()
+                partials = PartialFiles(
+                    str(ask.get("cache") or ""), str(ask.get("partials") or "")
+                )
+                self._say_a_pattern_refused(worker.engine, partials)
                 try:
                     _run_download(
-                        dict(ask.get("request") or {}), job, str(ask.get("cache") or ""), worker
+                        dict(ask.get("request") or {}),
+                        job,
+                        partials,
+                        str(ask.get("written") or ""),
+                        worker,
                     )
                 finally:
                     job.download_s += time.monotonic() - began
@@ -10473,6 +10653,25 @@ class Host:
             return {"ok": False, "code": "cancelled"}
         except HostError as exc:
             return {"ok": False, "code": exc.code, "message": exc.message, "lora": exc.lora}
+
+    def _say_a_pattern_refused(self, engine: str, partials: PartialFiles) -> None:
+        """Say once, in the host's log, that an engine's pattern of its
+        partial files is not taken (``partial_files``): nothing is removed
+        by it, and no other sign says so."""
+        said = (engine, partials.pattern)
+        if partial_files(partials)[1]:
+            return
+        with self._guard:
+            if said in self._patterns_said:
+                return
+            self._patterns_said.add(said)
+        sys.stderr.write(
+            f"model host: engine '{engine}' names its unfinished downloads {partials.pattern!r}, "
+            "which wfpy does not use: it must be '*.' and an ending that no model file has, "
+            f"such as {HUB_PARTIALS!r}. A download that is stopped leaves its unfinished files "
+            "on the disk\n"
+        )
+        sys.stderr.flush()
 
     def _room_for(
         self, ask: dict[str, Any], job: Job | None, worker: _Worker, model: Any
@@ -10890,9 +11089,7 @@ class Host:
         if loaded is not None:
             return {"loadMs": 0, "engine": engine.name}
         reply: dict[str, Any] = {"loadMs": max(1, load_ms), "engine": engine.name}
-        describe = getattr(engine, "describe", None)
-        if describe is not None:
-            reply.update(describe(model))
+        reply.update(engine.describe(model))
         if job.released:
             reply["madeRoom"] = job.released
         if job.ended:
@@ -11772,7 +11969,10 @@ class Host:
         """``search`` and ``inspect``: a question to the hub of models, in a
         worker of its own (the hub's library and diffusers are an engine's),
         which a cancel kills."""
-        engine = ENGINES.get(str(message.get("engine") or "diffusers"))
+        asked = message.get("engine") or next(
+            (name for name, engine in LIBRARY_ENGINES.items() if engine.answers_the_hub), ""
+        )
+        engine = ENGINES.get(str(asked))
         if engine is None:
             raise HostError("bad-request", f"no engine {message.get('engine')!r}")
         request = self._begin(rid, str(message.get("model") or op), op)
