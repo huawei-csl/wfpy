@@ -312,26 +312,34 @@ def check_class(where: str, spec: Any, options: dict[str, Any], meta: Any) -> No
     decorator names the dialect, what that dialect does not take."""
     medium = gen.output_medium(meta.output_ports)
     if medium == "video":
-        raise TypeError(
-            f"{where} makes images in this version of wfpy: a video agent runs on transport='local'"
-        )
+        with gen.refusal_of("transport"):
+            raise TypeError(
+                f"{where} makes images in this version of wfpy: a video agent runs on "
+                "transport='local'"
+            )
     endpoint = str(getattr(spec, "endpoint", "") or "").strip()
     if endpoint:
         fault = endpoint_fault(endpoint)
         if fault:
-            raise TypeError(f"{where}: endpoint={said_endpoint(endpoint)!r} {fault}")
+            with gen.refusal_of("endpoint"):
+                raise TypeError(f"{where}: endpoint={said_endpoint(endpoint)!r} {fault}")
     api = options.get("api")
     if api is not None and api not in DIALECTS:
-        raise TypeError(f"{where}: option 'api' must be one of {', '.join(DIALECTS)}, not {api!r}")
+        with gen.refusal_of("options", "api"):
+            raise TypeError(
+                f"{where}: option 'api' must be one of {', '.join(DIALECTS)}, not {api!r}"
+            )
     extra = options.get("extra")
     if isinstance(extra, dict):
         fault = extra_fault(extra)
         if fault:
-            raise TypeError(f"{where}: {fault}")
+            with gen.refusal_of("options", "extra"):
+                raise TypeError(f"{where}: {fault}")
     if api is not None:
-        fault = dialect_fault(str(api), options, meta.input_ports, meta.output_ports)
-        if fault:
-            raise TypeError(f"{where}: {fault}")
+        misfit = _dialect_misfit(str(api), options, meta.input_ports, meta.output_ports)
+        if misfit:
+            with gen.refusal_of("options", misfit[0]):
+                raise TypeError(f"{where}: {misfit[1]}")
 
 
 def said_endpoint(endpoint: str) -> str:
@@ -401,6 +409,14 @@ def dialect_fault(
     """What of an agent the dialect ``api`` does not take, or None: an
     option with no field, a mask its edits do not take, a format it does
     not make, a field of ``extra`` that is an option's."""
+    misfit = _dialect_misfit(api, options, input_ports, output_ports)
+    return misfit[1] if misfit else None
+
+
+def _dialect_misfit(
+    api: str, options: dict[str, Any], input_ports: dict[str, Any], output_ports: dict[str, Any]
+) -> tuple[str, str] | None:
+    """`dialect_fault`, after the option it is of."""
     dialect = DIALECTS[api]
     route = _route(dialect, input_ports, options)
     kind = "edits" if route is dialect.edits else "generations"
@@ -412,23 +428,26 @@ def dialect_fault(
                 if other.takes(option)
                 else ""
             )
-            return (
+            return option, (
                 f"option {option!r} is not taken by api={api!r}: the server's {kind} have no "
                 f"such field{beside}, and wfpy does not drop an option"
             )
     roles = gen.image_roles(input_ports, options)
     if "mask" in roles.values() and not route.mask:
-        return f"api={api!r} takes no mask in an edit: remove the input with the role 'mask'"
+        return (
+            "roles",
+            f"api={api!r} takes no mask in an edit: remove the input with the role 'mask'",
+        )
     formats = {FORMATS.get(gen._ext(pd), "") for pd in output_ports.values()}
     for fmt in sorted(formats):
         if fmt not in route.formats:
             makes = " or ".join(_FORMAT_NAMES[f] for f in route.formats)
-            return (
+            return "api", (
                 f"api={api!r} {kind} make {makes} only, and an output port asks for "
                 f"{_FORMAT_NAMES.get(fmt, fmt or 'another format')}"
             )
     if len(formats) > 1 and not _per_port(route):
-        return (
+        return "api", (
             f"api={api!r} makes a firing's images in one request, of one format: give every "
             "output port the same extension"
         )
@@ -442,7 +461,7 @@ def dialect_fault(
         }
         for key in extra:
             if key in owned:
-                return (
+                return "extra", (
                     f"options['extra'][{key!r}] is the field api={api!r} gives "
                     f"options[{owned[key]!r}]: use that option"
                 )

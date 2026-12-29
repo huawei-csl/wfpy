@@ -18,6 +18,7 @@ seeds (``firing_seed``).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -26,6 +27,7 @@ import os
 import re
 import shlex
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -676,6 +678,21 @@ def negative_inputs(options: dict[str, Any], texts: list[str]) -> set[str]:
     return inputs_named(str(negative), texts) if negative else set()
 
 
+@contextlib.contextmanager
+def refusal_of(argument: str, option: Any = None) -> Iterator[None]:
+    """A refusal raised inside is of this argument of the decorator, as the
+    file spells it, and of this option of ``options``: said on the exception,
+    for an editor to show it beside that field (`_agent_source.Verdict`). One
+    inside another says it nearer."""
+    try:
+        yield
+    except (TypeError, ValueError) as exc:
+        if not hasattr(exc, "refused_argument"):
+            exc.refused_argument = argument  # type: ignore[union-attr]
+            exc.refused_option = option if isinstance(option, str) else None  # type: ignore[union-attr]
+        raise
+
+
 def check_agent_class(
     class_name: str, spec: Any, meta: Any, written: dict[str, str] | None = None
 ) -> None:
@@ -687,7 +704,8 @@ def check_agent_class(
     assert transport is not None
     where = f"{class_name}: transport={transport!r}"
     if transport in _NOT_BUILT:
-        raise not_built(where)
+        with refusal_of("transport"):
+            raise not_built(where)
 
     refused = [
         f"{spelled.get(name, name)}=" for name in _REFUSED if _given(getattr(spec, name, None))
@@ -705,30 +723,36 @@ def check_agent_class(
         reason = "a generation model, which takes no conversation and no tools"
         if on_local:
             reason += ", and loads its model itself"
-        raise TypeError(f"{where} runs {reason}: remove {' and '.join(refused + on_local)}.")
+        with refusal_of((refused + on_local)[0].partition("=")[0]):
+            raise TypeError(f"{where} runs {reason}: remove {' and '.join(refused + on_local)}.")
 
     if not str(spec.model or "").strip():
-        if transport == HTTP_MEDIA_TRANSPORT:
+        with refusal_of("model"):
+            if transport == HTTP_MEDIA_TRANSPORT:
+                raise TypeError(
+                    f'{where} needs model=: a [models.<name>] table with engine = "http", '
+                    "'openai/<model>', or the server's model name with endpoint="
+                )
             raise TypeError(
-                f'{where} needs model=: a [models.<name>] table with engine = "http", '
-                "'openai/<model>', or the server's model name with endpoint="
+                f"{where} needs model=: a [models.<name>] table, 'fake', a Hugging Face id or a "
+                "folder"
             )
-        raise TypeError(
-            f"{where} needs model=: a [models.<name>] table, 'fake', a Hugging Face id or a folder"
-        )
 
     medium = output_medium(meta.output_ports)
     if medium is None:
         raise no_medium(where)
     if transport == HTTP_MEDIA_TRANSPORT and medium != "image":
-        raise TypeError(
-            f"{where} makes images in this version of wfpy: a video or audio agent runs on "
-            "transport='local'"
-        )
+        with refusal_of("transport"):
+            raise TypeError(
+                f"{where} makes images in this version of wfpy: a video or audio agent runs on "
+                "transport='local'"
+            )
 
     options = spec.options or {}
-    _check_options(where, transport, medium, options, meta)
-    _check_inputs(where, transport, options, meta)
+    with refusal_of("options"):
+        _check_options(where, transport, medium, options, meta)
+    with refusal_of("options", "roles"):
+        _check_inputs(where, transport, options, meta)
     if transport == HTTP_MEDIA_TRANSPORT:
         from wfpy._http_media_runtime import check_class
 
@@ -757,10 +781,12 @@ def no_medium(where: str) -> TypeError:
 
 def options_on_another_transport(class_name: str, transport: Any) -> TypeError:
     """The refusal of ``options=`` on an agent that is no generation agent."""
-    return TypeError(
+    exc = TypeError(
         f"{class_name}: options= is for a generation agent "
         f"(transport={GENERATION_TRANSPORTS[0]!r}); transport={transport!r} takes none"
     )
+    exc.refused_argument = "options"  # type: ignore[attr-defined]
+    return exc
 
 
 def _given(value: Any) -> bool:
@@ -776,40 +802,46 @@ def _given(value: Any) -> bool:
 def _check_options(where: str, transport: str, medium: str, options: Any, meta: Any) -> None:
     if not isinstance(options, dict):
         raise TypeError(f"{where}: options= must be a dict, not {type(options).__name__}")
-    taken = [key for key, rule in OPTIONS.items() if transport in rule.transports]
     for key, value in options.items():
-        rule = OPTIONS.get(key)
-        if rule is None and key == "residency" and transport == LOCAL_TRANSPORT:
-            raise TypeError(
-                f"{where}: residency is not an option of the agent: it is set in the model's "
-                "table ([models.<name>] residency = ...) or the host's ([hosts.<name>]) of "
-                "connectors.toml, since it is a choice of the host's memory, which every agent "
-                "on the host shares"
-            )
-        if rule is None or transport not in rule.transports:
-            raise TypeError(
-                f"{where}: no option {key!r}; the options it takes are {', '.join(taken)}"
-            )
-        if medium not in rule.media:
-            made = KINDS[medium].made
-            why = _ONE_KIND_WHY.get(medium, {}).get(key)
-            why = f": {why}" if why else ""
-            raise TypeError(
-                f"{where}: option {key!r} is for {' or '.join(rule.media)} agents, and this one "
-                f"makes {made}{why}"
-            )
-        _check_value(where, key, rule, value, transport)
+        with refusal_of("options", key):
+            _check_option(where, transport, medium, key, value)
     if transport == LOCAL_TRANSPORT and "extra" in options:
-        _check_extra(where, options["extra"])
+        with refusal_of("options", "extra"):
+            _check_extra(where, options["extra"])
     size = _parse_size(options["size"]) if "size" in options else None
     if size and any(_ext(pd) == ".mp4" for pd in meta.output_ports.values()):
         width, height = size
         if width % _MP4_MULTIPLE or height % _MP4_MULTIPLE:
-            raise TypeError(
-                f"{where}: an .mp4 file's size must be a multiple of {_MP4_MULTIPLE} each way, not "
-                f"{options['size']!r} "
-                "(the writer would scale it up)"
-            )
+            with refusal_of("options", "size"):
+                raise TypeError(
+                    f"{where}: an .mp4 file's size must be a multiple of {_MP4_MULTIPLE} each "
+                    f"way, not {options['size']!r} (the writer would scale it up)"
+                )
+
+
+def _check_option(where: str, transport: str, medium: str, key: str, value: Any) -> None:
+    taken = [name for name, rule in OPTIONS.items() if transport in rule.transports]
+    rule = OPTIONS.get(key)
+    if rule is None and key == "residency" and transport == LOCAL_TRANSPORT:
+        raise TypeError(
+            f"{where}: residency is not an option of the agent: it is set in the model's "
+            "table ([models.<name>] residency = ...) or the host's ([hosts.<name>]) of "
+            "connectors.toml, since it is a choice of the host's memory, which every agent "
+            "on the host shares"
+        )
+    if rule is None or transport not in rule.transports:
+        raise TypeError(
+            f"{where}: no option {key!r}; the options it takes are {', '.join(taken)}"
+        )
+    if medium not in rule.media:
+        made = KINDS[medium].made
+        why = _ONE_KIND_WHY.get(medium, {}).get(key)
+        why = f": {why}" if why else ""
+        raise TypeError(
+            f"{where}: option {key!r} is for {' or '.join(rule.media)} agents, and this one "
+            f"makes {made}{why}"
+        )
+    _check_value(where, key, rule, value, transport)
 
 
 def _check_value(
@@ -961,10 +993,11 @@ def _check_inputs(where: str, transport: str, options: dict[str, Any], meta: Any
             f"{where}: the role 'control' needs a ControlNet, which this version cannot load"
         )
     if "strength" in options and "reference" not in given:
-        raise TypeError(
-            f"{where}: option 'strength' is how far a result goes from its reference image, "
-            "and the agent has no image input"
-        )
+        with refusal_of("options", "strength"):
+            raise TypeError(
+                f"{where}: option 'strength' is how far a result goes from its reference image, "
+                "and the agent has no image input"
+            )
 
 
 #: A brace group whose head is ``in``, ``param`` or ``out``, in any case and
@@ -994,66 +1027,13 @@ def _check_template(
 ) -> None:
     texts = text_ports(meta.input_ports, options, transport)
     files = given_roles(meta.input_ports, options, transport)
-    params = set(meta.parameters)
     templates = [("prompt", spec.prompt or "")] if spec.use_prompt else []
     if options.get("negative_prompt"):
         templates.append(("negative_prompt", str(options["negative_prompt"])))
     for label, template in templates:
-        for near in _LIKE_A_PLACEHOLDER.finditer(template):
-            if _placeholders().fullmatch(near.group(0)) is None:
-                raise TypeError(
-                    f"{where}: the {label} has {near.group(0)}, which is not a placeholder: "
-                    f"{_VALID_FORM[near.group(1).lower()]}"
-                )
-        for typo in _SEPARATED.finditer(template):
-            head, name = typo.group(1).lower(), typo.group(3)
-            if name in (params if head == "param" else meta.input_ports):
-                raise TypeError(
-                    f"{where}: the {label} has {typo.group(0)}, which is not a placeholder: "
-                    f"write {{{head}.{name}}}"
-                )
-        for unclosed in _UNCLOSED.finditer(template):
-            head, name = unclosed.group(1).lower(), unclosed.group(2)
-            raise TypeError(
-                f"{where}: the {label} has {unclosed.group(0)} with no closing brace: "
-                f"write {{{head}.{name}}}"
-            )
-        for match in _placeholders().finditer(template):
-            kind, name = match.group(1), match.group(2)
-            if kind == "out":
-                raise TypeError(
-                    f"{where}: the {label} names {match.group(0)}; a model writes its "
-                    "outputs and does not read their paths"
-                )
-            if kind == "param":
-                if name is None:
-                    raise TypeError(
-                        f"{where}: the {label} names {{param}}; a parameter needs a name: "
-                        "{param.<name>}"
-                    )
-                if name not in params:
-                    raise TypeError(
-                        f"{where}: the {label} names {match.group(0)}, and the class has no "
-                        f"parameter {name!r}"
-                    )
-                continue
-            if name is None:
-                if len(texts) != 1:
-                    raise TypeError(
-                        f"{where}: the {label} names {{in}}, which needs exactly one text "
-                        f"input; there are {len(texts)}: write {{in.<port>}}"
-                    )
-            elif name in files:
-                what = f"a {files[name]}" if files[name] in FILE_ROLES else "an image"
-                raise TypeError(
-                    f"{where}: the {label} names {match.group(0)}, {what} input, which is "
-                    "not text"
-                )
-            elif name not in texts:
-                raise TypeError(
-                    f"{where}: the {label} names {match.group(0)}, and no text input is "
-                    f"called {name!r}"
-                )
+        of = ("prompt",) if label == "prompt" else ("options", label)
+        with refusal_of(*of):
+            _check_placeholders(where, label, template, meta, texts, files)
     # An input the negative prompt names is used. A prompt that names some
     # inputs must name every other one; a prompt that names none is followed
     # by the inputs the negative prompt does not name (``render``).
@@ -1063,10 +1043,74 @@ def _check_template(
     if named and unused:
         missing = ", ".join(sorted(unused))
         nor = ", and neither does the negative prompt" if negative else ""
+        with refusal_of("prompt"):
+            raise TypeError(
+                f"{where}: the prompt names some text inputs and not {missing}{nor}: an input "
+                "that is never used is a mistake; name it, or remove the port"
+            )
+
+
+def _check_placeholders(
+    where: str, label: str, template: str, meta: Any, texts: list[str], files: dict[str, str]
+) -> None:
+    """The placeholders of a template: each written right, and of an input or
+    a parameter that the class has."""
+    params = set(meta.parameters)
+    for near in _LIKE_A_PLACEHOLDER.finditer(template):
+        if _placeholders().fullmatch(near.group(0)) is None:
+            raise TypeError(
+                f"{where}: the {label} has {near.group(0)}, which is not a placeholder: "
+                f"{_VALID_FORM[near.group(1).lower()]}"
+            )
+    for typo in _SEPARATED.finditer(template):
+        head, name = typo.group(1).lower(), typo.group(3)
+        if name in (params if head == "param" else meta.input_ports):
+            raise TypeError(
+                f"{where}: the {label} has {typo.group(0)}, which is not a placeholder: "
+                f"write {{{head}.{name}}}"
+            )
+    for unclosed in _UNCLOSED.finditer(template):
+        head, name = unclosed.group(1).lower(), unclosed.group(2)
         raise TypeError(
-            f"{where}: the prompt names some text inputs and not {missing}{nor}: an input "
-            "that is never used is a mistake; name it, or remove the port"
+            f"{where}: the {label} has {unclosed.group(0)} with no closing brace: "
+            f"write {{{head}.{name}}}"
         )
+    for match in _placeholders().finditer(template):
+        kind, name = match.group(1), match.group(2)
+        if kind == "out":
+            raise TypeError(
+                f"{where}: the {label} names {match.group(0)}; a model writes its "
+                "outputs and does not read their paths"
+            )
+        if kind == "param":
+            if name is None:
+                raise TypeError(
+                    f"{where}: the {label} names {{param}}; a parameter needs a name: "
+                    "{param.<name>}"
+                )
+            if name not in params:
+                raise TypeError(
+                    f"{where}: the {label} names {match.group(0)}, and the class has no "
+                    f"parameter {name!r}"
+                )
+            continue
+        if name is None:
+            if len(texts) != 1:
+                raise TypeError(
+                    f"{where}: the {label} names {{in}}, which needs exactly one text "
+                    f"input; there are {len(texts)}: write {{in.<port>}}"
+                )
+        elif name in files:
+            what = f"a {files[name]}" if files[name] in FILE_ROLES else "an image"
+            raise TypeError(
+                f"{where}: the {label} names {match.group(0)}, {what} input, which is "
+                "not text"
+            )
+        elif name not in texts:
+            raise TypeError(
+                f"{where}: the {label} names {match.group(0)}, and no text input is "
+                f"called {name!r}"
+            )
 
 
 def gives_text(spec: Any, options: dict[str, Any], texts: list[str]) -> bool:
@@ -1090,6 +1134,7 @@ def _check_a_prompt_is_given(
     if transport == LOCAL_TRANSPORT and given_roles(meta.input_ports, options):
         return
     written = str(spec.prompt or "").strip()
+    name = "prompt"
     if spec.use_prompt:
         said, fix = "the prompt is blank", "write a prompt"
     else:
@@ -1101,10 +1146,11 @@ def _check_a_prompt_is_given(
         other = "a text input the negative prompt does not name"
     else:
         has, other = "the agent has no text input", "a text input"
-    raise TypeError(
-        f"{where}: {said} and {has}, so the model would be given no prompt: {fix}, or give "
-        f"the agent {other}, whose text is then the prompt"
-    )
+    with refusal_of(name):
+        raise TypeError(
+            f"{where}: {said} and {has}, so the model would be given no prompt: {fix}, or give "
+            f"the agent {other}, whose text is then the prompt"
+        )
 
 
 # ── The firing ────────────────────────────────────────────────────────────
