@@ -1273,10 +1273,25 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- Wan 2.2 TI2V-5B's sides are multiples of 32, not 16: its VAE's
+  `scale_factor_spatial` is 16, and the pipeline would make 1280x704 of
+  1280x720 with a warning only. The engine refused it already; `inspect`
+  now says the rule from the configs (`size`'s `multipleOf` and `rule`),
+  the proposal's sentence says 32, and the stand-in reads the VAE's config
+  and rounds as the library does.
+- Six Cosmos pipeline classes build `CosmosSafetyChecker` at their start,
+  which without `cosmos_guardrail` raises once every weight is read: said
+  before any weight as a package of `CLASS_PACKAGES`, in words that say the
+  load, not a prompt, fails. A pipeline whose call needs an argument no
+  agent gives (Cosmos 2.5 Transfer's `controls`, WanAnimate's, Lucy Edit's,
+  SkyReels-V2 video-to-video's) is refused where its class is read, naming
+  the argument.
+- LTX-2 makes sound with its video, which a video agent does not keep: the
+  run and `inspect` say its .mp4 is silent.
 - A package a pipeline class calls at every prompt outside diffusers'
   check that it is installed is said before the load. Wan's image-to-video
-  class (and VACE's, video-to-video's, Animate's, SkyReels-V2's, Helios's,
-  ChronoEdit's, Lucy's and PRX's) calls `ftfy` unguarded, where
+  class (and VACE's, video-to-video's, SkyReels-V2's, Helios's,
+  ChronoEdit's and PRX's) calls `ftfy` unguarded, where
   `WanPipeline` guards it: a host without it loaded Wan 2.2 TI2V-5B whole
   (71.5 s, 21.7 GB) and failed at its first prompt with `NameError: name
   'ftfy' is not defined`, the model released as untrusted. The table

@@ -1383,7 +1383,42 @@ class CogVideoXImageToVideoPipeline(_VideoPipeline):
         return self._video(call, self._frames_made(num_frames), width, height)
 
 
-class WanPipeline(_VideoPipeline):
+class _WanSides:
+    """What Wan's two pipelines share of a video's sides, as diffusers
+    0.43.0: the VAE's spatial factor read from its config
+    (``self.vae.config.scale_factor_spatial``, AutoencoderKLWan's default 8;
+    Wan 2.2 TI2V-5B's VAE says 16), and the call's rounding of the sides
+    down to multiples of that factor times the transformer's patch, with a
+    warning only, after its check of 16."""
+
+    vae: Any
+    transformer: Any
+    vae_scale_factor_spatial: int
+    _checked: int
+
+    @property
+    def _spatial(self) -> int:
+        return int(self.vae.config.get("scale_factor_spatial", 8))
+
+    def _rounded(self, height: int, width: int) -> tuple[int, int]:
+        if height % self._checked or width % self._checked:
+            return height, width  # the check of 16 refuses it (``_video``)
+        patch = self.transformer.config.get("patch_size", [1, 2, 2])
+        h_multiple_of = self.vae_scale_factor_spatial * patch[1]
+        w_multiple_of = self.vae_scale_factor_spatial * patch[2]
+        calc_height = height // h_multiple_of * h_multiple_of
+        calc_width = width // w_multiple_of * w_multiple_of
+        if height != calc_height or width != calc_width:
+            stub.record(
+                "pipe.warning",
+                text=f"`height` and `width` must be multiples of ({h_multiple_of}, "
+                f"{w_multiple_of}) for proper patchification. Adjusting ({height}, {width}) -> "
+                f"({calc_height}, {calc_width}).",
+            )
+        return calc_height, calc_width
+
+
+class WanPipeline(_WanSides, _VideoPipeline):
     _vae = AutoencoderKLWan
     _transformer = WanTransformer3DModel
     _checked = 16
@@ -1420,10 +1455,11 @@ class WanPipeline(_VideoPipeline):
         if num_frames % self.vae_scale_factor_temporal != 1:
             stub.record("pipe.warning", text="`num_frames - 1` has to be divisible by 4")
             num_frames = num_frames // self.vae_scale_factor_temporal * self._temporal + 1
+        height, width = self._rounded(height, width)
         return self._video(call, max(num_frames, 1), width, height)
 
 
-class WanImageToVideoPipeline(_VideoPipeline):
+class WanImageToVideoPipeline(_WanSides, _VideoPipeline):
     """Wan's image to video, as diffusers 0.43.0's: made by its constructor
     of a WanPipeline's modules and its config's ``expand_timesteps`` and
     ``boundary_ratio``, its optional image encoder None; its device and
@@ -1455,6 +1491,9 @@ class WanImageToVideoPipeline(_VideoPipeline):
         stub.record("pipe.made", pipeline=type(self).__name__, by="constructor")
         if vae is not None:
             self.vae = vae
+            # Its spatial factor is the VAE's it is given.
+            self.vae_scale_factor_spatial = self._spatial
+            self.video_processor = VideoProcessor(vae_scale_factor=self._spatial)
         if transformer is not None:
             self.transformer = transformer
             self._device = getattr(transformer, "_device", None)
@@ -1525,6 +1564,7 @@ class WanImageToVideoPipeline(_VideoPipeline):
         if num_frames % self.vae_scale_factor_temporal != 1:
             stub.record("pipe.warning", text="`num_frames - 1` has to be divisible by 4")
             num_frames = num_frames // self.vae_scale_factor_temporal * self._temporal + 1
+        height, width = self._rounded(height, width)
         stub.record("pipe.image_form", expand_timesteps=expand)
         return self._video(call, max(num_frames, 1), width, height)
 
@@ -1580,6 +1620,45 @@ class LTXPipeline(_VideoPipeline):
         call = dict(locals())
         call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
         return self._video(call, self._frames_made(num_frames), width, height)
+
+
+class _SoundingVideoOutput(_VideoOutput):
+    """LTX-2's output (``LTX2PipelineOutput``): its frames and, beside them,
+    the sound its vocoder made (a tensor of (batch, channels, samples))."""
+
+    def __init__(self, frames: list[list[Any]], audio: Any) -> None:
+        super().__init__(frames)
+        self.audio = audio
+
+
+class LTX2Pipeline(LTXPipeline):
+    """LTX-2's call, as diffusers 0.43.0's where the engine reads it: an
+    LTX video whose output carries the sound it made with the frames
+    (``audio``, which the engine does not keep)."""
+
+    def __call__(  # type: ignore[override]
+        self,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int = 512,
+        width: int = 768,
+        num_frames: Any = None,
+        frame_rate: float = 24.0,
+        num_inference_steps: int = 30,
+        guidance_scale: float = 3.0,
+        guidance_rescale: float = 0.0,
+        num_videos_per_prompt: int = 1,
+        generator: Any = None,
+        latents: Any = None,
+        output_type: str = "pil",
+        return_dict: bool = True,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
+        made = self._video(call, self._frames_made(num_frames or 121), width, height)
+        return _SoundingVideoOutput(made.frames, [[[0.0, 0.1]]])
 
 
 class SanaVideoPipeline(_VideoPipeline):

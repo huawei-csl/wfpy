@@ -499,7 +499,10 @@ def lacks_a_class_package(spec: Any, seen: dict[str, bool]) -> bool:
     python = host_python(getattr(spec, "python", None))
     if python in seen:
         return seen[python]
-    modules = sorted({m for needs in _model_host.CLASS_PACKAGES.values() for m, _ in needs})
+    modules = sorted(
+        {m for needs in _model_host.CLASS_PACKAGES.values() for m, _ in needs}
+        - set(_model_host.NOT_LOOKED_FOR_BEFORE_A_RUN)
+    )
     # A venv's interpreter is a link to its base's: the path, not where it
     # leads, names the packages it has.
     if os.path.abspath(python) == os.path.abspath(sys.executable):

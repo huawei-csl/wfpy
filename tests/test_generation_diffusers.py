@@ -6610,6 +6610,7 @@ def _video_pipeline(
         "WanPipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
         "WanImageToVideoPipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
         "LTXPipeline": ("AutoencoderKLLTXVideo", "LTXVideoTransformer3DModel"),
+        "LTX2Pipeline": ("AutoencoderKLLTXVideo", "LTXVideoTransformer3DModel"),
         "SanaVideoPipeline": ("AutoencoderKLWan", "SanaVideoTransformer3DModel"),
         "HunyuanVideo15Pipeline": ("AutoencoderKLCogVideoX", "HunyuanVideo15Transformer3DModel"),
         "StableVideoDiffusionPipeline": (
@@ -7007,13 +7008,13 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
     refused: dict[str, ModelHostError] = {}
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_video_load(ti2v, dtype="float16"), timeout=60)
-        plain = _video_generate(tmp_path, ti2v, {"steps": 1, "size": "64x48", "frames": 9})
+        plain = _video_generate(tmp_path, ti2v, {"steps": 1, "size": "64x64", "frames": 9})
         first = host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
         host.request(plain, timeout=60)
         host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
         for folder in (t2v, embeds):
             host.request(_video_load(folder), timeout=60)
-            request = _video_generate(tmp_path, folder, {"steps": 1, "size": "64x48"})
+            request = _video_generate(tmp_path, folder, {"steps": 1, "size": "64x64"})
             with pytest.raises(ModelHostError) as error:
                 host.request({**request, "inputs": {"reference": picture}}, timeout=60)
             refused[folder.name] = error.value
@@ -7353,7 +7354,7 @@ def test_a_package_a_class_calls_unguarded_is_said_before_any_weight(
     ], lines
     assert lines[4].startswith("    Detail: ") and NO_FTFY in lines[4]
     assert not (tmp_path / "out").exists()
-    assert _run(_video_flow(_director("w", options={"steps": 1, "frames": 9, "size": "64x48"})),
+    assert _run(_video_flow(_director("w", options={"steps": 1, "frames": 9, "size": "64x64"})),
                 tmp_path, source)["Video"]  # fmt: skip
     Path(source).write_text(
         "from wfpy import File, Port, agent, connect, workflow\n\n\n"
@@ -7633,7 +7634,7 @@ def test_a_text_to_video_and_an_image_to_video_agent_of_one_table_share_one_load
     """One table of Wan 2.2 TI2V, an agent of each task: one load, the
     image-to-video form made of its modules for the agent with a
     reference."""
-    options = {"steps": 1, "frames": 9, "size": "64x48"}
+    options = {"steps": 1, "frames": 9, "size": "64x64"}
     film, animate = _director(exts=(".gif",), options=options), _animate(options)
     Subjects = _subjects("waves on a shore")
 
@@ -10303,3 +10304,46 @@ def test_a_dry_looks_events_enter_no_download_state() -> None:
     assert not pending.downloading and pending.last == "downloading"
     pending.mark(event="downloading", progress=(0, None, None, None, None))
     assert pending.downloading
+
+
+def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """LTX-2's call gives the sound it made beside the frames
+    (``LTX2PipelineOutput.audio``): a video agent keeps the frames, and the
+    run says in one line that the .mp4 is silent."""
+    source = _project(tmp_path, stub_python, _video_model(tmp_path, cls="LTX2Pipeline"))
+    options = {"steps": 1, "frames": 9, "size": "64x64"}
+    out = _run(_video_flow(_director(options=options)), tmp_path, source)
+    assert Path(out["Video"][0]).read_bytes().startswith(_HEADS[".mp4"])
+    assert (
+        "[wfpy][agent] f: this model (LTX2Pipeline) makes sound with its video, and a video "
+        "agent of wfpy keeps only the frames: its .mp4 is silent"
+    ) in capsys.readouterr().out
+
+
+def test_wan_2_2_ti2v_takes_sides_of_32_and_says_so(tmp_path: Path, stub_python: str) -> None:
+    """Wan 2.2 TI2V-5B's VAE has a spatial factor of 16, so its sides are
+    multiples of 32 (16 times the transformer's patch of 2), not Wan 2.1's
+    16: the pipeline would make 1280x704 of 1280x720 with a warning only;
+    the engine refuses it before the call, naming the two sizes it takes."""
+    ti2v = _video_pipeline(tmp_path / "models" / "ti2v", cls="WanPipeline", **WAN_TI2V)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(ti2v), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(
+                _video_generate(tmp_path, ti2v, {"steps": 1, "size": "1280x720", "frames": 5}),
+                timeout=60,
+            )
+    assert err.value.code == "bad-options"
+    assert str(err.value) == (
+        "WanPipeline makes frames whose sides are multiples of 32, and size = 1280x720 is not: "
+        "give 1280x704 or 1280x736"
+    )
+    assert _events(tmp_path, "pipe.call") == []
+    from wfpy import _model_host as host_module
+
+    configs = [{"patch_size": [1, 2, 2]}], {"scale_factor_spatial": 16}
+    assert host_module.wan_size_factor("WanPipeline", *configs) == 32
+    assert host_module.wan_size_factor("WanPipeline", [{}], {}) == 16
+    assert host_module.wan_size_factor("CogVideoXPipeline", *configs) is None

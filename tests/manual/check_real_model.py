@@ -853,17 +853,64 @@ def _unguarded_packages(path: Path) -> dict[str, set[str]]:
         for child in ast.iter_child_nodes(node):
             visit(child, inside, guards)
 
+    # The second reading: a class the guard's ``else`` defines in place of
+    # the guarded one, whose ``__init__`` raises ImportError (Cosmos's
+    # ``CosmosSafetyChecker``), made by a pipeline class's ``__init__``: that
+    # class needs the package at its start, the library's own guard or not.
+    stand_ins: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.If) and _is_guard(node.test):
+            for sub in node.orelse:
+                if (
+                    isinstance(sub, ast.ClassDef)
+                    and sub.name in guarded
+                    and _raises_import_error(sub)
+                ):
+                    stand_ins[sub.name] = guarded[sub.name]
+                    _STAND_INS_SEEN.setdefault(guarded[sub.name], set()).add(sub.name)
     pipelines = []
+    made: dict[str, set[str]] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             visit(node, True, False)
         elif isinstance(node, ast.ClassDef):
             if node.name.endswith("Pipeline"):
                 pipelines.append(node.name)
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        made[node.name] = {
+                            stand_ins[n.func.id]
+                            for n in ast.walk(item)
+                            if isinstance(n, ast.Call)
+                            and isinstance(n.func, ast.Name)
+                            and n.func.id in stand_ins
+                        }
             else:
                 visit(node, True, False)
     found -= {"torch_xla", "torch", "diffusers", "transformers", "accelerate"}
-    return {name: set(found) for name in pipelines} if found else {}
+    needs = {name: set(found) | made.get(name, set()) for name in pipelines}
+    return {name: packages for name, packages in needs.items() if packages}
+
+
+#: What the second reading of `_unguarded_packages` found: each package and
+#: the classes diffusers puts in place of its own without it.
+_STAND_INS_SEEN: dict[str, set[str]] = {}
+
+
+def _raises_import_error(cls: ast.ClassDef) -> bool:
+    """Whether a class's ``__init__`` raises ImportError."""
+    return any(
+        isinstance(item, ast.FunctionDef)
+        and item.name == "__init__"
+        and any(
+            isinstance(n, ast.Raise)
+            and isinstance(n.exc, ast.Call)
+            and isinstance(n.exc.func, ast.Name)
+            and n.exc.func.id == "ImportError"
+            for n in ast.walk(item)
+        )
+        for item in cls.body
+    )
 
 
 def _unguarded_packages_hold(host: Any) -> list[str]:
@@ -881,8 +928,19 @@ def _unguarded_packages_hold(host: Any) -> list[str]:
     for name, packages in _UNGUARDED_OFF_WFPYS_CALL.items():
         if library.get(name) == set(packages):
             library.pop(name)
+    # A class wfpy refuses before any weight (a call that needs an argument
+    # no agent gives) needs no entry.
+    for name in list(library):
+        if host._arguments_never_given(getattr(diffusers, name, None)):
+            library.pop(name)
     table = {name: {module for module, _ in needs} for name, needs in host.CLASS_PACKAGES.items()}
     said = []
+    # `MADE_AT_THE_LOAD`, whose words say the class a pipeline makes at its
+    # start: each package of the second reading, with its class.
+    seen = {package: sorted(classes) for package, classes in _STAND_INS_SEEN.items()}
+    named = {package: [cls] for package, cls in host.MADE_AT_THE_LOAD.items()}
+    if seen != named:
+        said.append(f"diffusers makes {seen} at a pipeline's start, MADE_AT_THE_LOAD says {named}")
     for name in sorted(set(library) | set(table)):
         if library.get(name) != table.get(name):
             said.append(
@@ -922,6 +980,8 @@ def _wan_defaults_hold(host: Any) -> list[str]:
         "image_dim": diffusers.WanTransformer3DModel,
         "z_dim": diffusers.AutoencoderKLWan,
         "scale_factor_temporal": diffusers.AutoencoderKLWan,
+        "scale_factor_spatial": diffusers.AutoencoderKLWan,
+        "patch_size": diffusers.WanTransformer3DModel,
         "expand_timesteps": diffusers.WanImageToVideoPipeline,
     }
     said = []
@@ -934,6 +994,21 @@ def _wan_defaults_hold(host: Any) -> list[str]:
             if not hasattr(diffusers, name):
                 said.append(f"diffusers has no {name}")
     said += _image_form_made_as_from_pipe(host)
+    # `wan_size_factor`: the call's own reading of the two configs, and its
+    # rounding down with a warning only.
+    from diffusers.pipelines.wan import pipeline_wan, pipeline_wan_i2v
+
+    for module in (pipeline_wan, pipeline_wan_i2v):
+        text = inspect.getsource(module)
+        for line in (
+            "self.vae_scale_factor_spatial = self.vae.config.scale_factor_spatial",
+            "h_multiple_of = self.vae_scale_factor_spatial * patch_size[1]",
+            "w_multiple_of = self.vae_scale_factor_spatial * patch_size[2]",
+            "calc_height = height // h_multiple_of * h_multiple_of",
+            "logger.warning(",
+        ):
+            if line not in text:
+                said.append(f"{module.__name__} no longer says {line!r}")
     return said
 
 

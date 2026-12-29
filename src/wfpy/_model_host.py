@@ -1902,6 +1902,7 @@ class DiffusersEngine(Engine):
         oom = _oom_types(torch)
         count = len(outputs)
         written: list[dict[str, Any]] = []
+        sound_dropped = False
         steps: Any = None
         # The VAE's tiling and the shift's scheduler are this call's: the
         # load's state is back after it.
@@ -1971,6 +1972,10 @@ class DiffusersEngine(Engine):
                     # the call's frames and the tensors in them).
                     raise failed
                 frames = list((getattr(result, "frames", None) or [[]])[0])
+                if getattr(result, "audio", None) is not None:
+                    # LTX-2's call gives the sound it made with the video
+                    # (`LTX2PipelineOutput.audio`): not kept, and said.
+                    sound_dropped = True
                 del result
                 if not frames:
                     raise HostError("failed", f"{name} made no frame for output {output['port']!r}")
@@ -1995,6 +2000,7 @@ class DiffusersEngine(Engine):
             if shifted is not None:
                 pipe.scheduler = own
         reply: dict[str, Any] = {
+            **({"soundDropped": _sound_dropped(name)} if sound_dropped else {}),
             "outputs": written,
             "steps": steps,
             "pipeline": name,
@@ -3657,7 +3663,20 @@ def _check_kind(named: Any, kind: str, label: str) -> None:
     """Refuse (``unsupported-pipeline``) the class a model names for an
     agent of ``kind``: a video agent's must make frames, take a prompt and
     be cancellable between its steps; an image agent's must not make
-    frames. A load's check, and ``wfpy models search`` and ``inspect``'s."""
+    frames; and no model's may need an argument at every call that no agent
+    of wfpy gives (`_arguments_never_given`). A load's check, and ``wfpy
+    models search`` and ``inspect``'s."""
+    never = _arguments_never_given(named)
+    if never:
+        them = "it" if len(never) == 1 else "them"
+        listed = " and ".join(repr(a) for a in never)
+        raise HostError(
+            "unsupported-pipeline",
+            f"{label}: wfpy cannot run this model. Its pipeline needs {listed} at every call, "
+            f"and an agent of wfpy never gives {them}: it gives a prompt, a picture and a "
+            f"mask. Choose another model. Detail: the call of {_class_name(named)} has no "
+            f"default for {listed}.",
+        )
     if kind == "video":
         _check_cancellable(named, label)
         _check_video_pipeline(named, label)
@@ -3667,6 +3686,25 @@ def _check_kind(named: Any, kind: str, label: str) -> None:
             f"{label}: it is a video model ({named.__name__}), and the agent's output ports "
             "are images: give the agent video output ports (.mp4, .gif)",
         )
+
+
+#: The arguments of a pipeline's call that an agent of wfpy can give: its
+#: prompt, its reference picture, and its mask.
+_GIVEN_ARGUMENTS = ("prompt", "image", "mask_image")
+
+
+def _arguments_never_given(pipe: Any) -> list[str]:
+    """The arguments a pipeline's call takes with no default and that no
+    agent of wfpy gives (Cosmos 2.5 Transfer's ``controls``, Lucy Edit's
+    ``video``): such a call fails at once, after every weight is read."""
+    return [
+        name
+        for name, param in _call_parameters(pipe).items()
+        if name != "self"
+        and param.kind not in (param.VAR_POSITIONAL, param.VAR_KEYWORD)
+        and param.default is inspect.Parameter.empty
+        and name not in _GIVEN_ARGUMENTS
+    ]
 
 
 def _check_video_pipeline(pipe: Any, label: str) -> None:
@@ -4074,6 +4112,29 @@ def _wan_frames_rule(pipeline: str, vae: Any) -> str | None:
     )
 
 
+def wan_size_factor(pipeline: Any, transformers: list[Any], vae: Any) -> int | None:
+    """The number a video's sides must be multiples of for a pipeline of
+    `ROUNDS_FRAMES`, from its configs alone (which ``inspect`` reads on the
+    hub), as the call computes it (``pipeline_wan.py``: the VAE's
+    ``scale_factor_spatial`` times the transformer's patch on each side;
+    it rounds any other size down, with a warning only). 16 for Wan 2.1 and
+    Wan 2.2 A14B, 32 for Wan 2.2 TI2V-5B, whose VAE's factor is 16. None
+    where a config is not read as the library reads it."""
+    if pipeline not in ROUNDS_FRAMES or not transformers:
+        return None
+    try:
+        spatial = _config_number(vae, "scale_factor_spatial", "VAE's")
+    except ConfigNotRead:
+        return None
+    patch = _config_value(transformers[0], "patch_size")
+    if not isinstance(patch, (list, tuple)) or len(patch) != 3:
+        return None
+    sides = [p for p in patch[1:] if isinstance(p, int) and not isinstance(p, bool) and p > 0]
+    if spatial < 1 or len(sides) != 2:
+        return None
+    return spatial * math.lcm(*sides)
+
+
 #: A video pipeline whose call takes no image, and the class of its family
 #: that makes a video from a reference out of the same modules
 #: (`_made_of_its_modules`), where the model's configs say that class can run its
@@ -4091,26 +4152,54 @@ VIDEO_IMAGE_FORMS = {"WanPipeline": "WanImageToVideoPipeline"}
 #: The drift check holds each entry to the library's unguarded use and
 #: every such class of the library to an entry
 #: (``tests/manual/check_real_model.py``, ``_unguarded_packages``).
+#: The packages of `CLASS_PACKAGES` a pipeline makes an object of when it is
+#: made, not at a prompt: Cosmos's ``CosmosSafetyChecker``, which a pipeline's
+#: ``__init__`` builds when it is given none, and which diffusers replaces,
+#: without ``cosmos_guardrail``, by a class whose ``__init__`` raises
+#: ImportError. The drift check reads it (`_unguarded_packages`'s second
+#: reading).
+MADE_AT_THE_LOAD = {"cosmos_guardrail": "CosmosSafetyChecker"}
+_FTFY: tuple[tuple[str, str], ...] = (("ftfy", "ftfy"),)
+_COSMOS_GUARDRAIL: tuple[tuple[str, str], ...] = (("cosmos_guardrail", "cosmos_guardrail"),)
 CLASS_PACKAGES: dict[str, tuple[tuple[str, str], ...]] = {
-    name: (("ftfy", "ftfy"),)
+    name: _FTFY
     for name in (
         "ChronoEditPipeline",
         "HeliosPipeline",
         "HeliosPyramidPipeline",
-        "LucyEditPipeline",
         "PRXPipeline",
         "PRXPixelPipeline",
         "SkyReelsV2DiffusionForcingImageToVideoPipeline",
         "SkyReelsV2DiffusionForcingPipeline",
-        "SkyReelsV2DiffusionForcingVideoToVideoPipeline",
         "SkyReelsV2ImageToVideoPipeline",
         "SkyReelsV2Pipeline",
-        "WanAnimatePipeline",
         "WanImageToVideoPipeline",
         "WanVACEPipeline",
         "WanVideoToVideoPipeline",
     )
+} | {
+    # Each builds its safety checker at its start where the model's folder
+    # gives none: the library's stand-in of `CosmosSafetyChecker` without
+    # cosmos_guardrail raises ImportError there, once every weight is read.
+    name: _COSMOS_GUARDRAIL
+    for name in (
+        "Cosmos2TextToImagePipeline",
+        "Cosmos2VideoToWorldPipeline",
+        "Cosmos2_5_PredictBasePipeline",
+        "Cosmos3OmniPipeline",
+        "CosmosTextToWorldPipeline",
+        "CosmosVideoToWorldPipeline",
+    )
 }
+
+
+#: Packages of `CLASS_PACKAGES` whose absence does not make the check before
+#: a run ask the hub for a model's class (`_models_needed.lacks_a_class_package`):
+#: cosmos_guardrail, which almost no host has, would make every run that may
+#: download a model ask the hub first. A Cosmos model's load still says it
+#: before any weight is read, and `wfpy models needed --sizes` and `inspect`
+#: say it before a download.
+NOT_LOOKED_FOR_BEFORE_A_RUN = ("cosmos_guardrail",)
 
 
 def _classes_loaded(request: dict[str, Any], name: str) -> list[str]:
@@ -4168,6 +4257,25 @@ def packages_lacking(classes: list[str], host_name: str) -> dict[str, Any] | Non
     dists = sorted({n["package"] for n in missing})
     classes = sorted({n["class"] for n in missing})
     are = "is" if len(dists) == 1 else "are"
+    at_load = sorted({d for d in dists if d in MADE_AT_THE_LOAD})
+    at_prompt = [d for d in dists if d not in MADE_AT_THE_LOAD]
+    why = []
+    if at_prompt:
+        users = sorted({n["class"] for n in missing if n["package"] in at_prompt})
+        why.append(
+            f"{' and '.join(users)} calls {' and '.join(at_prompt)} at every prompt without "
+            "checking that it is installed, so the model would load and then fail at its "
+            "first prompt."
+        )
+    if at_load:
+        users = sorted({n["class"] for n in missing if n["package"] in at_load})
+        why.append(
+            f"{' and '.join(users)} makes {' and '.join(at_load)}'s "
+            f"{' and '.join(MADE_AT_THE_LOAD[d] for d in at_load)} when the pipeline is made; "
+            "without the package, diffusers gives a stand-in of that class that raises "
+            "ImportError there, so the load would read every weight and then fail."
+        )
+    del classes
     return {
         "case": "package",
         "packages": dists,
@@ -4175,12 +4283,8 @@ def packages_lacking(classes: list[str], host_name: str) -> dict[str, Any] | Non
         "python": sys.executable,
         "install": f"{sys.executable} -m pip install {' '.join(dists)}",
         "fix": f"Install it in the Python of model host '{host_name}'.",
-        "detail": (
-            f"{' and '.join(dists)} {are} not installed for {sys.executable}. "
-            f"{' and '.join(classes)} calls {' and '.join(dists)} at every prompt without "
-            "checking that it is installed, so the model would load and then fail at its "
-            "first prompt."
-        ),
+        "detail": f"{' and '.join(dists)} {are} not installed for {sys.executable}. "
+        + " ".join(why),
     }
 
 
@@ -4231,6 +4335,8 @@ WAN_CONFIG_DEFAULTS = {
     "image_dim": None,
     "z_dim": 16,
     "scale_factor_temporal": 4,
+    "scale_factor_spatial": 8,
+    "patch_size": (1, 2, 2),
     "expand_timesteps": False,
 }
 
@@ -4609,6 +4715,21 @@ def _check_mp4_writer(host: Host) -> None:
         f"host '{host.name}' ({sys.executable}): an .mp4 file is written through imageio's "
         f"ffmpeg, and {why}: install wfpy[video] in it (or imageio imageio-ffmpeg, where wfpy "
         "is not installed), or give the output port the extension .gif",
+    )
+
+
+#: The components a video pipeline's index names that make sound with its
+#: frames (LTX-2's ``audio_vae`` and ``vocoder``): its call gives the sound
+#: beside the frames, which a video agent does not keep.
+VIDEO_SOUND_PARTS = ("audio_vae", "vocoder")
+
+
+def _sound_dropped(pipeline: str) -> str:
+    """The words of a video model that makes sound with its frames, which a
+    video agent does not keep: said by the run's line and by ``inspect``."""
+    return (
+        f"this model ({pipeline}) makes sound with its video, and a video agent of wfpy keeps "
+        "only the frames: its .mp4 is silent"
     )
 
 
@@ -7614,6 +7735,19 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
             rule = None if isinstance(read, str) else _wan_frames_rule(pipeline, read[2])
             if rule is not None:
                 reply["framesRule"] = rule
+            factor = None if isinstance(read, str) else wan_size_factor(pipeline, read[1], read[2])
+            if factor is not None:
+                reply["sizeMultipleOf"] = factor
+        if (
+            isinstance(pipeline, str)
+            and index is not None
+            and kind == "video"
+            and any(
+                isinstance(index.get(part), list) and index[part] and index[part][0] is not None
+                for part in VIDEO_SOUND_PARTS
+            )
+        ):
+            reply["soundDropped"] = _sound_dropped(pipeline)
     # Its weights: safetensors only, by component, and their variants.
     safetensors = True
     variants: set[str] = set()

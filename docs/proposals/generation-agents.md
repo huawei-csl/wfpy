@@ -3086,7 +3086,20 @@ needs PyTorch, then `diffusers transformers accelerate safetensors Pillow
 sentencepiece protobuf ftfy` (and `imageio imageio-ffmpeg` for MP4). The README lists these under the
 transport. `ftfy` is a package some pipeline classes call at every prompt
 without diffusers' check that it is installed (`_model_host.CLASS_PACKAGES`,
-held to the library by the drift check): a host without it is told before
+held to the library by the drift check); `cosmos_guardrail` is one six Cosmos
+classes make at their start (`MADE_AT_THE_LOAD`: their `__init__` builds a
+`CosmosSafetyChecker` where the folder gives none, and diffusers' stand-in of
+that class without the package raises ImportError once every weight is
+read; the drift check's second reading finds them). It is not looked for
+before a run that may download a model (`NOT_LOOKED_FOR_BEFORE_A_RUN`: almost
+no host has it, and every such run would ask the hub first): the load says
+it before any weight, and so do `models needed --sizes` and `inspect`. A
+class whose call has no default for an argument an agent never gives (a
+prompt, a picture and a mask are what it gives: Cosmos 2.5 Transfer's
+`controls`, WanAnimate's `pose_video` and `face_video`, Lucy Edit's and
+SkyReels-V2 video-to-video's `video`) is refused where its class is read
+(`_arguments_never_given`, `unsupported-pipeline`), by the load, `inspect`
+and `search`, naming the argument, and has no entry. A host without it is told before
 the load, by the check before a run, `models needed`, `list --check`,
 `inspect` (`packages`) and the load itself (`engine-missing`), with the
 line that installs it.
@@ -3666,8 +3679,16 @@ decoded and written, and nothing of it was kept".
 not multiples of the pipeline's factor: the lcm of its video processor's
 `vae_scale_factor`, and its VAE's spatial factor (`vae_scale_factor_spatial`)
 times its transformer's spatial patch (an int, or the last two entries of
-Wan's `[1, 2, 2]`). That is 16 for CogVideoX and Wan, and 32 for LTX, whose
-factor is in its video processor alone. CogVideoX's own check asks only for
+Wan's `[1, 2, 2]`). That is 16 for CogVideoX, Wan 2.1 and Wan 2.2 A14B, 32
+for Wan 2.2 TI2V-5B, whose VAE's `scale_factor_spatial` is 16 (Wan's pipelines
+read it from the VAE's config, and their call rounds any other size down
+with a warning only: 1280x720 would come back as 1280x704), and 32 for LTX,
+whose factor is in its video processor alone. For Wan the same rule is read
+from the configs before any weight (`wan_size_factor`: the VAE's
+`scale_factor_spatial`, `WAN_CONFIG_DEFAULTS` 8 where it is not written,
+times the transformer's `patch_size`; the drift check holds the call's
+lines), and `inspect` says it as `size`'s `multipleOf` and `rule`, its
+example one the model takes. CogVideoX's own check asks only for
 multiples of 8, and a side that is a multiple of 8 and not of 16 is cut by its
 patching.
 
@@ -3688,6 +3709,19 @@ multiple of 8 or one more (1, 8, 9, 16, 17, ..., 48, 49), and changes any
 other), seed ...`. Wan rounds a count with a warning of its own, and LTX's and
 Sana Video's VAEs were not measured: for them the run says the count asked and
 the count written, and no rule.
+
+**A video model's own sound.** LTX-2's call gives the sound it made with the
+frames (`LTX2PipelineOutput.audio`, from its `audio_vae` and `vocoder`). A
+video agent keeps only the frames: the reply says `soundDropped`, the run
+prints one line (`this model (LTX2Pipeline) makes sound with its video, and
+a video agent of wfpy keeps only the frames: its .mp4 is silent`), and
+`inspect` says the same (`soundDropped`, a `sound:` line) for a video model
+whose index names either part (`VIDEO_SOUND_PARTS`). Keeping it needs three
+things this version has not: the waveform at the vocoder's rate written
+beside the frames (the sound writer of audio agents), the .mp4 made with
+both streams by ffmpeg (`-i` the frames' file and the WAV, `-c:v copy
+-c:a aac`, `-shortest`), and an output port that says the file has sound
+(an agent of video and audio kinds at once, which `kind_of` refuses today).
 
 **Guidance and the negative prompt.** CogVideoX decides its guidance inside
 its call (`do_classifier_free_guidance = guidance_scale > 1.0`, a local of the

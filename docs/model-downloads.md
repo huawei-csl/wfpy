@@ -294,9 +294,11 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   does not cast to (an SDXL `vae`), and `packages` where a class the load
   makes calls a package outside diffusers' check that it is installed and
   the host's interpreter lacks it (`_model_host.CLASS_PACKAGES`: Wan's
-  image-to-video, VACE, video-to-video and Animate classes, SkyReels-V2's,
-  Helios's, ChronoEdit's, Lucy's and PRX's call `ftfy` at every prompt;
-  such a model would load whole and fail at its first prompt), with the
+  image-to-video, VACE and video-to-video classes, SkyReels-V2's,
+  Helios's, ChronoEdit's and PRX's call `ftfy` at every prompt, and six
+  Cosmos classes build `cosmos_guardrail`'s safety checker at their start;
+  such a model would load whole and fail at its first prompt or at the end
+  of its load), with the
   line that installs it; a package of the image-to-video form alone is said
   under `image-to-video`, an agent that gives no reference being no
   refusal. The packages are the host's interpreter's to say, so a model of

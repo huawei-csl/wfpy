@@ -1644,3 +1644,98 @@ def test_inspects_look_at_a_pull_is_a_question_not_a_download(
     assert "download_stall_s" not in err, err
     _nothing_in_the_cache(tmp_path)
     assert not list((tmp_path / "tmp").glob("wfpy-dry-look-*"))
+
+
+def test_inspect_says_the_sides_a_wan_model_takes_from_its_configs(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """The multiple a Wan model's sides take is read from its configs (the
+    VAE's ``scale_factor_spatial`` times the transformer's patch): 32 for
+    Wan 2.2 TI2V-5B, 16 for Wan 2.1. ``size`` says it as ``multipleOf`` and
+    a rule, and its example is one the model takes."""
+    import test_generation_diffusers as gd
+
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **gd.WAN_TI2V)
+    _video(tmp_path, "org/t2v", 9, cls="WanPipeline")
+    workspace = _workspace(tmp_path, stub_python)
+    for model, multiple in (("org/ti2v", 32), ("org/t2v", 16)):
+        status, found, _ = _hub(
+            monkeypatch, capsys, "inspect", model, "--workspace", workspace, "--json"
+        )
+        assert status == 0, found
+        size = found["options"]["forms"]["size"]
+        assert size["multipleOf"] == multiple
+        assert size["rule"] == (
+            f"both sides multiples of {multiple}; another size is refused before the first "
+            "step, since the model would make a smaller video"
+        )
+        width, height = (int(v) for v in size["example"].split("x"))
+        assert width % multiple == 0 and height % multiple == 0, size
+
+
+def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name() -> None:
+    """A pipeline whose call has no default for an argument an agent never
+    gives (Cosmos 2.5 Transfer's ``controls``, WanAnimate's ``pose_video``)
+    is refused where its class is read, before any weight, in words that
+    name the argument; and a Cosmos class on a host without
+    cosmos_guardrail is said as the safety checker it makes at its start."""
+    from wfpy import _model_host as host
+
+    class Transfer:
+        def __call__(self, controls: Any, prompt: Any = None, num_frames: int = 93,
+                     callback_on_step_end: Any = None) -> None:  # fmt: skip
+            pass
+
+    assert host._arguments_never_given(Transfer) == ["controls"]
+    with pytest.raises(host.HostError) as err:
+        host._check_kind(Transfer, "video", "org/x")
+    assert err.value.code == "unsupported-pipeline"
+    assert err.value.message == (
+        "org/x: wfpy cannot run this model. Its pipeline needs 'controls' at every call, and an "
+        "agent of wfpy never gives it: it gives a prompt, a picture and a mask. Choose another "
+        "model. Detail: the call of Transfer has no default for 'controls'."
+    )
+    assert "Cosmos2_5_TransferPipeline" not in host.CLASS_PACKAGES
+    for name in ("Cosmos2TextToImagePipeline", "Cosmos2VideoToWorldPipeline"):
+        assert host.CLASS_PACKAGES[name] == (("cosmos_guardrail", "cosmos_guardrail"),)
+    facts = host.packages_lacking(["Cosmos2TextToImagePipeline"], "default")
+    if facts is not None:  # cosmos_guardrail not installed here, as on most hosts
+        assert facts["packages"] == ["cosmos_guardrail"]
+        assert facts["detail"].endswith(
+            "Cosmos2TextToImagePipeline makes cosmos_guardrail's CosmosSafetyChecker when the "
+            "pipeline is made; without the package, diffusers gives a stand-in of that class "
+            "that raises ImportError there, so the load would read every weight and then fail."
+        )
+    assert "cosmos_guardrail" in host.NOT_LOOKED_FOR_BEFORE_A_RUN
+
+
+def test_inspect_says_a_video_model_that_makes_sound_gives_a_silent_mp4(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """A video model whose index names the parts that make sound (LTX-2's
+    ``audio_vae`` and ``vocoder``) makes sound beside its frames, which a
+    video agent does not keep: ``inspect`` says so before any download."""
+    _video(tmp_path, "org/ltx2", 9, cls="LTX2Pipeline",
+           pipeline={"audio_vae": ["diffusers", "AutoencoderKLLTXVideo"],
+                     "vocoder": ["diffusers", "AutoencoderKLLTXVideo"]})  # fmt: skip
+    for part in ("audio_vae", "vocoder"):
+        folder = tmp_path / "hub" / "org--ltx2" / "files" / part
+        folder.mkdir()
+        (folder / "config.json").write_text("{}")
+        _safetensors(folder / "diffusion_pytorch_model.safetensors", 1)
+    _video(tmp_path, "org/ltx", 9, cls="LTXPipeline")
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/ltx2", "--workspace", workspace, "--json"
+    )
+    assert status == 0 and found["verdict"] == "runs", found.get("reason")
+    assert found["soundDropped"] == (
+        "this model (LTX2Pipeline) makes sound with its video, and a video agent of wfpy keeps "
+        "only the frames: its .mp4 is silent"
+    )
+    status, text, _ = _hub(monkeypatch, capsys, "inspect", "org/ltx2", "--workspace", workspace)
+    assert "  sound: this model (LTX2Pipeline) makes sound with its video" in text
+    status, plain, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/ltx", "--workspace", workspace, "--json"
+    )
+    assert status == 0 and "soundDropped" not in plain

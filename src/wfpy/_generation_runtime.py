@@ -1909,6 +1909,10 @@ def invoke_generation(
         unused = reply.get("negativePromptUnused")
         if isinstance(unused, dict):
             say(f"[wfpy][agent] {instance}: {_negative_unused(unused)}")
+        dropped = reply.get("soundDropped")
+        if isinstance(dropped, str):
+            say(f"[wfpy][agent] {instance}: {dropped}")
+            debug_meta["soundDropped"] = dropped
         response = {"outputs": {port: str(written[port]["path"]) for port in written}}
         return json.dumps(response), [], None, debug_meta
     except Exception as exc:  # noqa: BLE001 - the 4-tuple carries it
