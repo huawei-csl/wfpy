@@ -1604,11 +1604,14 @@ def fetch_fault(table: ModelTable, env: Any) -> list[str]:
     """Why wfpy fetches none of the files the table's engine lists, whatever
     lets it download, and what to do, a line each: its token may not be sent
     (`token_fault`), or the environment of its host (``env``, of the host's
-    table) says to use no network."""
+    table) says to use no network, or names a cache that cannot be written."""
     from wfpy._model_host import no_network_said
 
     offline = no_network_said({**os.environ, **dict(env)})
-    return token_fault(table) or ([offline] if offline else [])
+    fault = token_fault(table) or ([offline] if offline else [])
+    if not fault and (store := _store_of(table, env)).looks_shut():
+        fault = [store.shut_said()]
+    return fault
 
 
 def token_fault(table: ModelTable) -> list[str]:
@@ -2656,10 +2659,12 @@ class _DownloadLines:
         lead = f"{self.prefix}: " if self.prefix else "  "
         if event.get("cache") is not None:
             self.last, self.restarts = time.monotonic(), 0
+            again = "wfpy does this once"
+            if event.get("notKept"):
+                again = "wfpy cannot write in that folder, so every run checks them again"
             self.say(
                 f"{self.prefix or named}: checking {_size(event.get('bytesToCheck'))} of files "
-                f"placed by hand, in {os.path.join(str(event['cache']), 'files')}. wfpy does this "
-                "once"
+                f"placed by hand, in {os.path.join(str(event['cache']), 'files')}. {again}"
             )
             return
         self._say_restarts(event, lead)
@@ -2954,9 +2959,7 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
     if found["here"]:
         # Its folder is made at its pull or its load. Every file can be here
         # before it, fetched for another model that lists them too.
-        made = os.path.isdir(found["folder"])
-        path = found["folder"] if made else os.path.join(store.cache, "files")
-        return said("ready", "", True, path=path, **more)
+        return said("ready", "", True, path=store.where(), **more)
     if not found["missing"]:
         placed = int(found["bytesUnchecked"])
         return said("unchecked", f"{_size(placed)} of files placed by hand are not checked yet",
@@ -2974,8 +2977,12 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
 def _listed_pull(table: ModelTable, download: bool) -> dict[str, Any]:
     """The ``pull`` of a model whose files its engine lists: those placed by
     hand are read for their hash, whatever ``download`` says."""
+    from wfpy import _listed_files
+
     assert table.runs_on is not None
+    notes = _listed_files.unwritten()
     return {
+        **({"unwritten": notes} if notes else {}),
         "op": "pull",
         "engine": table.runs_on.host_said(_model_id(table)),
         "name": table.name,
@@ -2991,6 +2998,7 @@ def check_placed(
     in its download process, said by the lines of a download (``prefix``;
     ``say_line`` for another stream than stdout). Its answer to a ``pull``
     that downloads nothing. The caller holds a count of runs."""
+    from wfpy import _listed_files
     from wfpy._model_host_client import REGISTRY, pull
 
     lines = _DownloadLines(prefix, table, host.name, say_line=say_line, in_place=say_line is None)
@@ -2998,6 +3006,8 @@ def check_placed(
     reply: dict[str, Any] = pull(
         started, _listed_pull(table, False), on_event=lines.event, generations=generations
     )
+    # What could not be written beside the files, for `on_disk`.
+    _listed_files.remember(reply.pop("unwritten", {}))
     return reply
 
 
@@ -3045,7 +3055,7 @@ def pull_model(
     download (``downloading``, ``downloaded``) in place of the lines."""
     import types
 
-    from wfpy import connectors
+    from wfpy import _listed_files, connectors
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
     served = connectors.load_models(workspace).get(name)
@@ -3115,6 +3125,7 @@ def pull_model(
             on_event=on_event,
             generations=generations,
         )
+        _listed_files.remember(reply.pop("unwritten", {}))
     finally:
         REGISTRY.run_finished()
     if ours is not None and not reply.get("cached"):

@@ -38,7 +38,9 @@ and Claude Code a turn as well.
   there yourself too: wfpy reads that one whole, once, and says how far it is.
   A server that sends a web page in place of a file, to ask for a login or a
   licence, is said with the address to open. With `HF_HUB_OFFLINE=1` nothing is
-  downloaded.
+  downloaded. A cache that cannot be written, as a team's on a disk mounted
+  read-only, is used as it is: a run checks the files whose check could not be
+  kept there, says so, and downloads nothing into it.
   A token goes to the one server the engine names, and only where your own
   connectors file, kept outside the project, names its variable (`token_env`)
   and the engine is one you installed or named there: a project can neither

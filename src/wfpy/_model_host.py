@@ -6137,7 +6137,9 @@ def _run_download(
     itself says its bytes so far. ``HF_HUB_OFFLINE`` forbids it too: who sets
     it means no network. With ``check`` (bytes) nothing is fetched: the
     files placed there by hand are read for their hash, as long a read as a
-    download is, and the events say ``checkOnly``."""
+    download is, and the events say ``checkOnly``, with ``notKept`` where
+    nothing can be written beside them: what is found is then this process's
+    (`_notes_unwritten`), until the host ends."""
     host = job.host
     lora = request.get("kind") == "lora"
     listed = bool(request.get("files"))
@@ -6178,7 +6180,7 @@ def _run_download(
     if request.get("dryRun"):
         of = {**of, "dryRun": True}
     if check:
-        of = {**of, "checkOnly": True}
+        of = {**of, "checkOnly": True, **({"notKept": True} if request.get("notKept") else {})}
     job.send(
         "downloading",
         model=request.get("model"),
@@ -6255,7 +6257,7 @@ def _run_download(
             asked.update(
                 files=request["files"], engine=request.get("engine"), check=check,
                 tokenOrigin=request.get("tokenOrigin"), cache=partials.folder,
-                partials=partials.pattern,
+                partials=partials.pattern, **_notes_unwritten(),
             )  # fmt: skip
         try:
             proc.stdin.write(json.dumps(asked).encode("utf-8"))
@@ -6285,6 +6287,7 @@ def _run_download(
             if stream is not None:
                 stream.close()
     answer = said.answer
+    _remember_notes(answer)
     if not answer.get("ok"):
         raise HostError(
             str(answer.get("code") or "download-failed"),
@@ -6774,6 +6777,7 @@ def _fetch_listed(
         return text
 
     store = _listed_files()
+    _remember_notes(request)
     try:
         listed = store.Listed(
             str(request.get("engine")), str(request.get("model")), request["files"],
@@ -6781,7 +6785,7 @@ def _fetch_listed(
         )  # fmt: skip
         if request.get("check"):
             listed.check(progress=progress)
-            return {"ok": True, "path": None}
+            return {"ok": True, "path": None, **_notes_unwritten()}
         made = listed.fetch(
             token=token or None, token_origin=request.get("tokenOrigin"), progress=progress
         )
@@ -6791,7 +6795,7 @@ def _fetch_listed(
         sys.stderr.write(hidden(traceback.format_exc()))
         said = hidden(f"{type(exc).__name__}: {exc}")
         return {"ok": False, "code": "download-failed", "message": said}
-    return {"ok": True, "path": made["folder"]}
+    return {"ok": True, "path": made["folder"], **_notes_unwritten()}
 
 
 def _dry_look(engine: Any, request: dict[str, Any], job: Job) -> None:
@@ -9031,7 +9035,9 @@ class _WorkerHost:
         is the pattern of its unfinished files there, which a kill removes,
         and ``written`` the folder whose bytes are what it has fetched."""
         fields = {"request": request, "cache": cache, "partials": partials, "written": written}
-        self._raise_for(self.ask(job.cancel.id, {"ask": "download", **fields}))
+        answer = self.ask(job.cancel.id, {"ask": "download", **fields})
+        self._raise_for(answer)
+        _remember_notes(answer)
 
     def loaded_entries(self) -> list[Any]:
         """The host's models, this worker's among them, for a message."""
@@ -9263,6 +9269,7 @@ def _worker_run(
     request = requests[rid]
     whost._local.rid = rid
     try:
+        _remember_notes(message)
         asked = dict(message.get("request") or {})
         if "besides" in message:
             whost.besides = list(message.get("besides") or [])
@@ -9794,7 +9801,7 @@ class _Worker:
             answers: queue.Queue[dict[str, Any]] = queue.Queue()
             self._calls[wid] = answers
         try:
-            self._write({"id": wid, "op": op, **(fields or {})})
+            self._write({"id": wid, "op": op, **_notes_unwritten(), **(fields or {})})
             deadline = None if timeout is None else time.monotonic() + timeout
             cancelled_at: float | None = None
             killed = False
@@ -10171,13 +10178,14 @@ class WorkerEngine(Engine):
         needed, so no worker is started: the download process does it."""
         store, model = _listed_files(), str(request.get("model") or "")
         cache = store.cache_root(os.environ)
+        _remember_notes(request)
         try:
             listed = store.Listed(self.name, model, files, cache)
             asked = _listed_request(self.name, request, files)
             found = listed.look()
             partials = _listed_partials()
             if found["bytesUnchecked"]:
-                _run_download({**asked, "check": found["bytesUnchecked"]}, job, partials, "")
+                _run_download({**asked, **_check_asked(listed, found)}, job, partials, "")
                 found = listed.look()
             fetched = bool(request.get("download")) and not found["here"]
             if fetched:
@@ -10186,10 +10194,14 @@ class WorkerEngine(Engine):
         except store.Refused as exc:
             raise HostError(exc.code, exc.message) from None
         if not found["here"]:
-            return {"cached": False, "reason": listed_missing(found), "cache": cache}
+            return {
+                "cached": False, "reason": listed_missing(found), "cache": cache,
+                **_notes_unwritten(),
+            }  # fmt: skip
         return {
-            "cached": True, "path": found["folder"], "files": found["filesTotal"],
+            "cached": True, "path": listed.where(), "files": found["filesTotal"],
             "bytes": found["bytesTotal"], "downloaded": fetched, "cache": cache,
+            **_notes_unwritten(),
         }  # fmt: skip
 
     def hub(self, op: str, request: dict[str, Any], job: Job) -> dict[str, Any]:
@@ -11078,6 +11090,28 @@ def _listed_request(
     return {**asked, "engine": engine, "files": files}
 
 
+def _check_asked(listed: Any, found: dict[str, Any]) -> dict[str, Any]:
+    """What asks the download process to read the files placed by hand for
+    their hash (``found``, a look at them)."""
+    kept = not listed.cannot_write()
+    return {"check": found["bytesUnchecked"], **({} if kept else {"notKept": True})}
+
+
+def _notes_unwritten() -> dict[str, Any]:
+    """What this process knows of listed files that could not be written beside
+    them (a cache mounted read-only), as the field ``unwritten`` of a message to
+    another process of the run; no field where there is nothing."""
+    store = sys.modules.get("wfpy_listed_files")
+    notes = store.unwritten() if store is not None else {}
+    return {"unwritten": notes} if notes else {}
+
+
+def _remember_notes(message: dict[str, Any]) -> None:
+    """Take what another process says of them (`_notes_unwritten`)."""
+    if message.get("unwritten"):
+        _listed_files().remember(message["unwritten"])
+
+
 def _listed_partials() -> PartialFiles:
     """Where the unfinished files of a listed fetch are, and the only ones a
     kill of it removes: those that no later fetch goes on from."""
@@ -11104,7 +11138,7 @@ def _listed_folder(
         listed = store.Listed(engine, model, files, store.cache_root(os.environ))
         found = listed.look()
         if found["bytesUnchecked"] and download and (may_fetch or not found["missing"]):
-            download({"check": found["bytesUnchecked"]})
+            download(_check_asked(listed, found))
             found = listed.look()
         if not found["here"] and may_fetch and download:
             download({})
@@ -11562,7 +11596,7 @@ class Host:
                     )
                 finally:
                     job.download_s += time.monotonic() - began
-                return {"ok": True}
+                return {"ok": True, **_notes_unwritten()}
             raise HostError("bad-request", f"no ask {kind!r}")
         except Cancelled:
             return {"ok": False, "code": "cancelled"}

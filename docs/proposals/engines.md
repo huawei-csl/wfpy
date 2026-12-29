@@ -1166,6 +1166,10 @@ kept once.
   inode, so it is read once, and again when it changed. A file that is not the
   listed one is said and not used. A wfpy that waits while another reads a file
   shows how much that one has read, and waits as long as it reads.
+- **A cache that cannot be written is read as it is**: a team's, on a disk
+  mounted read-only. What the read of a file found is kept by the run's
+  processes, which tell one another, and the next run reads it again: one line
+  says so. Nothing is fetched into such a cache.
 - **No other note is written** that such a model is here (The note is for a
   `look`). The look reads those small files and the disk's facts, and no
   weight.

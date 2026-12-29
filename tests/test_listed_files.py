@@ -9,6 +9,7 @@ test (``Server.release``), never for a time.
 from __future__ import annotations
 
 import ast
+import contextlib
 import errno
 import hashlib
 import http.server
@@ -201,7 +202,10 @@ def server(new_server: Callable[[], Server]) -> Server:
 
 
 @pytest.fixture(autouse=True)
-def _plain_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def _plain_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Where a model's links go when its cache takes none.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(lf, "_UNWRITTEN", {})
     for name in list(os.environ):
         if name.lower().endswith("_proxy") or name in (lf.CACHE_ENV, "SSL_CERT_FILE"):
             monkeypatch.delenv(name)
@@ -678,16 +682,102 @@ def test_a_file_that_changes_while_it_is_read_is_not_taken(
     assert not model.look()["here"]
 
 
-@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root may write")
-def test_a_check_that_cannot_be_kept_is_said(tmp_path: Path, server: Server) -> None:
-    model, whole = listed(tmp_path, {"one": server.put("/1", ONE)}), place(tmp_path, ONE)
-    whole.parent.chmod(0o555)
+# ── A cache that cannot be written ────────────────────────────────────────
+
+not_root = pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root writes whatever the rights say"
+)
+
+
+@contextlib.contextmanager
+def shut(cache: Path) -> Iterator[None]:
+    """Nothing can be written in ``cache``, as on a disk mounted read-only, and
+    nothing of it is another at the end."""
+    folders = [cache, *(path for path in cache.rglob("*") if path.is_dir())]
+    there = _tree(cache)
+    for folder in folders:
+        folder.chmod(0o555)
     try:
-        with pytest.raises(lf.Refused, match="could not write down what it found") as refused:
-            model.check()
-        assert "Make that folder writable" in refused.value.message
+        yield
+        assert _tree(cache) == there
     finally:
-        whole.parent.chmod(0o755)
+        for folder in folders:
+            folder.chmod(0o755)
+
+
+def _tree(cache: Path) -> list[tuple[str, int, int]]:
+    paths = sorted(cache.rglob("*"))
+    return [(str(path), path.lstat().st_mtime_ns, path.lstat().st_ino) for path in paths]
+
+
+@not_root
+def test_a_cache_that_cannot_be_written_is_read_as_it_is(tmp_path: Path, server: Server) -> None:
+    """Its files are held to their hash all the same, and what is found is kept
+    by the process: the next one reads them again, or is told."""
+    cache, files = tmp_path / "cache", {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    whole = place(cache, ONE)
+    place(cache, TWO, TWO[::-1])
+    model = listed(cache, files)
+    with shut(cache):
+        assert model.cannot_write() == "Permission denied"
+        state = model.check()
+        assert (state["checked"], state["filesDone"]) == (len(ONE) + len(TWO), 1)
+        look = model.look()
+        assert (look["unchecked"], look["missing"], look["filesHave"]) == ([], ["two"], 1)
+        assert [file["name"] for file in look["wrong"]] == ["two"]
+        assert model.check()["checked"] == 0
+        found = json.loads(json.dumps(lf.unwritten()))
+        lf._UNWRITTEN.clear()  # another process, which knows nothing
+        assert model.look()["unchecked"] == ["one", "two"]
+        lf.remember(found)
+        assert model.look() == look
+    # What was found is of the file as it was.
+    whole.write_bytes(ONE[::-1])
+    assert model.look()["unchecked"] == ["one"]
+    whole.unlink()
+    assert model.look()["missing"] == ["one", "two"]
+
+
+def test_a_note_that_cannot_be_written_stops_nothing(tmp_path: Path, server: Server) -> None:
+    """The cache takes the files, and not what was found of one."""
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    place(tmp_path, TWO)
+    for body in (ONE, TWO):
+        (tmp_path / "files" / f"{sha(body)}.checked" / "in-the-way").mkdir(parents=True)
+    folder = Path(listed(tmp_path, files).fetch()["folder"])
+    assert (folder / "one").read_bytes() == ONE and (folder / "two").read_bytes() == TWO
+    assert server.ranges_asked() == [None]
+    assert set(lf.unwritten()) == {str(tmp_path / "files" / sha(body)) for body in (ONE, TWO)}
+    assert not [name for name in os.listdir(tmp_path / "files") if name.endswith(".tmp")]
+
+
+@not_root
+@pytest.mark.parametrize("cache", ["with-a-file", "empty", "not-there"])
+def test_a_fetch_into_a_cache_that_cannot_be_written_asks_for_nothing(
+    tmp_path: Path, server: Server, cache: str
+) -> None:
+    place(tmp_path / "team" / "cache", TWO)
+    if cache != "with-a-file":
+        (tmp_path / "team" / "cache" / "files" / sha(TWO)).unlink()
+        (tmp_path / "team" / "cache" / "files").rmdir()
+    if cache == "not-there":
+        (tmp_path / "team" / "cache").rmdir()
+    model = listed(
+        tmp_path / "team" / "cache", {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    )
+    assert not model.looks_shut()
+    with shut(tmp_path / "team"):
+        assert model.looks_shut()
+        with pytest.raises(lf.Refused) as refused:
+            model.fetch()
+    assert (refused.value.code, refused.value.message) == (
+        "download-failed",
+        f"wfpy cannot write in {tmp_path / 'team' / 'cache' / 'files'}, where it keeps such files, "
+        "so it downloaded nothing. Name another folder in WFPY_MODEL_CACHE, or ask whoever owns "
+        "that one to put the missing files there. Detail: Permission denied.",
+    )
+    assert not server.asked
+    assert not model.looks_shut() and model.fetch()["filesDone"] == 2
 
 
 @pytest.mark.parametrize(
@@ -1533,7 +1623,7 @@ def test_an_error_of_the_disk_is_not_the_networks(
         model.fetch()
     assert len(server.asked) == 1  # asking again would not help
     (tmp_path / "taken").write_text("a file")
-    with pytest.raises(lf.Refused, match="could not be written"):
+    with pytest.raises(lf.Refused, match="cannot write in .* Detail: Not a directory"):
         listed(tmp_path / "taken", {"one": server.put("/1", ONE)}).fetch()
 
 

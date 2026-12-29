@@ -44,6 +44,7 @@ Once it has answered, every `downloading` event (one a second) carries:
 | `waiting` | string or null, or absent | only on such a download: the file that another wfpy is downloading now, which this one waits for; null when it waits for none. `bytesDone` counts what the other one has written of it. Where the other one reads it for its hash, `checking` says so, and how much it has read |
 | `bytesToCheck` | int, or absent | only on such a download: the size of the files placed by hand (below) that are read for their hash first. `bytesChecked` of `bytesToCheck` is how far that is |
 | `checkOnly` | true, or absent | present only on the events of a check of files placed by hand, which downloads nothing (below) |
+| `notKept` | true, or absent | present only on the events of such a check in a folder wfpy cannot write in: what it finds is not kept, and every run checks again (below) |
 | `dryRun` | true, or absent | present only on the events of a dry look (`wfpy models needed --sizes`), which fetches nothing; a reader of a download's progress passes them by |
 
 Every `downloading` event has `bytes` and `seconds`, as before these fields
@@ -121,6 +122,22 @@ With `--json-lines` a check has its `start` and its `progress` lines, and a
 download that follows it has no second `start`. `end` says `downloaded` false
 where the check was all there was to do, and its `restarted` has what the check
 found too. `needed` and `list --check` write the lines of a check on stderr.
+
+**A cache that cannot be written**, as a team's on a disk mounted read-only, is
+read as it is, and nothing is changed there. A file with no `.checked` note, or
+with one of another file (a copied cache has a new inode and new times), is
+read for its hash and used. What was found is kept for that run alone, the
+check's first line says so with the folder, and its events have `notKept`:
+
+```text
+hum: checking 10.7 GB of files placed by hand, in /team/models/files. wfpy cannot write in that folder, so every run checks them again
+```
+
+Where whoever owns the cache runs `wfpy models pull` once in it, the notes are
+written and no run checks again. Nothing is downloaded into such a cache: a
+model that misses a file is refused before a byte is asked for, by a pull, by a
+run before it starts, whatever lets it download, and by `needed` and `list
+--check`, with what to do in `fix`.
 
 ## `wfpy models pull NAME --json-lines`
 
@@ -368,14 +385,14 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   them; `path`, where it is here: its folder, or the folder of all such files
   where they came with another model and its own is not made yet. `pull` and `mayDownload` are as
   for every other model, and so is a run whose files are missing. Files placed
-  by hand and not read yet are in `reason` too, beside those missing. Two cases
+  by hand and not read yet are in `reason` too, beside those missing. Three cases
   have `fix`, what to do as a list of lines, with `pull` null and `mayDownload`
   not allowed, `--allow-model-download` included. In one the model's table
   names a token (`token_env`) that wfpy does not send, since a project's file
   names it, or since the engine, which says which server gets it, is the
   project's own and not one the user has (docs/proposals/engines.md, Trust and
-  safety). In the other the host's environment says to use no network
-  (`HF_HUB_OFFLINE`). An engine that looks for its files itself (`answers` has `look`) gives its model
+  safety). In another the host's environment says to use no network
+  (`HF_HUB_OFFLINE`), and in the last its cache cannot be written. An engine that looks for its files itself (`answers` has `look`) gives its model
   the state `unchecked`, which refuses nothing: its code runs only in a run
   that loads the model. An engine that lists no files and has no `look` needs
   none, and is left out. `list --check` says the same of the model's table.

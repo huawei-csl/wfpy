@@ -30,7 +30,17 @@ import pytest
 import wfpy
 from test_engine_door import _FLOW, CODE, DATA, _engine, _log, _run, _wfpy
 from test_engine_door import _no_connectors_of_this_machine as _no_connectors_of_this_machine
-from test_listed_files import SECRET, Server, _plain_environment, redirect, sha, stalls_after, until
+from test_listed_files import (
+    SECRET,
+    Server,
+    _plain_environment,
+    not_root,
+    redirect,
+    sha,
+    shut,
+    stalls_after,
+    until,
+)
 from test_listed_files import new_server as new_server
 from test_listed_files import server as server
 from test_listed_files import status as answers
@@ -260,7 +270,7 @@ def test_a_pull_says_the_fields_of_the_contract(project: Project) -> None:
     with its fields, those of a hub's download among them. The server sends
     the rest of the file once a line has said how far it is."""
     contract = Path(__file__).parents[1].joinpath("docs", "model-downloads.md").read_text()
-    table = set(re.findall(r"^\| `(\w+)` \|", contract, re.M)) - {"dryRun", "checkOnly"}
+    table = set(re.findall(r"^\| `(\w+)` \|", contract, re.M)) - {"dryRun", "checkOnly", "notKept"}
     project.server.answers["/net"] = [stalls_after(PART)]
     proc = project.start("models", "pull", "hum", "--json-lines")
     lines = []
@@ -985,6 +995,160 @@ def test_a_disk_that_gives_nothing_ends_a_check_and_is_named(
         "was stopped. A file it read to its end is not read again: look at that disk, then run "
         "the same command again"
     )
+
+
+# ── A cache that cannot be written ──────────────────────────────────────
+
+
+def _checked_again(project: Project, lead: str, *, size: str = "3 MB") -> list[str]:
+    files = project.cache / "files"
+    return [
+        f"{lead}: checking {size} of files placed by hand, in {files}. wfpy cannot write in that "
+        "folder, so every run checks them again",
+        f"{lead}: checked {size} in N s",
+    ]
+
+
+@not_root
+@pytest.mark.parametrize("by", ["the-check-before-a-run", "the-load"])
+@pytest.mark.parametrize("filled", ["by-a-pull-and-copied"])
+def test_a_run_uses_a_cache_that_cannot_be_written(
+    project: Project,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    hosts: list[ModelHost],
+    by: str,
+    filled: str,
+) -> None:
+    """A team's models on a disk mounted read-only: read for their hash once a
+    run, which says why, and loaded. Nothing there changes."""
+    before = by == "the-check-before-a-run"
+    if filled == "by-hand":
+        project.place()
+    else:
+        assert _wfpy(capfd, "models", "pull", "hum")[0] == 0
+        for name in (sha(NET), sha(VOICE)):  # a copy is another file than its note says
+            os.utime(project.cache / "files" / name)
+    asked, hosts[:] = len(project.server.asked), []
+    with shut(project.cache):
+        for run in (1, 2):
+            lf._UNWRITTEN.clear()  # another process
+            capfd.readouterr()
+            assert _run(project.folder, tmp_path / "runs", allow_missing_models=not before)["Sound"]
+            said = _timeless(capfd.readouterr().out)
+            lines = _checked_again(project, "[wfpy] hum" if before else "[wfpy][agent] hum")
+            assert [line for line in said if "check" in line] == lines
+            assert len(hosts) == run
+    assert len(project.server.asked) == asked
+    for load in _log(project.engine, "load"):
+        given = Path(load["request"]["folder"])
+        assert (given / "net.bin").read_bytes() == NET
+        there = given.is_relative_to(project.cache)
+        assert there == (filled != "by-hand") and given.is_relative_to(tmp_path)
+
+
+@not_root
+@pytest.mark.parametrize("left", ["missing", "another"])
+def test_nothing_is_downloaded_into_a_cache_that_cannot_be_written(
+    project: Project, tmp_path: Path, capfd: pytest.CaptureFixture[str], left: str
+) -> None:
+    """Said alike by every command, and by a run before it starts, whatever
+    lets it download. A file that is not the right one is read once for all."""
+    project.place(voice=VOICE[::-1])
+    if left == "missing":
+        (project.cache / "files" / sha(VOICE)).unlink()
+    project.tables("[models.hum]", "download = true", file=project.user)
+    files = project.cache / "files"
+    fix = (
+        f"wfpy cannot write in {files}, where it keeps such files, so it downloaded nothing. Name "
+        "another folder in WFPY_MODEL_CACHE, or ask whoever owns that one to put the missing files "
+        "there."
+    )
+    with shut(project.cache):
+        status, said = _wfpy(capfd, "models", "needed", "flow.py", "--json")
+        found, end = json.JSONDecoder().raw_decode(said)
+        (row,) = found["needed"]
+        assert (status, row["state"], row["fix"], row["pull"]) == (1, "not-cached", [fix], None)
+        assert not row["mayDownload"]["allowed"] and not found["startsRun"]
+        checked = said[end:].count("every run checks them again")
+        assert checked == (1 if left == "another" else 0)
+        said = _wfpy(capfd, "models", "list", "--check", "--json")[1]
+        (listed,) = json.loads(said)["models"]
+        assert (listed["reason"], listed["fix"]) == (row["reason"], [fix])
+        for granted in (False, True):
+            with pytest.raises(ModelsMissing) as refused:
+                _run(project.folder, tmp_path / "runs", allow_model_download=granted)
+            lines = str(refused.value).splitlines()
+            assert lines[2:] == [
+                f"    Detail: {row['reason']}.", f"    {fix}", "  Then start the run again."
+            ]  # fmt: skip
+        status, said = _wfpy(capfd, "models", "pull", "hum")
+        assert (status, said) == (
+            1, f"Error: the model 'hum' is not on this machine: {row['reason']}\n  {fix}\n"
+        )  # fmt: skip
+        if left == "another":
+            # The pull is the first to read it: no second look before it stops.
+            lf._UNWRITTEN.clear()
+            status, said = _wfpy(capfd, "models", "pull", "hum", "--json-lines")
+            lines = [json.loads(line) for line in said.splitlines()]
+            read = [line["bytesChecked"] for line in lines if line["event"] == "progress"]
+            assert max(read) == TOTAL and all(line["checkOnly"] for line in lines[1:-1])
+            assert (status, lines[-1]["code"]) == (1, "download-failed")
+            assert lines[-1]["message"] == f"hum: {fix} Detail: Permission denied."
+    assert not project.server.asked and not (tmp_path / "runs").exists()
+
+
+@not_root
+def test_a_check_that_cannot_be_kept_says_so_to_an_editor(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project.place()
+    with shut(project.cache):
+        status, said = _wfpy(capsys, "models", "pull", "hum", "--json-lines")
+        assert "checking" not in _wfpy(capsys, "models", "pull", "hum")[1]  # one process
+    lines = [json.loads(line) for line in said.splitlines()]
+    assert status == 0 and {line["notKept"] for line in lines[1:-1]} == {True}
+    assert (lines[-1]["outcome"], lines[-1]["path"]) == ("done", str(project.cache / "files"))
+    # One that is kept says nothing of it.
+    lf._UNWRITTEN.clear()
+    said = _wfpy(capsys, "models", "pull", "hum", "--json-lines")[1]
+    lines = [json.loads(line) for line in said.splitlines()]
+    assert [line["event"] for line in lines[:2]] == ["start", "progress"]
+    assert not [line for line in lines if "notKept" in line]
+
+
+def test_a_pull_whose_notes_cannot_be_written_is_whole_all_the_same(
+    project: Project, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The disk takes the files, and not what was found of them."""
+    for body in (NET, VOICE):
+        (project.cache / "files" / f"{sha(body)}.checked" / "in-the-way").mkdir(parents=True)
+    status, said = _wfpy(capsys, "models", "pull", "hum")
+    assert status == 0 and "hum: pulled: 2 files, 3 MB, in " in said, said
+    assert len(project.server.asked) == 2
+
+
+@not_root
+def test_a_file_of_two_models_is_read_once_in_a_cache_that_cannot_be_written(
+    project: Project, server: Server, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Each model of ``list --check`` has a host of its own, which is told what
+    the one before it found."""
+    other = b"other" * 60_000
+    entry = server.put("/other", other)
+    data = _data(server) + (
+        f'[files."other.bin"]\nurl = "{entry["url"]}"\nbytes = {entry["bytes"]}\n'
+        f'sha256 = "{entry["sha256"]}"\n[models.tall]\nfiles = ["net.bin", "other.bin"]\n'
+    )
+    _engine(project.engine, CODE + ENVIRON, data)
+    project.tables('model = "small"', "[models.zoom]", 'engine = "tones"', 'model = "tall"')
+    project.place()
+    (project.cache / "files" / sha(other)).write_bytes(other)
+    with shut(project.cache):
+        status, said = _wfpy(capfd, "models", "list", "--check")
+    lines = [line for line in _timeless(said) if "check" in line]
+    assert status == 0, said
+    assert lines == _checked_again(project, "hum") + _checked_again(project, "zoom", size="293 KB")
 
 
 # ── A run ───────────────────────────────────────────────────────────────
