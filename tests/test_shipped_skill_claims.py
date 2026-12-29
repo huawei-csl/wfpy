@@ -3170,7 +3170,7 @@ class TestGenerationModels:
         flow = _flow(_illustrator("vega"))
         with pytest.raises(ModelsMissing) as refused:
             _run(flow, tmp_path, source)
-        assert "Fetch them first:               wfpy models pull vega" in str(refused.value)
+        assert "Download it now:           wfpy models pull vega" in str(refused.value)
         assert not (tmp_path / "out").exists()
         out = _run(flow, tmp_path, source, allow_model_download=True)
         assert Path(out["Image"][0]).is_file()

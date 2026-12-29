@@ -65,10 +65,14 @@ from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
 # installed; ``WanPipeline`` checks it before its use, its image-to-video
 # class does not (``pipeline_wan_i2v.py``'s ``basic_clean``), and fails at
 # its first prompt without it (`_model_host.CLASS_PACKAGES`).
+_FTFY_BROKEN: Exception | None = None
 try:
     import ftfy
-except ImportError:
-    pass
+except Exception as _exc:  # noqa: BLE001 - present and broken: the lazy module's error
+    import importlib.util as _util
+
+    if _util.find_spec("ftfy") is not None:
+        _FTFY_BROKEN = _exc
 
 
 def _basic_clean(text: Any, guarded: bool) -> Any:
@@ -1785,3 +1789,24 @@ def _load(cls: Any, path: str, kwargs: dict[str, Any]) -> Any:
         with builtins.open(config, encoding="utf-8") as fp:
             made.scheduler = globals()[scheduler[1]].from_config(json.load(fp))
     return made
+
+
+# A package present but broken at its import: the library finds its spec
+# (``is_ftfy_available``), and each module that imports it raises at its
+# first use, through the lazy module (``utils/import_utils.py``'s
+# ``_LazyModule._get_module``, whose words the drift check holds).
+_LAZY_MODULES = {
+    "WanPipeline": "pipelines.wan.pipeline_wan",
+    "WanImageToVideoPipeline": "pipelines.wan.pipeline_wan_i2v",
+}
+if _FTFY_BROKEN is not None:
+    for _name in _LAZY_MODULES:
+        globals().pop(_name, None)
+
+    def __getattr__(name: str) -> Any:
+        if name in _LAZY_MODULES:
+            raise RuntimeError(
+                f"Failed to import diffusers.{_LAZY_MODULES[name]} because of the following "
+                f"error (look up to see its traceback):\n{_FTFY_BROKEN}"
+            )
+        raise AttributeError(f"module diffusers has no attribute {name}")

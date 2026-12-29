@@ -491,7 +491,7 @@ def test_inspect_of_a_video_model_says_its_forms_and_frames(
     assert status == 0, err
     assert (found["kind"], found["form"], found["verdict"]) == ("video", "text-to-video", "runs")
     assert found["forms"]["image-to-video"]["verdict"] == "refused"
-    assert "takes no image" in found["forms"]["image-to-video"]["reason"]
+    assert "takes no input image" in found["forms"]["image-to-video"]["reason"]
     assert "frames" in found["options"]["taken"] and "fps" in found["options"]["taken"]
     assert found["variants"] == [] and "variant" not in found["table"]["lines"]
     # A variant it has not: one error line, no table that names it.
@@ -539,7 +539,8 @@ def test_inspect_says_image_to_video_of_a_text_to_video_model_from_its_configs(
     assert {"frames", "fps", "size"} <= set(ti2v["options"]["taken"])
     assert (t2v["verdict"], t2v["code"]) == ("refused", "unsupported-pipeline")
     assert t2v["reason"] == (
-        "org/t2v: WanPipeline takes no image, which a reference image gives, and its transformer "
+        "org/t2v: this model makes video from text only: it cannot make video from a picture. "
+        "Detail: WanPipeline takes no input image, and its transformer "
         "takes 16 channels, and WanImageToVideoPipeline gives it 36: the latents, the first "
         "frame's mask and the reference's latents (its model_index.json sets no expand_timesteps)"
     )
@@ -642,8 +643,10 @@ def test_inspect_counts_the_weights_at_a_dtype_asked_and_says_which_parts_take_o
     )  # fmt: skip
     assert status == 1 and out == ""
     assert (
-        "StableDiffusionXLPipeline takes no dtype of its own for its vae: its code does not cast"
+        "the table sets a dtype for the part 'vae', but this model cannot run that part at a "
+        "dtype of its own"
     ) in err
+    assert "Detail: StableDiffusionXLPipeline does not cast between its vae" in err
     assert "[models.vega]" in err
     status, _, err = _hub(
         monkeypatch, capsys, "inspect", "org/vega", "--dtype", "half", "--workspace", workspace
@@ -1484,6 +1487,20 @@ def test_inspect_says_the_packages_a_class_calls_unguarded_and_whether_the_host_
             monkeypatch, capsys, "inspect", "org/ti2v", "--workspace", workspace, "--json"
         )
         assert (status, ti2v["verdict"]) == (0, "runs"), ti2v
+        # The form of an agent that gives it a picture is refused as its
+        # load is, on a host without the package (one rule with the run's).
+        _, form, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/ti2v", "--task", "image-to-video",
+            "--workspace", workspace, "--json",
+        )  # fmt: skip
+        said = form["forms"]["image-to-video"]
+        if installed:
+            assert (form["verdict"], said["verdict"]) == ("runs", "runs"), form
+        else:
+            assert (form["verdict"], said["verdict"], said["code"]) == (
+                "refused", "refused", "engine-missing"
+            ), form  # fmt: skip
+            assert "is missing the Python package 'ftfy'" in said["reason"]
         assert ti2v["packages"] == [
             {"class": "WanImageToVideoPipeline", "form": "image-to-video", "package": "ftfy",
              "installed": installed}
@@ -1500,10 +1517,11 @@ def test_inspect_says_the_packages_a_class_calls_unguarded_and_whether_the_host_
         else:
             assert (i2v["verdict"], i2v["code"]) == ("refused", "engine-missing")
             assert "WanImageToVideoPipeline calls ftfy at every prompt" in i2v["reason"]
+            assert "is missing the Python package 'ftfy', which this model needs." in i2v["reason"]
             _, lines, _ = _hub(monkeypatch, capsys, "inspect", "org/ti2v", "--workspace", workspace)
             assert (
-                "needs ftfy (WanImageToVideoPipeline, its image-to-video form): not installed "
-                "for the host's interpreter" in lines
+                "needs the Python package ftfy to make video from a picture: not installed in "
+                "the model host's Python (detail: WanImageToVideoPipeline calls it)" in lines
             ), lines
 
 

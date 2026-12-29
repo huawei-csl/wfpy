@@ -919,6 +919,14 @@ def cmd_models(args: argparse.Namespace) -> None:
         try:
             for row in tables["models"]:
                 row.update(_model_check(row, args.workspace))
+                # The host's facts become the refusals' plain words.
+                parts = row.pop("refusedAtLoadParts", None)
+                if row.get("refusedAtLoad"):
+                    from wfpy._models_needed import refusals_of
+
+                    row["refusals"] = refusals_of(
+                        {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
+                    )
             for row in tables["loras"]:
                 row.update(_lora_check(row, args.workspace))
         except KeyboardInterrupt:
@@ -951,9 +959,10 @@ def cmd_models(args: argparse.Namespace) -> None:
         if "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
-        for what, why in (row.get("refusedAtLoad") or {}).items():
-            whom = _REFUSED_WHOM.get(what, what)
-            print(f"{'':<47} {whom} is refused at its load: {why}")
+        from wfpy._models_needed import refusal_lines
+
+        for line in refusal_lines(row.get("refusals") or []):
+            print(f"{'':<45} {line}")
         if isinstance(row.get("unfinished"), dict):
             print(f"{'':<47} {_unfinished_said(row['name'], row['unfinished'])}")
         print(f"{'':<47} {row['file']}")
@@ -993,15 +1002,6 @@ def cmd_models(args: argparse.Namespace) -> None:
         print(grant.said())
     if status:
         sys.exit(status)
-
-
-#: What ``list --check`` says a key of ``refusedAtLoad`` refuses, a table
-#: being no agent.
-_REFUSED_WHOM = {
-    "image-to-video": "an agent that gives it a reference image",
-    "dtype": "its dtype",
-    "packages": "every agent of it",
-}
 
 
 def _models_needed(args: argparse.Namespace) -> None:
@@ -1046,6 +1046,11 @@ def _models_needed(args: argparse.Namespace) -> None:
             # The hub is asked as a run that may download the model asks it
             # (what its load refuses, `hubLook`), and more: every model's.
             _models_needed._look_on_the_hub(needed, every=True)
+        else:
+            # The hub only where a host lacks a package a class calls
+            # unguarded, as the run reads it; a reference or a dtype by part
+            # of a model not here is said `refusedUnread`.
+            _models_needed._look_on_the_hub(needed, asked=False)
         # A folder on the disk, and a model whose note of the library's
         # verdict holds, are said without a host.
         left = _models_needed.look_here(needed, only_held_back=False)
@@ -1074,6 +1079,7 @@ def _models_needed(args: argparse.Namespace) -> None:
 def _needed_said(needed: Any) -> None:
     """``wfpy models needed`` as lines for a person."""
     from wfpy._generation_runtime import _size
+    from wfpy._models_needed import refusal_lines, refusals_of
 
     if not needed.entries and not needed.unread:
         print(f"{needed.workflow}: no local generation agent needs a model to fetch")
@@ -1089,9 +1095,8 @@ def _needed_said(needed: Any) -> None:
             f"{row['kind']} {row['name']} ({row['model']}{revision}), host {row['host']}, "
             f"for {agents}: {said}" + (f": {row['reason']}" if row.get("reason") else "")
         )
-        for what, why in (row.get("refusedAtLoad") or {}).items():
-            whom = row.get("referenceFrom") if what == "image-to-video" else row["agents"]
-            print(f"    refused at its load for {', '.join(whom or [])}: {why}")
+        for line in refusal_lines(refusals_of(row)):
+            print(f"  {line}")
         if isinstance(row.get("unfinished"), dict):
             print(f"    {_unfinished_said(row['name'], row['unfinished'])}")
         if row.get("filesTotal") is not None:
@@ -1497,7 +1502,8 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
                 checked["reason"] = found["reason"]
             return checked
         if refused:
-            found["refusedAtLoad"] = refused
+            found["refusedAtLoad"] = dict(refused)
+            found["refusedAtLoadParts"] = dict(refused.parts)
         return found
     return asked(lambda: pull_model(row["name"], workspace=workspace, download=False, asks=asks))
 

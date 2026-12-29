@@ -697,6 +697,8 @@ def drift() -> int:
     differences += _unguarded_packages_hold(host)
     checked += 1
     differences += _sound_pipelines_hold(host)
+    checked += 1
+    differences += _lazy_import_error_holds()
     checked += 2
     differences += _download_progress_holds()
     differences += _hub_cache_rule_holds()
@@ -914,6 +916,25 @@ def _sound_pipelines_hold(host: Any) -> list[str]:
     for cls in classes:
         if host._makes_frames(cls) and host._makes_sound(cls):
             said.append(f"{cls.__name__} makes frames and is read as a sound pipeline")
+    return said
+
+
+def _lazy_import_error_holds() -> list[str]:
+    """The stand-in's error for a class whose module imports a package that
+    is present and broken (``diffusers.__getattr__`` of the stubs): the
+    lazy module's words, and the two Wan modules that import ftfy where its
+    spec is found."""
+    import diffusers
+    import diffusers.utils.import_utils as import_utils
+
+    said = []
+    words = "because of the following error (look up to see its"
+    if words not in inspect.getsource(import_utils._LazyModule):
+        said.append(f"_LazyModule no longer says {words!r}")
+    root = Path(diffusers.__file__).parent / "pipelines" / "wan"
+    for module in ("pipeline_wan", "pipeline_wan_i2v"):
+        if "if is_ftfy_available():\n    import ftfy" not in (root / f"{module}.py").read_text():
+            said.append(f"diffusers.pipelines.wan.{module} no longer imports ftfy where found")
     return said
 
 

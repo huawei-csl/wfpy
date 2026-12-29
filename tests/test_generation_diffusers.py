@@ -1146,10 +1146,11 @@ def test_a_shift_is_this_calls_under_the_key_its_scheduler_reads(
             "EulerDiscreteScheduler",
             {},
             2.0,
-            "StableDiffusionXLPipeline takes no shift: it runs EulerDiscreteScheduler, which "
-            "reads no flow shift; a shift is read by FlowMatchEulerDiscreteScheduler, and by "
-            "UniPCMultistepScheduler and DPMSolverMultistepScheduler with use_flow_sigmas; "
-            "remove options['shift']",
+            "this model cannot take options['shift']: its noise schedule has no shift to set. "
+            "Remove options['shift'] from the agent. Detail: StableDiffusionXLPipeline takes no "
+            "shift: it runs EulerDiscreteScheduler, which reads no flow shift; a shift is read "
+            "by FlowMatchEulerDiscreteScheduler, and by UniPCMultistepScheduler and "
+            "DPMSolverMultistepScheduler with use_flow_sigmas.",
         ),
         (
             "UniPCMultistepScheduler",
@@ -6072,7 +6073,8 @@ def test_a_lora_not_in_the_cache_is_not_downloaded_without_leave(
 
     with pytest.raises(ModelsMissing) as refused:
         _run(_flow(_illustrator(options={"loras": {"style": 1}})), tmp_path, source)
-    assert "  lora 'style' (org/style), for agent i: " in str(refused.value)
+    said = "  The LoRA 'style' (org/style) is not on this machine. Agent 'i' needs it."
+    assert said in str(refused.value)
     with pytest.raises(ModelHostError) as err:
         flow = _flow(_illustrator(options={"loras": {"style": 1}}))
         _run(flow, tmp_path, source, allow_missing_models=True)
@@ -6974,7 +6976,7 @@ def test_image_to_video_takes_the_reference_as_its_first_frame(
     assert "CogVideoXImageToVideoPipeline makes a video from an image" in str(needs.value)
     assert takes_none.value.code == "unsupported-pipeline"
     assert str(takes_none.value).endswith(
-        "CogVideoXPipeline takes no image, which a reference image gives, and the engine makes "
+        "CogVideoXPipeline takes no input image, and the engine makes "
         "no image-to-video form of CogVideoXPipeline"
     )
     assert mask.value.code == "bad-options" and "not mask, reference" in str(mask.value)
@@ -7053,7 +7055,7 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
     assert [e["expand_timesteps"] for e in _events(tmp_path, "pipe.image_form")] == [True, True]
     assert refused["t2v"].code == "unsupported-pipeline"
     assert str(refused["t2v"]).endswith(
-        "WanPipeline takes no image, which a reference image gives, and its transformer takes "
+        "WanPipeline takes no input image, and its transformer takes "
         "16 channels, and WanImageToVideoPipeline gives it 36: the latents, the first frame's "
         "mask and the reference's latents (its model_index.json sets no expand_timesteps)"
     )
@@ -7068,10 +7070,10 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
 REFERENCE = {"forms": ["image-to-video"]}
 #: The end of each refusal of a reference, the generation's words.
 CANNOT_TAKE = {
-    "t2v": "WanPipeline takes no image, which a reference image gives, and its transformer "
+    "t2v": "WanPipeline takes no input image, and its transformer "
     "takes 16 channels, and WanImageToVideoPipeline gives it 36: the latents, the first "
     "frame's mask and the reference's latents (its model_index.json sets no expand_timesteps)",
-    "cog": "CogVideoXPipeline takes no image, which a reference image gives, and the engine "
+    "cog": "CogVideoXPipeline takes no input image, and the engine "
     "makes no image-to-video form of CogVideoXPipeline",
 }
 
@@ -7156,11 +7158,17 @@ def test_a_run_that_gives_a_model_a_reference_it_cannot_take_is_refused_before_i
                 _run(moved, tmp_path, source, {"Reference": picture},
                      allow_model_download=leave)  # fmt: skip
             said = str(error.value)
-            assert said.startswith(
-                "this run asks of a model what its load refuses before reading any weight:\n"
-                f"  agent a gives model '{model}' a reference: "
-            ), said
-            assert said.splitlines()[1].endswith(CANNOT_TAKE["t2v" if model == "wan" else "cog"])
+            assert said.splitlines()[:4] == [
+                "this run cannot start. Nothing was downloaded or loaded.",
+                f"  Agent 'a' cannot use the model '{model}'. This model makes video from text "
+                "only, and 'a' gives it a picture.",
+                "    Give 'a' a model that makes video from a picture, or remove its picture "
+                "input.",
+                "    To check a model: wfpy models inspect <org/name> --task image-to-video",
+            ], said
+            detail = said.splitlines()[4]
+            assert detail.startswith("    Detail: ")
+            assert detail.endswith(CANNOT_TAKE["t2v" if model == "wan" else "cog"])
         assert not (tmp_path / "out").exists()
     # A text-to-video agent of the same model is no refusal.
     assert _run(_video_flow(_director("wan", options=options)), tmp_path, source)["Video"]
@@ -7227,8 +7235,18 @@ def test_list_check_reads_what_a_load_refuses_with_no_process_of_a_model(
     assert rows["folder"]["reason"] == "a folder, loaded where it is"
     assert _cli(monkeypatch, "models", "list", "--check") == 0
     out = capsys.readouterr().out
-    said = "an agent that gives it a reference image is refused at its load: "
+    said = "a picture cannot use it. This model makes video from text only."
     assert out.count(said) == 2, out
+    (refusal,) = rows["wan"]["refusals"]
+    assert refusal == {
+        "kind": "image-to-video", "agent": None, "agents": [], "model": "wan",
+        "reason": "An agent that gives the model 'wan' a picture cannot use it. This model makes "
+        "video from text only.",
+        "fix": "Give such an agent a model that makes video from a picture, or remove its "
+        "picture input.",
+        "command": None, "check": "wfpy models inspect <org/name> --task image-to-video",
+        "detail": rows["wan"]["refusedAtLoad"]["image-to-video"],
+    }  # fmt: skip
 
 
 def _moved_by(model: str) -> Any:
@@ -7264,21 +7282,24 @@ def test_a_reference_to_a_model_not_in_the_cache_is_refused_before_the_download(
         _run(_moved_by("wan"), tmp_path, source, {"Reference": picture},
              allow_model_download=True)  # fmt: skip
     said = str(error.value).splitlines()
-    assert said[0] == "this run asks of a model what its load refuses before reading any weight:"
-    assert said[1].startswith("  agent a gives model 'wan' a reference: ")
-    assert said[1].endswith(CANNOT_TAKE["t2v"])
+    assert said[0] == "this run cannot start. Nothing was downloaded or loaded."
+    assert said[1].startswith("  Agent 'a' cannot use the model 'wan'. This model makes video ")
+    assert said[4].endswith(CANNOT_TAKE["t2v"])
     assert not _snapshot(tmp_path, "org/wan-t2v").exists()
     assert not _events(tmp_path, "from_pretrained")
     with pytest.raises(ModelsMissing) as missing:
         _run(_moved_by("wan"), tmp_path, source, {"Reference": picture})
     said = str(missing.value)
-    assert said.startswith("this run needs models that are not on this machine"), said
-    assert "a reference" not in said
+    assert said.startswith(
+        "this run cannot start. Nothing was downloaded or loaded.\n"
+        "  The model 'wan' (org/wan-t2v) is not on this machine."
+    ), said
+    assert "a picture" not in said
     assert not (tmp_path / "out").exists()
 
 
 #: The words of a load whose class calls ftfy unguarded on a host without it.
-NO_FTFY = "WanImageToVideoPipeline calls ftfy at every prompt, outside diffusers' check"
+NO_FTFY = "WanImageToVideoPipeline calls ftfy at every prompt without checking that it is installed"
 
 
 def test_a_package_a_class_calls_unguarded_is_said_before_any_weight(
@@ -7307,8 +7328,9 @@ def test_a_package_a_class_calls_unguarded_is_said_before_any_weight(
                 host.request(_video_load(folder, **fields), timeout=60)
             assert error.value.code == "engine-missing"
             said = str(error.value)
-            assert NO_FTFY in said and "would load and fail at its first prompt" in said, said
-            assert f"Install wfpy[local] in it (or {no_ftfy_python} -m pip install ftfy" in said
+            assert NO_FTFY in said and "would load and then fail at its first prompt" in said, said
+            assert "is missing the Python package 'ftfy'" in said, said
+            assert f"Install it with: {no_ftfy_python} -m pip install ftfy" in said
         host.request(_video_load(ti2v), timeout=60)
     assert [e["path"] for e in _events(tmp_path, "from_pretrained")] == [str(ti2v)]
     with _stub_host(tmp_path, stub_python) as host:
@@ -7336,7 +7358,13 @@ def test_a_package_a_class_calls_unguarded_is_said_before_any_weight(
     with pytest.raises(ModelsMissing) as missing:
         _run(_moved_by("w"), tmp_path, source, {"Reference": picture})
     lines = str(missing.value).splitlines()
-    assert lines[1].startswith("  agent a gives model 'w' a reference: ") and NO_FTFY in lines[1]
+    assert lines[1:4] == [
+        "  Agent 'a' cannot use the model 'w'. The model host 'default' is missing the Python "
+        "package 'ftfy', which this model needs to make video from a picture.",
+        "    Install it, or remove the picture input of 'a'.",
+        f"    Install it with: {no_ftfy_python} -m pip install ftfy",
+    ], lines
+    assert lines[4].startswith("    Detail: ") and NO_FTFY in lines[4]
     assert not (tmp_path / "out").exists()
     assert _run(_video_flow(_director("w", options={"steps": 1, "frames": 9, "size": "64x48"})),
                 tmp_path, source)["Video"]  # fmt: skip
@@ -7355,6 +7383,12 @@ def test_a_package_a_class_calls_unguarded_is_said_before_any_weight(
     needed = json.loads(capsys.readouterr().out)
     (row,) = needed["needed"]
     assert needed["refused"] == ["w"] and NO_FTFY in row["refusedAtLoad"]["image-to-video"]
+    (refusal,) = row["refusals"]
+    assert {k: refusal[k] for k in ("kind", "agent", "model", "command")} == {
+        "kind": "image-to-video", "agent": "a", "model": "w",
+        "command": f"{no_ftfy_python} -m pip install ftfy",
+    }  # fmt: skip
+    assert "refusedAtLoadParts" not in row
     monkeypatch.chdir(Path(source).parent)
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
     rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
@@ -7362,12 +7396,137 @@ def test_a_package_a_class_calls_unguarded_is_said_before_any_weight(
     assert NO_FTFY in rows["i"]["refusedAtLoad"]["packages"]
     assert _cli(monkeypatch, "models", "list", "--check") == 0
     out = capsys.readouterr().out
-    assert "every agent of it is refused at its load: i: " in out, out
+    assert (
+        "The model 'i' cannot load. The model host 'default' is missing the Python package "
+        "'ftfy', which this model needs.\n"
+    ) in out, out
+    assert rows["i"]["refusals"][0]["kind"] == "packages"
     # A host with ftfy says nothing of it.
     _project(tmp_path, stub_python, tables)
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 0
     rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
     assert "refusedAtLoad" not in rows["w"] and "refusedAtLoad" not in rows["i"]
+
+
+def _film_source(model: str) -> str:
+    """A workflow file of one text-to-video agent of ``model``, as
+    ``models needed`` reads it."""
+    return (
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        f'@agent(prompt="{{in.Subject}}", transport="local", model="{model}")\n'
+        "class Film:\n    class Ports:\n"
+        '        Subject = Port[str](direction="in")\n'
+        '        Video = Port[File](direction="out", ext=".gif")\n\n\n'
+        '@workflow(inputs={"Subject": str}, outputs={"Video": File})\n'
+        "def film():\n    f = Film()\n"
+        '    connect("Subject", f.Subject)\n    connect(f.Video, "Video")\n'
+    )
+
+
+def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_everywhere(
+    tmp_path: Path,
+    stub_python: str,
+    no_ftfy_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+) -> None:
+    """A model whose own class calls ftfy unguarded (`CLASS_PACKAGES`), given
+    to a text agent (nothing of its load asked), on a host without ftfy: a
+    repository the run may download and a folder alike, the run is refused
+    before any download or weight, and ``models needed`` says the same with
+    and without ``--sizes`` (the run's check asks the hub only because the
+    host lacks a package, `HUB_LOOK_IF_LACKING`); the estimate says it; on a
+    host with ftfy all three start, and the hub is not asked."""
+    from wfpy._models_needed import ModelsMissing
+
+    _published_video(tmp_path, "org/i2v", cls="WanImageToVideoPipeline", **WAN_TI2V)
+    folder = _video_pipeline(tmp_path / "models" / "i", cls="WanImageToVideoPipeline", **WAN_TI2V)
+    tables = f'[models.hubi]\nmodel = "org/i2v"\n[models.here]\nmodel = {json.dumps(str(folder))}\n'
+    source = _project(tmp_path, no_ftfy_python, tables, download=True)
+    options = {"steps": 1, "frames": 9, "size": "64x48"}
+    for model in ("hubi", "here"):
+        with pytest.raises(ModelsMissing) as error:
+            _run(_video_flow(_director(model, exts=(".gif",), options=options)), tmp_path, source)
+        lines = str(error.value).splitlines()
+        assert lines[:3] == [
+            "this run cannot start. Nothing was downloaded or loaded.",
+            f"  Agent 'f' cannot use the model '{model}'. The model host 'default' is missing "
+            "the Python package 'ftfy', which this model needs.",
+            f"    Install it with: {no_ftfy_python} -m pip install ftfy",
+        ], lines
+        assert lines[3].startswith("    Detail: ftfy is not installed for ")
+    assert not _snapshot(tmp_path, "org/i2v").exists()
+    assert not _events(tmp_path, "from_pretrained")
+    monkeypatch.chdir(Path(source).parent)
+    for model in ("hubi", "here"):
+        Path(source).write_text(_film_source(model))
+        capsys.readouterr()
+        for sizes in ((), ("--sizes",)):
+            assert _cli(monkeypatch, "models", "needed", source, "--json", *sizes) == 1, sizes
+            said = json.loads(capsys.readouterr().out)
+            (row,) = said["needed"]
+            assert (said["startsRun"], said["refused"]) == (False, [model]), (sizes, said)
+            (refusal,) = row["refusals"]
+            assert (refusal["kind"], refusal["agent"]) == ("packages", None)
+            assert refusal["agents"] == ["f"]
+            assert "refusedUnread" not in row
+    with _stub_host(tmp_path, no_ftfy_python) as host:
+        reply = host.request(
+            {"op": "estimate", "models": [_video_load(folder, key="i", name="i")]}, timeout=60
+        )
+    (estimate,) = reply["models"]
+    assert estimate["weightsMb"] is None
+    assert "is missing the Python package 'ftfy'" in estimate["why"], estimate
+    # A host with ftfy: the run's check and `needed` start, the hub unasked.
+    _project(tmp_path, stub_python, tables, download=True)
+    looked = len(_events(tmp_path, "hub.model_info"))
+    Path(source).write_text(_film_source("hubi"))
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "needed", source, "--json") == 0
+    said = json.loads(capsys.readouterr().out)
+    assert said["startsRun"] is True and "refusals" not in said["needed"][0], said
+    assert len(_events(tmp_path, "hub.model_info")) == looked
+
+
+def test_a_package_broken_at_its_import_is_said_before_any_weight(
+    tmp_path: Path, no_ftfy_python: str
+) -> None:
+    """A package present but broken at its import passes a look at its spec,
+    and the library's lazy module raises at the class's first use (the
+    stand-in as diffusers 0.43.0: both Wan modules import ftfy where its
+    spec is found): the load imports its classes first, its own and the
+    form an agent's picture makes, and is refused (``engine-missing``)
+    before any weight, in plain words with the library's after them."""
+    site = subprocess.run(
+        [no_ftfy_python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        check=True, capture_output=True, text=True, timeout=60,
+    ).stdout.strip()  # fmt: skip
+    broken = Path(site) / "ftfy"
+    broken.mkdir()
+    (broken / "__init__.py").write_text("raise RuntimeError('broken ftfy')\n")
+    try:
+        ti2v = _video_pipeline(tmp_path / "models" / "w", cls="WanPipeline", **WAN_TI2V)
+        with _stub_host(tmp_path, no_ftfy_python) as host:
+            with pytest.raises(ModelHostError) as error:
+                host.request(_video_load(ti2v, **REFERENCE), timeout=60)
+    finally:
+        # The fixture's interpreter is the module's: left as it was.
+        for cached in (broken / "__pycache__").glob("*.pyc"):
+            cached.unlink()
+        if (broken / "__pycache__").exists():
+            (broken / "__pycache__").rmdir()
+        (broken / "__init__.py").unlink()
+        broken.rmdir()
+    assert error.value.code == "engine-missing"
+    said = str(error.value)
+    assert "this model cannot load on model host" in said, said
+    assert "A Python package of that host may be broken; reinstall it." in said
+    assert (
+        "Detail: diffusers.WanPipeline raised RuntimeError: Failed to import "
+        "diffusers.pipelines.wan.pipeline_wan because of the following error (look up to see "
+        "its traceback): broken ftfy"
+    ) in said
+    assert not _events(tmp_path, "from_pretrained")
 
 
 def test_models_needed_says_the_runs_answer_with_sizes_and_unread_without(
@@ -7386,7 +7545,7 @@ def test_models_needed_says_the_runs_answer_with_sizes_and_unread_without(
     picture = _picture(tmp_path, "cabin", 64, 48)
     with pytest.raises(ModelsMissing) as error:
         _run(_moved_by("wan"), tmp_path, source, {"Reference": picture})
-    assert str(error.value).splitlines()[1].endswith(CANNOT_TAKE["t2v"])
+    assert str(error.value).splitlines()[4].endswith(CANNOT_TAKE["t2v"])
     Path(source).write_text(
         "from wfpy import File, Port, agent, connect, workflow\n\n\n"
         '@agent(prompt="the cabin", transport="local", model="wan")\n'
@@ -7429,8 +7588,13 @@ def test_a_part_at_a_dtype_its_class_does_not_take_refuses_the_run_before_any_we
         with pytest.raises(ModelsMissing) as error:
             _run(_flow(_illustrator(model)), tmp_path, source, allow_model_download=True)
         said = str(error.value).splitlines()
-        assert said[1].startswith(f"  model '{model}', for i: "), said
-        assert "takes no dtype of its own for its vae" in said[1]
+        assert said[:3] == [
+            "this run cannot start. Nothing was downloaded or loaded.",
+            f"  Agent 'i' cannot use the model '{model}'. It cannot load its part 'vae' in "
+            "float32.",
+            f'    Give the model one dtype (dtype = "bfloat16" in [models.{model}]).',
+        ], said
+        assert said[3].startswith("    Detail: StableDiffusionXLPipeline does not cast "), said
     assert not _snapshot(tmp_path, "org/vega").exists()
     assert not _events(tmp_path, "from_pretrained")
     monkeypatch.chdir(Path(source).parent)
@@ -7439,7 +7603,13 @@ def test_a_part_at_a_dtype_its_class_does_not_take_refuses_the_run_before_any_we
     assert _cli(monkeypatch, "models", "list", "--check", "--json") == 1
     rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["models"]}
     assert rows["here"]["ready"] and not rows["hub"]["ready"]
-    assert "takes no dtype of its own for its vae" in rows["here"]["refusedAtLoad"]["dtype"]
+    assert "cannot run that part at a dtype" in rows["here"]["refusedAtLoad"]["dtype"]
+    (said,) = rows["here"]["refusals"]
+    assert (said["kind"], said["agent"], said["model"]) == ("dtype", None, "here")
+    assert said["reason"] == (
+        "The model 'here' cannot load as it is set up. It cannot load its part 'vae' in float32."
+    )
+    assert "refusedAtLoadParts" not in rows["here"]
 
 
 def test_two_orders_of_the_same_dtype_parts_are_one_key(tmp_path: Path) -> None:
@@ -7541,19 +7711,20 @@ def test_a_part_at_a_dtype_of_its_own_is_loaded_where_the_pipeline_casts_to_it(
     assert (call["dtype"], call["vae_dtype"]) == ("torch.float16", "torch.float32")
     assert {e.code for e in refused.values()} == {"bad-options"}
     assert str(refused["absent"]).endswith(
-        "dtype names the part 'image_encoder', which its pipeline has not: its parts are "
-        "scheduler, text_encoder, tokenizer, transformer, vae"
+        "the table sets a dtype for the part 'image_encoder', but this model has no part "
+        "'image_encoder'. Its parts are: scheduler, text_encoder, tokenizer, transformer, vae."
     )
     assert (
-        "WanPipeline takes no dtype of its own for its text_encoder: its code does not cast "
-        "between that part and the next, so a part at another dtype fails at the first call or "
-        "is cast back, and of its parts only vae can have a dtype of its own. Give the model one "
-        'dtype instead (dtype = "float32", "bfloat16" or "float16" in [models.m])'
+        "the table sets a dtype for the part 'text_encoder', but this model cannot run that "
+        'part at a dtype of its own. Give the model one dtype instead (dtype = "bfloat16" in '
+        "[models.m]). Detail: WanPipeline does not cast between its text_encoder and the next "
+        "part, so a part at another dtype fails at the first call or is cast back; of its "
+        "parts only vae can have a dtype of its own."
     ) in str(refused["uncast"])
     assert (
-        "StableDiffusionXLPipeline takes no dtype of its own for its vae: its code does not "
-        "cast between that part and the next, so a part at another dtype fails at the first call "
-        "or is cast back, and none of its parts can have a dtype of its own"
+        "Detail: StableDiffusionXLPipeline does not cast between its vae and the next part, so "
+        "a part at another dtype fails at the first call or is cast back; none of its parts "
+        "can have a dtype of its own."
     ) in str(refused["xl"])
 
 

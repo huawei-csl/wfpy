@@ -1529,9 +1529,10 @@ def test_an_audio_agent_on_a_fake_model_is_bounded_and_writes_wav_only(tmp_path:
             Image = Port[File](direction="out", ext=".flac")
 
     for made, said in (
-        (Long, "writes a sound of more than 0 and at most 600 seconds, and output port 'Image' "
-               "asks for 601"),
-        (Flac, "writes .png, .gif and .wav files, and output port 'Image' asks for .flac"),
+        (Long, "output port 'Image' asks for a sound of 601 seconds, but the fake engine "
+               "writes a sound of more than 0 and at most 600 seconds."),
+        (Flac, "output port 'Image' asks for a .flac file, but the fake engine writes only "
+               ".png, .gif and .wav files."),
     ):  # fmt: skip
         with pytest.raises(ModelHostError) as err:
             _run(_flow(made), tmp_path, _project(tmp_path), run_id=made.__name__)
@@ -2713,9 +2714,10 @@ def test_the_fake_engine_writes_png_gif_and_wav_only(tmp_path: Path) -> None:
     with pytest.raises(ModelHostError) as err:
         _run(_flow(Photo), tmp_path, _project(tmp_path))
     assert err.value.code == "bad-options"
-    assert "writes .png, .gif and .wav files, and output port 'Image' asks for .jpg" in str(
-        err.value
-    )
+    assert (
+        "output port 'Image' asks for a .jpg file, but the fake engine writes only .png, .gif "
+        "and .wav files. Give the port one of those extensions."
+    ) in str(err.value)
 
 
 def test_the_fake_engine_takes_a_real_models_call_and_bounds_what_it_writes(
