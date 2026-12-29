@@ -631,12 +631,12 @@ By code, there is more:
 | | `address`, `file` | a file an engine lists that its server refused: its address and its name |
 | `download-failed` | `address`, `file` | the same, where the server sent a web page in place of the file |
 | `engine-missing` | `case` | what the host lacks (below) |
-| | `packages` | the Python packages to install, as `pip` takes them |
+| | `packages` | the Python packages that are missing, as `pip` takes them; a package that an engine has installed in another way is named by its module, and `fix` says how |
 | | `python` | the host's interpreter: `path` and `version` |
 
-`command` of an `engine-missing` installs `packages` in `python`. It is absent
-where one command does not do it: PyTorch, whose build depends on the card, or
-another version of Python.
+`command` of an `engine-missing` installs what `pip` can of `packages` in
+`python`. It is absent where one command does not do it: PyTorch, whose build
+depends on the card, or another version of Python.
 
 | `case` | What is missing |
 | --- | --- |

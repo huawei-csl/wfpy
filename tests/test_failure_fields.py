@@ -12,9 +12,13 @@ hub or a server of files are beside those: `test_generation_diffusers.py`,
 
 from __future__ import annotations
 
+import ast
 import json
 import os
+import re
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -35,7 +39,12 @@ from wfpy import _failure_fields, _generation_runtime
 from wfpy import _model_host as driver
 from wfpy._failure_fields import MOST_CHARS, fields_of, parts_read
 from wfpy._model_host import HostError, InParts
-from wfpy._model_host_client import ModelHostDied, ModelHostError, ModelHostTimeout
+from wfpy._model_host_client import (
+    ModelHostDied,
+    ModelHostError,
+    ModelHostInterrupted,
+    ModelHostTimeout,
+)
 from wfpy.connectors import LoraTable, ModelTable, Told
 
 _no_connectors_of_this_machine = _no_connectors_of_this_machine
@@ -144,6 +153,58 @@ def _run_again(command: list[str], tmp_path: Path) -> tuple[str, dict[str, Any]]
     assert done.returncode == 1, done.stderr
     record = json.loads((project / "out" / "r" / "run.wf-run.json").read_text(encoding="utf-8"))
     return done.stderr[done.stderr.rindex("Error: painter:") + 7 :], record["error"]
+
+
+def test_the_cause_of_a_stop_is_the_firing_that_failed_with_its_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two generations at a Ctrl-C: the stop cancels one, whose error ends
+    the run, and the other fails after it. The cause is the other's."""
+    from wfpy import File, Port, _stop_runtime, agent, connect, run, workflow
+
+    stops: list[Any] = []
+    first_init = _stop_runtime.StopRequest.__init__
+
+    def recorded(self: Any) -> None:
+        first_init(self)
+        stops.append(self)
+
+    class Ports:
+        Go = Port[str](direction="in")
+        Picture = Port[File](direction="out", ext=".png")
+
+    One = agent(prompt="x", transport="local", model="fake")(type("One", (), {"Ports": Ports}))
+    Two = agent(prompt="y", transport="local", model="fake")(type("Two", (), {"Ports": Ports}))
+
+    @workflow(inputs={"Go": str}, outputs={"A": File, "B": File}, max_workers=2)
+    def flow() -> None:
+        one, two = One(), Two()
+        connect("Go", one.Go)
+        connect("Go", two.Go)
+        connect(one.Picture, "A")
+        connect(two.Picture, "B")
+
+    began = threading.Barrier(2)
+
+    def invoke(*args: Any, **kwargs: Any) -> Any:
+        if began.wait(60) == 0:
+            stops[-1].request()  # what the Ctrl-C's handler does
+            return "", [], ModelHostInterrupted("the run was interrupted"), {}
+        ends = time.monotonic() + 60
+        while not stops[-1].not_well and time.monotonic() < ends:
+            time.sleep(0.01)
+        return "", [], _failed(ModelHostError("out-of-memory", "the card is full")), {}
+
+    monkeypatch.setattr(_stop_runtime.StopRequest, "__init__", recorded)
+    monkeypatch.setattr("wfpy.runner._invoke_agent", invoke)
+    with pytest.raises(KeyboardInterrupt):
+        run(flow, {"Go": "go"}, out_dir=str(tmp_path / "out"), run_id="r")
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text(encoding="utf-8"))
+    cause = record["error"]["cause"]
+    (failed,) = [f for f in record["error"]["firingsFailedOrStopped"] if f["outcome"] == "failed"]
+    fields = ("code", "engine", "model", "host", "reason")
+    assert [cause[name] for name in fields] == [failed[name] for name in fields]
+    assert (cause["code"], cause["reason"]) == ("out-of-memory", "the card is full")
 
 
 # ── What the host words ───────────────────────────────────────────────────
@@ -351,6 +412,37 @@ def test_a_refusal_in_plain_words_is_in_the_same_fields() -> None:
     }  # fmt: skip
     assert fields_of(Told("It is not here.")) == {"reason": "It is not here."}
     assert fields_of(ValueError("any other")) == {}
+
+
+def test_the_document_has_each_field_and_each_case() -> None:
+    root = Path(__file__).resolve().parent.parent
+    text = (root / "docs" / "model-downloads.md").read_text(encoding="utf-8")
+    part = text[text.index("## A failed generation, in fields") :]
+    part = part[: part.index("## Finding a model")]
+    fields_table, by_code, cases_table = re.findall(r"(?:^\|.*\n)+", part, re.MULTILINE)
+    column = {
+        name: re.findall(rf"^\|{'[^|]*[|]' * at} ((?:`[^`]+`(?:, )?)+) \|", table, re.MULTILINE)
+        for name, at, table in (
+            ("fields", 0, fields_table), ("more", 1, by_code), ("cases", 0, cases_table),
+        )
+    }  # fmt: skip
+    said = {name: set(re.findall(r"`([^`]+)`", " ".join(rows))) for name, rows in column.items()}
+    whole = _failure_fields.FailedGeneration(
+        "a", "b", "e", {}, "h", "c", {}, dict.fromkeys(_failure_fields._SENTENCES, "x"), "d"
+    )
+    assert said["fields"] == {*whole.fields(), "command"}
+    of_a_model_not_here = {"pull", "store"}
+    known = {*_failure_fields._WHOLE, "packages", "python", *of_a_model_not_here}
+    assert said["more"] == known - {"command"}
+    # The cases, as the host writes them.
+    tree = ast.parse(Path(driver.__file__).read_text(encoding="utf-8"))
+    written = {"package"}  # `packages_refused` has it from its facts
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "InParts":
+            for given in (k.value for k in node.keywords if k.arg == "case"):
+                ends = [given.body, given.orelse] if isinstance(given, ast.IfExp) else [given]
+                written |= {end.value for end in ends if isinstance(end, ast.Constant)}
+    assert said["cases"] - {"case"} == written  # the head of the table
 
 
 # ── What no field holds ───────────────────────────────────────────────────

@@ -150,6 +150,8 @@ def test_an_engine_s_reason_is_first_then_which_then_what_wfpy_did(
     # The record says the same, whole and in its firing's one line.
     assert error["message"] == said
     assert [each["error"] for each in error["firingsFailedOrStopped"]] == [said]
+    # Its reason in a field is what the line has between whose it is and which.
+    assert said.removesuffix(behind).removesuffix(".") == f"painter: {error['reason']}".rstrip(".")
 
 
 @pytest.mark.parametrize(
@@ -161,7 +163,8 @@ def test_the_reason_is_seen_whatever_the_code(tmp_path: Path, code: str) -> None
     said, error = _run(tmp_path, code, "x")
     assert said[:SEEN].startswith(f"painter: the fake engine was told to fail with {code}"[:SEEN])
     assert "the engine 'fake' with the model 'fails', on the host 'default'." in said
-    assert error["message"] == said and error["code"] == code
+    # An engine that failed with no code of its own has `failed`.
+    assert error["message"] == said and error["code"] == {"engine": "failed"}.get(code, code)
 
 
 def test_a_model_that_is_not_here_keeps_its_own_words(tmp_path: Path) -> None:
@@ -244,6 +247,11 @@ def test_an_engine_that_failed_as_a_stop_came_is_its_cause_with_its_code(tmp_pat
     assert error["message"] == "KeyboardInterrupt" and "engineCode" not in error, error
     assert error["cause"]["engineCode"] == "moon", error
     assert error["cause"]["message"].startswith("painter: The moon is full. This was the engine")
+    # In fields too, the same as of the firing that failed.
+    (firing,) = [f for f in error["firingsFailedOrStopped"] if f["outcome"] == "failed"]
+    fields = ("code", "engineCode", "engine", "model", "host", "reason")
+    assert {name: error["cause"][name] for name in fields} == {n: firing[n] for n in fields}
+    assert (firing["code"], firing["reason"]) == ("failed", "The moon is full.")
 
 
 def test_a_code_that_holds_a_secret_does_not_put_it_in_the_record(
