@@ -598,6 +598,8 @@ def test_the_engines_wfpy_shows_pass_every_check(
     assert len(re.findall(r"^passed +One seed twice makes the same ", said, re.M)) == kinds
     assert said.count("Two outputs of one firing, with two seeds, are two different ") == kinds
     assert 'Good to know: An agent\'s options["seed"] is a base.' in said
+    place = re.findall(r'cannot see everything. Read "(.+)" in docs/engines.md of', said)
+    assert len(place) == 1 and f"\n## {place[0]}\n" in GUIDE.read_text(encoding="utf-8")
 
 
 STEP = "            job.step(number * steps + step + 1, len(outputs) * steps)\n"
@@ -800,6 +802,49 @@ def test_a_right_engine_that_looks_unusual_passes(
     found = _checks(capsys, "--real")
     assert found["ok"], found
     assert says in _said(found, "passed"), found
+
+
+@pytest.mark.parametrize(
+    ("does", "guide"),
+    [
+        ("if not KEPT:\n        import urllib.request\n        KEPT.append(1)\n"
+         "        urllib.request.urlretrieve(FROM, ELSEWHERE)",
+         "any other fetches with nothing said."),
+        ("import threading\n    threading.Thread(target=__import__('time').sleep, args=(600,), "
+         "daemon=True).start()", "**A thread left running after `generate` returns.**"),
+        ("open(f\"{ELSEWHERE}{outputs[0]['seed']}\", 'w').close()",
+         "The check looks beside the output and in the temporary folder."),
+    ],
+    ids=["a fetch", "a thread", "a file"],
+)  # fmt: skip
+def test_what_the_check_cannot_see_is_in_the_guide(
+    project: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path, does: str, guide: str
+) -> None:
+    """Where the check learns to see one of these, the guide must no longer say
+    that it cannot."""
+    unseen = GUIDE.read_text(encoding="utf-8").partition("\n## What the check cannot see\n")[2]
+    assert guide in " ".join(unseen.partition("\n## ")[0].split())
+    (tmp_path / "part").write_text("a part of the model")
+    top = f"KEPT = []\nFROM = {(tmp_path / 'part').as_uri()!r}\n"
+    top += f"ELSEWHERE = {str(tmp_path / 'elsewhere')!r}\n"
+    _engine(project, top + CODE.replace(READ, READ + f"    {does}\n"))
+    found = _checks(capsys, "--real")
+    assert found["ok"], found
+    if "ELSEWHERE" in does:
+        assert list(tmp_path.glob("elsewhere*"))
+
+
+def test_an_engine_too_quick_for_a_stop_is_not_tried(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It lets every stop pass, and the check cannot know: the guide says so."""
+    said = f"The check asks for up to {_engine_trial.STOP_FILES:,} files, to have time for a stop."
+    assert said in " ".join(GUIDE.read_text(encoding="utf-8").split())
+    monkeypatch.setattr(_engine_trial, "STOP_FILES", 1)
+    monkeypatch.setattr(_engine_trial, "STOP_SEEN_S", 60.0)
+    _engine(project, SWALLOWS.replace("0.02", "0"), tables=SHORT.replace("= 2", "= 120"))
+    found = _checks(capsys, "--real")
+    assert found["ok"] and "A stop: not tried, because it had made" in _said(found, "not checked")
 
 
 def test_an_option_that_changes_nothing_is_said(

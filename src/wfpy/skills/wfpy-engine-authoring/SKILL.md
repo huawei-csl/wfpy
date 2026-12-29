@@ -107,7 +107,8 @@ weights come from, how large they are. Tell the person before they fetch anythin
 - `wfpy engines check NAME --real` says `0 failed`. Read the lines `not checked` too: each
   says why, and what to give it (`--input video=clip.mp4`).
 - One run of a workflow with an agent on it, and you looked at the file: a check cannot hear
-  a sound or see a picture.
+  a sound or see a picture. "What the check cannot see" in the guide lists the rest: go
+  through it.
 - One file from the library's own example and one from your engine, with the same seed and
   the same options, compared.
 

@@ -31,7 +31,8 @@ wfpy engines check hum --real         # its model too: loads it and uses it
 `check` says each mistake with its line and what to write. Its exit status is 1
 where a check failed, so it can be a step of your CI. wfpy downloads nothing for
 it, and tells a Hugging Face library to download nothing. What it tries is in
-[What the check tries](#what-the-check-tries).
+[What the check tries](#what-the-check-tries), and what is left for you in
+[What the check cannot see](#what-the-check-cannot-see).
 
 **An engine is code, run with the person's rights.** It can read their files
 and use the network. wfpy does not confine it.
@@ -512,8 +513,31 @@ It then looks at what this page asks of an engine:
   back. On Linux the computer's own memory is looked at too: what stays the same
   after each release is fine, and what grows each time is held by your code.
 
-`not checked` says why, and what to give it. It cannot hear a sound or see a
-picture: that is yours to do.
+`not checked` says why, and what to give it.
+
+## What the check cannot see
+
+`0 failed` does not cover these. Look at them yourself:
+
+- **The picture or the sound.** Open a file that your engine made.
+- **A fetch at the first use.** Some libraries fetch a part of the model when it is
+  first needed, in `generate`. In the check, one that uses the Hugging Face hub
+  fails, and any other fetches with nothing said. List the files in
+  `engine.toml`, and wfpy looks for them before a run.
+- **A thread left running after `generate` returns.** It takes time from the next
+  firing, and nobody sees its errors. End it in a `finally`, and wait for its end
+  with `join()`.
+- **A file left in another place.** The check looks beside the output and in the
+  temporary folder. Make your own files there with Python's `tempfile`, and remove
+  them in a `finally`.
+- **A stop, where your engine is very quick.** The check asks for up to 1,000
+  files, to have time for a stop. Where they are all made in less than a second,
+  it says `not tried`. Look at each `except` around `job.step`: it has to let
+  `job.Cancelled` pass.
+- **The computer's own memory on a Mac.** The check reads it on Linux only. Write
+  `residency = "firing"` in the model's table, so that each firing loads the model
+  and releases it. Run a few firings and look at Activity Monitor: the memory of
+  `python` must not grow with each one.
 
 ## The list, for an editor
 

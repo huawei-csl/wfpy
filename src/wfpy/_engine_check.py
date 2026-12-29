@@ -51,6 +51,10 @@ CODE_S = 60.0
 #: The most lines of an engine's own that are shown below a check.
 PRINTED = 10
 #: What a writer compares against their own demo with, and gets wrong first.
+UNSEEN_SAID = (
+    'The check cannot see everything. Read "What the check cannot see" in docs/engines.md of '
+    "wfpy's repository, and look at those things yourself."
+)
 SEEDS_SAID = (
     "An agent's options[\"seed\"] is a base. The engine is given each output's own seed, made "
     "from it, and the run's line says which. To compare with your library's own demo, use that "
@@ -457,7 +461,7 @@ def ended_by_sigterm() -> Iterator[list[int]]:
 
 def end_lines(found: list[Check]) -> list[str]:
     """What follows the checks: how many of each outcome, and once a model was
-    used, what a writer needs to know of seeds."""
+    used, what a writer needs to know of seeds and has to look at."""
     counts = [
         f"{sum(one.outcome == outcome for one in found)} {outcome}"
         for outcome in (PASSED, FAILED, NOT_CHECKED)
@@ -467,7 +471,7 @@ def end_lines(found: list[Check]) -> list[str]:
 
 
 def _notes(found: list[Check]) -> list[str]:
-    return [SEEDS_SAID] if any(one.kind for one in found) else []
+    return [SEEDS_SAID, UNSEEN_SAID] if any(one.kind for one in found) else []
 
 
 def as_json(aim: Target, found: list[Check], real: bool) -> dict[str, Any]:
