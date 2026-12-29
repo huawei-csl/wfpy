@@ -1,28 +1,50 @@
-"""Which names of a workflow's body are sure to be bound where a line reads them.
+"""Which names of a workflow's body are bound where a line would read them.
 
 An edit that writes a line naming a node (`connect(x.Out, y.In)`) has to write
 it where `x` and `y` are bound, or the file it leaves fails with an
-UnboundLocalError as the workflow is built. A name is sure where every way the
-body can come to the line binds it: a statement that has run binds its names,
-an `if` binds what each of its branches binds, and a block that may not run
-(the body of a `for`, of a `while`, of an `if` with no `else`, one `except` of
-a `try`) binds nothing for the lines after it. The target of a `for` is bound
-by the loop's own line, and holds its last item below it. A name a line has read is bound
-below that line, or the body had ended there.
+UnboundLocalError as the workflow is built. `Reading` follows the ways a run
+can take through the body, in Python's own order and without running it, and
+keeps for each line the names bound on each way that comes there. A name is
+sure at a line when every way has it, possible when one has, and there is no
+place for the line when none has.
 
-The rule is Python's own order of a body, read without running it. It takes
-the safe side: a name it does not call sure may still be bound in a run.
+What is not known is taken as possible, so that no name is called impossible
+that a run can bind. Two things are taken as they are written, and a file that
+does otherwise is read wrongly: a `with` lets an exception out (only
+`contextlib.suppress`, by the name the file imports it by, is known to stop
+one), and a function called runs to its end (only `sys.exit` and its like are
+known not to).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+import dataclasses
+from collections.abc import Iterable, Iterator, Sequence
 
 import libcst as cst
 
-#: The names sure to be bound at a place, or None where no run comes (after a
-#: `return` or a `raise`).
-State = frozenset[str] | None
+#: The names bound on one way through the body, and `=x` for an `x` that holds
+#: a written value (`x = None`), which is no node.
+Way = frozenset[str]
+#: The ways that come to a place; none where no run comes.
+Ways = frozenset[Way]
+
+#: The calls that do not come back, by where the name is from.
+_ENDS = frozenset(
+    {"sys.exit", "os._exit", "os.abort", "builtins.exit", "builtins.quit", "_thread.exit"}
+)
+#: The builtins whose call gives a value that is no node.
+_VALUES = frozenset(
+    f"builtins.{name}"
+    for name in (
+        "abs bool bytes chr dict float format frozenset hash hex id input int isinstance "
+        "len list oct ord print range repr round set str sum tuple"
+    ).split()
+)
+#: The builtins that go through what they are given, item for item.
+_SAME_ITEMS = frozenset(
+    f"builtins.{name}" for name in "enumerate iter list reversed set sorted tuple".split()
+)
 
 
 def _targets(target: cst.CSTNode) -> Iterator[str]:
@@ -45,397 +67,1047 @@ def _imported(small: cst.Import | cst.ImportFrom) -> Iterator[str]:
         yield from _targets(name)
 
 
-class _Touched(cst.CSTVisitor):
+def _dotted(node: cst.CSTNode | None) -> str | None:
+    if isinstance(node, cst.Name):
+        return node.value
+    if isinstance(node, cst.Attribute):
+        head = _dotted(node.value)
+        return f"{head}.{node.attr.value}" if head is not None else None
+    return None
+
+
+class _Bound(cst.CSTVisitor):
     """The names a statement binds, and those it deletes, at any depth of its
-    blocks."""
+    blocks, not those of a function, a class or a lambda in it."""
 
     def __init__(self) -> None:
         self.names: set[str] = set()
+        #: Bound by more than one line, or more than one form.
+        self.again: set[str] = set()
         self.deleted: set[str] = set()
+        #: Given a type and no value: Python's local, bound to nothing.
+        self.annotated: set[str] = set()
+
+    def _add(self, names: Iterable[str]) -> None:
+        names = set(names)
+        self.again |= self.names & names
+        self.names |= names
 
     def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
-        self.names.add(node.name.value)
+        self._add({node.name.value})
         return False
 
     def visit_ClassDef(self, node: cst.ClassDef) -> bool:
-        self.names.add(node.name.value)
+        self._add({node.name.value})
         return False
 
     def visit_Lambda(self, node: cst.Lambda) -> bool:
         return False
 
-    def visit_CompFor(self, node: cst.CompFor) -> bool:
-        return False
-
     def visit_AssignTarget(self, node: cst.AssignTarget) -> None:
-        self.names.update(_targets(node.target))
+        self._add(_targets(node.target))
 
     def visit_AnnAssign(self, node: cst.AnnAssign) -> None:
-        self.names.update(_targets(node.target))
+        if node.value is not None:
+            self._add(_targets(node.target))
+        else:
+            self.annotated.update(_targets(node.target))
 
     def visit_AugAssign(self, node: cst.AugAssign) -> None:
-        self.names.update(_targets(node.target))
+        self._add(_targets(node.target))
 
     def visit_NamedExpr(self, node: cst.NamedExpr) -> None:
-        self.names.update(_targets(node.target))
+        self._add(_targets(node.target))
 
     def visit_For(self, node: cst.For) -> None:
-        self.names.update(_targets(node.target))
+        self._add(_targets(node.target))
 
-    def visit_AsName(self, node: cst.AsName) -> None:
-        self.names.update(_targets(node.name))
+    def visit_WithItem(self, node: cst.WithItem) -> None:
+        if node.asname is not None:
+            self._add(_targets(node.asname.name))
 
-    def visit_Import(self, node: cst.Import) -> None:
-        self.names.update(_imported(node))
+    def visit_ExceptHandler(self, node: cst.ExceptHandler) -> None:
+        self._handler(node)
 
-    def visit_ImportFrom(self, node: cst.ImportFrom) -> None:
-        self.names.update(_imported(node))
+    def visit_ExceptStarHandler(self, node: cst.ExceptStarHandler) -> None:
+        self._handler(node)
+
+    def _handler(self, node: cst.ExceptHandler | cst.ExceptStarHandler) -> None:
+        if node.name is not None:
+            # Python deletes the name at the end of the handler.
+            self.deleted.update(_targets(node.name.name))
+
+    def visit_MatchAs(self, node: cst.MatchAs) -> None:
+        if node.name is not None:
+            self._add({node.name.value})
+
+    def visit_MatchStar(self, node: cst.MatchStar) -> None:
+        if node.name is not None:
+            self._add({node.name.value})
+
+    def visit_MatchMapping(self, node: cst.MatchMapping) -> None:
+        if node.rest is not None:
+            self._add({node.rest.value})
+
+    def visit_Import(self, node: cst.Import) -> bool:
+        self._add(_imported(node))
+        return False
+
+    def visit_ImportFrom(self, node: cst.ImportFrom) -> bool:
+        self._add(_imported(node))
+        return False
+
+    def visit_TypeAlias(self, node: cst.TypeAlias) -> bool:
+        self._add({node.name.value})
+        return False
 
     def visit_Del(self, node: cst.Del) -> None:
         self.deleted.update(_targets(node.target))
 
 
-def _touched(node: cst.CSTNode) -> _Touched:
-    visitor = _Touched()
+def _bound(node: cst.CSTNode) -> _Bound:
+    visitor = _Bound()
     node.visit(visitor)
     return visitor
 
 
 def bound_in(node: cst.CSTNode) -> set[str]:
-    """The names `node`, a statement, binds anywhere in it, not those of a
-    function or a class it defines."""
-    return _touched(node).names
+    """The names `node`, a statement or an expression, binds anywhere in it,
+    not those of a function or a class it defines."""
+    return _bound(node).names
 
 
-def _deleted(node: cst.CSTNode) -> set[str]:
-    return _touched(node).deleted
+def bound_again_in(node: cst.CSTNode) -> set[str]:
+    """Those of `bound_in` that more than one line of `node` binds."""
+    return _bound(node).again
 
 
-def _binds_or_deletes(node: cst.CSTNode, name: str) -> bool:
-    found = _touched(node)
-    return name in found.names or name in found.deleted
+def locals_of(fn: cst.FunctionDef) -> set[str]:
+    """The names Python takes as local to function `fn`, its parameters
+    included, whether a line binds them or not."""
+    found = _bound(fn.body)
+    params = (
+        *fn.params.posonly_params,
+        *fn.params.params,
+        *fn.params.kwonly_params,
+        fn.params.star_arg,
+        fn.params.star_kwarg,
+    )
+    given = {param.name.value for param in params if isinstance(param, cst.Param)}
+    return found.names | found.deleted | found.annotated | given
 
 
-class _Reads(cst.CSTVisitor):
-    def __init__(self) -> None:
-        self.names: set[str] = set()
+class Origins:
+    """Where the names of a file are from, where it is beyond doubt: a name
+    every binding of which, anywhere in the file, is one import, and a builtin
+    the file binds nowhere."""
 
-    def visit_Name(self, node: cst.Name) -> None:
-        self.names.add(node.value)
+    def __init__(self, module: cst.Module) -> None:
+        self._from: dict[str, set[str | None]] = {}
+        self._star = False
+        origins = self
 
-    def visit_Attribute(self, node: cst.Attribute) -> bool:
-        node.value.visit(self)
-        return False
+        class _Names(cst.CSTVisitor):
+            """What a class's body binds, a method's name included, is read
+            through the class only, so it is left out."""
 
-    def visit_Arg(self, node: cst.Arg) -> bool:
-        node.value.visit(self)
-        return False
+            def __init__(self) -> None:
+                self.in_class = [False]
 
-    def visit_AssignTarget(self, node: cst.AssignTarget) -> bool:
-        if isinstance(node.target, (cst.Attribute, cst.Subscript)):
-            node.target.visit(self)
-        return False
+            def _bind(self, name: str, origin: str | None) -> None:
+                if not self.in_class[-1]:
+                    origins._add(name, origin)
 
-    def visit_AnnAssign(self, node: cst.AnnAssign) -> bool:
-        if node.value is not None:
-            node.value.visit(self)
-        return False
-
-    def visit_AsName(self, node: cst.AsName) -> bool:
-        return False
-
-    def visit_NamedExpr(self, node: cst.NamedExpr) -> bool:
-        node.value.visit(self)
-        return False
-
-    def visit_Import(self, node: cst.Import) -> bool:
-        return False
-
-    def visit_ImportFrom(self, node: cst.ImportFrom) -> bool:
-        return False
-
-
-def reads_of(stmt: cst.CSTNode) -> set[str]:
-    """The names `stmt` reads itself: of a compound statement its header's,
-    not its blocks'; of a function or a class it defines none, which are read
-    when it is called."""
-    visitor = _Reads()
-    if isinstance(stmt, (cst.If, cst.While)):
-        stmt.test.visit(visitor)
-    elif isinstance(stmt, cst.For):
-        stmt.iter.visit(visitor)
-    elif isinstance(stmt, cst.With):
-        for item in stmt.items:
-            item.item.visit(visitor)
-    elif isinstance(stmt, cst.Match):
-        stmt.subject.visit(visitor)
-    elif isinstance(stmt, cst.SimpleStatementLine):
-        stmt.visit(visitor)
-    return visitor.names
-
-
-class _Passed(cst.CSTVisitor):
-    """The names sure to be bound once an expression, or a small statement, has
-    run: those its `:=` bind and those it reads, which would have ended the
-    body where they were not. Only what runs whenever the whole does."""
-
-    def __init__(self) -> None:
-        self.names: set[str] = set()
-
-    def visit_Name(self, node: cst.Name) -> None:
-        self.names.add(node.value)
-
-    def visit_Attribute(self, node: cst.Attribute) -> bool:
-        node.value.visit(self)
-        return False
-
-    def visit_Arg(self, node: cst.Arg) -> bool:
-        node.value.visit(self)
-        return False
-
-    def visit_AnnAssign(self, node: cst.AnnAssign) -> bool:
-        if node.value is not None:
-            node.value.visit(self)
-        return False
-
-    def visit_Assert(self, node: cst.Assert) -> bool:
-        node.test.visit(self)
-        return False
-
-    def visit_ImportAlias(self, node: cst.ImportAlias) -> bool:
-        return False
-
-    def visit_ImportFrom(self, node: cst.ImportFrom) -> bool:
-        return False
-
-    def visit_NameItem(self, node: cst.NameItem) -> bool:
-        return False
-
-    def visit_BooleanOperation(self, node: cst.BooleanOperation) -> bool:
-        node.left.visit(self)
-        return False
-
-    def visit_IfExp(self, node: cst.IfExp) -> bool:
-        node.test.visit(self)
-        return False
-
-    def visit_Comparison(self, node: cst.Comparison) -> bool:
-        node.left.visit(self)
-        node.comparisons[0].comparator.visit(self)
-        return False
-
-    def visit_Lambda(self, node: cst.Lambda) -> bool:
-        return False
-
-    def visit_CompFor(self, node: cst.CompFor) -> bool:
-        return False
-
-    def visit_ListComp(self, node: cst.ListComp) -> bool:
-        return False
-
-    def visit_SetComp(self, node: cst.SetComp) -> bool:
-        return False
-
-    def visit_DictComp(self, node: cst.DictComp) -> bool:
-        return False
-
-    def visit_GeneratorExp(self, node: cst.GeneratorExp) -> bool:
-        return False
-
-
-def _run(node: cst.CSTNode) -> set[str]:
-    visitor = _Passed()
-    node.visit(visitor)
-    return visitor.names
-
-
-def _join(one: State, other: State) -> State:
-    if one is None or other is None:
-        return other if one is None else one
-    return one & other
-
-
-def _ends_what_it_begins(stmt: cst.With) -> bool:
-    """Whether the lines after a `with` find what its body binds: not after
-    `with suppress(...)`, which goes on from a body that raised."""
-    for item in stmt.items:
-        call = item.item
-        if isinstance(call, cst.Call):
-            name = call.func.attr if isinstance(call.func, cst.Attribute) else call.func
-            if isinstance(name, cst.Name) and name.value == "suppress":
+            def visit_Import(self, node: cst.Import) -> bool:
+                for alias in node.names:
+                    whole = _dotted(alias.name) or ""
+                    if alias.asname is not None:
+                        for name in _targets(alias.asname.name):
+                            self._bind(name, whole)
+                    else:
+                        head = whole.partition(".")[0]
+                        self._bind(head, head)
                 return False
-    return True
+
+            def visit_ImportFrom(self, node: cst.ImportFrom) -> bool:
+                if isinstance(node.names, cst.ImportStar):
+                    origins._star = True
+                    return False
+                source = _dotted(node.module) if not node.relative else None
+                for alias in node.names:
+                    name = _dotted(alias.name) or ""
+                    held = alias.asname.name if alias.asname is not None else alias.name
+                    for given in _targets(held):
+                        self._bind(given, f"{source}.{name}" if source is not None else None)
+                return False
+
+            def visit_FunctionDef(self, node: cst.FunctionDef) -> None:
+                self._bind(node.name.value, None)
+                self.in_class.append(False)
+
+            def leave_FunctionDef(self, original_node: cst.FunctionDef) -> None:
+                self.in_class.pop()
+
+            def visit_ClassDef(self, node: cst.ClassDef) -> None:
+                self._bind(node.name.value, None)
+                self.in_class.append(True)
+
+            def leave_ClassDef(self, original_node: cst.ClassDef) -> None:
+                self.in_class.pop()
+
+            def visit_Param(self, node: cst.Param) -> None:
+                self._bind(node.name.value, None)
+
+            def on_visit(self, node: cst.CSTNode) -> bool:
+                if isinstance(node, _BINDERS):
+                    for name in _own_names(node):
+                        self._bind(name, None)
+                return super().on_visit(node)
+
+        module.visit(_Names())
+
+    def _add(self, name: str, origin: str | None) -> None:
+        self._from.setdefault(name, set()).add(origin)
+
+    def of(self, node: cst.CSTNode) -> str | None:
+        """`contextlib.suppress` for `suppress`, `sys.exit` for `sys.exit`,
+        `builtins.len` for `len`; None where it is not beyond doubt."""
+        dotted = _dotted(node)
+        if dotted is None:
+            return None
+        head, dot, rest = dotted.partition(".")
+        found = self._from.get(head)
+        if found is None:
+            return None if dot or self._star else f"builtins.{head}"
+        if len(found) != 1:
+            return None
+        origin = next(iter(found))
+        return f"{origin}{dot}{rest}" if origin is not None else None
+
+
+_BINDERS = (
+    cst.AssignTarget,
+    cst.AnnAssign,
+    cst.AugAssign,
+    cst.NamedExpr,
+    cst.For,
+    cst.CompFor,
+    cst.WithItem,
+    cst.ExceptHandler,
+    cst.ExceptStarHandler,
+    cst.MatchAs,
+    cst.MatchStar,
+    cst.MatchMapping,
+    cst.TypeAlias,
+)
+
+
+def _own_names(node: cst.CSTNode) -> Iterator[str]:
+    """The names a node of `_BINDERS` binds itself."""
+    if isinstance(node, (cst.AssignTarget, cst.AnnAssign, cst.AugAssign, cst.NamedExpr)):
+        yield from _targets(node.target)
+    elif isinstance(node, (cst.For, cst.CompFor)):
+        yield from _targets(node.target)
+    elif isinstance(node, cst.WithItem) and node.asname is not None:
+        yield from _targets(node.asname.name)
+    elif isinstance(node, (cst.ExceptHandler, cst.ExceptStarHandler)) and node.name is not None:
+        yield from _targets(node.name.name)
+    elif isinstance(node, (cst.MatchAs, cst.MatchStar)) and node.name is not None:
+        yield node.name.value
+    elif isinstance(node, cst.MatchMapping) and node.rest is not None:
+        yield node.rest.value
+    elif isinstance(node, cst.TypeAlias):
+        yield node.name.value
+
+
+def _truth(test: cst.CSTNode) -> bool | None:
+    """Whether a test written as a value holds; None for any other."""
+    if isinstance(test, cst.Name):
+        return {"True": True, "False": False, "None": False}.get(test.value)
+    if isinstance(test, cst.Integer):
+        return test.evaluated_value != 0
+    if isinstance(test, cst.UnaryOperation) and isinstance(test.operator, cst.Not):
+        held = _truth(test.expression)
+        return None if held is None else not held
+    return None
+
+
+def _takes_all(pattern: cst.MatchPattern) -> bool:
+    """Whether a `case` pattern matches whatever it is given."""
+    if isinstance(pattern, cst.MatchAs):
+        return pattern.pattern is None or _takes_all(pattern.pattern)
+    return isinstance(pattern, cst.MatchOr) and any(
+        _takes_all(element.pattern) for element in pattern.patterns
+    )
+
+
+@dataclasses.dataclass
+class _Loop:
+    breaks: set[Way] = dataclasses.field(default_factory=set)
+    continues: set[Way] = dataclasses.field(default_factory=set)
+
+
+@dataclasses.dataclass(frozen=True)
+class Missed:
+    """The line `stmt` reads `name` where no way has it; `by` is the function
+    of the body it calls that reads it, where it is not the line itself."""
+
+    stmt: cst.BaseStatement
+    name: str
+    by: str | None
 
 
 class Reading:
-    """One reading of a body, from its first line on. `at`, when given, is
-    called with each statement and the names sure before it, at any depth."""
+    """One reading of a workflow's body, for the names `names`: the ways that
+    come before and behind each statement of it, and to the end of each block.
 
-    def __init__(self, at: Callable[[cst.BaseStatement, State], None] | None = None) -> None:
-        self._at = at
+    With `proves`, a name a line reads is bound below that line, or the run
+    had ended there. Without, a line that reads a name no way has is kept in
+    `missed`, and the reading goes on as it was: what a line moved further
+    down leaves above it."""
 
-    def suite(self, suite: cst.BaseSuite, state: State) -> State:
-        """The names sure after `suite`, entered with `state`."""
+    def __init__(
+        self,
+        body: cst.IndentedBlock,
+        names: Sequence[str],
+        given: Sequence[str],
+        origins: Origins,
+        *,
+        nodes: bool = True,
+        proves: bool = True,
+    ) -> None:
+        self.body = body
+        self.names = frozenset(names)
+        self.origins = origins
+        self.missed: list[Missed] = []
+        self._nodes = nodes
+        self._proves = proves
+        self._made: set[str] = set(given)
+        self._before: dict[int, Ways] = {}
+        self._behind: dict[int, Ways] = {}
+        self._ends: dict[int, Ways] = {}
+        self._loops: list[_Loop] = []
+        #: For each `try` and `with suppress(...)` the reading is in, the ways
+        #: on which a line of it may raise.
+        self._raised: list[set[Way]] = []
+        #: For each `with` the reading is in, the ways that end in it by an
+        #: exception, which an `__exit__` of the file's own may stop.
+        self._thrown: list[set[Way]] = [set()]
+        #: The names each function of the body reads, by the function's name.
+        self._reads_of: dict[str, set[str]] = {}
+        self._hidden: list[set[str]] = []
+        self._now: cst.BaseStatement | None = None
+        self._suite(body, frozenset({self.names & set(given)}))
+
+    # What it found.
+
+    def before(self, stmt: cst.CSTNode) -> Ways:
+        return self._before.get(id(stmt), frozenset())
+
+    def behind(self, stmt: cst.CSTNode) -> Ways:
+        return self._behind.get(id(stmt), frozenset())
+
+    def at(self, block: cst.IndentedBlock, index: int) -> Ways:
+        """The ways that come to statement `index` of `block`, or to its end."""
+        if index < len(block.body):
+            return self.before(block.body[index])
+        return self._ends.get(id(block), frozenset())
+
+    def sure(self, ways: Ways) -> bool:
+        return bool(ways) and all(self.names <= way for way in ways)
+
+    def possible(self, ways: Ways) -> bool:
+        return any(self.names <= way for way in ways)
+
+    def ever(self, name: str) -> bool:
+        """Whether a way through the body binds `name`, wherever it goes."""
+        return name in self._made
+
+    # The ways through a name.
+
+    def _bind(self, ways: Ways, names: Iterator[str] | set[str], *, value: bool = False) -> Ways:
+        own = self.names & set(names)
+        if not own:
+            return ways
+        if ways:
+            self._made |= own
+        marks = {f"={name}" for name in own}
+        if value and self._nodes:
+            return frozenset((way - own) | marks for way in ways)
+        return frozenset((way - marks) | own for way in ways)
+
+    def _unbind(self, ways: Ways, names: Iterator[str] | set[str]) -> Ways:
+        own = self.names & set(names)
+        gone = own | {f"={name}" for name in own}
+        return frozenset(way - gone for way in ways) if own else ways
+
+    def _read(self, ways: Ways, name: str, *, by: str | None = None) -> Ways:
+        if name not in self.names or any(name in own for own in self._hidden):
+            return ways
+        with_it = frozenset(way for way in ways if name in way or f"={name}" in way)
+        if not self._proves:
+            if ways and not with_it and self._now is not None:
+                if all(found.stmt is not self._now for found in self.missed):
+                    self.missed.append(Missed(self._now, name, by))
+            return ways
+        # A line the file has is taken to run: a name it reads is there, also
+        # where this reading found no way that binds it.
+        return with_it or self._bind(ways, {name})
+
+    # An expression, in the order Python evaluates it.
+
+    def _eval(self, node: cst.CSTNode | None, ways: Ways) -> Ways:
+        if node is None or not ways:
+            return ways
+        if isinstance(node, cst.Name):
+            return self._read(ways, node.value)
+        if isinstance(node, cst.Attribute):
+            return self._eval(node.value, ways)
+        if isinstance(node, cst.Arg):
+            return self._eval(node.value, ways)
+        if isinstance(node, cst.NamedExpr):
+            ways = self._eval(node.value, ways)
+            return self._bind(ways, _targets(node.target), value=self._is_value(node.value))
+        if isinstance(node, cst.BooleanOperation):
+            ways = self._eval(node.left, ways)
+            goes_on = _truth(node.left)
+            if goes_on is not None and isinstance(node.operator, cst.Or):
+                goes_on = not goes_on
+            right = self._eval(node.right, ways) if goes_on is not False else ways
+            return right if goes_on else ways | right
+        if isinstance(node, cst.IfExp):
+            ways = self._eval(node.test, ways)
+            return self._either(
+                _truth(node.test), self._eval(node.body, ways), self._eval(node.orelse, ways)
+            )
+        if isinstance(node, cst.Comparison):
+            ways = self._eval(node.left, ways)
+            reached = ways
+            for number, part in enumerate(node.comparisons):
+                reached = self._eval(part.comparator, reached)
+                ways = reached if number == 0 else ways | reached
+            return ways
+        if isinstance(node, cst.Lambda):
+            return self._defaults(node.params, ways)
+        if isinstance(node, cst.BaseComp):
+            return self._comprehension(node, ways)
+        for child in node.children:
+            ways = self._eval(child, ways)
+        if isinstance(node, cst.Call):
+            if self.origins.of(node.func) in _ENDS:
+                return self._throw(ways)
+            if not self._proves and isinstance(node.func, cst.Name):
+                for name in sorted(self._reads_of.get(node.func.value, ())):
+                    self._read(ways, name, by=node.func.value)
+        return ways
+
+    def _throw(self, ways: Ways) -> Ways:
+        self._thrown[-1].update(ways)
+        return frozenset()
+
+    @staticmethod
+    def _either(held: bool | None, one: Ways, other: Ways) -> Ways:
+        if held is None:
+            return one | other
+        return one if held else other
+
+    def _defaults(self, params: cst.Parameters, ways: Ways) -> Ways:
+        for param in (*params.posonly_params, *params.params, *params.kwonly_params):
+            ways = self._eval(param.default, ways)
+        return ways
+
+    def _comprehension(self, node: cst.BaseComp, ways: Ways) -> Ways:
+        # The first iterable is the body's own; the rest has names of its own.
+        ways = self._eval(node.for_in.iter, ways)
+        own: set[str] = set()
+        self._hidden.append(own)
+        inside, always = ways, not isinstance(node, cst.GeneratorExp)
+        part: cst.CompFor | None = node.for_in
+        while part is not None:
+            if part is not node.for_in:
+                inside = self._eval(part.iter, inside)
+            own.update(_targets(part.target))
+            always = always and self._goes(part.iter) is True
+            for test in part.ifs:
+                inside = self._eval(test.test, inside)
+                always = always and _truth(test.test) is True
+            part = part.inner_for_in
+        if isinstance(node, cst.DictComp):
+            inside = self._eval(node.value, self._eval(node.key, inside))
+        elif isinstance(node, cst.BaseSimpleComp):
+            inside = self._eval(node.elt, inside)
+        self._hidden.pop()
+        return inside if always else ways | inside
+
+    def _goes(self, iterable: cst.BaseExpression) -> bool | None:
+        """Whether a loop over `iterable` has a first item: True or False
+        where it is written, else None."""
+        if isinstance(iterable, (cst.List, cst.Tuple, cst.Set)):
+            if any(isinstance(element, cst.Element) for element in iterable.elements):
+                return True
+            return None if iterable.elements else False
+        if isinstance(iterable, cst.Call) and iterable.args:
+            origin = self.origins.of(iterable.func)
+            first = iterable.args[0]
+            if origin in _SAME_ITEMS and not first.star:
+                return self._goes(first.value)
+            if origin == "builtins.range" and len(iterable.args) == 1:
+                return _truth(first.value) if isinstance(first.value, cst.Integer) else None
+        return None
+
+    def _is_value(self, node: cst.BaseExpression) -> bool:
+        """Whether `node` is written as a value that is no node."""
+        if isinstance(node, cst.Name):
+            return node.value in ("None", "True", "False")
+        if isinstance(node, cst.Call):
+            return self.origins.of(node.func) in _VALUES
+        return isinstance(
+            node,
+            (cst.BaseNumber, cst.BaseString, cst.BaseList, cst.BaseDict, cst.BaseSet, cst.Tuple),
+        )
+
+    # A statement, in the order Python runs it.
+
+    def _may_raise(self, ways: Ways) -> None:
+        for raised in self._raised:
+            raised.update(ways)
+
+    def _suite(self, suite: cst.BaseSuite, ways: Ways) -> Ways:
         if isinstance(suite, cst.SimpleStatementSuite):
-            return self._small(suite.body, state)
-        return self.statements(suite.body, state) if isinstance(suite, cst.IndentedBlock) else state
+            ways = self._small(suite.body, ways)
+        elif isinstance(suite, cst.IndentedBlock):
+            for stmt in suite.body:
+                ways = self._statement(stmt, ways)
+        self._ends[id(suite)] = self._ends.get(id(suite), frozenset()) | ways
+        return ways
 
-    def statements(self, body: Sequence[cst.BaseStatement], state: State) -> State:
-        for stmt in body:
-            state = self._statement(stmt, state)
-        return state
+    def _statement(self, stmt: cst.BaseStatement, ways: Ways) -> Ways:
+        self._before[id(stmt)] = self._before.get(id(stmt), frozenset()) | ways
+        outer, self._now = self._now, stmt
+        if ways:
+            self._may_raise(ways)
+            ways = _bounded(self._run(stmt, ways))
+        self._now = outer
+        self._behind[id(stmt)] = self._behind.get(id(stmt), frozenset()) | ways
+        return ways
 
-    def _statement(self, stmt: cst.BaseStatement, state: State) -> State:
-        if self._at is not None:
-            self._at(stmt, state)
-        if state is None:
-            return None
+    def _run(self, stmt: cst.BaseStatement, ways: Ways) -> Ways:
         if isinstance(stmt, cst.SimpleStatementLine):
-            return self._small(stmt.body, state)
+            return self._small(stmt.body, ways)
         if isinstance(stmt, (cst.FunctionDef, cst.ClassDef)):
-            return state | {stmt.name.value}
+            for decorator in stmt.decorators:
+                ways = self._eval(decorator.decorator, ways)
+            if isinstance(stmt, cst.FunctionDef):
+                ways = self._defaults(stmt.params, ways)
+                self._reads_of[stmt.name.value] = _read_in(stmt) & self.names
+            else:
+                for base in (*stmt.bases, *stmt.keywords):
+                    ways = self._eval(base, ways)
+            return self._bind(ways, {stmt.name.value})
         if isinstance(stmt, cst.If):
-            before = state | _run(stmt.test)
-            after = self.suite(stmt.body, before)
-            if isinstance(stmt.orelse, cst.If):
-                return _join(after, self._statement(stmt.orelse, before))
-            return _join(after, self.suite(stmt.orelse.body, before) if stmt.orelse else before)
+            return self._if(stmt, ways)
         if isinstance(stmt, cst.With):
-            for item in stmt.items:
-                state = state | _run(item.item)
-                if item.asname is not None:
-                    state = state | set(_targets(item.asname.name))
-            after = self.suite(stmt.body, state)
-            return after if _ends_what_it_begins(stmt) else state - _deleted(stmt.body)
+            return self._with(stmt, ways)
         if isinstance(stmt, (cst.For, cst.While)):
-            state = state | _run(stmt.iter if isinstance(stmt, cst.For) else stmt.test)
-            inside = state | set(_targets(stmt.target)) if isinstance(stmt, cst.For) else state
-            self.suite(stmt.body, inside - _deleted(stmt.body))
-            # The target holds the last item below the loop, as the drawing of
-            # the body takes it: over nothing, it draws no node either.
-            state = inside - _deleted(stmt.body)
-            if stmt.orelse is not None:
-                self.suite(stmt.orelse.body, state)
-            return state
+            return self._loop(stmt, ways)
         if isinstance(stmt, (cst.Try, cst.TryStar)):
-            after = self.suite(stmt.body, state)
-            raised = state - _deleted(stmt.body)
-            if stmt.orelse is not None:
-                after = self.suite(stmt.orelse.body, after)
-            for handler in stmt.handlers:
-                name = set(_targets(handler.name.name)) if handler.name is not None else set()
-                caught = self.suite(handler.body, raised | name)
-                after = _join(after, None if caught is None else caught - name)
-            if stmt.finalbody is not None:
-                last = self.suite(stmt.finalbody.body, raised if after is None else after)
-                return None if after is None else last
-            return after
+            return self._try(stmt, ways)
         if isinstance(stmt, cst.Match):
-            before = state | _run(stmt.subject)
-            every = False
-            joined: State = None
-            for case in stmt.cases:
-                joined = _join(joined, self.suite(case.body, before))
-                pattern = case.pattern
-                every = every or (
-                    isinstance(pattern, cst.MatchAs) and pattern.pattern is None and not case.guard
-                )
-            return joined if every else _join(joined, before)
-        return state
+            return self._match(stmt, ways)
+        return ways
 
-    def _small(self, body: Sequence[cst.BaseSmallStatement], state: State) -> State:
+    def _if(self, stmt: cst.If, ways: Ways) -> Ways:
+        ways = self._eval(stmt.test, ways)
+        held = _truth(stmt.test)
+        taken = self._suite(stmt.body, ways if held is not False else frozenset())
+        other = ways if held is not True else frozenset()
+        if isinstance(stmt.orelse, cst.If):
+            other = self._statement(stmt.orelse, other)
+        elif stmt.orelse is not None:
+            other = self._suite(stmt.orelse.body, other)
+        return taken | other
+
+    def _with(self, stmt: cst.With, ways: Ways) -> Ways:
+        for item in stmt.items:
+            ways = self._eval(item.item, ways)
+            if item.asname is not None:
+                ways = self._bind(ways, _targets(item.asname.name))
+        if not stops_errors(stmt, self.origins):
+            self._thrown.append(set())
+            ways = self._suite(stmt.body, ways)
+            # A body that ends in a `raise`: the line below it is there for a
+            # run only where the `with` stops the exception.
+            return ways or frozenset(self._thrown.pop())
+        self._raised.append(set(ways))
+        ways = self._suite(stmt.body, ways)
+        return ways | self._raised.pop()
+
+    def _loop(self, stmt: cst.For | cst.While, ways: Ways) -> Ways:
+        if isinstance(stmt, cst.For):
+            ways = self._eval(stmt.iter, ways)
+            goes = self._goes(stmt.iter)
+        else:
+            goes = _truth(stmt.test)
+
+        def enter(ways: Ways) -> Ways:
+            if isinstance(stmt, cst.For):
+                return self._bind(ways, _targets(stmt.target))
+            return self._eval(stmt.test, ways)
+
+        loop = _Loop()
+        self._loops.append(loop)
+        # A `while` reads its test once at least.
+        first = enter(ways) if goes is not False or isinstance(stmt, cst.While) else ways
+        inside: Ways = first if goes is not False else frozenset()
+        while True:
+            ended = self._suite(stmt.body, inside) | loop.continues
+            again = inside | (enter(ended) if ended else frozenset())
+            if again == inside:
+                break
+            inside = again
+        self._loops.pop()
+        # The loop's end: after its last item, or at a test that fails.
+        if isinstance(stmt, cst.For):
+            done = ended if goes else ended | ways
+        elif goes:
+            done = frozenset()
+        else:
+            done = first | (enter(ended) if ended else frozenset())
+        if stmt.orelse is not None:
+            done = self._suite(stmt.orelse.body, done)
+        return done | frozenset(loop.breaks)
+
+    def _try(self, stmt: cst.Try | cst.TryStar, ways: Ways) -> Ways:
+        last = stmt.finalbody
+        outer = self._loops[-1] if self._loops else None
+        if last is not None:
+            self._raised.append(set(ways))
+            if outer is not None:
+                self._loops[-1] = _Loop()
+        self._raised.append(set(ways))
+        after = self._suite(stmt.body, ways)
+        raised = frozenset(self._raised.pop())
+        if stmt.orelse is not None:
+            after = self._suite(stmt.orelse.body, after)
+        for handler in stmt.handlers:
+            name = set(_targets(handler.name.name)) if handler.name is not None else set()
+            # Python deletes the handler's name at its end.
+            after |= self._unbind(self._suite(handler.body, self._bind(raised, name)), name)
+        if last is not None:
+            # Also on the way out of what raised, or returned, above.
+            self._may_raise(self._suite(last.body, frozenset(self._raised.pop()) | after))
+            after = self._suite(last.body, after)
+            if outer is not None:
+                left, self._loops[-1] = self._loops[-1], outer
+                outer.breaks |= self._suite(last.body, frozenset(left.breaks))
+                outer.continues |= self._suite(last.body, frozenset(left.continues))
+        return after
+
+    def _match(self, stmt: cst.Match, ways: Ways) -> Ways:
+        ways = self._eval(stmt.subject, ways)
+        after: Ways = frozenset()
+        for case in stmt.cases:
+            held = True if case.guard is None else _truth(case.guard)
+            matched = self._eval(case.guard, self._bind(ways, bound_in(case.pattern)))
+            after |= self._suite(case.body, matched if held is not False else frozenset())
+            falls = frozenset() if _takes_all(case.pattern) else ways
+            ways = falls | (frozenset() if held is True else matched)
+        return after | ways
+
+    def _small(self, body: Sequence[cst.BaseSmallStatement], ways: Ways) -> Ways:
         for small in body:
-            if state is None:
-                return None
-            if isinstance(small, (cst.Return, cst.Raise, cst.Break, cst.Continue)):
-                return None
-            state = state | _run(small)
-            if isinstance(small, cst.Assign):
-                for target in small.targets:
-                    state = state | set(_targets(target.target))
-            elif isinstance(small, cst.AnnAssign):
-                if small.value is not None:
-                    state = state | set(_targets(small.target))
-            elif isinstance(small, (cst.Import, cst.ImportFrom)):
-                state = state | set(_imported(small))
-            elif isinstance(small, cst.Del):
-                state = state - set(_targets(small.target))
-        return state
+            if not ways:
+                break
+            self._may_raise(ways)
+            ways = self._one(small, ways)
+        return ways
+
+    def _one(self, small: cst.BaseSmallStatement, ways: Ways) -> Ways:
+        if isinstance(small, cst.Assign):
+            ways = self._eval(small.value, ways)
+            for target in small.targets:
+                ways = self._store(target.target, ways, small.value)
+        elif isinstance(small, cst.AnnAssign):
+            if small.value is not None:
+                ways = self._store(small.target, self._eval(small.value, ways), small.value)
+        elif isinstance(small, cst.AugAssign):
+            ways = self._eval(small.value, self._eval(small.target, ways))
+            ways = self._store(small.target, ways, None)
+        elif isinstance(small, (cst.Import, cst.ImportFrom)):
+            ways = self._bind(ways, _imported(small))
+        elif isinstance(small, cst.TypeAlias):
+            ways = self._bind(ways, {small.name.value})
+        elif isinstance(small, cst.Del):
+            ways = self._unbind(self._eval(small.target, ways), _targets(small.target))
+        elif isinstance(small, cst.Assert):
+            ways = self._eval(small.test, ways)
+            if _truth(small.test) is False:
+                return self._throw(ways)
+        elif isinstance(small, cst.Return):
+            self._eval(small.value, ways)
+            return frozenset()
+        elif isinstance(small, cst.Raise):
+            return self._throw(ways)
+        elif isinstance(small, cst.Break):
+            if self._loops:
+                self._loops[-1].breaks.update(ways)
+            return frozenset()
+        elif isinstance(small, cst.Continue):
+            if self._loops:
+                self._loops[-1].continues.update(ways)
+            return frozenset()
+        elif isinstance(small, cst.Expr):
+            ways = self._eval(small.value, ways)
+        return ways
+
+    def _store(self, target: cst.CSTNode, ways: Ways, value: cst.BaseExpression | None) -> Ways:
+        if isinstance(target, (cst.Attribute, cst.Subscript)):
+            return self._eval(target, ways)
+        plain = isinstance(target, cst.Name) and value is not None and self._is_value(value)
+        return self._bind(ways, _targets(target), value=plain)
 
 
-def sure_at(
-    body: cst.IndentedBlock, block: cst.IndentedBlock, index: int, given: Sequence[str]
-) -> State:
-    """The names sure to be bound before statement `index` of `block`, a block
-    of `body` at any depth (or `body` itself), entered with the names `given`."""
-    found: list[State] = []
-    if index < len(block.body):
-        wanted = block.body[index]
-
-        def at(stmt: cst.BaseStatement, state: State) -> None:
-            if stmt is wanted:
-                found.append(state)
-
-        Reading(at).statements(body.body, frozenset(given))
-        return found[0] if found else frozenset()
-
-    class _Ends(Reading):
-        def suite(self, suite: cst.BaseSuite, state: State) -> State:
-            after = super().suite(suite, state)
-            if suite is block:
-                found.append(after)
-            return after
-
-    after = _Ends().suite(body, frozenset(given))
-    return found[0] if found else after
+def _bounded(ways: Ways) -> Ways:
+    """`ways`, or, past a number no body written by hand has, two that say as
+    much of what every way has and of what one has."""
+    if len(ways) <= 2048:
+        return ways
+    return frozenset({frozenset.intersection(*ways), frozenset.union(*ways)})
 
 
-def doubt_above(
-    body: cst.IndentedBlock, block: cst.IndentedBlock, index: int, name: str
-) -> cst.CSTNode | None:
-    """What leaves `name` in doubt before statement `index` of `block`, a block
-    of `body`: the last statement above it that binds or deletes the name, in
-    `block` or in a block around it, or the block inside that statement which
-    may not run to its end. None when nothing above binds it."""
-    seen: list[cst.CSTNode] = []
-    wanted = block.body[index] if index < len(block.body) else None
+def _read_in(fn: cst.FunctionDef) -> set[str]:
+    """The names function `fn` reads that it does not bind itself."""
+    read: set[str] = set()
 
-    class _Above(Reading):
-        done = False
+    class _Names(cst.CSTVisitor):
+        def visit_Attribute(self, node: cst.Attribute) -> bool:
+            node.value.visit(self)
+            return False
 
-        def _statement(self, stmt: cst.BaseStatement, state: State) -> State:
-            self.done = self.done or stmt is wanted
-            around = any(node is block for node in _blocks(stmt))
-            if not self.done and not around and _binds_or_deletes(stmt, name):
-                seen.append(stmt)
-                return state  # not the statements inside it
-            return super()._statement(stmt, state)
+        def visit_Arg(self, node: cst.Arg) -> bool:
+            node.value.visit(self)
+            return False
 
-        def suite(self, suite: cst.BaseSuite, state: State) -> State:
-            after = super().suite(suite, state)
-            self.done = self.done or suite is block
-            return after
+        def visit_Name(self, node: cst.Name) -> None:
+            read.add(node.value)
 
-    _Above().suite(body, frozenset())
-    return _doubtful(seen[-1], name) if seen else None
+    fn.body.visit(_Names())
+    return read - locals_of(fn)
 
 
-def _blocks(node: cst.CSTNode) -> Iterator[cst.CSTNode]:
+def stops_errors(stmt: cst.With, origins: Origins) -> bool:
+    """Whether a `with` goes on from a body that raised: `contextlib.suppress`,
+    by the name the file imports it by."""
+    return any(
+        isinstance(item.item, cst.Call) and origins.of(item.item.func) == "contextlib.suppress"
+        for item in stmt.items
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class Doubt:
+    """Why a name may not be bound at a place. `kind` is one of:
+
+    - `block`: it is made in the `word` block at `node`, which may not run;
+    - `stops`: in the `word` block at `node`, which may end before it;
+    - `target`: it is the target of the `for` at `node`;
+    - `line`: in a part of the line `node` that may not run;
+    - `ways`: at more than one place in the `word` block at `node`;
+    - `blocks`: in more than one such block, the last at `node`;
+    - `later`: further down in the loop the place is in;
+    - `lost`: it is there, and the `word` block at `node` may delete it or
+      give it a value."""
+
+    kind: str
+    word: str
+    node: cst.CSTNode
+
+    def said(self, did: str, name: str, line: int | None) -> str:
+        """What a person reads: `did` ("Connected"), then what is in doubt, in
+        the first 65 characters an editor's one line shows, then what comes of
+        it. `line` is where `node` is."""
+        a = "an" if self.word[:1] in "aeiou" else "a"
+        in_brackets = f" (line {line})" if line is not None else ""
+        at = f" at line {line}" if line is not None else ""
+        of_line = f"line {line}" if line is not None else "a line"
+        but, then = {
+            "block": (
+                f"'{name}' is made inside {a} '{self.word}' block{in_brackets}",
+                "If that block does not run, this line fails",
+            ),
+            "stops": (
+                f"'{name}' is made inside {a} '{self.word}' block{in_brackets}",
+                "If that block stops before it, this line fails",
+            ),
+            "target": (
+                f"'{name}' is made by a 'for' loop{in_brackets}",
+                "If that loop goes over nothing, this line fails",
+            ),
+            "line": (
+                f"'{name}' is made in a part of {of_line} that may not run",
+                "If it does not run, this line fails",
+            ),
+            "ways": (
+                f"'{name}' may be missing below the '{self.word}' block{in_brackets}",
+                "Where that block does not make it, this line fails",
+            ),
+            "blocks": (
+                f"'{name}' is made only in blocks that may not run",
+                f"The last is{at or ' above'}. If none of them runs, this line fails",
+            ),
+            "later": (
+                f"'{name}' is made further down in the same loop",
+                "On the first turn of that loop, this line fails",
+            ),
+            "lost": (
+                f"'{name}' may be gone below the '{self.word}' block{in_brackets}",
+                "If that block deletes it or gives it another value, this line fails",
+            ),
+        }[self.kind]
+        return f"{did}, but {but}. {then}."
+
+
+@dataclasses.dataclass(frozen=True)
+class _Step:
+    """A block on the way down to what binds a name: `entry` is `sure`, `may`
+    (it may not run) or `stops` (it may end before its last line)."""
+
+    entry: str
+    word: str
+    node: cst.CSTNode
+
+
+#: What binds a name: the blocks it is in, and what it is itself.
+_Site = tuple[tuple[_Step, ...], str, cst.CSTNode]
+
+
+def word_of(stmt: cst.CSTNode) -> str:
+    """The word a person reads for a block."""
+    for kind, word in (
+        (cst.If, "if"),
+        (cst.For, "for"),
+        (cst.While, "while"),
+        (cst.With, "with"),
+        ((cst.Try, cst.TryStar), "try"),
+        (cst.Match, "match"),
+    ):
+        if isinstance(stmt, kind):
+            return word
+    return "line"
+
+
+class _Sites:
+    """What binds `name` in a statement, not counting a written value where
+    the name is to be a node."""
+
+    def __init__(self, reading: Reading, name: str) -> None:
+        self._reading = reading
+        self._name = name
+
+    def of(self, stmt: cst.CSTNode, path: tuple[_Step, ...] = ()) -> Iterator[_Site]:
+        if isinstance(stmt, cst.If):
+            yield from self._if(stmt, path, "if", True)
+        elif isinstance(stmt, (cst.For, cst.While)):
+            if isinstance(stmt, cst.For):
+                goes = self._reading._goes(stmt.iter)
+                if self._name in set(_targets(stmt.target)):
+                    yield path, "target", stmt
+            else:
+                goes = _truth(stmt.test)
+                yield from self._line(stmt.test, stmt, path)
+            entry = "stops" if goes else "may"
+            yield from self._suite(stmt.body, path, _Step(entry, word_of(stmt), stmt))
+            if stmt.orelse is not None:
+                yield from self._suite(stmt.orelse.body, path, _Step("may", "else", stmt.orelse))
+        elif isinstance(stmt, cst.With):
+            for item in stmt.items:
+                if item.asname is not None and self._name in set(_targets(item.asname.name)):
+                    yield path, "line", stmt
+            entry = "stops" if stops_errors(stmt, self._reading.origins) else "sure"
+            yield from self._suite(stmt.body, path, _Step(entry, "with", stmt))
+        elif isinstance(stmt, (cst.Try, cst.TryStar)):
+            entry = "stops" if stmt.handlers else "sure"
+            yield from self._suite(stmt.body, path, _Step(entry, "try", stmt))
+            for handler in stmt.handlers:
+                yield from self._suite(handler.body, path, _Step("may", "except", handler))
+            if stmt.orelse is not None:
+                yield from self._suite(stmt.orelse.body, path, _Step("may", "else", stmt.orelse))
+            if stmt.finalbody is not None:
+                step = _Step("sure", "finally", stmt.finalbody)
+                yield from self._suite(stmt.finalbody.body, path, step)
+        elif isinstance(stmt, cst.Match):
+            for case in stmt.cases:
+                step = _Step("may", "case", case)
+                if self._name in bound_in(case.pattern):
+                    yield (*path, step), "line", case
+                yield from self._suite(case.body, path, step)
+        else:
+            yield from self._line(stmt, stmt, path)
+
+    def _if(
+        self, stmt: cst.If, path: tuple[_Step, ...], word: str, reached: bool
+    ) -> Iterator[_Site]:
+        """`reached` is whether every way through the whole `if` comes to
+        this test of it."""
+        held = _truth(stmt.test)
+        tested = path if reached else (*path, _Step("may", word, stmt))
+        yield from self._line(stmt.test, stmt, tested)
+        entry = "sure" if reached and held is True else "may"
+        yield from self._suite(stmt.body, path, _Step(entry, word, stmt))
+        reached = reached and held is False
+        if isinstance(stmt.orelse, cst.If):
+            yield from self._if(stmt.orelse, path, "elif", reached)
+        elif stmt.orelse is not None:
+            step = _Step("sure" if reached else "may", "else", stmt.orelse)
+            yield from self._suite(stmt.orelse.body, path, step)
+
+    def _suite(self, suite: cst.BaseSuite, path: tuple[_Step, ...], step: _Step) -> Iterator[_Site]:
+        if isinstance(suite, cst.IndentedBlock):
+            for stmt in suite.body:
+                yield from self.of(stmt, (*path, step))
+        else:
+            yield from self._line(suite, step.node, (*path, step))
+
+    def _line(self, node: cst.CSTNode, at: cst.CSTNode, path: tuple[_Step, ...]) -> Iterator[_Site]:
+        if self._name in bound_in(node) and not self._only_a_value(node):
+            yield path, "line", at
+
+    def _only_a_value(self, node: cst.CSTNode) -> bool:
+        """`x = None` binds `x` to no node."""
+        if not self._reading._nodes or not isinstance(node, cst.SimpleStatementLine):
+            return False
+        return all(
+            isinstance(small, (cst.Assign, cst.AnnAssign))
+            and small.value is not None
+            and self._reading._is_value(small.value)
+            for small in node.body
+            if self._name in bound_in(small)
+        )
+
+
+def doubt_at(reading: Reading, block: cst.IndentedBlock, index: int) -> Doubt:
+    """Why the one name of `reading` may not be bound before statement `index`
+    of `block`, where it is possible and not sure."""
+    (name,) = reading.names
+    sites_of = _Sites(reading, name)
+    sites: list[tuple[cst.CSTNode, _Site]] = []
+    lost: cst.CSTNode | None = None
+    for stmt in _above(reading.body, block, index):
+        behind = reading.behind(stmt)
+        if reading.sure(behind):
+            sites, lost = [], None
+            continue
+        if reading.sure(reading.before(stmt)):
+            lost = stmt
+        if not reading.possible(behind):
+            sites, lost = [], None
+        sites.extend((stmt, site) for site in sites_of.of(stmt))
+    if lost is None and not sites:
+        return Doubt("later", "", reading.body)
+    if lost is not None or all(stmt is sites[-1][0] for stmt, _site in sites):
+        # A block that runs to its end says nothing: what is in it does.
+        inner = _whole_block(lost or sites[-1][0], reading.origins)
+        if inner is not None and not reading.sure(reading.at(inner, len(inner.body))):
+            return doubt_at(reading, inner, len(inner.body))
+    if lost is not None:
+        return Doubt("lost", word_of(lost), lost)
+    top, (path, leaf, node) = sites[-1]
+    if len(sites) > 1:
+        if all(stmt is top for stmt, _site in sites):
+            return Doubt("ways", word_of(top), top)
+        return Doubt("blocks", word_of(top), top)
+    for step in path:
+        if step.entry == "may":
+            return Doubt("block", step.word, step.node)
+    for step in path:
+        if step.entry == "stops":
+            return Doubt("stops", step.word, step.node)
+    return Doubt("target" if leaf == "target" else "line", word_of(node), node)
+
+
+def _whole_block(stmt: cst.CSTNode, origins: Origins) -> cst.IndentedBlock | None:
+    """The block of `stmt` a run comes through to the end wherever it goes on
+    below `stmt`: a `with`'s, a `try`'s that has no handler, an `if True`'s."""
+    whole = (
+        (isinstance(stmt, cst.With) and not stops_errors(stmt, origins))
+        or (isinstance(stmt, (cst.Try, cst.TryStar)) and not stmt.handlers)
+        or (isinstance(stmt, cst.If) and _truth(stmt.test) is True)
+    )
+    suite = getattr(stmt, "body", None) if whole else None
+    return suite if isinstance(suite, cst.IndentedBlock) else None
+
+
+def _above(
+    body: cst.IndentedBlock, block: cst.IndentedBlock, index: int
+) -> Iterator[cst.BaseStatement]:
+    """The statements that run whole before statement `index` of `block`: those
+    above it there, and above the statement `block` is in, block by block."""
+    if body is block:
+        yield from body.body[:index]
+        return
+    for stmt in body.body:
+        for inner in _blocks(stmt):
+            if inner is block or any(deeper is block for deeper in _blocks(inner)):
+                yield from _above(inner, block, index)
+                return
+        yield stmt
+
+
+def _blocks(node: cst.CSTNode) -> Iterator[cst.IndentedBlock]:
     for child in node.children:
         if isinstance(child, cst.IndentedBlock):
             yield child
         yield from _blocks(child)
 
 
-def _doubtful(stmt: cst.CSTNode, name: str) -> cst.CSTNode:
-    """`stmt`, or the statement in its body where it is a `with` whose body
-    runs to its end: the outermost one that leaves `name` in doubt."""
-    if (
-        isinstance(stmt, cst.With)
-        and _ends_what_it_begins(stmt)
-        and isinstance(stmt.body, cst.IndentedBlock)
-    ):
-        for inner in reversed(stmt.body.body):
-            if _binds_or_deletes(inner, name):
-                return _doubtful(inner, name)
-    return stmt
+def place_of(body: cst.IndentedBlock, stmt: cst.CSTNode) -> tuple[cst.IndentedBlock, int] | None:
+    """The block of `body`, itself included, that holds `stmt`, and where."""
+    for block in (body, *_blocks(body)):
+        for index, own in enumerate(block.body):
+            if own is stmt:
+                return block, index
+    return None
+
+
+def surely_runs(reading: Reading, stmt: cst.CSTNode) -> bool:
+    """Whether every run through the body comes to `stmt`, as far as it is
+    written: it is in no block that may not run, or may stop before it, and
+    below nothing that may end the body."""
+
+    class _Exits(cst.CSTVisitor):
+        found = False
+
+        def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
+            return False
+
+        def visit_ClassDef(self, node: cst.ClassDef) -> bool:
+            return False
+
+        def visit_Return(self, node: cst.Return) -> None:
+            self.found = True
+
+        def visit_Raise(self, node: cst.Raise) -> None:
+            self.found = True
+
+    def comes_to(block: cst.IndentedBlock) -> bool:
+        for own in block.body:
+            if own is stmt:
+                return True
+            if isinstance(own, cst.With) and any(inner is stmt for inner in _statements(own)):
+                return (
+                    isinstance(own.body, cst.IndentedBlock)
+                    and not stops_errors(own, reading.origins)
+                    and comes_to(own.body)
+                )
+            exits = _Exits()
+            own.visit(exits)
+            if exits.found:
+                return False
+        return False
+
+    return comes_to(reading.body)
+
+
+def _statements(node: cst.CSTNode) -> Iterator[cst.CSTNode]:
+    for block in _blocks(node):
+        yield from block.body

@@ -107,6 +107,11 @@ def test_an_end_that_names_no_node_is_refused_in_every_form(
 
     reply = _ask(file, op, **FORMS[form](side, name, port), **FORMS[other](good, *ends[good]))
 
+    if name == "size" and form not in ("expression", "id", "short"):
+        # By port the end comes from the drawing, which is the runtime's: a
+        # name the body binds is taken as it is, whatever this file makes of it.
+        assert (reply.status, reply.message) == ("ok", "ok")
+        return
     assert reply.status == "error"
     assert reply.message == f"unknown node: {name}"
     assert reply.diagnostic == {"code": "parse_error", "details": {"endpoint": f"{name}.{port}"}}

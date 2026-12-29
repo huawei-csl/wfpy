@@ -48,7 +48,18 @@ from wfpy.graph import (
     second_producer_notice,
 )
 from wfpy._source_text import python_literal, writable_between
-from wfpy._sure_names import Reading, State, bound_in, doubt_above, reads_of, sure_at
+from wfpy._sure_names import (
+    Doubt,
+    Missed,
+    Origins,
+    Reading,
+    bound_again_in,
+    bound_in,
+    doubt_at,
+    locals_of,
+    place_of,
+    surely_runs,
+)
 from wfpy.types import (
     ResourceNames,
     port_side_by_name,
@@ -1114,6 +1125,46 @@ def _block_statements(body: Sequence[cst.BaseStatement]) -> Iterable[cst.BaseSta
                 yield from _block_statements([cst.SimpleStatementLine(body=block.body)])
 
 
+def _top_level_origins(module: cst.Module) -> dict[str, set[str | None]]:
+    """Each name the top level of `module` binds as it runs, with where each
+    binding takes it from: `wfpy.if_` for `from wfpy import if_ as branch`,
+    `wfpy` for `import wfpy as w`, None for what is no import."""
+    found: dict[str, set[str | None]] = {}
+    for stmt in _block_statements(module.body):
+        if isinstance(stmt, (cst.FunctionDef, cst.ClassDef)):
+            found.setdefault(stmt.name.value, set()).add(None)
+        elif isinstance(stmt, cst.For):
+            for name in _target_names(stmt.target):
+                found.setdefault(name, set()).add(None)
+        elif isinstance(stmt, cst.With):
+            for item in stmt.items:
+                for name in _target_names(item.asname.name) if item.asname is not None else ():
+                    found.setdefault(name, set()).add(None)
+        if not isinstance(stmt, cst.SimpleStatementLine):
+            continue
+        for small in stmt.body:
+            if not isinstance(small, (cst.Import, cst.ImportFrom)):
+                for name in bound_in(small):
+                    found.setdefault(name, set()).add(None)
+                continue
+            if isinstance(small.names, cst.ImportStar):
+                continue
+            source = ""
+            if isinstance(small, cst.ImportFrom):
+                source = _dotted_name(small.module) if small.module is not None else ""
+                source = f"{'.' * len(small.relative)}{source}."
+            for alias in small.names:
+                whole = source + _dotted_name(alias.name)
+                if alias.asname is None and not source:
+                    whole = whole.partition(".")[0]
+                held = alias.asname.name if alias.asname is not None else None
+                name = _dotted_name(held) if held is not None else whole.rpartition(".")[2]
+                found.setdefault(name, set()).add(whole)
+    for name in _declared_outer(module):
+        found.setdefault(name, set()).add(None)
+    return found
+
+
 def _is_type_checking_guard(stmt: cst.CSTNode) -> bool:
     """`if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:`, False at run time."""
     if not isinstance(stmt, cst.If):
@@ -1138,6 +1189,19 @@ def _param_names(fn: cst.FunctionDef) -> list[str]:
         if isinstance(star, cst.Param):
             every.append(star)
     return [param.name.value for param in every]
+
+
+def _declared_outer(node: cst.CSTNode) -> set[str]:
+    """The names `node` declares `global` or `nonlocal`, a function in it
+    included."""
+    names: set[str] = set()
+
+    class _Declared(cst.CSTVisitor):
+        def visit_NameItem(self, item: cst.NameItem) -> None:
+            names.add(item.name.value)
+
+    node.visit(_Declared())
+    return names
 
 
 def _is_main_guard(stmt: cst.CSTNode) -> bool:
@@ -1207,8 +1271,8 @@ def unknown_node_refusal(
         # `child = child()` would hide the workflow it calls.
         given = f"{name}_node" if made_by.partition("(")[0] == name else name
         message = (
-            f"'{name}' cannot be connected here. The code gives this node no name of its own. "
-            f"Give it one, for example `{given} = {made_by}`, then draw the connection again."
+            f"'{name}' has no name in the code. Name it, then connect it again. "
+            f"For example, write '{given} = {made_by}'."
         )
     return "parse_error", message, {"endpoint": endpoint}
 
@@ -2498,24 +2562,18 @@ class RewriteEngine:
         # (`diagnostic.warnings`): an @agent class it could not check, or
         # one the decorator refuses as the edit leaves it.
         self.warnings: list[dict[str, Any]] = []
+        self._read_origins: tuple[str, Origins] | None = None
+        # The sidecar's `checkConnection`: a `connect` nothing is written of.
+        self.dry_run = False
         # Inside an op: an op another op calls is checked with it, once.
         self._in_op = False
 
-    def save(self) -> None:
-        """Write this file and every other the op edited, all or none.
-
-        Each is checked unchanged on disk before any is written, and each
-        is written to a file beside it first; only then are they put in
-        place. Should staging or putting one in place fail, or be
-        interrupted, the copies are removed (every file of this save's own
-        prefix, so a copy not yet recorded goes too) and those already in
-        place get their old bytes back; the refusal names any it could not
-        restore (`changedFiles`), for the host to undo, and an exception
-        that is not an `OSError` (an interrupt) goes on as it came. What is
-        left, as limits: files a second interrupt stops the restore of, an
-        engine whose revision an interrupt after the last rename leaves
-        stale (its next `save` refuses; a new op reads the files again),
-        and the copies of a process killed outright."""
+    def _ready_to_write(
+        self,
+    ) -> tuple[list[tuple["RewriteEngine", str]], dict[str, SourceFile], list[bytes]]:
+        """The files the op edited, each with its new text, what is on disk of
+        each, and the bytes to write: refused where one was changed since it
+        was read, or where its bytes may not be written (`_encoded`)."""
         engines = ([self] if self._updated else []) + [e for e in self.changed_companions() if e is not self]
         before: dict[str, SourceFile] = {}
         for engine in engines:
@@ -2533,6 +2591,29 @@ class RewriteEngine:
                 )
         written = [(engine, engine.module.code) for engine in engines]
         data = [_encoded(before[engine.file_path], text) for engine, text in written]
+        return written, before, data
+
+    def check_writable(self) -> None:
+        """What `save` refuses before it writes, with nothing written."""
+        self._ready_to_write()
+
+    def save(self) -> None:
+        """Write this file and every other the op edited, all or none.
+
+        Each is checked unchanged on disk before any is written, and each
+        is written to a file beside it first; only then are they put in
+        place. Should staging or putting one in place fail, or be
+        interrupted, the copies are removed (every file of this save's own
+        prefix, so a copy not yet recorded goes too) and those already in
+        place get their old bytes back; the refusal names any it could not
+        restore (`changedFiles`), for the host to undo, and an exception
+        that is not an `OSError` (an interrupt) goes on as it came. What is
+        left, as limits: files a second interrupt stops the restore of, an
+        engine whose revision an interrupt after the last rename leaves
+        stale (its next `save` refuses; a new op reads the files again),
+        and the copies of a process killed outright."""
+        written, before, data = self._ready_to_write()
+        engines = [engine for engine, _text in written]
         # Every copy of this save begins with its own prefix: the handler
         # removes them by it, a copy made and not yet recorded too.
         copies = f"tmp{secrets.token_hex(6)}-"
@@ -2816,156 +2897,273 @@ class RewriteEngine:
         updated = body[:idx] + [stmt] + body[idx:]
         return self._strip_placeholder_pass(updated)
 
+    def _reading(
+        self, fn: cst.FunctionDef, names: Iterable[str], *, nodes: bool = False, proves: bool = True
+    ) -> Reading:
+        """The ways through the body of workflow `fn` for `names`
+        (`_sure_names`). A parameter is bound from the start."""
+        body = cst.ensure_type(fn.body, cst.IndentedBlock)
+        given = _param_names(fn)
+        return Reading(body, sorted(names), given, self._origins(), nodes=nodes, proves=proves)
+
+    def _origins(self) -> Origins:
+        """Where the names of the file come from, as it was read: a line an
+        edit writes changes nothing of it."""
+        if self._read_origins is None or self._read_origins[0] is not self.source_text:
+            self._read_origins = (self.source_text, Origins(self.module))
+        return self._read_origins[1]
+
+    def _local_reads(
+        self, fn: cst.FunctionDef, reads: Sequence[cst.BaseExpression]
+    ) -> list[str]:
+        """The names `reads` reads that workflow `fn` binds itself, but one it
+        or a function in it declares `global` or `nonlocal`: a call may bind
+        it, which is not read."""
+        local = locals_of(fn) - _declared_outer(fn)
+        names = dict.fromkeys(name for expr in reads for name in _free_names(expr))
+        return [name for name in names if name in local]
+
     def _place(
         self,
         fn: cst.FunctionDef,
-        block: cst.IndentedBlock,
+        blocks: Sequence[cst.IndentedBlock],
         kind: str,
         reads: Sequence[cst.BaseExpression],
-        what: str | None,
-        by_hand: str,
-        *,
-        lines: bool = True,
-    ) -> int:
-        """The index in `block`, a block of workflow `fn`, where a new
-        statement that reads `reads` goes: where one of its `kind` goes by the
-        look of the block (`_find_insert_index`), and below every statement of
-        the block that binds a name it reads. Where a name is not sure to be
-        bound there (`_sure_names`), it goes right below the last such
-        statement, or at the first place further down where every name is.
-        Refused when there is none, since the file would be written and the
-        workflow then fail as it is built (`_refuse_in_doubt`, which takes
-        `what`, `by_hand` and `lines`)."""
-        body = list(block.body)
-        local = self._names_bound_in(fn)
-        names = [name for expr in reads for name in _free_names(expr) if name in local]
-        below = 0
-        for index, stmt in enumerate(body):
-            if not bound_in(stmt).isdisjoint(names):
-                below = index + 1
-        at = max(self._find_insert_index(body, kind), below)
-        assert isinstance(fn.body, cst.IndentedBlock)
-        places: list[int] = [at, below, *range(at + 1, len(body) + 1)]
-        for place in places if names else ():
-            sure = sure_at(fn.body, block, place, _param_names(fn))
-            if sure is not None and sure.issuperset(names):
-                return place
-        self._refuse_in_doubt(fn, block, at, names, what, by_hand, lines=lines)
-        return at
+    ) -> tuple[cst.IndentedBlock, int] | None:
+        """Where a new statement that reads `reads` goes, as one of `blocks`,
+        blocks of workflow `fn`, and an index in it: where one of its `kind`
+        goes by the look of the block (`_find_insert_index`), and below every
+        statement of the block that binds a name it reads. Where a name is not
+        sure to be bound there (`_sure_names`), the nearest place where every
+        name is, in the first of `blocks` that has one, but never above a
+        statement that may give a name another node: the drawing's is the last.
+        Where none has, the first place where every name can be, which
+        `_warn_in_doubt` says once the line is written. None where no run has
+        them all in one place."""
+        names = self._local_reads(fn, reads)
+        looks = [(block, self._find_insert_index(list(block.body), kind)) for block in blocks]
+        if not names:
+            return looks[0]
+        places: list[tuple[cst.IndentedBlock, int]] = []
+        for block, look in looks:
+            first = self._first_non_docstring_index(list(block.body))
+            below = 0
+            for index, stmt in enumerate(block.body):
+                if not bound_in(stmt).isdisjoint(names):
+                    below = index + 1
+            at = max(look, below)
+            tried = (at, below, *range(at + 1, len(block.body) + 1), *range(at - 1, first - 1, -1))
+            places.extend((block, index) for index in dict.fromkeys(tried) if index >= first)
+        # A name that never holds a node (`x = 3`) is connected as written.
+        for nodes in (True, False) if kind == "connect" else (False,):
+            reading = self._reading(fn, names, nodes=nodes)
+            possible = [at for at in places if reading.possible(reading.at(*at))]
+            # Above the last statement that gives a name its node, the name is
+            # another node's.
+            lasts = {id(block): self._last_making(block, names, nodes) for block in blocks}
+            possible.sort(key=lambda at: at[1] < lasts[id(at[0])])
+            for block, index in possible:
+                if index >= lasts[id(block)] and reading.sure(reading.at(block, index)):
+                    return block, index
+            for block, index in possible:
+                if not any(
+                    doubt.kind == "later"
+                    for name in names
+                    for doubt in self._doubts(fn, name, block, index, nodes)
+                ):
+                    return block, index
+            if possible:
+                return possible[0]
+        return None
 
-    def _refuse_in_doubt(
+    def _last_making(
+        self, block: cst.IndentedBlock, names: Sequence[str], nodes: bool
+    ) -> int:
+        """The index below the last statement of `block` that may give one of
+        `names` a node (a value, without `nodes`): 0 where none does."""
+        origins = self._origins()
+        for index in range(len(block.body) - 1, -1, -1):
+            stmt = block.body[index]
+            own = bound_in(stmt).intersection(names)
+            if not own:
+                continue
+            alone = Reading(cst.IndentedBlock([stmt]), sorted(own), (), origins, nodes=nodes)
+            if any(alone.ever(name) for name in own):
+                return index + 1
+        return 0
+
+    def _doubts(
+        self, fn: cst.FunctionDef, name: str, block: cst.IndentedBlock, index: int, nodes: bool
+    ) -> list[Doubt]:
+        """Why `name` may not be bound at `index` of `block`, a block of
+        workflow `fn`: one reason, or none where it is sure to be."""
+        for holds_node in (True, False) if nodes else (False,):
+            reading = self._reading(fn, [name], nodes=holds_node)
+            ways = reading.at(block, index)
+            if reading.sure(ways):
+                return []
+            if reading.possible(ways):
+                return [doubt_at(reading, block, index)]
+        return []
+
+    def _warn_in_doubt(
+        self,
+        workflow: str | None,
+        stmt: cst.CSTNode,
+        reads: Sequence[cst.BaseExpression],
+        did: str,
+        *,
+        kind: str = "node",
+        only: Iterable[str] | None = None,
+    ) -> None:
+        """Say of each name `reads` reads that it may not be bound at `stmt`, a
+        line this op wrote, where a block above may not run: the line is
+        written, as the drawing shows the node of a run in which it did.
+        `did` is what the op did ("Connected"); `only`, the names asked."""
+        fn, body = self._get_workflow_body(workflow)
+        place = place_of(body, stmt)
+        if place is None:
+            return
+        for name in self._local_reads(fn, reads):
+            if only is not None and name not in only:
+                continue
+            for doubt in self._doubts(fn, name, *place, nodes=kind == "connect"):
+                line = self._line_of(doubt.node) if doubt.kind != "later" else None
+                self._warn(doubt.said(self._said(did), name, line), name, line)
+
+    def _warn(self, message: str, name: str, line: int | None) -> None:
+        self.warnings.append({
+            "code": "node_not_sure",
+            "message": message,
+            "name": name,
+            **({"line": line} if line is not None else {}),
+        })
+
+    def _said(self, did: str) -> str:
+        return "Can be connected" if self.dry_run and did == "Connected" else did
+
+    def _refuse_no_place(
         self,
         fn: cst.FunctionDef,
         block: cst.IndentedBlock,
-        at: int,
-        names: Sequence[str],
-        what: str | None,
-        by_hand: str,
-        *,
-        lines: bool = True,
-    ) -> None:
-        """Refuse a line at index `at` of `block` that reads one of `names`,
-        names workflow `fn` binds, where it is not sure to be bound. The
-        message is what a person reads: `what` was not done (by default, that
-        the name cannot be connected), why, and `by_hand`, what to do in the
-        file. `lines` is False where `fn` is no longer as the file has it, so
-        that no line of it is said."""
-        assert isinstance(fn.body, cst.IndentedBlock)
-        local = self._names_bound_in(fn)
-        sure = sure_at(fn.body, block, at, _param_names(fn))
-        for name in names:
-            if sure is not None and name in sure:
-                continue
-            said = what or f"'{name}' cannot be connected here"
-            line: int | None = None
-            if sure is None:
-                why = (
-                    "It would go below a 'return' or a 'raise', and nothing there runs. "
-                    f"{by_hand}, above that line."
-                )
+        reads: Sequence[cst.BaseExpression],
+        refused: str | None = None,
+    ) -> NoReturn:
+        """Refuse a line that reads `reads` where no place of `block`, a block
+        of workflow `fn`, has every name (`_place`): what makes one never
+        runs, or no run has them all in one place. `refused` is what was not
+        done where the line is no connection ("Not moved")."""
+        names = self._local_reads(fn, reads)
+        lines = self._names_bound_in(fn)
+        never = [name for name in names if not self._reading(fn, [name]).ever(name)]
+        alone = [n for n in names if self._place(fn, [block], "node", [cst.Name(n)]) is None]
+        name = (never or alone or names)[0]
+        at = f" (line {lines[name]})" if lines.get(name) is not None else ""
+        after = f"after line {lines[name]}" if at else "right after it"
+        below = f"below line {lines[name]}" if at else "at the end"
+        body = cst.ensure_type(fn.body, cst.IndentedBlock)
+        up = f"Move the line that makes '{name}' up in the file, then try again."
+        if never:
+            why = (
+                f"what makes it never runs{at}"
+                if name in bound_in(fn.body)
+                else f"the code only gives its type{at}"
+            )
+            if refused is None:
+                message = f"'{name}' cannot be connected: {why}. "
             else:
-                where = doubt_above(fn.body, block, at, name)
-                if lines:
-                    line = self._line_of(where) if where is not None else local[name]
-                why = self._why_in_doubt(name, where, line, by_hand)
-            raise RewriteError(
-                message=f"{said}. {why}",
-                diagnostic={
-                    "code": "node_not_sure",
-                    "name": name,
-                    **({"line": line} if line is not None else {}),
-                },
+                message = f"{refused}: it uses '{name}', and {why}. "
+            message += up if name in bound_in(fn.body) else "Make it in the file, then try again."
+        elif refused is not None and self._place(fn, [body], "node", [cst.Name(name)]) is not None:
+            message = f"{refused}: it uses '{name}', which the code makes elsewhere{at}. {up}"
+        elif refused is not None:
+            message = (
+                f"{refused}: '{name}' is gone {below}, where the code ends or drops it. "
+                f"Write it in the file, right below what makes '{name}'."
             )
-
-    def _why_in_doubt(
-        self, name: str, where: cst.CSTNode | None, line: int | None, by_hand: str
-    ) -> str:
-        """Why `name` is not sure to be bound, and what to do about it: `where`,
-        at `line`, leaves it in doubt (`doubt_above`)."""
-        from wfpy._unread_blocks import block_kind
-
-        at = f" at line {line}" if line is not None else ""
-        if where is None:
-            return (
-                f"The code makes '{name}'{at}, below where this goes. "
-                f"Move '{name}' up in the file, then try again."
+        elif alone:
+            message = (
+                f"'{name}' cannot be connected: {after} the code ends or drops it. "
+                f"Write the connection in the file, right below what makes '{name}'."
             )
-        kind = block_kind(where) or ("with" if isinstance(where, cst.With) else None)
-        if kind is None:
-            above = f"line {line}" if line is not None else "a line above"
-            return f"After {above} there may be no '{name}'. {by_hand}, where there is one."
-        runs = "may not run to its end" if kind in ("try", "with") else "may not run"
-        return (
-            f"The code makes '{name}' inside the '{kind}' block{at}, which {runs}. "
-            f"{by_hand}, inside that block and below '{name}'."
+        else:
+            both = " and ".join(f"'{n}'" for n in names)
+            message = (
+                f"{both} cannot be connected: no place in the code has both. "
+                "Make both in one place in the file, then try again."
+            )
+        line = lines.get(name)
+        raise RewriteError(
+            message=message,
+            diagnostic={
+                "code": "node_not_sure",
+                "name": name,
+                **({"line": line} if line is not None else {}),
+            },
         )
 
     def _below_their_nodes(
-        self, fn: cst.FunctionDef, moved: set[str], what: str, *, lines: bool = True
-    ) -> cst.FunctionDef:
-        """`fn`, an edited workflow whose nodes `moved` were put further down,
-        with each `connect()` of its body that now stands above such a node
-        put below it, where a new one goes (`_place`). Refused when another
-        line reads the node there: what that line does is not known."""
-        assert isinstance(fn.body, cst.IndentedBlock)
-        early: list[tuple[cst.BaseStatement, str]] = []
-
-        def look(stmt: cst.BaseStatement, state: State) -> None:
-            for name in sorted(moved & reads_of(stmt)):
-                if state is not None and name not in state:
-                    early.append((stmt, name))
-                    return
-
-        Reading(look).suite(fn.body, frozenset(_param_names(fn)))
-        lifted: list[cst.SimpleStatementLine] = []
-        for stmt, name in early:
-            if _connect_calls(stmt) is None or not any(stmt is own for own in fn.body.body):
-                line = self._line_of(stmt) if lines else None
-                written = self.module.code_for_node(stmt).strip().splitlines()[0]
-                raise RewriteError(
-                    message=(
-                        f"{what}. `{written}`{f' at line {line}' if line is not None else ''} "
-                        f"uses '{name}', and '{name}' would then be made below it. "
-                        "Make this change in the file, and put that line below it."
-                    ),
-                    diagnostic={
-                        "code": "node_not_sure",
-                        "name": name,
-                        **({"line": line} if line is not None else {}),
-                    },
-                )
-            lifted.append(cst.ensure_type(stmt, cst.SimpleStatementLine))
-        if not lifted:
-            return fn
-        kept = [stmt for stmt in fn.body.body if not any(stmt is up for up in lifted)]
+        self, workflow: str | None, moved: set[str], refused: str, did: str, *, strict: bool = False
+    ) -> None:
+        """Put each `connect()` of the workflow that stands above a node of
+        `moved`, which this op put further down, below it, where a new one
+        goes (`_place`). Another line that reads such a node above it is not
+        moved, since what it does is not known: the edit is refused where that
+        line always runs (or `strict`), for the file would fail, and says so
+        (`warnings`) where it may not."""
+        fn, body = self._get_workflow_body(workflow)
+        lifted: list[cst.BaseStatement] = []
+        left: list[tuple[Missed, bool]] = []
+        # One reading a name: a line may read two, and all of its own are asked.
+        for name in sorted(moved):
+            reading = self._reading(fn, [name], proves=False)
+            for found in reading.missed:
+                own = any(found.stmt is stmt for stmt in body.body)
+                if own and found.by is None and _connect_calls(found.stmt) is not None:
+                    if not any(found.stmt is stmt for stmt in lifted):
+                        lifted.append(found.stmt)
+                else:
+                    sure = found.by is None and surely_runs(reading, found.stmt)
+                    left.append((found, sure))
+        lifted.sort(key=lambda up: next(i for i, stmt in enumerate(body.body) if stmt is up))
+        written: list[tuple[cst.BaseStatement, list[cst.BaseExpression]]] = []
         for stmt in lifted:
-            fn = fn.with_changes(body=fn.body.with_changes(body=kept))
-            block = cst.ensure_type(fn.body, cst.IndentedBlock)
+            kept = body.with_changes(body=[own for own in body.body if own is not stmt])
+            without = fn.with_changes(body=kept)
             ends = [arg.value for call in _connect_calls(stmt) or [] for arg in call.args]
-            by_hand = f"Write `{self.module.code_for_node(stmt).strip()}` in the file"
-            at = self._place(fn, block, "connect", ends, what, by_hand, lines=lines)
-            kept = [*kept[:at], stmt, *kept[at:]]
-        return fn.with_changes(body=block.with_changes(body=kept))
+            place = self._place(without, [kept], "connect", ends)
+            if place is None:
+                self._refuse_no_place(without, kept, ends, refused)
+            at = place[1]
+            lines = [*kept.body[:at], stmt, *kept.body[at:]]
+            fn, body = without, kept.with_changes(body=lines)
+            fn = fn.with_changes(body=body)
+            written.append((stmt, ends))
+        for found, sure in left:
+            if not sure and not strict:
+                continue
+            text = self.module.code_for_node(found.stmt.with_changes(leading_lines=[])).strip()
+            text = text.splitlines()[0]
+            text = text if len(text) <= 40 else f"{text[:37]}..."
+            raise RewriteError(
+                message=(
+                    f"{refused}: '{text}' uses '{found.name}', and would be above it. "
+                    f"Put that line below '{found.name}' in the file, then try again."
+                ),
+                diagnostic={"code": "node_not_sure", "name": found.name},
+            )
+        self._replace_node(self._get_workflow_body(workflow)[0], fn)
+        for stmt, ends in written:
+            self._warn_in_doubt(workflow, stmt, ends, did, kind="connect", only=moved)
+        for found, _sure in left:
+            line = self._line_of(found.stmt)
+            where = f"line {line}" if line is not None else "a line above"
+            self._warn(
+                f"{did}, but {where} uses '{found.name}' above where it is made now. "
+                "If that line runs, it fails.",
+                found.name,
+                line,
+            )
 
     def _is_workflow_def(self, fn: cst.FunctionDef) -> bool:
         for dec in fn.decorators:
@@ -4133,7 +4331,7 @@ class RewriteEngine:
         block_indent = self._indent_of(target_body[min(at, len(target_body) - 1)]) if target_body else ""
         args: list[cst.Arg] = []
         written: set[str] = set()
-        reads: list[str] = []
+        reads: list[cst.BaseExpression] = []
         for key in (*(params or {}), *(expressions or {})):
             self._refuse_variadic(type_name, str(key), name)
         for key, value in (params or {}).items():
@@ -4151,14 +4349,12 @@ class RewriteEngine:
                 )
             value = _rebased(_parse_user_expression(text, f"the value of {name}.{key}"), block_indent)
             self._refuse_unbound(value, fn, f"the value of {name}.{key}", landing)
-            local = self._names_bound_in(fn)
-            reads.extend(read for read in _free_names(value) if read in local)
+            reads.append(value)
             args.append(_keyword_arg(str(key), value))
             written.add(str(key))
-        self._refuse_in_doubt(
-            fn, target_block, at, reads, f"'{name}' was not added",
-            f"Write `{name} = {type_name}(...)` in the file",
-        )
+        place = self._place(fn, [target_block], "node", reads)
+        if place is None:
+            self._refuse_no_place(fn, target_block, reads, f"'{name}' was not added")
         # Where the type comes from is settled before anything is written.
         # A task or workflow of the project wins over a builtin of the name
         # (`@workflow def filter`) unless this file binds the name itself.
@@ -4183,13 +4379,15 @@ class RewriteEngine:
             value=cst.Call(func=cst.Name(type_name), args=args),
         )
         stmt = cst.SimpleStatementLine([assign])
-        new_stmt_body = self._insert_statement(target_body, stmt, "node")
+        at = place[1]
+        new_stmt_body = self._strip_placeholder_pass([*target_body[:at], stmt, *target_body[at:]])
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
         # A type defined in another module, the way a workflow instance's is,
         # needs its import; one this file already binds does not.
         if import_from and not bound:
             self._set_module(self._ensure_import(self.module, import_from, [type_name]))
+        self._warn_in_doubt(workflow, stmt, reads, "Added")
 
     def _module_bindings(self) -> dict[str, tuple[str, cst.CSTNode]]:
         """Each name the top level of this file binds as it runs: what binds
@@ -4263,8 +4461,10 @@ class RewriteEngine:
         the file would be written, and the workflow then fail as it is built
         (NameError). A name `fn` binds is its local all through its body,
         so it has to be bound above `at_line` (UnboundLocalError), whatever
-        the module binds of the name."""
+        the module binds of the name. Without `at_line` a name `fn` binds in
+        any form will do (`case x:`): `_place` puts the line below it."""
         local = self._names_bound_in(fn) if fn is not None else {}
+        own = locals_of(fn) if fn is not None and at_line is None else set()
         for name in _free_names(expr):
             if fn is not None and name in local:
                 line = local[name]
@@ -4272,15 +4472,17 @@ class RewriteEngine:
                     continue
                 raise RewriteError(
                     message=(
-                        f"{what} reads '{name}', which workflow '{fn.name.value}' binds only at line {line}, "
-                        "below where it is written: move it, or read another name"
+                        f"'{name}' is made only at line {line}, below where {what} uses it. "
+                        "Move it up, or use another name."
                     ),
                     diagnostic={"code": "name_not_bound", "name": name, "line": line},
                 )
-            if not self._binds(name, fn):
-                where = f"workflow '{fn.name.value}'" if fn is not None else "this file"
+            if name not in own and not self._binds(name, fn):
                 raise RewriteError(
-                    message=f"{what} reads '{name}', which nothing in {where} binds: define or import it first",
+                    message=(
+                        f"Nothing in this file is called '{name}': {what} uses it. "
+                        "Define or import it, then try again."
+                    ),
                     diagnostic={"code": "name_not_bound", "name": name},
                 )
 
@@ -6445,15 +6647,15 @@ class RewriteEngine:
     ) -> None:
         fn, body = self._get_workflow_body(workflow)
         target_block = self._find_scope_block(body, scope_control, scope_branch)
-        target_body = list(target_block.body)
+        # Here every form of an end is an expression, whichever the caller
+        # gave: the sidecar's preflight reads two expressions only.
+        from_by_port, to_by_port = from_expr is None, to_expr is None
         if from_expr is None:
             from_expr = self._port_expr_from_spec(from_port)
         if to_expr is None:
             to_expr = self._port_expr_from_spec(to_port)
-        # Here every form of an end is an expression, whichever the caller
-        # gave: the sidecar's preflight reads two expressions only.
-        for end in (from_expr, to_expr):
-            self._refuse_unknown_end(end, workflow)
+        self._refuse_unknown_end(from_expr, workflow, by_port=from_by_port)
+        self._refuse_unknown_end(to_expr, workflow, by_port=to_by_port)
         joined_at = self.connection_written(fn, target_block, from_expr, to_expr)
         if joined_at is not None:
             raise RewriteError(
@@ -6463,36 +6665,28 @@ class RewriteEngine:
                     "details": {"source": from_expr, "target": to_expr, "line": joined_at},
                 },
             )
-        block, at, ends = self.connection_place(fn, target_block, from_expr, to_expr)
-        if block is not target_block:
-            target_block, target_body = block, list(block.body)
-            scope_control = scope_branch = None
-        call = cst.Call(func=cst.Name("connect"), args=[cst.Arg(value=end) for end in ends])
-        stmt = cst.SimpleStatementLine([cst.Expr(call)])
-        new_stmt_body = self._strip_placeholder_pass([*target_body[:at], stmt, *target_body[at:]])
-        new_block = target_block.with_changes(body=new_stmt_body)
-        self._update_scope_body(fn, scope_control, scope_branch, new_block)
-
-    def connection_place(
-        self, fn: cst.FunctionDef, block: cst.IndentedBlock, from_expr: str, to_expr: str
-    ) -> tuple[cst.IndentedBlock, int, list[cst.BaseExpression]]:
-        """Where a new `connect(from_expr, to_expr)` of workflow `fn` goes,
-        below both its nodes, as a block and an index in it, and the two ends
-        parsed. The block is `block`, the scope asked for, or the workflow's
-        own body where the scope has no such place: a connection runs the same
-        in both. Refused where the body has none either (`_place`)."""
         ends = [
             _parse_user_expression(from_expr, "the connection's source"),
             _parse_user_expression(to_expr, "the connection's target"),
         ]
-        by_hand = f"Write `connect({from_expr}, {to_expr})` in the file"
-        body = cst.ensure_type(fn.body, cst.IndentedBlock)
-        try:
-            return block, self._place(fn, block, "connect", ends, None, by_hand), ends
-        except RewriteError:
-            if block is body:
-                raise
-        return body, self._place(fn, body, "connect", ends, None, by_hand), ends
+        # The scope asked for, or the workflow's own body where the scope has
+        # no place below both nodes: a connection runs the same in both.
+        blocks = [target_block] if target_block is body else [target_block, body]
+        place = self._place(fn, blocks, "connect", ends)
+        if place is None:
+            self._refuse_no_place(fn, body, ends)
+        block, at = place
+        if block is not target_block:
+            scope_control = scope_branch = None
+        call = cst.Call(func=cst.Name("connect"), args=[cst.Arg(value=end) for end in ends])
+        stmt = cst.SimpleStatementLine([cst.Expr(call)])
+        new_stmt_body = self._strip_placeholder_pass([*block.body[:at], stmt, *block.body[at:]])
+        new_block = block.with_changes(body=new_stmt_body)
+        self._update_scope_body(fn, scope_control, scope_branch, new_block)
+        if not self._binds("connect", fn):
+            # A file that says `wfpy.connect`, or connects nothing yet.
+            self._set_module(self._ensure_import(self.module, "wfpy", ["connect"], plain=True))
+        self._warn_in_doubt(workflow, stmt, ends, "Connected", kind="connect")
 
     def connection_written(
         self,
@@ -6509,7 +6703,6 @@ class RewriteEngine:
         a `connect()` of `block`, where the new one goes, is taken then. The
         runtime would keep the first and warn of the second
         (`graph.duplicate_connection_notice`)."""
-        positions = self._source_positions()
         bound: dict[str, int] = {}
 
         class _Bindings(cst.CSTVisitor):
@@ -6568,8 +6761,7 @@ class RewriteEngine:
                     statement.visit(_Connects())
         if not found:
             return None
-        where = positions.get(found[0]) if positions is not None else None
-        return int(where.start.line) if where is not None else 0
+        return self._line_of(found[0]) or 0
 
     def delete_node(self, *, workflow: str | None = None, name: str) -> None:
         fn, _ = self._get_workflow_body(workflow)
@@ -9144,30 +9336,31 @@ class RewriteEngine:
         if changed:
             self._replace_node(fn, self._with_workflow_decorator(fn, call.with_changes(args=args)))
 
-    def _refuse_unknown_end(self, expr: str, workflow: str | None) -> None:
+    def _refuse_unknown_end(self, expr: str, workflow: str | None, *, by_port: bool) -> None:
         """Refuse the end `expr` of a new connection of `workflow` whose node
         no line can name (`end_refusal`)."""
-        refusal = self.end_refusal(expr, workflow)
+        refusal = self.end_refusal(expr, workflow, by_port=by_port)
         if refusal is not None:
             code, message, details = refusal
             raise RewriteError(message=message, diagnostic={"code": code, "details": details})
 
     def end_refusal(
-        self, expr: str, workflow: str | None
+        self, expr: str, workflow: str | None, *, by_port: bool = False
     ) -> tuple[str, str, dict[str, Any]] | None:
         """The refusal of the end `expr` (`node.port`) of a new connection of
-        `workflow` when no line of its body can name the node: the body does
-        not bind the name, or binds it only to what is known to be no node. A
-        name bound where the static reading does not see its node
-        (`x, y = pair()`, `x = made[0]`, an alias) is not refused: the drawing
-        may be the runtime's, which has the node."""
+        `workflow` when its body binds the name nowhere. A name it binds in
+        any form (`x, y = pair()`, `case x:`, an alias) is not refused: the
+        drawing is the runtime's, which has the node whether this reading
+        sees it or not. An end written as an expression is refused too where
+        the name is known to hold no node; one given `by_port` comes from the
+        drawing, which has none for it."""
         name, dot, _port = expr.partition(".")
         name = name.strip()
         if not dot or not name.isidentifier():
             return None  # a workflow's own port, or a node made in the call
         fn, _ = self._get_workflow_body(workflow)
-        bound = name in self._names_bound_in(fn)
-        if bound and not self._makes_no_node(fn, name, workflow, values=True):
+        bound = name in locals_of(fn) or name in _declared_outer(self.module)
+        if bound and (by_port or not self._makes_no_node(fn, name, workflow, values=True)):
             return None
         drawn = name in self.instance_types(workflow=workflow)
         if bound:
@@ -9179,26 +9372,41 @@ class RewriteEngine:
         that makes the node the runtime names `name` (`graph.register_actor`:
         the class's name in lower case, numbered) because no line names it, as
         a line that names it would write the call. A call that is given a name
-        (`a = Take()`) is none, unless the static reading draws `name`
-        (`drawn`: a node whose name was bound again)."""
+        (`a = Take()`) is none, unless another line, or another turn of its
+        loop, binds the name again, or the static reading draws `name`
+        (`drawn`)."""
         engine = self
         found: list[cst.Call] = []
         called: set[str] = set()
+        again = bound_again_in(fn.body) | _declared_outer(fn)
 
         class _Calls(cst.CSTVisitor):
             def __init__(self) -> None:
                 self.named: list[cst.BaseExpression] = []
+                self.loops = 0
+
+            def _name(self, target: cst.BaseExpression, value: cst.BaseExpression) -> None:
+                if isinstance(target, cst.Name) and target.value not in again and not self.loops:
+                    self.named.append(value)
+
+            def on_visit(self, node: cst.CSTNode) -> bool:
+                self.loops += isinstance(node, (cst.For, cst.While))
+                return super().on_visit(node)
+
+            def on_leave(self, original_node: cst.CSTNode) -> None:
+                self.loops -= isinstance(original_node, (cst.For, cst.While))
+                super().on_leave(original_node)
 
             def visit_Assign(self, node: cst.Assign) -> None:
-                if any(isinstance(target.target, cst.Name) for target in node.targets):
-                    self.named.append(node.value)
+                for target in node.targets:
+                    self._name(target.target, node.value)
 
             def visit_AnnAssign(self, node: cst.AnnAssign) -> None:
                 if node.value is not None:
-                    self.named.append(node.value)
+                    self._name(node.target, node.value)
 
             def visit_NamedExpr(self, node: cst.NamedExpr) -> None:
-                self.named.append(node.value)
+                self._name(node.target, node.value)
 
             def visit_Call(self, node: cst.Call) -> None:
                 callee = _dotted_name(node.func)
@@ -9659,13 +9867,14 @@ class RewriteEngine:
         target_body = list(target_block.body)
         condition = _parse_user_expression(condition_expr, "the condition")
         self._refuse_unbound(condition, fn, "the condition")
-        at = self._place(
-            fn, target_block, "node", [condition], f"'{name}' was not added",
-            f"Write `{name} = wfpy.if_({condition_expr})` in the file",
-        )
+        place = self._place(fn, [target_block], "node", [condition])
+        if place is None:
+            self._refuse_no_place(fn, target_block, [condition], f"'{name}' was not added")
+        at = place[1]
+        control = self._control_named("if_", fn, name)
         assign = cst.Assign(
             targets=[cst.AssignTarget(target=cst.Name(name))],
-            value=cst.Call(func=cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name("if_")), args=[cst.Arg(value=condition)]),
+            value=cst.Call(func=control, args=[cst.Arg(value=condition)]),
         )
         then_block = cst.With(
             items=[cst.WithItem(item=cst.Attribute(value=cst.Name(name), attr=cst.Name("then")))],
@@ -9675,10 +9884,11 @@ class RewriteEngine:
             items=[cst.WithItem(item=cst.Attribute(value=cst.Name(name), attr=cst.Name("else_")))],
             body=cst.IndentedBlock(body=[cst.SimpleStatementLine([cst.Pass()])]),
         )
+        stmt = cst.SimpleStatementLine([assign])
         new_stmt_body = self._strip_placeholder_pass(
             [
                 *target_body[:at],
-                cst.SimpleStatementLine([assign]),
+                stmt,
                 else_block,
                 then_block,
                 *target_body[at:],
@@ -9686,6 +9896,8 @@ class RewriteEngine:
         )
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
+        self._import_control(control)
+        self._warn_in_doubt(workflow, stmt, [condition], "Added")
 
     def create_loop(
         self,
@@ -9702,23 +9914,27 @@ class RewriteEngine:
         target_body = list(target_block.body)
         iterable = _parse_user_expression(iterable_expr, "what the loop iterates over")
         self._refuse_unbound(iterable, fn, "what the loop iterates over")
-        at = self._place(
-            fn, target_block, "node", [iterable], f"'{name}' was not added",
-            f"Write `{name} = wfpy.loop({iterable_expr})` in the file",
-        )
+        place = self._place(fn, [target_block], "node", [iterable])
+        if place is None:
+            self._refuse_no_place(fn, target_block, [iterable], f"'{name}' was not added")
+        at = place[1]
+        control = self._control_named("loop", fn, name)
         assign = cst.Assign(
             targets=[cst.AssignTarget(target=cst.Name(name))],
-            value=cst.Call(func=cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name("loop")), args=[cst.Arg(value=iterable)]),
+            value=cst.Call(func=control, args=[cst.Arg(value=iterable)]),
         )
         loop_block = cst.With(
             items=[cst.WithItem(item=cst.Name(name))],
             body=cst.IndentedBlock(body=[cst.SimpleStatementLine([cst.Pass()])]),
         )
+        stmt = cst.SimpleStatementLine([assign])
         new_stmt_body = self._strip_placeholder_pass(
-            [*target_body[:at], cst.SimpleStatementLine([assign]), loop_block, *target_body[at:]]
+            [*target_body[:at], stmt, loop_block, *target_body[at:]]
         )
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, scope_control, scope_branch, new_block)
+        self._import_control(control)
+        self._warn_in_doubt(workflow, stmt, [iterable], "Added")
 
     def wrap_in_if(self, *, workflow: str | None = None, node_names: list[str], condition_expr: str) -> None:
         self._wrap_in_control("if", workflow, node_names, condition_expr)
@@ -9785,22 +10001,18 @@ class RewriteEngine:
         fn, body = self._get_workflow_body(workflow)
         target_block = self._find_scope_block(body, target_control, target_scope)
         target_body = list(target_block.body)
-        what = f"'{name}' was not moved"
-        values = [s.value for s in extractor.extracted.body if isinstance(s, cst.Assign)]
-        # The body is no longer the file's: no line of it is said.
-        at = self._place(fn, target_block, "node", values, what, "Move it in the file", lines=False)
-        new_stmt_body = self._strip_placeholder_pass(
-            [*target_body[:at], extractor.extracted, *target_body[at:]]
-        )
+        moved = extractor.extracted
+        values = [s.value for s in moved.body if isinstance(s, cst.Assign)]
+        place = self._place(fn, [target_block], "node", values)
+        if place is None:
+            self._refuse_no_place(fn, target_block, values, "Not moved")
+        at = place[1]
+        new_stmt_body = self._strip_placeholder_pass([*target_body[:at], moved, *target_body[at:]])
         new_block = target_block.with_changes(body=new_stmt_body)
         self._update_scope_body(fn, target_control, target_scope, new_block)
         # The connections of the node may stand above where it is now.
-        fn, _ = self._get_workflow_body(workflow)
-        settled = self._below_their_nodes(
-            fn, bound_in(extractor.extracted), what, lines=False
-        )
-        if settled is not fn:
-            self._replace_node(fn, settled)
+        self._below_their_nodes(workflow, bound_in(moved), "Not moved", "Moved")
+        self._warn_in_doubt(workflow, moved, values, "Moved")
 
     def _wrap_in_control(self, kind: str, workflow: str | None, node_names: list[str], expr: str) -> None:
         if not node_names:
@@ -9828,15 +10040,13 @@ class RewriteEngine:
         value = _parse_user_expression(expr, what)
         self._refuse_unbound(value, fn, what)
         control = cst.Name(ctrl_name)
-        assign = cst.Assign(
-            targets=[cst.AssignTarget(target=control)],
-            value=cst.Call(
-                func=cst.Attribute(
-                    value=cst.Name("wfpy"), attr=cst.Name("if_" if kind == "if" else "loop")
-                ),
-                args=[cst.Arg(value=value)],
-            ),
-        )
+        callee = self._control_named("if_" if kind == "if" else "loop", fn, ctrl_name)
+        assign = cst.SimpleStatementLine([
+            cst.Assign(
+                targets=[cst.AssignTarget(target=control)],
+                value=cst.Call(func=callee, args=[cst.Arg(value=value)]),
+            )
+        ])
         scope = cst.Attribute(value=control, attr=cst.Name("then")) if kind == "if" else control
         with_block = cst.With(
             items=[cst.WithItem(item=scope)], body=cst.IndentedBlock(body=extracted)
@@ -9851,26 +10061,122 @@ class RewriteEngine:
             ),
             len(new_body),
         )
-        new_body[at:at] = [cst.SimpleStatementLine([assign]), with_block]
-        edited = fn.with_changes(body=body.with_changes(body=new_body))
-        block = cst.ensure_type(edited.body, cst.IndentedBlock)
         moved: set[str] = set().union(*(bound_in(stmt) for stmt in extracted))
-        named = ", ".join(f"'{name}'" for name in sorted(moved))
-        refused = f"{named} was not put in {'an if' if kind == 'if' else 'a loop'}"
-        local = self._names_bound_in(edited)
-        reads = [name for name in _free_names(value) if name in local]
+        # With the wrapped nodes out of the body, as they are when the
+        # condition is read.
+        reads = self._local_reads(fn, [value])
         inside = next((name for name in reads if name in moved), None)
         if inside is not None:
+            read = "the condition" if kind == "if" else "what it loops over"
             raise RewriteError(
                 message=(
-                    f"{refused}. {what.capitalize()} uses '{inside}', which would be inside it."
+                    f"Not wrapped: {read} uses '{inside}', which would be inside. "
+                    "Write it without that name, then try again."
                 ),
                 diagnostic={"code": "node_not_sure", "name": inside},
             )
-        self._refuse_in_doubt(edited, block, at, reads, refused, "Write the block in the file")
-        # The connections of the wrapped nodes stand above the block.
-        edited = self._below_their_nodes(edited, moved, refused)
-        self._update_function_body(fn, cst.ensure_type(edited.body, cst.IndentedBlock))
+        # Where a line that is not lifted uses a wrapped node above that place,
+        # the block goes where the last of the nodes stood, if none does there.
+        last = next(i for i, stmt in enumerate(body.body) if stmt is extracted[-1])
+        stood = last - (len(extracted) - 1)
+        module = self.module
+        refused: RewriteError | None = None
+        for index, strict in ((at, True), (stood, True), (at, False), (stood, False)):
+            block = body.with_changes(
+                body=[*new_body[:index], assign, with_block, *new_body[index:]]
+            )
+            edited = fn.with_changes(body=block)
+            try:
+                reading = self._reading(edited, reads)
+                if reads and not reading.possible(reading.at(block, index)):
+                    kept = body.with_changes(body=new_body)
+                    self._refuse_no_place(
+                        fn.with_changes(body=kept), kept, [value], "Not wrapped"
+                    )
+                self._replace_node(fn, edited)
+                # The connections of the wrapped nodes stand above the block.
+                self._below_their_nodes(
+                    workflow, moved, "Not wrapped", "Wrapped", strict=strict
+                )
+            except RewriteError as error:
+                refused = refused or error
+                self._set_module(module)
+                continue
+            self._import_control(callee)
+            self._warn_in_doubt(workflow, assign, [value], "Wrapped")
+            return
+        assert refused is not None
+        raise refused
+
+    def _control_named(
+        self, called: str, fn: cst.FunctionDef, new: str
+    ) -> cst.Name | cst.Attribute:
+        """wfpy's `called` (`if_`, `loop`) as a line of workflow `fn` that
+        binds `new` can say it: by the name the file imports it by, else
+        through the module, by the name the file imports wfpy by, else by a
+        name the file binds nowhere, which `_import_control` imports. Refused
+        where the file has another use for every such name."""
+        hidden = {new} | locals_of(fn) | self._scope_bindings(fn)
+        origins = _top_level_origins(self.module)
+        stars = [
+            star
+            for star in self._star_imports()
+            if star.relative or star.module is None or _dotted_name(star.module) != "wfpy"
+        ]
+
+        def names(of: Callable[[str], bool]) -> list[str]:
+            """The names every binding of which at the file's top level is an
+            import that `of` takes, and nothing hides from the workflow."""
+            return [
+                name
+                for name, found in origins.items()
+                if name not in hidden
+                and all(origin is not None and of(origin) for origin in found)
+                and not any(self._star_binds(star, name) for star in stars)
+            ]
+
+        imported = names(lambda origin: origin[:5] == "wfpy." and origin.endswith(f".{called}"))
+        if imported:
+            return cst.Name(called if called in imported else imported[0])
+        if (
+            len(stars) < len(self._star_imports())  # `from wfpy import *`
+            and called not in origins
+            and called not in hidden
+            and not any(self._star_binds(star, called) for star in stars)
+        ):
+            return cst.Name(called)
+        modules = names(lambda origin: origin == "wfpy")
+        if modules:
+            module = "wfpy" if "wfpy" in modules else modules[0]
+            return cst.Attribute(value=cst.Name(module), attr=cst.Name(called))
+        for name, callee in (
+            (called, cst.Name(called)),
+            ("wfpy", cst.Attribute(value=cst.Name("wfpy"), attr=cst.Name(called))),
+        ):
+            if name not in hidden and not self._binds(name, builtins=False):
+                return callee
+        raise RewriteError(
+            message=(
+                f"This file uses the names '{called}' and 'wfpy' for its own. "
+                f"Import wfpy's under another name, for example "
+                f"'from wfpy import {called} as wfpy_{called.rstrip('_')}', then try again."
+            ),
+            diagnostic={"code": "name_exists", "name": called},
+        )
+
+    def _import_control(self, callee: cst.Name | cst.Attribute) -> None:
+        """Import what `_control_named` gave where the file does not bind it."""
+        name = callee.value if isinstance(callee, cst.Name) else _dotted_name(callee.value)
+        if self._binds(name, builtins=False):
+            return
+        if isinstance(callee, cst.Name):
+            self._set_module(self._ensure_import(self.module, "wfpy", [name], plain=True))
+            return
+        line = cst.SimpleStatementLine([
+            cst.Import(names=[cst.ImportAlias(name=cst.Name(name))])
+        ])
+        body = self._placed_import(list(self.module.body), line, name)
+        self._set_module(self.module.with_changes(body=body))
 
 
 class _PortBaseTransformer(cst.CSTTransformer):

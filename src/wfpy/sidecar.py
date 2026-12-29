@@ -544,7 +544,9 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
             status="error", file=file_path, revision=rev, message=message,
             diagnostic={"code": code, "details": details},
         )
+    engine.dry_run = True
     engine.connect(**{key: args[key] for key in _CONNECT_ARGS if args.get(key) is not None})
+    engine.check_writable()
 
     token = hashlib.sha1(f"preflight:{src_expr}->{dst_expr}".encode("utf-8")).hexdigest()[:16]
     return SidecarResponse(
@@ -558,6 +560,7 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
             "targetExpr": dst_expr,
             "preflightToken": token,
             "semanticValidation": validation,
+            **({"warnings": engine.warnings} if engine.warnings else {}),
         },
     )
 
@@ -759,8 +762,31 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                     diagnostic={"code": "payload_too_large"},
                 )
 
+        # Optimistic concurrency (opt-in): if the client supplies expectedRevision,
+        # reject the mutation when the on-disk source changed since they last read it.
+        # Stripped from args so it never reaches the engine method. The dry run of a
+        # connection answers what the connection would.
+        expected = (
+            args.pop("expectedRevision", None)
+            if op in _MUTATION_OPS or op == "checkConnection"
+            else None
+        )
+        if expected is not None and _normalize_revision(revision) != _normalize_revision(str(expected)):
+            return SidecarResponse(
+                status="error",
+                file=file_path,
+                revision=_normalize_revision(revision),
+                message="source changed since expectedRevision",
+                diagnostic={
+                    "code": "concurrent_source_modification",
+                    "expectedRevision": _normalize_revision(str(expected)),
+                    "actualRevision": _normalize_revision(revision),
+                },
+            )
+
         if op == "checkConnection":
-            return _check_connection(engine, args)
+            with non_utf8_writes(non_utf8):
+                return _check_connection(engine, args)
 
         query = _QUERY_OPS.get(op)
         if query is not None:
@@ -780,23 +806,6 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
                 revision=_normalize_revision(revision),
                 message=f"Unknown op: {op}",
                 diagnostic={"code": "unknown_operation"},
-            )
-
-        # Optimistic concurrency (opt-in): if the client supplies expectedRevision,
-        # reject the mutation when the on-disk source changed since they last read it.
-        # Stripped from args so it never reaches the engine method.
-        expected = args.pop("expectedRevision", None)
-        if expected is not None and _normalize_revision(revision) != _normalize_revision(str(expected)):
-            return SidecarResponse(
-                status="error",
-                file=file_path,
-                revision=_normalize_revision(revision),
-                message="source changed since expectedRevision",
-                diagnostic={
-                    "code": "concurrent_source_modification",
-                    "expectedRevision": _normalize_revision(str(expected)),
-                    "actualRevision": _normalize_revision(revision),
-                },
             )
 
         # Accept canonical / shorthand connection args (sourceId/targetId/source/target).
