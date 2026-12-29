@@ -15,6 +15,8 @@ from __future__ import annotations
 import collections
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -23,8 +25,14 @@ import pytest
 
 import test_generation_diffusers as diffusers_tests
 from test_engine_door import _engine
+from test_engine_pull import NET, PART, Project
+from test_engine_pull import project as project
 from test_generation_diffusers import _child_env, _project, _publish
+from test_listed_files import new_server as new_server
+from test_listed_files import server as server
+from test_listed_files import stalls_after, until
 from wfpy import _model_host as host_program
+from wfpy._listed_files import _size
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="a virtual environment's bin/python")
 
@@ -105,6 +113,43 @@ def test_a_model_of_another_engine_loads_the_driver_in_no_process(
     # its host's.
     assert len(_made(tmp_path / "out", ext)) == 1
     assert engine == "fake" or (folder / "log.jsonl").exists()
+
+
+def test_files_an_engine_lists_are_fetched_with_the_driver_in_no_process(
+    tmp_path: Path, project: Project
+) -> None:
+    """The download process, wfpy and the host: for a look, a pull, a
+    discard, files placed by hand and read for their hash, and a run."""
+    source = str(project.folder / "flow.py")
+    needed, check = ["models", "needed", source], ["models", "list", "--check"]
+    assert _loads(tmp_path, source, *needed, status=1) == {}
+    assert _loads(tmp_path, source, *check, status=1) == {}
+    assert _loads(tmp_path, source, "models", "pull", "hum") == {}
+    assert project.server.ranges_asked("/net") == [None]  # it was fetched
+    assert _loads(tmp_path, source, "models", "pull", "hum", "--discard") == {}
+    # A run that fetches them itself.
+    shutil.rmtree(project.cache)
+    run = ["run", source, "-i", "Text=a low hum", "--out-dir", str(tmp_path / "out")]
+    assert _loads(tmp_path, source, *run, "--allow-model-download") == {}
+    assert project.server.ranges_asked("/net") == [None, None]
+    assert len(_made(tmp_path / "out", ".wav")) == 1
+    shutil.rmtree(project.cache)
+    project.place()
+    assert _loads(tmp_path, source, *check) == {}
+    # One placed whose hash is another's: fetched again.
+    shutil.rmtree(project.cache)
+    project.place(net=NET[::-1])
+    assert _loads(tmp_path, source, "models", "pull", "hum") == {}
+    # A pull stopped in the middle, which says what it kept.
+    shutil.rmtree(project.cache)
+    project.server.answers["/net"] = [stalls_after(PART)]
+    trace = tmp_path / "stopped.jsonl"
+    proc = project.start("models", "pull", "hum", WFPY_DRIVER_TRACE=str(trace))
+    until(lambda: proc.poll() is not None or _size(project.part()) == PART)
+    proc.send_signal(signal.SIGINT)
+    _, said = proc.communicate(timeout=60)
+    assert (proc.returncode, trace.exists()) == (-signal.SIGINT, False), said
+    assert "with 1 MB of 1 file in flight" in said
 
 
 def test_a_model_of_the_driver_loads_it_where_it_is_asked_and_nowhere_else(
