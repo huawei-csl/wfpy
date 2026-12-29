@@ -610,16 +610,14 @@ def test_a_fault_of_the_reader_itself_is_said_of_the_engine(
 
 # What wfpy's own code reads of an engine while its modules are imported. A
 # library wfpy imports may read every package's entry points as it is imported
-# (the agent extra brings one that does): that read is the library's, so an
-# ``entry_points.txt`` counts where the code that asked for it, the first frame
-# outside the standard library, is wfpy's.
+# (the agent extra brings one that does), and that read is the library's. So the
+# frames of a read of an ``entry_points.txt`` are walked outward: it counts at a
+# frame of wfpy's, through whatever library wfpy asked, and not where an import
+# comes first, since the module being imported asked for it.
 READ_AT_IMPORT = """\
-import importlib, os, pkgutil, sys, sysconfig
+import importlib, os, pkgutil, sys
 
 read = []
-paths = sysconfig.get_paths()
-installed = tuple(os.path.realpath(paths[kind]) + os.sep for kind in ("purelib", "platlib"))
-stdlib = os.path.realpath(paths["stdlib"]) + os.sep
 
 
 def asked_by_wfpy():
@@ -630,12 +628,10 @@ def asked_by_wfpy():
     frame = sys._getframe(2)
     while frame is not None:
         name = frame.f_code.co_filename
-        file = os.path.realpath(name)
-        if file.startswith(here):
-            return True
-        library = file.startswith(stdlib) and not file.startswith(installed)
-        if not (library or name.startswith("<frozen")):
+        if name == "<frozen importlib._bootstrap>":
             return False
+        if os.path.realpath(name).startswith(here):
+            return True
         frame = frame.f_back
     return False
 
