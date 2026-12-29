@@ -44,7 +44,7 @@ from test_generation_diffusers import (
     _wfpy_partials,
 )
 from wfpy import _model_host as host_program
-from wfpy import cli
+from wfpy import _stdio_runtime, cli
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="pipes, terminals and SIGINT")
 
@@ -71,6 +71,8 @@ if os.isatty(0):
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 from wfpy import _generation_runtime, _stdio_runtime, cli
 
+from wfpy._model_host_client import ModelHost
+
 marks, argv = sys.argv[1], sys.argv[2:]
 
 def marked(name, call):
@@ -87,6 +89,14 @@ _generation_runtime.status_line = marked("rewrites", _generation_runtime.status_
 if "LineWriter" in vars(_stdio_runtime):
     _stdio_runtime.LineWriter.make = marked("make", _stdio_runtime.LineWriter.make)
     cli.flush_stdout = marked("flush", cli.flush_stdout)
+if os.environ.get("STOPPED_AT_ITS_CLOSE"):
+    close = ModelHost.close
+
+    def stopped_and_closed(host):
+        os.kill(host.pid, signal.SIGSTOP)
+        close(host)
+
+    ModelHost.close = marked("close", stopped_and_closed)
 sys.argv = ["wfpy", "models", *argv]
 cli.main()
 """
@@ -157,6 +167,7 @@ class _Command:
         *argv: str,
         stalled: tuple[str, ...] = (),
         terminal: int | None = None,
+        more: dict[str, str] | None = None,
     ) -> None:
         script = tmp_path / "models.py"
         script.write_text(_COMMAND)
@@ -165,6 +176,7 @@ class _Command:
         self.out, self.err = _Pipe("stdout" in stalled), _Pipe("stderr" in stalled)
         env = _child_env(tmp_path)
         env.pop("PYTHONUNBUFFERED", None)  # written as Python has it
+        env.update(more or {})
         if terminal is not None:
             env["TERM"] = "xterm"
         given = (self.out.given, self.err.given) if terminal is None else (terminal, terminal)
@@ -212,9 +224,8 @@ class _Command:
         assert len(self.pids) == 2, self.pids
         return self.pids
 
-    def ctrl_c(self) -> float:
-        self.proc.send_signal(signal.SIGINT)
-        return time.monotonic()
+    def ctrl_c(self) -> None:
+        self.proc.send_signal(signal.SIGINT)  # nothing where it has ended
 
     def ended_by_sigint(self, seconds: float) -> None:
         """Within *seconds*, its host and download gone too."""
@@ -262,11 +273,14 @@ def _pull(
     stalled: tuple[str, ...] = (),
     terminal: int | None = None,
     host: str = "",
+    more: dict[str, str] | None = None,
     **env: Any,
 ) -> _Command:
     _publish(tmp_path, "org/vega")
     source = _project(tmp_path, python, _VEGA, host=host, **env)
-    return _Command(tmp_path, source, "pull", "vega", *argv, stalled=stalled, terminal=terminal)
+    return _Command(
+        tmp_path, source, "pull", "vega", *argv, stalled=stalled, terminal=terminal, more=more
+    )
 
 
 @pytest.mark.parametrize("presses", [1, 4])
@@ -281,20 +295,21 @@ def test_a_ctrl_c_ends_a_pull_whose_reader_stopped_reading(
     command = _pull(tmp_path, stub_python, *how, stalled=stalled, WFPY_STUB_DOWNLOAD_S=20)
     flight = _in_flight(tmp_path, command)
     command.host_and_download()
-    sent = command.ctrl_c()
-    for _ in range(presses - 1):
-        time.sleep(0.4)
-        if command.proc.poll() is None:
-            command.ctrl_c()
+    command.ctrl_c()
+    for _ in range(presses - 2):
+        time.sleep(0.1)  # while the host ends, and after
+        command.ctrl_c()
+    if presses > 1:
+        # The last one once the host is gone: only the lines are waited for.
+        assert _gone_within(command.pids, 30)
+        command.ctrl_c()
+        command.ended_by_sigint(cli._LAST_WRITES_S / 2)
     command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
-    took = time.monotonic() - sent
     kept = _wfpy_partials(tmp_path, "org/vega")
     assert len(kept) == 1 and sum(kept.values()) >= flight, kept
     assert _incomplete(tmp_path, "org/vega") == []
     assert _no_whole_weights(tmp_path, "org/vega")
     assert _notes_in(tmp_path / "hf" / "hub" / "models--org--vega")
-    if presses > 1:
-        assert took < _HOST_END_S + _LOADED_S, took
     for name, pipe in (("stdout", command.out), ("stderr", command.err)):
         said = pipe.whole()
         assert "Traceback" not in said and "Fatal Python error" not in said, said
@@ -435,8 +450,7 @@ def test_a_ctrl_c_ends_a_check_whose_reader_stopped_reading(
     command.pids = _children_within(command.proc.pid, 60)
     assert command.pids
     for _ in range(presses):
-        if command.proc.poll() is None:
-            command.ctrl_c()
+        command.ctrl_c()
         time.sleep(0.4 if presses > 1 else 0)
     command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
     if "stderr" not in stalled:
@@ -473,8 +487,7 @@ def test_a_ctrl_c_ends_a_pull_on_a_terminal_that_is_held(
             _fill(theirs)
         command.until_held("rewrites")
         for _ in range(presses):
-            if command.proc.poll() is None:
-                command.ctrl_c()
+            command.ctrl_c()
             time.sleep(0.4 if presses > 1 else 0)
         command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
         assert sum(_wfpy_partials(tmp_path, "org/vega").values()) >= flight
@@ -504,3 +517,105 @@ def test_a_ctrl_c_typed_on_a_terminal_held_by_ctrl_s_shows_the_stop(
     finally:
         os.close(ours)
         os.close(theirs)
+
+
+def test_a_stopped_pull_whose_reader_goes_away_ends(tmp_path: Path, stub_python: str) -> None:
+    """While the stop's last lines wait for it: it stopped nothing."""
+    command = _pull(
+        tmp_path, stub_python, "--json-lines", stalled=("stdout",), WFPY_STUB_DOWNLOAD_S=20
+    )
+    _in_flight(tmp_path, command)
+    command.host_and_download()
+    command.ctrl_c()
+    command.until_held("make")
+    os.close(command.out.end)
+    command.out.end = os.open(os.devnull, os.O_RDONLY)
+    command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
+    assert command.err.whole() == ""
+
+
+def test_a_ctrl_c_in_the_close_of_a_host_closes_it_again(tmp_path: Path, stub_python: str) -> None:
+    """The first one comes as the pull, done, closes a host that does not
+    end; the second kills it: none is left behind, stopped."""
+    command = _pull(tmp_path, stub_python, more={"STOPPED_AT_ITS_CLOSE": "1"})
+    command.pids = _children_within(command.proc.pid, 60)
+    command.until_held("close")
+    command.ctrl_c()
+    command.until(lambda: "((" in (command.marks / "close").read_text(), "the second close")
+    command.ctrl_c()
+    command.ended_by_sigint(_HOST_END_S + _LOADED_S)
+    assert command.err.whole().startswith("interrupted: ")
+
+
+_SWALLOWED = """
+import signal, sys, time
+signal.signal(signal.SIGINT, signal.default_int_handler)
+from wfpy import cli
+
+with cli._interrupted_once():
+    print("begun", flush=True)
+    while True:
+        try:
+            time.sleep(60)
+        except KeyboardInterrupt:
+            print("swallowed", flush=True)
+"""
+
+
+def test_a_command_that_loses_its_interrupt_is_ended_by_the_next_ones(tmp_path: Path) -> None:
+    """The first Ctrl-C raised where nothing takes it (a ``__del__``): the
+    ones after it raise nothing, and end the process."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _SWALLOWED],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=_child_env(tmp_path),
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline() == "begun\n"
+        proc.send_signal(signal.SIGINT)
+        assert proc.stdout.readline() == "swallowed\n"
+        deadline = time.monotonic() + 30
+        while proc.poll() is None and time.monotonic() < deadline:
+            proc.send_signal(signal.SIGINT)
+            time.sleep(0.1)
+        assert proc.wait(1) == -signal.SIGINT
+        assert proc.stdout.read() == ""
+    finally:
+        proc.kill()
+        proc.wait(10)
+
+
+def test_a_line_writer_makes_each_write_in_its_order(caplog: pytest.LogCaptureFixture) -> None:
+    """One that waits and is replaced by the next of its kind is not made, a
+    write that fails does not keep the next, and one left before the close
+    is made after it."""
+    writer, made, hold = _stdio_runtime.LineWriter(), [], threading.Event()
+    begun = threading.Event()
+
+    def held() -> None:
+        begun.set()
+        hold.wait(30)
+        made.append("first")
+
+    def broken() -> None:
+        made.append("broken")
+        raise RuntimeError("no such line")
+
+    writer.put(held, replaces=True)
+    assert begun.wait(30)
+    for n in range(3):  # the first is being made: it is not replaced
+        writer.put(lambda n=n: made.append(f"far {n}"), replaces=True)
+    writer.put(broken)
+    writer.put(lambda: made.append("far 3"), replaces=True)
+    hold.set()
+    with pytest.raises(ZeroDivisionError):
+        writer.make(lambda: 1 / 0)
+    assert made == ["first", "far 2", "broken", "far 3"]
+    assert "a line could not be written" in caplog.text
+    last = threading.Event()
+    writer.put(last.set)
+    writer.close()
+    assert last.wait(30)
