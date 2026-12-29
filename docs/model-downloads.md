@@ -338,11 +338,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   - `kind`: `engine`, `inputs` or `options`, what the model's engine does not
     do for the agent, read from its data file (docs/proposals/engines.md): a
     kind or an extension it does not make, an input it does not take or
-    needs, an option it does not take or a value past its bounds; these have
-    no `refusedAtLoad`, and `detail` null; or `image-to-video`, `dtype`,
-    `packages` or `length` (a sound
-    agent's `options["seconds"]` past the most its model makes, read from
-    the model's configs);
+    needs, an option it does not take or a value past its bounds (`detail`
+    null; `refusedAtLoad` holds the first `reason` of each of these kinds);
+    or `image-to-video`, `dtype`, `packages` or `length` (a sound agent's
+    `options["seconds"]` past the most its model makes, read from the
+    model's configs). A later engine may have other kinds: a reader shows
+    the texts of a kind it does not know;
   - `agent`: the agent refused (an agent that gives the model a picture), or
     null where the refusal is the model's own (a dtype, its class's package)
     or no agent is named (`list --check`);
@@ -363,8 +364,8 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   only for a class whose image-to-video form wfpy makes, so that every other
   model is answered from its note, no model's process started; a table
   being no agent, it leaves `ready` and the status alone).
-- `refused`: the names of the entries with a refusal: they refuse a
-  run as `missing` does, naming each agent.
+- `refused`: the names of the entries with a refusal: they refuse a run as
+  `missing` does, naming each agent.
 - `missing`: the names of the entries that are not here (`state`
   `not-cached`, an unfinished download included) and that a run may not
   download: what refuses a run.
@@ -374,8 +375,8 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   and `refusesRun`, true only for a model no table defines, which a run
   refuses as it did before, and for one whose engine cannot be used, which
   has a `refusal` too, an object as those of `refusals`, with the `command`
-  that installs the engine where there is one. Any other refuses nothing: its firing fails with
-  the same words.
+  that installs the engine where there is one. Any other refuses nothing:
+  its firing fails with the same words.
 - `startsRun`: `missing` and `refused` empty and no `unread` entry that
   refuses a run.
 

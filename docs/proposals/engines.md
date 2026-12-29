@@ -1165,7 +1165,9 @@ engine does today. An engine's `fetch` runs in that process:
 1. wfpy knows already where its unfinished files will be, from the `partials`
    of the look that said the model is not here.
 2. It calls `job.progress(...)` as it goes. wfpy works out the speed, the time
-   left and whether it has stalled, and writes the lines.
+   left and whether it has stalled, and writes the lines. For the listed files,
+   the time spent putting bytes on the disk (`saving`) is progress too, or the
+   message of a stall names the disk.
 3. It returns when the files are here, or raises `job.error("download-failed",
    ...)`, `"no-access"` or another code.
 
@@ -1300,8 +1302,9 @@ host.
 **Stays the same:** every workflow file; every connectors file; the options and
 their bounds; the seeds; the journal and the resume; the graph's `meta.agent`;
 the feature `agentTransports`, but for one added field; the run's lines and the
-fields of its record; the Hugging Face cache, so no model is fetched again; the
-fields of the commands' JSON.
+fields of its record, but for one added field, `generated` (what each generation
+made); the Hugging Face cache, so no model is fetched again; the fields of the
+commands' JSON.
 
 **Changes for a user:**
 
@@ -1315,10 +1318,13 @@ fields of the commands' JSON.
 - A question a model was not asked before starts a host (The note says what each
   edit costs).
 
-**Changes for an IDE:** `refusals` may have the kinds `engine` and `options`
-beside today's, with the same fields, and later kinds of other engines. A
-reader shows `reason`, `fix` and `command`, and needs no list of kinds. We did
-not open the IDE to see that it does.
+**Changes for an IDE:** `refusals` may have the kinds `engine`, `inputs` and
+`options` beside today's, with the same fields, and later kinds of other
+engines. A reader shows `reason`, `fix` and `command`, and needs no list of
+kinds. wfpy-ide's branch that asks before a run does so: its reader, run on
+what this wfpy writes, gives wfpy's words. An engine that cannot be used is in
+`unread`, with its words in `refusal`. That branch does not read it: it starts
+the run, which refuses in the same words.
 
 ## Trust and safety
 

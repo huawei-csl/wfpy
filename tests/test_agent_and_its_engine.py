@@ -392,6 +392,8 @@ def test_a_run_whose_engine_takes_no_video_is_refused_before_it_starts(
     said = json.loads(text)
     assert status == 1 and said["startsRun"] is False
     assert (said["refused"], said["missing"]) == (["steps"], [])
+    # By kind too: an IDE reads `refusals` where this field says there are any.
+    assert said["needed"][0]["refusedAtLoad"] == {"inputs": reason}
     assert said["needed"][0]["refusals"] == [
         {
             "kind": "inputs",

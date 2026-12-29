@@ -130,10 +130,14 @@ class Needed:
 
 def _shown_row(row: dict[str, Any]) -> dict[str, Any]:
     """A row as ``--json`` says it: its refusals as objects (`refusals_of`)
-    beside ``refusedAtLoad``, the host's facts they are made of left out."""
+    beside ``refusedAtLoad``, the host's facts they are made of left out.
+    What its engine does not do is in both: a reader of the JSON takes
+    ``refusals`` where ``refusedAtLoad`` says there are any."""
     shown = {k: v for k, v in row.items() if k not in ("refusedAtLoadParts", "misfits")}
     if row.get("refusedAtLoad") or row.get("misfits"):
         shown["refusals"] = refusals_of(row)
+        by_kind = {no["kind"]: no["reason"] for no in reversed(row.get("misfits") or [])}
+        shown["refusedAtLoad"] = {**(row.get("refusedAtLoad") or {}), **by_kind}
     return shown
 
 
