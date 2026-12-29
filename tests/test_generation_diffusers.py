@@ -2420,10 +2420,15 @@ def test_a_long_download_says_how_far_it_is(
     # model_index.json is in the cache before the hub's dry run: diffusers
     # fetched it first.
     index = (_snapshot(tmp_path, "org/vega") / "model_index.json").stat().st_size
-    assert (
+    plan = (
         f"i: downloading vega: 9 files, {gen._size(whole)}; 1 of them, {gen._size(index)}, "
         f"in the cache already; {gen._size(whole - index)} to fetch"
-    ) in printed, printed
+    )
+    # A hub that takes its time to answer has a line or more before the plan,
+    # with the bytes on disk alone (docs/model-downloads.md): what is said of
+    # how far it is, is said after it.
+    assert plan in printed, printed
+    printed = printed.partition(plan)[2]
     assert re.search(
         r"i: downloading vega: [\d,.]+ [KMG]B of [\d,.]+ [KMG]B \(\d+\.\d%\), \d of 9 files",
         printed,
