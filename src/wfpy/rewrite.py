@@ -1502,23 +1502,21 @@ def _placeholders_renamed(
     (`_step_external_runtime._PLACEHOLDER_RE`), naming `new`. None when it
     names no such placeholder, or when its text does not write one as the
     placeholder itself (an escape), which is left as it is."""
-    from wfpy._step_external_runtime import _PLACEHOLDER_RE
+    return _with_words(string, {f"{{{k}.{old}}}": f"{{{k}.{new}}}" for k in kinds})
 
+
+def _with_words(string: cst.SimpleString, words: dict[str, str]) -> cst.SimpleString | None:
+    """`string` with each text of `words` in it replaced by the one it is
+    given. None when it has none of them, or when the file does not write one
+    as it reads (an escape), which is left as it is."""
     value = _string_value(string)
     if value is None:
         return None
-
-    def swapped(match: re.Match[str]) -> str:
-        if match.group(1) in kinds and match.group(2) == old:
-            return f"{{{match.group(1)}.{new}}}"
-        return match.group(0)
-
-    wanted = _PLACEHOLDER_RE.sub(swapped, value)
+    wanted, raw = value, string.value
+    for word, new in words.items():
+        wanted, raw = wanted.replace(word, new), raw.replace(word, new)
     if wanted == value:
         return None
-    raw = string.value
-    for kind in kinds:
-        raw = raw.replace(f"{{{kind}.{old}}}", f"{{{kind}.{new}}}")
     renamed = string.with_changes(value=raw)
     return renamed if _string_value(renamed) == wanted else None
 
@@ -1528,8 +1526,8 @@ class _PortTexts:
     """What the decorator of a class says of a port (`_texts_naming`), each
     with the part of the decorator it is in, as a person is told it."""
 
-    #: The strings of a tool's command that name the port, each with what
-    #: names it there.
+    #: The strings of a tool's command, and of the ``args`` of what checks an
+    #: agent's outputs, that name the port, each with what names it there.
     written: list[tuple[str, cst.BaseExpression, str]] = dataclasses.field(default_factory=list)
     #: The entries that name it, each with the display it is in: of an agent's
     #: ``mock_outputs``, and of the ``ports`` of what checks its outputs.
@@ -1544,6 +1542,8 @@ class _DecoratorWords(NamedTuple):
 
     #: In the ``cmd`` and ``args`` of a tool.
     command: PortWords
+    #: In the ``args`` of a check of an agent's ``output_validators``.
+    check: PortWords
     #: In an agent's ``mock_outputs`` and the ``ports`` of what checks its
     #: outputs. None for a rename, which is refused at each string that is
     #: the port's word (`RewriteEngine._refuse_strings_naming`).
@@ -1557,15 +1557,16 @@ def _word_left(
     said as `where`, that still names port `port` by `word`, or that may (no
     `word`). `whose`: the class the port was deleted from, where `holder` is
     not known to have had it as its own."""
-    command = what == "the command"
+    uses = {"the command": "The command", "a check": "A check"}.get(what)
     if word is None:
         cure = "wfpy cannot read that part: look there, and take the port out if it is named."
-        if command:
-            return f"The command of '{holder}' may still use the port '{port}', {where}. {cure}"
+        if uses is not None:
+            return f"{uses} of '{holder}' may still use the port '{port}', {where}. {cure}"
         return f"'{holder}' may still name '{port}' in {what}, {where}. {cure}"
-    if command:
-        cure = "Change it: a run gives the tool that text in place of a file."
-        told = f"The command of '{holder}' still uses {word}, {where}."
+    if uses is not None:
+        given = "the tool" if what == "the command" else "the check"
+        cure = f"Change it: a run gives {given} that text in place of a file."
+        told = f"{uses} of '{holder}' still uses {word}, {where}."
     else:
         cure = f"Take it out: the agent has no output '{word}'."
         told = f"'{holder}' still names '{word}' in {what}, {where}."
@@ -9974,19 +9975,20 @@ class RewriteEngine:
         says of it where the rewrite reads it (`_generation_strings`: its
         key in ``options["roles"]``, its placeholders ``{in.<port>}`` or
         ``{out.<port>}`` in the templates), the same placeholders in the
-        command of its own ``@tool`` (`_command_renamed`), the same in the
-        decorator of each class of this file that has the port as its own
-        (`_port_holders`), and every mention of it on an instance of the
-        class or of such a subclass in this file's workflows, and on an
-        instance of the class in those the IDE names (`usedIn`, in other
-        files too). Refused, leaving every file as it is, where a mention
-        cannot be followed: a string of the class or of such a subclass that
-        is the port's name anywhere else, a string or an instance of a class
-        that may have the port, a string of a subclass of the class in a
-        file the IDE names, a part of a tool's command the file computes and
-        that may name the port; for a name such a subclass has as a port or as a
-        role (`port_exists`); and for a name the class's `Ports` reads below
-        the port (`name_shadows`)."""
+        command of its own ``@tool`` and ``{input_<port>}`` in what checks its
+        agent's outputs (`_texts_renamed`), the same in the decorator of each
+        class of this file that has the port as its own (`_port_holders`),
+        and every mention of it on an instance of the class or of such a
+        subclass in this file's workflows, and on an instance of the class in
+        those the IDE names (`usedIn`, in other files too). Refused, leaving
+        every file as it is, where a mention cannot be followed: a string of
+        the class or of such a subclass that is the port's name anywhere else,
+        a string or an instance of a class that may have the port, a string of
+        a subclass of the class in a file the IDE names, a part of a tool's
+        command or of a check that the file computes and that may name the
+        port; for a name such a subclass has as a port or as a role
+        (`port_exists`); and for a name the class's `Ports` reads below the
+        port (`name_shadows`)."""
         old = str(portName if portName is not None else port_name or "")
         new = str(newValue if newValue is not None else new_value or "").strip()
         direction = str(portDirection if portDirection is not None else port_direction or "")
@@ -10050,7 +10052,7 @@ class RewriteEngine:
                 renamed_string = _placeholders_renamed(string, kinds, old, new)
                 if renamed_string is not None:
                     followed[id(string)] = renamed_string
-            followed.update(self._command_renamed(cls, owner, old, new))
+            followed.update(self._texts_renamed(cls, owner, old, new))
         # Any other string of the class, of a class that has the port as its
         # own (an action's key there is not renamed), or of one that may
         # have it, may name it.
@@ -10121,10 +10123,14 @@ class RewriteEngine:
         words = words_of(self._project(), self.file_path, cls.name.value, port)
         if renamed:
             words = frozenset(word for word in words if word[1] == port)
-        outputs = frozenset(word for word in words if word[0] == "out" and word[1] is not None)
+        inputs, outputs = (
+            frozenset(word for word in words if word[0] == side and word[1] is not None)
+            for side in ("in", "out")
+        )
         return _DecoratorWords(
-            command=PortWords(words, placeholders=True),
-            said=None if renamed else PortWords(outputs, placeholders=False),
+            command=PortWords(words, "command"),
+            check=PortWords(inputs, "check"),
+            said=None if renamed else PortWords(outputs, "word"),
         )
 
     def _texts_naming(self, cls: cst.ClassDef, words: _DecoratorWords) -> _PortTexts:
@@ -10136,42 +10142,63 @@ class RewriteEngine:
         found = _PortTexts()
         file = Path(self.file_path).resolve()
 
-        def computed(what: str, part: cst.BaseExpression, words: PortWords) -> None:
+        def computed(what: str, part: cst.BaseExpression, words: PortWords | None) -> None:
+            if words is None or not words.words:
+                return
             try:
                 places = places_named(self._project(), file, self._as_ast(part), words)
             except (SyntaxError, ValueError, RecursionError, MemoryError):
                 places = [Place(file, self._line_of(part) or 0, None)]
             found.places.extend((what, place) for place in places)
 
-        command, said = words
-        for part in self._command_parts(cls) if command.words else ():
+        def read(what: str, part: cst.BaseExpression, words: PortWords) -> None:
+            """A string of a command, or of the arguments of a check."""
             text = _string_constant(part)
-            word = command.named_in(text) if text is not None else None
+            word = words.named_in(text) if text is not None else None
             if text is None:
-                computed("the command", part, command)
+                computed(what, part, words)
             elif word is not None:
-                found.written.append(("the command", part, word))
-        if said is None or not said.words:
-            return found
+                found.written.append((what, part, word))
+
+        command, check_words, said = words
+        for part in self._command_parts(cls):
+            read("the command", part, command)
 
         def named(what: str, display: _Entries, element: Any, word: cst.BaseExpression) -> None:
             text = _string_constant(word)
             if text is None or not isinstance(element, (cst.DictElement, cst.Element)):
                 computed(what, word, said)
-            elif said.named_in(text) is not None:
+            elif said is not None and said.named_in(text) is not None:
                 found.entries.append((what, display, element, text))
 
-        def items(what: str, value: cst.BaseExpression) -> Iterator[tuple[_Entries, Any]]:
-            """The elements of a list the decorator writes."""
-            if isinstance(value, (cst.List, cst.Tuple)):
-                yield from ((value, element) for element in value.elements)
-            else:
-                computed(what, value, said)
+        def setting(what: str, part: cst.BaseExpression) -> None:
+            """What the file computes of a setting that checks the outputs."""
+            computed(what, part, said)
+            if what == "output_validators":
+                computed("a check", part, check_words)
+
+        def entry_of_a_check(what: str, entry: Any) -> None:
+            key = _string_constant(entry.key) if isinstance(entry, cst.DictElement) else None
+            value = entry.value
+            listed = value.elements if isinstance(value, (cst.List, cst.Tuple)) else None
+            if key is None:
+                setting(what, value)
+            elif key == "ports":
+                if listed is None:
+                    computed(what, value, said)
+                for port in listed or ():
+                    named(what, value, port, port.value)
+            elif key == "args" and what == "output_validators":
+                if listed is None:
+                    computed("a check", value, check_words)
+                for part in listed or ():
+                    read("a check", part.value, check_words)
 
         for call in self._decorated_by(cls, "agent"):
             for arg in call.args:
                 if arg.star == "**":
                     computed("the @agent", arg.value, said)
+                    computed("the @agent", arg.value, check_words)
                 if arg.keyword is None:
                     continue
                 what = _decorator_arg_key("agent", arg.keyword.value)
@@ -10182,21 +10209,15 @@ class RewriteEngine:
                 elif what == "mock_outputs":
                     computed(what, arg.value, said)
                 elif what in ("output_validators", "lsp_servers"):
-                    for _checks, check in items(what, arg.value):
+                    if not isinstance(arg.value, (cst.List, cst.Tuple)):
+                        setting(what, arg.value)
+                        continue
+                    for check in arg.value.elements:
                         if not isinstance(check.value, cst.Dict):
-                            computed(what, check.value, said)
+                            setting(what, check.value)
                             continue
                         for entry in check.value.elements:
-                            key_text = (
-                                _string_constant(entry.key)
-                                if isinstance(entry, cst.DictElement)
-                                else None
-                            )
-                            if key_text is None:
-                                computed(what, entry.value, said)
-                            elif key_text == "ports":
-                                for ports, port in items(what, entry.value):
-                                    named(what, ports, port, port.value)
+                            entry_of_a_check(what, entry)
         return found
 
     def _command_parts(self, cls: cst.ClassDef) -> list[cst.BaseExpression]:
@@ -10357,26 +10378,33 @@ class RewriteEngine:
                 }
             )
 
-    def _command_renamed(
+    def _texts_renamed(
         self, cls: cst.ClassDef, owner: cst.ClassDef, old: str, new: str
     ) -> dict[int, cst.CSTNode]:
-        """The strings of the command of `owner`'s own ``@tool`` that name
-        port `old`, which `owner` has as `cls` has it, naming `new`: by the
-        `id` of the string each replaces. Refused where the command names it,
-        or may, in a way this does not rename."""
+        """The strings of the command of `owner`'s own ``@tool``, and of the
+        ``args`` of what checks the outputs of its ``@agent``, that name port
+        `old`, which `owner` has as `cls` has it, naming `new`: by the `id`
+        of the string each replaces. Refused where one names it, or may, in a
+        way this does not rename."""
         words = self._decorator_words(owner, old, renamed=True)
-        command, texts = words.command, self._texts_naming(owner, words)
-        kinds = tuple(side for side, _word in command.words)
+        texts = self._texts_naming(owner, words)
+        in_command = {f"{{{s}.{old}}}": f"{{{s}.{new}}}" for s, _word in words.command.words}
+        in_check = {f"{{input_{old}}}": f"{{input_{new}}}"}
         renamed: dict[int, cst.CSTNode] = {}
         for one in list(texts.written):
-            _what, part, _word = one
+            what, part, _word = one
+            read, swapped = (
+                (words.command, in_command)
+                if what == "the command"
+                else (words.check, in_check)
+            )
             leaves = _string_leaves(part)
             for leaf in leaves:
-                string = _placeholders_renamed(leaf, kinds, old, new)
+                string = _with_words(leaf, swapped)
                 if string is not None:
                     renamed[id(leaf)] = string
             text = "".join(_string_value(renamed.get(id(leaf), leaf)) or "" for leaf in leaves)
-            if leaves and command.named_in(text) is None:
+            if leaves and read.named_in(text) is None:
                 texts.written.remove(one)
         self._refuse_named(cls, owner, old, texts)
         return renamed

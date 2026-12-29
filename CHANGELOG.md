@@ -1446,15 +1446,17 @@ and Claude Code a turn as well.
   the `ports` of its `output_validators` and `lsp_servers`, by its name or its
   attribute. It answered `ok` and left them, and the next run of the mock agent
   failed on the output that was gone. Where the port's word stays, in a tool's
-  command or in a part the file computes, the port is deleted and the reply has a
-  warning for each place (`deleted_port_named`), with its line and what to change.
+  command, in the `args` of a check or in a part the file computes, the port is
+  deleted and the reply has a warning for each place (`deleted_port_named`), with
+  its line and what to change.
 - `renamePort` of a port of a `@tool` renames `{in.<port>}` and `{out.<port>}` in
   the tool's `cmd` and `args`, those of a subclass of the same file with a
   `@tool` of its own among them. It answered `ok` and left them, so that the
   tool was given the text `{in.<old>}` for a path. Where the file computes a part
   of the command, its value is followed through the project's files, and the
   rename is refused at the line that names the port, or where wfpy cannot tell
-  whether it does.
+  whether it does. `{input_<port>}` in the `args` of an agent's
+  `output_validators` is renamed, or refused, in the same way.
 - `{input_<port>}` in the `args` of an agent's `output_validators` may be the
   attribute of an input with a name of its own, as well as the name. The
   attribute stayed in the command as text.

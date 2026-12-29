@@ -15,7 +15,7 @@ import dataclasses
 import re
 import sys
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Literal
 
 from wfpy._action_keys import PortRow, port_of_key, rows_declared
 from wfpy._project_index import Definition, External, ProjectIndex, _module_statements
@@ -28,30 +28,38 @@ _READS_A_TEXT = frozenset({"open", "read", "read_text", "readlines", "load", "lo
 
 @dataclasses.dataclass(frozen=True)
 class PortWords:
-    """The words of one port: ``in_text``, each with the side it is read on
+    """The words of one port, each with the side it is read on
     (``("in", "A")`` for ``{in.A}``), and None for the word where the bare
-    ``{in}`` is the port. With ``placeholders`` a text names the port by a
-    placeholder in it, as a tool's command does; without, by being its word,
-    as a key of ``mock_outputs`` is."""
+    ``{in}`` is the port. ``form`` is how a text names the port by one:
+
+    - ``command``: a placeholder in a tool's command (``{in.A}``);
+    - ``check``: a placeholder in the arguments of what checks an agent's
+      outputs (``{input_A}``), for an input;
+    - ``word``: the text is the word, as a key of ``mock_outputs`` is."""
 
     words: frozenset[tuple[str, str | None]]
-    placeholders: bool
+    form: Literal["command", "check", "word"]
 
     def named_in(self, text: str) -> str | None:
         """What of `text` names the port, None where nothing does."""
-        if not self.placeholders:
-            return text if any(word == text for _side, word in self.words) else None
-        for found in _PLACEHOLDER_RE.finditer(text):
-            if (found.group(1), found.group(2)) in self.words:
-                return found.group(0)
-        return None
+        if self.form == "command":
+            for found in _PLACEHOLDER_RE.finditer(text):
+                if (found.group(1), found.group(2)) in self.words:
+                    return found.group(0)
+            return None
+        if self.form == "check":
+            said = [f"{{input_{word}}}" for _side, word in self.words]
+            return min((word for word in said if word in text), key=text.find, default=None)
+        return text if any(word == text for _side, word in self.words) else None
 
     def made_of(self, pieces: list[str]) -> bool:
         """Whether a text put together of `pieces` may name the port: one of
         them has its word, and one the brace of a placeholder."""
-        if self.placeholders and not any("{" in piece for piece in pieces):
+        if self.form != "word" and not any("{" in piece for piece in pieces):
             return False
         words = [side if word is None else word for side, word in self.words]
+        if self.form == "check":
+            words += [f"input_{word}" for word in words]
         return any(
             re.search(rf"(?<!\w){re.escape(word)}(?!\w)", piece)
             for word in words

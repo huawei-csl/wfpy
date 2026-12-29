@@ -594,20 +594,21 @@ Use either `from_expr` / `to_expr` or structured `from_port` / `to_port`:
 
 `renamePort` changes the word of the port in the text of its class's decorator
 too: `{in.In}` and `{out.Out}` in a tool's `cmd` and `args`, as in the templates
-of a generation agent. Where the file computes a part of a tool's command (a
-name, a call, an f-string), its value is followed through the files of the
-project. The rename is refused (`port_used_by_name`, with the `line`, and the
-`file` where it is another) where that part names the port, or where wfpy cannot
-tell.
+of a generation agent, and `{input_In}` in the `args` of an agent's
+`output_validators`. Where the file computes a part of these (a name, a call, an
+f-string), its value is followed through the files of the project. The rename is
+refused (`port_used_by_name`, with the `line`, and the `file` where it is
+another) where that part names the port, or where wfpy cannot tell.
 
 `deleteEntityPort` (`{"entityType": "TaskA", "portName": "Out"}`) takes the port
 out of its agent's `mock_outputs`, and out of the `ports` of its
 `output_validators` and `lsp_servers`. A word it cannot take out does not refuse
 it. The edit is written, and `diagnostic.warnings` has one entry of code
 `deleted_port_named` for each place that still names the port: a tool's `cmd` or
-`args`, or a part of these settings that the file computes. An entry has the
-`entity` (the class), the `port`, the `line` in the edited file, the `file` where
-it is another, and a `message` for the person:
+`args`, the `args` of an agent's `output_validators`, or a part of these settings
+that the file computes. An entry has the `entity` (the class), the `port`, the
+`line` in the edited file, the `file` where it is another, and a `message` for
+the person:
 
     The command of 'Copy' still uses {in.Doc}, on line 12. Change it: a run gives
     the tool that text in place of a file.

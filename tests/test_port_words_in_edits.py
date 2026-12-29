@@ -387,6 +387,149 @@ def test_a_class_that_may_have_the_port_refuses(tmp_path: Path) -> None:
     assert said["class"] == "Mixed"
 
 
+# --- what checks an agent's outputs, given an input -------------------------
+
+
+CHECKED = """
+
+@agent(
+    prompt="x",
+    transport="mock",
+    WRITTEN
+)
+class Asked:
+    class Ports:
+        A = Port[File](direction="in", name="Text")
+        AA = Port[File](direction="in")
+        B = Port[File](direction="out")
+"""
+CHECKS = {
+    "a list": ('["{input_A}", "{file}"]', '["{input_Doc}", "{file}"]'),
+    "a tuple, twice in one": ('("-i={input_A}:{input_A}",)', '("-i={input_Doc}:{input_Doc}",)'),
+    "in parts": (
+        """["{input" "_AA}", 'x' "{input_A}"]""",
+        """["{input" "_AA}", 'x' "{input_Doc}"]""",
+    ),
+    "other words": (
+        '["{input_Text}", "{input_AA}", "{in.A}", "input_A", "{A}"]',
+        '["{input_Text}", "{input_AA}", "{in.A}", "input_A", "{A}"]',
+    ),
+    "beside what names no port": (
+        '[*FLAGS, "{input_A}", f"{WORD}/{{file}}"]',
+        '[*FLAGS, "{input_Doc}", f"{WORD}/{{file}}"]',
+    ),
+}
+
+
+@pytest.mark.parametrize("setting", ["output_validators", "outputValidators"])
+@pytest.mark.parametrize(("args", "after"), CHECKS.values(), ids=CHECKS.keys())
+def test_a_check_s_input_is_renamed_with_its_port(
+    tmp_path: Path, setting: str, args: str, after: str
+) -> None:
+    written = f'{setting}=[{{"cmd": "{{input_A}}", "args": {args}}}, {{"cmd": "x"}}],'
+    text = HEAD + '\nWORD = "x"\nFLAGS = ["-f", WORD]\n' + CHECKED.replace("WRITTEN", written)
+    path = _file(tmp_path, text)
+    answer = _rename(path, "A", "Doc", "Asked")
+    assert answer.status == "ok", answer
+    renamed = text.replace(args, after).replace("        A = Port", "        Doc = Port")
+    assert path.read_text() == renamed
+
+
+def test_a_renamed_check_reads_its_input(tmp_path: Path) -> None:
+    """The program is given the input's file after the rename, as before it."""
+    seen = tmp_path / "seen"
+    program = f"import sys; open({str(seen)!r}, 'a').write(open(sys.argv[1]).read())"
+    check = f'{{"cmd": sys.executable, "args": ["-c", {program!r}, "{{input_A}}"], "ports": ["B"]}}'
+    written = f"output_validators=[{check}],"
+    text = HEAD + CHECKED.replace("WRITTEN", written).replace(
+        '        AA = Port[File](direction="in")\n', ""
+    )
+    path = _file(tmp_path, text + FLOW.replace("CLASS", "Asked"))
+    assert _rename(path, "A", "Doc", "Asked").status == "ok"
+    source = tmp_path / "given.txt"
+    source.write_text("the input", encoding="utf-8")
+    flow = _find_workflows(_load_module(str(path)))["flow"]
+    run(flow, {"Given": str(source)}, out_dir=tmp_path / "out")
+    assert "the input" in seen.read_text()
+
+
+# What the decorator writes, the start of the line it is said at, and whether
+# the word can be told there.
+CHECKS_COMPUTED = {
+    "an argument": ('[{"cmd": "x", "args": [GIVEN]}]', "GIVEN", True),
+    "a list of arguments": ('[{"cmd": "x", "args": ALL}]', "ALL", True),
+    "a check": ("[CHECK]", "CHECK", True),
+    "each check": ("EACH", "EACH", True),
+    "a check made of another": ('[{**CHECK, "cmd": "x"}]', "CHECK", True),
+    "an f-string": ('[{"cmd": "x", "args": [f"{WORD}{{input_A}}"]}]', "    output_", False),
+    "the ports, one by one": (
+        '[{"cmd": "x", "args": ["{input_" + p + "}" for p in ("A", "AA")]}]',
+        "    output_",
+        False,
+    ),
+    "a function": ("made()", "    output_", False),
+    "a function's arguments": ('[{"cmd": "x", "args": made()}]', "    output_", False),
+}
+GIVENS = """
+WORD = "x"
+GIVEN = "-i={input_A}"
+ALL = ["{file}", "{input_A}"]
+CHECK = {"cmd": "x", "args": ["{input_A}"]}
+EACH = [{"cmd": "x", "args": ["{input_A}"]}]
+
+
+def made():
+    return []
+"""
+
+
+@pytest.mark.parametrize(
+    ("written", "at", "told"), CHECKS_COMPUTED.values(), ids=CHECKS_COMPUTED.keys()
+)
+def test_a_check_the_file_computes(tmp_path: Path, written: str, at: str, told: bool) -> None:
+    """A rename is refused at the line; a deletion is written, and says it."""
+    text = HEAD + GIVENS + CHECKED.replace("WRITTEN", f"output_validators={written},")
+    path = _file(tmp_path, text)
+    line = _line(text, at)
+    says = "is named in a check of 'Asked'" if told else "a part of a check of 'Asked'"
+    _refused(path, _rename(path, "A", "Doc", "Asked"), line, says)
+    assert path.read_text() == text
+    # An output is no word of a check's arguments.
+    assert _rename(path, "B", "Made", "Asked").status == "ok"
+    said = (
+        f"A check of 'Asked' still uses {{input_A}}, on line {line}. "
+        "Change it: a run gives the check that text in place of a file."
+        if told
+        else f"A check of 'Asked' may still use the port 'A', on line {line}. wfpy cannot read "
+        "that part: look there, and take the port out if it is named."
+    )
+    assert _left(_delete(path, "A")) == [(line, said)]
+
+
+def test_all_of_an_agent_that_is_not_read(tmp_path: Path) -> None:
+    text = HEAD + GIVENS + CHECKED.replace("WRITTEN", "**made(),")
+    path = _file(tmp_path, text)
+    line = _line(text, "    **made")
+    _refused(path, _rename(path, "A", "Doc", "Asked"), line, "a part of the @agent of 'Asked'")
+    ((at, said),) = _left(_delete(path, "A"))
+    assert (at, said.split(". ")[0]) == (
+        line,
+        f"'Asked' may still name 'A' in the @agent, on line {line}",
+    )
+
+
+@pytest.mark.parametrize("word", ["{input_A}", "{input_Text}"])
+def test_a_check_that_reads_a_deleted_input_is_said(tmp_path: Path, word: str) -> None:
+    written = f'output_validators=[{{"cmd": "x", "args": ["{{file}}", "-i={word}"]}}],'
+    text = HEAD + CHECKED.replace("WRITTEN", written)
+    path = _file(tmp_path, text)
+    line = _line(text, "    output_")
+    said = f"A check of 'Asked' still uses {word}, on line {line}. "
+    said += "Change it: a run gives the check that text in place of a file."
+    assert _left(_delete(path, "A")) == [(line, said)]
+    assert written in path.read_text()
+
+
 # --- a port deleted ---------------------------------------------------------
 
 
