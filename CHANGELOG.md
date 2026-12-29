@@ -1344,6 +1344,8 @@ and Claude Code a turn as well.
   seconds.
 - `wfpy models pull` into a pipe or a file: its lines came all together at
   its end. Each now comes as it is said.
+- On Python 3.10, how far a download is was cut to one character on a
+  terminal that says no width; it is now taken as 80 columns wide.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its

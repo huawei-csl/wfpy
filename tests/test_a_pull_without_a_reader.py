@@ -64,7 +64,7 @@ _FILLER = b"."
 #: line as it begins and returns, the main thread's wait for the last line
 #: of a pull, and its write of what stdout holds.
 _COMMAND = """
-import faulthandler, fcntl, os, signal, sys, termios
+import faulthandler, fcntl, os, signal, sys, termios, time
 signal.signal(signal.SIGINT, signal.default_int_handler)
 faulthandler.dump_traceback_later(120, exit=True, file=open(sys.argv[1] + "/stacks", "w"))
 if os.isatty(0):
@@ -89,6 +89,14 @@ _generation_runtime.status_line = marked("rewrites", _generation_runtime.status_
 if "LineWriter" in vars(_stdio_runtime):
     _stdio_runtime.LineWriter.make = marked("make", _stdio_runtime.LineWriter.make)
     cli.flush_stdout = marked("flush", cli.flush_stdout)
+if os.environ.get("SLOW_TO_FINISH"):
+    finish = ModelHost._finish
+
+    def finished_and_slept(host):
+        finish(host)
+        time.sleep(1.5)
+
+    ModelHost._finish = marked("finish", finished_and_slept)
 if os.environ.get("STOPPED_AT_ITS_CLOSE"):
     close = ModelHost.close
 
@@ -316,10 +324,11 @@ def test_a_ctrl_c_ends_a_pull_whose_reader_stopped_reading(
         if name in stalled:
             assert said == "", said
         elif name == "stdout" and how:
-            events = _events(said)
-            assert [e["event"] for e in events].count("end") == 1
-            assert events[-1]["outcome"] == "stopped"
-            assert events[-1]["bytesKept"] == sum(kept.values())
+            ends = [e for e in _events(said) if e["event"] == "end"]
+            assert len(ends) == 1 or (presses > 1 and not ends), said
+            for end in ends:
+                assert end["outcome"] == "stopped"
+                assert end["bytesKept"] == sum(kept.values())
         elif name == "stderr" and not how and presses == 1:
             assert "interrupted: the download was stopped" in said, said
             assert re.search(r"with .* of 1 file in flight", said), said
@@ -547,18 +556,43 @@ def test_a_ctrl_c_in_the_close_of_a_host_closes_it_again(tmp_path: Path, stub_py
     assert command.err.whole().startswith("interrupted: ")
 
 
+def test_a_ctrl_c_while_the_hosts_are_killed_is_kept(tmp_path: Path, stub_python: str) -> None:
+    """The third one, before the kill the second began has ended: the
+    process ends with the kill, and not 5 seconds later with its lines."""
+    command = _pull(
+        tmp_path,
+        stub_python,
+        stalled=("stdout",),
+        more={"SLOW_TO_FINISH": "1"},
+        WFPY_STUB_DOWNLOAD_S=20,
+    )
+    _in_flight(tmp_path, command)
+    command.host_and_download()
+    command.ctrl_c()
+    command.until((command.marks / "finish").exists, "the host's end")
+    command.ctrl_c()
+    command.until(lambda: (command.marks / "finish").read_text().count("(") > 1, "the kill")
+    command.ctrl_c()
+    command.ended_by_sigint(cli._LAST_WRITES_S)
+    assert "Traceback" not in command.err.whole()
+
+
 _SWALLOWED = """
 import signal, sys, time
 signal.signal(signal.SIGINT, signal.default_int_handler)
 from wfpy import cli
 
 with cli._interrupted_once():
-    print("begun", flush=True)
+    said = "begun"
     while True:
         try:
-            time.sleep(60)
+            if said:
+                print(said, flush=True)
+                said = ""
+            while True:
+                time.sleep(0.05)
         except KeyboardInterrupt:
-            print("swallowed", flush=True)
+            said = "swallowed"
 """
 
 

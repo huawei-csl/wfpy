@@ -681,8 +681,9 @@ def _interrupted_once() -> Iterator[None]:
     in the middle of what stops the command (the cancel, the close of its
     model hosts, its last lines). The next one kills the hosts, on a thread,
     which ends every wait for them: with their process groups, what their
-    downloads were writing removed (`ModelHost.kill`). One more, once they
-    are gone or `_KILL_S` later, ends the process at once.
+    downloads were writing removed (`ModelHost.kill`). One more ends the
+    process at once, once they are gone (one that comes before that is kept
+    for it), or where they are not after `_KILL_S`.
 
     Where SIGINT is not Python's own (ignored, by a script that runs the
     command in the background; a program's handler), it is left as it is."""
@@ -694,6 +695,7 @@ def _interrupted_once() -> Iterator[None]:
         return
     killing: list[float] = []
     killed: list[bool] = []
+    again: list[bool] = []
 
     def _kill_the_hosts() -> None:
         client = sys.modules.get("wfpy._model_host_client")
@@ -703,6 +705,8 @@ def _interrupted_once() -> Iterator[None]:
                 host.kill()
         finally:
             killed.append(True)
+            if again:
+                signal.raise_signal(signal.SIGINT)
 
     def _first(signum: int, frame: object) -> None:
         signal.signal(signal.SIGINT, _further)
@@ -715,7 +719,9 @@ def _interrupted_once() -> Iterator[None]:
                 _thread.start_new_thread(_kill_the_hosts, ())
             except RuntimeError:  # "can't start new thread"
                 killed.append(True)
-        elif os.name == "posix" and (killed or time.monotonic() - killing[0] > _KILL_S):
+            return
+        again.append(True)  # before the look: the kill looks at it after it has ended
+        if os.name == "posix" and (killed or time.monotonic() - killing[0] > _KILL_S):
             _end_at_once(signum, frame)
 
     signal.signal(signal.SIGINT, _first)

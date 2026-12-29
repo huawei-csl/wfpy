@@ -195,6 +195,10 @@ def last_writes(*writes: Callable[[], object], each_s: float, by: float) -> bool
     return all([wait(by - time.monotonic()) for wait in waits])
 
 
+def _no_more() -> None:
+    """What a `LineWriter` is left as its last write."""
+
+
 class LineWriter:
     """The lines a command writes while it waits for something else, each
     made in its order on one thread that does nothing else.
@@ -215,29 +219,21 @@ class LineWriter:
         #: Released by whoever leaves a write; held while there is none.
         self._more = _thread.allocate_lock()
         self._more.acquire()
-        self._closed = False
         _thread.start_new_thread(self._write_them, ())
 
     def _write_them(self) -> None:
         while True:
-            closed = self._closed  # before the look: a write left before it is made
             with self._guard:
                 write = self._waiting.popleft()[0] if self._waiting else None
-            if write is not None:
-                try:
-                    write()
-                except Exception:  # noqa: BLE001 - a line does not stop the next
-                    logger.warning("a line could not be written", exc_info=True)
-            elif closed:
-                return
-            else:
+            if write is None:
                 self._more.acquire()
-
-    def _wake(self) -> None:
-        try:
-            self._more.release()
-        except RuntimeError:  # woken already
-            pass
+                continue
+            if write is _no_more:
+                return
+            try:
+                write()
+            except Exception:  # noqa: BLE001 - a line does not stop the next
+                logger.warning("a line could not be written", exc_info=True)
 
     def put(self, write: Callable[[], object], *, replaces: bool = False) -> None:
         """Leave *write* to be made after those before it. One that
@@ -248,7 +244,10 @@ class LineWriter:
             if replaces and self._waiting and self._waiting[-1][1]:
                 self._waiting.pop()
             self._waiting.append((write, replaces))
-        self._wake()
+        try:
+            self._more.release()
+        except RuntimeError:  # woken already
+            pass
 
     def make(self, write: Callable[[], object]) -> None:
         """*write*, made after those before it, and waited for as long as
@@ -274,8 +273,7 @@ class LineWriter:
 
     def close(self) -> None:
         """No write comes any more: the thread ends after the last one."""
-        self._closed = True
-        self._wake()
+        self.put(_no_more)
 
 
 def print_writable(text: str) -> None:
@@ -351,7 +349,8 @@ def status_line(text: str) -> bool:
             return False
     except (AttributeError, OSError, ValueError):
         return False
-    width = shutil.get_terminal_size((80, 24)).columns
+    # Before Python 3.11 a terminal that says no size (0) has 0 columns there.
+    width = shutil.get_terminal_size((80, 24)).columns or 80
     if len(text) >= width:
         text = text[: max(1, width - 2)] + "…"
     raw = _raw(stream)
