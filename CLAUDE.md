@@ -45,7 +45,8 @@ src/wfpy/
 │                  run() orchestration; _step_actor dispatch; _step_agent,
 │                  _step_internal, _step_workflow, _step_control_*; _invoke_agent()
 ├── cli.py         `wfpy run|plan` entry-point; _load_module() sys.path bootstrap;
-│                  `wfpy models list [--check]|pull`
+│                  `wfpy models list [--check]|pull`,
+│                  `wfpy engines list|new|check`
 ├── connectors.py  The `[connectors.*]`, `[hosts.*]` and `[models.*]` tables of
 │                  the user's and the workspace's connectors.toml, key by key
 ├── skills.py      The Agent Skills wfpy ships (skills/*/SKILL.md, package data) and
@@ -118,6 +119,22 @@ src/wfpy/
 │                              requests, `_model_host._hub_search`/`_hub_inspect`,
 │                              the load's checks on a file listing), the memory
 │                              verdict, the options its call takes, the table
+├── _engine_tools.py           `wfpy engines list` and `new`: the engines a project
+│                              can use, and a first engine written from
+│                              `engine_templates/<kind>.{toml,py}` (package data,
+│                              the standard library only)
+├── _engine_check.py           `wfpy engines check`: what to check, the checks of
+│                              the two files, the lines and the JSON
+├── _engine_probe.py           An engine's code loaded on its host's Python by the
+│                              host file's own rule (stdlib only, run by its path)
+├── _engine_trial.py           `check --real`: a model loaded and used through a
+│                              model host as a run does, each fact one line
+├── _engine_outputs.py         What a file an engine wrote holds, read with the
+│                              standard library, held to what `job.wrote` said
+├── _engine_samples.py         The picture, the clip (H.264) and the sound the check
+│                              gives an engine, made with the standard library
+├── _engine_process.py         A model's process seen from outside: the programs an
+│                              engine leaves, and its memory on the card and off it
 ├── _model_host_client.py      wfpy's side of a host: start, requests, cancel,
 │                              interrupt, host death, the bounds on every wait,
 │                              the registry counting runs
@@ -243,6 +260,24 @@ Public API is re-exported from `src/wfpy/__init__.py`.
   binary files were given by path (`_agent_staging_runtime._binary_media_type`
   is the rule). A change of the payload's shape changes those records in the
   same commit.
+- `tests/test_engine_tools.py` holds `docs/engines.md` to the code: its tables to
+  the functions the host file calls (`_call("...")`) and to `_EngineJob`'s
+  members, its whole engine to `wfpy engines check --real`. A function newly
+  called, or a member added to the job, fails it until the guide says it. A
+  sentence of the guide that the check can run is in the `guide` column of
+  `test_a_fault_a_run_would_meet_is_found`, beside an engine that breaks it.
+  The words of a fault of `engine.toml` are the reader's (`_engines.faults`).
+  The check asks an engine only what its data file allows
+  (`_engine_trial.allowed`, `two_values`): a new thing it tries goes through
+  them, or a right engine fails. What it asks of the person's settings it asks
+  by the host's table as they wrote it (`Trial.theirs`), never by its own
+  (`Trial.spec`), whose `HF_HUB_OFFLINE` they did not set. What it cannot know
+  is `not checked` with the true reason, never `passed`. What a process keeps of
+  the computer's memory after a release says something of the engine only
+  because the worker has glibc give back what is free
+  (`_model_host._free_the_heap`): without it MMAudio, which holds nothing, kept
+  4 to 5 GB more at each load. The check finds the programs an engine leaves by
+  a variable of their environment (`_engine_process.MARK`) and by their parents.
 - `tests/test_examples.py` runs every tutorial example (`examples/NN_*.py`)
   and `tests/test_examples_advanced.py` every one in `examples/advanced/`
   (workflows that write and run workflows, each child a `wfpy run`
