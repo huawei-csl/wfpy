@@ -103,13 +103,24 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
     exit status 2 for a command line it refuses (`--host` with a model, as
     the parser's own refusals).
 
-A process that ends without an `end` line was killed: the download did not
-finish. A reader that goes away (closes its end of the pipe: an IDE's window
+A process that ends without an `end` line was killed, or was stopped while
+nobody read its lines: the download did not finish. A reader that goes away (closes its end of the pipe: an IDE's window
 closed) stops the pull as a Ctrl-C does: the first line that finds no reader
 ends the download and removes its partial files, says
 `wfpy: the pull stopped: the reader of its lines is gone` on stderr, and the
 process ends by SIGINT; the lines after it, its `end` too, go nowhere. A
 reader that goes away after the `end` changes nothing.
+
+A reader that stops reading and keeps its end open (a pager on its first
+page, a program that is busy) holds back the lines alone. The download goes
+on; of the `progress` lines that wait, the last one is kept and the others
+are left out, since each says all that the one before it said; and the
+`end` of a pull that did what was asked is waited for as long as the reader
+takes. A Ctrl-C ends the pull all the same: the download is stopped, what it
+had is kept as after any stop, the lines still waiting and the `end` have 5
+seconds to be read, and the process then ends by SIGINT without them. A
+second Ctrl-C ends at once a model host that is slow to close, and a further
+one ends the process at once.
 
 ## How long a download may take
 

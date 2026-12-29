@@ -1328,6 +1328,22 @@ and Claude Code a turn as well.
   while an agent's question is open. After one, once its firings have
   ended, the process waits 5 seconds at most for a reader to take the
   outputs and the last line, and another Ctrl-C ends it at once.
+- `wfpy models pull`, with `--json-lines` or without, could not be stopped
+  once its reader had stopped reading without going (a pager on its first
+  page, a terminal held by Ctrl-S, an editor that no longer reads): no
+  number of Ctrl-C ended it, and the download went on. The same reader
+  also ended a download that went well, taken for one that receives nothing
+  once `download_stall_s` had passed. Its lines are now written by a thread
+  that does nothing else, so the model host is read whatever the reader
+  does, and the progress lines that wait for a reader are one, the last.
+  One Ctrl-C stops the download, keeps what it had as after any stop, says
+  so on the stream that is read, and gives up within 5 seconds the line
+  that nobody reads. The other `wfpy models` commands end the same way,
+  also when the Ctrl-C comes while they print what they found. A second
+  Ctrl-C now ends at once a model host that does not close, which took 10
+  seconds.
+- `wfpy models pull` into a pipe or a file: its lines came all together at
+  its end. Each now comes as it is said.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its

@@ -13,8 +13,8 @@ file a block (8 KiB) at a time: an agent's ``start`` line, or a task's
 ``print``, reached an IDE when the block was full or the next flush came,
 which was the end of a firing of minutes.
 
-Two parts, one for each side of the line between wfpy and the program
-around it:
+Its parts, on either side of the line between wfpy and the program around
+it:
 
 - `say`, the `print` of wfpy's own lines, everywhere a run prints: a line
   that cannot be written is lost, never the firing it was written in. It
@@ -25,6 +25,9 @@ around it:
   download's progress), which the next write of anyone through `say` or a
   kept stream ends first with a newline, so no other line is written over
   it.
+- `LineWriter`, the lines of a command that waits for something else
+  (``wfpy models pull``), written by a thread of their own: a reader that
+  has stopped reading holds that thread alone.
 - `keep_the_streams`, for `wfpy run` alone (the process is the run): each
   stream is written a line at a time, as on a terminal, so that a task's own
   ``print`` is delivered as it is made; and the first write that finds its
@@ -37,14 +40,18 @@ around it:
 from __future__ import annotations
 
 import _thread
+import collections
 import contextlib
 import errno
 import functools
+import logging
 import os
 import shutil
 import sys
 import time
 from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
 
 #: The errors of a write that say its reader is gone: a pipe or a socket
 #: closed at the other end (EPIPE, ECONNRESET), a terminal hung up (EIO,
@@ -92,6 +99,15 @@ def flush_stdout() -> None:
     library caller's pipe."""
     try:
         sys.stdout.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def flush_stderr() -> None:
+    """The same of stderr: made at all, it says that no write of another
+    thread holds the stream."""
+    try:
+        sys.stderr.flush()
     except (AttributeError, OSError, ValueError):
         pass
 
@@ -179,6 +195,89 @@ def last_writes(*writes: Callable[[], object], each_s: float, by: float) -> bool
     return all([wait(by - time.monotonic()) for wait in waits])
 
 
+class LineWriter:
+    """The lines a command writes while it waits for something else, each
+    made in its order on one thread that does nothing else.
+
+    ``wfpy models pull`` has its lines from the thread that reads its model
+    host. Written there, one held back by a reader that has stopped reading
+    (a pager on its first page, a terminal held by Ctrl-S) kept that thread:
+    the host's next events were not read, so that the download was taken for
+    one that received nothing, nor its answer to a cancel; and the main
+    thread's own last line waited for the stream behind it, for good. Here
+    whoever has a line leaves it (`put`) and goes on. The command ends with
+    `make`, which waits for its reader as a ``print`` does, but for a lock of
+    its own, a wait that a Ctrl-C interrupts."""
+
+    def __init__(self) -> None:
+        self._guard = _Guard()
+        self._waiting: collections.deque[tuple[Callable[[], object], bool]] = collections.deque()
+        #: Released by whoever leaves a write; held while there is none.
+        self._more = _thread.allocate_lock()
+        self._more.acquire()
+        self._closed = False
+        _thread.start_new_thread(self._write_them, ())
+
+    def _write_them(self) -> None:
+        while True:
+            closed = self._closed  # before the look: a write left before it is made
+            with self._guard:
+                write = self._waiting.popleft()[0] if self._waiting else None
+            if write is not None:
+                try:
+                    write()
+                except Exception:  # noqa: BLE001 - a line does not stop the next
+                    logger.warning("a line could not be written", exc_info=True)
+            elif closed:
+                return
+            else:
+                self._more.acquire()
+
+    def _wake(self) -> None:
+        try:
+            self._more.release()
+        except RuntimeError:  # woken already
+            pass
+
+    def put(self, write: Callable[[], object], *, replaces: bool = False) -> None:
+        """Leave *write* to be made after those before it. One that
+        *replaces* takes the place of the last one waiting where that one
+        does too (how far a download is: the figures of the line before it
+        are past), so that what waits for a reader stays small."""
+        with self._guard:
+            if replaces and self._waiting and self._waiting[-1][1]:
+                self._waiting.pop()
+            self._waiting.append((write, replaces))
+        self._wake()
+
+    def make(self, write: Callable[[], object]) -> None:
+        """*write*, made after those before it, and waited for as long as
+        its reader takes; what it raises is raised here. The main thread's
+        wait, which a Ctrl-C ends (the write is left to its thread)."""
+        raised: list[BaseException] = []
+        made = _thread.allocate_lock()
+        made.acquire()
+
+        def _made() -> None:
+            try:
+                write()
+            except BaseException as exc:  # noqa: BLE001 - the caller's to handle
+                raised.append(exc)
+            finally:
+                made.release()
+
+        self.put(_made)
+        while not made.acquire(True, _POLL_S):
+            pass
+        if raised:
+            raise raised[0]
+
+    def close(self) -> None:
+        """No write comes any more: the thread ends after the last one."""
+        self._closed = True
+        self._wake()
+
+
 def print_writable(text: str) -> None:
     """`print`, for what a finished run gave: a character the stream's
     encoding has not (a file's name on a terminal of ASCII, a name that is
@@ -191,11 +290,12 @@ def print_writable(text: str) -> None:
         print(text.encode(encoding, "backslashreplace").decode(encoding))
 
 
-class _StatusGuard(_thread.RLock):  # type: ignore[misc]  # final in typeshed alone
-    """The lock of the status line, taken by ``with`` alone, by its own
-    thread again inside (a line `say` writes through a kept stream). Its
-    ``__enter__`` is Python, so that a Ctrl-C on the main thread as the
-    lock is taken gives it back (as ``_model_host_client._Guard``)."""
+class _Guard(_thread.RLock):  # type: ignore[misc]  # final in typeshed alone
+    """A lock of this module (the status line's, a `LineWriter`'s), taken by
+    ``with`` alone, by its own thread again inside (a line `say` writes
+    through a kept stream). Its ``__enter__`` is Python, so that a Ctrl-C on
+    the main thread as the lock is taken gives it back (as
+    ``_model_host_client._Guard``)."""
 
     def __enter__(self, blocking: bool = True, timeout: float = -1) -> bool:
         try:
@@ -212,7 +312,7 @@ class _StatusGuard(_thread.RLock):  # type: ignore[misc]  # final in typeshed al
 _status_on: Any = None
 #: Held by a status line's write and its end, and by a kept stream's write
 #: on a terminal from its look for an open status line to its own write.
-_status_lock = _StatusGuard()
+_status_lock = _Guard()
 #: The kept streams on a terminal whose last write did not end its line (a
 #: ``print`` writes its text, then its newline): no status line is written
 #: into it (`status_line` leaves that rewrite out).

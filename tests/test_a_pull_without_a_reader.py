@@ -1,0 +1,506 @@
+"""``wfpy models`` commands whose output nobody reads any more, stopped.
+
+A reader that has stopped reading and keeps its pipe open (a pager on its
+first page, a terminal held by Ctrl-S) holds back a write for as long as it
+likes. A pull's lines were written on the thread that reads its model host:
+that thread waited in the write with the stream's lock, the host's next
+lines and its answer to a cancel were not read, and the command's last line
+waited for the lock on the main thread, where Python handles no signal: no
+number of Ctrl-C ended ``wfpy models pull``. Its lines are written by a
+thread of their own now (`_stdio_runtime.LineWriter`), and the last writes
+of a stop are each given up within a bound (`cli._models_interrupted`).
+
+Each row is the command in a child process of its own session, its host and
+the download the stand-ins' (``tests/model_host_stubs``), its streams pipes
+filled to their last byte before it starts, or a pseudo-terminal.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+import pytest
+
+import test_generation_diffusers as diffusers_tests
+from test_generation_diffusers import (
+    _child_env,
+    _children_within,
+    _gone_within,
+    _incomplete,
+    _no_whole_weights,
+    _notes_in,
+    _project,
+    _publish,
+    _wfpy_partials,
+)
+from wfpy import _model_host as host_program
+from wfpy import cli
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="pipes, terminals and SIGINT")
+
+stub_python = diffusers_tests.stub_python
+
+#: What a bound is given beside its own length, for a machine whose
+#: processors are all taken: the bound itself is the code's.
+_LOADED_S = 4.0
+#: How long the end of a host and its download takes at most here: neither
+#: is stuck.
+_HOST_END_S = 3.0
+_VEGA = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+_FILLER = b"."
+
+#: The command, with its terminal its own where it has one, and what a row
+#: waits for before it goes on written to a file: each rewrite of the status
+#: line as it begins and returns, the main thread's wait for the last line
+#: of a pull, and its write of what stdout holds.
+_COMMAND = """
+import faulthandler, fcntl, os, signal, sys, termios
+signal.signal(signal.SIGINT, signal.default_int_handler)
+faulthandler.dump_traceback_later(120, exit=True, file=open(sys.argv[1] + "/stacks", "w"))
+if os.isatty(0):
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+from wfpy import _generation_runtime, _stdio_runtime, cli
+
+marks, argv = sys.argv[1], sys.argv[2:]
+
+def marked(name, call):
+    def _marked(*args):
+        with open(f"{marks}/{name}", "a") as fp:
+            fp.write("(")
+        given = call(*args)
+        with open(f"{marks}/{name}", "a") as fp:
+            fp.write(")")
+        return given
+    return _marked
+
+_generation_runtime.status_line = marked("rewrites", _generation_runtime.status_line)
+if "LineWriter" in vars(_stdio_runtime):
+    _stdio_runtime.LineWriter.make = marked("make", _stdio_runtime.LineWriter.make)
+    cli.flush_stdout = marked("flush", cli.flush_stdout)
+sys.argv = ["wfpy", "models", *argv]
+cli.main()
+"""
+
+
+def _fill(fd: int) -> None:
+    """Write into *fd* until it takes not one byte more."""
+    os.set_blocking(fd, False)
+    for piece in (_FILLER * 4096, _FILLER):
+        try:
+            while True:
+                os.write(fd, piece)
+        except BlockingIOError:
+            pass
+    os.set_blocking(fd, True)
+
+
+def _terminal_until(master: int, text: str, seconds: float = 60) -> str:
+    """What a terminal shows until *text* is there."""
+    shown, deadline = b"", time.monotonic() + seconds
+    while text.encode() not in shown:
+        assert time.monotonic() < deadline, (text, shown)
+        if select.select([master], [], [], 0.1)[0]:
+            shown += os.read(master, 65536)
+    return shown.decode(errors="replace")
+
+
+class _Pipe:
+    """A pipe for a child's stream: with *stalled*, filled to its last byte,
+    and not read until `read` is called."""
+
+    def __init__(self, stalled: bool) -> None:
+        self.end, self.given = os.pipe()
+        self.parts: list[bytes] = []
+        self._thread: threading.Thread | None = None
+        if stalled:
+            _fill(self.given)
+
+    def read(self) -> None:
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        while part := os.read(self.end, 65536):
+            self.parts.append(part)
+
+    def text(self) -> str:
+        return b"".join(self.parts).lstrip(_FILLER).decode(errors="replace")
+
+    def whole(self) -> str:
+        if self._thread is None:
+            self.read()
+        assert self._thread is not None
+        self._thread.join(30)
+        return self.text()
+
+
+class _Command:
+    """``wfpy models ...`` in a child process, the streams named in
+    *stalled* held back."""
+
+    started: list[_Command] = []
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        source: str,
+        *argv: str,
+        stalled: tuple[str, ...] = (),
+        terminal: int | None = None,
+    ) -> None:
+        script = tmp_path / "models.py"
+        script.write_text(_COMMAND)
+        self.marks = tmp_path / "marks"
+        self.marks.mkdir(exist_ok=True)
+        self.out, self.err = _Pipe("stdout" in stalled), _Pipe("stderr" in stalled)
+        env = _child_env(tmp_path)
+        env.pop("PYTHONUNBUFFERED", None)  # written as Python has it
+        if terminal is not None:
+            env["TERM"] = "xterm"
+        given = (self.out.given, self.err.given) if terminal is None else (terminal, terminal)
+        self.proc = subprocess.Popen(
+            [sys.executable, str(script), str(self.marks), *argv],
+            cwd=str(Path(source).parent),
+            stdin=subprocess.DEVNULL if terminal is None else terminal,
+            stdout=given[0],
+            stderr=given[1],
+            env=env,
+            start_new_session=True,
+        )
+        os.close(self.out.given)
+        os.close(self.err.given)
+        for name, pipe in (("stdout", self.out), ("stderr", self.err)):
+            if name not in stalled:
+                pipe.read()
+        self.pids: list[int] = []
+        _Command.started.append(self)
+
+    def until(self, ready: Any, what: str, seconds: float = 60) -> None:
+        deadline = time.monotonic() + seconds
+        while not ready():
+            assert self.proc.poll() is None, (what, self.proc.returncode, self.err.text())
+            assert time.monotonic() < deadline, f"no {what}"
+            time.sleep(0.01)
+
+    def until_held(self, name: str) -> None:
+        """Until the call *name* marks (`_COMMAND`) has begun and does not
+        return: it waits for a reader."""
+        mark, since = self.marks / name, time.monotonic()
+
+        def _held() -> bool:
+            nonlocal since
+            if not mark.exists() or not mark.read_text().endswith("("):
+                since = time.monotonic()
+            return time.monotonic() - since > 0.5
+
+        self.until(_held, f"{name} held")
+
+    def host_and_download(self) -> list[int]:
+        """The pids of its model host and of the host's download."""
+        (host,) = _children_within(self.proc.pid, 60)
+        self.pids += [host, *_children_within(host, 60)]
+        assert len(self.pids) == 2, self.pids
+        return self.pids
+
+    def ctrl_c(self) -> float:
+        self.proc.send_signal(signal.SIGINT)
+        return time.monotonic()
+
+    def ended_by_sigint(self, seconds: float) -> None:
+        """Within *seconds*, its host and download gone too."""
+        try:
+            code = self.proc.wait(seconds)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"still running after {seconds:g} s") from None
+        assert code == -signal.SIGINT, (code, self.err.text()[-3000:])
+        assert _gone_within(self.pids, host_program.PARENT_POLL_S + 10), self.pids
+
+    def end(self) -> None:
+        for pid in (self.proc.pid, *self.pids[:1]):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        self.proc.wait(10)
+        for pipe in (self.out, self.err):
+            if pipe._thread is None:
+                os.close(pipe.end)
+
+
+@pytest.fixture(autouse=True)
+def _end_commands() -> Iterator[None]:
+    """A command a failed test left running is ended, with its host."""
+    yield
+    while _Command.started:
+        _Command.started.pop().end()
+
+
+def _events(text: str) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def _in_flight(tmp_path: Path, command: _Command) -> int:
+    """The bytes wfpy's partial file of the download holds, once it has some."""
+    command.until(lambda: sum(_wfpy_partials(tmp_path, "org/vega").values()), "partial file")
+    return sum(_wfpy_partials(tmp_path, "org/vega").values())
+
+
+def _pull(
+    tmp_path: Path,
+    python: str,
+    *argv: str,
+    stalled: tuple[str, ...] = (),
+    terminal: int | None = None,
+    host: str = "",
+    **env: Any,
+) -> _Command:
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, python, _VEGA, host=host, **env)
+    return _Command(tmp_path, source, "pull", "vega", *argv, stalled=stalled, terminal=terminal)
+
+
+@pytest.mark.parametrize("presses", [1, 4])
+@pytest.mark.parametrize("stalled", [("stdout",), ("stderr",), ("stdout", "stderr")], ids="+".join)
+@pytest.mark.parametrize("how", [(), ("--json-lines",)], ids=["lines", "json-lines"])
+def test_a_ctrl_c_ends_a_pull_whose_reader_stopped_reading(
+    tmp_path: Path, stub_python: str, how: tuple[str, ...], stalled: tuple[str, ...], presses: int
+) -> None:
+    """One ends it: the download stopped, the line nobody reads given up,
+    the process ended by SIGINT, wfpy's partial file kept and no other; the
+    line on a stream that is read is there. More of them end it sooner."""
+    command = _pull(tmp_path, stub_python, *how, stalled=stalled, WFPY_STUB_DOWNLOAD_S=20)
+    flight = _in_flight(tmp_path, command)
+    command.host_and_download()
+    sent = command.ctrl_c()
+    for _ in range(presses - 1):
+        time.sleep(0.4)
+        if command.proc.poll() is None:
+            command.ctrl_c()
+    command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
+    took = time.monotonic() - sent
+    kept = _wfpy_partials(tmp_path, "org/vega")
+    assert len(kept) == 1 and sum(kept.values()) >= flight, kept
+    assert _incomplete(tmp_path, "org/vega") == []
+    assert _no_whole_weights(tmp_path, "org/vega")
+    assert _notes_in(tmp_path / "hf" / "hub" / "models--org--vega")
+    if presses > 1:
+        assert took < _HOST_END_S + _LOADED_S, took
+    for name, pipe in (("stdout", command.out), ("stderr", command.err)):
+        said = pipe.whole()
+        assert "Traceback" not in said and "Fatal Python error" not in said, said
+        if name in stalled:
+            assert said == "", said
+        elif name == "stdout" and how:
+            events = _events(said)
+            assert [e["event"] for e in events].count("end") == 1
+            assert events[-1]["outcome"] == "stopped"
+            assert events[-1]["bytesKept"] == sum(kept.values())
+        elif name == "stderr" and not how and presses == 1:
+            assert "interrupted: the download was stopped" in said, said
+            assert re.search(r"with .* of 1 file in flight", said), said
+
+
+@pytest.mark.parametrize("how", [(), ("--json-lines",)], ids=["lines", "json-lines"])
+def test_a_reader_that_reads_on_has_every_line_of_a_stopped_pull(
+    tmp_path: Path, stub_python: str, how: tuple[str, ...]
+) -> None:
+    """Within the bound of the last writes: in their order, the stop's line
+    last, and Python's own end."""
+    command = _pull(tmp_path, stub_python, *how, stalled=("stdout",), WFPY_STUB_DOWNLOAD_S=20)
+    _in_flight(tmp_path, command)
+    command.host_and_download()
+    command.ctrl_c()
+    assert _gone_within(command.pids, 30)
+    command.out.read()
+    command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
+    said = command.out.whole()
+    if not how:
+        assert said.startswith("downloading vega (org/vega) into"), said
+        assert "interrupted: the download was stopped" in command.err.whole()
+        return
+    events = _events(said)
+    assert events[0]["event"] == "start" and events[-1]["outcome"] == "stopped", events
+    assert events[-1]["bytesKept"] == sum(_wfpy_partials(tmp_path, "org/vega").values())
+
+
+def test_a_pulls_lines_are_read_as_they_are_said(tmp_path: Path, stub_python: str) -> None:
+    """Into a pipe too, while the download goes on (Python writes a pipe a
+    block at a time)."""
+    command = _pull(tmp_path, stub_python, WFPY_STUB_DOWNLOAD_S=3)
+    command.until(lambda: "\n  9 files, " in command.out.text(), "the plan's line")
+    assert "downloading vega (org/vega) into" in command.out.text().splitlines()[0]
+    command.host_and_download()
+    command.ctrl_c()
+    command.ended_by_sigint(_HOST_END_S + _LOADED_S)
+    assert command.err.whole().startswith("interrupted: the download was stopped")
+
+
+@pytest.mark.parametrize("how", [(), ("--json-lines",)], ids=["lines", "json-lines"])
+def test_a_reader_that_stopped_reading_does_not_hold_the_download(
+    tmp_path: Path, stub_python: str, how: tuple[str, ...]
+) -> None:
+    """The host is read all the same, so that a download that goes well is
+    not taken for one that receives nothing (``download_stall_s``). A reader
+    that reads on has the lines, the last line of how far it was alone among
+    those, and the pull's end is waited for as long as it likes."""
+    command = _pull(
+        tmp_path,
+        stub_python,
+        *how,
+        stalled=("stdout",),
+        host="download_stall_s = 4",
+        WFPY_STUB_DOWNLOAD_S=2,
+    )
+    host, _ = command.host_and_download()
+    assert _gone_within([host], 60)
+    command.until_held("make")
+    assert not _no_whole_weights(tmp_path, "org/vega")
+    command.out.read()
+    assert command.proc.wait(30) == 0, command.err.text()
+    said = command.out.whole()
+    assert command.err.whole() == ""
+    if not how:
+        lines = said.splitlines()
+        assert lines[0].startswith("downloading vega (org/vega) into"), said
+        assert lines[-1].startswith("vega: pulled: 9 files"), said
+        assert any(" on average" in line for line in lines[1:-1]), said
+        return
+    events = _events(said)
+    assert [e["event"] for e in events] == ["start", "progress", "end"], events
+    assert events[2]["outcome"] == "done" and events[2]["files"] == 9, events
+
+
+@pytest.mark.parametrize("how", [(), ("--json-lines",)], ids=["lines", "json-lines"])
+def test_a_ctrl_c_ends_a_pull_whose_last_line_nobody_reads(
+    tmp_path: Path, stub_python: str, how: tuple[str, ...]
+) -> None:
+    """The download has ended and its last line waits for its reader. The
+    lines of JSON have one ``end`` whatever comes after it, for a reader
+    that reads on before the process is gone or after."""
+    command = _pull(tmp_path, stub_python, *how, stalled=("stdout",))
+    command.until_held("make")
+    command.ctrl_c()
+    if how:
+        command.out.read()
+    command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
+    assert not _no_whole_weights(tmp_path, "org/vega")
+    err = command.err.whole()
+    if how:
+        events = _events(command.out.whole())
+        assert [e.get("outcome") for e in events if e["event"] == "end"] == ["done"], events
+        assert events[-1]["event"] == "end" and err == "", err
+    else:
+        assert err == "interrupted: the pull had ended, and nothing of it was stopped\n"
+
+
+def test_a_pull_whose_reader_is_gone_stops_with_nobody_reading_stderr(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The first line that finds no reader stops the pull, and the line that
+    says so on stderr does not hold the stop."""
+    command = _pull(
+        tmp_path, stub_python, "--json-lines", stalled=("stderr",), WFPY_STUB_DOWNLOAD_S=20
+    )
+    flight = _in_flight(tmp_path, command)
+    command.host_and_download()
+    os.close(command.out.end)
+    command.out.end = os.open(os.devnull, os.O_RDONLY)
+    command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
+    assert sum(_wfpy_partials(tmp_path, "org/vega").values()) >= flight
+    assert _incomplete(tmp_path, "org/vega") == []
+
+
+@pytest.mark.parametrize("presses", [1, 4])
+@pytest.mark.parametrize("stalled", [("stdout",), ("stderr",), ("stdout", "stderr")], ids="+".join)
+def test_a_ctrl_c_ends_a_check_whose_reader_stopped_reading(
+    tmp_path: Path, stub_python: str, stalled: tuple[str, ...], presses: int
+) -> None:
+    """``models list --check`` while it waits for its host."""
+    _publish(tmp_path, "org/vega")
+    slow = tmp_path / "slow-python"
+    slow.write_text(f'#!/bin/sh\nsleep 5\nexec {stub_python} "$@"\n')
+    slow.chmod(0o755)
+    source = _project(tmp_path, str(slow), _VEGA)
+    command = _Command(tmp_path, source, "list", "--check", stalled=stalled)
+    command.pids = _children_within(command.proc.pid, 60)
+    assert command.pids
+    for _ in range(presses):
+        if command.proc.poll() is None:
+            command.ctrl_c()
+        time.sleep(0.4 if presses > 1 else 0)
+    command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
+    if "stderr" not in stalled:
+        assert command.err.whole() == "interrupted: the check was stopped\n"
+
+
+def test_a_ctrl_c_ends_a_list_nobody_reads(tmp_path: Path, stub_python: str) -> None:
+    """The check has ended, and the main thread writes the list itself."""
+    source = _project(tmp_path, stub_python, '[models.sketch]\nengine = "fake"\n')
+    command = _Command(tmp_path, source, "list", "--check", stalled=("stdout",))
+    command.until_held("flush")
+    command.ctrl_c()
+    command.ended_by_sigint(cli._LAST_WRITES_S + _LOADED_S)
+    assert command.err.whole() == "interrupted: the check was stopped\n"
+
+
+@pytest.mark.parametrize("held", ["ctrl-s", "not read"])
+@pytest.mark.parametrize("presses", [1, 4])
+def test_a_ctrl_c_ends_a_pull_on_a_terminal_that_is_held(
+    tmp_path: Path, stub_python: str, held: str, presses: int
+) -> None:
+    """Its status line, rewritten in place, waits for a terminal that shows
+    nothing more (Ctrl-S typed; a window that is not read), with the lock
+    of the status line: a SIGINT ends the pull all the same."""
+    ours, theirs = os.openpty()
+    try:
+        command = _pull(tmp_path, stub_python, terminal=theirs, WFPY_STUB_DOWNLOAD_S=20)
+        _terminal_until(ours, "\r  ")
+        flight = _in_flight(tmp_path, command)
+        command.host_and_download()
+        if held == "ctrl-s":
+            os.write(ours, b"\x13")
+        else:
+            _fill(theirs)
+        command.until_held("rewrites")
+        for _ in range(presses):
+            if command.proc.poll() is None:
+                command.ctrl_c()
+            time.sleep(0.4 if presses > 1 else 0)
+        command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
+        assert sum(_wfpy_partials(tmp_path, "org/vega").values()) >= flight
+        assert _incomplete(tmp_path, "org/vega") == []
+    finally:
+        os.close(ours)
+        os.close(theirs)
+
+
+def test_a_ctrl_c_typed_on_a_terminal_held_by_ctrl_s_shows_the_stop(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The Ctrl-C itself lets the terminal go on: the lines that waited are
+    shown, the stop's last, on a line of its own."""
+    ours, theirs = os.openpty()
+    try:
+        command = _pull(tmp_path, stub_python, terminal=theirs, WFPY_STUB_DOWNLOAD_S=20)
+        _terminal_until(ours, "\r  ")
+        _in_flight(tmp_path, command)
+        command.host_and_download()
+        os.write(ours, b"\x13")
+        command.until_held("rewrites")
+        os.write(ours, b"\x03")
+        said = _terminal_until(ours, "goes on from them")
+        command.ended_by_sigint(cli._LAST_WRITES_S + _HOST_END_S + _LOADED_S)
+        assert "\r\ninterrupted: the download was stopped" in said, said
+    finally:
+        os.close(ours)
+        os.close(theirs)

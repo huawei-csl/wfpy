@@ -637,6 +637,32 @@ class _Question(_Case):
             self.theirs.close()
 
 
+class _LastLine(_Case):
+    """A pull's last line on the main thread (`_stdio_runtime.LineWriter.make`),
+    waited for while the writer's thread makes the one before it. The
+    command's next line, the stop's, must be made after it."""
+
+    def setup(self) -> None:
+        from wfpy._stdio_runtime import LineWriter
+
+        self.writer = LineWriter()
+        self.made: list[str] = []
+
+    def run(self) -> None:
+        self.writer.put(lambda: self.made.append("before"))
+        self.writer.make(lambda: self.made.append("last"))
+
+    def check(self) -> str:
+        if not _in_thread(lambda: self.writer.make(lambda: self.made.append("the stop's"))):
+            return "the writer makes no line any more, or its guard was left held"
+        self.writer.close()
+        # Each line once at most, in the order they were left.
+        order = ["before", "last", "the stop's"]
+        if self.made != [line for line in order if line in self.made]:
+            return f"lines out of order or made twice: {self.made}"
+        return "" if self.made[-1] == "the stop's" else f"no line of the stop: {self.made}"
+
+
 CASES: dict[str, Callable[[], _Case]] = {
     "wait_until": _WaitUntil,
     "wait_ended": _WaitEnded,
@@ -649,6 +675,7 @@ CASES: dict[str, Callable[[], _Case]] = {
     "estimate": _Estimate,
     "local models": _LocalModels,
     "question": _Question,
+    "last line of a pull": _LastLine,
 }
 
 

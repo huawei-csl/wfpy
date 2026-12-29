@@ -12,8 +12,11 @@ Usage::
 
 from __future__ import annotations
 
+import _thread
 import argparse
 import ast
+import contextlib
+import functools
 import importlib
 import importlib.util
 import json
@@ -22,19 +25,25 @@ import os
 import shlex
 import signal
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Callable, Iterator, NoReturn
 
 from wfpy._agent_text import in_one_line
 from wfpy._source_bytes import lenient_text
 from wfpy._stdio_runtime import (
     LINE_WAIT_S,
+    LineWriter,
+    end_status_line,
+    flush_stderr,
     flush_stdout,
     keep_the_streams,
     last_writes,
     print_writable,
+    say,
+    say_at_a_stop,
     within,
 )
 from wfpy._stop_runtime import RunStopped, the_process_is_the_run
@@ -607,7 +616,7 @@ def _interrupted(
         )
         _end_by_sigint()
     if last_writes(_print_them, _say_it, each_s=_LAST_WRITE_S, by=now + _LAST_WRITES_S):
-        _end_as_python_does(again_at_once=True)
+        _end_as_python_does()
     within(LINE_WAIT_S, logging.shutdown)
     _end_by_sigint()
 
@@ -619,20 +628,16 @@ def _a_further_ctrl_c_ends_the_process() -> None:
         signal.signal(signal.SIGINT, _end_at_once)
 
 
-def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
+def _end_as_python_does() -> NoReturn:
     """End the command after a Ctrl-C, its line printed, as Python ends
     after an interrupt: the interrupt raised again, out of `main()`, with no
     traceback, so that the interpreter finalizes (the outputs flushed,
-    `atexit` run: a model host closed) and ends by SIGINT. With
-    `again_at_once` (`wfpy run`), another Ctrl-C while it finalizes ends it
-    at once; without (`wfpy models`), it interrupts the close of a host as
-    before, which `atexit` then closes again, killing it, so that a host
-    left stopped is not left behind. Where there is no such ending
-    (Windows), the exit status is 130."""
+    `atexit` run) and ends by SIGINT; another Ctrl-C while it finalizes ends
+    it at once. Where there is no such ending (Windows), the exit status is
+    130."""
     if os.name != "posix":  # pragma: no cover - Windows is not tested
         sys.exit(130)
-    if again_at_once:
-        _a_further_ctrl_c_ends_the_process()
+    _a_further_ctrl_c_ends_the_process()
     hook = sys.excepthook
 
     def _quiet(kind: type[BaseException], value: BaseException, tb: Any) -> None:
@@ -641,6 +646,84 @@ def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
 
     sys.excepthook = _quiet
     raise KeyboardInterrupt from None
+
+
+def _models_interrupted(*writes: Callable[[], object]) -> NoReturn:
+    """End a `wfpy models` command after a Ctrl-C as `wfpy run` ends after a
+    first stop (`_interrupted`): *writes*, its last, made on threads this one
+    waits for `_LAST_WRITES_S` at most, then the process ended by SIGINT, by
+    Python's own ending, which flushes both streams, only where all were
+    made and both could be flushed: a line given up before (`say_at_a_stop`)
+    can hold one. Its model hosts are closed first, here: `atexit`, which
+    closes them, is not reached otherwise, and a further Ctrl-C ends the
+    process at once only when none is left, which a kill of wfpy could leave
+    stopped (`_interrupted_once`)."""
+    from wfpy._model_host_client import REGISTRY
+
+    REGISTRY.close_all()
+    _a_further_ctrl_c_ends_the_process()
+    by = time.monotonic() + _LAST_WRITES_S
+    if last_writes(*writes, flush_stdout, flush_stderr, each_s=_LAST_WRITE_S, by=by):
+        _end_as_python_does()
+    within(LINE_WAIT_S, logging.shutdown)
+    _end_by_sigint()
+
+
+#: Past the longest a kill of a host's process group takes to be sent and to
+#: remove what its downloads were writing (`_model_host_client._end_group`).
+_KILL_S = 5.0
+
+
+@contextlib.contextmanager
+def _interrupted_once() -> Iterator[None]:
+    """For a `wfpy models` command: the first Ctrl-C raises
+    `KeyboardInterrupt`, as Python's own handler does, and no other one does,
+    in the middle of what stops the command (the cancel, the close of its
+    model hosts, its last lines). The next one kills the hosts, on a thread,
+    which ends every wait for them: with their process groups, what their
+    downloads were writing removed (`ModelHost.kill`). One more, once they
+    are gone or `_KILL_S` later, ends the process at once.
+
+    Where SIGINT is not Python's own (ignored, by a script that runs the
+    command in the background; a program's handler), it is left as it is."""
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield
+        return
+    killing: list[float] = []
+    killed: list[bool] = []
+
+    def _kill_the_hosts() -> None:
+        client = sys.modules.get("wfpy._model_host_client")
+        registry = getattr(client, "REGISTRY", None)
+        try:
+            for host in registry.hosts() if registry is not None else ():
+                host.kill()
+        finally:
+            killed.append(True)
+
+    def _first(signum: int, frame: object) -> None:
+        signal.signal(signal.SIGINT, _further)
+        raise KeyboardInterrupt
+
+    def _further(signum: int, frame: object) -> None:
+        if not killing:
+            killing.append(time.monotonic())
+            try:
+                _thread.start_new_thread(_kill_the_hosts, ())
+            except RuntimeError:  # "can't start new thread"
+                killed.append(True)
+        elif os.name == "posix" and (killed or time.monotonic() - killing[0] > _KILL_S):
+            _end_at_once(signum, frame)
+
+    signal.signal(signal.SIGINT, _first)
+    try:
+        yield
+    finally:
+        if signal.getsignal(signal.SIGINT) in (_first, _further):
+            signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
 def _end_by_sigint() -> NoReturn:
@@ -956,20 +1039,37 @@ def cmd_connectors(args: argparse.Namespace) -> None:
 
 
 def cmd_models(args: argparse.Namespace) -> None:
-    """`wfpy models list|pull`: the generation models and their hosts."""
+    """`wfpy models list|pull|needed|search|inspect`: the generation models
+    and their hosts. A Ctrl-C ends each as `_models_interrupted` does,
+    wherever it comes, in a print to a reader that has stopped reading too."""
+    with _interrupted_once():
+        if args.models_command == "pull":
+            _models_pull(args)
+            return
+        command = {"needed": _models_needed, "search": _models_hub, "inspect": _models_hub}.get(
+            args.models_command, _models_list
+        )
+        try:
+            try:
+                command(args)
+            except SystemExit:
+                flush_stdout()
+                raise
+            # Here, not by the interpreter's exit: a Ctrl-C ends this wait.
+            flush_stdout()
+        except KeyboardInterrupt:
+            checks = args.models_command == "needed" or getattr(args, "check", False)
+            what = "check" if checks else args.models_command
+            line = f"interrupted: the {what} was stopped"
+            _models_interrupted(flush_stdout, lambda: print(line, file=sys.stderr, flush=True))
+
+
+def _models_list(args: argparse.Namespace) -> None:
+    """`wfpy models list`: the tables a run from the workspace sees, and with
+    `--check` whether each model and LoRA would load."""
     import json as _json
 
     from wfpy._generation_runtime import model_tables
-
-    if args.models_command == "pull":
-        _models_pull(args)
-        return
-    if args.models_command == "needed":
-        _models_needed(args)
-        return
-    if args.models_command in ("search", "inspect"):
-        _models_hub(args)
-        return
 
     try:
         tables = model_tables(args.workspace)
@@ -978,22 +1078,18 @@ def cmd_models(args: argparse.Namespace) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     if args.check:
-        try:
-            for row in tables["models"]:
-                row.update(_model_check(row, args.workspace))
-                # The host's facts become the refusals' plain words.
-                parts = row.pop("refusedAtLoadParts", None)
-                if row.get("refusedAtLoad"):
-                    from wfpy._models_needed import refusals_of
+        for row in tables["models"]:
+            row.update(_model_check(row, args.workspace))
+            # The host's facts become the refusals' plain words.
+            parts = row.pop("refusedAtLoadParts", None)
+            if row.get("refusedAtLoad"):
+                from wfpy._models_needed import refusals_of
 
-                    row["refusals"] = refusals_of(
-                        {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
-                    )
-            for row in tables["loras"]:
-                row.update(_lora_check(row, args.workspace))
-        except KeyboardInterrupt:
-            print("interrupted: the check was stopped", file=sys.stderr)
-            _end_as_python_does(again_at_once=False)
+                row["refusals"] = refusals_of(
+                    {**row, "refusedAtLoadParts": parts or {}}, by_agent=False
+                )
+        for row in tables["loras"]:
+            row.update(_lora_check(row, args.workspace))
     # With --check, a model or a LoRA that would not load fails the command.
     checked = tables["models"] + tables["loras"]
     status = 1 if args.check and not all(row["ready"] for row in checked) else 0
@@ -1103,30 +1199,26 @@ def _models_needed(args: argparse.Namespace) -> None:
     except Exception as exc:  # noqa: BLE001 - a graph that cannot be built: exit 2
         no_plan(str(exc) or type(exc).__name__)
     needed.file = str(Path(args.file).resolve())
-    try:
-        if args.sizes:
-            # The hub is asked as a run that may download the model asks it
-            # (what its load refuses, `hubLook`), and more: every model's.
-            _models_needed._look_on_the_hub(needed, every=True)
-        else:
-            # The hub is not asked: a model not here that a run may
-            # download is said `refusedUnread`, since the run reads the hub
-            # for it before the download.
-            _models_needed._look_on_the_hub(needed, asked=False)
-        # A folder on the disk, and a model whose note of the library's
-        # verdict holds, are said without a host.
-        left = _models_needed.look_here(needed, only_held_back=False)
-        if left:
-            # One count of runs for the rest: its hosts are started once,
-            # and end with it (`atexit` closes them after a Ctrl-C).
-            REGISTRY.run_started()
-            _models_needed.ask_hosts(needed, left, sizes=args.sizes)
-            REGISTRY.run_finished()
-        if not args.sizes:
-            _models_needed.hub_not_asked(needed)
-    except KeyboardInterrupt:
-        print("interrupted: the check was stopped", file=sys.stderr)
-        _end_as_python_does(again_at_once=False)
+    if args.sizes:
+        # The hub is asked as a run that may download the model asks it
+        # (what its load refuses, `hubLook`), and more: every model's.
+        _models_needed._look_on_the_hub(needed, every=True)
+    else:
+        # The hub is not asked: a model not here that a run may
+        # download is said `refusedUnread`, since the run reads the hub
+        # for it before the download.
+        _models_needed._look_on_the_hub(needed, asked=False)
+    # A folder on the disk, and a model whose note of the library's
+    # verdict holds, are said without a host.
+    left = _models_needed.look_here(needed, only_held_back=False)
+    if left:
+        # One count of runs for the rest: its hosts are started once, and
+        # end with it (`_models_interrupted` closes them after a Ctrl-C).
+        REGISTRY.run_started()
+        _models_needed.ask_hosts(needed, left, sizes=args.sizes)
+        REGISTRY.run_finished()
+    if not args.sizes:
+        _models_needed.hub_not_asked(needed)
     status = 0 if needed.starts_run() else 1
     if args.json:
         print(_json.dumps(needed.as_json(), indent=1))
@@ -1193,24 +1285,29 @@ class _PullJson:
         self.last: dict[str, Any] = {}
         self.downloaded: dict[str, Any] | None = None
         self.reader_gone = False
+        #: The pull was interrupted: a reader found gone stops nothing more.
+        self.stopping = False
+        #: The ``end`` line is written, or being written: there is one.
+        self.ended = False
 
     def line(self, event: str, **fields: Any) -> None:
-        """One line, on stdout kept (`keep_the_streams`): the first that
-        finds its reader gone (an IDE's window closed, ``| head``) stops the
-        pull as a Ctrl-C does, the download ended and its partial files
-        removed, unless it is the last line; the lines after go to the null
-        device."""
+        """One line, on stdout kept (`keep_the_streams`), made by the pull's
+        `LineWriter`: the first that finds its reader gone (an IDE's window
+        closed, ``| head``) stops the pull as a Ctrl-C does, the download
+        ended and its partial files removed, unless it is the last line; the
+        lines after go to the null device."""
+        if self.ended:
+            return
+        self.ended = event == "end"
         said = {"v": self.VERSION, "event": event, "name": self.name, "kind": self.kind}
         print(json.dumps({**said, **fields}), flush=True)
         if self.reader_gone or not getattr(sys.stdout, "lost", False):
             return
         self.reader_gone = True
-        if event != "end":
-            from wfpy._stdio_runtime import say
-
-            say("wfpy: the pull stopped: the reader of its lines is gone", file=sys.stderr)
+        if not self.ended and not self.stopping:
+            say_at_a_stop("wfpy: the pull stopped: the reader of its lines is gone")
             # The pull waits on the main thread, which the interrupt reaches
-            # from this one (the host's event listener) as a Ctrl-C would.
+            # from this one (its lines' writer) as a Ctrl-C would.
             signal.raise_signal(signal.SIGINT)
 
     def event(self, event: dict[str, Any]) -> None:
@@ -1292,9 +1389,6 @@ def _models_hub(args: argparse.Namespace) -> None:
                 dtype=args.dtype,
             )
             said = _hub_models.inspect_said
-    except KeyboardInterrupt:
-        print(f"interrupted: the {args.models_command} was stopped", file=sys.stderr)
-        _end_as_python_does(again_at_once=False)
     except Exception as exc:
         told = (
             str(exc)
@@ -1316,17 +1410,23 @@ def _models_hub(args: argparse.Namespace) -> None:
 
 def _models_pull(args: argparse.Namespace) -> None:
     """``wfpy models pull``: the lines a person reads, or with
-    ``--json-lines`` the lines of JSON a program reads."""
-    from wfpy._generation_runtime import pull_lora, pull_model
-    from wfpy._stdio_runtime import end_status_line
+    ``--json-lines`` the lines of JSON a program reads. All are written by
+    one `LineWriter`, never by the thread that reads the host nor by this
+    one, so that a reader that has stopped reading holds back neither the
+    download nor its stop."""
+    writer = LineWriter()
+    try:
+        _pull(args, writer)
+    finally:
+        writer.close()
 
-    lora = bool(args.lora) or _is_lora(args.name, args.workspace)
-    lines = _PullJson(args.name, "lora" if lora else "model") if args.json_lines else None
-    if lines is not None:
-        keep_the_streams()  # a reader gone stops the pull (`_PullJson.line`)
-    progress = lines.event if lines is not None else None
+
+def _pull(args: argparse.Namespace, writer: LineWriter) -> None:
+    lines: _PullJson | None = None
     # The cache and model a download names: what its stop kept is read there.
     where: dict[str, Any] = {}
+    #: The pull has ended, and its last line is written, or being written.
+    ended = False
 
     def watch(event: dict[str, Any]) -> None:
         if event.get("event") == "downloading" and event.get("cache") is not None:
@@ -1337,101 +1437,113 @@ def _models_pull(args: argparse.Namespace) -> None:
                 weightName=event.get("weightName"),
             )
 
-    def failed(code: str, message: str, status: int) -> NoReturn:
+    def say_failed(code: str, message: str) -> None:
         end_status_line()
         if lines is not None:
             lines.failed(code, message)
         else:
-            print(f"Error: {message}", file=sys.stderr)
-        sys.exit(status)
+            print(f"Error: {message}", file=sys.stderr, flush=True)
+
+    def say_stopped() -> None:
+        if ended:
+            line = "interrupted: the pull had ended, and nothing of it was stopped"
+        else:
+            line = _pull_stopped_said(_kept_on_disk(where))
+        print(line, file=sys.stderr, flush=True)
 
     try:
-        if args.host and not lora:
-            failed(
-                "refused",
-                "--host goes with a LoRA: a model is pulled into the cache of the "
-                "host its [models.*] table names",
-                2,
-            )
-        if lora:
-            if lines is not None:
-                from wfpy._generation_runtime import lora_host
-
-                lines.host = lora_host(args.workspace, args.host).name
-            if getattr(args, "discard", False):
-                reply = pull_lora(
-                    args.name,
-                    workspace=args.workspace,
-                    revision=args.revision,
-                    host=args.host,
-                    download=False,
-                    discard=True,
-                )
-                _discarded_said(args.name, reply, lines)
-                return
-            reply = pull_lora(
-                args.name,
-                workspace=args.workspace,
-                revision=args.revision,
-                host=args.host,
-                progress=progress,
-                watch=watch,
-            )
-        else:
-            if lines is not None:
-                lines.host = _model_host_name(args.name, args.workspace)
-            if getattr(args, "discard", False):
-                reply = pull_model(
-                    args.name,
-                    workspace=args.workspace,
-                    revision=args.revision,
-                    download=False,
-                    discard=True,
-                )
-                _discarded_said(args.name, reply, lines)
-                return
-            reply = pull_model(
-                args.name,
-                workspace=args.workspace,
-                revision=args.revision,
-                progress=progress,
-                watch=watch,
-            )
+        lora = bool(args.lora) or _is_lora(args.name, args.workspace)
+        if args.json_lines:
+            keep_the_streams()  # a reader gone stops the pull (`_PullJson.line`)
+            lines = _PullJson(args.name, "lora" if lora else "model")
+        try:
+            if args.host and not lora:
+                failure, status = _HOST_WITH_A_MODEL, 2
+            else:
+                reply = _pulled(args, lora, lines, writer, watch)
+                failure = None
+        except (ValueError, RuntimeError, TimeoutError) as exc:
+            failure, status = (str(getattr(exc, "code", None) or "refused"), str(exc)), 1
+        ended = True
+        if failure is not None:
+            writer.make(functools.partial(say_failed, *failure))
+            sys.exit(status)
+        writer.make(functools.partial(_pull_ended_said, args, reply, lines))
     except KeyboardInterrupt:
-        end_status_line()
-        kept = _kept_on_disk(where)
-        if lines is not None:
-            lines.stopped(kept)
-        else:
-            from wfpy._generation_runtime import _size
+        if lines is None:
+            _models_interrupted(lambda: writer.make(end_status_line), say_stopped)
+        said = lines
+        said.stopping = True
+        _models_interrupted(lambda: writer.make(lambda: said.stopped(_kept_on_disk(where))))
 
-            files = kept[1] if kept is not None else 0
-            print(
-                "interrupted: the download was stopped. The files it completed stay in the "
-                "cache"
-                + (
-                    f", with {_size(kept[0])} of {files} file{'s' if files != 1 else ''} "
-                    "in flight,"
-                    if kept is not None and kept[0]
-                    else ","
-                )
-                + " and a later pull goes on from them",
-                file=sys.stderr,
-            )
-        _end_as_python_does(again_at_once=False)
-    except (ValueError, RuntimeError, TimeoutError) as exc:
-        code = getattr(exc, "code", None)
-        failed(str(code) if code else "refused", str(exc), 1)
+
+#: ``wfpy models pull NAME --host H`` of a model: the code and the message.
+_HOST_WITH_A_MODEL = (
+    "refused",
+    "--host goes with a LoRA: a model is pulled into the cache of the "
+    "host its [models.*] table names",
+)
+
+
+def _pulled(
+    args: argparse.Namespace,
+    lora: bool,
+    lines: _PullJson | None,
+    writer: LineWriter,
+    watch: Callable[[dict[str, Any]], None],
+) -> dict[str, Any]:
+    """The pull itself, of a LoRA or a model, or with ``--discard`` the
+    removal of what one that did not finish had kept: the host's reply."""
+    from wfpy._generation_runtime import lora_host, pull_lora, pull_model
+
+    how: dict[str, Any] = {"workspace": args.workspace, "revision": args.revision}
+    if lora:
+        how["host"] = args.host
     if lines is not None:
+        lines.host = (
+            lora_host(args.workspace, args.host).name
+            if lora
+            else _model_host_name(args.name, args.workspace)
+        )
+    pull = pull_lora if lora else pull_model
+    if getattr(args, "discard", False):
+        return pull(args.name, **how, download=False, discard=True)
+    progress = lines.event if lines is not None else None
+    return pull(args.name, **how, say=say, progress=progress, watch=watch, writer=writer)
+
+
+def _pull_ended_said(
+    args: argparse.Namespace, reply: dict[str, Any], lines: _PullJson | None
+) -> None:
+    """The last line of a pull, or of ``--discard``, that did what was asked."""
+    name = args.name
+    if getattr(args, "discard", False):
+        _discarded_said(name, reply, lines)
+    elif lines is not None:
         lines.done(reply)
-        return
-    if reply.get("engine") == "fake":
-        print(f"{args.name}: the fake engine downloads nothing")
-        return
-    what = "pulled" if reply.get("downloaded") else "in the cache already"
-    print(
-        f"{args.name}: {what}: {reply.get('files')} files, "
-        f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
+    elif reply.get("engine") == "fake":
+        print(f"{name}: the fake engine downloads nothing")
+    else:
+        what = "pulled" if reply.get("downloaded") else "in the cache already"
+        print(
+            f"{name}: {what}: {reply.get('files')} files, "
+            f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
+        )
+    # Here, not by the interpreter's exit: a Ctrl-C ends this wait.
+    flush_stdout()
+
+
+def _pull_stopped_said(kept: tuple[int, int] | None) -> str:
+    """The line of a pull stopped, with what its download kept on disk."""
+    from wfpy._generation_runtime import _size
+
+    in_flight = ","
+    if kept is not None and kept[0]:
+        files = f"{kept[1]} file{'s' if kept[1] != 1 else ''}"
+        in_flight = f", with {_size(kept[0])} of {files} in flight,"
+    return (
+        "interrupted: the download was stopped. The files it completed stay in the cache"
+        f"{in_flight} and a later pull goes on from them"
     )
 
 
