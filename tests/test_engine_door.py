@@ -510,12 +510,14 @@ def test_an_estimate_loads_nothing_and_says_an_engines_words(
         "\ndef weights_mb(request, job):\n"
         "    if request['table'].get('bad'):\n"
         "        raise job.error('bad-input', 'its config has no size')\n"
-        "    return 12\n"
+        "    return request['table'].get('mb', 12)\n"
     )
     folder = _engine(tmp_path / "e", code)
-    models = [_load(folder, "a"), _load(folder, "b", table={"bad": 1})]
+    tables: list[dict[str, Any]] = [{}, {"bad": 1}, {"mb": 0.25}, {"mb": 0}]
+    models = [_load(folder, f"m{n}", table=table) for n, table in enumerate(tables)]
     rows = host.request({"op": "estimate", "models": models}, timeout=60)["models"]
-    assert [row["weightsMb"] for row in rows] == [12, None]
+    # Under 1 MiB is no 0, which says that the model is kept off the device.
+    assert [row["weightsMb"] for row in rows] == [12, None, 1, 0]
     assert rows[1]["why"] == "its config has no size"
     assert not _log(folder, "load")
 

@@ -674,7 +674,7 @@ The Python that runs it need not have wfpy.
 | `generate(model, request, job)` | yes | writes each of `request["outputs"]`; returns nothing |
 | `start(job)` | no | imports the engine's library, once, before the first `weights_mb` or `load`, never for a look. Its time is said apart from the load's (`startMs`) |
 | `weights_mb(request, job)` | no | what the load will put on the device, in MiB; `0` for a model kept off it, `None` if unknown. Loads nothing. Used for the room before a load and for the run's estimate, which says the words of a `job.error` raised here |
-| `release(model, job)` | no | lets go of what dropping the object would not |
+| `release(model, job)` | no | lets go of what dropping the object would not. It may be called as the process ends, on another thread than the load's |
 | `look(request, job)` | no | whether a model is here, and what it would refuse (A model's files) |
 | `fetch(request, job)` | no | downloads a model, in the download process |
 | `discard(request, job)` | no | removes what a stopped download kept: `{"files": n, "bytes": n}` |
@@ -786,6 +786,9 @@ therefore reads the exception and not its class:
 - `job.Cancelled` ends the generation as cancelled. If a library swallows it,
   wfpy delivers nothing of what `generate` returns after a cancel, removes its
   files, and says that it ended late, as today.
+- **An engine catches what it names.** An `except Exception` around a library's
+  call has to let `job.Cancelled` and PyTorch's out-of-memory error through
+  first, or neither is said as what it is.
 - PyTorch's out-of-memory error becomes `out-of-memory`. Its advice names what
   the engine lists: `offload` and a smaller `dtype` where they are in
   `[table]`, a smaller `size` or `seconds` where they are in `[options]`. The
@@ -1296,6 +1299,26 @@ By the inventory of main at `9a0f58c`, about 6,100 of the host file's 11,773
 lines are the driver's or the hub's. About 860 serve any engine with PyTorch or
 files of its own, of which most stay in wfpy behind `job`. About 4,800 are the
 host.
+
+### Found while the seams were cut
+
+Pull request 1 moved the driver's code up to this contract. What it found that
+the contract had not settled is settled here, for pull requests 5 to 7:
+
+| Found | Settled |
+| --- | --- |
+| out of memory while a LoRA is loaded into a loaded model has words of its own, with the LoRA's name | `job.error("out-of-memory", "loading a LoRA into", lora=name, cause=exc)`: with a `cause` that is PyTorch's error, wfpy makes the sentence, the figures and the advice |
+| the driver's own words of a pipeline that raised | `job.error("failed", ..., untrusted=True)`, which works today |
+| `estimate` says a dtype beside the figure | `job.record(dtype=, dtypeParts=)` in `weights_mb` |
+| what a load says of itself | `job.record` in `load`: `pipeline`, `dtype`, `dtypeParts`, `offload`, `notes`. The versions of the packages wfpy reads itself, by the data file's `[[packages]]` |
+| each output's own time | the fact `ms` of `job.wrote`, given by the engine: only it knows whether one call made several |
+| facts a line of the run prints | names kept for them: `framesMade`, `fps`, `fpsFrom`, `fileFps` in `job.wrote`; `steps`, `vaeTiling`, `framesRule`, `framesAsked`, `adaptersLoaded`, `loras` in `job.record` |
+| `weights_mb` of a very small model | 0 is what the engine said, never a figure wfpy cut |
+| what the download process is sent | the whole request of the contract, and the `partials`: with its host gone, it removes its own unfinished files |
+| the folder whose bytes are counted | goes: `job.progress` says them |
+| the refusal under `HF_HUB_OFFLINE`, the label of a LoRA in the events, `HF_HUB_DISABLE_PROGRESS_BARS`, `HF_HUB_CACHE` | the driver's. Whether the variable of `token_env` is set is wfpy's to check, for every engine |
+| `inspect` reads the machine | `job.torch_device` there; its refusal is caught by the driver and becomes a `why` |
+| which task an agent is (`tasks`, by agent) | an ask's `inputs` with the request's `kind` say it. The note holds the asks that were answered, and so the tasks |
 
 ## What stays and what changes
 

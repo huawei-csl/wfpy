@@ -9803,7 +9803,9 @@ class FolderEngine(Engine):
             # The room is read on the device: chosen here for an engine that
             # did not.
             job.torch_device(importlib.import_module("torch"))
-        return None if mb is None else max(0, int(mb))
+        # 0 says the model is kept off the device: a figure under 1 MiB is not
+        # cut to it.
+        return None if mb is None else max(0, math.ceil(mb))
 
     # Its model --------------------------------------------------------------
 
