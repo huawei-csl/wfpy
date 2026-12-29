@@ -1324,8 +1324,10 @@ and Claude Code a turn as well.
   so Kandinsky 2.2's, Wuerstchen's and Stable Cascade's are not refused; a
   sound model that starts from a sound (Stable Audio 3's audio-to-audio and
   inpainting classes) is refused the same way, since a sound agent gives a
-  prompt alone. A
-  Wan size of sides the model does not take is refused before the download
+  prompt alone. So is a class whose signature has a default for the input
+  and whose call raises without it (DiffEdit's `image_latents`, VisualCloze's
+  `task_prompt`, the latents of LTX-2's second pass); one whose missing
+  input `options["extra"]` can give is not refused. A Wan size of sides the model does not take is refused before the download
   too (kind `size`).
 - LTX-2 makes sound with its video, which a video agent does not keep: the
   run says once, and `inspect` says, that the agent's .mp4 has no sound.

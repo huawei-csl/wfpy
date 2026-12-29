@@ -3983,37 +3983,45 @@ def _check_kind(named: Any, kind: str, label: str) -> None:
 #: prompt, its reference picture, and its mask.
 _GIVEN_ARGUMENTS = ("prompt", "image", "mask_image")
 
-#: The classes a model's index may name whose call, the one wfpy makes for
-#: it, has no default for an argument no agent of wfpy gives
-#: (`_GIVEN_ARGUMENTS`): such a call fails at once, after every weight is
-#: read. The call wfpy makes is the auto text-to-image class's for a class
-#: that has one (an image agent's; Kandinsky 2.2's combined pipeline takes a
-#: prompt alone, its prior's embeddings made inside it), else the class's own
-#: (a video agent's, or one no agent can use). The standard library reads
-#: it before any weight and any download (`refused_before_load`, kind
-#: ``inputs``); the drift check holds it to the library's signatures, and
-#: holds that the image-to-image and inpainting forms of every auto class
-#: need no more (`tests/manual/check_real_model.py`, `_never_given_hold`).
+#: The classes a model's index may name whose call, the one wfpy makes for it,
+#: cannot do without an argument no agent of wfpy gives: the call has no
+#: default for it, or raises where it is None whatever else it is given (the
+#: library's line is beside such an entry). Such a call fails at once, after
+#: every weight is read. An agent gives `_GIVEN_ARGUMENTS`, and by
+#: ``options["extra"]`` text, numbers and lists of them, so a class that needs
+#: only such an argument is not here (CycleDiffusionPipeline's
+#: ``source_prompt``, SanaWMPipeline's ``intrinsics``); one that takes no
+#: ``prompt``, which wfpy's call always gives, is here with all it needs. The
+#: call wfpy makes is the auto text-to-image class's for a class that has one
+#: (an image agent's; Kandinsky 2.2's combined pipeline takes a prompt alone,
+#: its prior's embeddings made inside it), else the class's own (a video
+#: agent's, or one no agent can use). The standard library reads it before any
+#: weight and any download (`refused_before_load`, kind ``inputs``); the drift
+#: check holds it to the library's signatures and to the source of each call
+#: and its ``check_inputs``, and holds that the image-to-image and inpainting
+#: forms of every auto class need no more (`tests/manual/check_real_model.py`,
+#: `_never_given_hold`).
 NEVER_GIVEN: dict[str, tuple[str, ...]] = {
-    "BlipDiffusionControlNetPipeline": (
-        "reference_image", "condtioning_image", "source_subject_category",
-        "target_subject_category",
-    ),
-    "BlipDiffusionPipeline": (
-        "reference_image", "source_subject_category", "target_subject_category",
-    ),
+    "BlipDiffusionControlNetPipeline": ("reference_image", "condtioning_image"),
+    "BlipDiffusionPipeline": ("reference_image",),
     "Cosmos2_5_TransferPipeline": ("controls",),
-    "CycleDiffusionPipeline": ("source_prompt",),
     "DiTPipeline": ("class_labels",),
     "Kandinsky6SRPipeline": ("video",),
     "KandinskyV22ControlnetImg2ImgPipeline": ("image_embeds", "negative_image_embeds", "hint"),
     "KandinskyV22ControlnetPipeline": ("image_embeds", "negative_image_embeds", "hint"),
+    # `if latents is None or keyframes_latents is None or keyframe_positions
+    # is None or audio_latents is None: raise ValueError`
+    "LTX2DFRTemporalRefinePipeline": ("latents", "keyframes_latents", "audio_latents"),
     "LTX2VideoDiffusionDecodePipeline": ("latents",),
     "LucyEditPipeline": ("video",),
     "PaintByExamplePipeline": ("example_image",),
     "RFD4ProteinaPipeline": ("padding_mask", "is_in_context_conditioning", "supports_local_latent"),
     "SkyReelsV2DiffusionForcingVideoToVideoPipeline": ("video",),
-    "StableDiffusionAttendAndExcitePipeline": ("token_indices",),
+    # `if image_latents is None: raise ValueError`
+    "StableDiffusionDiffEditPipeline": ("image_latents",),
+    # `if task_prompt is None: raise ValueError`, in their check_inputs
+    "VisualClozeGenerationPipeline": ("task_prompt",),
+    "VisualClozePipeline": ("task_prompt",),
     "WanAnimatePipeline": ("pose_video", "face_video"),
 }  # fmt: skip
 
@@ -4046,8 +4054,7 @@ def never_given_said(name: str, label: str) -> str | None:
     return (
         f"{label}: wfpy cannot run this model: it needs {listed} ({inputs} wfpy agents cannot "
         "give) every time it makes something. A wfpy agent can give it a prompt, and a "
-        f"picture or a mask. Choose another model. Detail: {name}'s call has no default for "
-        f"{listed}."
+        f"picture or a mask. Choose another model. Detail: {name}'s call raises without {listed}."
     )
 
 

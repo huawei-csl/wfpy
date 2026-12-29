@@ -1757,14 +1757,14 @@ def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name(
     assert err.value.message == (
         "org/a: wfpy cannot run this model: it needs 'pose_video' and 'face_video' (inputs wfpy "
         "agents cannot give) every time it makes something. A wfpy agent can give it a prompt, "
-        "and a picture or a mask. Choose another model. Detail: WanAnimatePipeline's call has "
-        "no default for 'pose_video' and 'face_video'."
+        "and a picture or a mask. Choose another model. Detail: WanAnimatePipeline's call "
+        "raises without 'pose_video' and 'face_video'."
     )
     assert host.never_given_said("Cosmos2_5_TransferPipeline", "org/x") == (
         "org/x: wfpy cannot run this model: it needs 'controls' (an input wfpy agents cannot "
         "give) every time it makes something. A wfpy agent can give it a prompt, and a picture "
-        "or a mask. Choose another model. Detail: Cosmos2_5_TransferPipeline's call has no "
-        "default for 'controls'."
+        "or a mask. Choose another model. Detail: Cosmos2_5_TransferPipeline's call raises "
+        "without 'controls'."
     )
     host._check_kind(KandinskyV22Pipeline, "image", "org/k")
     assert "KandinskyV22Pipeline" not in host.NEVER_GIVEN
@@ -1880,6 +1880,92 @@ def test_a_class_no_agent_can_call_or_a_size_its_model_cannot_make_refuses_befor
         )
     ]  # fmt: skip
     assert fetched == []
+
+
+def test_a_class_whose_call_raises_without_an_input_is_refused_before_the_download(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """A class whose signature has a default for every argument and whose
+    call raises where one is None, one image class (DiffEdit) and one video
+    class (LTX-2's second pass): the call says so, and an agent's model of
+    that class is refused before any download and, on this machine, at its
+    load before any weight. A class whose missing input ``options["extra"]``
+    can give is not refused."""
+    import subprocess
+
+    import test_generation_diffusers as gd
+    from wfpy import _model_host as host
+
+    classes = {
+        "edit": ("StableDiffusionDiffEditPipeline", ["image_latents"], ".png"),
+        "refine": (
+            "LTX2DFRTemporalRefinePipeline",
+            ["latents", "keyframes_latents", "audio_latents"],
+            ".mp4",
+        ),
+    }
+    raised = subprocess.run(
+        [stub_python, "-c",
+         "import diffusers\n"
+         "for name, given in (('StableDiffusionDiffEditPipeline', {'mask_image': 1}),"
+         " ('LTX2DFRTemporalRefinePipeline', {'keyframe_positions': [0]})):\n"
+         "    try:\n        getattr(diffusers, name).__call__(None, prompt='x', **given)\n"
+         "    except ValueError as exc:\n        print(exc)\n"],
+        capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert raised.stdout.splitlines()[0].startswith("`image_latents` input cannot be undefined")
+    assert "`audio_latents` are required" in raised.stdout.splitlines()[1], raised
+    index = tmp_path / "hub" / "org--edit"
+    gd._pipeline(index / "files", cls=classes["edit"][0])
+    (index / "commit").write_text(gd.COMMIT)
+    _video(tmp_path, "org/refine", 9, cls="LTXPipeline")
+    refine = tmp_path / "hub" / "org--refine" / "files" / "model_index.json"
+    refine.write_text(refine.read_text().replace('"LTXPipeline"', f'"{classes["refine"][0]}"'))
+    workspace = _workspace(
+        tmp_path, stub_python,
+        '[models.edit]\nmodel = "org/edit"\n[models.refine]\nmodel = "org/refine"\n',
+        download=True,
+    )  # fmt: skip
+    flow = Path(workspace) / "flow.py"
+    flow.write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        + "".join(
+            f'@agent(prompt="waves", transport="local", model="{model}")\n'
+            f"class {model.title()}:\n    class Ports:\n"
+            f'        Out = Port[File](direction="out", ext="{ext}")\n\n\n'
+            for model, (_, _, ext) in classes.items()
+        )
+        + '@workflow(outputs={"E": File, "R": File})\n'
+        "def film():\n    edit, refine = Edit(), Refine()\n"
+        '    connect(edit.Out, "E")\n    connect(refine.Out, "R")\n'
+    )
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "needed", str(flow), "--sizes", "--json") == 1
+    needed = json.loads(capsys.readouterr().out)["needed"]
+    refusals = {row["name"]: [(r["kind"], r["reason"]) for r in row["refusals"]] for row in needed}
+    for model, (_, arguments, _) in classes.items():
+        listed = " and ".join(f"'{a}'" for a in arguments)
+        assert refusals[model] == [(
+            "inputs",
+            f"Agent '{model}' cannot use the model '{model}'. It needs {listed} every time it "
+            "makes something, which a wfpy agent cannot give: an agent gives a prompt, and a "
+            "picture or a mask.",
+        )]  # fmt: skip
+    # At the load, of a folder on this machine.
+    with gd._stub_host(tmp_path, stub_python) as running:
+        for request in (
+            gd._load(index / "files"),
+            gd._video_load(tmp_path / "hub" / "org--refine" / "files"),
+        ):
+            with pytest.raises(gd.ModelHostError) as err:
+                running.request(request, timeout=60)
+            assert err.value.code == "unsupported-pipeline"
+            assert "'s call raises without '" in str(err.value), str(err.value)
+    assert [e for e in _log(tmp_path) if e.get("event") == "from_pretrained"] == []
+    for name in (
+        "CycleDiffusionPipeline", "SanaWMPipeline", "StableDiffusionAttendAndExcitePipeline",
+    ):  # fmt: skip
+        assert host.never_given_said(name, "org/x") is None
 
 
 def test_inspect_says_a_video_model_that_makes_sound_gives_a_silent_mp4(

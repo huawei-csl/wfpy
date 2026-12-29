@@ -110,6 +110,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import zlib
@@ -926,19 +927,89 @@ def _raises_import_error(cls: ast.ClassDef) -> bool:
     )
 
 
+def _raised_without(fn: Any, given_none: set[str], checks: Any = None) -> list[str]:
+    """The names of ``given_none`` (parameters of ``fn`` that are None where
+    a call leaves them out) without which ``fn`` raises whatever else it is
+    given: ``if X is None: raise``, or each of ``if X is None or Y is None:
+    raise``, as a statement of the body itself, X not given a value before
+    it; and the same of ``checks``, the class's ``check_inputs``, for the
+    arguments ``fn`` passes on to it. A test that joins others by ``and`` or
+    lies in another block is raised for some calls only, and is not read."""
+    [body] = ast.parse(textwrap.dedent(inspect.getsource(fn))).body
+    assert isinstance(body, ast.FunctionDef)
+    open_, found = set(given_none), []
+    for statement in body.body:
+        if isinstance(statement, ast.If) and isinstance(statement.body[0], ast.Raise):
+            test = statement.test
+            either = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or)
+            for part in test.values if either else [test]:
+                if (
+                    isinstance(part, ast.Compare) and isinstance(part.ops[0], ast.Is)
+                    and isinstance(part.left, ast.Name) and part.left.id in open_
+                    and ast.unparse(part.comparators[0]) == "None"
+                ):  # fmt: skip
+                    found.append(part.left.id)
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                open_.discard(node.id)
+        call = statement.value if isinstance(statement, ast.Expr) else None
+        if checks is None or not isinstance(call, ast.Call):
+            continue
+        if ast.unparse(call.func) == "self.check_inputs":
+            named = {k.arg: k.value for k in call.keywords if k.arg}
+            bound = inspect.signature(checks).bind(None, *call.args, **named).arguments
+            passed = {
+                there: value.id for there, value in bound.items()
+                if isinstance(value, ast.Name) and value.id in open_
+            }  # fmt: skip
+            found += [passed[there] for there in _raised_without(checks, set(passed))]
+    return found
+
+
+def _extra_gives(annotation: Any) -> bool:
+    """Whether ``options["extra"]`` can carry an argument of this type:
+    text, a number, or a list of them, as JSON has them."""
+    text = annotation if isinstance(annotation, str) else inspect.formatannotation(annotation)
+    text = re.sub(r"typing\.|\s|'|\"", "", text).replace("List[", "list[")
+    text = re.sub(r"^Optional\[(.*)\]$|^Union\[(.*)\]$", lambda m: m[1] or m[2], text)
+    simple = r"(str|int|float|bool)"
+    one = rf"({simple}|list\[{simple}\]|list\[list\[{simple}\]\])"
+    return re.search(rf"(^|[|,]){one}($|[|,])", text) is not None
+
+
+def _never_given(host: Any, cls: Any) -> list[str]:
+    """The arguments the call of ``cls`` cannot do without and no agent
+    gives: those its signature has no default for, and those it raises
+    without (`_raised_without`); less what ``options["extra"]`` can carry,
+    but only of a class that takes a ``prompt``, since wfpy's call gives one
+    and fails on any other whatever ``extra`` says."""
+    takes = host._call_parameters(cls)
+    given = ("prompt",) if host._makes_sound(cls) else host._GIVEN_ARGUMENTS
+    needs = host._arguments_never_given(cls)
+    left_out = {a for a, p in takes.items() if p.default is None and a not in given}
+    checks = getattr(cls, "check_inputs", None)
+    needs += _raised_without(cls.__call__, left_out, checks)
+    if checks is not None and "check_inputs" not in inspect.getsource(cls.__call__):
+        # VisualCloze's call hands its arguments to a pipeline inside it,
+        # whose check is the one its own class writes too.
+        needs += _raised_without(checks, left_out & set(inspect.signature(checks).parameters))
+    return [
+        a for a in dict.fromkeys(needs)
+        if "prompt" not in takes or not _extra_gives(takes[a].annotation)
+    ]  # fmt: skip
+
+
 def _never_given_hold(host: Any) -> list[str]:
-    """`_model_host.NEVER_GIVEN` against the library: for each pipeline
-    class diffusers exports, the class wfpy calls for it (the auto
-    text-to-image class's where it has one, an image agent's; else its own,
-    a video or sound agent's) and the arguments that call takes with no
-    default and no agent gives; and the image-to-image and inpainting forms
-    of each auto class, which need no more. For a sound class
-    (`SOUND_NEVER_GIVEN`) also what its call checks itself (``if audio is
-    None: raise ValueError``), which its signature does not say."""
+    """`_model_host.NEVER_GIVEN` and `SOUND_NEVER_GIVEN` against the
+    library: for each pipeline class diffusers exports, the class wfpy calls
+    for it (the auto text-to-image class's where it has one, an image
+    agent's; else its own, a video or sound agent's) and the arguments that
+    call cannot do without and no agent gives (`_never_given`); and the
+    image-to-image and inpainting forms of each auto class, which need no
+    more. A class whose package this interpreter lacks is not read."""
     import diffusers
 
-    checked = re.compile(r"if (\w+) is None:\s+raise ValueError")
-    found: dict[str, tuple[str, ...]] = {}
+    images: dict[str, tuple[str, ...]] = {}
     sounds: dict[str, tuple[str, ...]] = {}
     said = []
     for name in sorted(dir(diffusers)):
@@ -946,35 +1017,26 @@ def _never_given_hold(host: Any) -> list[str]:
             continue
         try:
             cls = getattr(diffusers, name)
+            if not isinstance(cls, type) or not inspect.isfunction(cls.__call__):
+                continue
         except Exception:  # noqa: BLE001 - a dummy of a missing backend
             continue
-        if not isinstance(cls, type):
-            continue
-        if host._makes_sound(cls):
-            takes = host._call_parameters(cls)
-            needs = host._arguments_never_given(cls) + [
-                a for a in checked.findall(inspect.getsource(cls.__call__))
-                if a in takes and a != "prompt"
-            ]  # fmt: skip
-            if needs:
-                sounds[name] = tuple(dict.fromkeys(needs))
-            continue
-        called = cls
-        if not host._makes_frames(cls):
+        called, found = cls, sounds if host._makes_sound(cls) else images
+        if found is images and not host._makes_frames(cls):
             auto = host._auto_class(diffusers, "text-to-image", name)
             if auto is not None:
                 called = auto
                 for form in ("image-to-image", "inpainting"):
                     made = host._auto_class(diffusers, form, auto.__name__)
-                    if made is not None and host._arguments_never_given(made):
+                    if made is not None and _never_given(host, made):
                         said.append(
                             f"the {form} form of {name} ({made.__name__}) needs "
-                            f"{host._arguments_never_given(made)}, which NEVER_GIVEN does not hold"
+                            f"{_never_given(host, made)}, which NEVER_GIVEN does not hold"
                         )
-        never = tuple(host._arguments_never_given(called))
+        never = tuple(_never_given(host, called))
         if never:
             found[name] = never
-    for table, read in (("NEVER_GIVEN", found), ("SOUND_NEVER_GIVEN", sounds)):
+    for table, read in (("NEVER_GIVEN", images), ("SOUND_NEVER_GIVEN", sounds)):
         holds = getattr(host, table)
         for name in sorted(set(read) | set(holds)):
             if read.get(name) != holds.get(name):

@@ -3110,12 +3110,28 @@ made (`nvidia/Cosmos-1.0-Guardrail`, whose face filter is a `.pth` file read
 by `torch.load`, and `Qwen/Qwen3Guard-Gen-0.6B`, by `snapshot_download` and
 `from_pretrained`, read in its source), which wfpy neither shows nor bounds:
 the refusal's fix says so (`FETCHES_AT_THE_LOAD`, the facts' `fetches`). A
-class whose call, the one wfpy makes, has no default for an argument an
+class whose call, the one wfpy makes, cannot do without an argument an
 agent never gives (a prompt, and a picture or a mask, are what it gives:
 Cosmos 2.5 Transfer's `controls`, WanAnimate's `pose_video` and
 `face_video`, Lucy Edit's and SkyReels-V2 video-to-video's `video`) is in
 `NEVER_GIVEN`, a table of the standard library the drift check holds to the
-library's signatures. The call wfpy makes is the auto text-to-image class's
+library: to the signatures (no default), and to the source of each call and
+the `check_inputs` it calls, for an argument that is None by default and
+without which the call raises whatever else it is given:
+
+| Class | Needs | The library's line |
+|---|---|---|
+| `StableDiffusionDiffEditPipeline` | `image_latents` | `if image_latents is None: raise ValueError` |
+| `LTX2DFRTemporalRefinePipeline` | `latents`, `keyframes_latents`, `audio_latents` | `if latents is None or keyframes_latents is None or keyframe_positions is None or audio_latents is None: raise ValueError` |
+| `VisualClozePipeline`, `VisualClozeGenerationPipeline` | `task_prompt` | `if task_prompt is None: raise ValueError` |
+
+`options["extra"]` gives a call text, numbers and lists of them, so a class
+that lacks only such an argument is not in the table (`CycleDiffusionPipeline`'s
+`source_prompt`, `StableDiffusionAttendAndExcitePipeline`'s `token_indices`,
+`SanaWMPipeline`'s `intrinsics`, each to be given in `extra`); a class whose
+call takes no `prompt`, which wfpy always gives (VisualCloze's), is in it
+all the same. A check that raises only for some calls (joined by `and`, or
+inside another block) is not read. The call wfpy makes is the auto text-to-image class's
 for a class that has one, an image agent's (Kandinsky 2.2's, Wuerstchen's
 and Stable Cascade's combined pipelines take a prompt alone, so their
 decoders are not refused), and the class's own otherwise. A sound agent

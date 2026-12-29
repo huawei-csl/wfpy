@@ -885,6 +885,41 @@ class StableDiffusionXLInpaintPipeline(StableDiffusionXLLoraLoaderMixin, Diffusi
         return self._run(locals())
 
 
+class StableDiffusionDiffEditPipeline(DiffusionPipeline):
+    """DiffEdit's call, as diffusers 0.43.0's: its mask and its latents have
+    a default of None in the signature, and the call raises where one is
+    None."""
+
+    def __call__(
+        self,
+        prompt: Any = None,
+        mask_image: Any = None,
+        image_latents: Any = None,
+        inpaint_strength: float = 0.8,
+        num_inference_steps: int = 50,
+        guidance_scale: float = 7.5,
+        negative_prompt: Any = None,
+        num_images_per_prompt: int = 1,
+        generator: Any = None,
+        output_type: str = "pil",
+        return_dict: bool = True,
+        callback: Any = None,
+        callback_steps: int = 1,
+    ) -> _Output:
+        call = dict(locals())
+        if mask_image is None:
+            raise ValueError(
+                "`mask_image` input cannot be undefined. Use `generate_mask()` to compute "
+                "`mask_image` from text prompts."
+            )
+        if image_latents is None:
+            raise ValueError(
+                "`image_latents` input cannot be undefined. Use `invert()` to compute "
+                "`image_latents` from input images."
+            )
+        return self._run(call)
+
+
 class StubPipelineWithoutFactor(StableDiffusionXLPipeline):
     """A pipeline that checks its sides against 8 and says no factor of its
     own: wfpy cannot refuse a size before the call, and the pipeline does."""
@@ -1664,6 +1699,43 @@ class LTX2Pipeline(LTXPipeline):
         call.update(num_inference_steps=num_inference_steps, guidance_scale=guidance_scale)
         made = self._video(call, self._frames_made(num_frames or 121), width, height)
         return _SoundingVideoOutput(made.frames, [[[0.0, 0.1]]])
+
+
+class LTX2DFRTemporalRefinePipeline(LTXPipeline):
+    """LTX-2's second pass over the latents of its first, as diffusers
+    0.43.0's: the four it starts from have a default of None in its call's
+    signature, and its call raises where one is None."""
+
+    def __call__(  # type: ignore[override]
+        self,
+        prompt: Any = None,
+        latents: Any = None,
+        keyframes_latents: Any = None,
+        keyframe_positions: Any = None,
+        audio_latents: Any = None,
+        height: int = 704,
+        width: int = 1216,
+        num_frames: int = 121,
+        frame_rate: float = 24.0,
+        generator: Any = None,
+        output_type: str = "pil",
+        return_dict: bool = True,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+    ) -> _VideoOutput:
+        call = dict(locals())
+        if (
+            latents is None
+            or keyframes_latents is None
+            or keyframe_positions is None
+            or audio_latents is None
+        ):
+            raise ValueError(
+                "`latents`, `keyframes_latents`, `keyframe_positions`, and `audio_latents` are "
+                "required. They come from the previous DFR pass (`return_dict=True`)."
+            )
+        call.update(num_inference_steps=3, guidance_scale=1.0)
+        return self._video(call, self._frames_made(num_frames), width, height)
 
 
 class SanaVideoPipeline(_VideoPipeline):
