@@ -272,6 +272,7 @@ def test_a_pull_says_the_fields_of_the_contract(project: Project) -> None:
     with its fields, those of a hub's download among them. The server sends
     the rest of the file once a line has said how far it is."""
     contract = Path(__file__).parents[1].joinpath("docs", "model-downloads.md").read_text()
+    contract = contract[: contract.index("### The files an engine lists")]
     table = set(re.findall(r"^\| `(\w+)` \|", contract, re.M)) - {"dryRun", "checkOnly"}
     project.server.answers["/net"] = [stalls_after(PART)]
     proc = project.start("models", "pull", "hum", "--json-lines")

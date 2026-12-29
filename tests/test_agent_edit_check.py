@@ -3057,7 +3057,7 @@ _IMAGE_IN = _PLAIN.replace(
     'Subject = Port[str](direction="in")\n        Photo = Port[File](direction="in", ext=".png")',
 )
 #: An edit that is refused, and the field it is of: ``argument``, and the
-#: ``option`` of ``options``. The first text is what of the refusal names it.
+#: ``option`` of ``options``. The last text is what of the refusal names it.
 _PLACES: dict[str, tuple[str, dict[str, str], tuple[str, str | None], str]] = {
     "steps": (_PLAIN, {"options": '{"steps": 0}'}, ("options", "steps"), "option 'steps'"),
     "no-such-option": (_PLAIN, {"options": '{"stepz": 3}'}, ("options", "stepz"), "'stepz'"),
@@ -3079,6 +3079,15 @@ _PLACES: dict[str, tuple[str, dict[str, str], tuple[str, str | None], str]] = {
     "skill": (_PLAIN, {"skill": '"ink"'}, ("skill", None), "remove skill="),
     "an-editor-s-spelling": (_PLAIN, {"claudeAgent": '"a"'}, ("claudeAgent", None), "claudeAgent="),
     "model": (_PLAIN, {"model": '""'}, ("model", None), "needs model="),
+    "no-prompt": (
+        _PLAIN, {"prompt": '""', "options": '{"negative_prompt": "{in.Subject}"}'},
+        ("prompt", None), "the prompt is blank"),
+    "a-prompt-dropped": (
+        _PLAIN, {"usePrompt": "False", "options": '{"negative_prompt": "{in.Subject}"}'},
+        ("usePrompt", None), "usePrompt=False drops the prompt"),
+    "transport": (
+        _PLAIN.replace(".png", ".mp4"), {"transport": '"http-media"'}, ("transport", None),
+        "runs on transport='local'"),
     "another-transport": (_PLAIN, {"transport": '"acp"'}, ("options", None), "options= is for"),
     "http-endpoint": (
         _PLAIN, {"transport": '"http-media"', "endpoint": '"ftp://x"', "options": "{}"},

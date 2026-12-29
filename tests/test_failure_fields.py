@@ -363,6 +363,20 @@ def test_a_page_to_open_is_a_field_and_a_tokens_variable_is_not(
         )
 
 
+def test_a_variable_that_is_not_set_is_named_by_the_line_alone(tmp_path: Path) -> None:
+    def ask(_: Path) -> Any:
+        driver._run_download({"model": "org/m", "tokenEnv": "THE_HUB"}, job, "*.part", "")
+
+    job: Any = SimpleNamespace(host=HOST)
+    fields, line = _through(ask, tmp_path)
+    assert line.startswith("painter: token_env names THE_HUB, which is not set in the environment")
+    assert fields["code"] == "download-failed"
+    assert fields["reason"] == (
+        "the variable that token_env names is not set in the environment of host 'default'"
+    )
+    assert fields["fix"] == "set it, or remove token_env if org/m needs no token"
+
+
 # ── What wfpy words ───────────────────────────────────────────────────────
 
 
