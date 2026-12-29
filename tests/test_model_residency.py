@@ -28,6 +28,7 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
+import fake_engine
 from wfpy import File, Port, action, agent, connect, connectors, guard, loop, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
@@ -75,10 +76,10 @@ def _load(key: str, residency: str = "auto", firing: str = "", **settings: Any) 
     request = {
         "op": "load",
         "key": key,
-        "engine": "fake",
+        "engine": fake_engine.said(),
         "name": key,
         "model": key,
-        "settings": figures,
+        "table": figures,
         "residency": residency,
     }
     if firing:

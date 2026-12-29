@@ -956,7 +956,11 @@ def cmd_models(args: argparse.Namespace) -> None:
                 f"{row['name']:<16} {row['engine']:<10} {row['host']:<10} "
                 f"{'yes' if row['download'] else 'no':<9} {row['model']}{revision}"
             )
-        if "state" in row:
+        if row.get("engineMissing"):
+            # With or without --check: no run can use the model.
+            for line in str(row["reason"]).splitlines():
+                print(f"{'':<47} {line}".rstrip())
+        elif "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
         from wfpy._models_needed import refusal_lines
@@ -1363,8 +1367,8 @@ def _models_pull(args: argparse.Namespace) -> None:
     if lines is not None:
         lines.done(reply)
         return
-    if reply.get("engine") == "fake":
-        print(f"{args.name}: the fake engine downloads nothing")
+    if reply.get("nothingToPull"):
+        print(f"{args.name}: the {reply['engine']} engine downloads nothing")
         return
     what = "pulled" if reply.get("downloaded") else "in the cache already"
     print(
@@ -1469,13 +1473,22 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     def said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
         return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
 
-    if row["engine"] == "fake":
-        return said("ready", "the fake engine downloads nothing", True)
+    if row.get("engineMissing"):
+        return said("no-engine", str(row["reason"]))
     if row["engine"] == "http":
         from wfpy._http_media_runtime import check_served
 
         state, ready, reason = check_served(row["name"], workspace)
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
+    from wfpy import connectors
+    from wfpy._generation_runtime import nothing_to_pull
+
+    table = connectors.load_models(workspace).get(str(row["name"]))
+    if table is not None and table.runs_on is not None:
+        nothing = nothing_to_pull(table)
+        if nothing:
+            return said("ready", nothing, True)
+        return said("unchecked", f"wfpy cannot look for the files of '{table.engine}' yet")
     from wfpy._model_host import folder_refusals
 
     # The states of a host's answer (`_models_needed.asked`), as `wfpy

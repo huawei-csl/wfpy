@@ -45,6 +45,7 @@ from typing import Any, Iterator
 
 import pytest
 
+import fake_engine
 import wfpy
 from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
@@ -459,7 +460,7 @@ def _png_text(path: str | Path) -> dict[str, Any]:
 def _picture(tmp_path: Path, name: str, width: int, height: int) -> str:
     path = tmp_path / "pictures" / f"{name}.png"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(host_program._png(width, height, bytes((10, 20, 30)), "{}"))
+    path.write_bytes(fake_engine.code._png(width, height, bytes((10, 20, 30)), "{}"))
     return str(path)
 
 
@@ -9182,10 +9183,12 @@ def test_the_room_is_read_once_every_process_gave_its_cache_back(
 #: (a release left it warm), which prints the three pids and waits.
 _A_LOADED_AND_AN_EMPTY_PROCESS = """
 import sys, time
+from wfpy._engines import fake
 from wfpy._model_host_client import REGISTRY, HostSpec
 
 def load(key):
-    return {"op": "load", "key": key, "engine": "fake", "name": key, "model": key, "settings": {}}
+    engine = fake().host_said("")
+    return {"op": "load", "key": key, "engine": engine, "name": key, "model": key, "table": {}}
 
 REGISTRY.run_started()
 host, _ = REGISTRY.host_for(HostSpec(name="two-processes", python=sys.argv[1]))

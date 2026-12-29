@@ -87,7 +87,7 @@ where = ["src"]
 # templates are read, never imported), so they need naming here or a wheel
 # install has none.
 [tool.setuptools.package-data]
-wfpy = ["skills/**/*.md", "templates/**/*.py"]
+wfpy = ["skills/**/*.md", "templates/**/*.py", "engines/**/*.toml", "engines/**/*.py"]
 
 [tool.mypy]
 python_version = "3.10"

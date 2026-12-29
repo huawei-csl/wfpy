@@ -32,6 +32,7 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
+import fake_engine
 import wfpy
 from wfpy import File, Port, action, agent, connect, guard, if_, loop, run, task, workflow
 from wfpy import _generation_runtime as gen
@@ -876,9 +877,9 @@ def test_one_call_at_a_time_on_a_loaded_model(tmp_path: Path) -> None:
         load = {
             "op": "load",
             "key": "k",
-            "engine": "fake",
+            "engine": fake_engine.said(),
             "model": "fake",
-            "settings": {"step_ms": -1},
+            "table": {"step_ms": -1},
         }
         host.request(load, timeout=30)
 
@@ -2210,7 +2211,7 @@ def _binary_entry(path: Path, media: str = "image/png") -> dict[str, Any]:
 
 def test_an_image_input_reaches_the_model_by_its_path(tmp_path: Path) -> None:
     reference = tmp_path / "day.png"
-    reference.write_bytes(host_program._png(8, 8, bytes((10, 20, 30)), "{}"))
+    reference.write_bytes(fake_engine.code._png(8, 8, bytes((10, 20, 30)), "{}"))
     text, messages, error, meta = _invoke(
         _restyle(), tmp_path, {"Reference": _binary_entry(reference)}
     )
@@ -2240,7 +2241,7 @@ def test_an_image_input_that_is_not_an_image_is_a_bad_input(tmp_path: Path) -> N
 def test_a_binary_file_on_a_text_input_names_the_fix(tmp_path: Path) -> None:
     cls = _illustrator(prompt="{in.Subject}")
     picture = tmp_path / "subject.png"
-    picture.write_bytes(host_program._png(4, 4, bytes((1, 2, 3)), "{}"))
+    picture.write_bytes(fake_engine.code._png(4, 4, bytes((1, 2, 3)), "{}"))
     _, _, error, _ = _invoke(cls, tmp_path, {"Subject": _binary_entry(picture)})
     assert isinstance(error, ValueError)
     assert "'Subject' is a text input" in str(error)
@@ -2264,7 +2265,7 @@ _JPEG = base64.b64decode(
 )
 _WEBP = base64.b64decode("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQvCIXpf+BiOh/AAA=")
 _IMAGES = {
-    "png": (".png", lambda: host_program._png(2, 2, bytes((10, 20, 30)), "{}")),
+    "png": (".png", lambda: fake_engine.code._png(2, 2, bytes((10, 20, 30)), "{}")),
     "jpeg": (".jpg", lambda: _JPEG),
     "webp": (".webp", lambda: _WEBP),
 }
@@ -2379,7 +2380,7 @@ def test_a_text_file_on_an_image_input_is_a_bad_input_that_names_its_role(
     ("data", "says"),
     [
         (
-            host_program._png(2, 2, bytes((1, 2, 3)), "{}"),
+            fake_engine.code._png(2, 2, bytes((1, 2, 3)), "{}"),
             "its file is binary (image/png): give the port one of the extensions of an image "
             "input (.png, .jpg, .jpeg, .webp), or a role",
         ),
@@ -2419,7 +2420,7 @@ def test_a_gif_on_a_gif_port_is_told_what_makes_an_image_input(tmp_path: Path) -
             Image = Port[File](direction="out", ext=".png")
 
     clip = tmp_path / "clip.gif"
-    clip.write_bytes(host_program._gif(2, 2, [bytes((1, 2, 3))], 10, "{}"))
+    clip.write_bytes(fake_engine.code._gif(2, 2, [bytes((1, 2, 3))], 10, "{}"))
     with pytest.raises(ValueError) as err:
         run(
             _staged_flow(FromGif, ("Clip",)),
@@ -2443,7 +2444,7 @@ def test_an_image_input_with_no_file_says_why(tmp_path: Path, case: str) -> None
         case, pictures / "locked.png"
     )
     if case == "unreadable":
-        reference.write_bytes(host_program._png(2, 2, bytes((1, 2, 3)), "{}"))
+        reference.write_bytes(fake_engine.code._png(2, 2, bytes((1, 2, 3)), "{}"))
         reference.chmod(0)
         if os.access(reference, os.R_OK):
             pytest.skip("a file of mode 000 is readable here (root)")
@@ -2625,7 +2626,7 @@ def test_a_dtype_by_part_written_wrong_is_refused(tmp_path: Path, dtype: str, sa
         ("", "[hosts.gpu]\ndownload_stall_s = 1.5\n", "download_stall_s must be 2 s or more"),
         ("[hosts.gpu]\ndownload_stall_s = 0\n", "", "user.toml: [hosts.gpu]: download_stall_s"),
         ("[models.m]\nstep_ms = 5\n", "", "has no key 'step_ms'"),
-        ('[models.m]\nengine = "torch"\n', "", "engine must be one of diffusers, fake"),
+        ("[models.m]\nengine = 3\n", "", "user.toml: [models.m]: engine must be an engine's name"),
         ('[models.m]\nengine = "fake"\n', '[models.m]\nfail_at = "save"\n', "ws.toml: [models.m]"),
         ('[models.m]\ndtype = "fp8"\n', "", "dtype must be one of"),
         ("models = 3\n", "", "`models` must be a table of tables"),
@@ -3014,7 +3015,8 @@ def test_the_host_keeps_a_bounded_number_of_early_cancels() -> None:
 
 
 def _load_request(key: str, **settings: Any) -> dict[str, Any]:
-    return {"op": "load", "key": key, "engine": "fake", "model": key, "settings": settings}
+    engine = fake_engine.said()
+    return {"op": "load", "key": key, "engine": engine, "model": key, "table": settings}
 
 
 def _generate_request(tmp_path: Path, key: str, name: str, steps: int = 4) -> dict[str, Any]:

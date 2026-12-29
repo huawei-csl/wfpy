@@ -129,6 +129,9 @@ CANCEL_WRITE_S = 5.0
 #: hub's answers included; past it the question is cancelled, its process
 #: killed.
 HUB_ANSWER_S = 180.0
+#: PyTorch's variables that force ``torch.load`` to read weights only, and
+#: not to; with both set it refuses every load.
+WEIGHTS_ONLY_ENV = ("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
 _CHUNK = 65536
 #: What stands for the middle of a line too long to keep.
 _CUT = b" [cut] "
@@ -520,6 +523,12 @@ class ModelHost:
         # A Hugging Face token found on the machine is never sent by default.
         env.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
         env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+        # PyTorch reads a pickled file as data and runs no code of it, in every
+        # model's process, whatever an engine's library asks. Whoever sets one
+        # of the two in the host's table has what they set.
+        if not any(key in dict(self.spec.env) for key in WEIGHTS_ONLY_ENV):
+            env[WEIGHTS_ONLY_ENV[0]] = "1"
+            env.pop(WEIGHTS_ONLY_ENV[1], None)
         # Not the table's to change: the host ends when this process is gone,
         # when it can tell that this process id is one of its own namespace.
         env[PARENT_ENV] = str(os.getpid())

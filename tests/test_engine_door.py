@@ -1,0 +1,724 @@
+"""An engine as a folder of two files (docs/proposals/engines.md): how wfpy
+reads ``engine.toml`` and finds the folder, and how a model's process, and no
+other, runs ``engine.py``.
+
+No test here imports a model's library: the engines are a few lines each."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import wave
+from pathlib import Path
+from typing import Any, Iterator
+
+import pytest
+
+from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
+from wfpy import _model_host as host_program
+from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
+
+DOCUMENT = Path(__file__).resolve().parents[1] / "docs" / "proposals" / "engines.md"
+
+DATA = """contract = 1
+version = "1"
+
+[makes.audio]
+extensions = [".wav"]
+inputs = ["text"]
+"""
+
+#: An engine that writes a second of a tone, and what a test adds to it.
+CODE = """
+import json, os, sys
+
+LOG = os.path.join(os.path.dirname(__file__), "log.jsonl")
+
+def log(what, **facts):
+    with open(LOG, "a") as fp:
+        fp.write(json.dumps({"what": what, "pid": os.getpid(), "argv": sys.argv, **facts}) + "\\n")
+
+log("import", name=__name__)
+
+def tone(job, request):
+    for output in request["outputs"]:
+        job.write_sound(output, [0.5, -0.5] * 4000, 8000)
+
+def load(request, job):
+    log("load", request=request)
+    return {}
+
+def generate(model, request, job):
+    log("generate", request=request)
+    tone(job, request)
+"""
+
+
+def _engine(folder: Path, code: str = CODE, data: str = DATA) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "engine.toml").write_text(data)
+    (folder / "engine.py").write_text(code)
+    return folder
+
+
+def _log(folder: Path, what: str = "") -> list[dict[str, Any]]:
+    file = folder / "log.jsonl"
+    lines = file.read_text().splitlines() if file.exists() else []
+    return [entry for entry in map(json.loads, lines) if what in ("", entry["what"])]
+
+
+@pytest.fixture(autouse=True)
+def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No file of the person who runs the tests is read."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
+# ── The data file ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("data", "says"),
+    [
+        ("contract = 1\nversion = ", "It is not written as TOML is:"),
+        (DATA.replace("contract = 1\n", ""), "It must say which contract it is written for"),
+        (DATA.replace("contract = 1", "contract = 0"), "There is no contract 0. Write"),
+        (DATA.replace('version = "1"\n', ""), "version must be a text, not ''."),
+        ('verison = "1"\n' + DATA, "It has no key 'verison'. Its keys are contract, version,"),
+        ('contract = 1\nversion = "1"\n', "It does not say what the engine makes. Add one or"),
+        (DATA.replace("makes.audio", "makes.sound"), "[makes.sound]: an engine makes image,"),
+        (DATA.replace('".wav"', '".png"'), "[makes.audio]: extensions has '.png'. It takes .wav"),
+        (DATA + 'needs = ["video"]\n', "needs has 'video', which its inputs do not have"),
+        (DATA + "[options.stpes]\n", "[options] stpes: wfpy has no option of that name. Put an"),
+        (DATA + "[options.seed]\n", "[options] seed: every engine has it. Leave it out."),
+        (DATA + '[options.steps]\ntype = "str"\n', "[options] steps: its type is int, in every"),
+        (DATA + "[options.steps]\nmin = 9\nmax = 3\n", "[options] steps: min is 9 and max is 3."),
+        (DATA + "[options.steps]\nmin = 0\n", "[options] steps: min must be at least 1, wfpy's"),
+        (DATA + '[extra.solver]\nvalues = ["a"]\n', "[extra] solver must say its type:"),
+        (
+            DATA + '[extra.solver]\ntype = "str"\nvalues = ["a"]\ndefault = "b"\n',
+            "[extra] solver: default must be one of a, not 'b'.",
+        ),
+        (DATA + '[table.host]\ntype = "str"\n', "[table] host: wfpy reads that key itself."),
+        (DATA + '[table.dtype]\nvalues = ["fp8"]\n', "[table] dtype: values has 'fp8'."),
+        (DATA + '[[packages]]\nmodule = "numpy"\n', "[[packages]] numpy: say how to install it"),
+        ('answers = ["fetch"]\n' + DATA, "answers has 'fetch' and no 'look'"),
+        ('answers = ["train"]\n' + DATA, "answers has 'train'. It takes look, fetch"),
+        ('look_reads = ["steps"]\n' + DATA, "look_reads has 'steps', which is no option"),
+        (DATA + '[models."../x"]\nfiles = ["a"]\n', "[models.../x]: a model's name is letters"),
+        (DATA + '[models.m]\nfiles = ["a"]\n', "[models.m] lists 'a', which no [files.\"a\"]"),
+        (
+            DATA + '[files."../a"]\nurl = "https://h/a"\nbytes = 1\nsha256 = "x"\n',
+            "a file's name is a path inside the model's folder",
+        ),
+        (
+            DATA + '[files.a]\nurl = "file:///etc/passwd"\nbytes = 1\nsha256 = "x"\n',
+            '[files."a"]: url must start with https://.',
+        ),
+        (
+            DATA + '[files.a]\nurl = "https://h/a"\nbytes = 1\nsha256 = "x"\n',
+            "sha256 must be the file's SHA-256: 64 digits",
+        ),
+    ],
+)
+def test_a_mistake_in_a_data_file_is_said_with_what_to_write(
+    tmp_path: Path, data: str, says: str
+) -> None:
+    folder = _engine(tmp_path / "e", data=data)
+    with pytest.raises(_engines.EngineRefused) as err:
+        _engines.read("tones", folder)
+    lines = str(err.value).splitlines()
+    assert lines[0] == "the engine 'tones' has a mistake in its engine.toml."
+    assert says in lines[1]
+    assert lines[-1].startswith("  Detail: ") and lines[-1].endswith("engine.toml")
+
+
+def test_an_engine_written_for_a_newer_wfpy_is_refused_by_its_contract(tmp_path: Path) -> None:
+    """Before any other key is read: a newer contract may have others."""
+    folder = _engine(tmp_path / "e", data='contract = 2\nnew_key = "x"\n')
+    with pytest.raises(_engines.EngineRefused) as err:
+        _engines.read("tones", folder)
+    assert "was written for a newer wfpy (contract 2, and this wfpy knows 1)" in str(err.value)
+    assert err.value.command is not None and "pip install -U wfpy" in err.value.command
+
+
+def test_the_documents_data_files_and_the_fake_engines_are_read(tmp_path: Path) -> None:
+    text = DOCUMENT.read_text(encoding="utf-8")
+    blocks = [b for b in re.findall(r"```toml\n(.*?)```", text, re.S) if b.startswith("contract")]
+    assert len(blocks) >= 3
+    for index, block in enumerate(blocks):
+        _engines.read("e", _engine(tmp_path / str(index), data=block))
+    assert _engines.fake().data["makes"].keys() == {"image", "video", "audio"}
+
+
+# ── Finding an engine ───────────────────────────────────────────────────
+
+
+def _tables(tmp_path: Path, text: str, user: str = "") -> tuple[Path, Path]:
+    workspace, own = tmp_path / ".wfpy" / "connectors.toml", tmp_path / "user.toml"
+    workspace.parent.mkdir(exist_ok=True)
+    workspace.write_text(text)
+    own.write_text(user)
+    return own, workspace
+
+
+def _model(tmp_path: Path, text: str, name: str = "m", user: str = "") -> connectors.ModelTable:
+    own, workspace = _tables(tmp_path, text, user)
+    return connectors.load_models(user=own, workspace=workspace)[name]
+
+
+def test_a_path_of_the_projects_file_is_under_the_project(tmp_path: Path) -> None:
+    folder = _engine(tmp_path / "engines" / "tones")
+    text = '[engines.tones]\npath = "engines/tones"\n[models.m]\nengine = "tones"\n'
+    table = _model(tmp_path, text)
+    assert table.runs_on is not None and table.engine_fault is None
+    assert table.runs_on.folder == os.path.realpath(folder)
+    assert table.runs_on.source == "project"
+
+
+def test_a_relative_path_in_the_users_file_is_refused(tmp_path: Path) -> None:
+    own, workspace = _tables(tmp_path, "", '[engines.tones]\npath = "engines/tones"\n')
+    with pytest.raises(connectors.SettingRefused, match="would depend on the folder wfpy runs in"):
+        connectors.load_engines(user=own, workspace=workspace)
+
+
+@pytest.mark.parametrize("name", ["fake", "http"])
+def test_wfpys_own_names_are_not_an_engines(tmp_path: Path, name: str) -> None:
+    own, workspace = _tables(tmp_path, f'[engines.{name}]\npath = "x"\n')
+    with pytest.raises(connectors.SettingRefused, match=f"'{name}' is wfpy's own name"):
+        connectors.load_engines(user=own, workspace=workspace)
+
+
+def test_an_engine_nobody_has_refuses_the_model_and_not_the_file(tmp_path: Path) -> None:
+    """The other models of the file are read, and the one that names it says
+    where to put the folder."""
+    text = '[models.m]\nengine = "nope"\n[models.other]\nengine = "fake"\n'
+    fault = _model(tmp_path, text).engine_fault
+    assert _model(tmp_path, text, "other").runs_on is not None
+    assert isinstance(fault, _engines.EngineRefused)
+    assert str(fault).splitlines()[0] == (
+        "the model 'm' names the engine 'nope', and there is none of that name."
+    )
+    assert "  [engines.nope]" in str(fault) and '  path = "engines/nope"' in str(fault)
+
+
+def _package(site: Path, dist: str, module: str, engine: str) -> Path:
+    """An installed package that ships ``engine``, whose own code would fail."""
+    (site / module).mkdir(parents=True)
+    (site / module / "__init__.py").write_text('raise SystemExit("wfpy ran the package")\n')
+    info = site / f"{dist}-1.2.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {dist}\nVersion: 1.2\n")
+    (info / "entry_points.txt").write_text(f"[wfpy.engines]\n{engine} = {module}.engine_files\n")
+    return _engine(site / module / "engine_files")
+
+
+def test_an_installed_packages_engine_is_found_and_none_of_its_code_is_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = tmp_path / "site"
+    folder = _package(site, "tones-engine", "tones_pkg", "tones")
+    monkeypatch.syspath_prepend(str(site))
+    table = _model(tmp_path, '[models.m]\nengine = "tones"\n')
+    assert table.runs_on is not None, table.engine_fault
+    assert (table.runs_on.folder, table.runs_on.source, table.runs_on.where) == (
+        os.path.realpath(folder),
+        "installed",
+        "tones-engine 1.2",
+    )
+    assert "tones_pkg" not in sys.modules and not _log(folder)
+    # A project's folder of that name wins.
+    own = _engine(tmp_path / "engines" / "tones")
+    text = '[engines.tones]\npath = "engines/tones"\n[models.m]\nengine = "tones"\n'
+    replaced = _model(tmp_path, text).runs_on
+    assert replaced is not None and replaced.folder == os.path.realpath(own)
+    # Two packages of one name: neither is taken.
+    _package(site, "other-tones", "other_pkg", "tones")
+    fault = _model(tmp_path, '[models.m]\nengine = "tones"\n').engine_fault
+    assert "wo packages have an engine 'tones': " in str(fault)
+    assert "tones-engine" in str(fault) and "other-tones" in str(fault)
+
+
+@pytest.mark.parametrize(
+    ("table", "data", "says"),
+    [
+        ('dtyp = "x"', "", "[models.m] has no key 'dtyp'"),
+        ("voice = 3", '[table.voice]\ntype = "str"\n', "voice"),
+        ('voice = "x"', '[table.voice]\ntype = "str"\nvalues = ["a", "b"]\n', "one of a, b"),
+        ('token_env = "T"', "", "the tones engine downloads nothing: remove it"),
+    ],
+)
+def test_a_models_table_is_held_to_what_its_engine_reads(
+    tmp_path: Path, table: str, data: str, says: str
+) -> None:
+    _engine(tmp_path / "engines" / "tones", data=DATA + data)
+    text = f'[engines.tones]\npath = "engines/tones"\n[models.m]\nengine = "tones"\n{table}\n'
+    own, workspace = _tables(tmp_path, text)
+    with pytest.raises(connectors.SettingRefused, match=re.escape(says)):
+        connectors.load_models(user=own, workspace=workspace)
+
+
+# ── The model's process ─────────────────────────────────────────────────
+
+
+@pytest.fixture
+def host(request: pytest.FixtureRequest) -> Iterator[ModelHost]:
+    REGISTRY.run_started()
+    try:
+        name = re.sub(r"\W+", "-", request.node.name)
+        found, _ = REGISTRY.host_for(HostSpec(name=name, python=sys.executable))
+        yield found
+    finally:
+        REGISTRY.run_finished()
+
+
+def _load(folder: Path, key: str = "m", **more: Any) -> dict[str, Any]:
+    said = _engines.read("tones", folder).host_said("")
+    return {
+        "op": "load",
+        "key": key,
+        "engine": said,
+        "name": key,
+        "model": key,
+        "kind": "audio",
+        "table": {},
+        "asks": [],
+        **more,
+    }
+
+
+def _generate(tmp_path: Path, key: str = "m", **more: Any) -> dict[str, Any]:
+    path = str(tmp_path / "out" / "Sound.wav")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return {
+        "op": "generate",
+        "key": key,
+        "label": "hum",
+        "name": key,
+        "model": key,
+        "kind": "audio",
+        "prompt": "p",
+        "options": {},
+        "parameters": {"instance": "hum", "fireCount": 0},
+        "outputs": [{"port": "Sound", "ext": ".wav", "seed": 1, "path": path}],
+        **more,
+    }
+
+
+def test_only_the_models_process_runs_an_engines_code(tmp_path: Path, host: ModelHost) -> None:
+    folder = _engine(tmp_path / "e")
+    loaded = host.request(_load(folder), timeout=30)
+    host.request(_generate(tmp_path), timeout=30)
+    imports = _log(folder, "import")
+    assert [entry["pid"] for entry in imports] == [loaded["pid"]]
+    assert imports[0]["name"] == "wfpy_engine.engine"
+    assert loaded["pid"] not in (host.pid, os.getpid())
+    with wave.open(str(tmp_path / "out" / "Sound.wav")) as sound:
+        assert (sound.getframerate(), sound.getnframes()) == (8000, 8000)
+    assert os.listdir(tmp_path / "out") == ["Sound.wav"]
+
+
+def test_an_engines_library_may_print_and_a_program_it_starts_reads_nothing(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """Descriptor 1 is wfpy's log and descriptor 0 the null device: a program
+    that reads its stdin takes nothing of a request that comes meanwhile."""
+    code = CODE.replace(
+        "    tone(job, request)\n",
+        "    print('a library prints')\n"
+        "    import subprocess\n"
+        "    eats = subprocess.Popen(['cat'], stdout=subprocess.PIPE)\n"
+        "    log('read', bytes=len(eats.communicate()[0]))\n"
+        "    if job.cancelled(20):\n"
+        "        raise job.Cancelled()\n",
+    )
+    folder = _engine(tmp_path / "e", code)
+    host.request(_load(folder), timeout=30)
+    generating = host.submit(_generate(tmp_path))
+    assert host.wait_started(generating, 30)
+    host.cancel(generating)
+    with pytest.raises(ModelHostError) as err:
+        host.wait(generating, 15)
+    assert err.value.code == "cancelled"
+    assert [entry["bytes"] for entry in _log(folder, "read")] == [0]
+    assert os.listdir(tmp_path / "out") == []
+
+
+_REFUSES = "raise job.error('bad-input', 'the text is too long: 80 words at most')"
+_SILENCE = "job.write_sound(request['outputs'][0], [0.0] * 800, 8000)"
+
+
+@pytest.mark.parametrize(
+    ("does", "code", "says", "kept"),
+    [
+        (_REFUSES, "bad-input", "the text is too long: 80 words at most", True),
+        ("raise ValueError('no')", "failed", "engine 'tones' failed: ValueError: no", False),
+        ("sys.exit(3)", "failed", "its code called sys.exit(3)", False),
+        ("raise KeyboardInterrupt()", "failed", "KeyboardInterrupt", False),
+        # A code of the host's own is not an engine's to give.
+        ("raise job.error('released', 'gone')", "failed", "gone", False),
+        ("return", "failed", "the engine 'tones' wrote no file for output 'Sound'", True),
+        (_SILENCE, "blank-output", "only silence for output 'Sound', so nothing was", True),
+    ],
+)
+def test_how_a_generation_of_an_engine_fails(
+    tmp_path: Path, host: ModelHost, does: str, code: str, says: str, kept: bool
+) -> None:
+    """A refusal leaves the model loaded; what an engine did not mean to
+    raise ends its process, and the host lives on either way."""
+    body = CODE.replace(
+        "    tone(job, request)\n",
+        f"    if request['prompt'] == 'bad':\n        {does}\n"
+        "    else:\n        tone(job, request)\n",
+    )
+    folder = _engine(tmp_path / "e", body)
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path, prompt="bad"), timeout=30)
+    assert (err.value.code, says in str(err.value)) == (code, True), str(err.value)
+    assert os.listdir(tmp_path / "out") == []
+    host.request(_load(folder), timeout=30)
+    assert len(_log(folder, "load")) == (1 if kept else 2)
+    assert len({entry["pid"] for entry in _log(folder)}) == (1 if kept else 2)
+    assert host.request(_generate(tmp_path), timeout=30)["outputs"][0]["port"] == "Sound"
+
+
+_NO_PACKAGE = '[[packages]]\nmodule = "no_such_pkg"\npip = "no-such-pkg>=2"\n'
+
+
+@pytest.mark.parametrize(
+    ("code", "data", "says"),
+    [
+        (CODE.replace("return {}", "return {"), DATA, ["mistake in its code", "engine.py, line "]),
+        ("import json\n1 / 0\n", DATA, ["engine.py, line 2: ZeroDivisionError"]),
+        ("import sys\nsys.exit(1)\n", DATA, ["engine.py, line 2: SystemExit"]),
+        (CODE.replace("def generate(", "def generates("), DATA, ["has no function generate"]),
+        (CODE, 'answers = ["look"]\n' + DATA, ["has no function look"]),
+        (
+            CODE,
+            DATA + _NO_PACKAGE,
+            ["needs no_such_pkg, which the model host", " -m pip install 'no-such-pkg>=2'"],
+        ),
+        (CODE, 'python = ">=3.99"\n' + DATA, ["needs Python 3.99 or newer", "python ="]),
+    ],
+)
+def test_an_engine_that_cannot_start_says_what_to_do(
+    tmp_path: Path, host: ModelHost, code: str, data: str, says: list[str]
+) -> None:
+    folder = _engine(tmp_path / "e", code, data)
+    with pytest.raises(ModelHostError) as err:
+        host.request(_load(folder), timeout=30)
+    assert err.value.code == "engine-missing"
+    for part in says:
+        assert part in str(err.value)
+    # Mended, it loads on the same host.
+    _engine(folder)
+    assert host.request(_load(folder), timeout=30)["pid"]
+
+
+def test_start_runs_once_and_its_time_is_not_the_loads(tmp_path: Path, host: ModelHost) -> None:
+    code = CODE + (
+        "\ndef start(job):\n    import time\n    time.sleep(0.5)\n    log('start')\n"
+        "\ndef weights_mb(request, job):\n    log('weights')\n    return 7\n"
+        "\ndef release(model, job):\n    log('release')\n"
+    )
+    folder = _engine(tmp_path / "e", code)
+    first = host.request(_load(folder), timeout=30)
+    assert first["weightsMb"] == 7 and first["startMs"] >= 500 > first["loadMs"]
+    host.request({"op": "release", "key": "m"}, timeout=30)
+    second = host.request(_load(folder), timeout=30)
+    assert second["pid"] == first["pid"] and (second.get("startMs") or 0) < 500
+    said = [entry["what"] for entry in _log(folder)]
+    assert said == ["import", "start", "weights", "load", "release", "weights", "load"]
+
+
+def test_a_file_beside_the_engine_is_imported_with_a_dot(tmp_path: Path, host: ModelHost) -> None:
+    """The folder is a package and not on the import path: a file of the
+    engine named as one of the standard library hides nothing."""
+    looks = "    from . import json as own\n    from .inner.two import two\n"
+    looks += "    log('beside', got=[own.MINE, two, json.__name__, sys.path])\n    return {}\n"
+    folder = _engine(tmp_path / "e", CODE.replace("    return {}\n", looks))
+    (folder / "json.py").write_text("MINE = 1\n")
+    (folder / "inner").mkdir()
+    (folder / "inner" / "two.py").write_text("two = 2\n")
+    host.request(_load(folder), timeout=30)
+    mine, two, stdlib, path = _log(folder, "beside")[0]["got"]
+    assert (mine, two, stdlib) == (1, 2, "json")
+    assert str(folder) not in path
+
+
+def test_a_release_that_raises_ends_the_models_process(tmp_path: Path, host: ModelHost) -> None:
+    """What it still holds is not known, so its process is not used again."""
+    folder = _engine(tmp_path / "e", CODE + "\ndef release(model, job):\n    raise OSError('x')\n")
+    first = host.request(_load(folder), timeout=30)
+    host.request({"op": "release", "key": "m"}, timeout=30)
+    assert host.request(_load(folder), timeout=30)["pid"] != first["pid"]
+
+
+def test_an_estimate_loads_nothing_and_says_an_engines_words(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    code = CODE + (
+        "\ndef weights_mb(request, job):\n"
+        "    if request['table'].get('bad'):\n"
+        "        raise job.error('bad-input', 'its config has no size')\n"
+        "    return 12\n"
+    )
+    folder = _engine(tmp_path / "e", code)
+    models = [_load(folder, "a"), _load(folder, "b", table={"bad": 1})]
+    rows = host.request({"op": "estimate", "models": models}, timeout=60)["models"]
+    assert [row["weightsMb"] for row in rows] == [12, None]
+    assert rows[1]["why"] == "its config has no size"
+    assert not _log(folder, "load")
+
+
+def test_a_file_an_engine_does_not_write_is_refused_before_it_is_asked(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """Never a WAV under the name of a FLAC."""
+    folder = _engine(tmp_path / "e")
+    host.request(_load(folder), timeout=30)
+    path = str(tmp_path / "Sound.flac")
+    outputs = [{"port": "Sound", "ext": ".flac", "seed": 1, "path": path}]
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path, outputs=outputs), timeout=30)
+    assert err.value.code == "bad-options"
+    assert (
+        "output port 'Sound' asks for a .flac file, but the tones engine writes only .wav files. "
+        "Give the port that extension."
+    ) in str(err.value)
+    assert not _log(folder, "generate") and not os.path.exists(path)
+
+
+def test_what_an_engine_is_given(tmp_path: Path, host: ModelHost) -> None:
+    """The contract's words, an agent's option before the engine's own
+    default, and the hidden file beside the real one."""
+    data = DATA + '[options.steps]\ndefault = 9\n[extra.warmth]\ntype = "number"\ndefault = 0.5\n'
+    code = CODE.replace(
+        "    tone(job, request)\n",
+        "    log('options', got=[job.option(n) for n in ('steps', 'warmth', 'none')])\n"
+        "    job.record(solver='euler')\n    job.note('two takes')\n    tone(job, request)\n",
+    )
+    folder = _engine(tmp_path / "e", code, data)
+    host.request(_load(folder, table={"voice": "a"}), timeout=30)
+    options = {"steps": 3, "extra": {"warmth": 0.9}}
+    reply = host.request(_generate(tmp_path, options=options), timeout=30)
+    host.request(_generate(tmp_path), timeout=30)
+    assert [entry["got"] for entry in _log(folder, "options")] == [[3, 0.9, None], [9, 0.5, None]]
+    assert (reply["record"], reply["notes"]) == ({"solver": "euler"}, ["two takes"])
+    assert _log(folder, "load")[0]["request"]["table"] == {"voice": "a"}
+    given = _log(folder, "generate")[0]["request"]
+    first = {"name", "model", "kind", "agent", "fire", "attempt", "prompt", "negative_prompt"}
+    assert set(given) == first | {"options", "inputs", "loras", "outputs"}
+    assert (given["agent"], given["kind"]) == ("hum", "audio")
+    assert os.path.basename(given["outputs"][0]["path"]) == ".Sound.part.wav"
+
+
+def test_a_model_of_listed_files_is_loaded_only_where_they_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = DATA + (
+        '[models.small]\nfiles = ["w.bin"]\n[files."w.bin"]\n'
+        f'url = "https://example.org/w.bin"\nbytes = 3\nsha256 = "{"a" * 64}"\n'
+    )
+    folder = _engine(tmp_path / "e", data=data)
+    monkeypatch.setenv("WFPY_MODEL_CACHE", str(tmp_path / "cache"))
+    said = _engines.read("tones", folder).host_said("small")
+    load = _load(folder, engine=said, model="small")
+    REGISTRY.run_started()
+    try:
+        host, _ = REGISTRY.host_for(HostSpec(name="listed", python=sys.executable))
+        with pytest.raises(ModelHostError) as err:
+            host.request(load, timeout=30)
+        assert err.value.code == "not-cached" and "'w.bin'" in str(err.value)
+        place = Path(str(err.value).rpartition("Its place is ")[2])
+        assert place.is_relative_to(tmp_path / "cache" / "tones")
+        assert not _log(folder, "load")
+        place.parent.mkdir(parents=True)
+        place.write_bytes(b"abc")
+        host.request(load, timeout=30)
+        assert _log(folder, "load")[0]["request"]["folder"] == str(place.parent)
+    finally:
+        REGISTRY.run_finished()
+
+
+@pytest.mark.parametrize(
+    ("env", "forced"),
+    [((), ("1", None)), ((("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1"),), (None, "1"))],
+)
+def test_a_models_process_reads_pickled_weights_as_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env: tuple[tuple[str, str], ...],
+    forced: tuple[str | None, str | None],
+) -> None:
+    """PyTorch's variable for it is set in every model's process, whatever
+    wfpy's own environment says; a host's table alone changes it."""
+    names = ("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
+    monkeypatch.delenv(names[0], raising=False)
+    if not env:
+        monkeypatch.setenv(names[1], "1")
+    looks = f"    log('env', got=[os.environ.get(n) for n in {names}])\n    return {{}}\n"
+    folder = _engine(tmp_path / "e", CODE.replace("    return {}\n", looks))
+    REGISTRY.run_started()
+    try:
+        host, _ = REGISTRY.host_for(HostSpec(name="weights", python=sys.executable, env=env))
+        host.request(_load(folder), timeout=30)
+    finally:
+        REGISTRY.run_finished()
+    assert tuple(_log(folder, "env")[0]["got"]) == forced
+
+
+@pytest.mark.parametrize(
+    ("samples", "channels", "count"),
+    [([0.5, 2.0, -2.0], 1, 3), ([[0.5, 0.1], [0.2, 0.3]], 2, 2)],
+)
+def test_a_sound_of_plain_numbers(samples: list[Any], channels: int, count: int) -> None:
+    sound = host_program._sound_of_numbers(samples, "Sound")
+    assert (sound.channels, sound.length, sound.finite) == (channels, count, True)
+    first = int.from_bytes(sound.pcm[:2], "little", signed=True)
+    assert first == round(0.5 * 32767)
+    if channels == 1:  # past -1..1 is cut, never wrapped
+        assert int.from_bytes(sound.pcm[2:4], "little", signed=True) == 32767
+
+
+# ── A whole run ─────────────────────────────────────────────────────────
+
+
+@agent(transport="local", model="hum", options={"seconds": 1.5, "steps": 3, "seed": 7})
+class Hum:
+    class Ports:
+        Text = Port[str](direction="in")
+        Sound = Port[File](direction="out", ext=".wav")
+
+
+@workflow(inputs={"Text": str}, outputs={"Sound": File(ext=".wav")})
+def tone_workflow() -> None:
+    hum = Hum()
+    connect("Text", hum.Text)
+    connect(hum.Sound, "Sound")
+
+
+@pytest.fixture
+def tones_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A project whose engine is the document's own two files."""
+    text = DOCUMENT.read_text(encoding="utf-8")
+    data = next(b for b in re.findall(r"```toml\n(.*?)```", text, re.S) if "A tone, its pitch" in b)
+    code = next(b for b in re.findall(r"```python\n(.*?)```", text, re.S) if b[:8] == '"""Tones')
+    folder = tmp_path / "project"
+    _engine(folder / "engines" / "tones", code, data)
+    (folder / "pyproject.toml").write_text("")
+    (folder / ".wfpy").mkdir()
+    (folder / ".wfpy" / "connectors.toml").write_text(
+        '[engines.tones]\npath = "engines/tones"\n\n[models.hum]\nengine = "tones"\n'
+    )
+    (folder / "flow.py").write_text("# the run's source: its project holds the tables\n")
+    monkeypatch.chdir(folder)
+    return folder
+
+
+def _run(project: Path, runs: Path) -> dict[str, Any]:
+    source = str(project / "flow.py")
+    inputs = {"Text": ["a low hum"]}
+    return run(tone_workflow, inputs=inputs, out_dir=str(runs), source_path=source)
+
+
+def test_the_documents_engine_runs_in_a_workflow(
+    tones_project: Path, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    out = _run(tones_project, tmp_path / "runs")
+    with wave.open(str(out["Sound"][0])) as sound:
+        assert sound.getnframes() / sound.getframerate() == 1.5
+    said = capfd.readouterr()
+    assert "engine=tones" in said.out + said.err
+    assert not [f for f in (tmp_path / "runs").rglob("*") if ".part" in f.name]
+
+
+def test_a_run_whose_engine_is_not_there_is_refused_before_it_starts(
+    tones_project: Path, tmp_path: Path
+) -> None:
+    (tones_project / ".wfpy" / "connectors.toml").write_text('[models.hum]\nengine = "tones"\n')
+    runs = tmp_path / "runs"
+    with pytest.raises(connectors.Refusal) as err:
+        _run(tones_project, runs)
+    assert "the model 'hum' names the engine 'tones', and there is none of" in str(err.value)
+    assert "  [engines.tones]" in str(err.value)
+    assert not runs.exists() or not list(runs.glob("*"))
+
+
+_FLOW = """
+from wfpy import File, Port, agent, connect, workflow
+
+
+@agent(transport="local", model="hum", options={"seconds": 1})
+class Hum:
+    class Ports:
+        Text = Port[str](direction="in")
+        Sound = Port[File](direction="out", ext=".wav")
+
+
+@workflow(inputs={"Text": str}, outputs={"Sound": File(ext=".wav")})
+def flow():
+    hum = Hum()
+    connect("Text", hum.Text)
+    connect(hum.Sound, "Sound")
+"""
+
+
+def test_wfpy_run_says_an_engines_fault_without_a_traceback(tones_project: Path) -> None:
+    """Before the run where wfpy can read it, at the firing where only the
+    model's process can: `Error: ` and what to do, exit 1."""
+
+    def wfpy_run() -> subprocess.CompletedProcess[str]:
+        code = "from wfpy.cli import main; main()"
+        argv = [sys.executable, "-c", code, "run", "flow.py", "-i", "Text=x", "--out-dir", "out"]
+        return subprocess.run(argv, capture_output=True, text=True, timeout=120)
+
+    (tones_project / "flow.py").write_text(_FLOW)
+    engine = tones_project / "engines" / "tones" / "engine.py"
+    good = engine.read_text()
+    engine.write_text("x = 1\ndef load(:\n")
+    done = wfpy_run()
+    assert done.returncode == 1 and "Traceback" not in done.stderr, done.stderr
+    said = [line for line in done.stderr.splitlines() if line.startswith(("Error: ", "  /"))]
+    assert "the engine 'tones' has a mistake in its code. Nothing was downloaded" in said[0]
+    assert said[1].startswith(f"  {os.path.realpath(engine)}, line 2: ")
+    engine.write_text(good)
+    assert wfpy_run().returncode == 0
+    engine.unlink()
+    before = sorted((tones_project / "out").iterdir())
+    done = wfpy_run()
+    assert done.returncode == 1
+    lines = done.stderr.splitlines()
+    assert lines[0] == "Error: the engine 'tones' has no file engine.py.", done.stderr
+    assert lines[1] == "  An engine is a folder with two files, engine.toml and engine.py."
+    assert sorted((tones_project / "out").iterdir()) == before
+
+
+def test_models_list_and_pull_say_an_engines_state(
+    tones_project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def wfpy(*argv: str) -> tuple[int, str]:
+        monkeypatch.setattr(sys, "argv", ["wfpy", *argv])
+        status = 0
+        try:
+            cli.main()
+        except SystemExit as exc:
+            status = int(exc.code or 0)
+        said = capsys.readouterr()
+        return status, said.out + said.err
+
+    status, said = wfpy("models", "list", "--check")
+    assert status == 0 and "the tones engine downloads nothing" in said, said
+    status, said = wfpy("models", "pull", "hum")
+    assert status == 0 and "downloads nothing" in said, said
+    (tones_project / "engines" / "tones" / "engine.toml").write_text(DATA + "[options.stpes]\n")
+    for check in ([], ["--check"]):
+        status, said = wfpy("models", "list", *check)
+        assert status == len(check)
+        assert "the engine 'tones' has a mistake in its engine.toml." in said, said
+        assert "[options] stpes: wfpy has no option of that name." in said
+        assert "diffusers engine" not in said

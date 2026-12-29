@@ -162,6 +162,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
     at every depth, whether or not a firing reaches them, resolved as a run
     resolves them; nothing is asked of a host here."""
     from wfpy import _generation_runtime as gen
+    from wfpy._engines import EngineRefused
     from wfpy.connectors import ModelTable
 
     needed = Needed(file=str(Path(source).resolve()) if source else "", workflow="")
@@ -194,7 +195,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 forms = gen.load_forms(medium, actor.meta.input_ports, agent_options)
                 load = gen.load_request(resolved, medium, revision, variant, False, forms)
                 found_loras = gen.resolve_loras(agent_options, source)
-            except gen.UnknownModel as exc:
+            except (gen.UnknownModel, EngineRefused) as exc:
                 needed.unread.append(
                     {"agent": instance, "model": str(spec.model), "reason": str(exc),
                      "refusesRun": True}
@@ -206,8 +207,10 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                      "refusesRun": False}
                 )  # fmt: skip
                 continue
-            if table.engine == "fake":
-                continue  # nothing to fetch
+            if table.runs_on is not None:
+                # An engine of a folder: one that lists no files fetches
+                # nothing, and for the others the load says what is not here.
+                continue
             key = str(load["key"])
             entry = models.get(key)
             if entry is None:

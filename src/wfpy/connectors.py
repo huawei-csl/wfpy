@@ -66,7 +66,7 @@ import shlex
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -74,6 +74,9 @@ else:  # Python 3.10: the standard library has no tomllib
     import tomli as tomllib
 
 from wfpy._stdio_runtime import say
+
+if TYPE_CHECKING:
+    from wfpy._engines import Engine
 
 #: The agents wfpy knows how to spawn without being told.
 KNOWN: dict[str, dict[str, Any]] = {
@@ -243,6 +246,12 @@ def _workspace_of(start: str | Path | None) -> Path | None:
                 )
                 break
     return workspace_file(root)
+
+
+def toml_read(text: str) -> dict[str, Any]:
+    """TOML as Python reads it: ``tomllib``, or on 3.10 ``tomli``. A text
+    that is none is a ``ValueError``."""
+    return dict(tomllib.loads(text))
 
 
 def files_read(start: str | Path | None) -> str:
@@ -426,7 +435,8 @@ HUB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 #: alone defines nothing, and is read only where a project's table defines
 #: the thing (the host ``default`` is always defined, and a host is defined
 #: by a model that runs on it). ``own`` says what the thing is made of, and
-#: a table that does not define it may not say it.
+#: a table that does not define it may not say it. An engine's own keys of a
+#: ``[models.*]`` table (``[table]`` of its ``engine.toml``) are ``own`` too.
 TABLE_KEYS: dict[str, dict[str, tuple[str, ...]]] = {
     "models": {
         "defines": ("model", "engine"),
@@ -462,6 +472,7 @@ TABLE_KEYS: dict[str, dict[str, tuple[str, ...]]] = {
         "limits": ("stuck_timeout_ms", "stuck_retries"),
         "own": ("env", "http_api", "model", "mode"),
     },
+    "engines": {"defines": ("path",), "grants": (), "limits": (), "own": ()},
 }
 
 #: What a table that defines nothing is for, by its kind, as a line says it.
@@ -529,11 +540,12 @@ class Grant:
 # is the project's, under the folder that holds ``.wfpy``; the user's file has
 # no such folder, and refuses one. A bare name is looked up on the PATH.
 
-#: The engines a ``[models.*]`` table may name: ``fake`` writes files from the
-#: seed with the standard library (tests and examples), ``diffusers`` loads a
-#: Hugging Face pipeline, and ``http`` is a server's model, which an agent on
-#: ``transport="http-media"`` asks for (``_http_media_runtime``).
-MODEL_ENGINES = ("diffusers", "fake", "http")
+#: The engine of a ``[models.*]`` table that names none: Hugging Face's
+#: pipelines. Any other name is ``fake`` (wfpy's own, which writes files from
+#: the seed), ``http`` (a server's model, which an agent on
+#: ``transport="http-media"`` asks for, ``_http_media_runtime``), or an engine
+#: of a folder (``[engines.*]``) or a package (``_engines.find``).
+DEFAULT_ENGINE = "diffusers"
 _DTYPES = ("auto", "float16", "bfloat16", "float32")
 _OFFLOADS = ("none", "model", "sequential", "group")
 #: What a model host does with a loaded model between firings
@@ -550,7 +562,6 @@ RESIDENCIES = ("auto", "firing", "run")
 #: so that one event late is not taken for a stall. Below it every download
 #: would be stopped, however well it goes.
 DOWNLOAD_STALL_MIN_S = 2.0
-_FAKE_FAILS_AT = ("load", "generate")
 
 _NUMBER = (int, float)
 #: A table's ``dtype``: one dtype for the whole model, or a table of them by
@@ -572,8 +583,8 @@ _HOST_KEYS: dict[str, Any] = {
     "headroom_mb": _NUMBER,
     "residency": str,
 }
-#: ``dtype``, ``offload`` and ``vae_tiling`` are part of a loaded model's key,
-#: and on the fake engine that is all they do.
+#: The keys of a table of the default engine. Another engine's table takes
+#: wfpy's (``_engines.WFPY_KEYS``) and those its ``engine.toml`` lists.
 _MODEL_KEYS: dict[str, Any] = {
     "engine": str,
     "model": str,
@@ -616,31 +627,9 @@ _LIMITS = (
     "memory_mb",
     "headroom_mb",
 )
-#: Keys a fake engine's table refuses: it downloads nothing.
-_NOT_FAKE_KEYS = ("download", "token_env")
+#: The keys of an ``[engines.*]`` table: the engine's folder.
+_ENGINE_KEYS: dict[str, Any] = {"path": str}
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-#: Keys only a table with ``engine = "fake"`` takes: what its loads and
-#: generations do, so that a test can make a host slow, fail or die on cue.
-_FAKE_KEYS: dict[str, Any] = {
-    "load_ms": int,
-    # What the fake model takes of a host's memory: its weights, and what a
-    # generation adds to them, as the diffusers engine measures them on CUDA.
-    "weights_mb": int,
-    "call_mb": int,
-    "step_ms": int,
-    "decode_ms": int,
-    "release_ms": int,
-    "fail": str,
-    "fail_at": str,
-    "crash_at_step": int,
-    # The model's own process (its worker) exits after that step; the host lives.
-    "exit_at_step": int,
-    "ignore_cancel": bool,
-    "stdout_noise": bool,
-    # Points a test stops a fake model at until it opens them (``_gate``).
-    "gate": str,
-    "gated": str,
-}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -693,8 +682,14 @@ class ModelTable:
     residency: str | None = None      # None: its host's (RESIDENCIES)
     #: The file and table that set ``residency``.
     residency_where: str = dataclasses.field(default="", compare=False)
-    # The fake engine's keys (``_FAKE_KEYS``), sorted, so the table hashes.
-    settings: tuple[tuple[str, Any], ...] = ()
+    # For an engine of a folder: what the table gives the keys of its
+    # ``[table]``, as written, as one text, so the table hashes.
+    values: str = ""
+    #: The engine found for the table; None for the default one, and where
+    #: there is none, for which ``engine_fault`` says why
+    #: (``_engines.EngineRefused``): only a model that is used is refused.
+    runs_on: Engine | None = dataclasses.field(default=None, compare=False)
+    engine_fault: Exception | None = dataclasses.field(default=None, compare=False)
     origin: str = dataclasses.field(default="", compare=False)
     # ``engine = "http"`` only: the server's base URL, its dialect (None:
     # the agent's options["api"], else openai) and the variable of its key.
@@ -707,6 +702,16 @@ class ModelTable:
     endpoint_file: str | None = dataclasses.field(default=None, compare=False)
     api_key_env_file: str | None = dataclasses.field(default=None, compare=False)
     user_file: str | None = dataclasses.field(default=None, compare=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class EngineTable:
+    """An ``[engines.<name>]`` table: the folder of an engine."""
+
+    name: str
+    path: str
+    source: str = "default"
+    origin: str = dataclasses.field(default="", compare=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -923,6 +928,42 @@ def _host_python(read: _Table, workspace_path: Path | None) -> str | None:
     return str(root / text)
 
 
+def load_engines(
+    start: str | Path | None = None, *, user: Path | None = None, workspace: Path | None = None
+) -> dict[str, EngineTable]:
+    """Every ``[engines.*]`` table a run starting at ``start`` sees: the
+    folder of an engine (``_engines``). A relative path in the workspace's
+    file is the project's, under the folder that holds ``.wfpy``, as a host's
+    ``python`` is; the user's file has no such folder, and refuses one. A
+    workspace may name an engine: its workflows are code wfpy runs already."""
+    from wfpy._engines import RESERVED
+
+    found: dict[str, EngineTable] = {}
+    ws_path = workspace if workspace is not None else _workspace_of(start)
+    for name, (table, source, files) in _merged_tables("engines", start, user, workspace).items():
+        read = _Table("engines", name, table, files)
+        if name in RESERVED:
+            raise SettingRefused(
+                f"{read.where('path')}: '{name}' is wfpy's own name. Give the engine another"
+            )
+        read.check(_ENGINE_KEYS)
+        text = os.path.expanduser(str(table.get("path") or ""))
+        if not text:
+            raise SettingRefused(
+                f'{read.where("path")} must say where the engine is: path = "engines/{name}"'
+            )
+        if not os.path.isabs(text):
+            if files.get("path") != ws_path or ws_path is None:
+                raise SettingRefused(
+                    f"{read.where('path')}: path {table['path']!r} would depend on the folder "
+                    "wfpy runs in. Give the whole path, or one that starts with ~"
+                )
+            folder = ws_path.parent
+            text = str((folder.parent if folder.name == ".wfpy" else folder) / text)
+        found[name] = EngineTable(name=name, path=text, source=source, origin=read.origin())
+    return found
+
+
 def _project_of(workspace_path: Path | None) -> Path | None:
     """The folder that holds, or would hold, a workspace's ``.wfpy``: the
     project's root, whether or not its ``.wfpy`` folder exists."""
@@ -976,11 +1017,11 @@ def model_grants(
 
 def _defines_model(name: str, table: dict[str, Any]) -> bool:
     """Whether a merged ``[models.*]`` table says which model it is: the
-    repository or folder it loads, an engine that loads none, or a name
-    that is a hub id."""
+    repository or folder it loads, an engine other than the default one,
+    which knows its models, or a name that is a hub id."""
     return (
         "model" in table
-        or table.get("engine") in ("fake", "http")
+        or table.get("engine", DEFAULT_ENGINE) != DEFAULT_ENGINE
         or bool(HUB_ID.fullmatch(name))
     )
 
@@ -1014,7 +1055,11 @@ def _models(
     user_in_project = project is not None and _path_is_within(user_path, project)
     for name, (table, source, files) in _merged_tables("models", start, user, workspace).items():
         read = _Table("models", name, table, files)
-        engine = read.one_of("engine", "diffusers", MODEL_ENGINES)
+        engine = table.get("engine", DEFAULT_ENGINE)
+        if not isinstance(engine, str) or not engine:
+            raise SettingRefused(
+                f"{read.where('engine')}: engine must be an engine's name, not {engine!r}"
+            )
         if not _defines_model(name, table):
             # Its values are checked as a model's are: a key written wrong
             # is refused wherever it is, never left to the model it joins.
@@ -1041,23 +1086,24 @@ def _models(
         if engine == "http":
             found[name] = _http_model(read, source, user_path)
             continue
-        for key in _NOT_FAKE_KEYS if engine == "fake" else ():
-            if key in table:
-                raise SettingRefused(
-                    f"{read.where(key)}: {key} is the diffusers engine's, and the fake engine "
-                    "downloads nothing: remove it"
-                )
+        runs_on, fault = _engine_of(name, engine, start, user, workspace)
         _check_download(read, user_path, project if user_in_project else None, "model")
-        read.check({**_MODEL_KEYS, **(_FAKE_KEYS if engine == "fake" else {})})
-        if "fail_at" in table:
-            read.one_of("fail_at", "generate", _FAKE_FAILS_AT)
+        model, values = table.get("model", ""), ""
+        if runs_on is not None:
+            model, values = _held_to_its_engine(read, runs_on)
+        elif fault is None:
+            read.check(_MODEL_KEYS)
+        else:
+            # Its engine cannot say its keys: wfpy's own are held to it.
+            _Table("models", name, {k: v for k, v in table.items() if k in _MODEL_KEYS}, files
+                   ).check(_MODEL_KEYS)  # fmt: skip
         token_env = _token_env(read)
         dtype, dtype_parts = _read_dtype(read)
         found[name] = ModelTable(
             name=name,
             source=source,
             engine=engine,
-            model=table.get("model", ""),
+            model=model,
             revision=table.get("revision"),
             variant=table.get("variant"),
             dtype=dtype,
@@ -1071,10 +1117,69 @@ def _models(
                 read.one_of("residency", "auto", RESIDENCIES) if "residency" in table else None
             ),
             residency_where=read.where("residency") if "residency" in table else "",
-            settings=tuple(sorted((k, table[k]) for k in _FAKE_KEYS if k in table)),
+            values=values,
+            runs_on=runs_on,
+            engine_fault=fault,
             origin=read.origin(),
         )
     return found, grants
+
+
+def _engine_of(
+    model: str, engine: str, start: str | Path | None, user: Path | None, workspace: Path | None
+) -> tuple[Engine | None, Exception | None]:
+    """The engine of the table ``model``, or why there is none to use; None
+    and None for the default one, whose keys are ``_MODEL_KEYS``."""
+    from wfpy import _engines
+
+    try:
+        return _engines.find(engine, start, model=model, user=user, workspace=workspace), None
+    except _engines.EngineRefused as exc:
+        return None, exc
+
+
+def _held_to_its_engine(read: _Table, engine: Engine) -> tuple[str, str]:
+    """A table of an engine of a folder, held to what its ``engine.toml``
+    says it reads: the model it names and the values of the engine's keys, as
+    one text. A key the engine does not read is refused, as one nobody reads
+    is."""
+    from wfpy import _engines
+
+    table, rules = read.table, engine.data["table"]
+    if not engine.fetches():
+        for key in ("download", "token_env"):
+            if key in table and key not in rules:
+                raise SettingRefused(
+                    f"{read.where(key)}: {key} is for a model that is downloaded, and the "
+                    f"{engine.name} engine downloads nothing: remove it"
+                )
+    types = {"int": int, "number": _NUMBER, "str": str, "bool": bool, "table": dict}
+    keys = {key: _MODEL_KEYS[key] for key in _engines.WFPY_KEYS}
+    keys.update((key, types[rule["type"]]) for key, rule in rules.items())
+    if rules.get("dtype", {}).get("parts"):
+        keys["dtype"] = _DTYPE_VALUE
+    read.check(keys)
+    for key, rule in rules.items():
+        if key not in table:
+            continue
+        given = table[key]
+        for value in given.values() if key == "dtype" and isinstance(given, dict) else (given,):
+            fault = _engines.value_fault(rule, value)
+            if fault is not None:
+                raise SettingRefused(f"{read.where(key)}: {key} must be {fault}, not {value!r}")
+    model, listed = table.get("model", ""), engine.listed_models()
+    if listed and not model:
+        if len(listed) > 1:
+            raise SettingRefused(
+                f"{read.where('engine')} must say which model: model = one of {', '.join(listed)}"
+            )
+        model = listed[0]
+    elif listed and model not in listed:
+        raise SettingRefused(
+            f"{read.where('model')}: the engine '{engine.name}' has no model {model!r}. It has "
+            f"{', '.join(listed)}"
+        )
+    return str(model), _engines.table_as_text({k: v for k, v in table.items() if k in rules})
 
 
 def unused_hosts(

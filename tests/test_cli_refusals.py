@@ -263,6 +263,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
     message to the person (`Error: <it>`, no traceback) or a fault of wfpy's
     or of the person's code (its traceback kept)."""
     from wfpy import _model_host_client as client
+    from wfpy._engines import EngineRefused
     from wfpy._generation_runtime import UnknownModel
     from wfpy._http_media_runtime import Failure
     from wfpy._model_host import ERROR_CODES
@@ -275,6 +276,7 @@ def _told() -> dict[str, tuple[BaseException, bool]]:
         "a connectors file's setting": (SettingRefused("residency must be ..."), True),
         "a model no table defines, before the run": (Refusal("agent 'p' (P): ..."), True),
         "a model no table defines, at a firing": (UnknownModel("model 'm' is no ..."), True),
+        "an engine that cannot be used": (EngineRefused("The engine 'e' ...", "Add ..."), True),
         "a model not here that the run may not download, before the run": (
             ModelsMissing(
                 "this run needs models that are not on this machine, and it may not "

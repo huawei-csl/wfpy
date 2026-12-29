@@ -1,0 +1,58 @@
+# wfpy's own engine, and the reference for whoever writes one: what an
+# engine.toml says (docs/proposals/engines.md). The keys of [table] make it
+# slow, fail or stop on cue, for wfpy's tests.
+contract = 1
+version = "1"
+about = "A model that needs nothing: a picture of one colour, a moving one, a tone. For tests and for trying a workflow."
+
+[makes.image]
+extensions = [".png"]
+inputs = ["text", "reference", "mask", "video", "sound"]
+[makes.video]
+extensions = [".gif"]
+inputs = ["text", "reference", "mask", "video", "sound"]
+[makes.audio]
+extensions = [".wav"]
+writes = true
+inputs = ["text", "reference", "mask", "video", "sound"]
+
+[options]
+size = {}
+steps = {}
+guidance = {}
+negative_prompt = {}
+frames = {}
+fps = {}
+strength = {}
+revision = {}
+variant = {}
+sampler = {}
+shift = {}
+loras = {}
+vae_tiling = {}
+seconds = {}
+
+[extra]
+"*" = {}
+
+[table]
+load_ms = { type = "int" }
+step_ms = { type = "int" }
+decode_ms = { type = "int" }
+release_ms = { type = "int" }
+weights_mb = { type = "int", min = 0 }
+call_mb = { type = "int", min = 0 }
+fail = { type = "str" }
+fail_at = { type = "str", values = ["generate", "load"] }
+crash_at_step = { type = "int", min = 1 }
+exit_at_step = { type = "int", min = 1 }
+ignore_cancel = { type = "bool" }
+stdout_noise = { type = "bool" }
+gate = { type = "str" }
+gated = { type = "str" }
+look_ms = { type = "int" }
+revision = {}
+variant = {}
+dtype = {}
+offload = {}
+vae_tiling = {}

@@ -1189,7 +1189,7 @@ class UnknownModel(SettingRefused):
 def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     """The model an agent names, and the host it runs on, from the
     ``[models.*]`` and ``[hosts.*]`` tables the run sees."""
-    from wfpy import connectors
+    from wfpy import _engines, connectors
 
     source = options.get("source_path")
     name = str(spec.model or "").strip()
@@ -1204,12 +1204,12 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     if table is None:
         folder = Path(name).expanduser()
         if name == "fake" or name.startswith("fake:"):
-            table = connectors.ModelTable(name=name, engine="fake", model=name)
+            fake = _engines.fake()
+            table = connectors.ModelTable(name=name, engine="fake", model=name, runs_on=fake)
         elif folder.is_dir():
-            model = str(folder.resolve())
-            table = connectors.ModelTable(name=name, engine="diffusers", model=model)
+            table = _untabled(name, str(folder.resolve()), source)
         elif _HUB_ID.fullmatch(name):
-            table = connectors.ModelTable(name=name, engine="diffusers", model=name)
+            table = _untabled(name, name, source)
         else:
             # Any other name would be asked of the hub as a repository the
             # person never wrote as one: a table's name written wrong, or a
@@ -1221,6 +1221,8 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
                 "machine, and no hub id (org/name)"
                 + _granted_only("models", name, connectors.model_grants(source))
             )
+    if table.engine_fault is not None:
+        raise table.engine_fault
     hosts = connectors.load_hosts(source)
     host = hosts.get(table.host)
     if host is None:
@@ -1363,11 +1365,41 @@ def start_summary(spec: Any, options: dict[str, Any]) -> str:
     )
 
 
+def _untabled(name: str, model: str, source: Any) -> ModelTable:
+    """A model an agent names by a folder or a hub id, with no table: the
+    default engine's, which a project may keep a copy of."""
+    from wfpy import connectors
+
+    engine = connectors.DEFAULT_ENGINE
+    runs_on, fault = connectors._engine_of(name, engine, source, None, None)
+    return connectors.ModelTable(
+        name=name, engine=engine, model=model, runs_on=runs_on, engine_fault=fault
+    )
+
+
+def _table_in_force(table: ModelTable, revision: Any, variant: Any) -> dict[str, Any]:
+    """What an engine of a folder is given as its table: its values, and an
+    agent's own ``revision`` and ``variant`` where the table has none."""
+    values: dict[str, Any] = json.loads(table.values or "{}")
+    for key, value in (("revision", revision), ("variant", variant)):
+        if value is not None:
+            values.setdefault(key, value)
+    return values
+
+
 def _model_key(table: ModelTable, medium: str, revision: Any, variant: Any) -> str:
     """What makes two loaded models different. A call's options (prompt, size,
     steps, seed) are not in it: two agents that differ only by them share one."""
+    if table.runs_on is not None:
+        # The folder's real path: two projects may give one name to two
+        # folders. Every value of the table is what is loaded, but the name
+        # of the token's variable, which only a download reads.
+        values = _table_in_force(table, revision, variant)
+        values.pop("token_env", None)
+        folder = table.runs_on.folder
+        return json.dumps([table.engine, folder, _model_id(table), medium, values], sort_keys=True)
     fields = [table.engine, _model_id(table), revision, variant, table.dtype, medium]
-    fields += [table.offload, table.vae_tiling, list(table.settings)]
+    fields += [table.offload, table.vae_tiling, []]
     if table.dtype_parts:
         # A part at a dtype of its own is another load (the weights differ).
         fields.append([list(part) for part in table.dtype_parts])
@@ -1384,6 +1416,21 @@ def load_forms(medium: str, input_ports: dict[str, Any], options: dict[str, Any]
     return []
 
 
+def ask_of(
+    agent: str, spec: Any, input_ports: dict[str, Any], options: dict[str, Any]
+) -> dict[str, Any]:
+    """What an agent asks of its model whatever the firing, as an engine of a
+    folder is told it (``asks``): the roles of what it gives, and its options
+    but the seed and the roles, which are wfpy's."""
+    names = text_ports(input_ports, options)
+    given = prompt_template(spec).strip() or set(names) - negative_inputs(options, names)
+    return {
+        "agent": agent,
+        "inputs": [*(["text"] if given else []), *image_roles(input_ports, options).values()],
+        "options": {k: v for k, v in options.items() if k not in ("seed", "roles")},
+    }
+
+
 def load_request(
     resolved: Resolved,
     medium: str,
@@ -1391,11 +1438,27 @@ def load_request(
     variant: Any,
     download: bool,
     forms: list[str] | None = None,
+    asks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The ``load`` request of a model: what a firing sends, and what the
     run's estimate sends of each model it can ask for. ``forms`` are not in
-    the model's key: the agents of both forms share one load."""
+    the model's key: the agents of both forms share one load. Nor are
+    ``asks`` (`ask_of`), which say the same to an engine of a folder."""
     table = resolved.model
+    if table.runs_on is not None:
+        return {
+            "op": "load",
+            "key": _model_key(table, medium, revision, variant),
+            "engine": table.runs_on.host_said(_model_id(table)),
+            "name": table.name,
+            "model": _model_id(table),
+            "kind": medium,
+            "table": _table_in_force(table, revision, variant),
+            "asks": list(asks or []),
+            "download": download,
+            "tokenEnv": table.token_env,
+            "residency": resolved.residency,
+        }
     return {
         **({"forms": list(forms)} if forms else {}),
         "op": "load",
@@ -1412,7 +1475,6 @@ def load_request(
         "vaeTiling": table.vae_tiling,
         "download": download,
         "tokenEnv": table.token_env,
-        "settings": dict(table.settings),
         "residency": resolved.residency,
     }
 
@@ -1445,9 +1507,14 @@ class LocalModels:
         #: An agent whose model is no name the run can load (``UnknownModel``):
         #: each refuses the run before it starts (`refuse_unknown`).
         self.unknown: list[str] = []
+        #: Why a model's engine cannot be used: it is not there, its data file
+        #: has a mistake, or it was written for a newer wfpy
+        #: (``_engines.EngineRefused``). Each refuses the run too.
+        self.no_engine: list[str] = []
         #: The models loaded again in the run, by host's name: how many, and
         #: their loads' time in milliseconds.
         self.reloads: dict[str, list[int]] = {}
+        self._noted: set[tuple[str, str]] = set()
 
     @classmethod
     def of_plan(cls, plan: Any, options: dict[str, Any] | None = None) -> LocalModels:
@@ -1468,6 +1535,8 @@ class LocalModels:
     ) -> None:
         """Each local agent of *plan* and of its nested plans, said by its
         instance path (``nested/paint``, as a stop's line says a firing)."""
+        from wfpy._engines import EngineRefused
+
         if id(plan) in seen:
             return
         seen.add(id(plan))
@@ -1487,9 +1556,15 @@ class LocalModels:
                 revision = resolved.model.revision or agent_options.get("revision")
                 variant = resolved.model.variant or agent_options.get("variant")
                 forms = load_forms(medium, actor.meta.input_ports, agent_options)
-                load = load_request(resolved, medium, revision, variant, False, forms)
+                path = f"{within}{actor.name}"
+                asks = [ask_of(path, spec, actor.meta.input_ports, agent_options)]
+                load = load_request(resolved, medium, revision, variant, False, forms, asks)
             except UnknownModel as exc:
                 self.unknown.append(f"agent '{within}{actor.name}' ({actor.meta.name}): {exc}")
+                continue
+            except EngineRefused as exc:
+                if str(exc) not in self.no_engine:
+                    self.no_engine.append(str(exc))
                 continue
             except Exception as exc:  # noqa: BLE001 - said once; its firing fails with it
                 self.unread.append(f"agent '{within}{actor.name}' ({spec.model}): {exc}")
@@ -1497,19 +1572,23 @@ class LocalModels:
             models = self.by_host.setdefault(resolved.host, {})
             if load["key"] in models:
                 # Two agents of one model: the forms of both.
-                both = sorted({*models[load["key"]][0].get("forms", []), *forms})
+                before = models[load["key"]][0]
+                both = sorted({*before.get("forms", []), *forms})
                 load = {**load, **({"forms": both} if both else {})}
+                if "asks" in load:
+                    load["asks"] = [*before["asks"], *asks]
             models[load["key"]] = (load, resolved)
 
     def refuse_unknown(self) -> None:
         """Refuse the run, before anything fires, when an agent of it names
-        a model no table defines (or one that only a grant names): every
-        agent of every workflow the run holds, whether or not a firing would
-        reach it, as the estimate reads them. One line for each."""
-        if self.unknown:
+        a model no table defines (or one that only a grant names), or one
+        whose engine cannot be used: every agent of every workflow the run
+        holds, whether or not a firing would reach it, as the estimate reads
+        them. One line for each model of no table; one text for each engine."""
+        if self.unknown or self.no_engine:
             from wfpy import connectors
 
-            raise connectors.Refusal("\n".join(self.unknown))
+            raise connectors.Refusal("\n".join([*self.unknown, *self.no_engine]))
 
     def say_once(self, host: Any, generations: Any, prefix: str, timeout_s: float) -> None:
         """Ask ``host`` what the run's models of it take, and print it, the
@@ -1545,6 +1624,14 @@ class LocalModels:
                 say(f"{prefix} {line}")
         finally:
             latch.set()
+
+    def first_time(self, agent: str, note: str) -> bool:
+        """Whether the run has not said ``note`` of ``agent`` yet."""
+        with self._guard:
+            if (agent, note) in self._noted:
+                return False
+            self._noted.add((agent, note))
+            return True
 
     def note_reload(self, host: str, load_ms: int) -> None:
         """A model of the run was loaded again on ``host``, in ``load_ms``."""
@@ -1791,7 +1878,8 @@ def invoke_generation(
         # or a `wfpy models pull` before the run (which leaves nothing to do).
         download = bool(table.download or plan_options.get("allow_model_download"))
         forms = load_forms(medium, input_ports, options)
-        load = load_request(resolved, medium, revision, variant, download, forms)
+        asks = [ask_of(instance, spec, input_ports, options)]
+        load = load_request(resolved, medium, revision, variant, download, forms, asks)
         key = str(load["key"])
         local = plan_options.get("_wf_local_models")
         if isinstance(local, LocalModels):
@@ -1824,6 +1912,8 @@ def invoke_generation(
             "outputs": outputs,
             "parameters": {"instance": instance, "fireCount": fire_count, "attempt": attempt},
         }
+        if table.runs_on is not None:
+            request.update(name=table.name, model=_model_id(table), kind=medium)
         if loras:
             request["loras"] = [
                 {
@@ -1928,11 +2018,13 @@ def invoke_generation(
                 frames = _video_figures(item, asked, reply.get("framesRule"))
             # A video's each port is a call of its own, with its own time.
             took = item.get("ms", reply.get("inferenceMs", 0))
-            made = (
-                _sound_figures(item)
-                if medium == "audio"
-                else f"{item.get('width')}x{item.get('height')}{frames}"
-            )
+            if table.runs_on is not None and not {"width", "seconds"} & set(item):
+                # An engine that said nothing of what it wrote.
+                made = _size(item.get("sizeBytes"))
+            elif medium == "audio":
+                made = _sound_figures(item)
+            else:
+                made = f"{item.get('width')}x{item.get('height')}{frames}"
             say(
                 f"[wfpy][agent] {instance} generated {port}: {made}, seed {seeds[port]}, "
                 f"{took} ms (waited {reply.get('waitMs', 0)} ms)"
@@ -1949,6 +2041,11 @@ def invoke_generation(
         ):
             if field in loaded:
                 debug_meta[field] = loaded[field]
+        # What an engine of a folder says for the record (``job.record``), under
+        # a name of its own or one of those above, never over what wfpy says.
+        for facts in (loaded.get("record"), reply.get("record")):
+            for field, value in (facts or {}).items():
+                debug_meta.setdefault(str(field), value)
         if "peakMb" in reply:
             debug_meta["peakMb"] = reply["peakMb"]
         for field in ("vaeTiling", "framesAsked"):
@@ -1956,6 +2053,9 @@ def invoke_generation(
                 debug_meta[field] = reply[field]
         for note in reply.get("notes") or []:
             say(f"[wfpy][agent] {instance}: {note}")
+        for note in reply.get("notesOnce") or []:
+            if not isinstance(local, LocalModels) or local.first_time(instance, note):
+                say(f"[wfpy][agent] {instance}: {note}")
         if adapters:
             debug_meta["adaptersLoaded"] = adapters
         if loras:
@@ -2002,14 +2102,16 @@ def invoke_generation(
 
 def _remove_outputs(outputs: list[dict[str, Any]]) -> None:
     """Remove what a generation that was not delivered left at its outputs'
-    paths: each file, and the hidden parts a sound is written through
-    (`_model_host.sound_parts`), which a worker killed while it wrote them
-    leaves (its ffmpeg, on Linux, is killed with it)."""
-    from wfpy._model_host import sound_parts
+    paths: each file, the hidden file an engine of a folder writes in its
+    place (`_model_host.engine_part`), and the hidden parts a sound is
+    written through (`_model_host.sound_parts`), which a worker killed while
+    it wrote them leaves (its ffmpeg, on Linux, is killed with it)."""
+    from wfpy._model_host import engine_part, sound_parts
 
     for output in outputs:
         path = str(output["path"])
-        for each in (path, *sound_parts(path)):
+        part = engine_part(path)
+        for each in (path, *sound_parts(path), part, *sound_parts(part)):
             Path(each).unlink(missing_ok=True)
 
 
@@ -2471,6 +2573,14 @@ def _lora_not_cached(exc: Exception, instance: str, name: str, host: str, source
     return error
 
 
+def nothing_to_pull(table: ModelTable) -> str | None:
+    """Why ``wfpy models pull`` has nothing to do for a model of an engine of
+    a folder that downloads nothing; None for every other."""
+    if table.runs_on is None or table.runs_on.fetches():
+        return None
+    return f"the {table.engine} engine downloads nothing"
+
+
 def _pull_request(table: ModelTable, revision: str | None, download: bool) -> dict[str, Any]:
     return {
         "op": "pull",
@@ -2513,8 +2623,14 @@ def pull_model(
         )
     resolved = resolve(types.SimpleNamespace(model=name), {"source_path": workspace})
     table = resolved.model
-    if table.engine == "fake":
-        return {"cached": True, "engine": "fake", "files": 0, "bytes": 0, "downloaded": False}
+    if nothing_to_pull(table):
+        return {"cached": True, "engine": table.engine, "files": 0, "bytes": 0,
+                "downloaded": False, "nothingToPull": True}  # fmt: skip
+    if table.runs_on is not None:
+        raise ValueError(
+            f"this wfpy cannot fetch the files of the engine '{table.engine}' yet: put them in "
+            "the model's folder yourself"
+        )
     model_id = _model_id(table)
     if Path(model_id).is_absolute() and (download or discard or not asks):
         raise ValueError(
@@ -2563,7 +2679,7 @@ def lora_host(workspace: str, host: str | None = None) -> connectors.HostTable:
             {
                 t.host
                 for t in connectors.load_models(workspace).values()
-                if t.engine not in ("fake", "http")
+                if t.engine == connectors.DEFAULT_ENGINE
             }
         )
         if len(named) > 1:
@@ -2679,6 +2795,12 @@ def model_tables(workspace: str) -> dict[str, Any]:
                 **(
                     {"endpoint": t.endpoint, "api": t.api, "apiKeyEnv": t.api_key_env}
                     if t.engine == "http"
+                    else {}
+                ),
+                # Its engine cannot be used, and why.
+                **(
+                    {"engineMissing": True, "reason": str(t.engine_fault)}
+                    if t.engine_fault is not None
                     else {}
                 ),
             }
