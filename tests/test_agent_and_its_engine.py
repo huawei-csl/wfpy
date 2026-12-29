@@ -56,7 +56,7 @@ def generate(model, request, job):
 
 @pytest.fixture(autouse=True)
 def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("WFPY_CONNECTORS", str(tmp_path / "no-user-file.toml"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     for name in ("WFPY_MODEL_PYTHON", "HF_TOKEN"):
         monkeypatch.delenv(name, raising=False)
 

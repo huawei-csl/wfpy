@@ -1256,11 +1256,11 @@ def _unknown_model(name: str, tables: Any, source: Any) -> UnknownModel:
     """Any other name would be asked of the hub as a repository the person
     never wrote as one: a table's name written wrong, or a table that only
     grants (``connectors.model_grants``)."""
-    from wfpy import connectors
+    from wfpy import _engines, connectors
 
     key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
     has = f"The models here are {', '.join(sorted(tables))}." if tables else "There is none yet."
-    file = _home_path(connectors.file_to_write(source))
+    file = _engines._shown(connectors.file_to_write(source))
     granted = _granted_only("models", name, connectors.model_grants(source)).removeprefix("; ")
     return UnknownModel(
         f"There is no model called '{name}'.",

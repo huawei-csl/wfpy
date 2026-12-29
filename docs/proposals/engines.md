@@ -741,7 +741,7 @@ A plain dict. For every function but `generate`, `start` and `release`:
 | --- | --- |
 | `name`, `model`, `kind` | the table's name, its `model`, and `image`, `video` or `audio` |
 | `table` | the values in force for the keys of `[table]`: the table's, the user's and the workspace's files merged; and for `revision` and `variant`, where the table gives none, the agent's option |
-| `folder` | the model's folder: of its listed files, or what `look` said. A `look` is given it where a note says the model is here: then only the refusals are asked |
+| `folder` | the model's folder: of its listed files, or what `look` said. In the `weights_mb` of an estimate it is the folder of the listed files, or `None` for a model that only its engine's `look` finds. A `look` is given it where a note says the model is here: then only the refusals are asked |
 | `asks` | what agents ask of it: `agent`, `inputs` (roles), `options` as written. For a `load`, the agent of this firing alone; for a `look`, the run's agents of this model. A `look` for a command that has no agent (`models list --check`) has one ask with no `agent` |
 | `loras` | the LoRAs it will be used with: `name`, `model`, `revision`, `weight_name`, `file` |
 | `what` | `look` and `fetch` only: `"model"`, or `"lora"` for one LoRA, whose `name`, `model`, `revision` and `weight_name` these then are |
@@ -821,7 +821,9 @@ therefore reads the exception and not its class:
   `[table]`, a smaller `size` or `seconds` where they are in `[options]`. The
   model's process is ended, since the error can leave tensors on the device.
 - **Any other exception is `failed`**, `SystemExit` and `KeyboardInterrupt`
-  included, which command-line code reused as a library raises. The model is
+  included, which command-line code reused as a library raises. So are a
+  `job.Cancelled` where nothing was cancelled, and a code the contract does not
+  have. The model is
   not used again: its process is ended, and its next firing loads it anew, as
   today.
 - The reply's error says the line of the engine's own code that failed, in
@@ -873,7 +875,23 @@ device, and what a call borrows is given back.
 An engine that uses no PyTorch and calls no `job.holds` is counted by its
 `weights_mb`, and by nothing if it has none. `wfpy engines check` says so.
 
-A library's prints go to the host's stderr, as today.
+**What an engine or its library prints** goes to the host's log, which
+`--verbose` shows, a line at a time and before each reply. What a process has
+not ended a line of, or not flushed below Python, is lost only where the process
+is killed: a cancel past its grace, a time limit, a stop of the run at once.
+
+**What an engine answers is held to its shape.** A `weights_mb` that is no
+number, or a `look` that is no dict, is the engine's fault and is said with its
+name and the function. A fact of `job.wrote` or `job.record` is a number, a text,
+or a list or a dict of them. A number of a library's class (numpy, a tensor of
+one element) is read as a number. A fact wfpy cannot read, or one of a port the
+agent does not have, is left out and said in one line: a finished generation is
+never lost for what was said about it. A folder or a link in the place of an
+output is refused, and removed.
+
+**An engine may start processes and threads.** A process that it forks holds
+none of wfpy's pipes, so the end of the model's process is heard at once,
+whatever helper outlives it. `job.room` may be asked from any thread.
 
 ### Files beside `engine.py`
 
@@ -887,8 +905,10 @@ from .video import read_frames
 ```
 
 `sys.path` is not changed. So a file of the engine named `json.py` does not
-hide the standard library's. Python writes its `__pycache__` in the folder, as
-for any module. The model's process holds one engine and one model, so two
+hide the standard library's. No bytecode of the engine's own files is read or
+written: Python knows that bytecode is old by the time and the size of the file,
+and would run the old code after an edit made within the same second. A library
+installed inside the folder is imported as any other. The model's process holds one engine and one model, so two
 engines cannot meet in it.
 
 ## Finding an engine
@@ -1188,7 +1208,7 @@ wfpy's. When a look says yes, wfpy writes in its own cache folder
 (`~/.cache/wfpy/ready/`):
 
 - what was asked: the engine's folder and the times of its files (but
-  `__pycache__`, which Python writes there), the table without `token_env`, the
+  a `__pycache__`), the table without `token_env`, the
   host's Python, the variables of `cache_env`;
 - the size of each path in `files`, where it links to, and the hash of those up
   to 64 KB;
@@ -1299,9 +1319,6 @@ what to run it with. `--allow-model-download` lets it fetch.
 | a refusal | an option out of bounds is refused before the model is asked; one the engine refuses keeps the model |
 | the release | the model is dropped, loads again, and generates again |
 | memory | what `weights_mb` said against what the load took, where wfpy can measure |
-
-It runs with no `__pycache__` written or read, so that an edit made in the same
-second is what runs.
 
 It prints a line for each: `ok`, `failed` with what to do, or `not checked`
 with why (the model is not here, no package, no input given). It exits with 1
