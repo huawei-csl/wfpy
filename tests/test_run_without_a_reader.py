@@ -210,11 +210,14 @@ class _Piped:
     count = 0
     started: list[_Piped] = []
 
-    def __init__(self, tmp_path: Path, code: str, args: list[str]) -> None:
+    def __init__(
+        self, tmp_path: Path, code: str, args: list[str], stdin: int | None = None
+    ) -> None:
         _Piped.count += 1
         self.stacks = tmp_path / f"stacks-{_Piped.count}.txt"
         self.proc = subprocess.Popen(
             [sys.executable, "-c", _BOOT + code, str(BOUND_S), str(self.stacks), *args],
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=_env(tmp_path),
@@ -238,12 +241,6 @@ class _Piped:
 
     def _drain(self, name: str, stream: Any) -> None:
         self.read[name] = stream.read()
-
-    def interrupt(self, times: int) -> None:
-        for n in range(times):
-            if n:
-                time.sleep(0.05)
-            os.killpg(self.pid, signal.SIGINT)
 
     def ended(self) -> int:
         try:
@@ -277,7 +274,7 @@ def _end_children() -> Any:
 
 
 def _wfpy(tmp_path: Path, *args: str) -> _Piped:
-    return _Piped(tmp_path, "from wfpy.cli import main; main()", ["wfpy", *args])
+    return _Piped(tmp_path, _MARKED + "from wfpy.cli import main; main()", ["wfpy", *args])
 
 
 def _until(ready: Any, child: _Piped, what: str) -> None:
@@ -327,6 +324,9 @@ def _resumed(
 
 
 def _run_held(tmp_path: Path, signals: int, closed: tuple[str, ...]) -> tuple[_Piped, Path, Path]:
+    """The firing is let go once the run has had each SIGINT, never before:
+    on a loaded machine one sent and not yet handled found the run finished
+    (12 ms late were enough)."""
     source = _project(tmp_path)
     out = tmp_path / "out"
     child = _wfpy(
@@ -335,7 +335,7 @@ def _run_held(tmp_path: Path, signals: int, closed: tuple[str, ...]) -> tuple[_P
     )  # fmt: skip
     _until((tmp_path / "marks" / "held").exists, child, "the firing held")
     child.close(*closed)
-    child.interrupt(signals)
+    _requests(child, tmp_path, signals)
     if signals < 2:
         # After two, the process ends with the firing still held.
         _release(tmp_path)
@@ -658,7 +658,7 @@ def test_a_model_host_after_the_reader_went(tmp_path: Path, signals: int) -> Non
     hosts = _hosts_of(child.pid)
     assert len(hosts) == 1, hosts
     child.close("stdout", "stderr")
-    child.interrupt(signals)
+    _requests(child, tmp_path, signals)
     (gate / "generate.open").touch()
     code = child.ended()
     run_dir = out / "r"

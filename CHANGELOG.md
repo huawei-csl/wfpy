@@ -1381,6 +1381,28 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- `wfpy run` into a pipe or a file: a line reached its reader late, an
+  agent's `start` line or a task's `print` only when 8 KiB had gathered or
+  the next flush came, which in an editor was the end of a generation of a
+  minute (68 s of silence in a real run). It was so in every release. Each
+  line is now delivered as it is said: wfpy's own by a flush of its own,
+  under a program that calls `run()` too, and under `wfpy run` a task's
+  prints as well, since its streams are written a line at a time, as on a
+  terminal, a line of bytes given to `sys.stdout.buffer` too. Text whose
+  line is not ended still waits for its end or a flush. A program that
+  calls `run()` keeps its streams as they are. Its cost is a write for each
+  line: a million prints into a pipe took 8.2 s on a loaded machine, and
+  1.4 s before.
+- A `wfpy run` whose reader had stopped reading without going (a pager on
+  its first page, its pipe full) could not be stopped: two Ctrl-C did not
+  end it, nor did any number of them once its firing had ended after one,
+  since the stop, or the command's last line, waited for good behind a
+  write that was blocked. No write is now waited for so after a Ctrl-C.
+  After a second one the run's record is written and the process ends
+  within 3 seconds, the bound a stop at once has with any reader, also
+  while an agent's question is open. After one, once its firings have
+  ended, the process waits 5 seconds at most for a reader to take the
+  outputs and the last line, and another Ctrl-C ends it at once.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its
