@@ -1282,12 +1282,17 @@ and Claude Code a turn as well.
 - Six Cosmos pipeline classes build `CosmosSafetyChecker` at their start,
   which without `cosmos_guardrail` raises once every weight is read: said
   before any weight as a package of `CLASS_PACKAGES`, in words that say the
-  load, not a prompt, fails. A pipeline whose call needs an argument no
-  agent gives (Cosmos 2.5 Transfer's `controls`, WanAnimate's, Lucy Edit's,
-  SkyReels-V2 video-to-video's) is refused where its class is read, naming
-  the argument.
+  load, not a prompt, fails, and that, installed, the package downloads
+  models of its own that wfpy does not show. A pipeline whose call, the one
+  wfpy makes, needs an argument no agent gives (Cosmos 2.5 Transfer's
+  `controls`, WanAnimate's, Lucy Edit's, SkyReels-V2 video-to-video's) is
+  refused before the download, naming the input (`refusals` kind
+  `inputs`); an image class is read by the auto class an image agent calls,
+  so Kandinsky 2.2's, Wuerstchen's and Stable Cascade's are not refused. A
+  Wan size of sides the model does not take is refused before the download
+  too (kind `size`).
 - LTX-2 makes sound with its video, which a video agent does not keep: the
-  run and `inspect` say its .mp4 is silent.
+  run says once, and `inspect` says, that the agent's .mp4 has no sound.
 - A package a pipeline class calls at every prompt outside diffusers'
   check that it is installed is said before the load. Wan's image-to-video
   class (and VACE's, video-to-video's, SkyReels-V2's, Helios's,
@@ -1302,12 +1307,10 @@ and Claude Code a turn as well.
   `packages`, or `image-to-video` for the form's need alone) and `wfpy
   models inspect` (`packages`: each class, its form, the package and
   whether the host has it; a form whose class lacks it is refused as its
-  load is). `ftfy` is in `wfpy[local]`. A run's check of a model it may
-  download reads the hub's index of it where its host's interpreter lacks
-  such a package (read without a host: a look at the specs in that
-  interpreter), so a text agent of such a
-  class is refused before the download, as `models needed` says with and
-  without `--sizes`. A package present but broken at its import, which a
+  load is). `ftfy` is in `wfpy[local]`. A run's check reads the hub's
+  index and configs of every model it would download, so a text agent of
+  such a class is refused before the download, as `models needed --sizes`
+  says. A package present but broken at its import, which a
   look at its spec passes, is said by the load before any weight: it
   imports its classes first.
 - The words of a run refused before it starts, and of `models needed` and

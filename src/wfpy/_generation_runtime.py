@@ -1910,8 +1910,16 @@ def invoke_generation(
         if isinstance(unused, dict):
             say(f"[wfpy][agent] {instance}: {_negative_unused(unused)}")
         dropped = reply.get("soundDropped")
-        if isinstance(dropped, str):
-            say(f"[wfpy][agent] {instance}: {dropped}")
+        if isinstance(dropped, dict):
+            # Once a run for each agent: every firing would say the same.
+            said_once = getattr(generations, "said_once", None)
+            if said_once is None or ("soundDropped", instance) not in said_once:
+                from wfpy._model_host import _sound_dropped
+
+                words = _sound_dropped(str(dropped.get("pipeline")), f"{instance}'s")
+                say(f"[wfpy][agent] {instance}: {words}")
+                if said_once is not None:
+                    said_once.add(("soundDropped", instance))
             debug_meta["soundDropped"] = dropped
         response = {"outputs": {port: str(written[port]["path"]) for port in written}}
         return json.dumps(response), [], None, debug_meta

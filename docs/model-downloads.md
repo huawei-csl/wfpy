@@ -298,7 +298,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   Helios's, ChronoEdit's and PRX's call `ftfy` at every prompt, and six
   Cosmos classes build `cosmos_guardrail`'s safety checker at their start;
   such a model would load whole and fail at its first prompt or at the end
-  of its load), with the
+  of its load; `fetches` says what such a package downloads itself once
+  installed, which wfpy does not show), `inputs` where the call wfpy makes
+  for the model's class needs an argument no agent gives
+  (`_model_host.NEVER_GIVEN`: `arguments`), and `size` where a video agent's
+  `options["size"]` has sides its model does not take (`multiple`, `asked`
+  and `takes` by agent), with the
   line that installs it; a package of the image-to-video form alone is said
   under `image-to-video`, an agent that gives no reference being no
   refusal. The packages are the host's interpreter's to say, so a model of
@@ -307,19 +312,22 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   where the answer needs the library, a CogVideoX class, in the model's own
   process), and, for a model not in the cache, from the hub's configs as
   `inspect` reads them, no weight fetched, only where the reading may ask
-  the hub: a run's check where the run may download it (for a model its
-  agents ask a reference or a dtype of, and for every other model only
-  where the host's interpreter lacks a package of `CLASS_PACKAGES`, which
-  wfpy reads without a host (a look at the specs in that interpreter): only
-  the class in the model's index says whether its load needs it), and
-  `--sizes` (for every model not here: its index and, where asked, its
+  the hub: a run's check, for every model the run would download, and
+  `--sizes`, for every model not here (its index and, where asked, its
   configs); `refusedUnread` says why a look could not be made, and refuses
-  nothing; `hubLooked` is true where the hub was read.
-  Without `--sizes` the command asks the hub only where a host lacks such a
-  package, as the run does, so a model not here that a run may download
-  and whose load is asked something says `refusedUnread` (the hub was not
-  asked): the run's own check reads the hub and may refuse it, which
-  `--sizes` says before the run.
+  nothing; `hubLooked` is true where the hub was read. A run whose models
+  are all in the cache asks the hub nothing (a model with no note of the
+  library's verdict is looked at by its host before the run, in the
+  worker its first load then uses). A run offline (`HF_HUB_OFFLINE` in its
+  host's environment) with a model missing that it may download: the look
+  is not made (`refusedUnread`, which refuses nothing), and the firing
+  fails with `HF_HUB_OFFLINE=1 in the environment of host 'default'
+  forbids the download of the model ...`; one it may not download is
+  refused as missing before the run.
+  Without `--sizes` the command asks the hub nothing, so a model not here
+  that a run may download says `refusedUnread` (the hub was not asked):
+  the run's own check reads the hub and may refuse it, which `--sizes`
+  says before the run.
 - `refusals`: each refusal of `refusedAtLoad` in the words a person reads,
   one object each, from which the text of the run's refusal and of `list
   --check` is made (so the two never differ):

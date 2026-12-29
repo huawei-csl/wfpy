@@ -2241,13 +2241,15 @@ def test_every_look_and_download_asks_for_safetensors_and_no_code(
     # In the host and in its download process.
     assert len({entry["pid"] for entry in asked}) == 2
     assert all(e["disabled"] == {"implicit_token": "1", "telemetry": "1"} for e in asked)
-    # The run's estimate looks into the cache (it downloads nothing), then
-    # the load: a look into the cache, the download, and the look after it.
+    # The run's check before it starts looks into the cache (the model is
+    # not there: it reads the hub's index and configs, no weight), then the
+    # load: a look into the cache, the download, and the look after it.
     assert [entry["local_files_only"] for entry in asked if "local_files_only" in entry] == [
         True,
         True,
+        True,
     ]
-    assert len(asked) == 3
+    assert len(asked) == 4
     for entry in asked:
         assert entry["use_safetensors"] is True and entry["trust_remote_code"] is False
         assert entry["token"] is False and entry["variant"] == "fp16"
@@ -7239,7 +7241,7 @@ def test_list_check_reads_what_a_load_refuses_with_no_process_of_a_model(
 
 def _moved_by(model: str) -> Any:
     @agent(prompt="the cabin", transport="local", model=model,
-           options={"steps": 1, "frames": 9, "size": "64x48"})  # fmt: skip
+           options={"steps": 1, "frames": 9, "size": "64x64"})  # fmt: skip
     class Animate:
         class Ports:
             Reference = Port[File](direction="in", ext=".png")
@@ -7421,17 +7423,18 @@ def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_ever
     """A model whose own class calls ftfy unguarded (`CLASS_PACKAGES`), given
     to a text agent (nothing of its load asked), on a host without ftfy: a
     repository the run may download and a folder alike, the run is refused
-    before any download or weight, and ``models needed`` says the same with
-    and without ``--sizes`` (the run's check asks the hub only because the
-    host lacks a package, `HUB_LOOK_IF_LACKING`); the estimate says it; on a
-    host with ftfy all three start, and the hub is not asked."""
+    before any download or weight (the run's check reads the hub for every
+    model it would download), and ``models needed`` says the same, with
+    ``--sizes`` for the repository (without it the hub is not asked, and the
+    repository says ``refusedUnread``); the estimate says it; on a host with
+    ftfy all three start, and ``needed`` asks the hub nothing."""
     from wfpy._models_needed import ModelsMissing
 
     _published_video(tmp_path, "org/i2v", cls="WanImageToVideoPipeline", **WAN_TI2V)
     folder = _video_pipeline(tmp_path / "models" / "i", cls="WanImageToVideoPipeline", **WAN_TI2V)
     tables = f'[models.hubi]\nmodel = "org/i2v"\n[models.here]\nmodel = {json.dumps(str(folder))}\n'
     source = _project(tmp_path, no_ftfy_python, tables, download=True)
-    options = {"steps": 1, "frames": 9, "size": "64x48"}
+    options = {"steps": 1, "frames": 9, "size": "64x64"}
     for model in ("hubi", "here"):
         with pytest.raises(ModelsMissing) as error:
             _run(_video_flow(_director(model, exts=(".gif",), options=options)), tmp_path, source)
@@ -7454,9 +7457,14 @@ def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_ever
         Path(films[model]).write_text(_film_source(model))
         capsys.readouterr()
         for sizes in ((), ("--sizes",)):
-            assert _cli(monkeypatch, "models", "needed", films[model], "--json", *sizes) == 1
+            status = _cli(monkeypatch, "models", "needed", films[model], "--json", *sizes)
             said = json.loads(capsys.readouterr().out)
             (row,) = said["needed"]
+            if model == "hubi" and not sizes:
+                assert status == 0 and said["startsRun"] is True, said
+                assert row["refusedUnread"].startswith("the hub was not asked"), row
+                continue
+            assert status == 1, said
             assert (said["startsRun"], said["refused"]) == (False, [model]), (sizes, said)
             (refusal,) = row["refusals"]
             assert (refusal["kind"], refusal["agent"]) == ("packages", None)
@@ -10314,15 +10322,26 @@ def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
 ) -> None:
     """LTX-2's call gives the sound it made beside the frames
     (``LTX2PipelineOutput.audio``): a video agent keeps the frames, and the
-    run says in one line that the .mp4 is silent."""
+    run says once, of two firings, that the agent's .mp4 has no sound."""
     source = _project(tmp_path, stub_python, _video_model(tmp_path, cls="LTX2Pipeline"))
     options = {"steps": 1, "frames": 9, "size": "64x64"}
-    out = _run(_video_flow(_director(options=options)), tmp_path, source)
-    assert Path(out["Video"][0]).read_bytes().startswith(_HEADS[".mp4"])
-    assert (
-        "[wfpy][agent] f: this model (LTX2Pipeline) makes sound with its video, and a video "
-        "agent of wfpy keeps only the frames: its .mp4 is silent"
-    ) in capsys.readouterr().out
+    Subjects, Director = _subjects("waves", "rain"), _director(options=options)
+
+    @workflow(outputs={"Video": File})
+    def film() -> None:
+        s, f = Subjects(), Director()
+        connect(s.Out, f.Subject)
+        connect(f.Video, "Video")
+
+    out = _run(film, tmp_path, source)
+    assert len(out["Video"]) == 2
+    printed = capsys.readouterr().out
+    line = (
+        "[wfpy][agent] f: this model makes sound with its video, but a video agent keeps only "
+        "the picture, so f's .mp4 has no sound. Detail: LTX2Pipeline gives its sound as "
+        "`audio`, which wfpy does not write."
+    )
+    assert printed.count(line) == 1, printed
 
 
 def test_wan_2_2_ti2v_takes_sides_of_32_and_says_so(tmp_path: Path, stub_python: str) -> None:

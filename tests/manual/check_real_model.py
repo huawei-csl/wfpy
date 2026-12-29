@@ -693,6 +693,7 @@ def drift() -> int:
             differences.append(f"{module_name} no longer says {text!r}")
     checked += 1
     differences += _wan_defaults_hold(host)
+    differences += _never_given_hold(host)
     checked += 1
     differences += _unguarded_packages_hold(host)
     differences += _lazy_import_error_holds()
@@ -913,6 +914,52 @@ def _raises_import_error(cls: ast.ClassDef) -> bool:
     )
 
 
+def _never_given_hold(host: Any) -> list[str]:
+    """`_model_host.NEVER_GIVEN` against the library: for each pipeline
+    class diffusers exports, the class wfpy calls for it (the auto
+    text-to-image class's where it has one, an image agent's; else its own,
+    a video or sound agent's) and the arguments that call takes with no
+    default and no agent gives; and the image-to-image and inpainting forms
+    of each auto class, which need no more."""
+    import diffusers
+
+    makes_sound = getattr(host, "_makes_sound", lambda cls: False)
+    found: dict[str, tuple[str, ...]] = {}
+    said = []
+    for name in sorted(dir(diffusers)):
+        if not name.endswith("Pipeline") or name == "DiffusionPipeline":
+            continue
+        try:
+            cls = getattr(diffusers, name)
+        except Exception:  # noqa: BLE001 - a dummy of a missing backend
+            continue
+        if not isinstance(cls, type):
+            continue
+        called = cls
+        if not host._makes_frames(cls) and not makes_sound(cls):
+            auto = host._auto_class(diffusers, "text-to-image", name)
+            if auto is not None:
+                called = auto
+                for form in ("image-to-image", "inpainting"):
+                    made = host._auto_class(diffusers, form, auto.__name__)
+                    if made is not None and host._arguments_never_given(made):
+                        said.append(
+                            f"the {form} form of {name} ({made.__name__}) needs "
+                            f"{host._arguments_never_given(made)}, which NEVER_GIVEN does not hold"
+                        )
+        never = tuple(host._arguments_never_given(called))
+        if never:
+            found[name] = never
+    if found != host.NEVER_GIVEN:
+        for name in sorted(set(found) | set(host.NEVER_GIVEN)):
+            if found.get(name) != host.NEVER_GIVEN.get(name):
+                said.append(
+                    f"{name}: the call wfpy makes needs {found.get(name)}, NEVER_GIVEN says "
+                    f"{host.NEVER_GIVEN.get(name)}"
+                )
+    return said
+
+
 def _unguarded_packages_hold(host: Any) -> list[str]:
     """`_model_host.CLASS_PACKAGES` against the library: each class of
     diffusers' pipelines whose module's helpers use a guarded import
@@ -931,7 +978,7 @@ def _unguarded_packages_hold(host: Any) -> list[str]:
     # A class wfpy refuses before any weight (a call that needs an argument
     # no agent gives) needs no entry.
     for name in list(library):
-        if host._arguments_never_given(getattr(diffusers, name, None)):
+        if name in host.NEVER_GIVEN:
             library.pop(name)
     table = {name: {module for module, _ in needs} for name, needs in host.CLASS_PACKAGES.items()}
     said = []

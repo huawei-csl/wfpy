@@ -3090,16 +3090,29 @@ held to the library by the drift check); `cosmos_guardrail` is one six Cosmos
 classes make at their start (`MADE_AT_THE_LOAD`: their `__init__` builds a
 `CosmosSafetyChecker` where the folder gives none, and diffusers' stand-in of
 that class without the package raises ImportError once every weight is
-read; the drift check's second reading finds them). It is not looked for
-before a run that may download a model (`NOT_LOOKED_FOR_BEFORE_A_RUN`: almost
-no host has it, and every such run would ask the hub first): the load says
-it before any weight, and so do `models needed --sizes` and `inspect`. A
-class whose call has no default for an argument an agent never gives (a
-prompt, a picture and a mask are what it gives: Cosmos 2.5 Transfer's
-`controls`, WanAnimate's `pose_video` and `face_video`, Lucy Edit's and
-SkyReels-V2 video-to-video's `video`) is refused where its class is read
-(`_arguments_never_given`, `unsupported-pipeline`), by the load, `inspect`
-and `search`, naming the argument, and has no entry. A host without it is told before
+read; the drift check's second reading finds them). Installed,
+`cosmos_guardrail` 0.3.2 downloads models of its own when the pipeline is
+made (`nvidia/Cosmos-1.0-Guardrail`, whose face filter is a `.pth` file read
+by `torch.load`, and `Qwen/Qwen3Guard-Gen-0.6B`, by `snapshot_download` and
+`from_pretrained`, read in its source), which wfpy neither shows nor bounds:
+the refusal's fix says so (`FETCHES_AT_THE_LOAD`, the facts' `fetches`). A
+class whose call, the one wfpy makes, has no default for an argument an
+agent never gives (a prompt, and a picture or a mask, are what it gives:
+Cosmos 2.5 Transfer's `controls`, WanAnimate's `pose_video` and
+`face_video`, Lucy Edit's and SkyReels-V2 video-to-video's `video`) is in
+`NEVER_GIVEN`, a table of the standard library the drift check holds to the
+library's signatures. The call wfpy makes is the auto text-to-image class's
+for a class that has one, an image agent's (Kandinsky 2.2's, Wuerstchen's
+and Stable Cascade's combined pipelines take a prompt alone, so their
+decoders are not refused), and the class's own otherwise. Such a class is
+refused before any weight and any download (`refused_before_load`, kind
+`inputs`), by the load (`unsupported-pipeline`), `inspect` and `search`,
+naming the input, and has no entry. A Wan size whose sides are not
+multiples of what its configs give (`wan_size_factor`) is refused the same
+way, kind `size`, for each video agent that gives `options["size"]` (the
+request's `frameSizes`). A run that may download a model reads the hub's
+index and configs of every model it would download, whatever its agents
+ask, and asks every refusal before the load of what it read. A host without it is told before
 the load, by the check before a run, `models needed`, `list --check`,
 `inspect` (`packages`) and the load itself (`engine-missing`), with the
 line that installs it.
@@ -3712,10 +3725,11 @@ the count written, and no rule.
 
 **A video model's own sound.** LTX-2's call gives the sound it made with the
 frames (`LTX2PipelineOutput.audio`, from its `audio_vae` and `vocoder`). A
-video agent keeps only the frames: the reply says `soundDropped`, the run
-prints one line (`this model (LTX2Pipeline) makes sound with its video, and
-a video agent of wfpy keeps only the frames: its .mp4 is silent`), and
-`inspect` says the same (`soundDropped`, a `sound:` line) for a video model
+video agent keeps only the frames: the reply says `soundDropped`
+(`{"pipeline": ...}`), the run prints one line once a run for each agent
+(`f: this model makes sound with its video, but a video agent keeps only the
+picture, so f's .mp4 has no sound. Detail: LTX2Pipeline gives its sound as
+`audio`, which wfpy does not write.`), and `inspect` says the same (`soundDropped`, a `sound:` line) for a video model
 whose index names either part (`VIDEO_SOUND_PARTS`). Keeping it needs three
 things this version has not: the waveform at the vocoder's rate written
 beside the frames (the sound writer of audio agents), the .mp4 made with

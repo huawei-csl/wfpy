@@ -28,8 +28,6 @@ import functools
 import json
 import os
 import shlex
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Callable, ParamSpec, TypeVar
 
@@ -220,6 +218,12 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 entry.asks["forms"] = sorted({*entry.asks.get("forms", []), *forms})
             if table.dtype_parts:
                 entry.asks["dtypeParts"] = dict(table.dtype_parts)
+            if medium == "video" and agent_options.get("size"):
+                # A size its model's sides may not take: its configs say
+                # before any weight (`_model_host.wan_size_factor`).
+                sizes = dict(entry.asks.get("frameSizes") or {})
+                sizes[instance] = str(agent_options["size"])
+                entry.asks["frameSizes"] = sizes
             if entry.asks_the_load:
                 # Asked with the model: what its load would refuse refuses
                 # the run as a missing model does.
@@ -455,91 +459,30 @@ def check(
 
 
 def _look_on_the_hub(needed: Needed, *, every: bool = False, asked: bool = True) -> None:
-    """A model not in the cache that a run may download, asked of the hub's
-    index and configs (``hubLook``, as ``inspect`` reads them, no weight
-    fetched) where its load would be asked something (a reference, a dtype
-    by part; ``asked``), and every other only where its host's interpreter
-    lacks a package a class calls unguarded (`lacks_a_class_package`: only
-    the class in the model's index says whether its load needs it). With
-    ``every`` (``models needed --sizes``) every model is read; a run looks
-    as the default does, and ``models needed`` without ``--sizes`` with
-    ``asked`` false (the hub only for a missing package)."""
-    lacking: dict[str, bool] = {}
+    """Each model a run may download asked of the hub's index and configs
+    where it is not in the cache (``hubLook``, as ``inspect`` reads them, no
+    weight fetched): what its load would refuse is said before the download
+    of gigabytes, for every refusal before the load (`_model_host.
+    refused_before_load`). A model in the cache is read where it is. With
+    ``every`` (``models needed --sizes``) every model is read; ``models
+    needed`` without ``--sizes`` (``asked`` false) asks the hub nothing, and
+    says such a model ``refusedUnread`` (`hub_not_asked`)."""
     for entry in needed.entries:
         if entry.request is not None and entry.row["kind"] == "model" and not entry.held_back:
-            if every or (asked and entry.asks_the_load):
+            if every or asked:
                 entry.request["hubLook"] = True
-            elif entry.row.get("engine") == "diffusers" and lacks_a_class_package(
-                entry.host, lacking
-            ):
-                entry.request["hubLook"] = True
-
-
-#: The standard library's look, in a host's interpreter, at the modules of
-#: `_model_host.CLASS_PACKAGES` (their specs; nothing imported).
-_SPECS_LOOK = (
-    "import importlib.util, json, sys\n"
-    "def found(m):\n"
-    "    try:\n        return importlib.util.find_spec(m) is not None\n"
-    "    except (ImportError, ValueError):\n        return False\n"
-    "print(json.dumps([m for m in json.loads(sys.argv[1]) if not found(m)]))\n"
-)
-
-
-#: The longest the look at another interpreter's packages may take.
-SPECS_LOOK_S = 30.0
-
-
-def lacks_a_class_package(spec: Any, seen: dict[str, bool]) -> bool:
-    """Whether the interpreter of the host ``spec`` lacks a package a
-    pipeline class calls unguarded (`_model_host.CLASS_PACKAGES`), read
-    without a host: in this process where it is wfpy's own interpreter,
-    else by a look of the standard library in that interpreter (``-I``, as
-    a host runs), a child started as every child of wfpy is
-    (`_child_group.run`: a session of its own, stdin the null device, held
-    by the warden), bounded by `SPECS_LOOK_S`. A look that cannot start,
-    fails or does not answer within it counts as lacking nothing: the check
-    asks the hub nothing for it, and the model's load says a missing
-    package before any weight is read, as it does where no check ran. A
-    Ctrl-C during the look ends the look's child (the helper kills its
-    group) and is raised. ``seen`` keeps each interpreter's answer."""
-    from wfpy import _child_group, _model_host
-    from wfpy._model_host_client import host_python
-
-    python = host_python(getattr(spec, "python", None))
-    if python in seen:
-        return seen[python]
-    modules = sorted(
-        {m for needs in _model_host.CLASS_PACKAGES.values() for m, _ in needs}
-        - set(_model_host.NOT_LOOKED_FOR_BEFORE_A_RUN)
-    )
-    # A venv's interpreter is a link to its base's: the path, not where it
-    # leads, names the packages it has.
-    if os.path.abspath(python) == os.path.abspath(sys.executable):
-        lacking = any(not _model_host._found(m) for m in modules)
-    else:
-        try:
-            looked = _child_group.run(
-                [python, "-I", "-c", _SPECS_LOOK, json.dumps(modules)],
-                capture_output=True, text=True, timeout=SPECS_LOOK_S,
-            )  # fmt: skip
-            lacking = looked.returncode == 0 and json.loads(looked.stdout or "[]") != []
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            lacking = False
-    seen[python] = lacking
-    return lacking
 
 
 def hub_not_asked(needed: Needed) -> None:
     """``models needed`` without ``--sizes`` asks the hub nothing: a model
-    not here that a run may download, and whose load is asked something
-    (a reference, a dtype by part), is said ``refusedUnread``, since the
-    run's own check reads the hub's configs of it and may refuse it."""
+    not here that a run may download is said ``refusedUnread``, since the
+    run's own check reads the hub's index and configs of it and may refuse
+    it before the download."""
     for entry in needed.entries:
         row = entry.row
         if (
             entry.request is not None
-            and entry.asks_the_load
+            and row["kind"] == "model"
             and not entry.held_back
             and row.get("state") == NOT_HERE
             and not row.get("refusedAtLoad")
@@ -768,7 +711,7 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
     """Each refusal of a model's load (``refusedAtLoad``) as a person reads
     it, one object each (``refusals`` in ``models needed --json`` and
     ``list --check --json``): ``kind`` (``image-to-video``, ``dtype``,
-    ``packages``), ``agent`` (the agent refused, or None where the refusal
+    ``packages``, ``inputs``, ``size``), ``agent`` (the agent refused, or None where the refusal
     is the model's, any agent of it, or no agent is named, as in ``list
     --check``), ``agents`` (the model's agents in the workflow), ``model``
     (the table's name), ``reason`` (plain sentences: who, and what is
@@ -824,9 +767,11 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
                         command=facts.get("install"))  # fmt: skip
             else:
                 install = facts.get("install")
-                one(kind, None, f"{who(None, '')} {missing}.",
-                    f"Install {them} with: {install}" if install else f"Install {them}.",
-                    command=install)  # fmt: skip
+                fix = f"Install {them} with: {install}" if install else f"Install {them}."
+                if facts.get("fetches"):
+                    # "Install it" is not the end of it: said before it.
+                    fix += f" {facts['fetches']}"
+                one(kind, None, f"{who(None, '')} {missing}.", fix, command=install)
         elif kind == "image-to-video":
             check = "wfpy models inspect <org/name> --task image-to-video"
             for agent in (row.get("referenceFrom") or agents) if by_agent else [None]:
@@ -868,6 +813,21 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
                     else f'Give the model one dtype (dtype = "bfloat16" in {table}).'
                 )
             one(kind, None, reason, fix)
+        elif kind == "inputs":
+            listed = " and ".join(repr(a) for a in facts.get("arguments") or [])
+            one(kind, None,
+                f"{who(None, '')} It needs {listed} every time it makes something, which a "
+                "wfpy agent cannot give: an agent gives a prompt, and a picture or a mask.",
+                "Choose another model.")  # fmt: skip
+        elif kind == "size":
+            multiple = facts.get("multiple")
+            nearest = dict(facts.get("takes") or {})
+            for agent, size in sorted(dict(facts.get("asked") or {}).items()):
+                use = " or ".join(nearest.get(agent) or [])
+                one(kind, agent,
+                    f"{who(agent)} This model makes frames whose sides are multiples of "
+                    f"{multiple}, and '{agent}' asks for {size}.",
+                    f"Use {use} in options['size'] of '{agent}'.")  # fmt: skip
         else:
             one(kind, None, f"{who(None)}", "Read the detail.")
     return said
