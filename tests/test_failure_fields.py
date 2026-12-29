@@ -480,6 +480,9 @@ def test_a_variable_a_table_names_is_in_no_field_whatever_it_is_called() -> None
     assert fields["reason"] == (
         "token_env names ..., or ..., or ...; the token of MY_CARD is a KEY"
     )
+    # A mask names its variable, in small letters too; `<card>` is no mask.
+    fields = fields_of(_failed(ModelHostError("failed", "it sent <moon_token> to <card>")))
+    assert fields["reason"] == "it sent ... to <card>"
 
 
 def test_each_text_has_a_bound_and_a_command_is_whole_or_left_out() -> None:
