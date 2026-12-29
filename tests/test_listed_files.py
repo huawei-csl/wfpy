@@ -1,0 +1,1411 @@
+"""The files an engine lists: wfpy's store of them and its fetch
+(``wfpy._listed_files``), against HTTP servers this file starts on 127.0.0.1.
+
+What a server was asked is part of what is tested: how many requests, from
+which byte, and with which token. A server that stops sending waits for the
+test (``Server.release``), never for a time.
+"""
+
+from __future__ import annotations
+
+import ast
+import errno
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from wfpy import _listed_files as lf
+from wfpy import _model_host
+
+#: A bound for what must happen, far past what it takes.
+DEADLINE_S = 30.0
+
+ONE = bytes(range(256)) * 4096  # 1 MiB
+TWO = hashlib.sha256(b"two").digest() * 5000
+SECRET = "hf_" + "a1B2" * 8
+
+
+def sha(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()
+
+
+# ── The server ────────────────────────────────────────────────────────────
+
+Answer = Callable[["Handler", bytes], None]
+
+
+class Server(http.server.ThreadingHTTPServer):
+    """Serves ``bodies`` by path. ``answers`` holds, for a path, how each
+    request of it is answered, the last one for every request after."""
+
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.bodies: dict[str, bytes] = {}
+        self.answers: dict[str, list[Answer]] = {}
+        #: Each request: its path and its headers.
+        self.asked: list[tuple[str, dict[str, str]]] = []
+        self.stalled = threading.Event()
+        self.release = threading.Event()
+        self._guard = threading.Lock()
+        threading.Thread(target=self.serve_forever, args=(0.02,), daemon=True).start()
+
+    def url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}{path}"
+
+    def put(self, path: str, body: bytes, *answers: Answer) -> dict[str, Any]:
+        """A file at ``path``: its entry of an engine's list."""
+        self.bodies[path], self.answers[path] = body, list(answers) or [ranges]
+        return {"url": self.url(path), "bytes": len(body), "sha256": sha(body)}
+
+    def ranges_asked(self, path: str = "") -> list[str | None]:
+        return [headers.get("Range") for at, headers in self.asked if not path or at == path]
+
+    def tokens(self) -> list[str | None]:
+        return [headers.get("Authorization") for _, headers in self.asked]
+
+    def next_answer(self, path: str) -> Answer:
+        with self._guard:
+            answers = self.answers.get(path) or [status(404)]
+            return answers.pop(0) if len(answers) > 1 else answers[0]
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        pass  # a client that went away
+
+    def end(self) -> None:
+        self.release.set()
+        self.shutdown()
+        self.server_close()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server: Server
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        self.server.asked.append((self.path, dict(self.headers)))
+        self.close_connection = True
+        self.server.next_answer(self.path)(self, self.server.bodies.get(self.path, b""))
+
+    def head(self, code: int, **headers: Any) -> None:
+        self.send_response(code)
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), str(value))
+        self.end_headers()
+
+    def start(self, body: bytes) -> bytes:
+        """The head of an answer that gives ranges, and what follows it."""
+        asked = self.headers.get("Range")
+        if not asked:
+            self.head(200, Content_Length=len(body))
+            return body
+        first = int(asked.removeprefix("bytes=").removesuffix("-"))
+        if first >= len(body):
+            self.head(416, Content_Range=f"bytes */{len(body)}", Content_Length=0)
+            return b""
+        said = f"bytes {first}-{len(body) - 1}/{len(body)}"
+        self.head(206, Content_Range=said, Content_Length=len(body) - first)
+        return body[first:]
+
+
+def ranges(handler: Handler, body: bytes) -> None:
+    handler.wfile.write(handler.start(body))
+
+
+def no_ranges(handler: Handler, body: bytes) -> None:
+    handler.head(200, Content_Length=len(body))
+    handler.wfile.write(body)
+
+
+def stops_after(count: int) -> Answer:
+    def answer(handler: Handler, body: bytes) -> None:
+        handler.wfile.write(handler.start(body)[:count])
+
+    return answer
+
+
+def stalls_after(count: int) -> Answer:
+    """Sends ``count`` bytes, says so, and the rest once the test lets it."""
+
+    def answer(handler: Handler, body: bytes) -> None:
+        rest = handler.start(body)
+        handler.wfile.write(rest[:count])
+        handler.server.stalled.set()
+        handler.server.release.wait(DEADLINE_S)
+        handler.wfile.write(rest[count:])
+
+    return answer
+
+
+def wrong(handler: Handler, body: bytes) -> None:
+    ranges(handler, b"\0" * len(body))
+
+
+def status(code: int) -> Answer:
+    return lambda handler, body: handler.head(code, Content_Length=0)
+
+
+def redirect(url: str, code: int = 302) -> Answer:
+    return lambda handler, body: handler.head(code, Location=url, Content_Length=0)
+
+
+def says(code: int, body: bytes = b"", **headers: Any) -> Answer:
+    def answer(handler: Handler, _: bytes) -> None:
+        handler.head(code, **headers)
+        handler.wfile.write(body)
+
+    return answer
+
+
+@pytest.fixture
+def new_server() -> Iterator[Callable[[], Server]]:
+    servers: list[Server] = []
+
+    def new() -> Server:
+        servers.append(Server())
+        return servers[-1]
+
+    yield new
+    for server in servers:
+        server.end()
+
+
+@pytest.fixture
+def server(new_server: Callable[[], Server]) -> Server:
+    return new_server()
+
+
+@pytest.fixture(autouse=True)
+def _plain_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy") or name in (lf.CACHE_ENV, "SSL_CERT_FILE"):
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(lf, "_PAUSES", (0.0,) * len(lf._PAUSES))
+
+
+def listed(cache: Path, files: dict[str, Any], model: str = "m", engine: str = "e") -> lf.Listed:
+    return lf.Listed(engine, model, files, str(cache))
+
+
+def in_files(cache: Path) -> list[str]:
+    return sorted(os.listdir(cache / "files")) if (cache / "files").is_dir() else []
+
+
+def keep(cache: Path, body: bytes, part: bytes) -> Path:
+    """A partial file of ``body``, as a stopped fetch leaves one."""
+    path = cache / "files" / (sha(body) + ".wfpy-partial")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(part)
+    return path
+
+
+def until(what: Callable[[], Any]) -> None:
+    end = time.monotonic() + DEADLINE_S
+    while not what():
+        assert time.monotonic() < end, "it never came"
+        time.sleep(0.01)
+
+
+# ── The list ──────────────────────────────────────────────────────────────
+
+GOOD = {"url": "https://files.test/x", "bytes": 3, "sha256": "ab" * 32}
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "/etc/passwd",
+        "..",
+        "../x",
+        "a/../../x",
+        "a/./x",
+        "a//x",
+        "a/",
+        "",
+        "..\\x",
+        "C:x",
+        "C:/x",
+        ".. /x",
+        "a. /x",
+        "a\nb",
+        "a\0b",
+        7,
+    ],
+)
+def test_a_name_that_leaves_the_folder_is_refused(tmp_path: Path, name: Any) -> None:
+    with pytest.raises(lf.Refused) as refused:
+        listed(tmp_path / "cache", {name: GOOD})
+    assert "name" in refused.value.message
+    assert "\n" not in refused.value.message
+    assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"sha256": "ab" * 31}, "sha256"),
+        ({"sha256": "zz" * 32}, "sha256"),
+        ({"sha256": "ab" * 32 + "\n"}, "sha256"),
+        ({"sha256": None}, "sha256"),
+        ({"bytes": 0}, "bytes"),
+        ({"bytes": -1}, "bytes"),
+        ({"bytes": True}, "bytes"),
+        ({"bytes": 1.5}, "bytes"),
+        ({"bytes": "3"}, "bytes"),
+        ({"url": None}, "url"),
+        ({"url": "http://files.test/x"}, "https"),
+        ({"url": "http://127.0.0.1.files.test/x"}, "https"),
+        ({"url": "ftp://files.test/x"}, "https"),
+        ({"url": "file:///etc/passwd"}, "https"),
+        ({"url": "https:///x"}, "server"),
+        ({"url": "https://me:pw@files.test/x"}, "password"),
+        ({"url": "https://files.test:no/x"}, "address"),
+        ({"url": "https://files.test/a b"}, "space"),
+        ({"url": "https://files.test/a\r\nHost: b"}, "space"),
+    ],
+)
+def test_an_entry_that_cannot_be_used_is_refused(
+    tmp_path: Path, change: dict[str, Any], said: str
+) -> None:
+    with pytest.raises(lf.Refused) as refused:
+        listed(tmp_path / "cache", {"net.pth": {**GOOD, **change}})
+    assert said in refused.value.message
+    assert refused.value.code == "failed"
+    assert "pw" not in refused.value.message
+    assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize(
+    ("files", "said"),
+    [
+        ({}, "no files"),
+        ({"a": None}, "url, bytes and sha256"),
+        ({"a": GOOD, "A": GOOD}, "capital"),
+        ({"a": GOOD, "a/b": GOOD}, "inside"),
+        ({"x/y/z": GOOD, "x/y": GOOD}, "inside"),
+        ({"a": GOOD, "b": {**GOOD, "bytes": 4}}, "two sizes"),
+    ],
+)
+def test_files_that_cannot_be_together_are_refused(files: dict[str, Any], said: str) -> None:
+    with pytest.raises(lf.Refused, match=said):
+        listed(Path("/nowhere"), files)
+
+
+def test_the_folder_is_the_lists(tmp_path: Path) -> None:
+    files = {"a": GOOD, "b/c": {**GOOD, "sha256": "cd" * 32}}
+    folder = listed(tmp_path, files).folder
+    assert Path(folder).parent == tmp_path / "e"
+    assert Path(folder).name.startswith("m-") and len(Path(folder).name) == 10
+    same = {name: {**entry, "url": "https://b.test/"} for name, entry in reversed(files.items())}
+    same["a"]["sha256"] = same["a"]["sha256"].upper()
+    assert listed(tmp_path, same).folder == folder
+    assert listed(tmp_path, {**files, "a": {**GOOD, "sha256": "ef" * 32}}).folder != folder
+    assert listed(tmp_path, {"A2": GOOD, "b/c": files["b/c"]}).folder != folder
+
+
+@pytest.mark.parametrize("name", ["../../x", "/x", "org/model", "..", "a\0b", "", "files", "Files"])
+def test_an_engines_and_a_models_name_stay_in_the_cache(tmp_path: Path, name: str) -> None:
+    folder = Path(listed(tmp_path, {"a": GOOD}, model=name, engine=name).folder)
+    assert folder.parent.parent == tmp_path
+    assert folder.resolve() == folder
+    assert folder.parent.name.casefold() != "files"
+
+
+def test_the_cache_is_the_hosts(tmp_path: Path) -> None:
+    assert lf.cache_root({"HOME": "/home/me"}) == "/home/me/.cache/wfpy/models"
+    assert lf.cache_root({"HOME": "/home/me", "WFPY_MODEL_CACHE": ""}).startswith("/home/me/")
+    assert lf.cache_root({"HOME": "/home/me", "WFPY_MODEL_CACHE": "/big"}) == "/big"
+    assert lf.cache_root({"HOME": "/home/me", "WFPY_MODEL_CACHE": "~/m"}) == "/home/me/m"
+
+
+# ── The store ─────────────────────────────────────────────────────────────
+
+
+def test_a_look_says_what_is_left_and_writes_nothing(tmp_path: Path, server: Server) -> None:
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    model = listed(tmp_path / "cache", files)
+    look = model.look()
+    assert (look["here"], look["missing"]) == (False, ["one", "two"])
+    assert look["bytesLeft"] == look["bytesTotal"] == len(ONE) + len(TWO)
+    assert not (tmp_path / "cache").exists()
+
+    keep(tmp_path / "cache", ONE, ONE[:1000])
+    keep(tmp_path / "cache", TWO, TWO + b"more")  # no part of it
+    (tmp_path / "cache" / "files" / sha(TWO)).write_bytes(TWO[:-1])  # not all of it
+    look = model.look()
+    assert look["missing"] == ["one", "two"]
+    assert (look["partialsKept"], look["bytesKept"]) == (1, 1000)
+    assert look["bytesLeft"] == len(ONE) + len(TWO) - 1000
+
+    (tmp_path / "cache" / "files" / sha(TWO)).write_bytes(TWO)
+    look = model.look()
+    assert (look["missing"], look["filesHave"], look["bytesHave"]) == (["one"], 1, len(TWO))
+    assert not os.path.exists(look["folder"])
+    assert not server.asked
+
+
+def refuse(*args: Any, **kwargs: Any) -> Any:
+    raise OSError(errno.EPERM, "not here")
+
+
+@pytest.mark.parametrize("way", ["symlink", "hard link", "copy"])
+def test_the_folder_is_made_by_the_first_way_the_disk_allows(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    if way != "symlink":
+        monkeypatch.setattr(os, "symlink", refuse)
+    if way == "copy":
+        monkeypatch.setattr(os, "link", refuse)
+    files = {"one": server.put("/1", ONE), "in/two": server.put("/2", TWO)}
+    files["in/deeper/again"] = files["one"]
+    model = listed(tmp_path / "cache", files)
+    folder = Path(model.fetch()["folder"])
+    assert (folder / "one").read_bytes() == (folder / "in/deeper/again").read_bytes() == ONE
+    assert (folder / "in/two").read_bytes() == TWO
+    whole = tmp_path / "cache" / "files" / sha(ONE)
+    assert (folder / "one").is_symlink() == (way == "symlink")
+    assert (folder / "one").samefile(whole) == (way != "copy")
+    assert model.look()["here"]
+    assert len(server.asked) == 2  # one content of two names is fetched once
+    assert os.listdir(folder.parent) == [folder.name]
+    if way == "symlink":
+        # A cache moved whole still holds.
+        shutil.move(tmp_path / "cache", tmp_path / "moved")
+        moved = listed(tmp_path / "moved", files)
+        assert Path(moved.folder, "in/two").read_bytes() == TWO
+
+
+def test_a_folder_is_whole_or_absent(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    model = listed(tmp_path, files)
+    seen: list[bool] = []
+
+    def fails_at_the_second(self: lf.Listed, file: Any, path: str, *rest: Any) -> None:
+        seen.append(os.path.exists(model.folder))
+        if len(seen) == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(self, file, path, *rest)
+
+    real = lf.Listed._link
+    with monkeypatch.context() as patched:
+        patched.setattr(lf.Listed, "_link", fails_at_the_second)
+        with pytest.raises(lf.Refused, match="No space left"):
+            model.fetch()
+    assert seen == [False, False]
+    assert os.listdir(tmp_path / "e") == []
+
+    # The files are here: the folder is made with no request.
+    assert model.look()["here"]
+    asked = len(server.asked)
+    assert model.make_folder() == model.folder
+    assert len(server.asked) == asked
+
+
+def test_a_folder_that_is_not_whole_is_made_again(tmp_path: Path, server: Server) -> None:
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    model = listed(tmp_path, files)
+    folder = Path(model.fetch()["folder"])
+    # Its bytes gone, a link leads nowhere: only they are fetched again.
+    (tmp_path / "files" / sha(TWO)).unlink()
+    assert model.look()["missing"] == ["two"]
+    with pytest.raises(lf.Refused, match="'two' is not on this machine"):
+        model.make_folder()
+    model.fetch()
+    assert (folder / "two").read_bytes() == TWO
+    # A link to another file of its size, and one a killed process left.
+    (folder / "one").unlink()
+    (tmp_path / "other").write_bytes(b"x" * len(ONE))
+    (folder / "one").symlink_to(tmp_path / "other")
+    left = folder.parent / f".{folder.name}.0011.tmp"
+    left.mkdir()
+    model.make_folder()
+    assert (folder / "one").read_bytes() == ONE
+    assert os.listdir(folder.parent) == [folder.name]
+    assert [at for at, _ in server.asked] == ["/1", "/2", "/2"]
+
+
+def test_a_copy_is_held_to_its_hash(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    (tmp_path / "files").mkdir()
+    (tmp_path / "files" / sha(ONE)).write_bytes(b"x" * len(ONE))
+    monkeypatch.setattr(os, "symlink", refuse)
+    monkeypatch.setattr(os, "link", refuse)
+    with pytest.raises(lf.Refused, match="other bytes"):
+        model.make_folder()
+    assert not os.path.exists(model.folder)
+    assert Path(model.fetch()["folder"], "one").read_bytes() == ONE
+
+
+def test_what_two_models_share_is_fetched_once(tmp_path: Path, server: Server) -> None:
+    shared = server.put("/1", ONE)
+    small = listed(tmp_path, {"net": server.put("/2", TWO), "vae": shared}, model="small")
+    large = listed(tmp_path, {"net": server.put("/3", TWO[1:]), "ext/vae": shared}, model="large")
+    small.fetch()
+    assert large.look()["missing"] == ["net"]
+    said = large.fetch()
+    assert (said["filesCached"], said["bytesCached"]) == (1, len(ONE))
+    assert [at for at, _ in server.asked] == ["/2", "/1", "/3"]
+    # A later version of the list, one file changed: a folder of its own.
+    newer = listed(tmp_path, {"net": server.put("/4", TWO[2:]), "ext/vae": shared}, model="large")
+    assert newer.fetch()["folder"] != large.folder
+    assert [at for at, _ in server.asked][3:] == ["/4"]
+    assert large.look()["here"] and small.look()["here"]
+
+
+# ── The fetch ─────────────────────────────────────────────────────────────
+
+
+def test_a_fetch(tmp_path: Path, server: Server) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    said = model.fetch()
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    assert in_files(tmp_path) == [sha(ONE)]
+    ((_, headers),) = server.asked
+    assert "Range" not in headers and "Authorization" not in headers
+    assert headers["User-Agent"] == "wfpy"
+    assert headers["Accept-Encoding"] == "identity"  # the file's own bytes
+    # Whole, it asks nothing more.
+    assert model.fetch()["filesCached"] == 1
+    assert len(server.asked) == 1
+
+
+def test_a_fetch_goes_on_where_one_stopped(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE, stops_after(300_000), ranges)})
+    with monkeypatch.context() as patched:
+        patched.setattr(lf, "_PAUSES", ())
+        with pytest.raises(lf.Refused) as refused:
+            model.fetch()
+    assert refused.value.code == "download-failed"
+    assert "300,000 of its 1,048,576 bytes are kept" in refused.value.message
+    assert in_files(tmp_path) == [sha(ONE) + ".wfpy-partial"]
+    assert model.look()["bytesLeft"] == len(ONE) - 300_000
+    assert not os.path.exists(model.folder)
+
+    said = model.fetch()
+    assert server.ranges_asked() == [None, "bytes=300000-"]
+    assert (said["received"], said["bytesKept"]) == (len(ONE) - 300_000, 300_000)
+    assert (said["checked"], said["restarted"]) == (len(ONE), [])
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    assert in_files(tmp_path) == [sha(ONE)]
+
+
+def test_a_connection_that_ends_is_asked_again(tmp_path: Path, server: Server) -> None:
+    """More often than a file that does not move is: each brought some."""
+    times = len(lf._PAUSES) + 3
+    entry = server.put("/1", ONE, *[stops_after(1000)] * times, ranges)
+    said = listed(tmp_path, {"one": entry}).fetch()
+    assert server.ranges_asked()[1:] == [f"bytes={1000 * n}-" for n in range(1, times + 1)]
+    # Every byte came through this process: the hash needs no second read.
+    assert (said["received"], said["checked"]) == (len(ONE), 0)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        stops_after(0),
+        # No ranges, and always cut at one place: bytes arrive, none new.
+        lambda handler, body: (handler.head(200), handler.wfile.write(body[:5000])),
+        status(500),
+        status(503),
+        status(429),
+        says(206, ONE, Content_Range=f"bytes 7-{len(ONE) - 1}/{len(ONE)}"),
+        lambda handler, body: handler.wfile.write(b"what?\r\n\r\n"),
+        lambda handler, body: None,
+    ],
+    ids=["nothing", "cut", "500", "503", "429", "part-not-asked", "no-http", "closed"],
+)
+def test_a_file_that_does_not_move_is_given_up(
+    tmp_path: Path, server: Server, answer: Answer
+) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE, answer)})
+    with pytest.raises(lf.Refused, match="'one' did not arrive whole. 127.0.0.1: ") as refused:
+        model.fetch()
+    assert refused.value.code == "download-failed"
+    assert len(server.asked) == len(lf._PAUSES) + 1
+    assert sha(ONE) not in in_files(tmp_path)
+
+
+def test_a_server_out_of_order_for_a_moment(tmp_path: Path, server: Server) -> None:
+    entry = server.put("/1", ONE, status(503), status(500), ranges)
+    listed(tmp_path, {"one": entry}).fetch()
+    assert len(server.asked) == 3
+
+
+def test_no_server_at_all(tmp_path: Path) -> None:
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))  # bound and not listening
+        url = f"http://127.0.0.1:{taken.getsockname()[1]}/1"
+        with pytest.raises(lf.Refused, match="Check the network") as refused:
+            listed(tmp_path, {"one": {**GOOD, "url": url}}).fetch()
+    assert "kept" not in refused.value.message
+    assert in_files(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        no_ranges,
+        # Chunked, so its size is not said.
+        lambda handler, body: (
+            handler.head(200, Transfer_Encoding="chunked"),
+            handler.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)),
+        ),
+    ],
+    ids=["its-size", "chunked"],
+)
+def test_a_server_that_ignores_a_range_starts_the_file_again(
+    tmp_path: Path, server: Server, answer: Answer
+) -> None:
+    keep(tmp_path, ONE, ONE[:400_000])
+    said = listed(tmp_path, {"one": server.put("/1", ONE, answer)}).fetch()
+    assert server.ranges_asked() == ["bytes=400000-"]
+    assert [again["name"] for again in said["restarted"]] == ["one"]
+    assert (said["received"], said["bytesKept"], said["written"]) == (len(ONE), 0, len(ONE))
+    assert Path(said["folder"], "one").read_bytes() == ONE
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        status(416),
+        says(416, Content_Range=f"bytes */{len(ONE)}", Content_Length=0),
+        says(206, ONE[5:], Content_Range=f"bytes 5-{len(ONE) - 1}/{len(ONE)}"),
+        says(206, ONE, Content_Length=len(ONE)),
+    ],
+    ids=["416", "416-its-size", "another-part", "no-content-range"],
+)
+def test_a_range_a_server_does_not_give_starts_the_file_again(
+    tmp_path: Path, server: Server, refusal: Answer
+) -> None:
+    keep(tmp_path, ONE, ONE[:400_000])
+    said = listed(tmp_path, {"one": server.put("/1", ONE, refusal, ranges)}).fetch()
+    assert server.ranges_asked() == ["bytes=400000-", None]
+    assert len(said["restarted"]) == 1
+    assert Path(said["folder"], "one").read_bytes() == ONE
+
+
+def test_wrong_bytes_once(tmp_path: Path, server: Server) -> None:
+    said = listed(tmp_path, {"one": server.put("/1", ONE, wrong, ranges)}).fetch()
+    assert server.ranges_asked() == [None, None]
+    assert [again["name"] for again in said["restarted"]] == ["one"]
+    assert Path(said["folder"], "one").read_bytes() == ONE
+
+
+def test_wrong_bytes_always(tmp_path: Path, server: Server) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE, wrong), "two": server.put("/2", TWO)})
+    with pytest.raises(lf.Refused, match="not the file the engine lists") as refused:
+        model.fetch()
+    assert refused.value.code == "download-failed"
+    assert sha(b"\0" * len(ONE)) in refused.value.message
+    assert len(server.asked) == 2
+    assert in_files(tmp_path) == []  # nothing wrong is kept, nothing has a name
+    assert not os.path.exists(model.folder)
+
+
+def test_a_kept_part_that_is_wrong_is_fetched_again(tmp_path: Path, server: Server) -> None:
+    keep(tmp_path, ONE, b"z" * 400_000)
+    said = listed(tmp_path, {"one": server.put("/1", ONE)}).fetch()
+    assert server.ranges_asked() == ["bytes=400000-", None]
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    assert (said["bytesKept"], said["written"]) == (0, len(ONE))
+
+
+def test_a_kept_part_longer_than_the_file(tmp_path: Path, server: Server) -> None:
+    keep(tmp_path, ONE, ONE + b"z")
+    said = listed(tmp_path, {"one": server.put("/1", ONE)}).fetch()
+    assert server.ranges_asked() == [None]
+    assert "longer" in said["restarted"][0]["why"]
+    assert Path(said["folder"], "one").read_bytes() == ONE
+
+
+def test_a_kept_part_that_is_all_of_it_asks_nothing(tmp_path: Path, server: Server) -> None:
+    keep(tmp_path, ONE, ONE)
+    said = listed(tmp_path, {"one": server.put("/1", ONE)}).fetch()
+    assert server.asked == []
+    assert said["checked"] == len(ONE)
+    assert in_files(tmp_path) == [sha(ONE)]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        says(200, b"<html>Log in</html>", Content_Length=19),
+        says(416, Content_Range="bytes */19", Content_Length=0),
+        says(206, b"x", Content_Range="bytes 400000-400000/400001", Content_Length=1),
+    ],
+    ids=["200", "416", "206"],
+)
+def test_a_file_of_another_size_does_not_cost_what_is_kept(
+    tmp_path: Path, server: Server, answer: Answer
+) -> None:
+    part = keep(tmp_path, ONE, ONE[:400_000])
+    entry = server.put("/1", ONE, answer)
+    model = listed(tmp_path, {"one": entry})
+    with pytest.raises(lf.Refused, match="the listed one has 1,048,576"):
+        model.fetch()
+    assert len(server.asked) == 2
+    assert part.read_bytes() == ONE[:400_000]
+    server.answers["/1"] = [ranges]
+    model.fetch()
+    assert server.ranges_asked()[2:] == ["bytes=400000-"]
+
+
+@pytest.mark.parametrize("code", [404, 410])
+def test_a_file_that_is_gone(tmp_path: Path, server: Server, code: int) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE, status(code))})
+    with pytest.raises(lf.Refused, match="has no 'one' at the address") as refused:
+        model.fetch()
+    assert refused.value.code == "download-failed"
+    assert len(server.asked) == 1
+    assert in_files(tmp_path) == []
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_a_file_not_given_to_everybody(tmp_path: Path, server: Server, code: int) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE, status(code))})
+    with pytest.raises(lf.Refused, match="no token was sent") as refused:
+        model.fetch()
+    assert refused.value.code == "no-access"
+    with pytest.raises(lf.Refused, match="did not accept the token") as refused:
+        model.fetch(token=SECRET)
+    assert SECRET not in refused.value.message
+    assert len(server.asked) == 2
+
+
+# ── The token and the redirects ───────────────────────────────────────────
+
+
+def test_the_token_goes_to_the_listed_origin(tmp_path: Path, server: Server) -> None:
+    entry = server.put("/1", ONE, redirect("/2", 307))
+    server.put("/2", ONE)
+    listed(tmp_path, {"one": entry}).fetch(token=f" {SECRET}\n")
+    assert [at for at, _ in server.asked] == ["/1", "/2"]
+    assert server.tokens() == [f"Bearer {SECRET}"] * 2
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_the_token_goes_no_further_than_a_redirect_to_another_origin(
+    tmp_path: Path, new_server: Callable[[], Server], code: int
+) -> None:
+    first, other = new_server(), new_server()
+    entry = first.put("/1", ONE, redirect(other.url("/2"), code))
+    other.put("/2", ONE)
+    keep(tmp_path, ONE, ONE[:1000])
+    listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    assert first.tokens() == [f"Bearer {SECRET}"]
+    assert other.tokens() == [None]
+    assert SECRET not in str(other.asked)
+    assert other.ranges_asked() == ["bytes=1000-"]  # what is asked goes along
+
+
+def test_the_token_does_not_come_back_with_a_redirect_back(
+    tmp_path: Path, new_server: Callable[[], Server]
+) -> None:
+    first, other = new_server(), new_server()
+    entry = first.put("/1", ONE, redirect(other.url("/2")))
+    other.put("/2", b"", redirect(first.url("/3")))
+    first.put("/3", ONE)
+    listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    assert first.tokens() == [f"Bearer {SECRET}", None]
+    assert other.tokens() == [None]
+
+
+def test_the_token_is_each_files_own_again(
+    tmp_path: Path, new_server: Callable[[], Server]
+) -> None:
+    """A redirect of one request does not take it from the next one."""
+    first, other = new_server(), new_server()
+    other.put("/2", ONE, stops_after(1000), ranges)
+    entry = first.put("/1", ONE, redirect(other.url("/2")))
+    listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    assert first.tokens() == [f"Bearer {SECRET}"] * 2
+    assert other.tokens() == [None, None]
+
+
+@pytest.mark.parametrize("token", ["hf_abc\r\nX: y", "hf_a b", "hf_é"])
+def test_a_token_that_cannot_be_sent_is_not_said(
+    tmp_path: Path, server: Server, token: str
+) -> None:
+    with pytest.raises(lf.Refused, match="token") as refused:
+        listed(tmp_path, {"one": server.put("/1", ONE)}).fetch(token=token)
+    assert "hf_" not in refused.value.message
+    assert server.asked == []
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_a_refusal_where_a_redirect_leads(
+    tmp_path: Path, new_server: Callable[[], Server], code: int
+) -> None:
+    first, other = new_server(), new_server()
+    entry = first.put("/1", ONE, redirect(other.url("/2?signature=S3CRET")))
+    other.put("/2?signature=S3CRET", b"", status(code))
+    with pytest.raises(lf.Refused, match="the listed address only") as refused:
+        listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    assert "S3CRET" not in refused.value.message
+
+
+@pytest.mark.parametrize(
+    "where", ["http://files.test/x", "ftp://files.test/x", "file:///etc/passwd", "http://[/x"]
+)
+def test_a_redirect_to_an_address_wfpy_does_not_ask(
+    tmp_path: Path, server: Server, where: str
+) -> None:
+    with pytest.raises(lf.Refused, match="the new address") as refused:
+        listed(tmp_path, {"one": server.put("/1", ONE, redirect(where))}).fetch()
+    assert refused.value.code == "download-failed"
+    assert len(server.asked) == 1
+
+
+def test_a_redirect_from_https_stays_on_https() -> None:
+    file = lf._File("one", GOOD["url"], 3, GOOD["sha256"])
+    at = lf._address("https://files.test/a/one", "it")
+    assert lf._redirected(at, "../b é", file).geturl() == "https://files.test/b%20%E9"
+    assert lf._redirected(at, "https://cdn.test/x", file).hostname == "cdn.test"
+    with pytest.raises(lf.Refused, match="https"):
+        lf._redirected(at, "http://127.0.0.1:8000/x", file)
+
+
+def test_redirects_have_an_end(tmp_path: Path, server: Server) -> None:
+    with pytest.raises(lf.Refused, match="leads only to others"):
+        listed(tmp_path, {"one": server.put("/1", ONE, redirect("/1"))}).fetch()
+    assert len(server.asked) == lf._REDIRECTS + 1
+
+
+# ── Waits ─────────────────────────────────────────────────────────────────
+
+
+def test_a_server_that_stalls_is_left(tmp_path: Path, server: Server) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE, stalls_after(1000), stalls_after(0))})
+    with pytest.raises(lf.Refused, match="nothing arrived for 0.3 s"):
+        model.fetch(read_s=0.3)
+    assert server.ranges_asked()[:2] == [None, "bytes=1000-"]
+    assert len(server.asked) == len(lf._PAUSES) + 1
+    assert model.look()["bytesKept"] == 1000
+
+
+def test_a_head_sent_a_byte_at_a_time_is_bounded(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def drips(handler: Handler, body: bytes) -> None:
+        handler.wfile.write(b"HTTP/1.1 200 OK\r\nX: ")
+        while not handler.server.release.wait(0.02):
+            handler.wfile.write(b"x")
+
+    monkeypatch.setattr(lf, "_PAUSES", ())
+    model = listed(tmp_path, {"one": server.put("/1", ONE, drips)})
+    with pytest.raises(lf.Refused, match="did not arrive"):
+        model.fetch(read_s=0.5)
+    assert not server.release.is_set()
+
+
+@pytest.mark.parametrize("count", [0, 300_000])
+def test_a_cancel_while_nothing_arrives(tmp_path: Path, server: Server, count: int) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE, stalls_after(count), ranges)})
+    part = tmp_path / "files" / (sha(ONE) + ".wfpy-partial")
+
+    def cancelled() -> bool:
+        return server.stalled.is_set() and (not count or lf._size(str(part)) == count)
+
+    began = time.monotonic()
+    with pytest.raises(lf.Cancelled):
+        model.fetch(cancelled=cancelled, read_s=2 * DEADLINE_S)
+    assert time.monotonic() - began < DEADLINE_S
+    # What arrived, and nothing else: no lock, no empty file.
+    assert in_files(tmp_path) == ([part.name] if count else [])
+    assert not os.path.exists(model.folder)
+    model.fetch()
+    assert server.ranges_asked()[1:] == [f"bytes={count}-" if count else None]
+
+
+def test_a_cancel_between_two_tries_and_in_the_check(tmp_path: Path, server: Server) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE, status(503))})
+    with pytest.raises(lf.Cancelled):
+        model.fetch(cancelled=lambda: len(server.asked) == 2)
+    assert len(server.asked) == 2
+
+    part = keep(tmp_path, ONE, ONE)
+    with pytest.raises(lf.Cancelled):
+        model.fetch(cancelled=lambda: True)
+    assert part.read_bytes() == ONE
+
+
+# ── How far it is ─────────────────────────────────────────────────────────
+
+
+def test_a_fetch_says_how_far_it_is(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lf, "_SAY_S", 0.0)
+    keep(tmp_path, ONE, ONE[:400_000])
+    (tmp_path / "files" / sha(TWO)).write_bytes(TWO)
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    said: list[dict[str, Any]] = []
+    last = listed(tmp_path, files).fetch(progress=said.append)
+    first = said[0]
+    assert (first["filesTotal"], first["filesCached"], first["filesDone"]) == (2, 1, 1)
+    assert (first["bytesKept"], first["written"], first["partialsKept"]) == (400_000, 0, 1)
+    assert first["largestLeft"] == {"name": "one", "bytes": len(ONE)}
+    assert said[1]["file"]["name"] == "one"
+    assert 400_000 < said[1]["file"]["bytesDone"] == said[1]["inFlight"]
+
+    # The host's own reading of a download process's line, field for field.
+    read = [_model_host._progress_fields(state, None) for state in said]
+    done = [event["bytesDone"] for event in read]
+    assert done == sorted(done) and done[0] == len(TWO) + 400_000
+    assert done == [state["bytesDone"] for state in said]
+    assert (read[-1]["bytesDone"], read[-1]["percent"]) == (len(ONE) + len(TWO), 100.0)
+    assert (read[-1]["filesDone"], read[-1]["bytesReceived"]) == (2, len(ONE) - 400_000)
+    assert _model_host._downloaded_fields(last, 1.0)["bytesDone"] == len(ONE) + len(TWO)
+
+    # No byte arrives during the check, and a figure moves all the same.
+    checks = [event["checking"] for event in read if event["checking"]]
+    assert checks and checks[-1] == {"name": "one", "bytes": len(ONE), "bytesChecked": len(ONE)}
+    assert last["checking"] is None and last["file"] is None
+
+
+def test_a_long_check_moves_a_figure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lf, "_SAY_S", 0.0)
+    monkeypatch.setattr(lf, "_BLOCK", 4096)
+    keep(tmp_path, ONE, ONE)
+    said: list[dict[str, Any]] = []
+    listed(tmp_path, {"one": {**GOOD, "bytes": len(ONE), "sha256": sha(ONE)}}).fetch(
+        progress=said.append
+    )
+    checked = [state["checked"] for state in said if state["checking"]]
+    assert checked == list(range(4096, len(ONE) + 1, 4096))
+
+
+# ── The disk ──────────────────────────────────────────────────────────────
+
+
+def test_a_disk_too_small_is_said_before_the_first_byte(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep(tmp_path, ONE, ONE[:1000])
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    usage = shutil.disk_usage(tmp_path)
+    left = len(ONE) - 1000
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free=left - 1))
+    with pytest.raises(lf.Refused, match="disk is too full"):
+        model.fetch()
+    assert server.asked == []
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free=left))
+    model.fetch()
+
+
+def test_an_error_of_the_disk_is_not_the_networks(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(self: Any, block: bytes) -> None:
+        with lf._disk(self.path):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    monkeypatch.setattr(lf._Partial, "add", full)
+    with pytest.raises(lf.Refused, match="could not be written or read: No space left"):
+        model.fetch()
+    assert len(server.asked) == 1  # asking again would not help
+    (tmp_path / "taken").write_text("a file")
+    with pytest.raises(lf.Refused, match="could not be written"):
+        listed(tmp_path / "taken", {"one": server.put("/1", ONE)}).fetch()
+
+
+# ── Discard ───────────────────────────────────────────────────────────────
+
+
+def test_a_discard_removes_what_stopped_downloads_kept(tmp_path: Path, server: Server) -> None:
+    shared = server.put("/1", ONE)
+    other = listed(tmp_path, {"vae": shared}, model="other")
+    other.fetch()
+    model = listed(tmp_path, {"vae": shared, "net": server.put("/2", TWO)})
+    assert model.discard() == {"partialsKept": 0, "bytesKept": 0}
+    keep(tmp_path, TWO, TWO[:777])
+    apart = keep(tmp_path, b"of no list", b"of")
+    assert model.discard() == {"partialsKept": 1, "bytesKept": 777}
+    assert in_files(tmp_path) == sorted([sha(ONE), apart.name])
+    assert other.look()["here"]
+    assert listed(tmp_path / "none", {"vae": shared}).discard()["partialsKept"] == 0
+
+
+def test_a_discard_during_a_fetch_removes_nothing(tmp_path: Path, server: Server) -> None:
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    parts = [keep(tmp_path, ONE, ONE[:10]), keep(tmp_path, TWO, TWO[:10])]
+    held = lf._Lock(str(tmp_path / "files" / sha(TWO)) + ".lock")
+    assert held.take() is True
+    model = listed(tmp_path, files)
+    with pytest.raises(lf.Refused, match="fetching 'two' now") as refused:
+        model.discard()
+    assert refused.value.code == "in-flight"
+    assert all(part.exists() for part in parts)
+    held.release()
+    assert model.discard() == {"partialsKept": 2, "bytesKept": 20}
+    assert in_files(tmp_path) == []
+
+
+# ── Two processes at once ─────────────────────────────────────────────────
+
+#: A download process as the host will have one: this module loaded by its
+#: path under ``-I``, a line for each thing said.
+CHILD = """
+import importlib.util, json, sys
+where, request = sys.argv[1], json.loads(sys.argv[2])
+spec = importlib.util.spec_from_file_location("wfpy_listed_files", where)
+lf = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lf)
+lf._SAY_S = 0.0
+say = lambda line: print(json.dumps(line), flush=True)
+model = lf.Listed("e", "m", request["files"], request["cache"])
+try:
+    said = model.fetch(progress=lambda state: say({"progress": state}), **request["with"])
+    say({"ok": True, "folder": said["folder"], "wfpy": "wfpy" in sys.modules})
+except lf.Refused as exc:
+    say({"ok": False, "code": exc.code, "message": exc.message})
+"""
+
+
+class Child:
+    def __init__(self, cache: Path, files: dict[str, Any], **given: Any) -> None:
+        request = {"cache": str(cache), "files": files, "with": given}
+        self.process = subprocess.Popen(
+            [sys.executable, "-I", "-c", CHILD, lf.__file__, json.dumps(request)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.said: list[dict[str, Any]] = []
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self) -> None:
+        assert self.process.stdout is not None
+        for line in self.process.stdout:
+            self.said.append(json.loads(line))
+
+    def states(self) -> list[dict[str, Any]]:
+        return [line["progress"] for line in list(self.said) if "progress" in line]
+
+    def end(self) -> dict[str, Any]:
+        self.process.wait(DEADLINE_S)
+        self._reader.join(DEADLINE_S)
+        return self.said[-1]
+
+    def kill(self) -> None:
+        self.process.kill()
+        self.process.wait(DEADLINE_S)
+        self._reader.join(DEADLINE_S)
+        assert self.process.stdout is not None
+        self.process.stdout.close()
+
+
+@pytest.fixture
+def child() -> Iterator[Callable[..., Child]]:
+    children: list[Child] = []
+
+    def start(*args: Any, **kwargs: Any) -> Child:
+        children.append(Child(*args, **kwargs))
+        return children[-1]
+
+    yield start
+    for one in children:
+        one.kill()
+
+
+def test_two_fetches_at_once(tmp_path: Path, server: Server, child: Callable[..., Child]) -> None:
+    files = {"one": server.put("/1", ONE, stalls_after(300_000)), "two": server.put("/2", TWO)}
+    first = child(tmp_path, files)
+    assert server.stalled.wait(DEADLINE_S)
+    second = child(tmp_path, files)
+    until(lambda: any(state["waiting"] == "one" for state in second.states()))
+    server.release.set()
+    ends = [first.end(), second.end()]
+    assert [end["ok"] for end in ends] == [True, True], ends
+    assert not any(end["wfpy"] for end in ends)
+    assert Path(ends[0]["folder"], "one").read_bytes() == ONE
+    # Each file asked for once, whichever process asked.
+    assert sorted(at for at, _ in server.asked) == ["/1", "/2"]
+    assert in_files(tmp_path) == sorted([sha(ONE), sha(TWO)])
+    assert os.listdir(tmp_path / "e") == [Path(ends[0]["folder"]).name]
+    last = second.states()[-1]
+    assert last["bytesCached"] + last["bytesKept"] + last["written"] == len(ONE) + len(TWO)
+
+
+def test_a_fetch_that_does_not_move_is_not_waited_for(
+    tmp_path: Path, server: Server, child: Callable[..., Child]
+) -> None:
+    files = {"one": server.put("/1", ONE, stalls_after(300_000))}
+    first = child(tmp_path, files)
+    until(lambda: any(state["inFlight"] == 300_000 for state in first.states()))
+    with pytest.raises(lf.Refused, match="Another wfpy is fetching 'one' now") as refused:
+        listed(tmp_path, files).fetch(wait_s=0.3)
+    assert refused.value.code == "in-flight"
+    with pytest.raises(lf.Refused, match="fetching 'one'"):
+        listed(tmp_path, files).discard()
+    server.release.set()
+    assert first.end()["ok"]
+    assert len(server.asked) == 1
+
+
+def test_a_fetch_that_moves_is_waited_for(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the bound: it is counted from the last sign of the other."""
+    monkeypatch.setattr(lf, "_SAY_S", 0.0)
+    entry = server.put("/1", ONE)
+    part = keep(tmp_path, ONE, ONE[:1])
+    held = lf._Lock(str(tmp_path / "files" / sha(ONE)) + ".lock")
+    assert held.take() is True
+    began, waits = time.monotonic(), 0
+
+    def progress(state: dict[str, Any]) -> None:
+        nonlocal waits
+        if state["waiting"] and held._fd is not None:
+            waits += 1
+            if time.monotonic() - began > 2.0:
+                held.release()
+            elif waits % 2:
+                part.write_bytes(ONE[: waits + 1])
+            else:
+                held._beat = 0.0
+                held.beat()
+
+    said = listed(tmp_path, {"one": entry}).fetch(progress=progress, wait_s=1.0)
+    assert waits > 2 and time.monotonic() - began > 2.0
+    assert server.ranges_asked() == [f"bytes={said['bytesKept']}-"]
+    assert Path(said["folder"], "one").read_bytes() == ONE
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGKILL")
+def test_a_fetch_killed_outright_is_gone_on_from(
+    tmp_path: Path, server: Server, child: Callable[..., Child]
+) -> None:
+    files = {"one": server.put("/1", ONE, stalls_after(700_000), ranges)}
+    first = child(tmp_path, files)
+    part = tmp_path / "files" / (sha(ONE) + ".wfpy-partial")
+    until(lambda: any(state["inFlight"] == 700_000 for state in first.states()))
+    os.kill(first.process.pid, signal.SIGKILL)
+    first.process.wait(DEADLINE_S)
+    # Every byte it said it had is on the disk.
+    assert part.read_bytes() == ONE[:700_000]
+    assert sha(ONE) not in in_files(tmp_path)
+
+    said = listed(tmp_path, files).fetch(wait_s=0)  # its lock is nobody's
+    assert server.ranges_asked() == [None, "bytes=700000-"]
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    assert in_files(tmp_path) == [sha(ONE)]
+
+
+def test_a_lock_removed_as_it_is_taken_is_taken_anew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between the open of a lock file and its lock, its holder removed it:
+    a lock on a file with no name keeps nobody out."""
+    path = str(tmp_path / "x.lock")
+    holder, second, third = lf._Lock(path), lf._Lock(path), lf._Lock(path)
+    assert holder.take() is True
+    real = lf._locked
+
+    def released_first(fd: int) -> bool:
+        holder.release()
+        return real(fd)
+
+    monkeypatch.setattr(lf, "_locked", released_first)
+    assert second.take() is True
+    assert second._fd is not None and lf._is_named(second._fd, path)
+    assert third.take() is False
+    second.release()
+    assert third.take() is True
+    third.release()
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_disk_without_locks(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each fetch has a partial file of its own there, and none is mixed."""
+
+    def no_locks(fd: int) -> bool:
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(lf, "_locked", no_locks)
+    entry = server.put("/1", ONE, stalls_after(1000), ranges)
+    model = listed(tmp_path, {"one": entry})
+    shared = keep(tmp_path, ONE, b"another's")
+    first: list[Any] = []
+
+    def fetch_first() -> None:
+        try:
+            first.append(model.fetch(cancelled=lambda: server.release.is_set()))
+        except lf.Cancelled:
+            first.append("cancelled")
+
+    thread = threading.Thread(target=fetch_first)
+    thread.start()
+    assert server.stalled.wait(DEADLINE_S)
+    until(lambda: len(in_files(tmp_path)) == 2)
+    assert [name.endswith(".incomplete") for name in in_files(tmp_path)].count(True) == 1
+    with pytest.raises(lf.Refused, match="nothing was removed"):
+        model.discard()  # one was written just now
+    said = model.fetch()
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    server.release.set()
+    thread.join(DEADLINE_S)
+    assert first == ["cancelled"]
+    assert server.ranges_asked() == [None, None]
+    assert shared.read_bytes() == b"another's"
+    assert in_files(tmp_path) == sorted([sha(ONE), shared.name])
+
+    # What a killed one left is removed once nobody has written it for long.
+    left = tmp_path / "files" / f"{sha(ONE)}.0011223344556677.incomplete"
+    left.write_bytes(b"12345")
+    os.utime(left, (1, 1))
+    assert model.discard() == {"partialsKept": 2, "bytesKept": 5 + len(b"another's")}
+    assert in_files(tmp_path) == [sha(ONE)]
+
+
+# ── https, and proxies ────────────────────────────────────────────────────
+
+
+class Proxy:
+    """A proxy that takes ``CONNECT``: what it was sent before the tunnel,
+    and the tunnel, to ``leads_to``, or a refusal."""
+
+    def __init__(self, leads_to: tuple[str, int] | None = None) -> None:
+        self.heads: list[str] = []
+        self.leads_to = leads_to
+        self._door = socket.create_server(("127.0.0.1", 0))
+        self.port = self._door.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                asker, _ = self._door.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._one, args=(asker,), daemon=True).start()
+
+    def _one(self, asker: socket.socket) -> None:
+        with asker:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                piece = asker.recv(4096)
+                if not piece:
+                    return
+                head += piece
+            self.heads.append(head.decode())
+            if self.leads_to is None:
+                asker.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                return
+            with socket.create_connection(self.leads_to) as there:
+                asker.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                back = threading.Thread(target=self._copy, args=(there, asker), daemon=True)
+                back.start()
+                self._copy(asker, there)
+                back.join(DEADLINE_S)
+
+    @staticmethod
+    def _copy(one: socket.socket, other: socket.socket) -> None:
+        try:
+            while piece := one.recv(65536):
+                other.sendall(piece)
+            other.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def end(self) -> None:
+        self._door.close()
+
+
+@pytest.fixture
+def new_proxy() -> Iterator[Callable[..., Proxy]]:
+    proxies: list[Proxy] = []
+
+    def new(*args: Any) -> Proxy:
+        proxies.append(Proxy(*args))
+        return proxies[-1]
+
+    yield new
+    for proxy in proxies:
+        proxy.end()
+
+
+def test_this_machine_is_never_asked_through_a_proxy(
+    tmp_path: Path, server: Server, new_proxy: Callable[..., Proxy], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy = new_proxy()
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.port}")
+    listed(tmp_path, {"one": server.put("/1", ONE)}).fetch()
+    assert proxy.heads == []
+    assert lf._proxy("127.0.0.1", 443) is None
+
+
+def test_a_proxy_learns_the_servers_name_and_no_token(
+    tmp_path: Path, new_proxy: Callable[..., Proxy], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy = new_proxy()
+    monkeypatch.setattr(lf, "_PAUSES", ())
+    monkeypatch.setenv("https_proxy", f"http://me:p%40ss@127.0.0.1:{proxy.port}")
+    entry = {**GOOD, "url": "https://files.test/one?key=S3CRET"}
+    with pytest.raises(lf.Refused, match="403 Forbidden") as refused:
+        listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    (head,) = proxy.heads
+    assert head.startswith("CONNECT files.test:443 ")
+    assert "Proxy-Authorization: Basic bWU6cEBzcw==" in head  # me:p@ss
+    assert SECRET not in head and "S3CRET" not in head
+    assert "p@ss" not in refused.value.message and "p%40ss" not in refused.value.message
+    monkeypatch.setenv("no_proxy", "files.test")
+    assert lf._proxy("files.test", 443) is None
+
+
+@pytest.mark.parametrize("scheme", ["socks5", "https"])
+def test_a_proxy_wfpy_cannot_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scheme: str
+) -> None:
+    monkeypatch.setenv("https_proxy", f"{scheme}://me:hidden@proxy.test:1080")
+    with pytest.raises(lf.Refused, match="proxy") as refused:
+        listed(tmp_path, {"one": GOOD}).fetch()
+    assert "hidden" not in refused.value.message
+
+
+@pytest.fixture
+def secure(
+    tmp_path_factory: pytest.TempPathFactory, new_server: Callable[[], Server]
+) -> tuple[Server, Path]:
+    """A server on https, and the certificate it has, which names 127.0.0.1
+    and files.test and which nothing trusts."""
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("no openssl to make a certificate")
+    where = tmp_path_factory.mktemp("tls")
+    cert, key = where / "cert.pem", where / "key.pem"
+    made = subprocess.run(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"]
+        + ["-keyout", str(key), "-out", str(cert), "-subj", "/CN=files.test"]
+        + ["-addext", "subjectAltName=DNS:files.test,IP:127.0.0.1"],
+        capture_output=True,
+    )
+    if made.returncode:
+        pytest.skip("this openssl makes no certificate with names")
+    server = new_server()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    return server, cert
+
+
+def by_https(entry: dict[str, Any]) -> dict[str, Any]:
+    return {**entry, "url": entry["url"].replace("http://", "https://")}
+
+
+def test_a_certificate_nobody_vouches_for(tmp_path: Path, secure: tuple[Server, Path]) -> None:
+    server, _ = secure
+    model = listed(tmp_path, {"one": by_https(server.put("/1", ONE))})
+    with pytest.raises(lf.Refused, match="certificate of 127.0.0.1 could not be checked"):
+        model.fetch(token=SECRET)
+    assert server.asked == []
+
+
+def test_a_fetch_by_https(
+    tmp_path: Path,
+    server: Server,
+    secure: tuple[Server, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reads that wait and go on, a cancel, a redirect down to http."""
+    safe, cert = secure
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    model = listed(tmp_path, {"one": by_https(safe.put("/1", ONE, stalls_after(300_000)))})
+    looks = 0
+
+    def cancelled() -> bool:
+        nonlocal looks
+        looks += safe.stalled.is_set()
+        if looks == 5:  # waits of the stalled read were tried again
+            safe.release.set()
+        return False
+
+    said = model.fetch(cancelled=cancelled, token=SECRET)
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    assert safe.tokens() == [f"Bearer {SECRET}"]  # one request: no read was lost
+
+    server.put("/2", TWO)
+    down = by_https(safe.put("/2", TWO, redirect(server.url("/2"))))
+    with pytest.raises(lf.Refused, match="must begin with https"):
+        listed(tmp_path, {"two": down}).fetch()
+    assert server.asked == []
+
+
+def test_a_fetch_through_a_proxys_tunnel(
+    tmp_path: Path,
+    secure: tuple[Server, Path],
+    new_proxy: Callable[..., Proxy],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server, cert = secure
+    proxy = new_proxy(server.server_address)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    monkeypatch.setenv("all_proxy", f"127.0.0.1:{proxy.port}")
+    entry = {**server.put("/1", ONE), "url": "https://files.test/1"}
+    said = listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    assert server.asked[0][1]["Host"] == "files.test"
+    assert server.tokens() == [f"Bearer {SECRET}"]
+    assert SECRET not in "".join(proxy.heads)
+
+
+# ── Where it runs ─────────────────────────────────────────────────────────
+
+
+def test_the_module_needs_the_standard_library_alone() -> None:
+    """It runs on the host's Python, where wfpy may not be."""
+    tree = ast.parse(Path(lf.__file__).read_text(encoding="utf-8"), feature_version=(3, 10))
+    names = {
+        name.split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for name in (
+            [alias.name for alias in node.names]
+            if isinstance(node, ast.Import)
+            else ["." * node.level + (node.module or "")]
+        )
+    }
+    assert names <= sys.stdlib_module_names
+
+
+def test_its_codes_are_the_hosts(tmp_path: Path) -> None:
+    source = ast.parse(Path(lf.__file__).read_text(encoding="utf-8"))
+    codes = {
+        node.args[0].value
+        for node in ast.walk(source)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Refused"
+        and isinstance(node.args[0], ast.Constant)
+    }
+    assert codes == {"failed", "download-failed", "in-flight", "no-access", "not-cached"}
+    assert codes <= set(_model_host.ERROR_CODES)
