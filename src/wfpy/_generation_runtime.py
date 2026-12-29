@@ -2251,7 +2251,9 @@ def _with_context(exc: Exception, instance: str, model: str, host: str) -> Excep
 
     where = f"{instance}: model '{model}'" + (f" on host '{host}'" if host else "")
     if isinstance(exc, ModelHostError):
-        error: Exception = ModelHostError(exc.code, f"{where}: {exc}", lora=exc.lora)
+        error: Exception = ModelHostError(
+            exc.code, f"{where}: {exc}", lora=exc.lora, where=exc.where
+        )
     elif isinstance(exc, (ModelHostTimeout, ModelHostDied, ModelHostStartError)):
         error = type(exc)(f"{where}: {exc}")
     elif isinstance(exc, ModelHostInterrupted):

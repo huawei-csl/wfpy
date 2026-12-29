@@ -162,12 +162,22 @@ def _pid_namespace() -> str | None:
 class ModelHostError(RuntimeError):
     """A host answered a request with an error (``_model_host.ERROR_CODES``).
     ``lora`` names the LoRA of ``options["loras"]`` an error is of (a LoRA
-    not in the cache, or one that does not fit the model), when it is."""
+    not in the cache, or one that does not fit the model), when it is.
+    ``where`` says the line of an engine's code that failed, when one did:
+    ``file`` (in the engine's folder), ``line`` and ``function``."""
 
-    def __init__(self, code: str, message: str, *, lora: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        lora: str | None = None,
+        where: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.lora = lora
+        self.where = where
 
 
 class ModelHostDied(RuntimeError):
@@ -976,11 +986,12 @@ class ModelHost:
         reply = pending.reply or {}
         if not reply.get("ok"):
             error = reply.get("error") or {}
-            lora = error.get("lora")
+            lora, where = error.get("lora"), error.get("where")
             raise ModelHostError(
                 str(error.get("code") or "failed"),
                 str(error.get("message") or ""),
                 lora=lora if isinstance(lora, str) else None,
+                where=where if isinstance(where, dict) else None,
             )
         return reply
 

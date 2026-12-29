@@ -304,7 +304,8 @@ class HostError(Exception):
     """A failure with one of ``ERROR_CODES``, said to wfpy as it is. One that
     a model's pipeline raised is ``untrusted``: the host releases the model
     before it answers (``Host._release_untrusted``). ``lora`` names the LoRA
-    an error is of, which the reply's error carries."""
+    an error is of, and ``where`` the line of an engine's code that failed
+    (`_place_in`); the reply's error carries both."""
 
     def __init__(
         self,
@@ -314,12 +315,14 @@ class HostError(Exception):
         untrusted: bool = False,
         lora: str | None = None,
         ended: bool = False,
+        where: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.untrusted = untrusted
         self.lora = lora
+        self.where = where
         #: The model's process was ended for it (``ended`` in the reply's
         #: error): wfpy says so, and that the host was kept.
         self.ended = ended
@@ -8992,12 +8995,7 @@ def _worker_run(
             raise HostError("bad-request", f"no worker request {op!r}")
         whost.send({"id": rid, "ok": True, **result})
     except HostError as exc:
-        error: dict[str, Any] = {"code": exc.code, "message": _cut(exc.message)}
-        if exc.lora is not None:
-            error["lora"] = exc.lora
-        if exc.untrusted:
-            error["untrusted"] = True
-        whost.send({"id": rid, "ok": False, "error": error})
+        whost.send({"id": rid, "ok": False, "error": _error_said(exc)})
     except Cancelled:
         whost.send(
             {"id": rid, "ok": False, "error": {"code": "cancelled", "message": "cancelled"}}
@@ -9013,6 +9011,16 @@ def _worker_run(
         )
     finally:
         requests.pop(rid, None)
+
+
+def _error_said(exc: HostError) -> dict[str, Any]:
+    """The error of a worker's reply, as `_Worker.call` reads it."""
+    more = {"lora": exc.lora, "where": exc.where, "untrusted": exc.untrusted or None}
+    return {
+        "code": exc.code,
+        "message": _cut(exc.message),
+        **{key: value for key, value in more.items() if value is not None},
+    }
 
 
 def _cut(message: str) -> str:
@@ -9077,9 +9085,7 @@ def _worker_main(engine_name: str, host: int) -> None:
                 engine.start(whost)  # type: ignore[arg-type]
                 whost.send({"id": rid, "ok": True, "pid": os.getpid()})
             except HostError as exc:
-                whost.send(
-                    {"id": rid, "ok": False, "error": {"code": exc.code, "message": exc.message}}
-                )
+                whost.send({"id": rid, "ok": False, "error": _error_said(exc)})
         elif engine is not None:
             requests[rid] = Request(rid, str(op))
             threading.Thread(
@@ -9410,6 +9416,7 @@ class _Worker:
                     str(error.get("message") or ""),
                     lora=lora if isinstance(lora, str) else None,
                     untrusted=bool(error.get("untrusted")),
+                    where=error.get("where"),
                 )
         finally:
             with self._guard:
@@ -9622,9 +9629,11 @@ class WorkerEngine(Engine):
         except _PastBound as exc:
             model.memory_now = f"{exc.said}, and was killed: what it held is free"
             return
-        except (HostError, Cancelled):
+        except (HostError, Cancelled) as exc:
             # Its process ended, or its engine's ``release`` raised, and what
             # it still holds is not known: it ends, and all it held is free.
+            if isinstance(exc, HostError):
+                model.release_failed = _error_said(exc)
             worker.host.end_worker(worker, "", kill=True)
             return
         model.memory_now = str(reply.get("memoryNow") or "")
@@ -10094,12 +10103,12 @@ class FolderEngine(Engine):
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         sys.modules[f"{_ENGINE_PACKAGE}.engine"] = module
-        where = ""
+        where, place = "", None
         try:
             spec.loader.exec_module(module)
         except BaseException as exc:  # noqa: BLE001 - said, whatever its code raises
             traceback.print_exc()
-            where = _where_it_failed(exc, self.folder)
+            where, place = _where_it_failed(exc, self.folder), _place_in(self.folder, exc)
         else:
             for name in ("load", "generate", *(self.about.get("answers") or [])):
                 if not callable(getattr(module, str(name), None)):
@@ -10110,6 +10119,7 @@ class FolderEngine(Engine):
                 "engine-missing",
                 f"the engine '{self.name}' has a mistake in its code. Nothing was downloaded or "
                 f"loaded.\n  {where}",
+                where=place,
             )
         return module
 
@@ -10137,8 +10147,9 @@ class FolderEngine(Engine):
             if code in self.hosts_codes:
                 code, untrusted = "failed", True
             return HostError(
-                code, message, untrusted=untrusted, lora=lora if isinstance(lora, str) else None
-            )
+                code, message, untrusted=untrusted, lora=lora if isinstance(lora, str) else None,
+                where=_place_in(self.folder, exc) if code == "failed" else None,
+            )  # fmt: skip
         host = _WORKER_HOST
         if self._torch is not None and isinstance(exc, _oom_types(self._torch)):
             doing = {"load": "loading", "generate": "generating with"}.get(function, function)
@@ -10153,7 +10164,8 @@ class FolderEngine(Engine):
             said = f"its code called sys.exit({exc.code!r}), which an engine may not do"
         else:
             said = f"{type(exc).__name__}: {exc}"
-        return HostError("failed", f"the engine '{self.name}' failed: {said}", untrusted=True)
+        said = f"the engine '{self.name}' failed: {said}"
+        return HostError("failed", said, untrusted=True, where=_place_in(self.folder, exc))
 
     def _advice(self, name: str) -> str:
         """What makes a model fit, of what this engine takes."""
@@ -10485,6 +10497,29 @@ def _where_it_failed(exc: BaseException, folder: str) -> str:
     ours = [f for f in frames if os.path.realpath(f.filename).startswith(folder + os.sep)]
     at = (ours or list(frames))[-1]
     return f"{at.filename}, line {at.lineno}: {type(exc).__name__}: {exc}"
+
+
+def _place_in(folder: str, exc: BaseException) -> dict[str, Any] | None:
+    """The line of an engine's own code where ``exc`` came from, for whoever
+    writes the engine (``where`` in a reply's error): ``file``, its path in
+    ``folder``, ``line``, and ``function``, none for a file Python cannot
+    read. The last line of the engine's before a library's, or None where no
+    line of it is in the error."""
+
+    def inside(file: Any) -> str:
+        path = os.path.realpath(str(file))
+        # A library installed in the engine's folder is not its code.
+        ours = path.startswith(folder + os.sep) and "site-packages" not in path[len(folder) :]
+        return path[len(folder) + 1 :] if ours else ""
+
+    if isinstance(exc, SyntaxError) and exc.filename and inside(exc.filename):
+        return {"file": inside(exc.filename), "line": exc.lineno}
+    place = None
+    for frame, line in traceback.walk_tb(exc.__traceback__):
+        file = inside(frame.f_code.co_filename)
+        if file:
+            place = {"file": file, "line": line, "function": frame.f_code.co_name}
+    return place
 
 
 class _FakeCues(FolderEngine):
@@ -10965,13 +11000,22 @@ class Host:
     def reply(self, rid: Any, **fields: Any) -> None:
         self.send({"id": rid, "ok": True, **fields})
 
-    def fail(self, rid: Any, code: str, message: str, lora: str | None = None) -> None:
+    def fail(
+        self,
+        rid: Any,
+        code: str,
+        message: str,
+        lora: str | None = None,
+        where: dict[str, Any] | None = None,
+    ) -> None:
         if len(message) > MAX_ERROR_CHARS:
             half = MAX_ERROR_CHARS // 2
             message = message[:half] + " [cut] " + message[-half:]
         error: dict[str, Any] = {"code": code, "message": message}
         if lora is not None:
             error["lora"] = lora
+        if where is not None:
+            error["where"] = where
         self.send({"id": rid, "ok": False, "error": error})
 
     # Reading ------------------------------------------------------------
@@ -11042,7 +11086,7 @@ class Host:
                 result = self.release(message)
             self.reply(rid, **result)
         except HostError as exc:
-            self.fail(rid, exc.code, exc.message, exc.lora)
+            self.fail(rid, exc.code, exc.message, exc.lora, exc.where)
         except Cancelled:
             self.fail(rid, "cancelled", "the request was cancelled")
         except Exception as exc:  # noqa: BLE001 - the host answers, it does not die
@@ -12129,8 +12173,14 @@ class Host:
             finally:
                 with self._guard:
                     self._end_releasing(loaded)
-        # What the model's process, which stays, holds once it is released.
-        return {"released": True, **({"memoryNow": now} if now else {})}
+        # What the model's process, which stays, holds once it is released; or
+        # how its engine's release failed, for which the process was ended.
+        failed = getattr(loaded.model, "release_failed", None)
+        return {
+            "released": True,
+            **({"memoryNow": now} if now else {}),
+            **({"failed": failed} if failed else {}),
+        }
 
     def _forget(self, loaded: Loaded, why: str) -> None:
         """Take a model out of the pool, and keep why: a generation that
@@ -12278,7 +12328,7 @@ class Host:
                 except HostError as exc:
                     if not exc.untrusted:
                         raise
-                    failed = HostError(exc.code, exc.message)
+                    failed = HostError(exc.code, exc.message, where=exc.where)
                 if failed is not None:
                     # Once the handler has ended: the engine's error held the
                     # frames of the call, and the pipeline in them.

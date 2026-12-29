@@ -373,7 +373,7 @@ wrong is never silently ignored.
 | `version` | yes | the engine's own version, a text. It is in the run's record |
 | `about` | no | one sentence for a person |
 | `python` | no | the Python the host needs, `">=3.11"` |
-| `answers` | no | which of `look`, `fetch`, `discard`, `search`, `inspect` `engine.py` has, so that wfpy knows what it may ask without running it |
+| `answers` | no | which of `look`, `fetch`, `discard`, `search`, `inspect` `engine.py` has, so that wfpy knows what it may ask without running it. wfpy calls the ones of `_engines.CALLED`: `look` alone until pull request 6, and `engines check` says so of the others |
 | `look_reads` | no | the options a look reads of an agent, such as `["size", "seconds"]`. An edit of any other option asks nothing anew. The inputs and the table always count |
 | `cache_env` | no | the environment variables that say where the engine's cache is. A note holds only while they are the same |
 | `tasks` | no | the words `wfpy models search --task` takes for this engine; any, where it is left out |
@@ -767,7 +767,7 @@ of the three engines need it, or if the driver could not be moved without it.
 | `job.note(text, once=False)` | one line under the agent's name in the run's log; with `once`, one time a run for each agent |
 | `job.record(**facts)` | facts for the run's record: `pipeline`, `dtype`. One name has a meaning: the `loadMs` of each of `adaptersLoaded` is taken off the generation's time |
 | `job.host` | `name`, `device`, `threads`, `memory_mb`, `headroom_mb` of the host's table |
-| `job.scratch()` | a folder to work in. The host removes it, however the process ends |
+| `job.scratch()` | a folder to work in. The host removes it, however the process ends. It comes with pull request 6, as the two below do |
 | `job.partials(folder, remove=, keep=)` | `fetch` only, for an engine whose `look` could not say it: where its unfinished files are (The download). It returns when the host knows |
 | `job.progress(files=, files_done=, bytes_total=, bytes_done=)` | `fetch` only: how far it is; any of them may be left out |
 
@@ -797,6 +797,11 @@ therefore reads the exception and not its class:
   included, which command-line code reused as a library raises. The model is
   not used again: its process is ended, and its next firing loads it anew, as
   today.
+- The reply's error says the line of the engine's own code that failed, in
+  `where`: `file` (its path in the engine's folder), `line` and `function`. It
+  is the last line of the engine's before a library's, and a refusal has none.
+  A run's message does not repeat it; `engines check` prints it. A `release`
+  that raised is said the same way, in `failed` of the release's reply.
 
 The codes are today's (`ERROR_CODES`), the whole list open to an engine but for
 `bad-request`, `cancelled` and `released`, which are the host's. An engine that
@@ -1230,7 +1235,7 @@ what to run it with. `--allow-model-download` lets it fetch.
 
 | It checks | How |
 | --- | --- |
-| the data file | every key; each option inside wfpy's bounds; every listed file described |
+| the data file | every key; each option inside wfpy's bounds; every listed file described. Every mistake is said at once, each with its line (`_engines.faults`) |
 | the code loads | on the host's Python; the functions named in `answers` are there; no package of `[[packages]]` was imported by loading it |
 | the packages | each is found, or its line is printed |
 | a missing model | asked for a model that is not here, it says so in words, and nothing is loaded |
@@ -1410,7 +1415,7 @@ changes the same functions.
 | 4 | **For whoever writes an engine.** `wfpy engines new`, `check`, `list`; the template; `docs/engines.md`; a skill | 1,000 | 0 |
 | | *MMAudio in wfpy-generate: the engine, the Foley agent, a workflow. It begins after 2a with a text, has its video after 2b, and is whole after 3. It is the proof, by somebody outside, before the driver moves* | *400* | |
 | 5 | **The driver moves, whole.** Its text goes to `src/wfpy/engines/diffusers/`, loaded by its path in a model's process and in the download process, behind the functions it has today. Behaviour unchanged | 500 | 6,000 |
-| 6 | **The look, the download, the search.** wfpy's notes; the asks; refusals with their words; `needed`, `list --check` and the check before a run through them; then `fetch`, `discard`, `search`, `inspect`. Opened one at a time, inside the one folder | 1,700 | 0 |
+| 6 | **The look, the download, the search.** wfpy's notes; the asks; refusals with their words; `needed`, `list --check` and the check before a run through them, so that they ask the look of an engine and do not say "not checked"; then `fetch`, `discard`, `search`, `inspect`. Opened one at a time, inside the one folder | 1,700 | 0 |
 | 7 | **The load and the generation.** `load`, `start` and `generate` behind the door; the closed lists go (`SAMPLERS`, `OWNED_ARGUMENTS`, the table's values) | 800 | 0 |
 | 8 | **The second package.** The folder moves to `engines/diffusers/`, with its `pyproject.toml`, CI for both, the release of both, the extras, and the line of a missing engine | 500 | the folder |
 | 9 | **Tests and texts.** The driver's tests and stand-ins move beside it. The tests that are not about diffusers use a test engine with a download. README, skills, `CLAUDE.md` | 800 | 3,000 or more |

@@ -18,7 +18,18 @@ from typing import Any, Iterator
 
 import pytest
 
-from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
+from wfpy import (
+    File,
+    Port,
+    _engines,
+    _generation_runtime,
+    agent,
+    cli,
+    connect,
+    connectors,
+    run,
+    workflow,
+)
 from wfpy import _model_host as host_program
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 from wfpy._models_needed import ModelsMissing
@@ -159,6 +170,189 @@ def test_a_mistake_in_a_data_file_is_said_with_what_to_write(
     assert lines[0] == "the engine 'tones' has a mistake in its engine.toml."
     assert says in lines[1]
     assert lines[-1].startswith("  Detail: ") and lines[-1].endswith("engine.toml")
+
+
+#: A file with a mistake in each part, and the line of each.
+_WRONG = '''contract = 0
+colour = "red"
+python = "3.11"
+answers = ["look", "sing"]
+look_reads = ["steps", "voice", "nope"]
+[makes.audio]
+extensions = [
+  ".wav",
+  ".aac",
+]
+needs = ["video"]
+[makes.smell]
+[options]
+steps = { max = "many", default = 4, low = 2 }
+tempo = {}
+[options.guidance]
+min = 5
+max = 3
+kinds = ["taste"]
+[options.size]
+min = 1
+[extra.voice]
+type = ["str"]
+[extra.mood]
+type = "str"
+note = """
+[table]
+model = 1"""
+values = ["a", 3]
+default = "b"
+[table]
+model = {}
+dtype = { parts = 1, values = ["fp8"] }
+[[packages]]
+module = "torch"
+pip = "torch"
+[[packages]]
+module = "a b"
+[models.one]
+files = ["a.bin", "gone.bin"]
+[files."a.bin"]
+url = "ftp://x/y"
+bytes = 0
+sha256 = "12"
+[files."left.bin"]
+url = "https://example.org/x"
+bytes = 1
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+'''
+_SAID = [
+    (None, "version must be a text, not ''."),
+    (1, "There is no contract 0."),
+    (2, "It has no key 'colour'."),
+    (3, "python must be the oldest one"),
+    (4, "answers has 'sing'."),
+    (5, "look_reads has 'nope'"),
+    (6, "[makes.audio] must have inputs, a list."),
+    (7, "[makes.audio]: extensions has '.aac'."),
+    (12, "[makes.smell]: an engine makes"),
+    (14, "[options] steps has no key 'low'."),
+    (14, "[options] steps: max must be a number, not 'many'."),
+    (15, "[options] tempo: wfpy has no option of that name."),
+    (17, "[options] guidance: min is 5 and max is 3."),
+    (19, "[options] guidance: kinds has 'taste'."),
+    (21, "[options] size: min is for a number, and this is a size."),
+    (23, "[extra] voice: type must be one of"),
+    (29, "[extra] mood: values has 3, and each must be a string."),
+    (32, "[table] model: wfpy reads that key itself."),
+    (33, "[table] dtype: parts is for dtype, and is true or false."),
+    (33, "[table] dtype: values has 'fp8'."),
+    (37, "[[packages]] a b: say how to install it"),
+    (38, "[[packages]]: module is the name a program imports, not 'a b'."),
+    (40, "[models.one] lists 'gone.bin'"),
+    (42, "its url must begin with https://."),
+    (43, "bytes must be a whole number above 0."),
+    (44, "sha256 must be 64 hexadecimal digits."),
+    (45, '[files."left.bin"]: no model lists it.'),
+]
+
+
+def test_every_mistake_of_a_data_file_is_said_with_its_line() -> None:
+    """All at once, for whoever writes an engine; `read` says the first."""
+    found = _engines.faults(_WRONG.encode(), "tones")
+    said = [(fault.line, fault.text) for fault in found]
+    assert [line for line, _ in said] == [line for line, _ in _SAID], said
+    for line, says in _SAID:
+        assert any(at == line and says in text for at, text in said), (line, says, said)
+    assert str(found[0]) == "engine.toml: version must be a text, not ''."
+    assert str(found[1]).startswith("engine.toml, line 1: There is no contract 0.")
+    # The same in a file with the line ends of Windows, but for the text it quotes.
+    assert _engines.faults(_WRONG.replace("\n", "\r\n").encode(), "tones") == found
+
+
+_KIND_OF_ANOTHER = '[extra.a]\ntype = "int"\nkinds = ["audio"]\n'
+
+
+@pytest.mark.parametrize(
+    ("data", "said"),
+    [
+        (DATA, []),
+        (
+            "",
+            [
+                "engine.toml: It must say which contract it is written for",
+                "engine.toml: version must be a text, not ''.",
+                "engine.toml: It does not say what the engine makes.",
+            ],
+        ),
+        ("contract = 1\nversion = \n", ["engine.toml, line 2: It is not written as TOML is: "]),
+        ("contract = 1\nanswers = [\n", ["engine.toml, line 2: It is not written as TOML is: "]),
+        (b"contract = 1\nversion = '\xff'\n", ["engine.toml, line 2: It is not a text file in"]),
+        # Of a newer contract nothing else is said: it may have other keys.
+        (
+            'new_key = "x"\ncontract = 2\n',
+            ["engine.toml, line 2: The engine 'tones' was written for a newer wfpy (contract 2,"],
+        ),
+        # What one mistake leaves unread is not a second.
+        (
+            'contract = 1\nversion = "1"\nmakes = 3\n[options.fps]\nkinds = ["video"]\n',
+            ["engine.toml, line 3: [makes] must be a table, not 3."],
+        ),
+        (
+            DATA.replace("makes.audio", "makes.sound") + _KIND_OF_ANOTHER,
+            ["engine.toml, line 4: [makes.sound]: an engine makes image, video, audio."],
+        ),
+        (
+            DATA + '[extra.a]\ntype = "str"\nvalues = [1, "b"]\ndefault = "c"\n',
+            ["engine.toml, line 9: [extra] a: values has 1, and each must be a string."],
+        ),
+        (
+            _LISTED.replace('files = ["w.bin"]', "files = 3"),
+            ["engine.toml, line 11: [models.small]: files must be a list of texts, not 3."],
+        ),
+        # A table named wrong, in the header of a table inside it.
+        (DATA + "[option.steps]\n", ["engine.toml, line 7: It has no key 'option'."]),
+    ],
+)
+def test_a_mistake_is_said_once_and_hides_no_other(data: str | bytes, said: list[str]) -> None:
+    text = data.encode() if isinstance(data, str) else data
+    found = list(map(str, _engines.faults(text, "tones")))
+    assert len(found) == len(said) and all(map(str.startswith, found, said)), found
+
+
+def test_any_value_at_any_key_is_read_or_said() -> None:
+    """`faults` and `read` are one reading: a file that one takes the other
+    takes, and what `read` refuses is among the mistakes, each with a line."""
+    driver = _engines.OWN_FOLDER / "diffusers" / "engine.toml"
+    whole = driver.read_text(encoding="utf-8").replace(', "fetch", "discard"', "")
+    whole = whole.replace("\nshift = {}\n", "\n") + (
+        "[options.shift]\nmin = 1\nminExclusive = true\nmax = 9\nvalues = [3]\ndefault = 3\n"
+        'note = "n"\n[extra.mood]\ntype = "str"\nkinds = ["image"]\n[extra.old]\nrefused = "a"\n'
+    )
+    whole = 'token_origin = "https://huggingface.co"\n' + whole
+    whole += "[models" + _LISTED.partition("[models")[2]
+    assert _engines.faults(whole.encode(), "x") == []
+    rows, refused, tried = whole.splitlines(), 0, 0
+    values = ("true", "0", "nan", "[]", "{}", '"a"', '""', "[1]", '["a", "a"]', "1979-05-27")
+    for number, row in enumerate(rows):
+        key, equals, value = row.partition(" = ")
+        if not equals or value == "[":
+            continue
+        for wrong in values:
+            text = "\n".join([*rows[:number], f"{key} = {wrong}", *rows[number + 1 :]]).encode()
+            found, first = _engines.faults(text, "x"), None
+            try:
+                _engines._data(text, "x")
+            except _engines._Fault as fault:
+                first = str(fault)
+            assert (first is None) == (not found), text.decode()
+            assert first is None or first in [fault.text for fault in found], first
+            assert all(fault.line for fault in found), found
+            refused, tried = refused + bool(found), tried + 1
+    assert 200 < refused < tried
+
+
+def test_the_answers_called_are_those_the_hosts_code_calls() -> None:
+    """`CALLED` says of a data file's ``answers`` which this wfpy asks."""
+    code = Path(host_program.__file__).read_text(encoding="utf-8")
+    called = set(re.findall(r'self\._call\("(\w+)"', code))
+    assert called & set(_engines.ANSWERS) == set(_engines.CALLED)
 
 
 def test_an_engine_written_for_a_newer_wfpy_is_refused_by_its_contract(tmp_path: Path) -> None:
@@ -431,6 +625,71 @@ def test_how_a_generation_of_an_engine_fails(
     assert host.request(_generate(tmp_path), timeout=30)["outputs"][0]["port"] == "Sound"
 
 
+@pytest.mark.parametrize(
+    ("does", "file", "function"),
+    [
+        ("raise ValueError('no')  # here", "engine.py", "generate"),
+        # The engine's line that called a library, and not the library's.
+        ("json.loads('[')  # here", "engine.py", "generate"),
+        ("from wfpy_engine import beside; beside.does()", "beside.py", "does"),
+        ("from wfpy_engine import broken", "broken.py", None),
+        ("job.write_sound(request['outputs'][0], [], 8000)  # here", "engine.py", "generate"),
+        ("raise job.error('released', 'gone')  # here", "engine.py", "generate"),
+        # A refusal is no mistake of the engine's code.
+        (_REFUSES, None, None),
+        (_SILENCE, None, None),
+    ],
+)
+def test_an_error_of_an_engines_code_says_its_line(
+    tmp_path: Path, host: ModelHost, does: str, file: str | None, function: str | None
+) -> None:
+    """In the reply itself, for whoever writes the engine."""
+    folder = _engine(tmp_path / "e", CODE.replace("    tone(job, request)\n", f"    {does}\n"))
+    (folder / "beside.py").write_text("def does():\n    return 1 / 0  # here\n")
+    (folder / "broken.py").write_text("def does():\n    return 1 +  # here\n")
+    host.request(_load(folder), timeout=30)
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path), timeout=30)
+    if file is None:
+        assert err.value.where is None
+        return
+    rows = (folder / file).read_text().splitlines()
+    line = next(number for number, row in enumerate(rows, 1) if row.endswith("# here"))
+    named = {"function": function} if function else {}
+    assert err.value.where == {"file": file, "line": line, **named}, str(err.value)
+    # As a firing of a run raises it, too.
+    said = _generation_runtime._with_context(err.value, "say", "tones", "default")
+    assert isinstance(said, ModelHostError) and said.where == err.value.where
+
+
+def test_a_release_that_fails_is_said_in_its_reply(tmp_path: Path, host: ModelHost) -> None:
+    """The model is released all the same: its process was ended."""
+    code = CODE + "\ndef release(model, job):\n    raise KeyError('ear')  # here\n"
+    folder = _engine(tmp_path / "e", code)
+    first = host.request(_load(folder), timeout=30)["pid"]
+    reply = host.request({"op": "release", "key": "m"}, timeout=30)
+    line = len(code.splitlines())
+    assert reply["released"] is True and reply["failed"] == {
+        "code": "failed",
+        "message": "the engine 'tones' failed: KeyError: 'ear'",
+        "where": {"file": "engine.py", "line": line, "function": "release"},
+        "untrusted": True,
+    }
+    assert host.request(_load(folder), timeout=30)["pid"] != first
+
+
+def test_a_library_in_an_engines_folder_is_not_its_code(tmp_path: Path, host: ModelHost) -> None:
+    lib = tmp_path / "e" / "venv" / "site-packages"
+    lib.mkdir(parents=True)
+    (lib / "tonelib.py").write_text("def run():\n    raise ValueError('no')\n")
+    code = CODE.replace("\nLOG", f"\nsys.path.append({str(lib)!r})\nimport tonelib\nLOG", 1)
+    folder = _engine(tmp_path / "e", code.replace("    return {}", "    tonelib.run()"))
+    with pytest.raises(ModelHostError) as err:
+        host.request(_load(folder), timeout=30)
+    where = err.value.where
+    assert where is not None and (where["file"], where["function"]) == ("engine.py", "load")
+
+
 _NO_PACKAGE = '[[packages]]\nmodule = "no_such_pkg"\npip = "no-such-pkg>=2"\n'
 
 
@@ -459,6 +718,12 @@ def test_an_engine_that_cannot_start_says_what_to_do(
     assert err.value.code == "engine-missing"
     for part in says:
         assert part in str(err.value)
+    # The line of its own code, where it was that which failed.
+    at = re.search(r"/engine.py, line (\d+)", str(err.value))
+    where = err.value.where
+    assert (at is None) == (where is None)
+    if at is not None and where is not None:
+        assert (where["file"], where["line"]) == ("engine.py", int(at.group(1)))
     # Mended, it loads on the same host.
     _engine(folder)
     assert host.request(_load(folder), timeout=30)["pid"]
