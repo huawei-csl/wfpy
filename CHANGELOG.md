@@ -1439,6 +1439,12 @@ and Claude Code a turn as well.
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
   such a connection. A string that names an output of the workflow as the
   source, or an input as the target, is refused too.
+- `deleteEntityPort` takes the port out of its agent's `mock_outputs` and out of
+  the `ports` of its `output_validators` and `lsp_servers`, by its name or its
+  attribute. It answered `ok` and left them, and the next run of the mock agent
+  failed on the output that was gone. It is refused, at the line that says why,
+  where a tool's command names the port, where a check would be left with no
+  port, and where a computed part names the port or may.
 - `renamePort` of a port of a `@tool` renames `{in.<port>}` and `{out.<port>}` in
   the tool's `cmd` and `args`, those of a subclass of the same file with a
   `@tool` of its own among them. It answered `ok` and left them, so that the

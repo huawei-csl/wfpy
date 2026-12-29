@@ -384,11 +384,26 @@ def _configured_mcp_servers(value: cst.BaseExpression) -> list[tuple[str, cst.Di
 
 
 def _without_entry(node: cst.Dict, key: str) -> cst.Dict:
-    """The dict display *node* without its entry *key*; the comma before the
-    closing brace stays as it was. The comments of the entry go with it,
-    those of the others stay: the one on an entry's own line, and the lines
-    above the entry after it (which libcst holds after the comma of the
-    entry removed, or after the opening brace)."""
+    """The dict display *node* without its entry *key* (`_without_elements`)."""
+    named = [
+        element
+        for element in node.elements
+        if isinstance(element, cst.DictElement) and _literal_text(element.key) == key
+    ]
+    return cast(cst.Dict, _without_elements(node, named))
+
+
+#: A display a decorator writes, and an element of one.
+_Entries = cst.Dict | cst.List | cst.Tuple
+_Entry = cst.DictElement | cst.Element
+
+
+def _without_elements(display: _Entries, gone: Sequence[_Entry]) -> _Entries:
+    """The display *display* without the elements *gone*; the comma before the
+    closing brace stays as it was. The comments of an element go with it,
+    those of the others stay: the one on an element's own line, and the lines
+    above the element after it (which libcst holds after the comma of the
+    element removed, or after the opening brace)."""
 
     def first_line(whitespace: Any) -> Any:
         if isinstance(whitespace, cst.ParenthesizedWhitespace):
@@ -400,30 +415,34 @@ def _without_entry(node: cst.Dict, key: str) -> cst.Dict:
             return whitespace
         return whitespace.with_changes(first_line=line)
 
+    node: Any = display
+    # A tuple's parentheses are of the expression, and stay as they are.
+    left, right = "", ""
+    if isinstance(display, cst.Dict):
+        left, right = "lbrace", "rbrace"
+    elif isinstance(display, cst.List):
+        left, right = "lbracket", "rbracket"
     entries = list(node.elements)
-    if all(
-        isinstance(element, cst.DictElement) and _literal_text(element.key) == key
-        for element in entries
-    ):
+    if left and all(element in gone for element in entries):
         # No entry is left, and every comment between the braces was one of
         # an entry's: the lines above it, or the one on its line.
-        return node.with_changes(
-            elements=[], lbrace=cst.LeftCurlyBrace(), rbrace=cst.RightCurlyBrace()
-        )
-    kept: list[cst.BaseDictElement] = []
+        empty = {left: type(getattr(node, left))(), right: type(getattr(node, right))()}
+        return cast(_Entries, node.with_changes(elements=[], **empty))
+    kept: list[Any] = []
     for element in entries:
-        if not (isinstance(element, cst.DictElement) and _literal_text(element.key) == key):
+        if element not in gone:
             kept.append(element)
             continue
         removed = element.comma
         if not kept:
             # The lines above the next entry go after the opening brace,
             # with the comment on the brace's own line.
-            if isinstance(removed, cst.Comma):
-                after = node.lbrace.whitespace_after
+            if left and isinstance(removed, cst.Comma):
+                brace = getattr(node, left)
+                after = brace.whitespace_after
                 if isinstance(removed.whitespace_after, cst.ParenthesizedWhitespace):
                     after = with_first_line(removed.whitespace_after, first_line(after))
-                node = node.with_changes(lbrace=node.lbrace.with_changes(whitespace_after=after))
+                node = node.with_changes(**{left: brace.with_changes(whitespace_after=after)})
             continue
         before = kept[-1].comma
         own = first_line(before.whitespace_after) if isinstance(before, cst.Comma) else None
@@ -434,12 +453,11 @@ def _without_entry(node: cst.Dict, key: str) -> cst.Dict:
             # The last entry: the one before is now last, and its comment
             # goes where libcst holds the last one's, before the brace.
             kept[-1] = kept[-1].with_changes(comma=removed)
-            node = node.with_changes(
-                rbrace=node.rbrace.with_changes(
-                    whitespace_before=with_first_line(node.rbrace.whitespace_before, own)
-                )
-            )
-    return node.with_changes(elements=kept)
+            if right:
+                brace = getattr(node, right)
+                before_it = with_first_line(brace.whitespace_before, own)
+                node = node.with_changes(**{right: brace.with_changes(whitespace_before=before_it)})
+    return cast(_Entries, node.with_changes(elements=kept))
 
 
 def _with_entries(source: cst.Dict, given: cst.Dict) -> cst.Dict:
@@ -1507,6 +1525,9 @@ class _PortTexts:
 
     #: The strings of a tool's command that name the port.
     written: list[tuple[str, cst.BaseExpression]] = dataclasses.field(default_factory=list)
+    #: The entries that name it, each with the display it is in: of an agent's
+    #: ``mock_outputs``, and of the ``ports`` of what checks its outputs.
+    entries: list[tuple[str, _Entries, _Entry]] = dataclasses.field(default_factory=list)
     #: Where a part the file computes names it, or may.
     places: list[tuple[str, Place]] = dataclasses.field(default_factory=list)
 
@@ -9468,7 +9489,10 @@ class RewriteEngine:
         instance of a class that may have the port names it, or a string of
         a subclass in a file the IDE names. Its entry in
         ``options["roles"]`` of the ``@agent`` of each class that has it is
-        deleted with it, where the rewrite reads it (`_generation_strings`)."""
+        deleted with it, where the rewrite reads it (`_generation_strings`),
+        and so are its key in ``mock_outputs`` and its word in the ``ports``
+        of what checks the outputs (`_decorator_without`, which refuses a
+        port that a tool's command names)."""
         cls = self._require_class(entityType)
         self._refuse_named_port(cls, portName, portDirection, "delete")
         if portName not in self._class_port_names(cls):
@@ -9488,6 +9512,11 @@ class RewriteEngine:
             "deletion",
             "take it out there first",
         )
+        command, said = self._command_words(cls, portName), self._said_words(cls, portName)
+        for other in unsure:
+            texts = self._texts_naming(other, command, said)
+            self._refuse_named(cls, other, portName, "deletion", texts)
+        dropped: dict[int, cst.CSTNode] = {}
         for owner in (cls, *heirs):
             actions = self._action_port_mentions(owner, portName)
             if actions:
@@ -9503,13 +9532,14 @@ class RewriteEngine:
                     ),
                     diagnostic={"code": "port_in_use", "entityType": entityType, "portName": portName, "action": action_name},
                 )
+            dropped.update(self._decorator_without(cls, owner, portName))
         uses = self._port_uses_with_heirs(entityType, heirs, usedIn)
         self._refuse_port_in_use(uses, portName, entityType=entityType)
         self._refuse_unsure_instances(
             entityType, unsure, portName, "deletion", "take it out there first"
         )
         self._refuse_subclasses_elsewhere(
-            uses, entityType, portName, "deletion", "take it out there first"
+            uses, entityType, portName, "deletion", "take it out there first", command, said
         )
         ports_cls = self._ports_class(cls)
         assert ports_cls is not None
@@ -9539,7 +9569,7 @@ class RewriteEngine:
         # names no port is refused by the decorator. A template that names
         # the port is the user's text, and is left to them (the reply says
         # what the decorator says of the class, `_check_agent_edits`).
-        replacements: dict[int, cst.CSTNode] = {id(ports_cls): new_ports}
+        replacements: dict[int, cst.CSTNode] = {id(ports_cls): new_ports, **dropped}
         for owner in (cls, *heirs):
             replacements.update(self._roles_without(owner, portName))
         edit = _ReplaceNodes(replacements)
@@ -10075,6 +10105,52 @@ class RewriteEngine:
                     computed("the command", part, command)
                 elif command.named_in(text) is not None:
                     found.written.append(("the command", part))
+        if said is None or not said.words:
+            return found
+
+        def named(what: str, display: _Entries, element: Any, word: cst.BaseExpression) -> None:
+            text = _string_constant(word)
+            if text is None or not isinstance(element, (cst.DictElement, cst.Element)):
+                computed(what, word, said)
+            elif said.named_in(text) is not None:
+                found.entries.append((what, display, element))
+
+        def items(what: str, value: cst.BaseExpression) -> Iterator[tuple[_Entries, Any]]:
+            """The elements of a list the decorator writes."""
+            if isinstance(value, (cst.List, cst.Tuple)):
+                yield from ((value, element) for element in value.elements)
+            else:
+                computed(what, value, said)
+
+        for call in self._decorated_by(cls, "agent"):
+            for arg in call.args:
+                if arg.star == "**":
+                    computed("the @agent", arg.value, said)
+                if arg.keyword is None:
+                    continue
+                what = _decorator_arg_key("agent", arg.keyword.value)
+                if what == "mock_outputs" and isinstance(arg.value, cst.Dict):
+                    for entry in arg.value.elements:
+                        key = entry.key if isinstance(entry, cst.DictElement) else entry.value
+                        named(what, arg.value, entry, key)
+                elif what == "mock_outputs":
+                    computed(what, arg.value, said)
+                elif what in ("output_validators", "lsp_servers"):
+                    for _checks, check in items(what, arg.value):
+                        if not isinstance(check.value, cst.Dict):
+                            computed(what, check.value, said)
+                            continue
+                        for entry in check.value.elements:
+                            key_text = (
+                                _string_constant(entry.key)
+                                if isinstance(entry, cst.DictElement)
+                                else None
+                            )
+                            if key_text is None:
+                                computed(what, entry.value, said)
+                            elif key_text == "ports":
+                                for ports, port in items(what, entry.value):
+                                    named(what, ports, port, port.value)
         return found
 
     def _command_parts(self, cls: cst.ClassDef) -> list[cst.BaseExpression]:
@@ -10110,9 +10186,16 @@ class RewriteEngine:
 
         here = Path(self.file_path).resolve()
         elsewhere = cls not in _class_statements(self.module)
+        words = [
+            *texts.written,
+            *(
+                (what, entry.key if isinstance(entry, cst.DictElement) else entry.value)
+                for what, _display, entry in texts.entries
+            ),
+        ]
         written = [
             (what, Place(here, self._line_of(node) or 0, _string_constant(node)))
-            for what, node in texts.written
+            for what, node in words
         ]
         first = next(iter([*written, *texts.places]), None)
         if first is None:
@@ -10145,6 +10228,52 @@ class RewriteEngine:
                 **({"file": str(place.file)} if elsewhere or place.file != here else {}),
             },
         )
+
+    def _said_words(self, cls: cst.ClassDef, port: str) -> PortWords:
+        """The words that are the output `port` (an attribute) of `cls` as a
+        whole string: none for an input."""
+        from wfpy._port_words import PortWords, words_of
+
+        words = words_of(self._project(), self.file_path, cls.name.value, port, "out")
+        return PortWords(frozenset(w for w in words if w[1] is not None), placeholders=False)
+
+    def _decorator_without(
+        self, cls: cst.ClassDef, owner: cst.ClassDef, port: str
+    ) -> dict[int, cst.CSTNode]:
+        """The displays of `owner`'s own decorator without the entries that
+        name port `port`, which `owner` has as `cls` has it: its key in
+        ``mock_outputs``, its word in the ``ports`` of what checks an agent's
+        outputs. By the `id` of the display each replaces. Refused where a
+        tool's command names the port, since a command does not lose a word
+        by a guess, where a part the file computes names it or may, and
+        where a check would be left with no port, which reads every one."""
+        texts = self._texts_naming(
+            owner, self._command_words(owner, port), self._said_words(owner, port)
+        )
+        entries, texts.entries = texts.entries, []
+        self._refuse_named(cls, owner, port, "deletion", texts)
+        without: dict[int, cst.CSTNode] = {}
+        for display in {id(display): display for _what, display, _entry in entries}.values():
+            gone = [entry for _what, held, entry in entries if held is display]
+            if not isinstance(display, cst.Dict) and len(gone) == len(display.elements):
+                entity, line = cls.name.value, self._line_of(display)
+                raise RewriteError(
+                    message=(
+                        f"port '{port}' of '{entity}' is the only port that a check of the agent "
+                        f"'{owner.name.value}' reads (line {line}), and a check that names no "
+                        "port reads every File output: name another port there, or take the "
+                        "check out, first"
+                    ),
+                    diagnostic={
+                        "code": "port_used_by_name",
+                        "entityType": entity,
+                        "port": port,
+                        **({"line": line} if line is not None else {}),
+                        **({"class": owner.name.value} if owner is not cls else {}),
+                    },
+                )
+            without[id(display)] = _without_elements(display, gone)
+        return without
 
     def _command_renamed(
         self, cls: cst.ClassDef, owner: cst.ClassDef, old: str, new: str

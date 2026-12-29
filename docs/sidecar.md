@@ -600,6 +600,13 @@ project. The rename is refused (`port_used_by_name`, with the `line`, and the
 `file` where it is another) where that part names the port, or where wfpy cannot
 tell.
 
+`deleteEntityPort` (`{"entityType": "TaskA", "portName": "Out"}`) takes the port
+out of its agent's `mock_outputs`, and out of the `ports` of its
+`output_validators` and `lsp_servers`. It is refused in the same way where a part
+of these is computed and names the port or may, where a check would be left with
+no port (such a check reads every `File` output), and where a tool's command
+names the port, which wfpy does not take a word out of.
+
 `reorderEntityPorts` puts a definition's ports in the order a diagram draws
 them: the lines of a class's `class Ports`, each with its comments, or the
 entries of a `@workflow` decorator's `inputs=` / `outputs=` dicts, each dict
