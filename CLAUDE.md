@@ -133,6 +133,9 @@ src/wfpy/
 │                              with its outcome, in the run's events
 ├── _dropped_values.py         What an action's returned value sends nowhere:
 │                              said where the class is made and at the firing
+├── _viewer_files.py           The files a run's viewers were given, noted as
+│                              each viewer's firing ends (under `wfpy run`
+│                              alone), which `wfpy run` prints at its end
 ├── _stop_runtime.py           A Ctrl-C: run() off the main thread, the main
 │                              thread's wait, the first stop and the stop at
 │                              once (under `wfpy run`, its hosts and
