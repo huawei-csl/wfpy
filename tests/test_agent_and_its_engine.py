@@ -6,6 +6,7 @@ of the engine's code, and a sound made from a video in a whole run."""
 from __future__ import annotations
 
 import json
+import re
 import sys
 import wave
 from pathlib import Path
@@ -15,7 +16,8 @@ import pytest
 
 from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
 from wfpy import _generation_runtime as gen
-from wfpy._model_host_client import REGISTRY
+from wfpy._model_host import HUB_TASKS
+from wfpy._model_host_client import REGISTRY, ModelHostError
 
 #: The one engine of these tests: a sound from a video, a text or both, whose
 #: length is the video's bytes, so that a test sees the file was read.
@@ -54,7 +56,7 @@ def generate(model, request, job):
 
 @pytest.fixture(autouse=True)
 def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("WFPY_CONNECTORS", str(tmp_path / "no-user-file.toml"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     for name in ("WFPY_MODEL_PYTHON", "HF_TOKEN"):
         monkeypatch.delenv(name, raising=False)
 
@@ -147,7 +149,35 @@ def _ask(kind: str = "audio", inputs: Any = ("text",), ext: str = ".wav", **opti
     return _engines.Ask("bark", kind, ports, {"Out": ext}, options)
 
 
-_ANOTHER = "Give 'bark' a model of another engine"
+@pytest.mark.parametrize(
+    ("inputs", "out", "roles", "task"),
+    [
+        ({"Text": ""}, ".png", {}, "text-to-image"),
+        ({"Text": "", "Photo": ".png"}, ".png", {}, "image-to-image"),
+        (
+            {"Text": "", "Photo": ".png", "Hole": ".png"},
+            ".png",
+            {"Photo": "reference", "Hole": "mask"},
+            "inpainting",
+        ),
+        ({"Text": ""}, ".mp4", {}, "text-to-video"),
+        ({"Text": "", "Photo": ".png"}, ".mp4", {}, "image-to-video"),
+        ({"Text": ""}, ".wav", {}, "text-to-audio"),
+        # Its engine refuses the picture; its model is still one that makes sound.
+        ({"Text": "", "Photo": ".png"}, ".wav", {}, "text-to-audio"),
+    ],
+)
+def test_an_agents_ask_names_its_task(
+    inputs: dict[str, str], out: str, roles: dict[str, str], task: str
+) -> None:
+    """By which the driver holds a model's class (`_model_host._check_class`)."""
+    meta = _agent(inputs, out, options={"roles": roles} if roles else {})._wfpy_meta
+    engine = _engines.driver()
+    ask = gen.ask_of("bark", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
+    assert ask.task == task and task in HUB_TASKS
+
+
+_ANOTHER = "choose another model for 'bark'"
 
 
 @pytest.mark.parametrize(
@@ -156,47 +186,46 @@ _ANOTHER = "Give 'bark' a model of another engine"
         (
             _ask("image", ext=".png"),
             "engine",
-            "Agent 'bark' makes pictures, and the engine 'foley' makes sound only.",
-            f"{_ANOTHER}.",
+            "Agent 'bark' makes pictures, and its model 'steps' makes sound only.",
+            "Choose a model that makes pictures for 'bark'.",
         ),
         (
             _ask(ext=".mp3"),
             "engine",
-            "Agent 'bark' writes a .mp3 file, and the engine 'foley' writes .wav only.",
-            f"Give its output Out the extension .wav, or g{_ANOTHER[1:]}.",
+            "Agent 'bark' writes a .mp3 file, and its model 'steps' writes .wav only.",
+            f"Give its output Out the extension .wav, or {_ANOTHER}.",
         ),
         (
             _ask(inputs=("text", "reference")),
             "inputs",
-            "Agent 'bark' gives its model a picture, and the engine 'foley' makes sound from text "
-            "or a video.",
-            f"{_ANOTHER}, or remove its input Reference.",
+            "Agent 'bark' gives its model a picture, and 'steps' makes sound from text or a video.",
+            "Choose a model that makes sound from a picture for 'bark', or remove its input "
+            "Reference.",
         ),
         (
             _ask(guidance=3),
             "options",
-            "Agent 'bark' sets options['guidance'], which the engine 'foley' does not take.",
-            f"Remove it, or g{_ANOTHER[1:]}.",
+            "Agent 'bark' sets options['guidance'], which its model 'steps' does not take.",
+            f"Remove it, or {_ANOTHER}.",
         ),
         (
             _ask(steps=80),
             "options",
-            "Agent 'bark' sets options['steps'] to 80, and the engine 'foley' does not take that.",
+            "Agent 'bark' sets options['steps'] to 80, which its model 'steps' does not take.",
             "It must be 50 or less.",
         ),
         (
             _ask(extra={"moood": "soft"}),
             "options",
-            "Agent 'bark' sets options['extra']['moood'], and the engine 'foley' has no such "
-            "option.",
+            "Agent 'bark' sets options['extra']['moood'], which its model 'steps' does not have.",
             "Remove it. It has mode.",
         ),
         (
             _ask(extra={"seed_noise": 1}),
             "options",
-            "Agent 'bark' sets options['extra']['seed_noise'], which the engine 'foley' sets "
+            "Agent 'bark' sets options['extra']['seed_noise'], which its model 'steps' sets "
             "itself.",
-            "Use options['seed'] in its place.",
+            "Remove it, and use options['seed'] instead.",
         ),
     ],
 )
@@ -206,6 +235,23 @@ def test_what_an_engine_does_not_do_is_said_with_what_to_do(
     (said,) = _engines.misfits(_engine(tmp_path), ask, "steps")
     assert (said["kind"], said["agent"], said["model"]) == (kind, "bark", "steps")
     assert (said["reason"], said["fix"]) == (reason, fix)
+
+
+def test_a_sampler_another_engine_has_is_said_not_taken(tmp_path: Path) -> None:
+    """It exists, so the words are of the model and not of the name."""
+    folder = tmp_path / "engines" / "slow"
+    folder.mkdir(parents=True)
+    data = DATA.replace("[options]\n", '[options]\nsampler = { values = ["ddim"] }\n')
+    data = data.replace("makes.audio", "makes.image").replace(".wav", ".png")
+    (folder / "engine.toml").write_text(data)
+    (folder / "engine.py").write_text(CODE)
+    engine = _engines.read("slow", folder)
+    (said,) = _engines.misfits(engine, _ask("image", ext=".png", sampler="euler"), "m")
+    assert (
+        said["reason"]
+        == "Agent 'bark' uses the sampler 'euler', which its model 'm' does not take."
+    )
+    assert said["fix"] == "Use one of ddim."
 
 
 @pytest.mark.parametrize(
@@ -225,28 +271,23 @@ def test_what_an_engine_does_is_not_refused(tmp_path: Path, ask: Any) -> None:
     [
         (
             _ask(inputs=("text", "video")),
-            "Agent 'bark' gives its model a video, and the engine 'diffusers' makes sound from "
-            "text only.",
+            "Agent 'bark' gives its model a video, and 'm' makes sound from text only.",
         ),
         (
             _ask(inputs=("text", "reference")),
-            "Agent 'bark' gives its model a picture, and the engine 'diffusers' makes sound from "
-            "text only.",
+            "Agent 'bark' gives its model a picture, and 'm' makes sound from text only.",
         ),
         (
             _ask("image", ("reference",), ".png"),
-            "Agent 'bark' gives its model no text, and the engine 'diffusers' needs one to make "
-            "pictures.",
+            "Agent 'bark' gives its model no text, and 'm' needs one to make pictures.",
         ),
         (
             _ask("image", ext=".png", sampler="dpmpp_2m"),
-            "Agent 'bark' sets options['sampler'] to 'dpmpp_2m', and the engine 'diffusers' does "
-            "not take that.",
+            "Agent 'bark' uses the sampler 'dpmpp_2m', which does not exist.",
         ),
         (
             _ask("image", ext=".png", extra={"num_inference_steps": 3}),
-            "Agent 'bark' sets options['extra']['num_inference_steps'], which the engine "
-            "'diffusers' sets itself.",
+            "Agent 'bark' sets options['extra']['num_inference_steps'], which wfpy sets itself.",
         ),
     ],
 )
@@ -323,6 +364,58 @@ def flow():
 CLIP = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + bytes(range(256)) * 20
 
 
+@pytest.mark.parametrize(
+    ("role", "ext", "head", "kinds"),
+    [
+        ("video", ".mp4", CLIP, None),
+        ("video", ".mp4", b"\x1a\x45\xdf\xa3webm", None),
+        ("video", ".gif", b"GIF89a", None),
+        ("video", ".mp4", b"\x89PNG\r\n\x1a\n", "an MP4, WebM or GIF"),
+        ("sound", ".wav", b"RIFF\x00\x00\x00\x00WAVEfmt ", None),
+        ("sound", ".flac", b"fLaC\x00", None),
+        ("sound", ".mp3", b"ID3\x04", None),
+        ("sound", ".mp3", b"\xff\xfb\x90\x00", None),
+        ("sound", ".ogg", b"OggS\x00", None),
+        ("sound", ".wav", CLIP, "a WAV, FLAC, MP3 or Ogg"),
+    ],
+)
+def test_the_fake_engine_makes_a_sound_of_each_kind_of_file_of_a_role(
+    project: Path, tmp_path: Path, role: str, ext: str, head: bytes, kinds: str | None
+) -> None:
+    """Through `run()`, with no text: what an offline run of a recipe does."""
+    given = project / f"given{ext}"
+    given.write_bytes(head)
+
+    @agent(transport="local", model="fake", options={"seconds": 0.5})
+    class Made:
+        class Ports:
+            Given = Port[File](direction="in", ext=ext)
+            Sound = Port[File](direction="out", ext=".wav")
+
+    @workflow(inputs={"Given": File}, outputs={"Sound": File})
+    def flow() -> None:
+        made = Made()
+        connect("Given", made.Given)
+        connect(made.Sound, "Sound")
+
+    def made() -> dict[str, Any]:
+        source = str(project / "flow.py")
+        return run(flow, {"Given": str(given)}, out_dir=str(tmp_path / "runs"), source_path=source)
+
+    if kinds is None:
+        assert Path(made()["Sound"][0]).stat().st_size > 1000
+    else:
+        with pytest.raises(ModelHostError) as err:
+            made()
+        assert err.value.code == "bad-input"
+        assert f"the {role} {given} is not {kinds}" in str(err.value)
+
+
+def test_a_time_is_said_in_seconds_whatever_its_length() -> None:
+    said = {0: "0 s", 5: "0.005 s", 420: "0.42 s", 1000: "1.0 s", 9210: "9.2 s", 75400: "75.4 s"}
+    assert {ms: gen._seconds(ms) for ms in said} == said
+
+
 def _run(project: Path, runs: Path) -> dict[str, Any]:
     (project / "walk.mp4").write_bytes(CLIP)
     (project / "flow.py").write_text(FLOW)
@@ -343,7 +436,10 @@ def test_a_sound_is_made_from_a_video_with_no_text(
     # What the engine wrote: in the line, two decimals of its length, and in
     # the run's record.
     seconds = len(CLIP) / 8000
-    assert f"foley generated Sound: {seconds:.2f} s, 8000 Hz, mono, " in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert f"foley generated Sound: {seconds:.2f} s, 8000 Hz, mono, " in printed
+    # Each time in one unit, the seconds a person reads.
+    assert not re.search(r"\d ms\b", printed), printed
     (record,) = (tmp_path / "runs").glob("*/run.wf-run.json")
     (made,) = json.loads(record.read_text())["generated"]
     assert (made["instance"], made["fire"]) == ("foley", 0)
@@ -368,10 +464,8 @@ def test_a_run_whose_engine_takes_no_video_is_refused_before_it_starts(
     monkeypatch.setattr(REGISTRY, "on_start", [*REGISTRY.on_start, started.append])
     data = project / "engines" / "foley" / "engine.toml"
     data.write_text(DATA.replace('"text", "video"', '"text"'))
-    reason = (
-        "Agent 'foley' gives its model a video, and the engine 'foley' makes sound from text only."
-    )
-    fix = "Give 'foley' a model of another engine, or remove its input Clip."
+    reason = "Agent 'foley' gives its model a video, and 'steps' makes sound from text only."
+    fix = "Choose a model that makes sound from a video for 'foley', or remove its input Clip."
     with pytest.raises(connectors.Refusal) as err:
         _run(project, tmp_path / "runs")
     assert str(err.value).splitlines() == [
@@ -392,6 +486,8 @@ def test_a_run_whose_engine_takes_no_video_is_refused_before_it_starts(
     said = json.loads(text)
     assert status == 1 and said["startsRun"] is False
     assert (said["refused"], said["missing"]) == (["steps"], [])
+    # By kind too: an IDE reads `refusals` where this field says there are any.
+    assert said["needed"][0]["refusedAtLoad"] == {"inputs": reason}
     assert said["needed"][0]["refusals"] == [
         {
             "kind": "inputs",

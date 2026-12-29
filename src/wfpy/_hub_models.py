@@ -364,6 +364,7 @@ def options_taken(
     kind: str,
     shift: dict[str, Any] | None = None,
     frames_rule: str | None = None,
+    size_multiple_of: int | None = None,
     longest_sound: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The options of ``_generation_runtime.OPTIONS`` that give an argument
@@ -412,6 +413,20 @@ def options_taken(
         answer["shift"] = shift
     if frames_rule and "frames" in answer["forms"]:
         answer["forms"]["frames"]["rule"] = frames_rule
+    if size_multiple_of and "size" in answer["forms"]:
+        # Read from the model's configs (the host's ``sizeMultipleOf``): a
+        # size of other sides is refused before the first step, since the
+        # pipeline would make a smaller video without a word to the person.
+        size = answer["forms"]["size"]
+        size["multipleOf"] = size_multiple_of
+        size["rule"] = (
+            f"width and height divide by {size_multiple_of}; another size is refused before the "
+            "first step, since the model would make a smaller video"
+        )
+        width, height = (int(v) for v in str(size.get("example", "0x0")).split("x"))
+        if width % size_multiple_of or height % size_multiple_of:
+            size["example"] = f"{size_multiple_of * 32}x{size_multiple_of * 18}"
+            size["written"] = _python(size["example"])
     if longest_sound and "seconds" in answer["forms"]:
         most = longest_sound["seconds"]
         answer["forms"]["seconds"]["max"] = most
@@ -625,7 +640,10 @@ def inspect(
         **{
             k: v
             for k, v in reply.items()
-            if k not in ("forms", "checks", "card", "shift", "framesRule", "longestSound")
+            if k
+            not in (
+                "forms", "checks", "card", "shift", "framesRule", "sizeMultipleOf", "longestSound",
+            )
         },
         "verdict": verdict,
         "code": code,
@@ -639,6 +657,7 @@ def inspect(
                 kind,
                 reply.get("shift"),
                 reply.get("framesRule"),
+                reply.get("sizeMultipleOf"),
                 reply.get("longestSound"),
             )
             if verdict == "runs"
@@ -772,6 +791,8 @@ def inspect_said(found: dict[str, Any]) -> list[str]:
             )
         elif shift.get("reason"):
             lines.append(f"  shift: {shift['verdict']}, {shift['reason']}")
+    if found.get("soundDropped"):
+        lines.append(f"  sound: {found['soundDropped']}")
     if found.get("existing"):
         lines.append(f"  already a table of this workspace: {', '.join(found['existing'])}")
     top = found.get("topWeights")

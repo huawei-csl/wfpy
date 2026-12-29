@@ -326,12 +326,22 @@ def _hub_models_card_bytes() -> int:
 @pytest.mark.parametrize(
     ("layout", "code", "words"),
     [
-        ({"unet": "bin"}, "unsafe-model", "are not safetensors, and wfpy reads safetensors "
-         "and no other kind, since only pickle reads them"),
-        ({"unet": "gguf"}, "unsafe-model", "are not safetensors but GGUF, and wfpy reads "
-         "safetensors and no other kind"),
-        ({"unet": "onnx"}, "unsafe-model", "are not safetensors but ONNX, and wfpy reads "
-         "safetensors and no other kind"),
+        (
+            {"unet": "bin"},
+            "unsafe-model",
+            "are not safetensors, and wfpy reads safetensors "
+            "and no other kind, since only pickle reads them",
+        ),
+        (
+            {"unet": "gguf"},
+            "unsafe-model",
+            "are not safetensors but GGUF, and wfpy reads safetensors and no other kind",
+        ),
+        (
+            {"unet": "onnx"},
+            "unsafe-model",
+            "are not safetensors but ONNX, and wfpy reads safetensors and no other kind",
+        ),
         (
             {"code": "pipeline.py", "cls": ["pipeline", "MyPipeline"]},
             "unsafe-model",
@@ -922,9 +932,7 @@ def test_each_option_taken_says_its_form_from_the_schema_editors_read() -> None:
     forms = taken["forms"]
     assert set(forms) == set(taken["taken"]) | set(taken["own"])
     for option, form in forms.items():
-        assert {k: v for k, v in form.items() if k not in ("written", "example")} == schema[
-            option
-        ]
+        assert {k: v for k, v in form.items() if k not in ("written", "example")} == schema[option]
         assert form["written"]
     assert forms["size"]["written"].startswith('a string "WIDTHxHEIGHT"')
     assert forms["steps"]["min"] == 1 and forms["guidance"]["type"] == "number"
@@ -1339,9 +1347,7 @@ def test_a_limit_below_one_is_refused_and_a_search_gives_at_most_its_rows(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     workspace = _workspace(tmp_path, stub_python)
-    status, out, err = _hub(
-        monkeypatch, capsys, "search", "--limit", "0", "--workspace", workspace
-    )
+    status, out, err = _hub(monkeypatch, capsys, "search", "--limit", "0", "--workspace", workspace)
     assert (status, out) == (1, "") and "--limit" in err
 
 
@@ -1604,12 +1610,21 @@ def _reply(
         (_reply("cuda:0", 32 * GIB, 5 * GIB, ram=4 * GIB), _spec(memory_mb=4096), "too-large"),
         (_reply("cuda:0", 32 * GIB, 3 * GIB, ram=4 * GIB), _spec(memory_mb=4096), "fits"),
         # From the files' sizes, an fp16 variant loaded at float32 is doubled.
-        (_reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float32"),
-         _spec(), "too-large"),  # fmt: skip
-        (_reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float16"),
-         _spec(), "fits"),  # fmt: skip
-        (_reply("cpu", 10 * GIB, 6 * GIB, headers=True, variant="fp16", load="float32"),
-         _spec(), "fits"),  # fmt: skip
+        (
+            _reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float32"),
+            _spec(),
+            "too-large",
+        ),  # fmt: skip
+        (
+            _reply("cpu", 10 * GIB, 6 * GIB, headers=False, variant="fp16", load="float16"),
+            _spec(),
+            "fits",
+        ),  # fmt: skip
+        (
+            _reply("cpu", 10 * GIB, 6 * GIB, headers=True, variant="fp16", load="float32"),
+            _spec(),
+            "fits",
+        ),  # fmt: skip
         # Offload on CUDA only: on mps the machine's memory does not hold it.
         (_reply("mps", 12 * GIB, 20 * GIB), _spec(), "too-large"),
         (_reply("cuda:0", 12 * GIB, 20 * GIB), _spec(), "fits-with-offload"),
@@ -1682,3 +1697,609 @@ def test_inspects_look_at_a_pull_is_a_question_not_a_download(
     assert "download_stall_s" not in err, err
     _nothing_in_the_cache(tmp_path)
     assert not list((tmp_path / "tmp").glob("wfpy-dry-look-*"))
+
+
+def test_inspect_says_the_sides_a_wan_model_takes_from_its_configs(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """The multiple a Wan model's sides take is read from its configs (the
+    VAE's ``scale_factor_spatial`` times the transformer's patch): 32 for
+    Wan 2.2 TI2V-5B, 16 for Wan 2.1. ``size`` says it as ``multipleOf`` and
+    a rule, and its example is one the model takes."""
+    import test_generation_diffusers as gd
+
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **gd.WAN_TI2V)
+    _video(tmp_path, "org/t2v", 9, cls="WanPipeline")
+    # A patch of 3 on a VAE of 16: 48, which the default example's 1024
+    # sides are not, so the example said is another.
+    _video(tmp_path, "org/p3", 9, cls="WanPipeline", transformer={"patch_size": [1, 3, 3]},
+           vae={"scale_factor_spatial": 16})  # fmt: skip
+    workspace = _workspace(tmp_path, stub_python)
+    for model, multiple in (("org/ti2v", 32), ("org/t2v", 16), ("org/p3", 48)):
+        status, found, _ = _hub(
+            monkeypatch, capsys, "inspect", model, "--workspace", workspace, "--json"
+        )
+        assert status == 0, found
+        size = found["options"]["forms"]["size"]
+        assert size["multipleOf"] == multiple
+        assert size["rule"] == (
+            f"width and height divide by {multiple}; another size is refused before the first "
+            "step, since the model would make a smaller video"
+        )
+        width, height = (int(v) for v in size["example"].split("x"))
+        assert width % multiple == 0 and height % multiple == 0, size
+
+
+def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name() -> None:
+    """A class whose call has no default for an argument no agent gives
+    (Cosmos 2.5 Transfer's ``controls``, WanAnimate's ``pose_video``) is
+    refused at the load, by ``inspect`` and by the check before the load, in
+    words that name the input; an image class is read by the class an image
+    agent calls (Kandinsky 2.2's combined pipeline takes a prompt alone), so
+    its own call's needs refuse nothing. A Cosmos class on a host without
+    cosmos_guardrail is said as the safety checker it makes at its start, and what installing it
+    fetches."""
+    from wfpy import _model_host as host
+
+    class WanAnimatePipeline:
+        def __call__(self, image: Any, pose_video: Any, face_video: Any, prompt: Any = None,
+                     num_frames: int = 9, callback_on_step_end: Any = None) -> None:  # fmt: skip
+            pass
+
+    class KandinskyV22Pipeline:
+        def __call__(self, image_embeds: Any, negative_image_embeds: Any) -> None:
+            pass
+
+    with pytest.raises(host.HostError) as err:
+        host._check_kind(WanAnimatePipeline, "video", "org/a")
+    assert err.value.code == "unsupported-pipeline"
+    assert err.value.message == (
+        "org/a: This model needs 'pose_video' and 'face_video'. wfpy's diffusers engine can give "
+        "a model only a prompt, a picture or a mask. Choose another model. Detail: "
+        "WanAnimatePipeline's call raises without 'pose_video' and 'face_video'."
+    )
+
+    class Cosmos2_5_TransferPipeline:
+        def __call__(self, controls: Any, prompt: Any = None, seed_note: str = "",
+                     num_frames: int = 9, callback_on_step_end: Any = None) -> None:  # fmt: skip
+            pass
+
+    with pytest.raises(host.HostError) as err:
+        host._check_kind(Cosmos2_5_TransferPipeline, "video", "org/x")
+    assert err.value.message == (
+        "org/x: This model needs 'controls'. wfpy's diffusers engine can give a model only a "
+        "prompt, a picture or a mask. Choose another model. Detail: "
+        "Cosmos2_5_TransferPipeline's call raises without 'controls'."
+    )
+    host._check_kind(KandinskyV22Pipeline, "image", "org/k")
+    assert "Cosmos2_5_TransferPipeline" not in host.CLASS_PACKAGES
+    for name in ("Cosmos2TextToImagePipeline", "Cosmos2VideoToWorldPipeline"):
+        assert host.CLASS_PACKAGES[name] == (("cosmos_guardrail", "cosmos_guardrail"),)
+    facts = host.packages_lacking(["Cosmos2TextToImagePipeline"], "default")
+    if facts is not None:  # cosmos_guardrail not installed here, as on most hosts
+        assert facts["packages"] == ["cosmos_guardrail"]
+        assert (
+            "Cosmos2TextToImagePipeline makes cosmos_guardrail's CosmosSafetyChecker when the "
+            "pipeline is made; without the package, diffusers gives a stand-in of that class "
+            "that raises ImportError there, so the load would read every weight and then fail."
+        ) in facts["detail"]
+        assert facts["fetches"].startswith(
+            "Installed, cosmos_guardrail downloads models of its own from the hub when the "
+            "pipeline is made (nvidia/Cosmos-1.0-Guardrail"
+        )
+    assert not hasattr(host, "NOT_LOOKED_FOR_BEFORE_A_RUN")
+
+
+def test_a_class_no_agent_can_call_or_a_size_its_model_cannot_make_refuses_before_the_download(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """The check before a run reads the hub for every model it may
+    download: a class whose call needs what no agent gives (``inputs``), a Wan size that is
+    not a multiple of the sides its configs give (``size``) and a sound
+    longer than its model makes (``length``) refuse the run together,
+    before any download, and ``models needed --sizes`` says the same;
+    ``models needed`` without it asks the hub nothing and says
+    ``refusedUnread``."""
+    import test_generation_diffusers as gd
+    import test_generation_sound
+
+    _video(tmp_path, "org/animate", 9, cls="WanPipeline")
+    index = tmp_path / "hub" / "org--animate" / "files" / "model_index.json"
+    index.write_text(index.read_text().replace('"WanPipeline"', '"WanAnimatePipeline"'))
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **gd.WAN_TI2V)
+    sound = tmp_path / "hub" / "org--sao"
+    test_generation_sound._audio_pipeline(sound / "files")
+    (sound / "commit").write_text(gd.COMMIT)
+    workspace = _workspace(
+        tmp_path, stub_python,
+        '[models.animate]\nmodel = "org/animate"\n[models.ti2v]\nmodel = "org/ti2v"\n'
+        '[models.sao]\nmodel = "org/sao"\n',
+        download=True,
+    )  # fmt: skip
+    flow = Path(workspace) / "flow.py"
+    flow.write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        '@agent(prompt="waves", transport="local", model="animate")\n'
+        "class Animate:\n    class Ports:\n"
+        '        Video = Port[File](direction="out", ext=".mp4")\n\n\n'
+        '@agent(prompt="waves", transport="local", model="ti2v", options={"size": "1280x720"})\n'
+        "class Wide:\n    class Ports:\n"
+        '        Video = Port[File](direction="out", ext=".mp4")\n\n\n'
+        '@agent(prompt="rain", transport="local", model="sao", options={"seconds": 60})\n'
+        "class Rain:\n    class Ports:\n"
+        '        Sound = Port[File](direction="out", ext=".wav")\n\n\n'
+        '@workflow(outputs={"A": File, "W": File, "S": File})\n'
+        "def film():\n    a, w, s = Animate(), Wide(), Rain()\n"
+        '    connect(a.Video, "A")\n    connect(w.Video, "W")\n    connect(s.Sound, "S")\n'
+    )
+    capsys.readouterr()
+    status = _cli(monkeypatch, "models", "needed", str(flow), "--sizes", "--json")
+    said = json.loads(capsys.readouterr().out)
+    assert status == 1 and said["startsRun"] is False
+    refusals = {r["kind"]: r for row in said["needed"] for r in row.get("refusals", [])}
+    assert refusals["inputs"]["reason"] == (
+        "Agent 'a' cannot use the model 'animate'. This model needs 'pose_video' and "
+        "'face_video'. wfpy's diffusers engine can give a model only a prompt, a picture or a "
+        "mask."
+    )
+    assert refusals["inputs"]["fix"] == "Choose another model."
+    assert refusals["size"]["agent"] == "w"
+    assert refusals["size"]["reason"] == (
+        "Agent 'w' cannot use the model 'ti2v'. This model makes videos whose width "
+        "and height divide by 32, and 'w' asks for 1280x720."
+    )
+    assert refusals["size"]["fix"] == "Use 1280x704 or 1280x736 in options['size'] of 'w'."
+    assert set(refusals) == {"inputs", "size", "length"}
+    assert refusals["length"]["agent"] == "s"
+    assert refusals["length"]["reason"].endswith("47.55 seconds of sound, and 's' asks for 60.")
+    status = _cli(monkeypatch, "models", "needed", str(flow), "--json")
+    unasked = json.loads(capsys.readouterr().out)
+    assert {row["name"]: row.get("refusedUnread", "")[:21] for row in unasked["needed"]} == {
+        "animate": "the hub was not asked",
+        "ti2v": "the hub was not asked",
+        "sao": "the hub was not asked",
+    }
+    sys.path.insert(0, workspace)
+    try:
+        module = __import__("flow")
+    finally:
+        sys.path.remove(workspace)
+        sys.modules.pop("flow", None)
+    from wfpy import run
+
+    with pytest.raises(Exception) as refused:
+        run(module.film, out_dir=str(tmp_path / "out"), run_id="r", source_path=str(flow))
+    for words in (
+        "This model needs 'pose_video' and 'face_video'.",
+        "videos whose width and height divide by 32",
+        "at most 47.55 seconds of sound",
+    ):
+        assert words in str(refused.value), str(refused.value)
+    fetched = [
+        e for e in _log(tmp_path)
+        if e.get("event") == "from_pretrained"
+        or (
+            e.get("event") == "hub.snapshot"
+            and not (e.get("dry_run") or e.get("local_files_only"))
+        )
+    ]  # fmt: skip
+    assert fetched == []
+
+
+def test_a_class_whose_call_raises_without_an_input_is_refused_before_the_download(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """A class whose signature has a default for every argument and whose
+    call raises where one is None: LTX-2's second pass is refused for it
+    before any download and, on this machine, at its load before any weight.
+    DiffEdit raises so too, and is refused for what it is, a class that no
+    auto pipeline makes a picture from text of."""
+    import subprocess
+
+    import test_generation_diffusers as gd
+
+    classes = {
+        "edit": ("StableDiffusionDiffEditPipeline", ["image_latents"], ".png"),
+        "refine": (
+            "LTX2DFRTemporalRefinePipeline",
+            ["latents", "keyframes_latents", "audio_latents"],
+            ".mp4",
+        ),
+    }
+    raised = subprocess.run(
+        [stub_python, "-c",
+         "import diffusers\n"
+         "for name, given in (('StableDiffusionDiffEditPipeline', {'mask_image': 1}),"
+         " ('LTX2DFRTemporalRefinePipeline', {'keyframe_positions': [0]})):\n"
+         "    try:\n        getattr(diffusers, name).__call__(None, prompt='x', **given)\n"
+         "    except ValueError as exc:\n        print(exc)\n"],
+        capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert raised.stdout.splitlines()[0].startswith("`image_latents` input cannot be undefined")
+    assert "`audio_latents` are required" in raised.stdout.splitlines()[1], raised
+    index = tmp_path / "hub" / "org--edit"
+    gd._pipeline(index / "files", cls=classes["edit"][0])
+    (index / "commit").write_text(gd.COMMIT)
+    _video(tmp_path, "org/refine", 9, cls="LTXPipeline")
+    refine = tmp_path / "hub" / "org--refine" / "files" / "model_index.json"
+    refine.write_text(refine.read_text().replace('"LTXPipeline"', f'"{classes["refine"][0]}"'))
+    workspace = _workspace(
+        tmp_path, stub_python,
+        '[models.edit]\nmodel = "org/edit"\n[models.refine]\nmodel = "org/refine"\n',
+        download=True,
+    )  # fmt: skip
+    flow = Path(workspace) / "flow.py"
+    flow.write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        + "".join(
+            f'@agent(prompt="waves", transport="local", model="{model}")\n'
+            f"class {model.title()}:\n    class Ports:\n"
+            f'        Out = Port[File](direction="out", ext="{ext}")\n\n\n'
+            for model, (_, _, ext) in classes.items()
+        )
+        + '@workflow(outputs={"E": File, "R": File})\n'
+        "def film():\n    edit, refine = Edit(), Refine()\n"
+        '    connect(edit.Out, "E")\n    connect(refine.Out, "R")\n'
+    )
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "needed", str(flow), "--sizes", "--json") == 1
+    needed = json.loads(capsys.readouterr().out)["needed"]
+    refusals = {row["name"]: [(r["kind"], r["reason"]) for r in row["refusals"]] for row in needed}
+    assert refusals == {
+        "refine": [(
+            "inputs",
+            "Agent 'refine' cannot use the model 'refine'. This model needs 'latents', "
+            "'keyframes_latents' and 'audio_latents'. wfpy's diffusers engine can give a model "
+            "only a prompt, a picture or a mask.",
+        )],
+        "edit": [(
+            "task",
+            "Agent 'edit' cannot use the model 'edit'. This model does not make pictures from "
+            "text, and wfpy needs one that does.",
+        )],
+    }  # fmt: skip
+    # At the load, of a folder on this machine.
+    with gd._stub_host(tmp_path, stub_python) as running:
+        for request in (
+            gd._load(index / "files"),
+            gd._video_load(tmp_path / "hub" / "org--refine" / "files"),
+        ):
+            with pytest.raises(gd.ModelHostError) as err:
+                running.request(request, timeout=60)
+            assert err.value.code == "unsupported-pipeline"
+        assert "'s call raises without '" in str(err.value), str(err.value)
+    assert [e for e in _log(tmp_path) if e.get("event") == "from_pretrained"] == []
+
+
+def test_a_class_whose_call_takes_no_prompt_is_refused_before_the_download(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """wfpy's call always gives a prompt, so a model whose call takes none
+    (Marigold's depth, an image class; Stable Video Diffusion, a video one)
+    is refused before any download, saying what it is for, and at its load
+    before any weight; a class whose call takes one is not."""
+    import subprocess
+
+    import test_generation_diffusers as gd
+
+    raised = subprocess.run(
+        [stub_python, "-c",
+         "import diffusers\n"
+         "for name in ('MarigoldDepthPipeline', 'StableVideoDiffusionPipeline'):\n"
+         "    try:\n        getattr(diffusers, name).__call__(None, image=1, prompt='x')\n"
+         "    except TypeError as exc:\n        print(exc)\n"],
+        capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert raised.stdout.count("unexpected keyword argument 'prompt'") == 2, raised
+    depth = tmp_path / "hub" / "org--depth"
+    gd._pipeline(depth / "files", cls="MarigoldDepthPipeline")
+    (depth / "commit").write_text(gd.COMMIT)
+    _video(tmp_path, "org/svd", 9, cls="StableVideoDiffusionPipeline")
+    workspace = _workspace(
+        tmp_path, stub_python,
+        '[models.depth]\nmodel = "org/depth"\n[models.svd]\nmodel = "org/svd"\n',
+        download=True,
+    )  # fmt: skip
+    flow = Path(workspace) / "flow.py"
+    flow.write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        '@agent(prompt="waves", transport="local", model="depth")\n'
+        "class Depth:\n    class Ports:\n"
+        '        Out = Port[File](direction="out", ext=".png")\n\n\n'
+        '@agent(prompt="waves", transport="local", model="svd")\n'
+        "class Film:\n    class Ports:\n"
+        '        Out = Port[File](direction="out", ext=".mp4")\n\n\n'
+        '@workflow(outputs={"D": File, "F": File})\n'
+        "def both():\n    d, f = Depth(), Film()\n"
+        '    connect(d.Out, "D")\n    connect(f.Out, "F")\n'
+    )
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "needed", str(flow), "--sizes", "--json") == 1
+    needed = json.loads(capsys.readouterr().out)["needed"]
+    refusals = {row["name"]: [(r["kind"], r["reason"], r["fix"]) for r in row["refusals"]]
+                for row in needed}  # fmt: skip
+    no_prompt = "This model takes no prompt, and a wfpy agent always gives one."
+    assert refusals == {
+        "depth": [(
+            "inputs",
+            f"Agent 'd' cannot use the model 'depth'. {no_prompt} It measures the depth in a "
+            "picture.",
+            "Choose another model.",
+        )],
+        "svd": [(
+            "inputs",
+            f"Agent 'f' cannot use the model 'svd'. {no_prompt} It makes a video from a picture "
+            "alone.",
+            "Choose another model.",
+        )],
+    }  # fmt: skip
+    with gd._stub_host(tmp_path, stub_python) as running:
+        with pytest.raises(gd.ModelHostError) as err:
+            running.request(gd._load(depth / "files"), timeout=60)
+    assert err.value.code == "unsupported-pipeline"
+    assert f"{no_prompt} It measures the depth in a picture." in str(err.value), str(err.value)
+    assert [e for e in _log(tmp_path) if e.get("event") == "from_pretrained"] == []
+
+
+def _agent_text(name: str, model: str, ext: str, port: str = "", options: str = "{}") -> str:
+    return (
+        f'@agent(prompt="waves", transport="local", model="{model}", options={options})\n'
+        f"class {name}:\n    class Ports:\n{port}"
+        f'        Out = Port[File](direction="out", ext="{ext}")\n\n\n'
+    )
+
+
+def _class_named(tmp_path: Path, model: str, cls: str) -> None:
+    index = tmp_path / "hub" / model.replace("/", "--") / "files" / "model_index.json"
+    said = json.loads(index.read_text())
+    index.write_text(json.dumps({**said, "_class_name": cls}))
+
+
+#: A model by its class, the outputs of the agent that names it (``p``) and
+#: whether it gives a picture; the reason's end, and what to do.
+_CLASS_REFUSED = {
+    "a video model for pictures": (
+        "WanPipeline", ".png", False,
+        "This model makes videos, and the outputs of 'p' are pictures.",
+        "Give 'p' a model that makes pictures, or make its outputs videos (.mp4 or .gif).",
+        "text-to-image",
+    ),
+    "a picture model for videos": (
+        "StableDiffusionXLPipeline", ".mp4", False,
+        "This model makes pictures, and the outputs of 'p' are videos.",
+        "Give 'p' a model that makes videos, or make its outputs pictures "
+        "(.png, .jpg or .webp).",
+        "text-to-video",
+    ),
+    "a video from a picture, none given": (
+        "WanImageToVideoPipeline", ".mp4", False,
+        "This model makes a video from a picture, and 'p' gives it none.",
+        "Give 'p' a picture input, or a model that makes video from text.",
+        "text-to-video",
+    ),
+    "no auto class": (
+        "CycleDiffusionPipeline", ".png", True,
+        "This model can only change a picture. wfpy needs one that can also make a picture "
+        "from text.",
+        "Give 'p' a model that makes pictures from text.",
+        "text-to-image",
+    ),
+    "no form for the picture": (
+        "StubPipelineWithoutNegative", ".png", True,
+        "This model cannot start from a picture, and 'p' gives it a picture.",
+        "Give 'p' a model that can, or remove its picture input.",
+        "image-to-image",
+    ),
+    "not stopped part way": (
+        "StubPipelineWithoutCallback", ".png", False,
+        "wfpy runs only models it can stop part way through, and it cannot stop this one.",
+        "Choose another model.",
+        "text-to-image",
+    ),
+    "no videos known of it": (
+        "StableDiffusionDiffEditPipeline", ".mp4", False,
+        "wfpy cannot make videos with this model.",
+        "Give 'p' a model that makes videos.",
+        "text-to-video",
+    ),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(_CLASS_REFUSED))
+@pytest.mark.parametrize("where", ["hub", "folder", "cache"])
+def test_a_model_whose_class_does_not_do_what_its_agent_asks_refuses_the_run(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    case: str,
+    where: str,
+) -> None:
+    """The load's own rule of a model's class (`_model_host._check_class`)
+    is asked before a run, with what the agent makes and whether it gives a
+    picture: from the hub (nothing is downloaded), of a folder, and of a
+    model in the cache, whose note says what its class runs. The refusal
+    says what the model is for, then what to do."""
+    from wfpy import run
+
+    cls, ext, picture, reason, fix, task = _CLASS_REFUSED[case]
+    if "Video" in cls or cls == "WanPipeline":
+        _video(tmp_path, "org/m", 9, cls=cls)
+    else:
+        _image(tmp_path, "org/m", 9)
+        _class_named(tmp_path, "org/m", cls)
+    model = "org/m" if where != "folder" else str(tmp_path / "hub" / "org--m" / "files")
+    workspace = _workspace(
+        tmp_path, stub_python, f'[models.m]\nmodel = "{model}"\n', download=True
+    )
+    if where == "cache":
+        _cli(monkeypatch, "models", "pull", "--workspace", workspace, "m")
+        capsys.readouterr()
+    before = [e for e in _log(tmp_path) if e.get("event") == "hub.snapshot"]
+    port = '        In = Port[File](direction="in", ext=".png")\n' if picture else ""
+    source = '    connect("Photo", p.In)\n' if picture else ""
+    inputs = 'inputs={"Photo": File}, ' if picture else ""
+    flow = Path(workspace) / "flow.py"
+    flow.write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        + _agent_text("P", "m", ext, port)
+        + f'@workflow({inputs}outputs={{"Out": File}})\n'
+        f'def made():\n    p = P()\n{source}    connect(p.Out, "Out")\n'
+    )
+    status = _cli(monkeypatch, "models", "needed", str(flow), "--sizes", "--json")
+    said = json.loads(capsys.readouterr().out)
+    assert status == 1 and said["startsRun"] is False, said
+    [refusal] = said["needed"][0]["refusals"]
+    assert (refusal["kind"], refusal["agent"]) == ("task", "p")
+    assert refusal["reason"] == f"Agent 'p' cannot use the model 'm'. {reason}"
+    assert refusal["fix"] == fix
+    assert refusal["check"] == f"wfpy models inspect <org/name> --task {task}"
+    sys.path.insert(0, workspace)
+    try:
+        module = __import__("flow")
+    finally:
+        sys.path.remove(workspace)
+        sys.modules.pop("flow", None)
+    with pytest.raises(Exception) as refused:
+        run(module.made, out_dir=str(tmp_path / "out"), run_id="r", source_path=str(flow))
+    assert reason in str(refused.value) and fix in str(refused.value), str(refused.value)
+    assert [e for e in _log(tmp_path) if e.get("event") == "from_pretrained"] == []
+    after = [e for e in _log(tmp_path) if e.get("event") == "hub.snapshot"]
+    assert [e for e in after[len(before):] if not (e.get("dry_run") or e.get("local_files_only"))
+            ] == []  # fmt: skip
+    if where == "cache" and case == "a video from a picture, none given":
+        # Without the check, the firing's own load asks the same rule: told
+        # what the agent asks for (its task), it refuses before the weights.
+        with pytest.raises(Exception, match="WanImageToVideoPipeline makes a video from an image"):
+            run(
+                module.made,
+                out_dir=str(tmp_path / "out"),
+                run_id="s",
+                source_path=str(flow),
+                allow_missing_models=True,
+            )
+        assert [e for e in _log(tmp_path) if e.get("event") == "from_pretrained"] == []
+
+
+@pytest.mark.parametrize("asked", ["1280x720", "1280 x 720", "10x10"])
+def test_a_size_is_read_as_the_agent_wrote_it_and_told_once(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any, asked: str
+) -> None:
+    """The check before a run reads a size as the class was made with it,
+    spaces and all; two nearest sizes that are one are said once."""
+    import test_generation_diffusers as gd
+
+    _video(tmp_path, "org/ti2v", 9, cls="WanPipeline", **gd.WAN_TI2V)
+    workspace = _workspace(
+        tmp_path, stub_python, '[models.ti2v]\nmodel = "org/ti2v"\n', download=True
+    )
+    flow = Path(workspace) / "flow.py"
+    flow.write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        + _agent_text("P", "ti2v", ".gif", options=repr({"size": asked}))
+        + '@workflow(outputs={"Out": File})\n'
+        'def made():\n    p = P()\n    connect(p.Out, "Out")\n'
+    )
+    assert _cli(monkeypatch, "models", "needed", str(flow), "--sizes", "--json") == 1
+    [row] = json.loads(capsys.readouterr().out)["needed"]
+    [refusal] = row["refusals"]
+    size = asked.replace(" ", "")
+    assert refusal["reason"] == (
+        "Agent 'p' cannot use the model 'ti2v'. This model makes videos whose width and height "
+        f"divide by 32, and 'p' asks for {size}."
+    )
+    use = "32x32" if size == "10x10" else "1280x704 or 1280x736"
+    assert refusal["fix"] == f"Use {use} in options['size'] of 'p'."
+
+
+def test_the_words_of_a_size_with_no_agent_and_of_a_package_that_downloads_more() -> None:
+    """``list --check`` names no agent: the size's rule is said of the
+    model. A package that downloads models itself is said before its
+    command, which ends the line."""
+    from wfpy._models_needed import refusal_lines, refusals_of
+
+    size = {"case": "not-a-multiple", "multiple": 32, "asked": {"w": "1280x720"},
+            "takes": {"w": ["1280x704", "1280x736"]}}  # fmt: skip
+    install = "uv pip install --python /venv/bin/python cosmos_guardrail"
+    package = {"case": "package", "packages": ["cosmos_guardrail"], "host": "default",
+               "install": install, "fetches": "Installed, cosmos_guardrail downloads",
+               "detail": "the facts"}  # fmt: skip
+    row = {"name": "m", "agents": [], "refusedAtLoad": {"size": "words", "packages": "words"},
+           "refusedAtLoadParts": {"size": size, "packages": package}}  # fmt: skip
+    of_size, of_package = refusals_of(row, by_agent=False)
+    assert of_size["agent"] is None
+    assert of_size["reason"] == (
+        "The model 'm' cannot load. This model makes videos whose width and height divide by 32."
+    )
+    assert of_size["fix"] == "Use a width and a height that divide by 32 in options['size']."
+    assert of_package["fix"] == (
+        "This package downloads more models by itself the first time, and wfpy cannot show that "
+        f"download. To install it: {install}"
+    )
+    assert of_package["command"] == install
+    assert [line for line in refusal_lines([of_package]) if install in line] == [
+        f"    {of_package['fix']}"
+    ]
+
+
+def test_each_class_said_to_raise_without_an_input_does(stub_python: str) -> None:
+    """`_model_host.NEVER_GIVEN` holds what a signature does not say, so a
+    wrong entry refuses a model that runs, and a missing one lets a model be
+    downloaded that cannot: each entry's call, of the stand-in (which the
+    drift check holds to the library), raises with a prompt alone and names
+    each argument, and no other class of the stand-ins raises so."""
+    from wfpy import _model_host as host
+
+    said = subprocess.run(
+        [stub_python, "-c",
+         "import diffusers, inspect, json\n"
+         "raised = {}\n"
+         "for name in dir(diffusers):\n"
+         "    cls = getattr(diffusers, name)\n"
+         "    if not name.endswith('Pipeline') or not isinstance(cls, type):\n"
+         "        continue\n"
+         "    try:\n        cls.__call__(None, prompt='x')\n"
+         "    except ValueError as exc:\n        raised[name] = str(exc)\n"
+         "    except Exception:\n        pass\n"
+         "print(json.dumps(raised))\n"],
+        capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    raised = json.loads(said.stdout)
+    # DiffEdit raises too, and no agent's model is of it (no auto class).
+    assert "mask_image" in raised.pop("StableDiffusionDiffEditPipeline")
+    assert set(raised) == set(host.NEVER_GIVEN)
+    for name, arguments in host.NEVER_GIVEN.items():
+        assert all(f"`{a}`" in raised[name] for a in arguments), raised[name]
+
+
+def test_inspect_says_a_video_model_that_makes_sound_gives_a_silent_mp4(
+    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """A video model whose index names the parts that make sound (LTX-2's
+    ``audio_vae`` and ``vocoder``) makes sound beside its frames, which a
+    video agent does not keep: ``inspect`` says so before any download."""
+    _video(tmp_path, "org/ltx2", 9, cls="LTX2Pipeline",
+           pipeline={"audio_vae": ["diffusers", "AutoencoderKLLTXVideo"],
+                     "vocoder": ["diffusers", "AutoencoderKLLTXVideo"]})  # fmt: skip
+    for part in ("audio_vae", "vocoder"):
+        folder = tmp_path / "hub" / "org--ltx2" / "files" / part
+        folder.mkdir()
+        (folder / "config.json").write_text("{}")
+        _safetensors(folder / "diffusion_pytorch_model.safetensors", 1)
+    _video(tmp_path, "org/ltx", 9, cls="LTXPipeline")
+    workspace = _workspace(tmp_path, stub_python)
+    status, found, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/ltx2", "--workspace", workspace, "--json"
+    )
+    assert status == 0 and found["verdict"] == "runs", found.get("reason")
+    assert found["soundDropped"] == (
+        "this model makes sound with its video, but a video agent keeps only the picture, so its "
+        ".mp4 has no sound. Detail: LTX2Pipeline gives its sound as `audio`, which wfpy does "
+        "not write."
+    )
+    status, text, _ = _hub(monkeypatch, capsys, "inspect", "org/ltx2", "--workspace", workspace)
+    assert "  sound: this model makes sound with its video, but a video agent keeps" in text
+    status, plain, _ = _hub(
+        monkeypatch, capsys, "inspect", "org/ltx", "--workspace", workspace, "--json"
+    )
+    assert status == 0 and "soundDropped" not in plain

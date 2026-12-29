@@ -22,7 +22,10 @@ and Claude Code a turn as well.
   group `wfpy.engines`. A model whose engine is not there, or whose
   `engine.toml` has a mistake, is refused before the run, with what to write;
   the other models of the file are read. A package an engine needs and the
-  host lacks is named with the command that installs it. `engine =
+  host lacks is named with the command that installs it. An engine that cannot
+  be used stops nothing but the models that name it, and `[engines.fake]` is
+  refused, since `fake` is wfpy's own. A project's engine that takes the place
+  of an installed one, or of `diffusers`, is said once a run. `engine =
   "diffusers"`, and a table with no `engine`, are as before. The fake engine
   is the first such folder, `wfpy/engines/fake`. The contract is
   docs/proposals/engines.md. A model whose engine lists its files is loaded
@@ -50,11 +53,20 @@ and Claude Code a turn as well.
   class, since only an engine can make them: a sampler's name, a name of `extra`
   the engine sets itself, a picture given to a sound agent, and a picture with no
   text. An editor writes such an edit. The feature `agentTransports` has one
-  field more, `engines`: what each engine takes.
+  field more, `engines`: what each engine takes, or its `fault`. Its option
+  `roles` lists `video` and `sound`, for every kind, and says in `byExtension`
+  the role an extension has by itself. A prompt that names an input with the
+  extension of a video or a sound as text (`{in.Clip}`) is refused where the
+  class is made.
+- **A model name that is no model is refused in plain words**, "There is no
+  model called 'nosuch'.", with the models there are and the table to add, and
+  `wfpy models needed --json` gives it as a `refusal`, as it does the others.
 - **A run's record and events say what a generation made**: a picture's width
   and height, a sound's length, rate and channels, in `generated` of
   `run.wf-run.json` and of `agent.message.end`. A process that took a second or
   more to start before its model's load is said in a line of its own.
+- A generation agent's lines say each time in seconds: how long a load, a LoRA's
+  load, a generation and its wait took.
 - `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` in every model's process: PyTorch reads a
   pickled file as data and runs no code of it. A host's `env` table changes
   it.
@@ -1351,10 +1363,71 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- What wfpy does around a model's load and generation is now one code for
+  every engine, and six things differ from before:
+  - After a picture, the free memory held to `headroom_mb` is read once its
+    file is written, as after a video or a sound, not before. The figure in
+    the warning can differ by what other programs took or gave back meanwhile.
+  - A picture refused as `blank-output` no longer counts as the model's
+    largest generation, as a refused video already did not.
+  - A generation that made nothing (refused, cancelled or failed) and leaves
+    the model loaded gives PyTorch's cache back where one that ended well
+    does: on a Mac, under `memory_mb`, and past the budget. On a Mac the next
+    generation was measured from the memory the refused one had left, so its
+    `peakMb` was too low, and the check that two models fit could rest on it.
+  - Out of memory raised outside the pipeline's own call (while an output is
+    written, say) is said as `out-of-memory`, with what to do about it. It
+    was `failed`. The model stays loaded, as before.
+  - A load that fails gives its memory back whatever the reason. It did so
+    only where the device was out of memory or the library raised.
+  - An engine that names its unfinished downloads by a pattern wfpy does not
+    take (anything but `*.` and an ending, or the ending of a model's own
+    files, as `*.safetensors`) is told so once in the host's log: a stopped
+    download then leaves its unfinished files. No engine of wfpy's does.
+- Wan 2.2 TI2V-5B's sides are multiples of 32, not 16: its VAE's
+  `scale_factor_spatial` is 16, and the pipeline would make 1280x704 of
+  1280x720 with a warning only. The engine refused it already; `inspect`
+  now says the rule from the configs (`size`'s `multipleOf` and `rule`),
+  the proposal's sentence says 32, and the stand-in reads the VAE's config
+  and rounds as the library does.
+- Six Cosmos pipeline classes build `CosmosSafetyChecker` at their start,
+  which without `cosmos_guardrail` raises once every weight is read: said
+  before any weight as a package of `CLASS_PACKAGES`, in words that say the
+  load, not a prompt, fails, and that, installed, the package downloads
+  models of its own that wfpy does not show. A pipeline whose call, the one
+  wfpy makes, needs an argument no agent gives (Cosmos 2.5 Transfer's
+  `controls`, WanAnimate's, Lucy Edit's, SkyReels-V2 video-to-video's) is
+  refused before the download, naming the input (`refusals` kind
+  `inputs`); an image class is read by the auto class an image agent calls,
+  so Kandinsky 2.2's, Wuerstchen's and Stable Cascade's are not refused; a
+  sound model that starts from a sound (Stable Audio 3's audio-to-audio and
+  inpainting classes) is refused the same way, since a sound agent gives a
+  prompt alone. So is a class whose signature has a default for the input
+  and whose call raises without it (the latents of LTX-2's second pass). A
+  model that takes no prompt (Marigold's, Stable Video Diffusion,
+  `DDPMPipeline`, the image variations, the upsamplers) is refused before
+  the download too, saying what it is for. A Wan size whose width or height
+  the model does not take is refused before the download too (kind `size`),
+  written `1280x720` or `1280 x 720`.
+- A model whose class does not do what the agent asks of it is refused
+  before its download, not at its load after it (`refusals` kind `task`):
+  an image agent given a video model, a video agent with no picture given a
+  model that starts from one, a picture model that diffusers makes no
+  picture from text with (`FluxFillPipeline`, `QwenImageEditPlusPipeline`,
+  `CycleDiffusionPipeline`, `StableDiffusionAttendAndExcitePipeline`), one
+  with no form for the picture or the mask it is given, and one that cannot
+  be stopped part way through. The check before a run, `models needed`,
+  `inspect`, `search` and the load ask one rule, which reads the library's
+  classes, and so does `list --check`, but of a folder, whose class a run's
+  check asks. A model's note says the tasks its class runs, so a noted
+  model still starts no host; one noted by an earlier wfpy is asked of its
+  host once.
+- LTX-2 makes sound with its video, which a video agent does not keep: the
+  run says once, and `inspect` says, that the agent's .mp4 has no sound.
 - A package a pipeline class calls at every prompt outside diffusers'
   check that it is installed is said before the load. Wan's image-to-video
-  class (and VACE's, video-to-video's, Animate's, SkyReels-V2's, Helios's,
-  ChronoEdit's, Lucy's and PRX's) calls `ftfy` unguarded, where
+  class (and VACE's, video-to-video's, SkyReels-V2's, Helios's,
+  ChronoEdit's and PRX's) calls `ftfy` unguarded, where
   `WanPipeline` guards it: a host without it loaded Wan 2.2 TI2V-5B whole
   (71.5 s, 21.7 GB) and failed at its first prompt with `NameError: name
   'ftfy' is not defined`, the model released as untrusted. The table
@@ -1365,12 +1438,10 @@ and Claude Code a turn as well.
   `packages`, or `image-to-video` for the form's need alone) and `wfpy
   models inspect` (`packages`: each class, its form, the package and
   whether the host has it; a form whose class lacks it is refused as its
-  load is). `ftfy` is in `wfpy[local]`. A run's check of a model it may
-  download reads the hub's index of it where its host's interpreter lacks
-  such a package (read without a host: a look at the specs in that
-  interpreter), so a text agent of such a
-  class is refused before the download, as `models needed` says with and
-  without `--sizes`. A package present but broken at its import, which a
+  load is). `ftfy` is in `wfpy[local]`. A run's check reads the hub's
+  index and configs of every model it would download, so a text agent of
+  such a class is refused before the download, as `models needed --sizes`
+  says. A package present but broken at its import, which a
   look at its spec passes, is said by the load before any weight: it
   imports its classes first.
 - The words of a run refused before it starts, and of `models needed` and

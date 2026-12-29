@@ -1104,9 +1104,9 @@ def _models_needed(args: argparse.Namespace) -> None:
             # (what its load refuses, `hubLook`), and more: every model's.
             _models_needed._look_on_the_hub(needed, every=True)
         else:
-            # The hub only where a host lacks a package a class calls
-            # unguarded, as the run reads it; a reference or a dtype by part
-            # of a model not here is said `refusedUnread`.
+            # The hub is not asked: a model not here that a run may
+            # download is said `refusedUnread`, since the run reads the hub
+            # for it before the download.
             _models_needed._look_on_the_hub(needed, asked=False)
         # A folder on the disk, and a model whose note of the library's
         # verdict holds, are said without a host.
@@ -1503,7 +1503,7 @@ _CHECK_SAID = {
     "not-cached": "not in the cache",
     "refused": "in the cache, and refused",
     "no-host": "not checked: its host cannot start",
-    "no-engine": "not checked: its host cannot run the diffusers engine",
+    "no-engine": "not checked: its engine cannot be used",
     "unchecked": "not checked",
     # A server's model (engine = "http"), asked for its list of models.
     "served": "served",

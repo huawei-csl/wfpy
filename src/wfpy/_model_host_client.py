@@ -133,6 +133,11 @@ HUB_ANSWER_S = 180.0
 #: not to; with both set it refuses every load.
 WEIGHTS_ONLY_ENV = ("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
 _CHUNK = 65536
+#: How long the last lines of a host's log are waited for (``log_tail``).
+LOG_READ_S = 2.0
+#: The most of a host's log read once the host has ended: a pipe holds 64 KiB,
+#: and 1 MiB at the most a person may give one on Linux.
+_LEFT_IN_THE_PIPE = 1 << 20
 #: What stands for the middle of a line too long to keep.
 _CUT = b" [cut] "
 #: The start of a reply: the host writes the id first.
@@ -162,12 +167,22 @@ def _pid_namespace() -> str | None:
 class ModelHostError(RuntimeError):
     """A host answered a request with an error (``_model_host.ERROR_CODES``).
     ``lora`` names the LoRA of ``options["loras"]`` an error is of (a LoRA
-    not in the cache, or one that does not fit the model), when it is."""
+    not in the cache, or one that does not fit the model), when it is.
+    ``where`` says the line of an engine's code that failed, when one did:
+    ``file`` (in the engine's folder), ``line`` and ``function``."""
 
-    def __init__(self, code: str, message: str, *, lora: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        lora: str | None = None,
+        where: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.lora = lora
+        self.where = where
 
 
 class ModelHostDied(RuntimeError):
@@ -475,11 +490,12 @@ class ModelHost:
     #: A request that may download was sent: the host's group may hold a
     #: download, whose partial files its end removes (``_end_group``).
     _may_download = False
-    #: The Hugging Face caches the host named for its downloads (the
-    #: ``cache`` of a ``downloading`` event): the only folders whose partial
-    #: files the end of its group removes. Replaced, never changed in place,
-    #: so that the end reads it without a lock.
-    _download_caches: frozenset[str] = frozenset()
+    #: The folders the host named for its downloads, each with the pattern
+    #: of a download's partial files there (the ``cache`` and ``partials`` of
+    #: a ``downloading`` event): the only files the end of its group removes.
+    #: Replaced, never changed in place, so that the end reads it without a
+    #: lock.
+    _download_caches: frozenset[tuple[str, str]] = frozenset()
 
     def __init__(self, spec: HostSpec, on_end: Callable[[ModelHost], None] | None = None) -> None:
         self.spec = spec
@@ -506,6 +522,8 @@ class ModelHost:
         #: ``_finish`` has run: the host has ended, its readers with it.
         self._ended_event = _Latch()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL)
+        #: How many times the log's reader found nothing more to read.
+        self._log_idle = 0
         self._readers: list[threading.Thread] = []
         # Every event the host sent, counted by kind: tests wait on these, the
         # protocol's own order, rather than on a sleep being long enough.
@@ -976,11 +994,12 @@ class ModelHost:
         reply = pending.reply or {}
         if not reply.get("ok"):
             error = reply.get("error") or {}
-            lora = error.get("lora")
+            lora, where = error.get("lora"), error.get("where")
             raise ModelHostError(
                 str(error.get("code") or "failed"),
                 str(error.get("message") or ""),
                 lora=lora if isinstance(lora, str) else None,
+                where=where if isinstance(where, dict) else None,
             )
         return reply
 
@@ -1080,7 +1099,7 @@ class ModelHost:
         buffer = bytearray()
         head: bytes | None = None  # the start of a line longer than limit
         try:
-            for chunk in self._chunks(stream):
+            for chunk in self._chunks(stream, to_its_end=not is_stdout):
                 buffer += chunk
                 while True:
                     end = buffer.find(b"\n")
@@ -1112,7 +1131,9 @@ class ModelHost:
             if is_stdout:
                 self._ended()
 
-    def _chunks(self, stream: IO[bytes]) -> Iterator[bytes]:
+    def _chunks(self, stream: IO[bytes], to_its_end: bool) -> Iterator[bytes]:
+        """What comes of ``stream``; ``to_its_end``, what it still holds once
+        wfpy has ended the host too, and no wait for more."""
         if os.name != "posix":  # pragma: no cover - Windows is not tested
             while True:
                 chunk = stream.read1(_CHUNK)  # type: ignore[attr-defined]
@@ -1132,8 +1153,19 @@ class ModelHost:
                 if not chunk:
                     return
                 yield chunk
-            elif self._exited():
+            else:
+                if to_its_end:
+                    self._log_idle += 1
+                if self._exited():
+                    return
+        for _ in range(_LEFT_IN_THE_PIPE // _CHUNK if to_its_end else 0):
+            try:
+                chunk = os.read(fd, _CHUNK)
+            except BlockingIOError:
                 return
+            if not chunk:
+                return
+            yield chunk
 
     def _on_stdout(self, raw: bytes, cut: bool) -> None:
         if cut:
@@ -1185,11 +1217,11 @@ class ModelHost:
         pending.mark(done=True)
 
     def _event(self, rid: Any, message: dict[str, Any]) -> None:
-        cache = message.get("cache")
-        if message.get("event") == "downloading" and isinstance(cache, str) and cache:
+        cache, partials = message.get("cache"), message.get("partials")
+        if message.get("event") == "downloading" and cache and partials:
             # Sent before the host starts the download's process, which
             # opens its first partial file after its imports.
-            self._download_caches = self._download_caches | {cache}
+            self._download_caches = self._download_caches | {(str(cache), str(partials))}
         with self._guard:
             pending = self._pending.get(rid) if isinstance(rid, int) else None
         if pending is not None:
@@ -1210,6 +1242,21 @@ class ModelHost:
         with self._events:
             self.event_counts[str(message.get("event"))] += 1
         self._event_wakers.wake()
+
+    def log_tail(self) -> list[str]:
+        """The last lines of the host's log (``STDERR_TAIL``): what it and its
+        models' processes printed, which ``wfpy run --verbose`` shows as it
+        comes, and the message of a host that died quotes. What was printed
+        before an answer is in it once the answer has come: the log is another
+        pipe, so its reader is given the time to have read it."""
+        idle, until = self._log_idle, time.monotonic() + LOG_READ_S
+        # Twice: the first may have begun before the answer came.
+        while self._log_idle < idle + 2 and time.monotonic() < until:
+            if not any(reader.is_alive() for reader in self._readers[1:]):
+                break
+            time.sleep(READ_POLL_S / 10)
+        with self._guard:
+            return list(self._stderr_tail)
 
     def _on_stderr(self, raw: bytes, cut: bool) -> None:
         line = raw.decode("utf-8", "replace").rstrip()
@@ -1234,8 +1281,7 @@ class ModelHost:
                 f"was killed by signal {-status}" if status < 0 else f"exited with status {status}"
             )
         )
-        with self._guard:
-            tail = "\n".join(list(self._stderr_tail)).strip()
+        tail = "\n".join(self.log_tail()).strip()
         message = f"model host '{self.spec.name}' (pid {self.pid}) {how}"
         if tail:
             message += f"; the end of its stderr:\n{tail}"
@@ -1311,26 +1357,27 @@ def _kill(group: int) -> None:
             pass
 
 
-def _end_group(group: int, host: str, caches: Collection[str]) -> None:
+def _end_group(group: int, host: str, caches: Collection[tuple[str, str] | str]) -> None:
     """Kill process group ``group``, a host's, and remove the partial files
-    (``*.incomplete``) of the downloads in it. The Hugging Face hub gives each
+    of the downloads in it. The Hugging Face hub gives each
     file in progress a partial file of its own and never takes one up again,
     and a download killed with the group cannot remove its own: on Linux and
     macOS the group is stopped first, so that no process of it opens a file
     between the read and the kill, then its processes' open partial files are
     read from ``/proc`` (on macOS, from libproc), the group is killed, and
-    the files are removed: those in one of ``caches`` (the Hugging Face
-    caches the host named for its downloads) whose path names the file the
-    process holds (``_open_partials``, ``_unlink_partial``). The killed
+    the files are removed: those in one of ``caches`` (the folders the host
+    named for its downloads, each with its partial files' pattern; a bare
+    folder is a Hugging Face cache) whose path names the file the process
+    holds (``_open_partials``, ``_unlink_partial``). The killed
     processes are waited for, ``GROUP_GONE_WAIT_S`` at most. Elsewhere, and
     where neither can be read, the group is killed and nothing removed. Called only while the
     host, the group's leader, is not reaped: its process id and its group's
     are no other's."""
     members: list[int] = []
     partials: list[tuple[str, int, int]] = []
-    roots = _real_folders(caches)
     try:
         if _open_files_readable():
+            roots = _real_folders(caches)
             try:
                 os.killpg(group, signal.SIGSTOP)
             except OSError as exc:
@@ -1486,9 +1533,13 @@ def _settled_files(
     }
 
 
-def _real_folders(folders: Collection[str]) -> list[str]:
-    """``folders``, each with its links resolved: absolute ones only."""
-    return sorted({os.path.realpath(f) for f in folders if os.path.isabs(f)})
+def _real_folders(folders: Collection[tuple[str, str] | str]) -> list[tuple[str, str]]:
+    """``folders``, each with its links resolved and the end its partial
+    files' names have (the host's ``partial_files``): absolute ones only."""
+    from wfpy import _model_host
+
+    named = [_model_host.partial_files(where) for where in folders]
+    return sorted({(os.path.realpath(f), end) for f, end in named if end and os.path.isabs(f)})
 
 
 def _is_under(path: str, roots: list[str]) -> bool:
@@ -1504,10 +1555,10 @@ def _is_under(path: str, roots: list[str]) -> bool:
 
 
 def _open_partials(
-    pid: int, roots: list[str], files: list[tuple[int, str, int, int]] | None = None
+    pid: int, roots: list[tuple[str, str]], files: list[tuple[int, str, int, int]] | None = None
 ) -> list[tuple[str, int, int]]:
-    """The partial files of the Hugging Face hub (``*.incomplete``) that
-    process ``pid`` has open in one of ``roots``, each with the device and
+    """The partial files that process ``pid`` has open in one of ``roots``
+    (``_real_folders``), by the end of their names there, each with the device and
     the inode of the file the process holds, read while it is stopped: the
     removal takes a path only while it names that file (``_unlink_partial``).
     ``/proc`` gives the path in the process's mount namespace, which in a
@@ -1528,10 +1579,11 @@ def _open_partials(
             target = os.readlink(fds / name)
         except OSError:
             continue
-        if not (target.endswith(".incomplete") and os.path.isabs(target)):
+        folders = [root for root, end in roots if target.endswith(end)]
+        if not (folders and os.path.isabs(target)):
             continue
         why = "taken"
-        if not _is_under(target, roots):
+        if not _is_under(target, folders):
             why = "outside the host's caches"
         else:
             try:
@@ -1546,7 +1598,7 @@ def _open_partials(
 
 
 def _darwin_open_partials(
-    pid: int, roots: list[str], files: list[tuple[int, str, int, int]] | None = None
+    pid: int, roots: list[tuple[str, str]], files: list[tuple[int, str, int, int]] | None = None
 ) -> list[tuple[str, int, int]]:
     """``_open_partials`` on macOS: the files libproc says process ``pid``
     has open (``files`` when read already), each with the device and inode
@@ -1561,10 +1613,11 @@ def _darwin_open_partials(
         return []
     found = []
     for fd, target, device, inode in files:
-        if not (target.endswith(".incomplete") and os.path.isabs(target)):
+        folders = [root for root, end in roots if target.endswith(end)]
+        if not (folders and os.path.isabs(target)):
             continue
         why = "taken"
-        if not _is_under(target, roots):
+        if not _is_under(target, folders):
             why = "outside the host's caches"
         else:
             found.append((target, device, inode))
@@ -1754,6 +1807,9 @@ class Generations:
         #: each by a token of its own, with the call that cancels it.
         self._cancels: dict[int, Callable[[], None]] = {}
         self.interrupted = False
+        #: What the run's lines say once a run (an agent's video model that
+        #: makes sound it does not keep), by what and whose.
+        self.said_once: set[tuple[str, str]] = set()
 
     def add_cancel(self, token: int, cancel: Callable[[], None]) -> None:
         """Count a request on no host: ``cancel`` ends it, from any thread,
@@ -2010,7 +2066,7 @@ def _generate_once(
                     "written, and nothing of it was kept"
                 )
             else:
-                how = "cancelled at the end of a step"
+                how = _how_cancelled(ended)
             raise ModelHostInterrupted(f"the run was interrupted; the generation was {how}")
         ended = _stop(host, rid, clock.to_the_end(), both, stop_until)
         if ended is None:
@@ -2022,7 +2078,7 @@ def _generate_once(
             raise ModelHostTimeout(
                 f"took longer than {limit}: it ended after the limit, and its files are removed"
             )
-        raise ModelHostTimeout(f"took longer than {limit} and was cancelled at the end of a step")
+        raise ModelHostTimeout(f"took longer than {limit} and was {_how_cancelled(ended)}")
     except BaseException as exc:
         if not isinstance(exc, Exception):
             # An interrupt raised in this thread's own wait: a firing in a
@@ -2036,6 +2092,14 @@ def _generate_once(
         raise
     finally:
         _drop(host, rid, generations)
+
+
+def _how_cancelled(ended: dict[str, Any]) -> str:
+    """How a cancelled generation ended, from its reply: by itself, or with
+    its model's process (``ended`` of the error)."""
+    if (ended.get("error") or {}).get("ended"):
+        return "cancelled; it did not stop by itself, so its model's process was ended"
+    return "cancelled at the end of a step"
 
 
 def _wait_loaded(host: ModelHost, rid: int, pending: _Pending, stopping: list[bool]) -> _Pending:

@@ -867,6 +867,9 @@ MARKS.mkdir(parents=True, exist_ok=True)
 if os.environ.get("IMPORT_SLEEP"):
     (MARKS / "importing").touch()
     time.sleep(60)
+#: Where a test gives one, a file: a firing of Slow, and Spawn's child, end
+#: once it is there, not after a time.
+HOLD = os.environ.get("HOLD_UNTIL")
 
 
 @task
@@ -892,7 +895,12 @@ class Slow:
     @action(consumes={"In": 1}, produces={"Out": 1})
     def go(self, In: int) -> str:
         (MARKS / f"slow-{In}").touch()
-        time.sleep(float(os.environ.get("SLOW_S", "1")))
+        if HOLD:
+            deadline = time.monotonic() + 120
+            while not os.path.exists(HOLD) and time.monotonic() < deadline:
+                time.sleep(0.01)
+        else:
+            time.sleep(float(os.environ.get("SLOW_S", "1")))
         (MARKS / f"slow-{In}-ended").touch()
         return f"{In} slept"
 
@@ -907,7 +915,10 @@ class Spawn:
 
     @action(consumes={"In": 1}, produces={"Out": 1})
     def go(self, In: int) -> str:
-        child = subprocess.Popen(["sleep", os.environ.get("SPAWN_S", "60")])
+        held = 'n=0; until [ -e "$0" ] || [ $n = 2400 ]; do sleep 0.05; n=$((n + 1)); done'
+        child = subprocess.Popen(
+            ["sh", "-c", held, HOLD] if HOLD else ["sleep", os.environ.get("SPAWN_S", "60")]
+        )
         # Written whole under another name, then renamed: the test reads the
         # mark as soon as it exists, and a file being written can be empty.
         (MARKS / f".child-{In}.part").write_text(str(child.pid))
@@ -3717,7 +3728,7 @@ def until(ready, what):
 
 draw = threading.Thread(target=other, args=("other-draw", "brief"))
 draw.start()
-until(lambda: hosts.REGISTRY.hosts(), "a host")
+until(lambda: (marks / "generate.reached").exists(), "the other run's generation")
 spawn = threading.Thread(target=other, args=("other-spawn", "spawn"))
 spawn.start()
 until(lambda: (marks / "child-1").exists(), "the other run's child")
@@ -3755,6 +3766,10 @@ def alive(pid):
 said["mine"] = mine.poll() is None
 said["their_child"] = alive(child)
 said["hosts"] = len(hosts.REGISTRY.hosts())
+# Seen: what was held, the generation, the child and the main run's firing,
+# ends now.
+(marks / "generate.open").touch()
+Path(os.environ["HOLD_UNTIL"]).touch()
 draw.join(60)
 spawn.join(60)
 said["others"] = results
@@ -3770,11 +3785,19 @@ def test_a_stop_at_once_in_a_library_signals_no_process_of_the_program(tmp_path:
     other runs on threads (one with a tool's child, one with a generation
     on a model host): two Ctrl-C's stop the run on the main thread at once,
     and nothing else. The program's child lives, the other run's child and
-    the host live, and both other runs end as they would have."""
+    the host live, and both other runs end as they would have. Each of the
+    three runs is held in its firing until the program has looked: none ends
+    by itself before, on a machine however slow."""
     source = _project(tmp_path)
+    config = source.parent / ".wfpy" / "connectors.toml"
+    brief = '[models.brief]\nengine = "fake"\n'
+    held = f"gate = {json.dumps(str(tmp_path / 'marks'))}\ngated = \"generate\"\n"
+    text = config.read_text()
+    assert brief in text
+    config.write_text(text.replace(brief, brief + held))
     script = tmp_path / "others.py"
     script.write_text(_OTHERS)
-    env = {**_env(tmp_path), "SLOW_S": "2", "SPAWN_S": "2"}
+    env = {**_env(tmp_path), "HOLD_UNTIL": str(tmp_path / "marks" / "seen")}
     proc = _Child(
         tmp_path,
         [

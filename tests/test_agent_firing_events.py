@@ -253,6 +253,27 @@ def test_a_generation_firing(
     assert any(e.get("type", "").startswith("agent.generation.") for e in events)
 
 
+def test_a_nested_generation_is_in_the_record_by_its_path(tmp_path: Path) -> None:
+    drawer = _drawer("m")
+
+    @workflow(inputs={"In": str}, outputs={"Out": File})
+    def child() -> None:
+        a = drawer()
+        connect("In", a.In)
+        connect(a.Out, "Out")
+
+    @workflow(inputs={"In": str}, outputs={"Out": File})
+    def parent() -> None:
+        c = child()
+        connect("In", c.In)
+        connect(c.Out, "Out")
+
+    source = _project(tmp_path, '[models.m]\nengine = "fake"\n')
+    assert _ran(parent, tmp_path, source_path=source) is None
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    (made,) = record["generated"]
+    assert (made["instance"], made["fire"], made["outputs"][0]["port"]) == ("c/a", 0, "Out")
+
 
 def test_a_generation_that_waited_for_room_ends_as_one_firing(
     tmp_path: Path, events: list[dict[str, Any]]

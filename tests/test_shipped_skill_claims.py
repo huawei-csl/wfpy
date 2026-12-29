@@ -3185,7 +3185,7 @@ class TestGenerationModels:
         assert {port: len(files) for port, files in out.items()} == {"A": 2, "B": 2}
         text = capsys.readouterr().out
         assert re.search(r"released (a|b) to make room for (a|b)", text), text
-        assert re.search(r"loaded (a|b) again in \d+ ms", text), text
+        assert re.search(r"loaded (a|b) again in [\d.]+ s", text), text
 
     def test_a_model_not_here_refuses_the_run_and_one_allowed_is_downloaded(
         self, tmp_path, stub_python
@@ -3271,15 +3271,17 @@ class TestGenerationModels:
         import test_generation_agents as agents
         from wfpy._model_host_client import ModelHostTimeout
 
-        source = agents._project(
-            tmp_path,
-            '[hosts.default]\nload_timeout_s = 0.5\n'
-            '[models.slow]\nengine = "fake"\nstep_ms = 100\n'
-            '[models.heavy]\nengine = "fake"\nload_ms = 30000\n',
-        )  # fmt: skip
+        # Each limit alone: a model's process starts within the load's, and a
+        # machine at work takes longer than half a second for it.
+        source = agents._project(tmp_path, '[models.slow]\nengine = "fake"\nstep_ms = 100\n')
         slow = agents._illustrator(model="slow", timeout_ms=300, options={"steps": 10_000})
         with pytest.raises(ModelHostTimeout, match="timeout_ms = 300"):
             agents._run(agents._flow(slow), tmp_path, source, "slow")
+        agents._project(
+            tmp_path,
+            '[hosts.default]\nload_timeout_s = 0.5\n'
+            '[models.heavy]\nengine = "fake"\nload_ms = 30000\n',
+        )
         heavy = agents._illustrator(model="heavy", timeout_ms=60_000)
         with pytest.raises(ModelHostTimeout, match="load_timeout_s = 0.5 s"):
             agents._run(agents._flow(heavy), tmp_path, source, "heavy")

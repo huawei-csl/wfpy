@@ -307,9 +307,9 @@ def _unfit(made: Any, engine: Any = None) -> list[str]:
     said before a run: the diffusers driver's, by its data file."""
     from wfpy import _engines
 
-    meta = made._wfpy_meta
-    ask = gen.ask_of("i", meta.agent_spec, meta.input_ports, meta.output_ports)
-    return _engines.lines(_engines.misfits(engine or _engines.driver(), ask, "m"))
+    meta, engine = made._wfpy_meta, engine or _engines.driver()
+    ask = gen.ask_of("i", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
+    return _engines.lines(_engines.misfits(engine, ask, "m"))
 
 
 def test_a_sampler_is_a_name_of_wfpys_table() -> None:
@@ -318,9 +318,8 @@ def test_a_sampler_is_a_name_of_wfpys_table() -> None:
     for name in gen.SAMPLERS:
         assert _unfit(_illustrator(options={"sampler": name})) == []
     assert _unfit(_illustrator(options={"sampler": "dpmpp_2m"})) == [
-        "Agent 'i' sets options['sampler'] to 'dpmpp_2m', and the engine 'diffusers' does not "
-        "take that.",
-        f"  It must be one of {', '.join(gen.SAMPLERS)}.",
+        "Agent 'i' uses the sampler 'dpmpp_2m', which does not exist.",
+        f"  Use one of {', '.join(gen.SAMPLERS)}.",
     ]
     with pytest.raises(TypeError, match="option 'sampler' must be a string, not 2"):
         _illustrator(options={"sampler": 2})
@@ -335,16 +334,16 @@ def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
         options={"extra": {"guidance_rescale": 0.7, "clip_skip": None, "timesteps": [999, 500]}}
     )
     refused = {
-        "guidance_scale": "Use options['guidance'] in its place.",
-        "width": "Use options['size'] in its place.",
-        "generator": "Use options['seed'] in its place.",
+        "guidance_scale": "Remove it, and use options['guidance'] instead.",
+        "width": "Remove it, and use options['size'] instead.",
+        "generator": "Remove it, and use options['seed'] instead.",
         "callback_on_step_end": "Remove it.",
         "return_dict": "Remove it.",
     }
     for key, use in refused.items():
         # The engine's to say, before the run.
         assert _unfit(_illustrator(options={"extra": {key: 1}})) == [
-            f"Agent 'i' sets options['extra'][{key!r}], which the engine 'diffusers' sets itself.",
+            f"Agent 'i' sets options['extra'][{key!r}], which wfpy sets itself.",
             f"  {use}",
         ]
     for value, bad in [(float("nan"), "nan"), ({1, 2}, "a set"), ((1, 2), "a tuple")]:
@@ -1554,8 +1553,8 @@ def test_an_audio_agent_on_a_fake_model_is_bounded_and_writes_wav_only(tmp_path:
     with pytest.raises(connectors_files.Refusal) as err:
         _run(_flow(Flac), tmp_path, _project(tmp_path))
     assert str(err.value).splitlines()[1:] == [
-        "  Agent 'i' writes a .flac file, and the engine 'fake' writes .wav only.",
-        "    Give its output Image the extension .wav, or give 'i' a model of another engine.",
+        "  Agent 'i' writes a .flac file, and its model 'fake' writes .wav only.",
+        "    Give its output Image the extension .wav, or choose another model for 'i'.",
     ]
 
 
@@ -1790,8 +1789,7 @@ def test_a_picture_with_no_text_is_for_the_engine_to_take() -> None:
 
     assert _unfit(Restyle, _engines.fake()) == []
     assert _unfit(Restyle) == [
-        "Agent 'i' gives its model no text, and the engine 'diffusers' needs one to make "
-        "pictures.",
+        "Agent 'i' gives its model no text, and 'm' needs one to make pictures.",
         "  Write a prompt for 'i', or give it a text input.",
     ]
 
@@ -2441,14 +2439,26 @@ def test_a_binary_file_on_a_text_input_fails_the_firing(
         assert "extension" not in str(err.value)
 
 
-def test_a_gif_on_a_bmp_port_is_told_what_makes_an_image_input(tmp_path: Path) -> None:
-    @agent(prompt="the same scene, animated", transport="local", model="fake")
+def test_a_gif_on_a_gif_port_is_told_what_makes_an_image_input(tmp_path: Path) -> None:
+    """Where its engine takes no video, as the driver. The fake engine takes
+    one, and a .gif is a video to it."""
+    source = _project(
+        tmp_path,
+        '[engines.still]\npath = "engines/still"\n[models.still]\nengine = "still"\nmodel = "x"\n',
+    )
+    still = Path(source).with_name("engines") / "still"
+    shutil.copytree(Path(str(fake_engine.code.__file__)).parent, still)
+    data = (still / "engine.toml").read_text()
+    assert data.count(', "video", "sound"]') == 3
+    (still / "engine.toml").write_text(data.replace(', "video", "sound"]', "]"))
+
+    @agent(prompt="the same scene, animated", transport="local", model="still")
     class FromGif:
         class Ports:
-            Clip = Port[File](direction="in", ext=".bmp")
+            Clip = Port[File](direction="in", ext=".gif")
             Image = Port[File](direction="out", ext=".png")
 
-    clip = tmp_path / "clip.bmp"
+    clip = tmp_path / "clip.gif"
     clip.write_bytes(fake_engine.code._gif(2, 2, [bytes((1, 2, 3))], 10, "{}"))
     with pytest.raises(ValueError) as err:
         run(
@@ -2456,10 +2466,10 @@ def test_a_gif_on_a_bmp_port_is_told_what_makes_an_image_input(tmp_path: Path) -
             {"Clip": str(clip)},
             out_dir=str(tmp_path / "out"),
             run_id="r",
-            source_path=_project(tmp_path),
+            source_path=source,
         )
     assert (
-        "its file is binary (image/gif): its port's extension, .bmp, is not one of an image "
+        "its file is binary (image/gif): its port's extension, .gif, is not one of an image "
         "input's (.png, .jpg, .jpeg, .webp); give the port one of those, or a role in "
         "options['roles']"
     ) in str(err.value)
@@ -2755,8 +2765,8 @@ def test_the_fake_engine_writes_png_gif_and_wav_only(tmp_path: Path) -> None:
     with pytest.raises(connectors_files.Refusal) as err:
         _run(_flow(Photo), tmp_path, _project(tmp_path))
     assert str(err.value).splitlines()[1:] == [
-        "  Agent 'i' writes a .jpg file, and the engine 'fake' writes .png only.",
-        "    Give its output Image the extension .png, or give 'i' a model of another engine.",
+        "  Agent 'i' writes a .jpg file, and its model 'fake' writes .png only.",
+        "    Give its output Image the extension .png, or choose another model for 'i'.",
     ]
 
 

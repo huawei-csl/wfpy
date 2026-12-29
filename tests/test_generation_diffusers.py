@@ -62,6 +62,7 @@ from wfpy._model_host_client import (
     ModelHostTimeout,
     generate,
 )
+from wfpy.connectors import SettingRefused
 
 STUBS = Path(__file__).resolve().parent / "model_host_stubs"
 #: macOS's libproc and waitid, answered on Linux (``macos_fakes``).
@@ -851,7 +852,7 @@ def test_a_size_the_pipeline_cannot_make_is_refused_and_the_model_kept(
         "inpainting": "StableDiffusionXLInpaintPipeline",
     }[form]
     assert str(err.value) == (
-        f"{pipeline} makes images whose sides are multiples of 8, and size = 100x60 is not: "
+        f"{pipeline} makes images whose width and height divide by 8, and size = 100x60 does not: "
         "give 96x56 or 104x64"
     )
     assert len(_events(tmp_path, "pipe.call")) == 1
@@ -2089,8 +2090,11 @@ def test_a_pipeline_that_cannot_be_cancelled_is_refused(tmp_path: Path, stub_pyt
     source = _project(
         tmp_path, stub_python, _folder_model(tmp_path, cls="StubPipelineWithoutCallback")
     )
-    with pytest.raises(ModelHostError) as err:
+    # The run's check and the load, by one rule.
+    with pytest.raises(SettingRefused, match="wfpy runs only models it can stop part way"):
         _run(_flow(_illustrator()), tmp_path, source)
+    with _stub_host(tmp_path, stub_python) as host, pytest.raises(ModelHostError) as err:
+        host.request(_load(tmp_path / "models" / "m"), timeout=60)
     assert err.value.code == "unsupported-pipeline"
     assert "StubPipelineWithoutCallback takes no callback_on_step_end" in str(err.value)
 
@@ -2174,8 +2178,12 @@ def test_a_folder_wfpy_would_not_load_safely_is_refused(
     tmp_path: Path, stub_python: str, layout: dict[str, Any], said: str
 ) -> None:
     source = _project(tmp_path, stub_python, _folder_model(tmp_path, **layout))
-    with pytest.raises(ModelHostError) as err:
+    # In a run, by its check (a class) or its load (a file); and at the load.
+    with pytest.raises((ModelHostError, SettingRefused)) as refused:
         _run(_flow(_illustrator()), tmp_path, source)
+    assert said in str(refused.value)
+    with _stub_host(tmp_path, stub_python) as host, pytest.raises(ModelHostError) as err:
+        host.request(_load(tmp_path / "models" / "m"), timeout=60)
     assert err.value.code == "unsafe-model"
     assert said in str(err.value)
     assert ("pickle" in str(err.value)) is (layout.get("unet") == "bin")
@@ -2219,8 +2227,13 @@ def test_a_hub_model_without_safetensors_is_refused_before_a_byte(
 def test_a_hub_model_with_code_of_its_own_is_refused(tmp_path: Path, stub_python: str) -> None:
     _publish(tmp_path, "org/custom", cls=["my_pipeline", "MyPipeline"], code="my_pipeline.py")
     source = _project(tmp_path, stub_python, '[models.m]\nmodel = "org/custom"\n', download=True)
-    with pytest.raises(ModelHostError) as err:
+    # The check before the run reads its class on the hub, and refuses.
+    with pytest.raises(SettingRefused, match="wfpy runs no code that comes with a model"):
         _run(_flow(_illustrator()), tmp_path, source)
+    assert _events(tmp_path, "download.files") == []
+    # A pull, which no agent asks, refuses it at the download.
+    with pytest.raises(ModelHostError) as err:
+        gen.pull_model("m", workspace=str(Path(source).parent))
     assert err.value.code == "unsafe-model"
     assert "it asks to run code of its own, which wfpy never does" in str(err.value)
     # diffusers reads the model's model_index.json first, fetched into the
@@ -2245,13 +2258,15 @@ def test_every_look_and_download_asks_for_safetensors_and_no_code(
     # In the host and in its download process.
     assert len({entry["pid"] for entry in asked}) == 2
     assert all(e["disabled"] == {"implicit_token": "1", "telemetry": "1"} for e in asked)
-    # The run's estimate looks into the cache (it downloads nothing), then
-    # the load: a look into the cache, the download, and the look after it.
+    # The run's check before it starts looks into the cache (the model is
+    # not there: it reads the hub's index and configs, no weight), then the
+    # load: a look into the cache, the download, and the look after it.
     assert [entry["local_files_only"] for entry in asked if "local_files_only" in entry] == [
         True,
         True,
+        True,
     ]
-    assert len(asked) == 3
+    assert len(asked) == 4
     for entry in asked:
         assert entry["use_safetensors"] is True and entry["trust_remote_code"] is False
         assert entry["token"] is False and entry["variant"] == "fp16"
@@ -2406,10 +2421,15 @@ def test_a_long_download_says_how_far_it_is(
     # model_index.json is in the cache before the hub's dry run: diffusers
     # fetched it first.
     index = (_snapshot(tmp_path, "org/vega") / "model_index.json").stat().st_size
-    assert (
+    plan = (
         f"i: downloading vega: 9 files, {gen._size(whole)}; 1 of them, {gen._size(index)}, "
         f"in the cache already; {gen._size(whole - index)} to fetch"
-    ) in printed, printed
+    )
+    # A hub that takes its time to answer has a line or more before the plan,
+    # with the bytes on disk alone (docs/model-downloads.md): what is said of
+    # how far it is, is said after it.
+    assert plan in printed, printed
+    printed = printed.partition(plan)[2]
     assert re.search(
         r"i: downloading vega: [\d,.]+ [KMG]B of [\d,.]+ [KMG]B \(\d+\.\d%\), \d of 9 files",
         printed,
@@ -5327,7 +5347,7 @@ def test_models_list_check_says_whether_each_model_would_load(
     assert _cli(monkeypatch, "models", "list", "--check") == 1
     said = capsys.readouterr().out
     assert "in the cache, and refused: org/pickled: the weights of unet " in said
-    assert "not checked: its host cannot run the diffusers engine: host 'bare'" in said
+    assert "not checked: its engine cannot be used: host 'bare'" in said
     assert "not checked: its host cannot start: model host 'lost' cannot start" in said
     # wfpy's words, as the fast path says them; never the hub's advice to
     # its caller ("pass 'local_files_only=False'").
@@ -5433,8 +5453,12 @@ def test_a_video_agent_on_an_image_model_is_told_so(tmp_path: Path, stub_python:
         connect(c.Video, "Video")
 
     source = _project(tmp_path, stub_python, _folder_model(tmp_path))
-    with pytest.raises(ModelHostError) as err:
+    # The run's check and the load, by one rule.
+    with pytest.raises(SettingRefused, match="This model makes pictures, and the outputs of 'c'"):
         _run(flow, tmp_path, source)
+    folder = tmp_path / "models" / "m"
+    with _stub_host(tmp_path, stub_python) as host, pytest.raises(ModelHostError) as err:
+        host.request(_load(folder, kind="video"), timeout=60)
     assert err.value.code == "unsupported-pipeline"
     assert "StableDiffusionXLPipeline makes images, not videos (its call takes no num_frames)" in (
         str(err.value)
@@ -5513,8 +5537,8 @@ def test_a_size_the_pipeline_cannot_make_is_bad_options_in_a_run(
         _run(_flow(_illustrator(options={"size": "100x60"})), tmp_path, source)
     assert err.value.code == "bad-options"
     assert str(err.value) == (
-        "i: model 'm' on host 'default': StableDiffusionXLPipeline makes images whose sides "
-        "are multiples of 8, and size = 100x60 is not: give 96x56 or 104x64"
+        "i: model 'm' on host 'default': StableDiffusionXLPipeline makes images whose width "
+        "and height divide by 8, and size = 100x60 does not: give 96x56 or 104x64"
     )
     assert not list((tmp_path / "out").rglob("*.png"))
 
@@ -6372,6 +6396,21 @@ def test_a_loras_adapter_counts_in_its_models_weights(tmp_path: Path, stub_pytho
     assert after - before == LORA_MB
 
 
+def test_a_loras_first_load_is_not_in_its_generations_figure(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """The generation that loads a LoRA adds what the next one adds: the
+    LoRA's weights are the model's."""
+    folder = _pipeline(tmp_path / "models" / "m")
+    lora = _lora(tmp_path / "loras" / "style.safetensors")
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_load(folder), timeout=60)
+        first = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+        second = host.request(_lora_request(tmp_path, folder, lora), timeout=60)
+    assert first["adaptersLoaded"] and "adaptersLoaded" not in second
+    assert first["peakMb"] == second["peakMb"]
+
+
 def test_release_forgets_the_models_adapters() -> None:
     """A released model's pipelines and adapters go together: an adapter
     left recorded would be taken as loaded into the pipeline made again."""
@@ -6622,8 +6661,10 @@ def _video_pipeline(
         "CogVideoXImageToVideoPipeline": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
         "StubVideoPipelineWithoutTiling": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
         "WanPipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
+        "SkyReelsV2Pipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
         "WanImageToVideoPipeline": ("AutoencoderKLWan", "WanTransformer3DModel"),
         "LTXPipeline": ("AutoencoderKLLTXVideo", "LTXVideoTransformer3DModel"),
+        "LTX2Pipeline": ("AutoencoderKLLTXVideo", "LTXVideoTransformer3DModel"),
         "SanaVideoPipeline": ("AutoencoderKLWan", "SanaVideoTransformer3DModel"),
         "HunyuanVideo15Pipeline": ("AutoencoderKLCogVideoX", "HunyuanVideo15Transformer3DModel"),
         "StableVideoDiffusionPipeline": (
@@ -6851,8 +6892,8 @@ def test_a_video_size_the_pipeline_cannot_make_is_refused_before_a_step(
             host.request(_video_generate(tmp_path, folder, {"size": size}), timeout=60)
     assert err.value.code == "bad-options"
     assert (
-        f"{cls} makes frames whose sides are multiples of {factor}, and size = {size} is not: "
-        f"give {said}"
+        f"{cls} makes frames whose width and height divide by {factor}, and size = {size} "
+        f"does not: give {said}"
     ) in str(err.value)
     assert _events(tmp_path, "pipe.call") == []
 
@@ -6883,6 +6924,8 @@ def test_the_vae_tiles_a_video_unless_the_agent_turns_it_off(
     assert err.value.code == "out-of-memory"
     assert "options['vae_tiling'], on unless the agent turns it off" in str(err.value)
     assert 'an offload in [models.m] (offload = "model", then "sequential")' in str(err.value)
+    # Raised by the pipeline's own call: it is not called again.
+    assert "'m' was released, and its next firing loads it again" in str(err.value)
 
 
 def test_vae_tiling_on_a_vae_that_cannot_tile(tmp_path: Path, stub_python: str) -> None:
@@ -7021,13 +7064,13 @@ def test_a_text_to_video_model_makes_image_to_video_where_its_configs_say_it_can
     refused: dict[str, ModelHostError] = {}
     with _stub_host(tmp_path, stub_python) as host:
         host.request(_video_load(ti2v, dtype="float16"), timeout=60)
-        plain = _video_generate(tmp_path, ti2v, {"steps": 1, "size": "64x48", "frames": 9})
+        plain = _video_generate(tmp_path, ti2v, {"steps": 1, "size": "64x64", "frames": 9})
         first = host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
         host.request(plain, timeout=60)
         host.request({**plain, "inputs": {"reference": picture}}, timeout=60)
         for folder in (t2v, embeds):
             host.request(_video_load(folder), timeout=60)
-            request = _video_generate(tmp_path, folder, {"steps": 1, "size": "64x48"})
+            request = _video_generate(tmp_path, folder, {"steps": 1, "size": "64x64"})
             with pytest.raises(ModelHostError) as error:
                 host.request({**request, "inputs": {"reference": picture}}, timeout=60)
             refused[folder.name] = error.value
@@ -7252,7 +7295,7 @@ def test_list_check_reads_what_a_load_refuses_with_no_process_of_a_model(
 
 def _moved_by(model: str) -> Any:
     @agent(prompt="the cabin", transport="local", model=model,
-           options={"steps": 1, "frames": 9, "size": "64x48"})  # fmt: skip
+           options={"steps": 1, "frames": 9, "size": "64x64"})  # fmt: skip
     class Animate:
         class Ports:
             Reference = Port[File](direction="in", ext=".png")
@@ -7367,7 +7410,7 @@ def test_a_package_a_class_calls_unguarded_is_said_before_any_weight(
     ], lines
     assert lines[4].startswith("    Detail: ") and NO_FTFY in lines[4]
     assert not (tmp_path / "out").exists()
-    assert _run(_video_flow(_director("w", options={"steps": 1, "frames": 9, "size": "64x48"})),
+    assert _run(_video_flow(_director("w", options={"steps": 1, "frames": 9, "size": "64x64"})),
                 tmp_path, source)["Video"]  # fmt: skip
     Path(source).write_text(
         "from wfpy import File, Port, agent, connect, workflow\n\n\n"
@@ -7434,17 +7477,18 @@ def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_ever
     """A model whose own class calls ftfy unguarded (`CLASS_PACKAGES`), given
     to a text agent (nothing of its load asked), on a host without ftfy: a
     repository the run may download and a folder alike, the run is refused
-    before any download or weight, and ``models needed`` says the same with
-    and without ``--sizes`` (the run's check asks the hub only because the
-    host lacks a package, `HUB_LOOK_IF_LACKING`); the estimate says it; on a
-    host with ftfy all three start, and the hub is not asked."""
+    before any download or weight (the run's check reads the hub for every
+    model it would download), and ``models needed`` says the same, with
+    ``--sizes`` for the repository (without it the hub is not asked, and the
+    repository says ``refusedUnread``); the estimate says it; on a host with
+    ftfy all three start, and ``needed`` asks the hub nothing."""
     from wfpy._models_needed import ModelsMissing
 
-    _published_video(tmp_path, "org/i2v", cls="WanImageToVideoPipeline", **WAN_TI2V)
-    folder = _video_pipeline(tmp_path / "models" / "i", cls="WanImageToVideoPipeline", **WAN_TI2V)
-    tables = f'[models.hubi]\nmodel = "org/i2v"\n[models.here]\nmodel = {json.dumps(str(folder))}\n'
+    _published_video(tmp_path, "org/sky", cls="SkyReelsV2Pipeline", **WAN_TI2V)
+    folder = _video_pipeline(tmp_path / "models" / "i", cls="SkyReelsV2Pipeline", **WAN_TI2V)
+    tables = f'[models.hubi]\nmodel = "org/sky"\n[models.here]\nmodel = {json.dumps(str(folder))}\n'
     source = _project(tmp_path, no_ftfy_python, tables, download=True)
-    options = {"steps": 1, "frames": 9, "size": "64x48"}
+    options = {"steps": 1, "frames": 9, "size": "64x64"}
     for model in ("hubi", "here"):
         with pytest.raises(ModelsMissing) as error:
             _run(_video_flow(_director(model, exts=(".gif",), options=options)), tmp_path, source)
@@ -7456,7 +7500,7 @@ def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_ever
             f"    Install it with: {no_ftfy_python} -m pip install ftfy",
         ], lines
         assert lines[3].startswith("    Detail: ftfy is not installed for ")
-    assert not _snapshot(tmp_path, "org/i2v").exists()
+    assert not _snapshot(tmp_path, "org/sky").exists()
     assert not _events(tmp_path, "from_pretrained")
     monkeypatch.chdir(Path(source).parent)
     # A file of each model's own: one rewritten in place within the second,
@@ -7467,9 +7511,14 @@ def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_ever
         Path(films[model]).write_text(_film_source(model))
         capsys.readouterr()
         for sizes in ((), ("--sizes",)):
-            assert _cli(monkeypatch, "models", "needed", films[model], "--json", *sizes) == 1
+            status = _cli(monkeypatch, "models", "needed", films[model], "--json", *sizes)
             said = json.loads(capsys.readouterr().out)
             (row,) = said["needed"]
+            if model == "hubi" and not sizes:
+                assert status == 0 and said["startsRun"] is True, said
+                assert row["refusedUnread"].startswith("the hub was not asked"), row
+                continue
+            assert status == 1, said
             assert (said["startsRun"], said["refused"]) == (False, [model]), (sizes, said)
             (refusal,) = row["refusals"]
             assert (refusal["kind"], refusal["agent"]) == ("packages", None)
@@ -7650,7 +7699,7 @@ def test_a_text_to_video_and_an_image_to_video_agent_of_one_table_share_one_load
     """One table of Wan 2.2 TI2V, an agent of each task: one load, the
     image-to-video form made of its modules for the agent with a
     reference."""
-    options = {"steps": 1, "frames": 9, "size": "64x48"}
+    options = {"steps": 1, "frames": 9, "size": "64x64"}
     film, animate = _director(exts=(".gif",), options=options), _animate(options)
     Subjects = _subjects("waves on a shore")
 
@@ -8131,8 +8180,9 @@ def test_a_video_pipeline_that_takes_no_prompt_is_refused_at_load(
             host.request(_video_load(folder), timeout=60)
     assert err.value.code == "unsupported-pipeline"
     assert (
-        "StableVideoDiffusionPipeline takes no prompt (its call makes a video of an image alone), "
-        "and a video agent of wfpy gives its pipeline a prompt in this version"
+        "This model takes no prompt, and a wfpy agent always gives one. It makes a video from a "
+        "picture alone. Choose another model. Detail: StableVideoDiffusionPipeline's call takes "
+        "no prompt."
     ) in str(err.value)
     assert _events(tmp_path, "from_pretrained") == []
 
@@ -8186,9 +8236,9 @@ def test_each_port_s_line_gives_its_own_time(
     exts = (".mp4", ".mp4")
     options = {"steps": 1, "frames": 9, "fps": 8, "size": "64x48"}
     _run(_video_flow(_director(exts=exts, options=options), exts), tmp_path, source)
-    said = r"generated Video1?: 64x48, 9 frames at 8 fps, seed \d+, (\d+) ms"
-    times = [int(ms) for ms in re.findall(said, capsys.readouterr().out)]
-    assert len(times) == 2 and all(1500 <= ms < 3000 for ms in times), times
+    said = r"generated Video1?: 64x48, 9 frames at 8 fps, seed \d+, ([\d.]+) s \("
+    times = [float(s) for s in re.findall(said, capsys.readouterr().out)]
+    assert len(times) == 2 and all(1.5 <= s < 3 for s in times), times
 
 
 def test_a_gif_says_the_rate_and_the_frames_its_file_holds(
@@ -8841,6 +8891,35 @@ def test_a_video_on_mps_gives_its_cache_back(tmp_path: Path, stub_python: str) -
     assert reply["peakMb"] - loaded["weightsMb"] == 330
 
 
+def test_a_refused_picture_on_mps_leaves_the_next_ones_figure_its_own(
+    tmp_path: Path, stub_python: str
+) -> None:
+    """A black picture, from numbers that are not finite at float16, is made
+    whole before it is refused: its cache goes back to the Mac as another's
+    does. Kept, it was the next picture's ground, which then measured
+    nothing, and an estimate under memory_mb = 900 said that this model of
+    1,002 MB fits."""
+    folder = _pipeline(tmp_path / "models" / "m", unet_mb=500)
+    with _mps_host(
+        tmp_path,
+        stub_python,
+        {"memory_mb": 900},
+        WFPY_STUB_WEIGHTS_MB=502,
+        WFPY_STUB_CALL_MB=300,
+        WFPY_STUB_DECODE_MB=200,
+        WFPY_STUB_NONFINITE="overflows",
+    ) as host:
+        host.request(_load(folder), timeout=60)
+        black = {**_generate(tmp_path, folder, 2), "prompt": "a lighthouse that overflows"}
+        with pytest.raises(ModelHostError) as err:
+            host.request(black, timeout=60)
+        reply = host.request(_generate(tmp_path, folder, 2), timeout=60)
+        estimate = host.request({"op": "estimate", "models": [_load(folder)]}, timeout=60)
+    assert err.value.code == "blank-output"
+    assert reply["peakMb"] == 1002
+    assert estimate["models"][0]["callMb"] == 500
+
+
 def test_an_offload_on_mps_is_refused_before_anything_is_loaded(
     tmp_path: Path, stub_python: str
 ) -> None:
@@ -9312,9 +9391,11 @@ def test_a_pull_of_a_name_that_only_has_a_grant_asks_no_hub(
     assert _cli(monkeypatch, "models", "pull", "vega32") == 1
     err = capsys.readouterr().err
     user = str(tmp_path / "config" / "wfpy" / "connectors.toml")
-    assert err.startswith("Error: model 'vega32' is no [models.*] table that defines a model")
-    assert f"[models.vega32] of {user} grants download" in err
-    assert len(err.splitlines()) == 1
+    lines = err.splitlines()
+    assert lines[0] == "Error: there is no model called 'vega32'."
+    assert lines[1].startswith("  The models here are vega. To add this one, say which model it")
+    assert lines[2:4] == ["    [models.vega32]", '    model = "org/name"']
+    assert f"[models.vega32] of {user} grants download" in lines[-1] and len(lines) == 6
     assert _asked_for(tmp_path, "vega32") == []
     assert not _snapshot(tmp_path, "vega32").exists()
 
@@ -9339,7 +9420,7 @@ def test_a_run_reads_a_grant_only_for_the_model_the_project_defines(
             source_path=source,
             allow_model_download=True,
         )
-    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert str(err.value).startswith("there is no model called 'vega32'. Agent ")
     assert _asked_for(tmp_path, "vega32") == []
 
 
@@ -9350,7 +9431,7 @@ def test_the_estimate_reads_no_table_that_only_grants(tmp_path: Path, stub_pytho
     source = _mac_project(tmp_path, stub_python)
     with pytest.raises(ValueError) as err:
         _run(_flow(_illustrator("vega"), _illustrator("vega32")), tmp_path, source)
-    assert "model 'vega32' is no [models.*] table that defines a model" in str(err.value)
+    assert str(err.value).startswith("there is no model called 'vega32'. Agent ")
     assert _asked_for(tmp_path, "vega32") == []
 
 
@@ -9528,8 +9609,8 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     """A run names its local agents' models before it starts: one that no
     table defines (here vega32, which only a grant names), inside a nested
     workflow, and on an agent no token would ever reach, refuses the run
-    before any firing, the project's vega not loaded, in one line that names
-    the agent, the name and the files read. ``wfpy run`` prints that line."""
+    before any firing, the project's vega not loaded, in words that name
+    the agent, the name and the files read. ``wfpy run`` prints them."""
     source = _mac_project(tmp_path, stub_python)
     Vega, Vega32 = _illustrator("vega"), _illustrator("vega32")
 
@@ -9555,14 +9636,13 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     assert type(err.value).__name__ == "Refusal"
     user = tmp_path / "config" / "wfpy" / "connectors.toml"
     workspace = Path(source).parent / ".wfpy" / "connectors.toml"
-    (line,) = str(err.value).splitlines()
-    assert line.startswith(
-        f"agent 'c/never' (Illustrate): model 'vega32' is no [models.*] table that defines a model "
-        f"(the run's connectors files, {user} and {workspace}, define vega)"
-    )
-    assert f"[models.vega32] of {user} grants download" in line
+    lines = str(err.value).splitlines()
+    assert lines[0] == "there is no model called 'vega32'. Agent 'c/never' uses it."
+    assert lines[1].startswith("  The models here are vega. ")
+    assert lines[-1].startswith(f"  Detail: wfpy read {user} and {workspace}; ")
+    assert f"[models.vega32] of {user} grants download" in lines[-1]
     assert _log(tmp_path) == []
-    # wfpy run: the same line, after "Error: ", and no traceback.
+    # wfpy run: the same, after "Error: ", and no traceback.
     flow = Path(source).parent / "named.py"
     flow.write_text(
         "from wfpy import File, Port, agent, connect, workflow\n"
@@ -9579,8 +9659,8 @@ def test_a_model_no_table_defines_refuses_the_run_before_anything_fires(
     capsys.readouterr()
     assert _cli(monkeypatch, "run", str(flow)) == 1
     printed = capsys.readouterr().err
-    assert printed.startswith("Error: agent 'p' (P): model 'vega32' is no [models.*] table")
-    assert "Traceback" not in printed and len(printed.strip().splitlines()) == 1
+    assert printed.startswith("Error: there is no model called 'vega32'. Agent 'p' uses it.\n")
+    assert "Traceback" not in printed and len(printed.strip().splitlines()) == len(lines)
     assert _log(tmp_path) == []
 
 
@@ -10322,3 +10402,57 @@ def test_a_dry_looks_events_enter_no_download_state() -> None:
     assert not pending.downloading and pending.last == "downloading"
     pending.mark(event="downloading", progress=(0, None, None, None, None))
     assert pending.downloading
+
+
+def test_a_video_model_that_makes_sound_says_its_mp4_is_silent(
+    tmp_path: Path, stub_python: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """LTX-2's call gives the sound it made beside the frames
+    (``LTX2PipelineOutput.audio``): a video agent keeps the frames, and the
+    run says once, of two firings, that the agent's .mp4 has no sound."""
+    source = _project(tmp_path, stub_python, _video_model(tmp_path, cls="LTX2Pipeline"))
+    options = {"steps": 1, "frames": 9, "size": "64x64"}
+    Subjects, Director = _subjects("waves", "rain"), _director(options=options)
+
+    @workflow(outputs={"Video": File})
+    def film() -> None:
+        s, f = Subjects(), Director()
+        connect(s.Out, f.Subject)
+        connect(f.Video, "Video")
+
+    out = _run(film, tmp_path, source)
+    assert len(out["Video"]) == 2
+    printed = capsys.readouterr().out
+    line = (
+        "[wfpy][agent] f: this model makes sound with its video, but a video agent keeps only "
+        "the picture, so f's .mp4 has no sound. Detail: LTX2Pipeline gives its sound as "
+        "`audio`, which wfpy does not write."
+    )
+    assert printed.count(line) == 1, printed
+
+
+def test_wan_2_2_ti2v_takes_sides_of_32_and_says_so(tmp_path: Path, stub_python: str) -> None:
+    """Wan 2.2 TI2V-5B's VAE has a spatial factor of 16, so its sides are
+    multiples of 32 (16 times the transformer's patch of 2), not Wan 2.1's
+    16: the pipeline would make 1280x704 of 1280x720 with a warning only;
+    the engine refuses it before the call, naming the two sizes it takes."""
+    ti2v = _video_pipeline(tmp_path / "models" / "ti2v", cls="WanPipeline", **WAN_TI2V)
+    with _stub_host(tmp_path, stub_python) as host:
+        host.request(_video_load(ti2v), timeout=60)
+        with pytest.raises(ModelHostError) as err:
+            host.request(
+                _video_generate(tmp_path, ti2v, {"steps": 1, "size": "1280x720", "frames": 5}),
+                timeout=60,
+            )
+    assert err.value.code == "bad-options"
+    assert str(err.value) == (
+        "WanPipeline makes frames whose width and height divide by 32, and size = 1280x720 does "
+        "not: give 1280x704 or 1280x736"
+    )
+    assert _events(tmp_path, "pipe.call") == []
+    from wfpy import _model_host as host_module
+
+    configs = [{"patch_size": [1, 2, 2]}], {"scale_factor_spatial": 16}
+    assert host_module.wan_size_factor("WanPipeline", *configs) == 32
+    assert host_module.wan_size_factor("WanPipeline", [{}], {}) == 16
+    assert host_module.wan_size_factor("CogVideoXPipeline", *configs) is None

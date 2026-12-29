@@ -175,16 +175,19 @@ def _block(ms: int, job: Any) -> None:
 
 
 def _read_input(role: str, path: str, job: Any) -> dict[str, Any]:
-    """What it reads of a file it is given: that it is an image, and the file
-    it opened, which a test compares with the token's."""
+    """What it reads of a file it is given: that it is a file of its role, by
+    its first bytes, and the file it opened, which a test compares with the
+    token's."""
+    said = role if role in _KINDS else f"{role} image"
     try:
         with open(path, "rb") as fp:
             head = fp.read(16)
     except OSError as exc:
-        raise job.error("bad-input", f"cannot read the {role} image {path}: {exc}") from exc
-    kind = _image_kind(head)
+        raise job.error("bad-input", f"cannot read the {said} {path}: {exc}") from exc
+    read, kinds = _KINDS.get(role, (_image_kind, "a PNG, JPEG, WebP or GIF"))
+    kind = read(head)
     if kind is None:
-        raise job.error("bad-input", f"the {role} image {path} is not a PNG, JPEG, WebP or GIF")
+        raise job.error("bad-input", f"the {said} {path} is not {kinds}")
     return {
         "name": os.path.basename(path),
         "path": path,
@@ -268,6 +271,34 @@ def _image_kind(head: bytes) -> str | None:
     if head.startswith(b"GIF8"):
         return "gif"
     return None
+
+
+def _video_kind(head: bytes) -> str | None:
+    if head[4:8] == b"ftyp":
+        return "mp4"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm"
+    return "gif" if head.startswith(b"GIF8") else None
+
+
+def _sound_kind(head: bytes) -> str | None:
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "wav"
+    if head.startswith(b"fLaC"):
+        return "flac"
+    if head.startswith(b"OggS"):
+        return "ogg"
+    # A tag, or the 11 bits that begin a frame.
+    if head.startswith(b"ID3") or (head[:1] == b"\xff" and head[1:2] >= b"\xe0"):
+        return "mp3"
+    return None
+
+
+#: The roles that are no picture: what reads the first bytes, and the kinds.
+_KINDS = {
+    "video": (_video_kind, "an MP4, WebM or GIF"),
+    "sound": (_sound_kind, "a WAV, FLAC, MP3 or Ogg"),
+}
 
 
 def _size(options: dict[str, Any], default: tuple[int, int]) -> tuple[int, int]:
