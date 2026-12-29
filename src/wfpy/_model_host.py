@@ -100,9 +100,11 @@ import collections
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import math
+import operator
 import os
 import queue
 import re
@@ -317,7 +319,6 @@ class HostError(Exception):
         *,
         untrusted: bool = False,
         lora: str | None = None,
-        ended: bool = False,
         where: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
@@ -326,9 +327,6 @@ class HostError(Exception):
         self.untrusted = untrusted
         self.lora = lora
         self.where = where
-        #: The model's process was ended for it (``ended`` in the reply's
-        #: error): wfpy says so, and that the host was kept.
-        self.ended = ended
 
 
 class Cancelled(Exception):
@@ -337,7 +335,8 @@ class Cancelled(Exception):
 
 class _WorkerKilled(Cancelled):
     """A request that was cancelled and did not end within its bound: its
-    model's process was killed (``_Worker.call``)."""
+    model's process was killed (``_Worker.call``): ``ended`` in the reply's
+    error, so that wfpy says so."""
 
 
 class Request:
@@ -3798,10 +3797,10 @@ def _check_inputs_given(called: Any, name: str, label: str) -> None:
     wfpy's call always gives; ``name`` is the class the model names."""
     needs = _arguments_never_given(called)
     if needs:
-        only = "sound agent can give only a prompt" if _makes_sound(called) else (
-            "agent can give only a prompt, a picture or a mask"
+        only = "a sound model only a prompt" if _makes_sound(called) else (
+            "a model only a prompt, a picture or a mask"
         )  # fmt: skip
-        said = f"This model needs {listed(needs)}. A wfpy {only}."
+        said = f"This model needs {listed(needs)}. wfpy's diffusers engine can give {only}."
         case, detail = "never-given", f"{name}'s call raises without {listed(needs)}"
     elif "prompt" not in _call_parameters(called):
         said = "This model takes no prompt, and a wfpy agent always gives one."
@@ -6606,6 +6605,7 @@ def _download_main(host: int) -> None:
     parent = host
     answer_fd = os.dup(1)
     os.dup2(2, 1)
+    _print_by_lines()
     # The cache the download writes in, once the hub is imported: until
     # then it has opened no partial file.
     caches: list[str] = []
@@ -6686,7 +6686,7 @@ def _download_main(host: int) -> None:
         send(answer)
     except (OSError, ValueError):
         pass  # the host is gone: no one reads the answer
-    sys.stderr.flush()
+    _flush_prints()
     os._exit(0)
 
 
@@ -8755,6 +8755,7 @@ class _WorkerHost:
         self._write_lock = threading.Lock()
         self._guard = threading.Lock()
         self._answers: dict[Any, queue.Queue[dict[str, Any]]] = {}
+        self._asks = 0
         self._local = threading.local()
         self.name = ""
         self.device = "auto"
@@ -8780,6 +8781,8 @@ class _WorkerHost:
         self.besides: list[dict[str, Any]] = []
 
     def send(self, message: dict[str, Any]) -> None:
+        if "ok" in message:
+            _flush_prints()
         _write_line(self._out, self._write_lock, message)
 
     def request_id(self) -> Any:
@@ -8788,20 +8791,23 @@ class _WorkerHost:
 
     def ask(self, rid: Any, fields: dict[str, Any]) -> dict[str, Any]:
         """Ask the host, for request ``rid``, and wait for its answer: the
-        host bounds and cancels what it does for it."""
+        host bounds and cancels what it does for it. Each ask has a number,
+        which its answer carries: two threads of an engine may ask at once."""
         answers: queue.Queue[dict[str, Any]] = queue.Queue()
         with self._guard:
-            self._answers[rid] = answers
+            self._asks += 1
+            number = self._asks
+            self._answers[number] = answers
         try:
-            self.send({"id": rid, "event": "ask", **fields})
+            self.send({"id": rid, "event": "ask", "number": number, **fields})
             return answers.get()
         finally:
             with self._guard:
-                self._answers.pop(rid, None)
+                self._answers.pop(number, None)
 
-    def answer(self, target: Any, message: dict[str, Any]) -> None:
+    def answer(self, message: dict[str, Any]) -> None:
         with self._guard:
-            answers = self._answers.get(target)
+            answers = self._answers.get(message.get("number"))
         if answers is not None:
             answers.put(message)
 
@@ -8827,14 +8833,18 @@ class _WorkerHost:
         owner: Any = None,
         what: str = "",
         advice: str = "",
+        rid: Any = None,
     ) -> None:
         """Ask the host for room (``Host.make_room``): for a load's weights,
         or a LoRA's put into this worker's model (``owner``). On CUDA the
         process's context counts too: made after the room when another
         process of the host holds one (the host knows its size, and makes
         room for it), and before it, when asked, in a host that holds
-        nothing on the device, where nothing could be released for it."""
-        rid = job.cancel.id if job is not None else self.request_id()
+        nothing on the device, where nothing could be released for it.
+        ``rid`` is the request it is for, on a thread that is not the
+        request's own."""
+        if rid is None:
+            rid = job.cancel.id if job is not None else self.request_id()
         if torch is not None and device == "mps" and self.context_mb is None:
             # A Mac's process makes no context: from its first room on, it
             # says what PyTorch's MPS allocator holds in it, as a CUDA
@@ -9024,7 +9034,7 @@ def _without_its_frames(exc: Exception) -> HostError | Cancelled:
         exc.__context__ = exc.__cause__ = None
         return exc.with_traceback(None)
     traceback.print_exc()
-    return HostError("failed", f"{type(exc).__name__}: {exc}")
+    return HostError("failed", _error_words(exc))
 
 
 def _load_in_the_worker(whost: _WorkerHost, engine: Engine, job: Job) -> Any:
@@ -9230,7 +9240,7 @@ def _worker_run(
             {
                 "id": rid,
                 "ok": False,
-                "error": {"code": "failed", "message": _cut(f"{type(exc).__name__}: {exc}")},
+                "error": {"code": "failed", "message": _cut(_error_words(exc))},
             }
         )
     finally:
@@ -9245,6 +9255,33 @@ def _error_said(exc: HostError) -> dict[str, Any]:
         "message": _cut(exc.message),
         **{key: value for key, value in more.items() if value is not None},
     }
+
+
+_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+
+
+def _text_of(value: Any) -> str:
+    """``value`` as text, whatever its class does when it is asked."""
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - an engine's class, or a library's
+        return f"(a {type(value).__name__} whose text cannot be read)"
+
+
+def _error_words(exc: BaseException) -> str:
+    """The class and the words of an error that wfpy has no words for."""
+    said = _text_of(exc)
+    return f"{type(exc).__name__}: {said}" if said else type(exc).__name__
+
+
+def _shown(text: Any, lines: bool = False) -> str:
+    """An engine's text as a person's terminal is given it: one line, a
+    control character shown (``\\x1b``) and never run. With ``lines`` (an
+    error's message) its lines are kept, each but the first two spaces in, so
+    that none reads as a line of wfpy's."""
+    parts = [part.strip() for part in re.split(r"[\r\n]+", _text_of(text))]
+    said = ("\n  " if lines else " ").join(part for part in parts if part)
+    return _CONTROLS.sub(lambda m: m.group().encode("unicode_escape").decode(), said)
 
 
 def _cut(message: str) -> str:
@@ -9264,6 +9301,7 @@ def _worker_main(engine_name: str, host: int) -> None:
     _die_with_the_host()
     protocol_fd = os.dup(1)
     os.dup2(2, 1)
+    _print_by_lines()
     out = os.fdopen(protocol_fd, "w", encoding="utf-8", buffering=1)
     _end_if_gone(host, None, "the model host")
     threading.Thread(
@@ -9276,6 +9314,7 @@ def _worker_main(engine_name: str, host: int) -> None:
         engine = _engine_in(engine_name)
     requests: dict[Any, Request] = {}
     lines = _own_stdin()
+    _kept_from_its_forks(protocol_fd, lines.fileno())
     while True:
         raw = lines.readline()
         if not raw or not raw.endswith(b"\n"):
@@ -9291,7 +9330,7 @@ def _worker_main(engine_name: str, host: int) -> None:
             if target is not None:
                 target.cancelled.set()
         elif op == "answer":
-            whost.answer(message.get("target"), message)
+            whost.answer(message)
         elif op == "setup":
             whost.name = str(message.get("host") or "")
             whost.device = str(message.get("device") or "auto")
@@ -9310,6 +9349,10 @@ def _worker_main(engine_name: str, host: int) -> None:
                 whost.send({"id": rid, "ok": True, "pid": os.getpid()})
             except HostError as exc:
                 whost.send({"id": rid, "ok": False, "error": _error_said(exc)})
+            except Exception as exc:  # noqa: BLE001 - the host is told, whatever it is
+                traceback.print_exc()
+                failed = HostError("failed", _error_words(exc))
+                whost.send({"id": rid, "ok": False, "error": _error_said(failed)})
         elif engine is not None:
             requests[rid] = Request(rid, str(op))
             threading.Thread(
@@ -9325,8 +9368,30 @@ def _worker_main(engine_name: str, host: int) -> None:
             _release_in_the_worker(engine, whost.model)
         except Exception:  # noqa: BLE001 - exiting anyway
             traceback.print_exc()
-    sys.stderr.flush()
+    _flush_prints()
     os._exit(0)
+
+
+def _print_by_lines() -> None:
+    """What this process prints, an engine's ``print`` included, goes to the
+    host's log a line at a time. Python would hold it back, since the log is
+    a pipe, and lose it: a process of the host's ends by ``os._exit``, or is
+    killed. A character that the machine's encoding has not is written all
+    the same, and fails no generation."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
+
+
+def _flush_prints() -> None:
+    """Write out what was printed with no line end: before a reply, and
+    before this process ends."""
+    for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+        try:
+            if stream is not None:
+                stream.flush()
+        except (OSError, ValueError):
+            pass  # no one reads it, or an engine closed it
 
 
 def _own_stdin() -> IO[bytes]:
@@ -9339,6 +9404,23 @@ def _own_stdin() -> IO[bytes]:
     os.dup2(null, 0)
     os.close(null)
     return lines
+
+
+def _kept_from_its_forks(*pipes: int) -> None:
+    """A process that an engine forks (``multiprocessing`` does, on Linux up
+    to Python 3.13) has the null device where this process has the ``pipes``
+    it speaks to the host by. The host reads the end of this process as the
+    end of its pipe, which a helper that outlives it would hold open."""
+    if not hasattr(os, "register_at_fork"):  # pragma: no cover - Windows
+        return
+
+    def let_go() -> None:
+        null = os.open(os.devnull, os.O_RDWR)
+        for pipe in pipes:
+            os.dup2(null, pipe, inheritable=False)
+        os.close(null)
+
+    os.register_at_fork(after_in_child=let_go)
 
 
 def _crash_the_host(status: int) -> None:
@@ -9429,6 +9511,12 @@ def _end_workers(wait_s: float) -> None:
     deadline = time.monotonic() + wait_s
     for worker in workers:
         if not worker.wait(max(0.0, deadline - time.monotonic())):
+            if wait_s > 0:
+                sys.stderr.write(
+                    f"model host: the process of '{worker.label}' (pid {worker.pid}) did not end "
+                    f"within {wait_s:g} s, its model's release included, and was killed\n"
+                )
+                sys.stderr.flush()
             worker.kill()
             worker.wait(WORKER_END_S)
 
@@ -9438,11 +9526,17 @@ class _Worker:
     and what it holds of the device."""
 
     def __init__(
-        self, host: Host, key: str, engine: str, label: str, cancel: Request | None = None
+        self,
+        host: Host,
+        key: str,
+        engine: WorkerEngine,
+        label: str,
+        cancel: Request | None = None,
     ) -> None:
         self.host = host
         self.key = key
-        self.engine = engine
+        #: The name of its engine, or the folder of the engine's code.
+        self.engine = engine.runs
         self.label = label
         #: The host ends it (a release, a cancel past its bound, the host's
         #: end), and why, for a generation that waited for its model.
@@ -9483,7 +9577,7 @@ class _Worker:
                     "-I",
                     os.path.abspath(__file__),
                     WORKER_ARG,
-                    engine,
+                    self.engine,
                     str(os.getpid()),
                 ],
                 stdin=subprocess.PIPE,
@@ -9500,10 +9594,9 @@ class _Worker:
         try:
             # A load's start is bounded by the load's cancel; an estimate's
             # by a bound of its own.
-            about = getattr(ENGINES.get(engine), "about", None)
             self.call(
                 "setup",
-                {**host.worker_settings(), **({"about": about} if about else {})},
+                {**host.worker_settings(), "about": engine.about},
                 what="start",
                 cancel=cancel,
                 kill_after=0.0,
@@ -9534,7 +9627,14 @@ class _Worker:
             # After the put: a call past its bound that finds no answer in
             # its queue has its mark cleared here, never before.
             self.unanswered = False
-        status = self.proc.wait()
+        try:
+            status = self.proc.wait(WORKER_END_S)
+        except subprocess.TimeoutExpired:
+            # Its engine closed the pipe (``os.closerange``), and no answer
+            # can come of it.
+            self.why = self.why or "after its code closed the pipe to the host"
+            self.kill()
+            status = self.proc.wait()
         self.ended = _how_ended(status)
         self._exited.set()
         with self._guard:
@@ -9618,7 +9718,8 @@ class _Worker:
                         if on_ask is not None
                         else {"ok": False, "code": "failed", "message": f"no ask in a {op}"}
                     )
-                    self._write({"op": "answer", "target": wid, **answer})
+                    number = message.get("number")
+                    self._write({"op": "answer", "target": wid, "number": number, **answer})
                     continue
                 if event is not None and _in_the_host(self.engine).heard(message):
                     continue
@@ -9745,15 +9846,18 @@ def _context_of(entry: Loaded) -> int:
 class WorkerEngine(Engine):
     """An engine whose models run each in a worker of their own: the host's
     side of the engine of that name (``LIBRARY_ENGINES``), which runs in
-    the workers."""
+    the workers; or, for an engine of a folder, of the one a request names,
+    made for that request (`_engine_of`)."""
 
-    def __init__(self, name: str, folder: str = "") -> None:
+    def __init__(
+        self, name: str, folder: str = "", about: dict[str, Any] | None = None
+    ) -> None:
         self.name = name
-        #: The folder of its code, and what the last request said of it; ""
-        #: for the engine of this file. ``runs`` is what a worker is told.
+        #: The folder of its code, and what its request says of it; "" for
+        #: the engine of this file. ``runs`` is what a worker is told.
         self.folder = folder
         self.runs = folder or name
-        self.about: dict[str, Any] = {}
+        self.about = about or {}
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         host = job.host
@@ -9761,7 +9865,7 @@ class WorkerEngine(Engine):
         label = str(request.get("name") or request.get("model") or key)
         # Its warm worker if it has one: one that an estimate started, or
         # that a release of the model left empty.
-        worker = host.worker_for(key, self.runs, label, job)
+        worker = host.worker_for(key, self, label, job)
         try:
             reply = worker.call(
                 "load",
@@ -9872,7 +9976,7 @@ class WorkerEngine(Engine):
         label = str(request.get("name") or request.get("model") or key)
         worker: _Worker | None = None
         try:
-            worker = host.worker_for(key, self.runs, label, None)
+            worker = host.worker_for(key, self, label, None)
             reply = worker.call(
                 "estimate",
                 {"request": request},
@@ -9885,6 +9989,10 @@ class WorkerEngine(Engine):
             )
             host.estimate_device(worker)
         except HostError as exc:
+            if exc.untrusted and worker is not None:
+                # As after a load: its code raised, and its next load is in a
+                # process of its own.
+                host.end_worker(worker, "", kill=True)
             return {"weightsMb": None, "why": exc.message}
         finally:
             if worker is not None:
@@ -9909,7 +10017,7 @@ class WorkerEngine(Engine):
         if key and not request.get("download") and not request.get("discard"):
             # Else the library's look, in the model's own worker, which
             # stays, empty and warm, for its load.
-            owned = host.worker_for(key, self.runs, label, None)
+            owned = host.worker_for(key, self, label, None)
             try:
                 reply = owned.call(
                     "pull",
@@ -9924,7 +10032,7 @@ class WorkerEngine(Engine):
                 host.unclaim(owned)
             return {k: v for k, v in reply.items() if k not in ("id", "ok")}
         # A worker of its own, which loads nothing and ends with the pull.
-        worker = _Worker(host, f"pull:{request.get('model')}", self.runs, label)
+        worker = _Worker(host, f"pull:{request.get('model')}", self, label)
         try:
             reply = worker.call(
                 "pull",
@@ -9943,7 +10051,7 @@ class WorkerEngine(Engine):
         # A worker of its own, which loads nothing and ends with the question.
         host = job.host
         label = str(request.get("model") or op)
-        worker = _Worker(host, f"{op}:{label}", self.runs, label)
+        worker = _Worker(host, f"{op}:{label}", self, label)
         try:
             reply = worker.call(
                 op,
@@ -10040,6 +10148,78 @@ class _EngineModel:
         self.described: dict[str, Any] = {}
 
 
+#: The most characters of one note of an engine's, and the most bytes of all
+#: its notes and facts of one reply: a line of the protocol holds four times
+#: that, and a finished generation is not lost for what was said about it.
+NOTE_CHARS = 2000
+SAID_BYTES = MAX_LINE_BYTES // 4
+#: The facts of an output that a line of the run reads as numbers.
+_NUMBERS = frozenset((
+    "width", "height", "frames", "framesMade", "fps", "fileFps", "seconds", "sampleRate",
+    "channels", "samples", "ms",
+))  # fmt: skip
+
+
+class _NotRead(Exception):
+    """A fact of an engine's that wfpy cannot read."""
+
+
+def _number(value: Any) -> int | float:
+    """The number ``value`` is, of whatever library's class (numpy's, a tensor
+    of one element, a ``Decimal``): by Python's own ``__index__`` and
+    ``__float__``. Raises `_NotRead` where it is none, or not finite."""
+    whole: int | None = None
+    real: float | None = None
+    try:
+        whole = int(operator.index(value))
+    except Exception:  # noqa: BLE001 - a class of an engine's or a library's
+        pass
+    if hasattr(type(value), "__float__"):
+        try:
+            real = float(value)
+        except Exception:  # noqa: BLE001
+            pass
+    if whole is not None and (real is None or real == whole):
+        if whole.bit_length() > 64:
+            raise _NotRead
+        return whole
+    if real is None or not math.isfinite(real):
+        raise _NotRead
+    return real
+
+
+def _fact(value: Any, depth: int = 0) -> Any:
+    """A fact of an engine's as the run's record keeps it: a number, a text,
+    true, false or None, or a list or a dict of them."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (str, os.PathLike)):
+        return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+    if isinstance(value, (list, tuple, dict)):
+        if depth == 4:
+            raise _NotRead
+        if isinstance(value, dict):
+            return {str(key): _fact(each, depth + 1) for key, each in value.items()}
+        return [_fact(each, depth + 1) for each in value]
+    return _number(value)
+
+
+def _loras_said(value: Any) -> list[dict[str, Any]]:
+    """``adaptersLoaded``, which wfpy takes the time of: a list of dicts,
+    each with a ``name``, their ``loadMs`` and ``weightsMb`` numbers where
+    they are given."""
+    said = _fact(value)
+    if not isinstance(said, list) or not all(
+        isinstance(each, dict) and each.get("name") for each in said
+    ):
+        raise _NotRead
+    for each in said:
+        for key in ("loadMs", "weightsMb"):
+            if each.get(key) is not None:
+                each[key] = _number(each[key])
+    return said
+
+
 class _EngineJob:
     """What an engine's functions are handed, in place of an import."""
 
@@ -10065,6 +10245,9 @@ class _EngineJob:
         self.notes_once: list[str] = []
         self.facts: dict[str, Any] = {}
         self.written: dict[str, dict[str, Any]] = {}
+        #: What was said and not read, and what there is still room for.
+        self._left_out: list[str] = []
+        self._room_left = SAID_BYTES
 
     @property
     def host(self) -> dict[str, Any]:
@@ -10090,7 +10273,7 @@ class _EngineJob:
     def error(
         self, code: str, message: str, *, untrusted: bool = False, lora: str | None = None
     ) -> HostError:
-        return HostError(code, message, untrusted=untrusted, lora=lora)
+        return HostError(str(code), _text_of(message), untrusted=untrusted, lora=lora)
 
     def option(self, name: str) -> Any:
         options = self._asked.get("options") or {}
@@ -10119,16 +10302,77 @@ class _EngineJob:
             self.call_mb = int(call_mb)
 
     def room(self, mb: int, what: str, advice: str = "") -> None:
-        self._host.make_room(
-            None, int(mb), torch=self._engine._torch, device=self.device,
-            owner=self._model, what=what, advice=advice,
-        )  # fmt: skip
+        # For the request, whatever thread of the engine's asks.
+        try:
+            self._host.make_room(
+                None, int(mb), torch=self._engine._torch, device=self.device,
+                owner=self._model, what=_shown(what), advice=_shown(advice),
+                rid=self._cancel.id,
+            )  # fmt: skip
+        except Cancelled:
+            # The host's answer can come before the cancel itself.
+            self._cancel.cancelled.set()
+            raise
 
     def note(self, text: str, once: bool = False) -> None:
-        (self.notes_once if once else self.notes).append(str(text))
+        said = _shown(text)
+        if len(said) > NOTE_CHARS:
+            said = f"{said[:NOTE_CHARS]} [cut]"
+        if self._fits(said):
+            (self.notes_once if once else self.notes).append(said)
+        else:
+            self._leave_out("a note")
 
     def record(self, **facts: Any) -> None:
-        self.facts.update(facts)
+        self.facts.update(self._read(facts))
+
+    def _read(self, facts: dict[str, Any], of: str = "") -> dict[str, Any]:
+        """The ``facts`` wfpy can read, each held to what it is read as. What
+        an engine says of a finished generation never loses it: a fact that
+        is not read is left out, and said (`left_out`)."""
+        read: dict[str, Any] = {}
+        for name, value in facts.items():
+            try:
+                if of and name in _NUMBERS:
+                    said = _number(value)
+                    # A size or a count of 64.0 is 64; 2.0 seconds stay so.
+                    whole = name not in ("seconds", "ms", "fps", "fileFps")
+                    fact: Any = int(said) if whole and said == int(said) else said
+                elif name == "adaptersLoaded":
+                    fact = _loras_said(value)
+                else:
+                    fact = _fact(value)
+            except Exception:  # noqa: BLE001 - its class may raise anything
+                self._leave_out(f"{name}{of}, of type {type(value).__name__}")
+                continue
+            if self._fits({name: fact}):
+                read[name] = fact
+            else:
+                self._leave_out(f"{name}{of}, which is too long")
+        return read
+
+    def _fits(self, said: Any) -> bool:
+        size = len(json.dumps(said))
+        if size > self._room_left:
+            return False
+        self._room_left -= size
+        return True
+
+    def _leave_out(self, what: str) -> None:
+        if what not in self._left_out:
+            self._left_out.append(what)
+
+    def left_out(self) -> list[str]:
+        """The one line that says what was not read; none where all was."""
+        if not self._left_out:
+            return []
+        more = len(self._left_out) - 5
+        named = "; ".join(self._left_out[:5]) + (f"; and {more} more" if more > 0 else "")
+        return [
+            f"the engine '{self._engine.name}' said something wfpy cannot use, so it is not in the "
+            f"record: {_shown(named)[:NOTE_CHARS]}. A fact is a number or a text, or a list or "
+            "a dict of them"
+        ]
 
     def steps_asked(self) -> int | None:
         """The steps of one output, where the engine takes the option: what
@@ -10137,7 +10381,11 @@ class _EngineJob:
         return steps if isinstance(steps, int) and not isinstance(steps, bool) else None
 
     def wrote(self, output: dict[str, Any], **facts: Any) -> None:
-        self.written[str(output["port"])] = facts
+        port = str(output.get("port") if isinstance(output, dict) else _text_of(output))
+        if port in {o["port"] for o in self._asked.get("outputs") or []}:
+            self.written[port] = self._read(facts, f" of output {port!r}")
+        else:
+            self._leave_out(f"what it wrote for {port!r}, which is no output of this agent")
 
     def write_sound(self, output: dict[str, Any], samples: Any, rate: int) -> None:
         port = output["port"]
@@ -10253,13 +10501,15 @@ class FolderEngine(Engine):
     def _load_code(self) -> Any:
         file = os.path.join(self.folder, "engine.py")
         machinery = importlib.import_module("importlib.machinery")
+        loader = _read_from_source(machinery, self.folder)
         package = machinery.ModuleSpec(_ENGINE_PACKAGE, None, is_package=True)
         package.submodule_search_locations = [self.folder]
         sys.modules[_ENGINE_PACKAGE] = importlib.util.module_from_spec(package)
-        spec = importlib.util.spec_from_file_location(f"{_ENGINE_PACKAGE}.engine", file)
+        name = f"{_ENGINE_PACKAGE}.engine"
+        spec = importlib.util.spec_from_file_location(name, file, loader=loader(name, file))
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
-        sys.modules[f"{_ENGINE_PACKAGE}.engine"] = module
+        sys.modules[name] = module
         where, place = "", None
         try:
             spec.loader.exec_module(module)
@@ -10267,10 +10517,14 @@ class FolderEngine(Engine):
             traceback.print_exc()
             where, place = _where_it_failed(exc, self.folder), _place_in(self.folder, exc)
         else:
-            for name in ("load", "generate", *(self.about.get("answers") or [])):
-                if not callable(getattr(module, str(name), None)):
-                    where = f"{file} has no function {name}"
+            for called in ("load", "generate", *(self.about.get("answers") or [])):
+                if not callable(getattr(module, str(called), None)):
+                    where = f"{file} has no function {called}"
                     break
+            for called in ("start", "weights_mb", "release"):
+                value = getattr(module, called, None)
+                if not where and value is not None and not callable(value):
+                    where = f"{file} gives {called} a value, and it must be a function"
         if where:
             raise HostError(
                 "engine-missing",
@@ -10288,8 +10542,10 @@ class FolderEngine(Engine):
         used again."""
         try:
             return getattr(self._module, function)(*given)
-        except Cancelled:
-            raise
+        except Cancelled as exc:
+            if given[-1].cancelled():
+                raise
+            failed = self._fault("it raised job.Cancelled, and nothing was stopped", exc)
         except BaseException as exc:  # noqa: BLE001 - answered, never left without a reply
             failed = self._said(function, exc)
         # Once the handler has ended: the error held the call's frames, and
@@ -10297,10 +10553,16 @@ class FolderEngine(Engine):
         raise failed
 
     def _said(self, function: str, exc: BaseException) -> HostError:
-        code, message = getattr(exc, "code", None), getattr(exc, "message", None)
+        given: dict[str, Any] = {}
+        for name in ("code", "message", "lora", "untrusted"):
+            try:
+                given[name] = getattr(exc, name, None)
+            except Exception:  # noqa: BLE001 - a property of its class
+                given[name] = None
+        code, message, lora = given["code"], given["message"], given["lora"]
         if isinstance(code, str) and code in ERROR_CODES and isinstance(message, str):
-            lora = getattr(exc, "lora", None)
-            untrusted = bool(getattr(exc, "untrusted", False))
+            untrusted = given["untrusted"] is True
+            message = _shown(message, lines=True)
             if code in self.hosts_codes:
                 code, untrusted = "failed", True
             return HostError(
@@ -10318,11 +10580,28 @@ class FolderEngine(Engine):
             return HostError("out-of-memory", said, untrusted=True)
         traceback.print_exc()
         if isinstance(exc, SystemExit):
-            said = f"its code called sys.exit({exc.code!r}), which an engine may not do"
+            said = f"its code called sys.exit({_text_of(exc.code)}), which an engine may not do"
+        elif isinstance(exc, HostError):
+            # `job.error`, with a code of the engine's own.
+            said = f"{str(message).rstrip('.')}. "
+            said += f"It gave the code {code!r}, which wfpy does not have"
         else:
-            said = f"{type(exc).__name__}: {exc}"
-        said = f"the engine '{self.name}' failed: {said}"
-        return HostError("failed", said, untrusted=True, where=_place_in(self.folder, exc))
+            said = _error_words(exc)
+        return self._fault(said, exc)
+
+    def _fault(self, said: str, exc: BaseException | None = None) -> HostError:
+        """A fault of the engine's code, after which its process is not used
+        again."""
+        where = _place_in(self.folder, exc) if exc is not None else None
+        said = f"the engine '{self.name}' failed: {_shown(said, lines=True)}"
+        return HostError("failed", said, untrusted=True, where=where)
+
+    def _answered(self, function: str, answer: Any, takes: str) -> HostError:
+        """An answer of one of its functions that is not of the shape the
+        contract has for it."""
+        said = _shown(_text_of(answer))
+        said = said if len(said) <= 100 else f"{said[:100]} [cut]"
+        return self._fault(f"{function} returned {said}, of type {type(answer).__name__}. {takes}")
 
     def _advice(self, name: str) -> str:
         """What makes a model fit, of what this engine takes."""
@@ -10362,7 +10641,15 @@ class FolderEngine(Engine):
     def _weights(self, asked: dict[str, Any], job: _EngineJob) -> int | None:
         if not callable(getattr(self._module, "weights_mb", None)):
             return None
-        mb = self._call("weights_mb", asked, job)
+        answer = self._call("weights_mb", asked, job)
+        try:
+            mb = None if answer is None else _number(answer)
+        except _NotRead:
+            mb = -1
+        if mb is not None and mb < 0:
+            raise self._answered(
+                "weights_mb", answer, "It must return a number of MB, 0 or more, or None."
+            )
         packages = [str(p.get("module")) for p in self.about.get("packages") or []]
         if mb and not job.device and "torch" in packages:
             # The room is read on the device: chosen here for an engine that
@@ -10370,13 +10657,13 @@ class FolderEngine(Engine):
             job.torch_device(importlib.import_module("torch"))
         # 0 says the model is kept off the device: a figure under 1 MiB is not
         # cut to it.
-        return None if mb is None else max(0, math.ceil(mb))
+        return None if mb is None else math.ceil(mb)
 
     # Its model --------------------------------------------------------------
 
-    def _find(self, asked: dict[str, Any], job: _EngineJob) -> None:
-        """Whether the model is here, before anything is loaded: a folder it
-        is loaded from, its listed files, or its engine's own look."""
+    def _find_folder(self, asked: dict[str, Any], job: _EngineJob) -> None:
+        """The folder of a model that is one, or whose files the engine lists;
+        a refusal where one of them is not here."""
         files = self.about.get("files") or {}
         if os.path.isabs(asked["model"]):
             asked["folder"] = asked["model"]
@@ -10384,18 +10671,38 @@ class FolderEngine(Engine):
             asked["folder"] = _listed_folder(
                 self.name, asked["model"], files, self.folder, job.cancelled
             )
+
+    def _find(self, asked: dict[str, Any], job: _EngineJob) -> None:
+        """Whether the model is here, before anything is loaded: a folder it
+        is loaded from, its listed files, or its engine's own look."""
+        self._find_folder(asked, job)
         if "look" not in (self.about.get("answers") or []):
             return
-        found = self._call("look", {**asked, "what": "model", "remote": False}, job) or {}
-        for refusal in found.get("refusals") or []:
-            code = str(refusal.get("code") or "bad-options")
+        answer = self._call("look", {**asked, "what": "model", "remote": False}, job)
+        found = {} if answer is None else answer
+        refusals = (found.get("refusals") or []) if isinstance(found, dict) else None
+        if not isinstance(refusals, (list, tuple)) or not all(
+            isinstance(refusal, dict) for refusal in refusals
+        ):
+            raise self._answered(
+                "look", answer, "It must return a dict, and its refusals must be a list of dicts."
+            )
+        for refusal in refusals:
+            code = refusal.get("code")
+            words = [refusal.get("message")] if refusal.get("message") else [
+                refusal[key] for key in ("reason", "fix") if refusal.get(key)
+            ]  # fmt: skip
+            said = " ".join(_shown(each, lines=True) for each in words)
             raise HostError(
-                code if code in ERROR_CODES else "bad-options",
-                str(refusal.get("message") or f"{refusal.get('reason')} {refusal.get('fix')}"),
+                code if isinstance(code, str) and code in ERROR_CODES else "bad-options",
+                said or f"the engine '{self.name}' does not take this model, and does not say why",
             )
         if found.get("why"):
-            raise HostError("not-cached", str(found["why"]))
-        asked["folder"] = found.get("folder") or asked["folder"]
+            raise HostError("not-cached", _shown(found["why"], lines=True))
+        folder = found.get("folder") or asked["folder"]
+        if folder is not None and not isinstance(folder, (str, os.PathLike)):
+            raise self._answered("look", answer, "Its folder must be a path.")
+        asked["folder"] = None if folder is None else os.fspath(folder)
 
     def load(self, request: dict[str, Any], job: Job) -> Any:
         self.about = dict(request.get("engine") or self.about)
@@ -10416,11 +10723,11 @@ class FolderEngine(Engine):
         if figure is None and self._torch is not None:
             figure = (_process_memory(self._torch, door.device) or (0, 0))[1] // _MIB
         model.device_weights_mb = int(figure or 0)
-        notes = door.notes + door.notes_once
+        notes = door.notes + door.notes_once + door.left_out()
         model.described = {
             **({"weightsMb": model.device_weights_mb} if model.device_weights_mb else {}),
             **({"device": door.device} if door.device else {}),
-            **{key: door.facts[key] for key in ("pipeline", "dtype") if key in door.facts},
+            **{k: _shown(door.facts[k]) for k in ("pipeline", "dtype") if door.facts.get(k)},
             **({"notes": notes} if notes else {}),
             **({"record": door.facts} if door.facts else {}),
         }
@@ -10436,7 +10743,10 @@ class FolderEngine(Engine):
     def estimate(self, request: dict[str, Any], host: Host) -> dict[str, Any]:
         self.about = dict(request.get("engine") or self.about)
         asked = self._asked(request)
-        door = _EngineJob(self, host, Request(None, "estimate"), asked)
+        door = _EngineJob(self, host, Request(_this_request(host), "estimate"), asked)
+        # Its files are here, or the run would have been refused. Where its
+        # engine alone knows the folder (its ``look``), it is None.
+        self._find_folder(asked, door)
         self._start_once(door)
         mb = self._weights(asked, door)
         if mb is None:
@@ -10489,10 +10799,20 @@ class FolderEngine(Engine):
             _check_sound_writer(model.host, sounds)
         door = _EngineJob(self, model.host, cancel, {**asked, "_message": request}, on_step, model)
         try:
+            for o in outputs:
+                # What a process killed in this place left.
+                _remove_whatever(o["path"])
             self._call("generate", model.value, asked, door)
             # A library may have swallowed a cancel: wfpy removes what a
             # generation wrote after one, and says that it ended late.
             for o in outputs:
+                if os.path.islink(o["path"]) or os.path.isdir(o["path"]):
+                    what = "a link" if os.path.islink(o["path"]) else "a folder"
+                    raise HostError(
+                        "failed",
+                        f"the engine '{self.name}' wrote {what} for output {o['port']!r}, and it "
+                        'must write a file at output["path"]',
+                    )
                 if not os.path.isfile(o["path"]) or not os.path.getsize(o["path"]):
                     raise HostError(
                         "failed",
@@ -10507,11 +10827,11 @@ class FolderEngine(Engine):
                 })  # fmt: skip
         finally:
             for o in outputs:
-                if os.path.exists(o["path"]):
-                    os.remove(o["path"])
+                _remove_whatever(o["path"])
         steps = door.steps_asked() or door.steps or None
         reply: dict[str, Any] = {"outputs": written, "steps": steps}
-        for key, value in (("notes", door.notes), ("notesOnce", door.notes_once)):
+        once = door.notes_once + door.left_out()
+        for key, value in (("notes", door.notes), ("notesOnce", once)):
             if value:
                 reply[key] = value
         if door.facts:
@@ -10540,8 +10860,26 @@ class FolderEngine(Engine):
     def release(self, model: Any) -> None:
         value, model.value = model.value, None
         if callable(getattr(self._module, "release", None)):
-            job = _EngineJob(self, model.host, Request(None, "release"), {}, None, model)
+            request = Request(_this_request(model.host), "release")
+            job = _EngineJob(self, model.host, request, {}, None, model)
             self._call("release", value, job)
+
+
+def _this_request(host: Any) -> Any:
+    """The id of the request that this thread runs in a model's process."""
+    return host.request_id() if isinstance(host, _WorkerHost) else None
+
+
+def _remove_whatever(path: str) -> None:
+    """Remove what an engine left at an output's hidden path: a file, a link,
+    or a folder with all in it."""
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.remove(path)
+    except OSError:
+        traceback.print_exc()
 
 
 def _lora_asked(lora: dict[str, Any]) -> dict[str, Any]:
@@ -10621,7 +10959,41 @@ def _where_it_failed(exc: BaseException, folder: str) -> str:
     frames = traceback.extract_tb(exc.__traceback__)
     ours = [f for f in frames if os.path.realpath(f.filename).startswith(folder + os.sep)]
     at = (ours or list(frames))[-1]
-    return f"{at.filename}, line {at.lineno}: {type(exc).__name__}: {exc}"
+    return f"{at.filename}, line {at.lineno}: {_shown(_error_words(exc), lines=True)}"
+
+
+def _read_from_source(machinery: Any, folder: str) -> Any:
+    """Every import of a file under an engine's ``folder`` read from its
+    source, however it is imported, with no bytecode read or written there:
+    Python knows bytecode is old by the time and the size of the source, and
+    would run the old code after an edit made within the same second. Returns
+    the loader. A library installed in the folder is imported as anywhere."""
+
+    class FromSource(machinery.SourceFileLoader):  # type: ignore[misc]
+        def get_code(self, fullname: str) -> Any:
+            path = self.get_filename(fullname)
+            return self.source_to_code(self.get_data(path), path)
+
+    finder = machinery.FileFinder.path_hook(
+        (machinery.ExtensionFileLoader, machinery.EXTENSION_SUFFIXES),
+        (FromSource, machinery.SOURCE_SUFFIXES),
+    )
+
+    def hook(path: str) -> Any:
+        if not _is_its_code(folder, os.path.realpath(path)):
+            raise ImportError("not the engine's", path=path)
+        return finder(path)
+
+    sys.path_hooks.insert(0, hook)
+    return FromSource
+
+
+def _is_its_code(folder: str, path: str) -> bool:
+    """Whether the real ``path`` is of an engine's own code: in its
+    ``folder``, and not in a library installed there."""
+    inside = path[len(folder) :]
+    under = path.startswith(folder) and inside[:1] in ("", os.sep)
+    return under and "site-packages" not in inside
 
 
 def _place_in(folder: str, exc: BaseException) -> dict[str, Any] | None:
@@ -10633,9 +11005,7 @@ def _place_in(folder: str, exc: BaseException) -> dict[str, Any] | None:
 
     def inside(file: Any) -> str:
         path = os.path.realpath(str(file))
-        # A library installed in the engine's folder is not its code.
-        ours = path.startswith(folder + os.sep) and "site-packages" not in path[len(folder) :]
-        return path[len(folder) + 1 :] if ours else ""
+        return path[len(folder) + 1 :] if _is_its_code(folder, path) else ""
 
     if isinstance(exc, SyntaxError) and exc.filename and inside(exc.filename):
         return {"file": inside(exc.filename), "line": exc.lineno}
@@ -10711,22 +11081,16 @@ def _in_the_host(engine: str) -> Engine:
     return LIBRARY_ENGINES.get(engine) or _engine_in(engine)
 
 
-_ENGINES_GUARD = threading.Lock()
-
-
 def _engine_of(said: Any) -> Engine:
     """The host's side of the engine a request names: by its name, the one in
-    this file; by what wfpy says of a folder, that folder's."""
+    this file; by what wfpy says of a folder, one of its own. What is said of
+    an engine is of the request's model (its files), so two models of one
+    folder share nothing here."""
     if isinstance(said, dict):
         folder = str(said.get("folder") or "")
         if not os.path.isabs(folder):
             raise HostError("bad-request", f"the engine's folder {folder!r} is not absolute")
-        with _ENGINES_GUARD:
-            engine = ENGINES.get(folder)
-            if not isinstance(engine, WorkerEngine):
-                engine = ENGINES[folder] = WorkerEngine(str(said.get("name")), folder)
-            engine.about = said
-        return engine
+        return WorkerEngine(str(said.get("name")), folder, said)
     found = ENGINES.get(str(said or ""))
     if found is None:
         raise HostError("bad-request", f"no engine {said!r}")
@@ -10736,8 +11100,7 @@ def _engine_of(said: Any) -> Engine:
 #: The engines of this file that a worker runs, by name; every other is a
 #: folder's (`_engine_in`).
 LIBRARY_ENGINES: dict[str, Engine] = {"diffusers": DiffusersEngine()}
-#: The engines the host knows, by name, or by folder once a request has named
-#: one (`_engine_of`): each runs its models in workers.
+#: The same in the host: each runs its models in workers.
 ENGINES: dict[str, Engine] = {name: WorkerEngine(name) for name in LIBRARY_ENGINES}
 
 
@@ -10820,7 +11183,7 @@ class Host:
             "maxConcurrent": self.max_concurrent,
         }
 
-    def worker_for(self, key: str, engine: str, label: str, job: Job | None) -> _Worker:
+    def worker_for(self, key: str, engine: WorkerEngine, label: str, job: Job | None) -> _Worker:
         """The worker of model ``key``, started if it has none: two agents
         that name one model share it, and its model."""
         with self._guard:
@@ -11173,6 +11536,7 @@ class Host:
         message: str,
         lora: str | None = None,
         where: dict[str, Any] | None = None,
+        ended: bool = False,
     ) -> None:
         if len(message) > MAX_ERROR_CHARS:
             half = MAX_ERROR_CHARS // 2
@@ -11182,6 +11546,8 @@ class Host:
             error["lora"] = lora
         if where is not None:
             error["where"] = where
+        if ended:
+            error["ended"] = True
         self.send({"id": rid, "ok": False, "error": error})
 
     # Reading ------------------------------------------------------------
@@ -11253,8 +11619,9 @@ class Host:
             self.reply(rid, **result)
         except HostError as exc:
             self.fail(rid, exc.code, exc.message, exc.lora, exc.where)
-        except Cancelled:
-            self.fail(rid, "cancelled", "the request was cancelled")
+        except Cancelled as exc:
+            killed = isinstance(exc, _WorkerKilled)
+            self.fail(rid, "cancelled", "the request was cancelled", ended=killed)
         except Exception as exc:  # noqa: BLE001 - the host answers, it does not die
             traceback.print_exc()
             self.fail(rid, "failed", f"{type(exc).__name__}: {exc}")
