@@ -10341,7 +10341,7 @@ class _EngineJob:
     def _read(self, facts: dict[str, Any], of: str = "") -> dict[str, Any]:
         """The ``facts`` wfpy can read, each held to what it is read as. What
         an engine says of a finished generation never loses it: a fact that
-        is not read is left out, and said (`left_out`)."""
+        is not read is left out, and said (`_left_out_said`)."""
         read: dict[str, Any] = {}
         for name, value in facts.items():
             try:
@@ -10374,7 +10374,7 @@ class _EngineJob:
         if what not in self._left_out:
             self._left_out.append(what)
 
-    def left_out(self) -> list[str]:
+    def _left_out_said(self) -> list[str]:
         """The one line that says what was not read; none where all was."""
         if not self._left_out:
             return []
@@ -10735,7 +10735,7 @@ class FolderEngine(Engine):
         if figure is None and self._torch is not None:
             figure = (_process_memory(self._torch, door.device) or (0, 0))[1] // _MIB
         model.device_weights_mb = int(figure or 0)
-        notes = door.notes + door.notes_once + door.left_out()
+        notes = door.notes + door.notes_once + door._left_out_said()
         model.described = {
             **({"weightsMb": model.device_weights_mb} if model.device_weights_mb else {}),
             **({"device": door.device} if door.device else {}),
@@ -10842,7 +10842,7 @@ class FolderEngine(Engine):
                 _remove_whatever(o["path"])
         steps = door.steps_asked() or door.steps or None
         reply: dict[str, Any] = {"outputs": written, "steps": steps}
-        once = door.notes_once + door.left_out()
+        once = door.notes_once + door._left_out_said()
         for key, value in (("notes", door.notes), ("notesOnce", once)):
             if value:
                 reply[key] = value
