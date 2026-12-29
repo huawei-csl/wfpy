@@ -7,6 +7,7 @@ fetched by wfpy (docs/proposals/engines.md, "Listed files").
     <cache>/files/<sha256>.lock                          while a process fetches it
     <cache>/files/<sha256>.<hex>.incomplete              the same, on a disk without locks
     <cache>/<engine>/<model>-<8 hex of the list>/<name>  a link to them, by the list's names
+    ~/.cache/wfpy/links/<engine>/<model>-<hexes>/<name>  the same, for a cache that takes none
 
 Of these a kill of a download keeps ``*.wfpy-partial``, which the next one goes
 on from, and may remove ``*.incomplete``, which none does.
@@ -45,7 +46,8 @@ its size and with its old time, is read again. So is one whose rights changed.
 **A cache that cannot be written** (a team's, on a disk mounted read-only) is
 read as it is. What a read found is then kept by the process alone (`_note`),
 which hands it to the others of its run (`unwritten`, `remember`); the next run
-reads the file again. A fetch is refused before it asks for a byte.
+reads the file again. A fetch is refused before it asks for a byte. A model's
+folder that is not there is made in the person's own cache folder.
 
 **The token** is for one origin (scheme, host, port), named with it. It goes to
 a listed address of that origin and to no other: a list may name several
@@ -73,6 +75,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import hashlib
 import http.client
@@ -327,6 +330,20 @@ class Listed:
         self.cache = os.path.abspath(cache)
         self.folder = os.path.join(self.cache, home, f"{_folder_name(model, 'model')}-{of_list}")
         self._files = os.path.join(self.cache, _FILES)
+        #: Whether its folder is not in the cache (`_apart`).
+        self._is_apart = False
+
+    def _apart(self) -> Listed:
+        """The same files with their folder in the person's own cache folder,
+        for a cache that takes none: one for each cache, since its links are to
+        the files there."""
+        apart = copy.copy(self)
+        home, name = os.path.split(self.folder)
+        of_cache = hashlib.sha256(os.fsencode(self.cache)).hexdigest()[:8]
+        links = os.path.join(os.path.expanduser("~"), ".cache", "wfpy", "links")
+        apart.folder = os.path.join(links, os.path.basename(home), f"{name}-{of_cache}")
+        apart._is_apart = True
+        return apart
 
     def _whole(self, file: _File) -> str:
         return os.path.join(self._files, file.sha)
@@ -505,7 +522,8 @@ class Listed:
     ) -> str:
         """The model's folder, made where it is not whole: its path. Every
         file must be here (`look`), held to its hash. It is made beside and
-        renamed, so that a load sees all of it or none."""
+        renamed, so that a load sees all of it or none; in the person's own
+        cache folder where this cache takes none."""
         run = _Run(_Tally(self._once, self._once, progress), cancelled)
         return self._make_folder(run)
 
@@ -513,8 +531,21 @@ class Listed:
         try:
             return self._made(run)
         except OSError as exc:
+            why = _why(exc)
+            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                raise Refused(
+                    "failed", f"The model's folder {self.folder} could not be made: {why}."
+                ) from exc
+        apart = self._apart()
+        try:
+            return apart._made(run)
+        except (OSError, NotImplementedError) as exc:
             raise Refused(
-                "failed", f"The model's folder {self.folder} could not be made: {_why(exc)}."
+                "failed",
+                "A model is loaded from a folder of links to its files, and wfpy could make it "
+                f"neither at {self.folder} ({why}) nor at {apart.folder} ({_why(exc)}). Ask "
+                f"whoever owns {self.cache} to download the model there with wfpy, which makes "
+                "it, or set HOME to a folder where you can write.",
             ) from exc
 
     def _made(self, run: _Run) -> str:
@@ -568,11 +599,16 @@ class Listed:
         shared, and removing the bytes frees them. Windows asks a right for
         one (developer mode), so a hard link is next, which needs one disk
         that has them, as the cache is. A copy last (exFAT, some network
-        disks), held to its hash as it is made.
+        disks), held to its hash as it is made. Apart from the cache only the
+        first: a hard link would change a file that is not this person's, and
+        a copy would fill their home.
         """
         whole = self._whole(file)
         folder = os.path.dirname(path)
         os.makedirs(folder, exist_ok=True)
+        if self._is_apart:
+            os.symlink(os.path.realpath(whole), path)
+            return
         try:
             # Relative, so that a cache moved whole still holds; between the
             # real folders, since one of them may itself be a link.

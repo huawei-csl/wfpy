@@ -780,6 +780,71 @@ def test_a_fetch_into_a_cache_that_cannot_be_written_asks_for_nothing(
     assert not model.looks_shut() and model.fetch()["filesDone"] == 2
 
 
+@not_root
+def test_a_cache_that_cannot_be_written_has_its_links_elsewhere(
+    tmp_path: Path, server: Server
+) -> None:
+    """In the person's own cache folder, one for each cache, and made again
+    where the files are others. The files stay where they are."""
+    files = {"one": server.put("/1", ONE), "in/two": server.put("/2", TWO)}
+    models = [listed(tmp_path / cache, files) for cache in ("team", "other")]
+    links, folders = tmp_path / "home" / ".cache" / "wfpy" / "links" / "e", []
+    for model in models:
+        place(Path(model.cache), ONE)
+        place(Path(model.cache), TWO)
+        with shut(Path(model.cache)):
+            model.check()
+            assert not links.exists() or len(os.listdir(links)) == len(folders)
+            folders.append(Path(model.make_folder()))
+            made = folders[-1].stat().st_ino
+            assert model.make_folder() == str(folders[-1])
+            assert folders[-1].stat().st_ino == made  # made once
+            assert model.where() == str(Path(model.cache, "files"))
+        for name, body in (("one", ONE), ("in/two", TWO)):
+            path = folders[-1] / name
+            assert path.is_symlink() and path.read_bytes() == body
+            assert path.resolve() == Path(model.cache, "files", sha(body)).resolve()
+    assert folders[0] != folders[1] and {folder.parent for folder in folders} == {links}
+    # A pull of whoever owns it makes the folder there, which is taken then.
+    models[0].check()
+    assert models[0].make_folder() == models[0].folder == models[0].where()
+
+
+@not_root
+def test_a_model_whose_links_can_be_made_nowhere_is_refused(tmp_path: Path, server: Server) -> None:
+    model, home = listed(tmp_path / "team", {"one": server.put("/1", ONE)}), tmp_path / "home"
+    place(tmp_path / "team", ONE)
+    home.mkdir()
+    with shut(tmp_path / "team"), shut(home):
+        model.check()
+        with pytest.raises(lf.Refused) as refused:
+            model.make_folder()
+    said = refused.value.message
+    assert f"neither at {model.folder} (Permission denied) nor at {home}{os.sep}" in said
+    assert f"Ask whoever owns {tmp_path / 'team'} to download the model there with wfpy" in said
+
+
+@not_root
+def test_a_cache_with_no_links_of_this_disk_gets_no_copy_elsewhere(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gigabytes copied into a home, or a hard link, which changes a file of
+    somebody else, are no way out."""
+
+    def no_links(*_: Any) -> None:
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    model = listed(tmp_path / "team", {"one": server.put("/1", ONE)})
+    whole = place(tmp_path / "team", ONE)
+    monkeypatch.setattr(os, "symlink", no_links)
+    with shut(tmp_path / "team"):
+        model.check()
+        with pytest.raises(lf.Refused, match="Operation not permitted"):
+            model.make_folder()
+        assert whole.stat().st_nlink == 1
+    assert not [path for path in (tmp_path / "home").rglob("*") if path.is_file()]
+
+
 @pytest.mark.parametrize(
     "noted",
     [

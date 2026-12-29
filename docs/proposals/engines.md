@@ -1169,7 +1169,9 @@ kept once.
 - **A cache that cannot be written is read as it is**: a team's, on a disk
   mounted read-only. What the read of a file found is kept by the run's
   processes, which tell one another, and the next run reads it again: one line
-  says so. Nothing is fetched into such a cache.
+  says so. Nothing is fetched into such a cache. A model whose folder of links
+  is not there has it in `~/.cache/wfpy/links/<engine>/`, one for each cache:
+  links only, never a copy.
 - **No other note is written** that such a model is here (The note is for a
   `look`). The look reads those small files and the disk's facts, and no
   weight.

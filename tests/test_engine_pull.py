@@ -1011,7 +1011,7 @@ def _checked_again(project: Project, lead: str, *, size: str = "3 MB") -> list[s
 
 @not_root
 @pytest.mark.parametrize("by", ["the-check-before-a-run", "the-load"])
-@pytest.mark.parametrize("filled", ["by-a-pull-and-copied"])
+@pytest.mark.parametrize("filled", ["by-hand", "by-a-pull-and-copied"])
 def test_a_run_uses_a_cache_that_cannot_be_written(
     project: Project,
     tmp_path: Path,
