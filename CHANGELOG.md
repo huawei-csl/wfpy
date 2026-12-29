@@ -219,7 +219,8 @@ and Claude Code a turn as well.
   10 s. The run's events say each stage as it begins, for an IDE:
   `agent.generation.starting`, `loading`, `loaded` and `requested` are new,
   and every `agent.generation.*` event has the time it was said, `at`
-  (docs/generation-progress.md).
+  (docs/generation-progress.md). The check of a run's models before it starts
+  says which one it looks for in the same way, in a line alone.
 - A model's download says how far it is. Before its first byte it asks the
   hub what it will fetch (huggingface_hub's `dry_run`): the files, their
   size, those in the cache already. `wfpy models pull` and a run then say

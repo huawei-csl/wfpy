@@ -51,6 +51,7 @@ from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as _client_module
+from wfpy._generation_progress import Progress
 from wfpy._model_host_client import (
     CLOSE_WAIT_S,
     REGISTRY,
@@ -1821,6 +1822,9 @@ class _Firing:
         label: str,
         on_released: Any = None,
     ) -> None:
+        #: What the run's events would say of it (`_generation_progress`).
+        self.said: list[dict[str, Any]] = []
+        progress = Progress(label, "m", self.said.append)
         self.started, self.waiting = threading.Event(), threading.Event()
         self.released: list[tuple[str, int]] = []
         self.reply: dict[str, Any] | None = None
@@ -1830,6 +1834,7 @@ class _Firing:
         request["outputs"][0]["path"] = str(tmp_path / f"{label}.png")
 
         def on_event(event: dict[str, Any]) -> None:
+            progress.event(event)
             if event.get("event") == "started":
                 self.started.set()
             elif event.get("event") == "waiting":
@@ -1849,9 +1854,13 @@ class _Firing:
                     timeout_s=60,
                     on_event=on_event,
                     on_released=released,
+                    on_load_event=progress.load_event,
+                    on_loaded=progress.loaded,
                 )[1]
             except BaseException as exc:  # noqa: BLE001 - the test reads it
                 self.error = exc
+            finally:
+                progress.close()
 
         self.thread = threading.Thread(target=go, daemon=True)
         self.thread.start()
@@ -1897,6 +1906,11 @@ def test_a_generation_whose_model_is_released_under_it_loads_it_again(
     for firing in waiting:
         assert firing.error is None and firing.reply is not None
         assert firing.reply["outputs"] and firing.released == [(_RELEASED_UNDER_IT, 1)]
+        # Its second load is said as one that begins.
+        after = [e for e in firing.said if e["type"] != "agent.generation.step"]
+        after = after[[e["type"] for e in after].index("agent.generation.waiting") + 1 :]
+        assert [e["seconds"] for e in after if e["type"].endswith(".loading")] == [0.0]
+        assert after[0]["type"].endswith((".starting", ".loading"))
     assert len(_events(tmp_path, "from_pretrained")) == 2
     assert len(_events(tmp_path, "pipe.decoded")) == waiters
 

@@ -134,3 +134,29 @@ one every 10 s with where it is, however many its steps:
 
 The time beside a step is the generation's, from `started`. The lines are for a
 person: a program reads the events.
+
+A terminal has one such line for the whole run, so of two agents that generate
+at once (or two downloads) only the last to write is seen, and one of them can
+be out of sight nearly all the time: the events, and the lines elsewhere, say
+both.
+
+## Before the run: the check of its models
+
+`run()` looks for the models a run needs before it makes the run's folder, which
+can take from an instant to a minute (a host and a model's process started, a
+large file read). **It has no event**: the event stream opens after it, with the
+run's folder, and `run.wf-stream.live.json` is not there yet. A program that
+started `wfpy run` and has seen no stream file is importing the workflow or in
+this check.
+
+A person reads a line, by the same rule: once the check has lasted a second,
+rewritten in place on a terminal, elsewhere one a model that takes long and one
+every 10 s.
+
+```
+[wfpy] looking for the model image-turbo, 12 s
+[wfpy] looking for the LoRA style
+```
+
+The line is on stdout, and is said by `run()` alone: `wfpy models needed` says
+its answer only.

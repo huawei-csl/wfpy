@@ -40,6 +40,7 @@ import pytest
 
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host_client as client
+from wfpy._generation_progress import Looking
 
 #: The longest a check may take: each is microseconds when nothing is held,
 #: and for ever when something is.
@@ -637,7 +638,44 @@ class _Question(_Case):
             self.theirs.close()
 
 
+class _LineOfAStage(_Case):
+    """The line of a run's check of its models, whose stages, first of which
+    its thread begins, and whose end are the main thread's
+    (`_generation_progress.Looking`)."""
+
+    def setup(self) -> None:
+        self.looking = Looking()
+        self.wakers = self.looking._wakers
+
+    def run(self) -> None:
+        try:
+            self.looking.at("model", "m")
+            self.looking.at("lora", "n")
+        finally:
+            self.looking.closed = True
+            self.looking.close()
+
+    def check(self) -> str:
+        if not _in_thread(self.looking.close):
+            return "close() is blocked"
+        deadline = time.monotonic() + BOUND_S
+        while any(_is_of(frame, self.looking) for frame in sys._current_frames().values()):
+            if time.monotonic() > deadline:
+                return "the thread of the line goes on"
+            time.sleep(0.001)
+        return ""
+
+
+def _is_of(frame: types.FrameType | None, looking: Looking) -> bool:
+    while frame is not None:
+        if frame.f_code is Looking._run.__code__ and frame.f_locals.get("self") is looking:
+            return True
+        frame = frame.f_back
+    return False
+
+
 CASES: dict[str, Callable[[], _Case]] = {
+    "line of a stage": _LineOfAStage,
     "wait_until": _WaitUntil,
     "wait_ended": _WaitEnded,
     "start lock": _StartLock,

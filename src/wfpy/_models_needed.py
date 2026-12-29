@@ -31,6 +31,7 @@ import shlex
 from pathlib import Path
 from typing import Any, Callable, ParamSpec, TypeVar
 
+from wfpy._generation_progress import Looking
 from wfpy._model_host_client import REGISTRY
 from wfpy.connectors import SettingRefused
 
@@ -575,12 +576,15 @@ def hub_not_asked(needed: Needed) -> None:
             )
 
 
-def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
+def look_here(
+    needed: Needed, *, only_held_back: bool, on_entry: Callable[[Entry], None] | None = None
+) -> list[Entry]:
     """What this process can say without a host: a folder or a file on
     this machine's disk, and a model or a LoRA its host's library found
     whole, by the note it left that holds to the disk
     (`_model_host.noted_ready`, in the cache the host's environment names).
-    The entries left for their hosts."""
+    The entries left for their hosts. ``on_entry`` is told each as it is
+    read."""
     from wfpy import _model_host
 
     left: list[Entry] = []
@@ -592,6 +596,8 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
             and not (entry.request or {}).get("hubLook")
         ):
             continue
+        if on_entry is not None:
+            on_entry(entry)
         row = entry.row
         if entry.on_disk is not None:
             row.update(entry.on_disk())
@@ -650,14 +656,18 @@ def ask_hosts(
     entries: list[Entry],
     sizes: bool = False,
     generations: Any = None,
+    on_entry: Callable[[Entry], None] | None = None,
 ) -> None:
     """Each of ``entries`` asked of its host: a ``pull`` that downloads
     nothing, with the model's key, so that a look of the library is made
-    in the model's own process. The caller holds a count of runs."""
+    in the model's own process. The caller holds a count of runs.
+    ``on_entry`` is told each as it is asked."""
     from wfpy._model_host_client import REGISTRY, Generations, pull
 
     gens = generations if generations is not None else Generations()
     for entry in entries:
+        if on_entry is not None:
+            on_entry(entry)
         row = entry.row
         if entry.request is None:
             # A folder whose agents ask a form of it: its host reads it where
@@ -1128,7 +1138,8 @@ def check_before_run(
     held for the hosts the check started (``REGISTRY.run_started``), warm
     for the run's first firings: the run takes it over (``runner.run``);
     a refused run, or an interrupt, gives it back here, and its hosts end
-    unless another run holds them."""
+    unless another run holds them. A check that takes long says which model it
+    is at (`_generation_progress.Looking`)."""
     if allow_missing_models:
         return False
     # With --allow-model-download only a folder or a file read where it is
@@ -1137,16 +1148,28 @@ def check_before_run(
     # A model the run may download is read on the hub first, so that what
     # its load refuses refuses the run before the download.
     _look_on_the_hub(needed)
-    left = look_here(needed, only_held_back=True)
-    if left:
-        # Counted by the hold's token, in one store: given back by the
-        # wrapper of run() whatever ends it before its body took it.
-        REGISTRY.run_started(hold.token)
-        try:
-            ask_hosts(needed, left)
-        except BaseException:
-            hold.give_back()
-            raise
+    looking = Looking()
+
+    def at(entry: Entry) -> None:
+        looking.at(str(entry.row["kind"]), str(entry.row["name"]))
+
+    try:
+        left = look_here(needed, only_held_back=True, on_entry=at)
+        if left:
+            # Counted by the hold's token, in one store: given back by the
+            # wrapper of run() whatever ends it before its body took it.
+            REGISTRY.run_started(hold.token)
+            try:
+                ask_hosts(needed, left, on_entry=at)
+            except BaseException:
+                looking.closed = True  # its line goes before the hosts end
+                hold.give_back()
+                raise
+    finally:
+        # Written here too: an interrupt as `close` is entered leaves no
+        # thread that goes on saying it.
+        looking.closed = True
+        looking.close()
     if needed.missing() or needed.refused():
         hold.give_back()
         raise ModelsMissing(refusal(needed, source or ""))

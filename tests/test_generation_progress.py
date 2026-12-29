@@ -292,11 +292,44 @@ def test_the_time_of_a_load_leaves_out_its_wait(monkeypatch: pytest.MonkeyPatch)
         now[0] += took
     assert [e["seconds"] for e in _of(seen, "loading")] == [0.0, 30.0]
     assert progress._stage.text(now[0]) == "loading the model, 34 s"
-    # The model released under the generation, and loaded again: from 0.
-    progress.loaded({"loadMs": 34000})
-    progress.load_event({"event": "loading"})
-    progress.load_event({"event": "building"})
-    assert _of(seen, "loading")[-1]["seconds"] == 0.0
+
+
+def test_a_model_loaded_again_is_loaded_from_its_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A load of 100 s, with a wait for room in its middle; then another
+    firing's error releases the model while this one's generation waits for
+    it, and it is loaded again: the second load has its own time, and does not
+    begin before its process has."""
+    now = [1000.0]
+
+    class Clock:
+        monotonic = staticmethod(lambda: now[0])
+        time = staticmethod(lambda: now[0])
+
+    monkeypatch.setattr(_generation_progress, "time", Clock)
+    monkeypatch.setattr(_generation_progress.Progress, "_show", _shown_only)
+    seen: list[dict[str, Any]] = []
+    progress = _progress(seen)
+    said = []
+    for kind, took in (("loading", 0), ("building", 90), ("waiting", 7), ("loading", 10)):
+        progress.load_event({"event": kind, "for": "room"})
+        now[0] += took
+    progress.loaded({"loadMs": 100_000})
+    progress.event({"event": "waiting", "for": "model", "holder": "b"})
+    now[0] += 30
+    for kind, took in (("loading", 1), ("starting", 5), ("building", 2)):
+        progress.load_event({"event": kind})
+        now[0] += took
+        said.append(progress._stage.text(now[0]))
+    assert [(e["type"].rpartition(".")[2], e.get("seconds")) for e in seen] == [
+        ("loading", 0.0),
+        ("waiting", None),
+        ("loading", 90.0),
+        ("loaded", None),
+        ("waiting", None),
+        ("starting", None),
+        ("loading", 0.0),
+    ]
+    assert said[1:] == ["starting the model's process, 5 s", "loading the model, 2 s"]
 
 
 def _shown_only(self: Any, stage: Any) -> None:
@@ -379,6 +412,26 @@ def test_a_picture_made_in_an_instant_says_no_stage(
     assert "\r\x1b" not in screen.text() and "loading the model" not in screen.text()
 
 
+def test_models_found_in_an_instant_are_not_a_line_each(
+    stdout_of: Callable[[str], _Reader], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run's check that has said one model that took long: the ones found
+    at once after it are not said, the next that takes long is."""
+    monkeypatch.setattr(_generation_progress, "SAID_AFTER_S", 0.0)
+    monkeypatch.setattr(_generation_progress, "_TICK_S", 0.5)
+    out = stdout_of("pipe")
+    looking = _generation_progress.Looking()
+    looking.at("model", "m")
+    assert _until(lambda: out.text() == "[wfpy] looking for the model m\n"), out.text()
+    for n in range(50):
+        looking.at("model", f"found{n}")
+        assert looking._stage.after == 0.5
+    looking.at("lora", "style")
+    assert _until(lambda: "style" in out.text()), out.text()
+    looking.close()
+    assert out.text().splitlines()[1:] == ["[wfpy] looking for the LoRA style"]
+
+
 # ── A stop, and a reader that does not read ─────────────────────────────
 
 
@@ -422,8 +475,7 @@ def test_a_reader_that_stopped_reading_holds_no_step(
         assert len(_of(seen, "step")) == 100
     finally:
         go.set()
-    progress._thread.join(30)
-    assert not progress._thread.is_alive()
+    assert _until(lambda: not progress._running)
 
 
 def test_an_interrupted_run_says_no_more_stages(

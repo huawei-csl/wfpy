@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -921,6 +922,85 @@ def test_ctrl_c_during_the_check_ends_as_a_stop_before_anything_started(
         assert err.strip().endswith("wfpy: interrupted before the run started; nothing ran"), err
         assert not (tmp_path / "out").exists()
     assert _gone_within(host, 20)
+
+
+@pytest.mark.parametrize("stdout", ["terminal", "pipe"])
+def test_a_check_that_takes_long_says_which_model_it_looks_for(
+    tmp_path: Path, stub_python: str, stdout: str
+) -> None:
+    """Before the run has a folder, or events: a line, by the rule of a
+    generation's stage (docs/generation-progress.md). On a terminal it moves,
+    and a Ctrl-C ends the command as before, the line taken away; through a
+    pipe it is one line, and the check goes on to what it finds."""
+    gate = tmp_path / "gate"
+    held = tmp_path / "held-python"
+    held.write_text(
+        f'#!/bin/sh\nwhile [ ! -e "{gate}" ]; do sleep 0.1; done\nexec {stub_python} "$@"\n'
+    )
+    held.chmod(0o755)
+    source = _flow_file(tmp_path, str(held), TABLES)
+    cli = (
+        "import signal; signal.signal(signal.SIGINT, signal.default_int_handler); "
+        "from wfpy.cli import main; main()"
+    )
+    end, side = os.openpty() if stdout == "terminal" else os.pipe()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", cli, "run", source, "--out-dir", str(tmp_path / "out")],
+        cwd=str(Path(source).parent),
+        stdin=subprocess.DEVNULL,
+        stdout=side,
+        stderr=side,
+        env={**_child_env(tmp_path), "TERM": "xterm-256color", "COLUMNS": "200"},
+        start_new_session=True,
+    )
+    os.close(side)
+    parts: list[bytes] = []
+
+    def read() -> None:
+        try:
+            while part := os.read(end, 65536):
+                parts.append(part)
+        except OSError:  # a pseudo-terminal whose other side is closed
+            pass
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+
+    def text() -> str:
+        return b"".join(parts).decode().replace("\r\n", "\n")
+
+    def until(ready: Any) -> None:
+        deadline = time.monotonic() + 60
+        while not ready():
+            assert time.monotonic() < deadline, text()
+            time.sleep(0.02)
+
+    moved = re.compile(r"\r\[wfpy\] looking for the model vega, (\d+) s\x1b\[K")
+    try:
+        if stdout == "terminal":
+            until(lambda: len(set(moved.findall(text()))) >= 2)
+            proc.send_signal(signal.SIGINT)
+        else:
+            until(lambda: "[wfpy] looking for the model vega\n" in text())
+            gate.touch()
+        status = proc.wait(60)
+    finally:
+        gate.touch()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+        reader.join(30)
+        os.close(end)
+    assert not (tmp_path / "out").exists()
+    if stdout == "terminal":
+        assert status == -signal.SIGINT
+        before, _, after = text().partition("\r\x1b[K")
+        assert moved.search(before) and "looking for" not in after, text()
+        assert after == "wfpy: interrupted before the run started; nothing ran\n"
+    else:
+        assert status == 1 and "\r" not in text() and "\x1b" not in text()
+        assert text().index("looking for the model vega") < text().index("Error: ")
+        assert text().count("[wfpy] looking for the model vega") == 1
 
 
 def test_the_flows_of_this_file_use_connect(tmp_path: Path) -> None:

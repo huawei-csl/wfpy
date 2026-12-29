@@ -2,7 +2,8 @@
 run's stream that say its stages (docs/generation-progress.md, the contract an
 IDE reads) and the lines a person reads.
 
-A `Progress` is one firing's. The transport tells it each stage as it comes
+A `Progress` is one firing's; a `Looking` a run's check of its models, before
+it has events. The transport tells it each stage as it comes
 (`_generation_runtime.invoke_generation`, `_http_media_runtime.invoke`): it
 publishes the stage's event at once, and a thread of its own says the stage in
 a line, which it alone writes. No line of a stage is written by the thread that
@@ -16,7 +17,7 @@ lasts, however many its steps."""
 
 from __future__ import annotations
 
-import threading
+import _thread
 import time
 from typing import Any, Callable
 
@@ -46,13 +47,21 @@ _WAITS = {"room": "room", "model": "the model", "device": "the device"}
 class _Stage:
     """A stage the lines say: its words, and when it began."""
 
-    def __init__(self, words: str, before_s: float = 0.0, announced: bool = False) -> None:
+    def __init__(
+        self,
+        words: str,
+        before_s: float = 0.0,
+        announced: bool = False,
+        after: float | None = None,
+    ) -> None:
         self.words = words
         self.at = time.monotonic()
         #: The time it had taken before (a load that waited in the middle).
         self.before_s = before_s
         #: A line of the run's has said that it began.
         self.announced = announced
+        #: How long it lasts before a line says it.
+        self.after = SAID_AFTER_S if after is None else after
         #: The steps done and their count, of a generation.
         self.steps: tuple[int, int] | None = None
 
@@ -67,35 +76,126 @@ class _Stage:
         return f"{words}, {_duration(int(now - self.at + self.before_s))}"
 
 
-class Progress:
+class _Lines:
+    """The line of the stage something is in, after ``prefix``, written by a
+    thread of its own from the first stage to `close`. Every wait here can be
+    the main thread's, which a Ctrl-C interrupts (`_Wakers`)."""
+
+    def __init__(self, prefix: str) -> None:
+        from wfpy._model_host_client import _Wakers
+
+        self.prefix = prefix
+        #: Replaced whole, never changed under the thread that reads it (but
+        #: for its steps, one tuple).
+        self._stage: _Stage | None = None
+        self._running = False
+        #: Set by `close`, or by a caller an interrupt may keep from it.
+        self.closed = False
+        #: Asked and done: how many times the line was to be taken away.
+        self._quiet_asked = 0
+        self._quiet_done = 0
+        self._wakers = _Wakers()
+
+    def _stopping(self) -> bool:
+        """Whether the run is stopping, and says so itself."""
+        return False
+
+    def _show(self, stage: _Stage | None) -> None:
+        self._stage = stage
+        if stage is not None and not self._running and not self.closed:
+            # Not a `threading.Thread`, whose start waits in a way that an
+            # interrupt of the main thread breaks (`_Wakers`).
+            self._running = True
+            try:
+                _thread.start_new_thread(self._run, ())
+            except RuntimeError:  # "can't start new thread": no lines
+                self._running, self.closed = False, True
+        self._wakers.wake()
+
+    def quiet(self) -> None:
+        """Take the line away, so that the next one of the firing takes its
+        place, and say nothing until the next stage."""
+        self._stage = None
+        self._quiet_asked += 1
+        asked = self._quiet_asked
+        self._wakers.wake()
+        if self._running:
+            self._wakers.wait_for(lambda: self._quiet_done >= asked, _QUIET_S)
+
+    def close(self) -> None:
+        """The end of what it says: the line taken away, its thread ended."""
+        self._stage = None
+        self.closed = True
+        self._wakers.wake()
+        if self._running:
+            self._wakers.wait_for(lambda: not self._running, _QUIET_S)
+
+    def _run(self) -> None:
+        try:
+            self._say()
+        finally:
+            self._running = False
+            self._wakers.wake()
+
+    def _say(self) -> None:
+        """The thread of the lines."""
+        shown: _Stage | None = None
+        drawn = ""
+        said_at: float | None = None
+        while True:
+            asked, closed, stage = self._quiet_asked, self.closed, self._stage
+            if closed or stage is None or self._stopping():
+                # Closed, between two stages, or its run is stopping: the
+                # line that says so is not followed by one of a stage.
+                remove_status_line(self)
+                self._quiet_done = asked
+                shown = None
+                self._wakers.wake()
+                if closed:
+                    return
+                self._wakers.wait_for(
+                    lambda: self.closed or self._quiet_asked != asked or self._stage is not stage,
+                    None,
+                )
+                continue
+            now = time.monotonic()
+            if stage is not shown:
+                shown, drawn = stage, ""
+                said_at = stage.at if stage.announced else None
+            if now - stage.at >= stage.after:
+                text = self.prefix + stage.text(now)
+                if text != drawn and status_line(text, self):
+                    drawn = text
+                elif text != drawn and (said_at is None or now - said_at >= PROGRESS_LINE_S):
+                    # Its first line says no time: it has just begun.
+                    say(text if said_at is not None else self.prefix + stage.text(now, timed=False))
+                    said_at = now
+            self._wakers.wait_for(lambda: self.closed or self._stage is not stage, _TICK_S)
+
+
+class Progress(_Lines):
     """The stages of one firing of the agent ``instance`` with the model
     ``name``. ``publish`` is the firing's own way into the run's events, or
     None; ``generations`` the run's, whose interrupt ends the lines."""
 
     def __init__(self, instance: str, name: str, publish: Any, generations: Any = None) -> None:
-        from wfpy._model_host_client import _Wakers
-
-        self.prefix = f"[wfpy][agent] {instance}: "
+        super().__init__(f"[wfpy][agent] {instance}: ")
         self.name = name
         self.publish: Callable[[dict[str, Any]], None] | None = (
             publish if callable(publish) else None
         )
         self.generations = generations
-        #: Replaced whole, never changed under the thread that reads it (but
-        #: for its steps, one tuple).
-        self._stage: _Stage | None = None
-        self._closed = False
-        #: Asked and done: how many times the line was to be taken away.
-        self._quiet_asked = 0
-        self._quiet_done = 0
-        self._wakers = _Wakers()
-        self._thread: threading.Thread | None = None
-        #: The load's own time so far, and when it last went on.
+        #: The load's own time so far, when it last went on, and whether it
+        #: waits in its middle.
         self._load_s = 0.0
         self._load_since: float | None = None
+        self._load_waits = False
         self._last = ""
 
     # ── The stages, as the transport tells them ──────────────────────────
+
+    def _stopping(self) -> bool:
+        return bool(getattr(self.generations, "interrupted", False))
 
     def _event(self, kind: str, **fields: Any) -> None:
         self._last = kind
@@ -119,14 +219,16 @@ class Progress:
         if kind == "starting":
             self.starting("model")
         elif kind == "building" or (
-            kind == "loading" and (event.get("joined") or self._last == "waiting")
+            kind == "loading" and (event.get("joined") or self._load_waits)
         ):
             self._loading()
         elif kind == "loading":
-            # The host has the request: a load of its own, from its start.
+            # The host has the request: a load of its own, from its start (a
+            # model released under the generation is loaded a second time).
             self._load_s, self._load_since = 0.0, None
         elif kind == "waiting":
             self._not_loading()
+            self._load_waits = True
             self._waiting(fields)
         elif kind == "downloading":
             self._not_loading()
@@ -137,6 +239,7 @@ class Progress:
             self._loading()
 
     def _loading(self) -> None:
+        self._load_waits = False
         if self._last == "loading":
             return
         self._load_since = time.monotonic()
@@ -155,7 +258,6 @@ class Progress:
 
     def loaded(self, reply: dict[str, Any]) -> None:
         """The model is ready; the lines after it are the run's."""
-        self._load_s, self._load_since = 0.0, None
         said = {key: reply[key] for key in ("startMs", "roomWaitMs") if key in reply}
         self._event("loaded", name=self.name, loadMs=int(reply.get("loadMs") or 0), **said)
         self.quiet()
@@ -186,70 +288,21 @@ class Progress:
         self._event("requested", api=api)
         self._show(_Stage("waiting for the server"))
 
-    # ── The lines ────────────────────────────────────────────────────────
 
-    def _show(self, stage: _Stage | None) -> None:
-        self._stage = stage
-        if stage is not None and self._thread is None and not self._closed:
-            thread = threading.Thread(target=self._say, name="wfpy-progress", daemon=True)
-            self._thread = thread
-            try:
-                thread.start()
-            except RuntimeError:  # "can't start new thread": no lines
-                self._closed = True
-        self._wakers.wake()
+class Looking(_Lines):
+    """The lines of a run's check of its models before it starts
+    (`_models_needed.check_before_run`): which one it looks for, by the rule
+    of a stage, once the check has lasted ``SAID_AFTER_S``. The run has no
+    folder and no events yet, so they are lines alone. The check is on the
+    caller's thread, the main one under `wfpy run`."""
 
-    def quiet(self) -> None:
-        """Take the line away, so that the next one of the firing takes its
-        place, and say nothing until the next stage."""
-        self._stage = None
-        self._quiet_asked += 1
-        asked = self._quiet_asked
-        self._wakers.wake()
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            self._wakers.wait_for(lambda: self._quiet_done >= asked, _QUIET_S)
+    def __init__(self) -> None:
+        super().__init__("[wfpy] ")
+        self._began = time.monotonic()
 
-    def close(self) -> None:
-        """The firing's end: the line taken away, and its thread ended."""
-        self._stage = None
-        self._closed = True
-        self._wakers.wake()
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(_QUIET_S)
-
-    def _say(self) -> None:
-        """The thread of the lines."""
-        shown: _Stage | None = None
-        drawn = ""
-        said_at: float | None = None
-        while True:
-            asked, closed, stage = self._quiet_asked, self._closed, self._stage
-            if closed or stage is None or getattr(self.generations, "interrupted", False):
-                # Closed, between two stages, or its run is stopping: the
-                # line that says so is not followed by one of a stage.
-                remove_status_line(self)
-                self._quiet_done = asked
-                shown = None
-                self._wakers.wake()
-                if closed:
-                    return
-                self._wakers.wait_for(
-                    lambda: self._closed or self._quiet_asked != asked or self._stage is not stage,
-                    None,
-                )
-                continue
-            now = time.monotonic()
-            if stage is not shown:
-                shown, drawn = stage, ""
-                said_at = stage.at if stage.announced else None
-            if now - stage.at >= SAID_AFTER_S:
-                text = self.prefix + stage.text(now)
-                if text != drawn and status_line(text, self):
-                    drawn = text
-                elif text != drawn and (said_at is None or now - said_at >= PROGRESS_LINE_S):
-                    # Its first line says no time: it has just begun.
-                    say(text if said_at is not None else self.prefix + stage.text(now, timed=False))
-                    said_at = now
-            self._wakers.wait_for(lambda: self._closed or self._stage is not stage, _TICK_S)
+    def at(self, kind: str, name: str) -> None:
+        """The check comes to the ``kind`` (``model``, ``lora``) ``name``."""
+        what = "LoRA" if kind == "lora" else "model"
+        # Models found in an instant each are not a line each.
+        after = max(_TICK_S, SAID_AFTER_S - (time.monotonic() - self._began))
+        self._show(_Stage(f"looking for the {what} {name}", after=after))
