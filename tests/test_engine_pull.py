@@ -338,6 +338,8 @@ def _goes_on(project: Project, capsys: pytest.CaptureFixture[str]) -> None:
     assert status == 0
     kept = "  2 files, 3 MB; 1 MB of 1 file in flight kept from the last download; 2 MB to fetch"
     assert said.splitlines()[1] == kept
+    # What this pull fetched, without what the first one had kept.
+    assert _timeless(said)[-2].startswith("  2 MB in N s")
     assert project.ranges() == [None, f"bytes={PART}-"]
     assert (project.cache / "files" / sha(NET)).read_bytes() == NET
     assert not project.part().exists()

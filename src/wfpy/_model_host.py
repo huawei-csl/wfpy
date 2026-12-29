@@ -6302,6 +6302,10 @@ def _progress_fields(
     left = None
     if percent is not None and per_second and (seen is None or seen >= RATE_MIN_BYTES):
         left = math.ceil(max(0, total - done) / per_second)
+    if "toCheck" in state and state.get("checking"):
+        # wfpy's own fetch reads a file for its hash: nothing arrives, so the
+        # speed falls and a time made from it would only grow.
+        left = None
     received = state.get("received")
     return {
         "filesTotal": state.get("filesTotal"),

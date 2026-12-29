@@ -572,6 +572,22 @@ def test_a_file_changed_since_its_check_is_read_again(
             model.make_folder()
 
 
+def test_no_time_left_is_said_while_a_file_is_read_for_its_hash(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file gone on with is read whole at its end: nothing arrives, the speed
+    falls, and a time left made from it grew from 3 minutes to 44."""
+    monkeypatch.setattr(lf, "_SAY_S", 0.0)
+    keep(tmp_path, ONE, ONE[: len(ONE) // 2])
+    states: list[dict[str, Any]] = []
+    listed(tmp_path, {"one": server.put("/1", ONE, ranges)}).fetch(progress=states.append)
+    left = {
+        bool(state["checking"]): _model_host._progress_fields(state, 1.0)["secondsLeft"]
+        for state in states[:-1]
+    }
+    assert left[True] is None and left[False] is not None
+
+
 def test_a_file_changed_after_its_check_is_said_as_that(tmp_path: Path) -> None:
     """Between the check and the look after it: neither missing nor wrong."""
     model = listed(tmp_path, {"one": {**GOOD, "bytes": len(ONE), "sha256": sha(ONE)}})

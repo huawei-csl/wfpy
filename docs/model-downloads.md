@@ -88,6 +88,7 @@ to a reader, with these differences:
   size, so no server is asked first and `sizesUnknown` is 0.
 - `bytes` is what this download has written of the files as they are now. It
   falls only when a file is fetched again from its start (`restarted`).
+- `secondsLeft` is null while a file is read for its hash (`checking`).
 - Every event has `saving` and `waiting`. Neither is progress for
   `download_stall_s`.
 
