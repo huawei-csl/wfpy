@@ -1306,6 +1306,27 @@ and Claude Code a turn as well.
   libcst's error; `wfpy run` and `wfpy plan` run and draw it as before.
 
 ### Fixed
+- A workflow with an input and an output of one name (an image in, an image
+  out), used as a node of another workflow, left the IDE's diagram blank. The
+  exported graph gave the two ports one `id`, and an editor refuses such a
+  graph. Each of the two has an id of its own now, in `wfpy plan --format
+  graph`, in the sidecar's `exportGraph` and in the drawing of a file that
+  does not import. It was so since the first release.
+  - Only a name on both sides of a node has a new id, which says the side:
+    `port:in:<node id>:Image` and `port:out:<node id>:Image` in the plan's
+    graph, `n:<node>:in:p:Image` and `n:<node>:out:p:Image` in the
+    sidecar's, and `wf:in:Image` and `wf:out:Image` for the workflow's own
+    two. The ids of its edges follow. Every other id is as it was.
+  - The names of a run's queues do not change, so a checkpoint or a journal
+    of an earlier run resumes as before.
+  - Each of the two ports says its own extension and line. Both said those
+    of one of them.
+  - `connect` and `checkConnection` take these ids and refuse one at the
+    wrong end (an input's as the source), and do not write the other port.
+  - `renameNode` of such a name of the workflow's own is refused
+    (`ambiguous_port`): the request does not say which port, and both were
+    renamed. `deletePort` of one of the two is refused only while that one is
+    connected where the workflow is used, not while the other is.
 - What wfpy does around a model's load and generation is now one code for
   every engine, and six things differ from before:
   - After a picture, the free memory held to `headroom_mb` is read once its

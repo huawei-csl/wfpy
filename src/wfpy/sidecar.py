@@ -249,7 +249,7 @@ def _endpoint_to_expr(value: Any) -> str | None:
     """Map a connection endpoint (canonical id, or a raw source expression) to the
     Python expression written into `connect(...)`.
 
-    - `n:<node>:p:<port>`  → `<node>.<port>`
+    - `n:<node>:p:<port>`, `n:<node>:in:p:<port>`  → `<node>.<port>`
     - `wf:<port>` / `wf:in:<port>` → `"<port>"` (string-boundary form)
     - anything else is assumed to already be an expression (e.g. `task1.Out`).
     """
@@ -259,11 +259,33 @@ def _endpoint_to_expr(value: Any) -> str | None:
     if s.startswith("n:") and ":p:" in s:
         # The delimiter is the LAST ":p:" (node/port are colon-free identifiers).
         node_id, _, port = s.rpartition(":p:")
-        node = node_id[2:]
+        node = node_id[2:].partition(":")[0]
         return f"{node}.{port}"
     if s.startswith("wf:"):
         return json.dumps(s.rpartition(":p:")[2] if ":p:" in s else s.split(":")[-1])
     return s
+
+
+def _wrong_side(source: Any, target: Any) -> tuple[str, str, dict[str, Any]] | None:
+    """The refusal of a connection whose ends are given by ids that say
+    their side (`n:<node>:in:p:<port>`, `wf:out:<port>`: the ids of a name on
+    both sides), where a side is not the end's: written as text it would join
+    the other port of the name. None for any other end."""
+
+    def side(value: Any) -> str | None:
+        parts = str(value).strip().split(":")
+        if len(parts) == 5 and parts[0] == "n" and parts[3] == "p" and parts[2] in ("in", "out"):
+            return parts[2]
+        if len(parts) == 3 and parts[0] == "wf" and parts[1] in ("in", "out"):
+            # The workflow's own input is a source inside it.
+            return "out" if parts[1] == "in" else "in"
+        return None
+
+    if side(source) == "in":
+        return "invalid_source_direction", "source port is not an output", {"endpoint": source}
+    if side(target) == "out":
+        return "invalid_target_direction", "target port is not an input", {"endpoint": target}
+    return None
 
 
 def _normalize_connect_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -523,6 +545,10 @@ def _check_connection(engine: RewriteEngine, args: dict[str, Any]) -> SidecarRes
         )
 
     err, validation = _validate_connection(engine, wf, src_expr, dst_expr)
+    if err is None:
+        err = _wrong_side(
+            args.get("sourceId", args.get("source")), args.get("targetId", args.get("target"))
+        )
     if err is None:
         err = _connection_written(engine, wf, args, src_expr, dst_expr)
     if err:
@@ -787,25 +813,30 @@ def _handle_request(payload: dict[str, Any]) -> SidecarResponse:
 
         # Accept canonical / shorthand connection args (sourceId/targetId/source/target).
         if op == "connect":
+            wrong_side = _wrong_side(
+                args.get("sourceId", args.get("source")), args.get("targetId", args.get("target"))
+            )
             args = _normalize_connect_args(args)
             # Enforce the connection preflight on the actual mutation:
             # reject a cross-scope / wrong-direction / type-mismatched edge at write time,
             # not just on the checkConnection dry-run. Only when both endpoints are exprs.
             src_expr, dst_expr = args.get("from_expr"), args.get("to_expr")
+            err = None
             if src_expr and dst_expr:
                 workflow = args.get("workflow")
                 err, _ = _validate_connection(
                     engine, str(workflow) if workflow else None, str(src_expr), str(dst_expr)
                 )
-                if err:
-                    code, message, details = err
-                    return SidecarResponse(
-                        status="error",
-                        file=file_path,
-                        revision=_normalize_revision(revision),
-                        message=message,
-                        diagnostic={"code": code, "details": details},
-                    )
+            err = err or wrong_side
+            if err:
+                code, message, details = err
+                return SidecarResponse(
+                    status="error",
+                    file=file_path,
+                    revision=_normalize_revision(revision),
+                    message=message,
+                    diagnostic={"code": code, "details": details},
+                )
 
         # OPT-IN. The host asks for this only when it can snapshot a second
         # file for undo; a host that cannot never sets it and never gets a

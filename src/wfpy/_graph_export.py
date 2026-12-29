@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
 from wfpy import _source_text
 from wfpy._workflow_instance import UnresolvedWorkflowInstance
 from wfpy.core import TaskMeta, WorkflowDef, declared_port_exts
-from wfpy.types import Resource, infer_resource_kind
+from wfpy.types import Resource, infer_resource_kind, port_side_by_name
 
 
 def _instance_type_name(instance: Any) -> str:
@@ -498,7 +499,7 @@ def _build_task_meta(
         port_name = pd.name or attr
         ports.append(
             {
-                "id": f"port:{node_id}:{port_name}",
+                "id": "",  # `name_ports` gives it
                 "name": port_name,
                 "direction": pd.direction,
                 "type": _display_type(pd.port_type),
@@ -913,6 +914,43 @@ def _build_agent_meta(meta: dict[str, Any], rec: Any) -> None:
     _upsert_definition_annotation(meta, "agent", agent_args)
 
 
+def names_on_both_sides(ports: Iterable[Mapping[str, Any]]) -> frozenset[str]:
+    """The names an input and an output of one node share, of its ``ports``
+    as the export writes them. A workflow's ``inputs=`` and ``outputs=`` may
+    have a name in common (an image in, an image out), and a class's two
+    ports one ``name=``; `connect()` reads which is meant from the end the
+    port is at."""
+    sides: dict[str, set[str]] = {}
+    for port in ports:
+        sides.setdefault(port["name"], set()).add(_side_of(port))
+    return frozenset(name for name, held in sides.items() if len(held) > 1)
+
+
+def _side_of(port: Mapping[str, Any]) -> str:
+    direction = str(port["direction"])
+    return direction if direction in ("in", "out") else port_side_by_name(port["name"])
+
+
+def port_id(node_id: str, name: str, side: str, both: Collection[str]) -> str:
+    """The id of the port ``name`` on ``side`` (``in``, ``out``) of a node:
+    ``port:<node id>:<name>``, and where ``name`` is one of ``both``, the
+    names the node has on both sides (`names_on_both_sides`),
+    ``port:<side>:<node id>:<name>``: an id is one port's alone, and an
+    editor refuses a graph where it is not. The side stands before the node:
+    a reader that takes the last part of an id for the port's name still
+    reads the name."""
+    return f"port:{side}:{node_id}:{name}" if name in both else f"port:{node_id}:{name}"
+
+
+def name_ports(node_id: str, ports: list[dict[str, Any]]) -> frozenset[str]:
+    """Give each of a node's ``ports`` its id (`port_id`), in place, and give
+    back the names it has on both sides, which an edge's end needs."""
+    both = names_on_both_sides(ports)
+    for port in ports:
+        port["id"] = port_id(node_id, port["name"], _side_of(port), both)
+    return both
+
+
 def export_graph_json(graph: Any) -> dict[str, Any]:
     """Export a WorkflowGraph as a JSON-serializable dict (diagram IR)."""
     from wfpy.graph import ControlPortInstance
@@ -938,6 +976,8 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             wf_outputs.add(conn.to_port)
 
     def boundary_port(node_id: str, name: str, direction: str, declared: dict[str, Any]) -> dict[str, Any]:
+        # The workflow's own input is where tokens come out of, inside it.
+        side = "in" if direction == "out" else "out"
         port: dict[str, Any] = {
             "id": f"port:{node_id}:{direction}",
             "name": name,
@@ -945,10 +985,10 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             # the `@workflow(inputs=, outputs=)` type, shown as a task port's
             # is; a port only connected by name has none
             "type": _display_type(declared[name]) if name in declared else "any",
-            **_ext_field(getattr(graph, "port_exts", {}).get(name)),
+            **_ext_field(getattr(graph, "port_exts", {}).get((side, name))),
             "role": "data",
         }
-        source = graph.port_sources.get(name)
+        source = graph.port_sources.get((side, name))
         if source:
             port["source"] = source
         return port
@@ -1055,7 +1095,8 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
                 }
             )
 
-    # Actor nodes
+    # Actor nodes, and the names each has on both sides.
+    both_sides: dict[str, Collection[str]] = {}
     for name, rec in graph.actors.items():
         node_id = f"node:{rec.scope_id}:{name}"
         ports: list[dict[str, Any]] = []
@@ -1117,25 +1158,26 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             for port_name, port_type in rec.meta.input_names.items():
                 ports.append(
                     {
-                        "id": f"port:{node_id}:{port_name}",
+                        "id": "",  # `name_ports` gives it
                         "name": port_name,
                         "direction": "in",
                         "type": _display_type(port_type),
-                        **_ext_field(exts.get(port_name)),
+                        **_ext_field(exts.get(("in", port_name))),
                         "role": "data",
                     }
                 )
             for port_name, port_type in rec.meta.output_names.items():
                 ports.append(
                     {
-                        "id": f"port:{node_id}:{port_name}",
+                        "id": "",  # `name_ports` gives it
                         "name": port_name,
                         "direction": "out",
                         "type": _display_type(port_type),
-                        **_ext_field(exts.get(port_name)),
+                        **_ext_field(exts.get(("out", port_name))),
                         "role": "data",
                     }
                 )
+        both_sides[node_id] = name_ports(node_id, ports) or getattr(rec.meta, "both_sides", ())
 
         node_entry = {
             "id": node_id,
@@ -1194,7 +1236,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             inst_name = conn.from_port.actor_instance._wfpy_instance_name
             node_id = f"node:{graph.actors[inst_name].scope_id}:{inst_name}"
             from_node = node_id
-            from_port = f"port:{node_id}:{conn.from_port.port_name}"
+            from_port = port_id(node_id, conn.from_port.port_name, "out", both_sides[node_id])
 
         if isinstance(conn.to_port, str):
             to_node = f"wf:output:{conn.to_port}"
@@ -1206,7 +1248,7 @@ def export_graph_json(graph: Any) -> dict[str, Any]:
             inst_name = conn.to_port.actor_instance._wfpy_instance_name
             node_id = f"node:{graph.actors[inst_name].scope_id}:{inst_name}"
             to_node = node_id
-            to_port = f"port:{node_id}:{conn.to_port.port_name}"
+            to_port = port_id(node_id, conn.to_port.port_name, "in", both_sides[node_id])
 
         edges.append(
             {

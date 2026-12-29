@@ -1694,6 +1694,56 @@ def _augment_graph_ids(nodes: list[dict[str, Any]], edges: list[dict[str, Any]])
         edge["edgeId"] = f"e:{src_pid}->{dst_pid}"
 
 
+def _say_sides(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
+    """Make the id of each port its own, in place, once the nodes have their
+    ports: where an input and an output share a name, of one node (a nested
+    workflow's) or of the workflow itself, the id of each says its side,
+    `n:<node>:in:p:<port>` and `wf:in:<port>`, and so does the `portId` of
+    an edge's end there, which its side of the edge tells. Every other id
+    stays as it was (`_graph_export.port_id`, the runtime's graph, the
+    same)."""
+    own_ports: list[tuple[dict[str, Any], str]] = []
+    held_by: list[tuple[str, list[tuple[dict[str, Any], str]]]] = [("", own_ports)]
+    for node in nodes:
+        ports = node.get("ports") or []
+        if node.get("kind") in ("wf-input", "wf-output"):
+            # Its input is where tokens come out of, inside it.
+            own_ports.extend((p, "in" if node["kind"] == "wf-input" else "out") for p in ports)
+        else:
+            held_by.append((str(node.get("id", "")), [(p, str(p.get("direction"))) for p in ports]))
+
+    def sided(port_id: str, side: str) -> str:
+        head, delimiter, name = port_id.rpartition(":p:")
+        return f"{head}:{side}:p:{name}" if delimiter else f"wf:{side}:{port_id[len('wf:') :]}"
+
+    # The ids an input and an output share, which an edge's end may carry.
+    shared: set[str] = set()
+    owners: set[str] = set()
+    for owner, held in held_by:
+        sides: dict[str, set[str]] = {}
+        for entry, side in held:
+            sides.setdefault(entry["id"], set()).add(side)
+        both = {port_id for port_id, held_on in sides.items() if len(held_on) > 1}
+        for entry, side in held:
+            if entry["id"] in both:
+                entry["id"] = sided(entry["id"], side)
+        if owner not in owners:
+            # An edge's end on a name bound twice is on the first node of the
+            # name, as `_add_static_ports` has it.
+            owners.add(owner)
+            shared |= both
+    for edge in edges:
+        source, target = edge.get("from"), edge.get("to")
+        if not isinstance(source, dict) or not isinstance(target, dict):
+            continue
+        for end, node_side, own_side in ((source, "out", "in"), (target, "in", "out")):
+            if end.get("portId") in shared:
+                side = node_side if end.get("kind") == "node" else own_side
+                end["portId"] = sided(str(end["portId"]), side)
+        if "edgeId" in edge:
+            edge["edgeId"] = f"e:{source['portId']}->{target['portId']}"
+
+
 def _atomic_write_if_unchanged(file_path: str, *, expected_revision: str, text: str) -> None:
     current = _read_source(file_path)
     current_revision = _source_revision(current.text)
@@ -5024,12 +5074,16 @@ class RewriteEngine:
         assert isinstance(renamed, cst.FunctionDef)
         self._replace_node(fn, renamed)
 
-    def _is_workflow_port(self, fn: cst.FunctionDef, name: str) -> bool:
+    def _workflow_port_sides(self, fn: cst.FunctionDef, name: str) -> set[str]:
+        """The sides workflow `fn` has a port `name` of its own on (`in`,
+        `out`), as it is drawn: declared, or named by a `connect(...)`."""
         declared = self._workflow_port_names(fn)
-        if name in declared["inputs"] or name in declared["outputs"]:
-            return True
         ends, _others = self._workflow_name_mentions(fn, name)
-        return bool(ends)
+        return {
+            *(["in"] if name in declared["inputs"] else []),
+            *(["out"] if name in declared["outputs"] else []),
+            *(("in", "out")[index] for _call, index in ends),
+        }
 
     def list_task_types(self, *, kind: str) -> list[str]:
         """Every class in this file declared with the given kind's decorator."""
@@ -5160,6 +5214,7 @@ class RewriteEngine:
         # What a drawing needs and the nodes and edges alone do not say: the
         # ports an edge ends on, and the workflow's own inputs and outputs.
         elsewhere = self._add_static_ports(fn, nodes, edges)
+        _say_sides(nodes, edges)
         # A pair of ports connected twice is one edge, as at run time
         # (`graph.WorkflowGraph.add_connection`): no two edges of one
         # `edgeId`. The later `connect()` is said on the node above.
@@ -5266,6 +5321,7 @@ class RewriteEngine:
         index.use_text(self.file_path, self.module.code)
         payload = _class_workflow_payload(node, self.module.code, index, self.file_path)
         _augment_graph_ids(payload["nodes"], payload["edges"])
+        _say_sides(payload["nodes"], payload["edges"])
         payload["file"] = self.file_path
         return payload
 
@@ -5713,7 +5769,13 @@ class RewriteEngine:
                 port_id = str(end.get("portId", ""))
                 if owner is None or not named or not port_id:
                     continue
-                if all(known["id"] != port_id for known in owner["ports"]):
+                known_ports = [known for known in owner["ports"] if known["id"] == port_id]
+                # Of a definition the project does not hold only the
+                # connections tell: a name at both ends is two ports.
+                unread = declared_by_ref.get(str(owner.get("ref", ""))) == []
+                if not known_ports or (
+                    unread and all(known["direction"] != direction for known in known_ports)
+                ):
                     owner["ports"].append(port(port_id, named, direction, "any"))
 
         nodes[:0] = [boundary[node_id] for node_id in sorted(boundary)]
@@ -6449,8 +6511,14 @@ class RewriteEngine:
             raise RewriteError(message=f"Invalid port direction: {direction}")
         fn, body = self._get_workflow_body(workflow)
         # Refused while a workflow using this one -- of this file, or one the
-        # IDE names (`usedIn`) -- still names it.
-        self._refuse_port_in_use(self._workflow_port_uses(fn, usedIn), portName, entityType=fn.name.value)
+        # IDE names (`usedIn`) -- still names it. A workflow may have an input
+        # and an output of the name: a user's connection into its instance is
+        # the input's, one out of it the output's.
+        uses = self._workflow_port_uses(fn, usedIn)
+        end = None
+        if self._workflow_port_sides(fn, portName) == {"in", "out"}:
+            end = 1 if direction == "input" else 0
+        self._refuse_port_in_use(uses, portName, end, entityType=fn.name.value)
         if self.delete_workflow_port_by_decorator(fn, direction, portName):
             return
         # The older form: `<workflow>.outputs = {...}` assigned beside it.
@@ -8046,6 +8114,7 @@ class RewriteEngine:
         new: str | None = None,
         ordinal: int | None = None,
         unfollowed: list[tuple[str, int | None]] | None = None,
+        end: int | None = None,
     ) -> tuple[list[str], list[tuple[str, int | None]]]:
         """In workflow `workflow` -- the `ordinal`-th `@workflow def` of the
         name in this file, or every one of the name -- the mentions of port
@@ -8055,7 +8124,10 @@ class RewriteEngine:
         is renamed to it. `unfollowed` is given the code and line of each
         place that may name it but is none of those: `getattr(x, p)` of an
         instance by a name `p`, the port of what is not an instance's name
-        (`(a, b)[i].Port`, `getattr(nodes[0], "Port")`)."""
+        (`(a, b)[i].Port`, `getattr(nodes[0], "Port")`). With `end`, of an
+        instance with an input and an output of the name, only the one that
+        stands at this end of a `connect` (0 the source, 1 the target) is
+        meant: what stands at the other end is the other port."""
         targets = self._workflow_defs_named(workflow)
         if ordinal is not None:
             targets = targets[ordinal : ordinal + 1]
@@ -8074,9 +8146,10 @@ class RewriteEngine:
                 super().__init__(root)
                 self._connects = 0
                 self._rename = rename
+                self._other_end: set[int] = set()
 
             def _seen(self, name: str, node: cst.CSTNode) -> None:
-                if self._rename:
+                if self._rename or id(node) in self._other_end:
                     return
                 if self._connects > 0:
                     if name not in connected:
@@ -8087,9 +8160,15 @@ class RewriteEngine:
             def visit_Call(self, node: cst.Call) -> None:
                 if _is_connect_call(node):
                     self._connects += 1
+                    for index, arg in enumerate(node.args[:2]):
+                        at = {"source": 0, "target": 1}.get(
+                            arg.keyword.value if arg.keyword is not None else "", index
+                        )
+                        if end is not None and at != end:
+                            self._other_end.add(id(arg.value))
 
             def _unfollowed(self, node: cst.CSTNode) -> None:
-                if self._rename or unfollowed is None:
+                if self._rename or unfollowed is None or id(node) in self._other_end:
                     return
                 text = " ".join(engine.module.code_for_node(node).split())
                 unfollowed.append((text if len(text) <= 60 else text[:57] + "...", engine._line_of(node)))
@@ -8568,10 +8647,17 @@ class RewriteEngine:
             own = self._this_files_uses(fn.name.value, skip=fn)
         return self._merged_uses(own, usedIn, skip=(self.file_path, fn.name.value))
 
-    def _refuse_port_in_use(self, uses: list[_Use], port: str, **diagnostic: Any) -> None:
-        """Refuse while a workflow of `uses` names port `port` of its instances."""
+    def _refuse_port_in_use(
+        self, uses: list[_Use], port: str, end: int | None = None, **diagnostic: Any
+    ) -> None:
+        """Refuse while a workflow of `uses` names port `port` of its
+        instances: of an input and an output of the name, the one that stands
+        at `end` of a `connect` (`instance_port_mentions`)."""
+        which = "port" if end is None else ("output port", "input port")[end]
         for use in uses:
-            connected, used = use.engine.instance_port_mentions(use.workflow, use.instances, port, ordinal=use.ordinal)
+            connected, used = use.engine.instance_port_mentions(
+                use.workflow, use.instances, port, ordinal=use.ordinal, end=end
+            )
             if not (connected or used):
                 continue
             names = [*connected, *(n for n, _ in used if n not in connected)]
@@ -8584,7 +8670,10 @@ class RewriteEngine:
                     "take it out of the workflow first"
                 )
             else:
-                message = f"port '{port}' of {listed} is connected in workflow '{use.workflow}': delete its connections first"
+                message = (
+                    f"{which} '{port}' of {listed} is connected in workflow "
+                    f"'{use.workflow}': delete its connections first"
+                )
             raise RewriteError(
                 message=message,
                 diagnostic={
@@ -8596,9 +8685,19 @@ class RewriteEngine:
                     "instances": names,
                 },
             )
-        self._refuse_unfollowed_uses(uses, port, "delete", "take it out there first", **diagnostic)
+        self._refuse_unfollowed_uses(
+            uses, port, "delete", "take it out there first", end, **diagnostic
+        )
 
-    def _refuse_unfollowed_uses(self, uses: list[_Use], port: str, doing: str, fix: str, **diagnostic: Any) -> None:
+    def _refuse_unfollowed_uses(
+        self,
+        uses: list[_Use],
+        port: str,
+        doing: str,
+        fix: str,
+        end: int | None = None,
+        **diagnostic: Any,
+    ) -> None:
         """Refuse while a workflow of `uses` may name port `port` of its
         instances some way an edit cannot follow nor rule out: `getattr(x,
         p)` of an instance and a name `p` (`for p in ("Out",): ...`), or the
@@ -8606,7 +8705,12 @@ class RewriteEngine:
         for use in uses:
             unfollowed: list[tuple[str, int | None]] = []
             use.engine.instance_port_mentions(
-                use.workflow, use.instances, port, ordinal=use.ordinal, unfollowed=unfollowed
+                use.workflow,
+                use.instances,
+                port,
+                ordinal=use.ordinal,
+                unfollowed=unfollowed,
+                end=end,
             )
             if not unfollowed:
                 continue
@@ -8991,7 +9095,8 @@ class RewriteEngine:
         self._ensure_identifier(new)
         fn, _ = self._get_workflow_body(workflow)
         self._refuse_no_node(fn, old, workflow)
-        if not self._body_assigns(fn, old) and self._is_workflow_port(fn, old):
+        sides = set() if self._body_assigns(fn, old) else self._workflow_port_sides(fn, old)
+        if sides:
             # The diagram draws a workflow's own port as a node of its own,
             # and renames it as one. The workflows that use this one
             # (`usedIn`: their instances of it) have their ends follow.
@@ -9000,6 +9105,19 @@ class RewriteEngine:
             # writes anything, and the uses follow only once it has.
             if new == old:
                 return
+            if len(sides) > 1:
+                # Two nodes of the diagram, and the request names either.
+                raise RewriteError(
+                    message=(
+                        f"'{old}' is both an input and an output of '{fn.name.value}'. "
+                        "Rename the one you mean in the file, and where it is connected."
+                    ),
+                    diagnostic={
+                        "code": "ambiguous_port",
+                        "workflow": fn.name.value,
+                        "port": old,
+                    },
+                )
             uses = self._workflow_port_uses(fn, usedIn)
             self._refuse_unfollowed_uses(uses, old, "rename", "rename it there", entityType=fn.name.value)
             self.rename_workflow_port(fn, old, new)

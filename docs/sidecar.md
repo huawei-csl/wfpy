@@ -71,10 +71,19 @@ file that does not import. It is one a reader can draw:
   runtime's graph does; one written by a name (`ext=PNG`) is not followed,
   and a port of none has no `ext`.
 - The `id` of a port is the `portId` an edge ends on, so each end of each edge
-  is a port of a node of the graph. One case needs the side of the edge to
-  tell: a workflow with an input and an output of one name has the port
-  `wf:<name>` on both of its nodes. The `from` end of an edge is then the
-  input's and the `to` end the output's.
+  is a port of a node of the graph, and no two ports of a graph share an id.
+  A port of a node is `n:<node>:p:<port>`, the workflow's own `wf:<port>`. A
+  workflow may have an input and an output of one name (an image in, an image
+  out). Only then does the id say the side: `n:<node>:in:p:<port>` and
+  `n:<node>:out:p:<port>` on a node of that workflow, `wf:in:<port>` (its
+  input) and `wf:out:<port>` (its output) inside it. Take the name of a port
+  from its `name`, not from its id.
+- `wfpy plan --format graph` has ids of its own, by the same rule:
+  `port:<node id>:<port>`, and for a name on both sides
+  `port:in:<node id>:<port>` and `port:out:<node id>:<port>`. An edge's id is
+  made of the ids of its ends. The queues of a run, its trace, its checkpoint
+  and its journal are named `a.Image-->b.Image` as before: the arrow says the
+  side.
 - A name the workflow assigns is a local of it and no port of the workflow:
   `src = a.Out` then `connect(src, b.In)` adds no input `src`.
 - Only the statements of the builder's own body are read (with a `with`
