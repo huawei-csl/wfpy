@@ -10,11 +10,12 @@ a line, which it alone writes. No line of a stage is written by the thread that
 reads a model host, nor by the firing's: a reader that has stopped reading
 holds back that line and nothing else.
 
-On a terminal the line is rewritten in place, the time moving; the firing's
-next line takes its place, and the agents that have something to say at once
-take turns on it (`_stdio_runtime.status_line`). Elsewhere (a pipe, a file) a
-line is said when a stage has lasted ``SAID_AFTER_S``, and one every
-``PROGRESS_LINE_S`` while it lasts, however many its steps."""
+On a terminal, under a command of ``wfpy``, the line is rewritten in place, the
+time moving; the firing's next line takes its place, and the agents that have
+something to say at once take turns on it (`_stdio_runtime.status_line`).
+Elsewhere (a pipe, a file, a program that calls ``run()``) a line is said when
+a stage has lasted ``SAID_AFTER_S``, and one every ``PROGRESS_LINE_S`` while it
+lasts, however many its steps."""
 
 from __future__ import annotations
 
@@ -173,13 +174,13 @@ class _Lines:
                 shown = stage
                 said_at = stage.at if stage.announced else None
             if now - stage.at >= stage.after:
-                text = self.prefix + stage.text(now)
-                if status_line(text, self, self.stream):
+                text = stage.text(now)
+                if status_line(text, self, lead=self.prefix, stream=self.stream):
                     pass  # said again at each look, so that the turns go on
                 elif said_at is None or now - said_at >= PROGRESS_LINE_S:
                     # Its first line says no time: it has just begun.
-                    first = self.prefix + stage.text(now, timed=False)
-                    say(first if said_at is None else text, file=self.stream)
+                    said = stage.text(now, timed=False) if said_at is None else text
+                    say(self.prefix + said, file=self.stream)
                     said_at = now
             self._wakers.wait_for(lambda: self.closed or self._stage is not stage, _TICK_S)
 

@@ -2337,8 +2337,9 @@ make none. `wfpy models pull` and a run say the plan in
 one line before the first byte, then how far it is: on a terminal one line
 rewritten in place each second (`_stdio_runtime.status_line`, which the next
 line anyone writes through `say` or a kept stream, its `writelines` and its
-binary buffer included, ends first), elsewhere (a pipe, a file, `TERM` unset
-or `dumb`) a line every `PROGRESS_LINE_S`; then the size, the time and the mean speed. A
+binary buffer included, takes the place of, and which is written again under
+it), elsewhere (a pipe, a file, `TERM` unset or `dumb`, a program that calls
+`run()`) a line every `PROGRESS_LINE_S`; then the size, the time and the mean speed. A
 model already whole is said at once, with no download. `wfpy models pull
 --json-lines` gives the same as lines of JSON (`start`, `progress`, one
 `end` that is `done`, `stopped` or `failed` with its `code`), and its words

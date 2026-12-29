@@ -22,10 +22,13 @@ around it:
   `run()` gets: wfpy neither replaces nor sets the streams of a process
   that is not its own, whose own prints come as that program has them.
 - `status_line`, a line of wfpy's rewritten in place on a terminal (a
-  download's progress, a generation's step), which the next write of anyone
-  through `say` or a kept stream ends first with a newline, so no other line
-  is written over it. A terminal has one: its writers take turns.
-- `keep_the_streams`, for `wfpy run` alone (the process is the run): each
+  download's progress, a generation's step). It exists only where `wfpy` keeps
+  the streams, since a write of anyone through a kept stream, or through
+  `say`, takes it away first and puts it back after: no other line is written
+  over it, and none of it stays above them. A terminal has one: its writers
+  take turns, and all are silent while something else has the terminal
+  (`terminal_given`).
+- `keep_the_streams`, for a command of `wfpy` alone (the process is wfpy's): each
   stream is written a line at a time, as on a terminal, so that a task's own
   ``print`` is delivered as it is made; and the first write that finds its
   reader gone points the stream's descriptor at the null device, so that
@@ -44,7 +47,7 @@ import os
 import shutil
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 #: The errors of a write that say its reader is gone: a pipe or a socket
 #: closed at the other end (EPIPE, ECONNRESET), a terminal hung up (EIO,
@@ -73,16 +76,17 @@ def say(
     the end of a run. A stream of the program's that has no ``flush`` is
     written all the same."""
     try:
-        # The open status line ended and the line written in one hold of
+        # The status line taken away and the line written in one hold of
         # the lock: no status line is written between them. Only where one
         # can be open: a line held back by a reader that does not read keeps
         # no line of another stream waiting.
         with _status_lock if _status_line_possible() else contextlib.nullcontext():
-            end_status_line()
+            erase_status_line()
             print(*values, sep=sep, end=end, file=file)
             now = getattr(sys.stdout if file is None else file, "flush", None)
             if flush and now is not None:
                 now()
+            _draw_again()
     except (OSError, ValueError):
         pass
 
@@ -158,7 +162,9 @@ def say_at_a_stop(text: str, end: str = "\n") -> None:
     yet, or a library caller's block), so that in a log of both streams it
     comes after what the run printed before it. Each of the two is waited
     for `LINE_WAIT_S` at most: every write of the stop's watcher, and of a
-    cancel it calls, is made by this."""
+    cancel it calls, is made by this. No status line comes back after it: a
+    stage of a run that stops is not said."""
+    _saying.clear()
     within(LINE_WAIT_S, flush_stdout)
     within(LINE_WAIT_S, lambda: say(text, end=end, file=sys.stderr))
 
@@ -214,35 +220,40 @@ TURN_S = 2.0
 #: A writer that has written nothing for this long has gone without giving
 #: its turn up (a download writes about once a second, a stage more often).
 _GONE_S = 5.0
+#: How soon the status line comes back after a line that took it away: a task
+#: that prints a thousand lines a second does not have it redrawn at each.
+_AGAIN_S = 0.25
 
-#: The stream a status line is open on, if one is (``status_line``).
+#: The stream the status line is on, while it is there (``status_line``).
 _status_on: Any = None
-#: The text of the open status line.
+#: The stream it was drawn on last, its text there, and when.
+_status_raw: Any = None
 _status_text = ""
+_drawn_at = 0.0
 #: Whose line it is, or was last: its turn lasts while it is in `_saying`.
 _status_owner: Any = None
 #: When its turn began.
 _turn_at = 0.0
-#: Each writer that has something to say, in the order the turns go: its text
-#: now, and when it wrote it. A writer is taken out by one call into C, with
+#: Each writer that has something to say, in the order the turns go: its lead
+#: and its text now, and when it wrote them. A writer is taken out by one call into C, with
 #: no lock (`give_up_turn`), so a reader of it takes a copy first.
-_saying: dict[Any, tuple[str, float]] = {}
+_saying: dict[Any, tuple[str, str, float]] = {}
 #: Held by a status line's write and its end, and by a kept stream's write
-#: on a terminal from its look for an open status line to its own write.
+#: on a terminal from its look for a status line to its own write.
 _status_lock = _StatusGuard()
-#: The kept streams on a terminal whose last write did not end its line (a
-#: ``print`` writes its text, then its newline): no status line is written
-#: into it (`status_line` leaves that rewrite out).
-_lines_open: set[int] = set()
+#: Whether the last write to the terminal by a kept stream left its line open
+#: (a ``print`` writes its text, then its newline): no status line is written
+#: into it. The terminal's, whichever stream wrote: the next whole line of
+#: either ends it.
+_line_open = False
+#: What has the terminal now (`terminal_given`), one token each.
+_given: set[object] = set()
 
 
 def _status_line_possible() -> bool:
-    """Whether a status line is open, or stdout is where one is written."""
-    if _status_on is not None:
-        return True
-    if isinstance(sys.stdout, _Kept):
-        return sys.stdout.terminal
-    return is_terminal(sys.stdout)
+    """Whether a status line is there, or can come while a line is written."""
+    streams = (sys.stdout, sys.stderr)
+    return _status_on is not None or any(isinstance(s, _Kept) and s.terminal for s in streams)
 
 
 def is_terminal(stream: Any) -> bool:
@@ -258,32 +269,37 @@ def _raw(stream: Any) -> Any:
     return stream._stream if isinstance(stream, _Kept) else stream
 
 
-def status_line(text: str, owner: Any, stream: Any = None) -> bool:
-    """Say *text* as ``owner``'s on the one line that is rewritten in place,
-    where stdout (or ``stream``) is a terminal that can rewrite a line; False
-    elsewhere (a pipe, a file, ``TERM`` unset or ``dumb``: an IDE's log,
-    Emacs' shell), and the caller says its lines as lines.
+def status_line(text: str, owner: Any, *, lead: str = "", stream: Any = None) -> bool:
+    """Say *lead* and *text* as ``owner``'s on the one line that is rewritten
+    in place, where stdout (or ``stream``) is a terminal that can rewrite a
+    line and wfpy keeps it (`keep_the_streams`: a command of ``wfpy``). False
+    elsewhere, and the caller says its lines as lines: a pipe, a file,
+    ``TERM`` unset or ``dumb`` (an IDE's log, Emacs' shell), and a program that
+    calls ``run()``, whose own prints wfpy does not see and would write into.
 
     A terminal has one such line, and its writers take turns: a writer holds
     it for `TURN_S`, then the next that has something to say, and one alone
     keeps it. No thread turns them: each call, whoever makes it, gives the
     turn on where it is due and writes the text of the writer whose turn it
     is. So a writer calls this again and again while it has something to say,
-    and `remove_status_line` or `give_up_turn` when it has not.
+    and `remove_status_line` or `give_up_turn` when it has not. While
+    something else has the terminal (`terminal_given`) nothing is drawn.
 
-    The text is cut to the terminal's width: a line that wraps is not
-    rewritten whole by a carriage return."""
+    A line that wraps is not rewritten whole by a carriage return: one longer
+    than the terminal is wide loses the left of its *lead* first (`_fitted`)."""
     stream = sys.stdout if stream is None else stream
-    if os.environ.get("TERM", "dumb") == "dumb" or not is_terminal(stream):
+    if os.environ.get("TERM", "dumb") == "dumb":
+        return False
+    if not isinstance(stream, _Kept) or not stream.terminal:
         return False
     with _status_lock:
         now = time.monotonic()
-        _saying[owner] = (text, now)
-        if _lines_open:
+        _saying[owner] = (lead, text, now)
+        if _line_open or _given:
             return True  # a line being written: this rewrite is left out
         if _status_owner not in _saying or now - _turn_at >= TURN_S:
             _next_turn(now)
-        _write_status(_raw(stream))
+        _write_status(stream._stream, now)
     return True
 
 
@@ -292,7 +308,7 @@ def _next_turn(now: float) -> None:
     out. Where no other has something to say it stays, and is over still: the
     first that comes has it at once."""
     global _status_owner, _turn_at
-    for owner, (_, at) in list(_saying.items()):
+    for owner, (_, _, at) in list(_saying.items()):
         if now - at > _GONE_S:
             _saying.pop(owner, None)
     order = list(_saying)
@@ -302,21 +318,49 @@ def _next_turn(now: float) -> None:
         _status_owner, _turn_at = following[0], now
 
 
-def _write_status(raw: Any) -> None:
+def _fitted(lead: str, text: str, width: int) -> str:
+    """*lead* and *text* on one line shorter than *width*. What is said is
+    kept whole: the lead (an agent's path) is cut from its left, to its end
+    that tells it from the others. A text too long by itself keeps its end
+    after the last comma, the time."""
+    room = max(1, width - 1)
+    if len(lead) + len(text) <= room:
+        return lead + text
+    left = room - len(text)
+    if left >= 0:
+        return ("…" + lead[len(lead) - left + 1 :] if left >= 4 else "") + text
+    head, comma, last = text.rpartition(", ")
+    end = "…" + (comma + last if head and len(last) + 3 < room else "")
+    return text[: room - len(end)] + end
+
+
+def _write_status(raw: Any, now: float) -> None:
     """The text of the writer whose turn it is, where it is not there yet."""
-    global _status_on, _status_text
-    text, _ = _saying.get(_status_owner, ("", 0.0))
-    width = shutil.get_terminal_size((80, 24)).columns
-    if len(text) >= width:
-        text = text[: max(1, width - 2)] + "…"
-    if not text or (raw is _status_on and text == _status_text):
+    global _status_on, _status_raw, _status_text, _drawn_at
+    said = _saying.get(_status_owner)
+    if said is None:
+        return
+    text = _fitted(said[0], said[1], shutil.get_terminal_size((80, 24)).columns)
+    if raw is _status_on and text == _status_text:
         return
     try:
         raw.write("\r" + text + "\x1b[K")
         raw.flush()
     except (OSError, ValueError):
         return
-    _status_on, _status_text = raw, text
+    _status_on, _status_raw, _status_text, _drawn_at = raw, raw, text, now
+
+
+def _draw_again() -> None:
+    """After a line that took the status line away, in the same hold of its
+    lock: the words it had come back under the line. Left to its writer's next
+    where one was drawn just now, and where nobody has said it lately."""
+    if _status_on is not None or _line_open or _given or _status_raw is None:
+        return
+    now = time.monotonic()
+    said = _saying.get(_status_owner)
+    if said is not None and now - _drawn_at >= _AGAIN_S and now - said[2] <= _GONE_S:
+        _write_status(_status_raw, now)
 
 
 def give_up_turn(owner: Any) -> None:
@@ -328,22 +372,17 @@ def give_up_turn(owner: Any) -> None:
 def remove_status_line(owner: Any) -> None:
     """Give ``owner``'s turn up and take its words away, so that the line said
     next takes their place; another writer's are left."""
-    global _status_on, _status_owner
+    global _status_owner
     with _status_lock:
         give_up_turn(owner)
-        if _status_on is None or _status_owner is not owner:
-            return
-        stream, _status_on, _status_owner = _status_on, None, None
-        try:
-            stream.write("\r\x1b[K")
-            stream.flush()
-        except (OSError, ValueError):
-            pass
+        if _status_owner is owner:
+            erase_status_line()
+            _status_owner = None
 
 
-def end_status_line() -> None:
-    """End an open status line with a newline, so that what is written next
-    starts on a line of its own; nothing when none is open."""
+def erase_status_line() -> None:
+    """Take the status line away, whoever's it is, so that what is written
+    next has its place and nothing of it stays; nothing where none is."""
     global _status_on
     if _status_on is None:
         return
@@ -351,10 +390,35 @@ def end_status_line() -> None:
         stream, _status_on = _status_on, None
         if stream is not None:
             try:
-                stream.write("\n")
+                stream.write("\r\x1b[K")
                 stream.flush()
             except (OSError, ValueError):
                 pass
+
+
+@contextlib.contextmanager
+def terminal_given() -> Iterator[None]:
+    """While something else has the terminal: a question a person answers
+    there, a tool given it (``inherit_stdio``). The status line is taken away
+    and none is drawn, whoever's turn it is, so that nothing is written over
+    what the person reads and types; its writers go on, and are seen again
+    after it."""
+    token = object()
+    try:
+        with _status_lock:
+            _given.add(token)
+            erase_status_line()
+        yield
+    finally:
+        _given.discard(token)
+
+
+def line_ended() -> None:
+    """The terminal's line was ended by the person, who pressed Enter after a
+    prompt: no write of wfpy's says so."""
+    global _line_open
+    with _status_lock:
+        _line_open = False
 
 
 def _to_the_null_device(fd: int) -> None:
@@ -376,25 +440,24 @@ class _Kept:
         self._fd = fd
         self.lost = False
         try:
-            #: Whether a status line can be open on it: its writes and the
+            #: Whether a status line can be on it: its writes and the
             #: status line's are then one at a time (`_status_lock`).
             self.terminal = bool(stream.isatty())
         except (AttributeError, OSError, ValueError):
             self.terminal = False
 
     def _beside_the_status(self, call: Any, data: Any, ends_its_line: bool) -> Any:
-        """``call(data)`` on a terminal: an open status line ended first,
+        """``call(data)`` on a terminal: the status line taken away first,
         and none written from that look to the end of the write, nor into
-        a line it leaves open."""
+        a line it leaves open; back once the line is ended."""
+        global _line_open
         with _status_lock:
-            end_status_line()
+            erase_status_line()
             try:
                 return self._kept(call, data)
             finally:
-                if ends_its_line:
-                    _lines_open.discard(id(self))
-                else:
-                    _lines_open.add(id(self))
+                _line_open = not ends_its_line
+                _draw_again()
 
     def _kept(self, call: Any, *args: Any) -> Any:
         try:
@@ -476,8 +539,9 @@ class _KeptBuffer:
 
 def keep_the_streams() -> None:
     """Make `sys.stdout` and `sys.stderr` kept streams, for the rest of the
-    process: only where the process is the run (`wfpy run`), since the
-    descriptors a kept stream changes are the process's. A stream that is
+    process: only where the process is wfpy's (`wfpy run`, and the commands
+    that say where they are: `wfpy models pull`, `needed`, `list --check`),
+    since the descriptors a kept stream changes are the process's. A stream that is
     missing, or has no descriptor, is left as it is.
 
     Each is written a line at a time from then on, whatever it is (a pipe, a

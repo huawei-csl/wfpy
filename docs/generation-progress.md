@@ -16,9 +16,9 @@ event or a field a reader does not know is left alone.
 - **The last event is the stage the firing is in.** Nothing repeats while a
   stage lasts, but `step` and `downloading`: a reader counts the time itself.
 - Every `agent.generation.*` event has `at`, the time it was said, in
-  seconds since 1970 (a float). A reader that connects late is given the
-  events before it again: the time of a stage is now less `at`, plus the
-  `seconds` of a `loading`.
+  seconds since 1970 (a float): the time of a stage is now less `at`, plus
+  the `seconds` of a `loading`. A reader that connects late is given the stage
+  of each firing with the `at` it had (A reader that connects late, below).
 - Any of them can be left out: a model that is loaded already has no
   `starting` and no `loading`, and a run's check of its models before it
   starts can have started the model's process. Any can come again: a wait in the middle of a
@@ -52,6 +52,31 @@ start and its end:
 | Event | When | Fields | What a person reads |
 | --- | --- | --- | --- |
 | `agent.generation.requested` | before its first request is sent | `api`, the server's dialect (`openai`, ...) | `waiting for the server, 12 s` |
+
+## A reader that connects late
+
+A reader that connects while the run goes on is first given what was said
+before it, in the order it was said, each event with `"replay": true` and the
+`seq` it had:
+
+- `run.started`;
+- for each agent that has a firing open, its `agent.message.start`, the last
+  `agent.generation.*` event and the last question that is not answered,
+  however long ago they were said;
+- for each agent whose firing has ended, the last one's `agent.message.end`;
+- the last 512 events, of any kind.
+
+An event that is in two of these comes once. What follows has no `replay` and
+is said as it happens. Such a reader knows the stage of every agent. What it
+does not get is the older text and tool calls of a conversing agent, the older
+steps of a generation, and the `agent.message.start` of a firing that has
+ended, whose `agent.message.end` may be given alone.
+
+`seq` rises from each event to the next, and it can skip numbers: a reader
+drops an event whose `seq` is not above the last it read, and nothing else. A
+reader that reads too slowly to keep up is given the same again, of what was
+said after the last event it has: `replay` can come in the middle of the
+stream.
 
 ## An example: a sound model's first firing
 
@@ -111,16 +136,17 @@ The run's record lists the same objects in its own `generated`.
 
 ## The lines a person reads
 
-`wfpy run`, and a program that calls `run()`, say the same on stdout, a line an
-agent, once a stage has lasted a second. On a terminal the line is rewritten in
-place, and the line that ends the stage takes its place:
+A run says the same on stdout, a line an agent, once a stage has lasted a
+second. Under `wfpy run` on a terminal the line is rewritten in place, and the
+line that ends the stage takes its place:
 
 ```
 [wfpy][agent] sound: loading the model, 34 s
 ```
 
-Elsewhere (an editor's output, a file) a stage is one line as it begins, then
-one every 10 s with where it is, however many its steps:
+Elsewhere (an editor's output, a file, a program of yours that calls `run()`, on
+a terminal too) a stage is one line as it begins, then one every 10 s with where
+it is, however many its steps:
 
 ```
 [wfpy][agent] sound: starting the model's process
@@ -142,6 +168,14 @@ the next. An agent alone keeps the line. One whose stage or download ends gives
 its turn up at once, and what it says of the end (`loaded`, `generated`,
 `downloaded`) is a line of its own, as with one agent. The events, and the lines
 elsewhere, say every agent at any time.
+
+Whatever else is printed (a task's `print`, another agent's line) takes the
+place of this line, which is written again under it: no old stage stays between
+the lines of a run. While something else has the terminal (an agent's question to
+the person, a tool with `inherit_stdio=True`), the line is not written, and it
+comes back when the person has answered or the tool has ended. On a narrow
+terminal the agent's name is cut from its left (`…painter: loading the model,
+34 s`): the stage and its time are kept.
 
 ## Before the run: the check of its models
 

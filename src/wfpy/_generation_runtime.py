@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wfpy._generation_progress import PROGRESS_LINE_S, Progress
-from wfpy._stdio_runtime import end_status_line, give_up_turn, say, status_line
+from wfpy._stdio_runtime import remove_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
 
 if TYPE_CHECKING:
@@ -2284,6 +2284,7 @@ def invoke_generation(
         raise
     finally:
         if progress is not None:
+            progress.closed = True  # an interrupt may keep this from `close`
             progress.close()
 
 
@@ -2481,9 +2482,9 @@ def download_end_said(event: dict[str, Any]) -> str:
 class _DownloadLines:
     """The lines a download writes: one before it starts, naming the model
     and the host, one with what it will fetch once the hub has said, how far
-    it is (on a terminal one line rewritten in place at each event, in turn
-    with the run's others, `_stdio_runtime.status_line`; else a line every
-    ``PROGRESS_LINE_S``), and one at its end. A run's lines
+    it is (one line rewritten in place at each event where the terminal has
+    one, in turn with the run's others, `_stdio_runtime.status_line`; else a
+    line every ``PROGRESS_LINE_S``), and one at its end. A run's lines
     (``prefix`` its agent's) name the model on each; ``wfpy models pull``'s
     (no prefix) are indented under the first."""
 
@@ -2511,10 +2512,10 @@ class _DownloadLines:
         self.closed = False
 
     def close(self) -> None:
-        """No more of it, whether it ended or not: its turn on the terminal's
-        line goes to the next. Waits for nothing."""
+        """No more of it, whether it ended or not: its words are taken from
+        the terminal's line, and its turn goes to the next."""
         self.closed = True
-        give_up_turn(self)
+        remove_status_line(self)
 
     def _lead(self, verb: str, named: str) -> str:
         return f"{self.prefix}: {verb} {named}: " if self.prefix else "  "
@@ -2558,14 +2559,19 @@ class _DownloadLines:
             if event.get("filesTotal") is None and not self.noted:
                 self.noted = True
                 said += f"; {ON_DISK_NOTE}"
-            if self.closed or status_line(f"{self._lead('downloading', named)}{said}", self):
-                pass  # closed: an event that was on its way as its firing ended
+            if self.closed:
+                pass  # an event that was on its way as its firing ended
+            elif status_line(
+                f"downloading {named}: {said}" if self.prefix else f"  {said}",
+                self,
+                lead=f"{self.prefix}: " if self.prefix else "",
+            ):
+                pass
             elif time.monotonic() - self.last >= PROGRESS_LINE_S:
                 self.last = time.monotonic()
                 self.say(f"{self._lead('downloading', named)}{said}")
         elif kind == "downloaded":
-            give_up_turn(self)
-            end_status_line()
+            remove_status_line(self)
             # A restart after the last progress event (a fast download has
             # none after it) is said before the end.
             self._say_restarts(event, named)
@@ -2575,7 +2581,6 @@ class _DownloadLines:
         """Each file that could not go on and was fetched from its start,
         said once."""
         for restart in (event.get("restarted") or [])[self.restarts :]:
-            end_status_line()
             lead = self._lead("downloading", named)
             self.say(f"{lead}{restart.get('name')}: {restart.get('why')}")
         self.restarts = max(self.restarts, len(event.get("restarted") or []))

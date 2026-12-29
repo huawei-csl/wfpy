@@ -475,7 +475,9 @@ come between a firing's start and its end. A generation's progress (its model's
 process starting, a wait, the load, each step) is said by the
 `agent.generation.*` events of
 [docs/generation-progress.md](docs/generation-progress.md). A firing that a second Ctrl-C
-leaves running is said `stopped` before `run.finished`.
+leaves running is said `stopped` before `run.finished`. A viewer that connects
+in the middle of a run is first told where each agent is, in events that carry
+`replay: true`.
 
 ### Configure connectors
 

@@ -1067,6 +1067,32 @@ def test_the_wait_for_a_server_is_said(
     assert of_d[1]["api"] == "openai" and of_d[1]["at"] <= time.time()
 
 
+@pytest.mark.parametrize("ends", ["made", "failed"])
+def test_the_line_of_a_wait_for_a_server_ends_with_its_firing(
+    tmp_path: Path, stand_ins: Callable[..., StandIn], monkeypatch: pytest.MonkeyPatch, ends: str
+) -> None:
+    """Its thread says no more, however the firing ended."""
+    made: list[Any] = []
+
+    class Kept(media.Progress):
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            made.append(self)
+
+    monkeypatch.setattr(media, "Progress", Kept)
+    stand_in = stand_ins("openai")
+    if ends == "failed":
+        stand_in.script = [_error(400, "invalid_size")]
+    source = _project(tmp_path, stand_in)
+    with contextlib.suppress(RuntimeError):
+        _run(_flow(_agent()), tmp_path, source)
+    (progress,) = made
+    deadline = time.monotonic() + 30
+    while progress._running and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert progress.closed and not progress._running
+
+
 def test_a_connect_error_is_tried_three_times(
     tmp_path: Path, stand_ins: Callable[..., StandIn], capfd: Any
 ) -> None:

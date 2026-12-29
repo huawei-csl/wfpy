@@ -1484,6 +1484,7 @@ def _fire(
         raise
     finally:
         if progress is not None:
+            progress.closed = True  # an interrupt may keep this from `close`
             progress.close()
         if session is not None:
             if generations is not None:

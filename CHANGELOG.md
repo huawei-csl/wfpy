@@ -221,7 +221,17 @@ and Claude Code a turn as well.
   The run's events say each stage as it begins, for an IDE:
   `agent.generation.starting`, `loading`, `loaded` and `requested` are new,
   and every `agent.generation.*` event has the time it was said, `at`
-  (docs/generation-progress.md). The check of a run's models before it starts
+  (docs/generation-progress.md). A viewer that connects in the middle of a run
+  is given where each agent is, however long ago that was said, in events
+  marked `replay`: before, it was given the last 512 events alone, and a model
+  that had loaded for minutes beside a busy agent was not in them. A viewer
+  that read too slowly could lose the end of an agent's firing, and two agents'
+  events could reach it out of order and be dropped; both are cured. On a
+  terminal, what a task prints takes the place of the line that moves (a
+  download's too), which comes back under it, and nothing is written over an
+  agent's question or a tool that has the terminal (`inherit_stdio=True`). A
+  program that calls `run()` has the lines of a file, on a terminal too. The
+  check of a run's models before it starts
   says which one it looks for in the same way, in a line alone, and so do
   `wfpy models needed` and `wfpy models list --check`, which said nothing for
   the seconds a host's library takes to import: on stderr, where that is a

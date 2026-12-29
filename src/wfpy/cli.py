@@ -982,6 +982,7 @@ def cmd_models(args: argparse.Namespace) -> None:
 
         # Its hosts start, and their libraries are imported: a check of
         # seconds says on a terminal what it looks for, on stderr alone.
+        keep_the_streams()
         looking = Looking(sys.stderr)
         try:
             try:
@@ -1137,6 +1138,7 @@ def _models_needed(args: argparse.Namespace) -> None:
         # verdict holds, are said without a host.
         # What it looks for is said on a terminal, as a run's check says it,
         # on stderr alone: stdout is the answer.
+        keep_the_streams()
         looking = Looking(sys.stderr)
 
         def at(entry: _models_needed.Entry) -> None:
@@ -1353,12 +1355,13 @@ def _models_pull(args: argparse.Namespace) -> None:
     """``wfpy models pull``: the lines a person reads, or with
     ``--json-lines`` the lines of JSON a program reads."""
     from wfpy._generation_runtime import pull_lora, pull_model
-    from wfpy._stdio_runtime import end_status_line
+    from wfpy._stdio_runtime import erase_status_line
 
     lora = bool(args.lora) or _is_lora(args.name, args.workspace)
     lines = _PullJson(args.name, "lora" if lora else "model") if args.json_lines else None
-    if lines is not None:
-        keep_the_streams()  # a reader gone stops the pull (`_PullJson.line`)
+    # Its progress is on the terminal's line; a reader of `--json-lines` that
+    # goes stops the pull (`_PullJson.line`).
+    keep_the_streams()
     progress = lines.event if lines is not None else None
     # The cache and model a download names: what its stop kept is read there.
     where: dict[str, Any] = {}
@@ -1373,7 +1376,7 @@ def _models_pull(args: argparse.Namespace) -> None:
             )
 
     def failed(code: str, message: str, status: int) -> NoReturn:
-        end_status_line()
+        erase_status_line()
         if lines is not None:
             lines.failed(code, message)
         else:
@@ -1433,7 +1436,7 @@ def _models_pull(args: argparse.Namespace) -> None:
                 watch=watch,
             )
     except KeyboardInterrupt:
-        end_status_line()
+        erase_status_line()
         kept = _kept_on_disk(where)
         if lines is not None:
             lines.stopped(kept)

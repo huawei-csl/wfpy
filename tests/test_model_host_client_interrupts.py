@@ -40,7 +40,7 @@ import pytest
 
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host_client as client
-from wfpy._generation_progress import Looking
+from wfpy._generation_progress import Looking, Progress
 
 #: The longest a check may take: each is microseconds when nothing is held,
 #: and for ever when something is.
@@ -644,10 +644,11 @@ class _LineOfAStage(_Case):
     (`_generation_progress.Looking`)."""
 
     def setup(self) -> None:
-        self.looking = Looking()
+        self.looking: Looking | Progress = Looking()
         self.wakers = self.looking._wakers
 
     def run(self) -> None:
+        assert isinstance(self.looking, Looking)
         try:
             self.looking.at("model", "m")
             self.looking.at("lora", "n")
@@ -666,7 +667,30 @@ class _LineOfAStage(_Case):
         return ""
 
 
-def _is_of(frame: types.FrameType | None, looking: Looking) -> bool:
+class _LineOfAFiring(_LineOfAStage):
+    """The lines of a firing's stages (`_generation_progress.Progress`), where
+    the firing is on the main thread: `execute_plan` called without `run()`."""
+
+    def setup(self) -> None:
+        self.looking = Progress("a", "m", None)
+        self.wakers = self.looking._wakers
+
+    def run(self) -> None:
+        progress = self.looking
+        assert isinstance(progress, Progress)
+        try:
+            progress.starting("host")
+            progress.quiet()
+            progress.load_event({"event": "building"})
+            progress.loaded({"loadMs": 1})
+            progress.event({"event": "started"})
+            progress.event({"event": "step", "step": 1, "steps": 1})
+        finally:
+            progress.closed = True
+            progress.close()
+
+
+def _is_of(frame: types.FrameType | None, looking: Looking | Progress) -> bool:
     while frame is not None:
         if frame.f_code is Looking._run.__code__ and frame.f_locals.get("self") is looking:
             return True
@@ -676,6 +700,7 @@ def _is_of(frame: types.FrameType | None, looking: Looking) -> bool:
 
 CASES: dict[str, Callable[[], _Case]] = {
     "line of a stage": _LineOfAStage,
+    "line of a firing": _LineOfAFiring,
     "wait_until": _WaitUntil,
     "wait_ended": _WaitEnded,
     "start lock": _StartLock,

@@ -182,14 +182,19 @@ def popen(args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
 def foreground_popen(args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
     """`subprocess.Popen` of a child given the terminal: in wfpy's process
     group, with wfpy's stdin unless given. The terminal's Ctrl-C reaches it,
-    and what ends wfpy's group ends it: no warden holds it."""
+    and what ends wfpy's group ends it: no warden holds it. The caller waits
+    for it inside `_stdio_runtime.terminal_given`, as `foreground_run` does."""
     return subprocess.Popen(args, **kwargs)
 
 
 def foreground_run(args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
     """`subprocess.run` of a child given the terminal (`foreground_popen`):
     past its ``timeout`` the child is killed, as `subprocess.run` does."""
-    return subprocess.run(args, **kwargs)
+    # Here: this file is run by its path too, as the warden, outside wfpy.
+    from wfpy._stdio_runtime import terminal_given
+
+    with terminal_given():
+        return subprocess.run(args, **kwargs)
 
 
 def ended(proc: subprocess.Popen[Any]) -> None:
