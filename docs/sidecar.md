@@ -93,6 +93,11 @@ file that does not import. It is one a reader can draw:
   made of the ids of its ends. The queues of a run, its trace, its checkpoint
   and its journal are named `a.Image-->b.Image` as before: the arrow says the
   side.
+- An end written as a string is a port of the workflow, whatever the string
+  holds, as in a run: `connect("a.b", up.In)` starts at the port `a.b`, not at
+  a port `b` of a node `a`. An edit is read the same way: `"a.b"` in quotes,
+  `wf:a.b` or `{"type": "workflow", "name": "a.b"}` is the workflow's port,
+  and the expression `a.b` is the port of a node.
 - A name the workflow assigns is a local of it and no port of the workflow:
   `src = a.Out` then `connect(src, b.In)` adds no input `src`.
 - Only the statements of the builder's own body are read (with a `with`

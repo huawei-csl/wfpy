@@ -34,6 +34,7 @@ from wfpy.rewrite import (
     _source_revision,
     load_drawable_module,
     load_module,
+    own_port_name,
     unparsed_file_graph,
 )
 
@@ -319,7 +320,8 @@ def _validate_connection(
     dry-run and the actual `connect` mutation so both enforce the same rules."""
 
     def _node_of(expr: str) -> str | None:
-        return expr.split(".", 1)[0] if "." in expr else None
+        # A string is the workflow's own port, a dot in its name or not.
+        return expr.split(".", 1)[0] if "." in expr and not own_port_name(expr) else None
 
     instances = set(engine.list_instance_names(workflow=workflow) if workflow else engine.list_instance_names())
     for expr in (src_expr, dst_expr):
@@ -342,9 +344,10 @@ def _validate_connection(
     types = engine.instance_types(workflow=workflow)
 
     def _meta(expr: str) -> dict[str, str] | None:
-        if "." not in expr:
+        node = _node_of(expr)
+        if node is None:
             return None
-        node, port = expr.split(".", 1)
+        port = expr.split(".", 1)[1]
         type_name = types.get(node)
         return engine.port_metadata(type_name, port) if type_name else None
 

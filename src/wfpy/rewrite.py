@@ -978,6 +978,23 @@ def _node_and_port(expr: str) -> tuple[str, str]:
     return (node, port) if dot and node.isidentifier() and port else ("", "")
 
 
+def own_port_name(expr: str) -> str | None:
+    """The name of the workflow's own port an end written `expr` is: a string
+    names one, whatever it holds (`"a.b"` is the port `a.b`, never the port
+    `b` of a node `a`), as in a run. None for any other expression."""
+    try:
+        return _string_constant(cst.parse_expression(expr.strip())) or None
+    except cst.ParserSyntaxError:
+        return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _OwnPort:
+    """An end of a `connect()` that is the workflow's own port `name`."""
+
+    name: str
+
+
 def _same_endpoint(written: cst.BaseExpression, given: str) -> bool:
     """Whether the argument `written` of a `connect(...)` is the endpoint
     the IDE names as source text: a workflow's port by its name, whatever
@@ -3062,6 +3079,17 @@ class RewriteEngine:
             return bindings[expr.value]
         return _expr_to_code(expr)
 
+    def _own_port(
+        self, end: cst.BaseExpression, bindings: dict[str, str] | None
+    ) -> _OwnPort | None:
+        """The workflow's own port the end `end` of a `connect()` names, by
+        itself or as a helper's argument; None for any other end."""
+        if bindings and isinstance(end, cst.Name) and end.value in bindings:
+            name = own_port_name(bindings[end.value])
+        else:
+            name = _string_constant(end)
+        return _OwnPort(name) if name else None
+
     def _build_call_bindings(
         self,
         fn: cst.FunctionDef,
@@ -3734,7 +3762,7 @@ class RewriteEngine:
                         continue
                     # A node made in the `connect()` itself (`Src(value=2).Out`)
                     # has the name the runtime gives it (`graph.register_actor`).
-                    written_ends: list[str | tuple[int, str, str]] = []
+                    written_ends: list[str | tuple[int, str, str] | _OwnPort] = []
                     for arg in call.args[:2]:
                         made_at = arg.value
                         # `(q := Up()).In`: a node made and bound in the end.
@@ -3796,6 +3824,8 @@ class RewriteEngine:
                                 flow.bind(made_at.value.target.value, nodes[-1]["_key"])
                             self._made_by(nodes[-1], made)
                             written_ends.append((nodes[-1]["_key"], made_at.attr.value, ""))
+                        elif (own := self._own_port(made_at, bindings)) is not None:
+                            written_ends.append(own)
                         else:
                             end = self._resolve_expr_code(made_at, bindings)
                             head, dot, rest = end.partition(".")
@@ -3809,7 +3839,11 @@ class RewriteEngine:
                     if not left or not right:
                         continue
 
-                    def parse_endpoint(expr: str | tuple[int, str, str]) -> dict[str, Any]:
+                    def parse_endpoint(
+                        expr: str | tuple[int, str, str] | _OwnPort,
+                    ) -> dict[str, Any]:
+                        if isinstance(expr, _OwnPort):
+                            return {"kind": "workflow", "port": expr.name}
                         if isinstance(expr, tuple):
                             # A node of the body, named once the body is read
                             # (by the name written, `_via`, unless the flow
@@ -3829,13 +3863,7 @@ class RewriteEngine:
                                 "port": port,
                                 "ref": instance_to_type.get(node_id, "")
                             }
-                        raw = expr.strip()
-                        if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
-                            raw = raw[1:-1]
-                        return {
-                            "kind": "workflow",
-                            "port": raw
-                        }
+                        return {"kind": "workflow", "port": expr.strip()}
 
                     edge_loc = _loc(simple)
                     edges.append({

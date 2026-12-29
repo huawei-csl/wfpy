@@ -207,12 +207,15 @@ def _build_from_real_module(
     return graph, failed_connects
 
 
-def _connect_endpoints(stmt: ast.stmt) -> tuple[str, str] | None:
-    """Return ``(from_expr, to_expr)`` if ``stmt`` is a ``connect(a, b)`` call."""
+_End = tuple["str | None", "str | None"]
+
+
+def _connect_endpoints(stmt: ast.stmt) -> tuple[_End, _End] | None:
+    """The two ends, each ``(node, port)``, if ``stmt`` is a ``connect(a, b)``."""
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
         call = stmt.value
         if _call_name(call.func) == "connect" and len(call.args) >= 2:
-            return _expr_text(call.args[0]), _expr_text(call.args[1])
+            return _parse_endpoint(call.args[0]), _parse_endpoint(call.args[1])
     return None
 
 
@@ -401,16 +404,17 @@ def _dedup_errors(errors: list[PartialError], top_error: PartialError) -> None:
             return
 
 
-def _parse_endpoint(expr: str) -> tuple[str | None, str | None]:
-    """Split a ``node.port`` connect endpoint into ``(node, port)``.
+def _parse_endpoint(expr: ast.AST) -> _End:
+    """``(node, port)`` of an end of a ``connect()``.
 
-    ``"cp_report.X"`` -> ``("cp_report", "X")``. The node is the first segment;
-    everything after the first dot is the port (covers the ``node.port`` form).
+    ``cp_report.X`` is ``("cp_report", "X")``: the node is what stands before
+    the first dot, the port all that follows it. A string is the workflow's
+    own port, drawn on a node of that whole name, a dot in it or not.
     """
-    expr = (expr or "").strip()
-    if "." not in expr:
-        return (expr or None, None)
-    node, _, port = expr.partition(".")
+    text = _expr_text(expr).strip()
+    if isinstance(expr, ast.Constant) or "." not in text:
+        return (text or None, None)
+    node, _, port = text.partition(".")
     return (node or None, port or None)
 
 
@@ -559,8 +563,8 @@ def _apply_node_flags(
         message = str(fc.get("message") or "Invalid connection")
         line = fc.get("line")
 
-        from_name, from_port = _parse_endpoint(str(fc.get("from") or ""))
-        to_name, to_port = _parse_endpoint(str(fc.get("to") or ""))
+        from_name, from_port = fc["from"]
+        to_name, to_port = fc["to"]
         from_node = node_by_label.get(from_name) if from_name else None
         to_node = node_by_label.get(to_name) if to_name else None
 

@@ -1402,6 +1402,10 @@ and Claude Code a turn as well.
     name another port of its side has (`port_exists`).
   - `renamePort`, `deleteEntityPort` and `reorderEntityPorts` refuse to leave
     a line of `Ports` that reads a port (`Input = In`) without it.
+- A port of a workflow whose name holds a dot (`inputs={"a.b": str}`) is drawn
+  with its connections. The sidecar's graph and the drawing of a file that
+  does not import read `connect("a.b", up.In)` as the port `b` of a node `a`,
+  and `connect` refused it (`unknown node: "a`).
 - In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
   from `e1` again in the scope of each `loop` or `if_`, so a graph with a
   connection in two of them was refused by an editor, as above. The ids run
