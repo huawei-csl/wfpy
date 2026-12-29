@@ -228,9 +228,10 @@ method of a value (`home.join(...)`, `Path("x").with_suffix(".y")`), a class
 or a function of the project that is no node's type and writes nothing of the
 graph (a dataclass, a plain class, `plain(2)`). Such a name is no node
 anywhere: no edge is drawn through it, no name is withheld for it, it is not
-among the names the edit ops know, and an edit that names it (`connect`,
-`checkConnection`, `updateNodeParameter`, `deleteNode`, `renameNode`,
-`moveNode`, `wrapInIf`, `wrapInLoop`) is refused with `unknown node: n`. Where
+among the names the edit ops know, and an edit that names it (`connect` and
+`checkConnection` by an expression or an id, `updateNodeParameter`,
+`deleteNode`, `renameNode`, `moveNode`, `wrapInIf`, `wrapInLoop`) is refused
+with `unknown node: n`. Where
 it is not known (a name a module outside the project and the standard library
 binds, a name of the body called by itself, a module's name bound to anything
 but a definition, a method of a node's type, which may be a factory), the call
@@ -494,12 +495,103 @@ Use either `from_expr` / `to_expr` or structured `from_port` / `to_port`:
 }
 ```
 
+The line is written below what makes both nodes, however the body names them
+(`x: Make = Make()`, `x, y = pair()`, `with open_one() as x`, `case x:`), in
+the scope asked for (`scope_control`, `scope_branch`), or in the workflow's own
+body where that scope has no place below both. A file that does not import
+`connect` yet gets the import; one written on many lines keeps its lines and
+its comments.
+
+The diagram is the runtime's graph, so a node made inside an `if`, a loop, a
+`try` or a `match` is in it when that block ran. An edge to such a node is
+written below the outermost block that makes it. Where the body gives the name
+more than one node, the last is meant, as in the diagram. Where it gives the
+name something else below (`x = 3`, `for x in range(2)`, `import os as x`), the
+line goes above that. Where a run may come
+to the line without the node, the reply is `ok` with a warning in
+`diagnostic.warnings`: its `code` is `node_not_sure`, its `message` a sentence
+to show, its `name` the node and its `line` the block's:
+
+```text
+Connected, but 'x' is made inside an 'if' block (line 31). If that block does not run, this line fails.
+Connected, but the 'for' block (line 41) uses 'x' again. If it puts no node in 'x', this line fails.
+```
+
+There is no warning where every run makes the node: `while True:` that makes
+it and breaks, an `else` that ends in a `raise`, `if True:`, a `case _:`, a
+`match` with a `case True:` and a `case False:`.
+
+Limits: three things are taken as given, and a file that does otherwise fails
+as it is built with no warning said. A call comes back (`sys.exit()` and its
+like are known not to). A `with` lets an exception out: only
+`contextlib.suppress` is known to stop it, by the name the file imports it by,
+not by one it is given later (`quiet = suppress`), nor a `with` of the file's
+own that stops one. A name a function binds through `global` or `nonlocal` is
+bound. And a file with a `connect` function of its own gets the line and the
+answer `ok`, and no edge where that function makes none: the line calls it.
+
+A connection is refused, with nothing written, only where no line could make
+it:
+
+- a name the workflow's body binds nowhere: `unknown node: <name>`, code
+  `parse_error`, the end in `details.endpoint`;
+- a node wfpy named itself, because the code gives it no name (one of
+  `[Take() for ...]`, or one made inside a `connect()`) or uses its name again
+  below, with the same code. The sidecar does not run the file: it says this
+  of any name wfpy would give a node of such a call, whichever number it has:
+
+  ```text
+  'take_1' has no name in the code. Name it, then connect it again. For example, write 'take_1 = Take()'.
+  'take' has no name of its own: the code uses 'x' again. Give each its own name in the file, then connect it again.
+  ```
+
+- a file where the name `connect` is a node of the workflow, or is deleted
+  (`del connect`), code `name_exists`:
+
+  ```text
+  A node of this workflow is named 'connect'. Give it another name, then try again.
+  This file deletes the name 'connect'. Take it out of that line, then try again.
+  ```
+
+- two nodes that are never there in one place (one made below the body's last
+  `return`, or in the two branches of one `if`), code `node_not_sure`:
+
+  ```text
+  'x' cannot be connected: what makes it never runs (line 40). Move the line that makes 'x' up in the file, then try again.
+  'x' cannot be connected: after line 38 the code ends or drops it. Write the connection in the file, right below what makes 'x'.
+  'x' and 'c' cannot be connected: no place in the code has both. Make both in one place in the file, then try again.
+  ```
+
+An editor that shows one line of a message has its point in the first 65
+characters or so.
+
+`checkConnection` takes the same forms and gives the answer `connect` would to
+the same request, with nothing written: its refusals, an `expectedRevision`
+that is no longer the file's and a file `connect` may not write
+(`nonUtf8Writes`) included. Its warnings begin "Can be connected, but". It
+also refuses a request that leaves an end out. In both, the direction, type
+and scope of the ports are checked only where both ends come as expressions or
+ids, and only then is a name known to hold no node (`size = len(text)`)
+refused.
+
 ### Control nodes
 
 ```json
 { "op": "wfpy.createIf", "args": {"workflow": "MyWorkflow", "name": "cond1", "condition_expr": "flag"} }
 { "op": "wfpy.createLoop", "args": {"workflow": "MyWorkflow", "name": "loop1", "iterable_expr": "items"} }
 ```
+
+`if_` and `loop` are written by a name the file can say, here and in the wraps
+below: the one it imports from wfpy (`if_`, or `branch` after `import if_ as
+branch`), else through the module (`wfpy.if_`, `w.if_`), else the import is
+added in the same edit, to the file's `from wfpy import ...` line where it has
+one. A file, or a workflow, that uses both `if_` and `wfpy` for something else
+is refused (`name_exists`), with the import to add.
+
+The condition and the list follow the rule of a connection: written where what
+they name is made, with the warning `node_not_sure` where a block may not make
+it ("Added, but ..."), and refused where it is made elsewhere or gone. So do the
+`expressions` of `createNode` and the arguments of a node `moveNode` moves.
 
 ### Port edits
 
@@ -524,3 +616,19 @@ twice, and a dict comment that would have no line to go to.
 { "op": "wfpy.wrapInIf", "args": {"workflow": "MyWorkflow", "node_names": ["a1"], "condition_expr": "flag"} }
 { "op": "wfpy.unwrapControl", "args": {"workflow": "MyWorkflow", "name": "cond1"} }
 ```
+
+A wrap puts the nodes in a new block at the end of the body, and `moveNode`
+puts one in a block that is there. Every connection of a node that would then
+stand above it is put below it. Another line that uses such a node (`print(x)`)
+stays where it is: a wrap then goes where the last of its nodes stood, and
+where that does not help either, or for `moveNode`, the edit is refused if the
+line always runs, and has a warning if it is in a block that may not:
+
+```text
+Not moved: 'print(x)' uses 'x', and would be above it. Put that line below 'x' in the file, then try again.
+Moved, but line 48 uses 'x' above where it is made now. If that line runs, it fails.
+```
+
+A wrap also goes there where a connection would else come below a line that
+uses the name of its other node again. Where it cannot, the reply has the
+warning of a connection: "Wrapped, but line 41 uses 'x' again."

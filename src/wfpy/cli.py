@@ -500,6 +500,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
     except Exception as exc:
+        from wfpy._model_host_client import ModelHostError
         from wfpy._validation_runtime import told_to_the_person
 
         # wfpy's message to the person (a refusal of the command, a setting,
@@ -514,6 +515,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         flush_stdout()
         if args.verbose:
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+            # A mistake for whoever writes the engine, not for the person.
+            its_code = exc.code_said() if isinstance(exc, ModelHostError) else ""
+            said += f" {its_code}" if its_code else ""
         print(f"Error: {said}", file=sys.stderr, flush=True)
         sys.exit(1)
     _print_outputs(outputs, process.viewer_files)
@@ -953,6 +957,63 @@ def cmd_connectors(args: argparse.Namespace) -> None:
     for grant in limits:
         print(grant.said())
     print(f"user file: {user_file()}" + (f"  workspace file: {workspace_file(root)}" if root else ""))
+
+
+def cmd_engines(args: argparse.Namespace) -> None:
+    """`wfpy engines list|new|check`: what runs the models of a project's
+    ``local`` agents, and the tools of whoever writes one (docs/engines.md)."""
+    import json as _json
+
+    from wfpy import _engine_check, _engine_tools
+    from wfpy.connectors import SettingRefused
+
+    command = args.engines_command
+    sigterm: list[int] = []
+    try:
+        if command == "list":
+            found = _engine_tools.engines(args.workspace)
+            if args.json:
+                print(_json.dumps(_engine_tools.as_json(found), indent=1))
+            else:
+                print("\n".join(_engine_tools.list_said(found, args.workspace)))
+            return
+        if command == "new":
+            print("\n".join(_engine_tools.new(args.name, args.kind, args.dir)))
+            return
+        given = _engine_check.inputs_given(args.input)
+        aim = _engine_check.target(args.engine, args.workspace)
+        checks: list[_engine_check.Check] = []
+        if not args.json:
+            print(f"The engine '{aim.name}': {aim.folder}", flush=True)
+        with _engine_check.ended_by_sigterm() as sigterm:
+            for one in _engine_check.check(
+                aim,
+                model=args.model,
+                host=args.host,
+                real=args.real,
+                given=given,
+                workspace=args.workspace,
+                tell=lambda line: print(f"{'':<12} {line}", file=sys.stderr, flush=True),
+            ):
+                making = checks[-1].kind if checks else ""
+                checks.append(one)
+                if not args.json:
+                    print("\n".join(_engine_check.check_lines(one, making)), flush=True)
+    except KeyboardInterrupt:
+        if sigterm:
+            print("The check was ended by a SIGTERM.", file=sys.stderr)
+            sys.exit(128 + sigterm[0])
+        print("interrupted: the check was stopped", file=sys.stderr)
+        _end_as_python_does(again_at_once=False)
+    except (_engine_check.NotFound, _engine_tools.NotMade, SettingRefused) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if args.json:
+        print(_json.dumps(_engine_check.as_json(aim, checks, args.real), indent=1))
+    else:
+        print("\n".join(["", *_engine_check.end_lines(checks)]))
+    if any(one.outcome == _engine_check.FAILED for one in checks):
+        sys.exit(1)
 
 
 def cmd_models(args: argparse.Namespace) -> None:
@@ -2268,6 +2329,77 @@ def main() -> None:
     connectors_parser.add_argument("--workspace", default=".", help="A path inside the workspace (default: .)")
     connectors_parser.add_argument("--json", action="store_true", help="One JSON list instead of a table")
     connectors_parser.set_defaults(func=cmd_connectors)
+
+    # ── engines ──
+    engines_parser = subparsers.add_parser(
+        "engines",
+        help="List the engines that run a project's models, start a new one, or check one",
+    )
+    engines_sub = engines_parser.add_subparsers(dest="engines_command", required=True)
+    engines_list = engines_sub.add_parser(
+        "list",
+        help="The engines a project can use: what each makes, from what, and where it is",
+    )
+    engines_list.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    engines_list.add_argument(
+        "--json", action="store_true", help="One JSON object instead of lines"
+    )
+    engines_new = engines_sub.add_parser(
+        "new",
+        help="Write a first engine that works, to change into yours, and say how to use it",
+    )
+    engines_new.add_argument("name", help="Its name, as a model's table will give it")
+    engines_new.add_argument(
+        "--kind",
+        choices=["image", "video", "audio"],
+        default="audio",
+        help="What it makes (default: audio)",
+    )
+    engines_new.add_argument(
+        "--dir", default="engines", help="The folder its own folder goes in (default: engines)"
+    )
+    engines_check = engines_sub.add_parser(
+        "check",
+        help="Test an engine: its two files, and with --real its model too",
+        description="Test an engine: every mistake of its engine.toml with its line, and "
+        "whether its code loads. With --real, the model is loaded and makes a few small "
+        "files. wfpy downloads nothing for it. The exit status is 1 where a check failed.",
+    )
+    engines_check.add_argument(
+        "engine",
+        metavar="NAME or FOLDER",
+        help="The engine: its name in this project, or its folder",
+    )
+    engines_check.add_argument(
+        "--real", action="store_true", help="Load the model, and make a few small files with it"
+    )
+    engines_check.add_argument(
+        "--model",
+        default=None,
+        help="With --real: which model, a [models.*] table or a model the engine lists",
+    )
+    engines_check.add_argument(
+        "--host",
+        default=None,
+        help="The [hosts.*] table to run it on (default: the model's own)",
+    )
+    engines_check.add_argument(
+        "--input",
+        action="append",
+        default=[],
+        metavar="ROLE=FILE",
+        help="With --real: a file of yours in place of the one the check makes, video=, sound=, "
+        "reference= or mask= (can be repeated)",
+    )
+    engines_check.add_argument(
+        "--workspace", default=".", help="A path inside the workspace (default: .)"
+    )
+    engines_check.add_argument(
+        "--json", action="store_true", help="One JSON object instead of lines"
+    )
+    engines_parser.set_defaults(func=cmd_engines)
 
     # ── models ──
     models_parser = subparsers.add_parser(

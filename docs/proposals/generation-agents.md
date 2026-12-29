@@ -865,11 +865,10 @@ with the interpreter's path:
 
 ```
 host 'default' (/usr/bin/python3.10, Python 3.10): the diffusers engine needs
-torch, diffusers, transformers, accelerate, safetensors, Pillow, which are not
-installed for this interpreter. diffusers needs Python 3.11 or newer, so
-wfpy[local] installs nothing on 3.10: name an interpreter of Python 3.11 or
-newer with diffusers and the PyTorch build for this GPU in [hosts.default]
-python =
+Python 3.11 or newer, and this host runs on Python 3.10, without torch,
+diffusers, transformers, accelerate, safetensors, Pillow. Name, in
+[hosts.default] python =, an interpreter of Python 3.11 or newer with diffusers
+and the PyTorch build for this GPU
 ```
 
 On Python 3.11 and newer, the message ends instead with the two ways out:
@@ -1280,14 +1279,33 @@ something, it outlasts it many times over (a start of 20 s against one of under
 1 s), and a bound on wall time is an upper bound seconds wider than the time
 expected.
 
-An error is `{"id": ..., "ok": false, "error": {"code": ..., "message": ...}}`,
-and `lora` beside them names the LoRA an error is of, where it is one. `where`
-beside them, `{"file": "engine.py", "line": 12, "function": "load"}`, is the line
-of an engine's own code that failed (engines.md), for whoever writes the engine:
-`file` is its path in the engine's folder, and a file Python cannot read has no
-`function`. The message a person reads does not repeat it. `ended`, true
-beside `cancelled`, says that the request did not stop by itself, so that its
-model's process was ended; wfpy says so in place of "at the end of a step".
+An error is `{"id": ..., "ok": false, "error": {"code": ..., "message": ...}}`.
+Beside the two, each only where it says something:
+
+| field | says |
+| --- | --- |
+| `lora` | the name of the LoRA the error is of |
+| `released` | `true`: the host unloaded the model, whose call raised, and the next firing loads it again. The message does not say it: wfpy does, last |
+| `where` | the line of an engine's own code that failed (engines.md), `{"file": "engine.py", "line": 12, "function": "load"}`, for whoever writes the engine. `file` is its path in the engine's folder, and a file Python cannot read has no `function`. The message does not repeat it |
+| `engineCode` | the code an engine gave that is none of the codes below, for whoever writes the engine: `code` is `failed` then. The message does not repeat it; the run's record has it (`error.engineCode`), and `wfpy run --verbose` and `wfpy engines check` say it. A model of an `estimate`'s reply has it beside its `why` |
+| `ended` | `true`, beside `cancelled`: the request did not stop by itself, so its model's process was ended. wfpy says so in place of "at the end of a step" |
+
+**A person reads the reason first.** An IDE shows the first 65 characters or so
+of a failure, in an agent's row and in a notification. So wfpy puts a host's
+error in one order, in one place (`_generation_runtime._reason_first`): the
+agent, the reason, then which engine, model and host it was, then what wfpy did
+about it.
+
+```
+painter: The moon is full. This was the engine 'mine' with the model 'mine',
+on the host 'default'. The model was unloaded, and loads again at its next use.
+```
+
+What a message has before its reason is said behind it: the repository of the
+model or of a LoRA, and the host with its interpreter or its device. A message
+of more than one line keeps its lines, and the rest is on a line of its own. A
+model or a LoRA that is not here (`not-cached`) has words of its own.
+
 Each code comes with a message written for the person who reads the run's log:
 
 | code | when |
@@ -1376,9 +1394,9 @@ its value, its host, and the file that set it, or says that it is wfpy's
 default:
 
 ```
-illustrate: model 'vega' on host 'default': waited longer than
-wait_timeout_s = 60 s of host 'default', set in
-/work/project/.wfpy/connectors.toml, for the model and the device
+illustrate: waited longer than wait_timeout_s = 60 s of host 'default', set in
+/work/project/.wfpy/connectors.toml, for the model and the device. This was the
+engine 'diffusers' with the model 'vega', on the host 'default'.
 ```
 
 - **The wait for the model's lock or the device's slot,** from the host's
@@ -1445,7 +1463,7 @@ happens again on the same inputs. A person should read the message and decide.
 
 Such a crash now ends the model's process, not the host. The host answers the
 request that the process was running with the process's pid and how it ended
-(`model 'vega': its process (pid 41532) ended by signal 9 (SIGKILL) during
+(`the model's process (pid 41532) ended by signal 9 (SIGKILL) during
 its generation`), takes the model out of the pool, and goes on with its
 other models. A generation that waited for the model is answered `released`,
 and wfpy loads the model again, in a new process, and sends it again, as for
