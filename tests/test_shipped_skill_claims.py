@@ -2864,6 +2864,37 @@ class TestGenerationModels:
             with pytest.raises(TypeError, match="strength"):
                 changed(strength)
 
+    def test_stable_audio_open_runs_and_its_gate_is_said_with_what_to_do(
+        self, tmp_path, stub_python, monkeypatch, capsys
+    ):
+        """A sound from a text, `text-to-audio`: Stable Audio Open runs; it is
+        gated, and what wfpy says of a gated model names its page, the
+        licence and `token_env`."""
+        from test_generation_diffusers import COMMIT
+        from test_generation_sound import _audio_pipeline
+        from test_hub_models import _hub, _listed, _workspace
+
+        for model, gated in (("org/sound", False), ("org/sound-gated", True)):
+            repo = tmp_path / "hub" / model.replace("/", "--")
+            _audio_pipeline(repo / "files")
+            (repo / "commit").write_text(COMMIT)
+            if gated:
+                (repo / "gated").write_text("")
+            _listed(tmp_path, model, downloads=1, pipeline_tag="text-to-audio",
+                    tags=["diffusers"])  # fmt: skip
+        workspace = _workspace(tmp_path, stub_python)
+        _, open_one, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/sound", "--workspace", workspace, "--json"
+        )
+        assert (open_one["kind"], open_one["verdict"]) == ("audio", "runs")
+        _, gated_one, _ = _hub(
+            monkeypatch, capsys, "inspect", "org/sound-gated", "--workspace", workspace, "--json"
+        )
+        assert gated_one["access"] == "refused"
+        assert "Open https://huggingface.co/org/sound-gated while signed in, and accept the " \
+            "licence." in gated_one["reason"]
+        assert "--token-env HF_TOKEN" in gated_one["reason"]
+
     def test_a_text_to_video_model_whose_configs_allow_it_gives_both_tasks_on_one_load(
         self, tmp_path, stub_python, monkeypatch, capsys
     ):

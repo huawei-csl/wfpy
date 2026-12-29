@@ -45,14 +45,6 @@ HTTP_MEDIA_TRANSPORT = "http-media"
 _NOT_BUILT: tuple[str, ...] = ()
 
 
-#: Why an audio agent runs only on the fake engine in this version
-#: (``_model_host._NO_SOUND``, the load's words, holds the same text).
-NO_SOUND = (
-    "the diffusers engine of this version makes no sound: an audio agent runs on the fake "
-    "engine (model='fake')"
-)
-
-
 @dataclasses.dataclass(frozen=True)
 class Kind:
     """What a generation agent makes, decided by its output ports'
@@ -77,18 +69,7 @@ class Kind:
 KINDS: dict[str, Kind] = {
     "image": Kind((".png", ".jpg", ".jpeg", ".webp"), 600_000, "images", {"status": "available"}),
     "video": Kind((".mp4", ".gif"), 3_600_000, "videos", {"status": "available"}),
-    "audio": Kind(
-        (".wav", ".flac", ".mp3", ".ogg"),
-        600_000,
-        "sounds",
-        {
-            "status": "notBuilt",
-            "note": (
-                f"{NO_SOUND}, and a real model is refused before the run (wfpy models needed "
-                "says so) and at its load (unsupported-pipeline)"
-            ),
-        },
-    ),
+    "audio": Kind((".wav", ".flac", ".mp3", ".ogg"), 600_000, "sounds", {"status": "available"}),
 }
 IMAGE_EXTS = KINDS["image"].exts
 VIDEO_EXTS = KINDS["video"].exts
@@ -1458,8 +1439,7 @@ class LocalModels:
         self._said: dict[Any, Any] = {}
         #: An agent left out of the estimates, with the reason, said once.
         self.unread: list[str] = []
-        #: An agent whose model is no name the run can load (``UnknownModel``),
-        #: or an audio agent on an engine that makes no sound (`NO_SOUND`):
+        #: An agent whose model is no name the run can load (``UnknownModel``):
         #: each refuses the run before it starts (`refuse_unknown`).
         self.unknown: list[str] = []
         #: The models loaded again in the run, by host's name: how many, and
@@ -1510,13 +1490,6 @@ class LocalModels:
                 continue
             except Exception as exc:  # noqa: BLE001 - said once; its firing fails with it
                 self.unread.append(f"agent '{within}{actor.name}' ({spec.model}): {exc}")
-                continue
-            if medium == "audio" and resolved.model.engine == "diffusers":
-                # Its load would refuse it: the run is refused before it starts.
-                self.unknown.append(
-                    f"agent '{within}{actor.name}' ({actor.meta.name}), model "
-                    f"{spec.model!r}: {NO_SOUND}"
-                )
                 continue
             models = self.by_host.setdefault(resolved.host, {})
             if load["key"] in models:

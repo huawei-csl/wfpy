@@ -49,7 +49,9 @@ huggingface_hub's, which a download of a pipeline is built on here too.
 from __future__ import annotations
 
 import builtins
+import importlib.util
 import json
+import math
 import os
 import time
 from typing import Any
@@ -60,6 +62,7 @@ from huggingface_hub import _read, _repo, hf_hub_download, snapshot_download
 from PIL import Image
 
 from diffusers.loaders import StableDiffusionXLLoraLoaderMixin, _lora_weights
+from diffusers.pipelines.stable_audio import StableAudioProjectionModel
 
 # As diffusers 0.43.0's Wan modules: ftfy imported only where it is
 # installed; ``WanPipeline`` checks it before its use, its image-to-video
@@ -153,8 +156,9 @@ def _download(
         raise OSError(
             f"404 Client Error: Repository Not Found for url: https://huggingface.co/api/models/{model}"
         )
-    if os.path.exists(os.path.join(remote, "gated")) and token != stub.setting("TOKEN"):
-        raise OSError(f"401 Client Error: Access to model {model} is restricted")
+    # A gated repository's listing is anyone's (its ``model_info``); its
+    # files are refused by the first fetch below, the hub's
+    # ``GatedRepoError``, which diffusers 0.43 lets through as it is.
     root = os.path.join(remote, "files")
     files = sorted(
         os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/")
@@ -1710,11 +1714,86 @@ class HunyuanVideo15Pipeline(_VideoPipeline):
         return self._video(call, self._frames_made(num_frames), width or 848, height or 480)
 
 
-class StableAudioPipeline(_VideoPipeline):
-    """A sound pipeline: its call takes a length in seconds
-    (``audio_end_in_s``) and no frame count, as the library's does. Built
-    of a video pipeline's modules, since no call of wfpy's reaches it in
-    this version: the engine refuses an audio agent before its load."""
+class AutoencoderOobleck(_AutoencoderMixin):
+    """Stable Audio's VAE: its ``sampling_rate`` and ``hop_length`` (the
+    product of its ``downsampling_ratios``), from its config, as the
+    library's ``__init__`` sets them."""
+
+    def __init__(self, dtype: Any = None, config: dict[str, Any] | None = None) -> None:
+        values = {"sampling_rate": 44100, "downsampling_ratios": [2, 4, 4, 8, 8],
+                  "audio_channels": 2, **(config or {})}  # fmt: skip
+        self.dtype = dtype or torch.float32
+        self.config = _FrozenDict(values)
+        self.sampling_rate = int(values["sampling_rate"])
+        self.hop_length = int(math.prod(values["downsampling_ratios"]))
+
+
+class StableAudioDiTModel:
+    def __init__(self, dtype: Any = None, config: dict[str, Any] | None = None) -> None:
+        self.dtype = dtype or torch.float32
+        self.config = _FrozenDict({"sample_size": 1024, **(config or {})})
+
+
+class AudioPipelineOutput:
+    def __init__(self, audios: Any) -> None:
+        self.audios = audios
+
+
+class _Waveform:
+    """One waveform of a call's ``audios``, (channels, samples), as the
+    engine reads a tensor: ``float()``, ``cpu()``, ``tolist()``."""
+
+    def __init__(self, rows: list[list[float]]) -> None:
+        self._rows = rows
+        self.shape = (len(rows), len(rows[0]) if rows else 0)
+
+    def float(self) -> _Waveform:
+        return self
+
+    def cpu(self) -> _Waveform:
+        return self
+
+    def tolist(self) -> list[list[float]]:
+        return [list(row) for row in self._rows]
+
+
+class _Waveforms(list):  # type: ignore[type-arg]
+    """A call's ``audios``: (batch, channels, samples)."""
+
+
+class StableAudioPipeline(DiffusionPipeline):
+    """Stable Audio Open's pipeline, as diffusers 0.43.0's: its call's
+    signature (the older ``callback`` and ``callback_steps``, no
+    ``callback_on_step_end``), its longest sound (the transformer's
+    ``sample_size`` times the VAE's ``hop_length``, over its
+    ``sampling_rate``), its checks of the length and their words, a
+    ``callback`` after each step, and ``audios`` of (1, channels, samples)
+    cut from ``audio_start_in_s`` to ``audio_end_in_s``. The sound is a
+    sine of a pitch from the seed, one a channel; ``WFPY_STUB_SOUND`` makes
+    it ``nan`` or ``silent``."""
+
+    @classmethod
+    def _from_folder(cls, path: str, dtype: Any) -> Any:
+        made = cls.__new__(cls)
+        DiffusionPipeline.__init__(made, path, dtype)
+        del made.unet, made.vae_scale_factor, made.image_processor
+
+        def config(part: str) -> dict[str, Any]:
+            name = os.path.join(path, part, "config.json")
+            if not os.path.exists(name):
+                return {}
+            with builtins.open(name, encoding="utf-8") as fp:
+                read: dict[str, Any] = json.load(fp)
+                return read
+
+        made.vae = AutoencoderOobleck(made.dtype, config("vae"))
+        made.transformer = StableAudioDiTModel(made.dtype, config("transformer"))
+        made.projection_model = StableAudioProjectionModel(config("projection_model"))
+        return made
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs: Any) -> Any:
+        return _load(cls, str(pretrained_model_name_or_path), kwargs)
 
     def __call__(
         self,
@@ -1739,7 +1818,121 @@ class StableAudioPipeline(_VideoPipeline):
         callback_steps: int | None = 1,
         output_type: str | None = "pt",
     ) -> Any:
-        raise NotImplementedError("the stand-in makes no sound: wfpy calls no sound pipeline")
+        start = float(audio_start_in_s or 0.0)
+        downsample_ratio = self.vae.hop_length
+        max_audio_length_in_s = (
+            self.transformer.config.sample_size * downsample_ratio / self.vae.config.sampling_rate
+        )
+        if audio_end_in_s is None:
+            audio_end_in_s = max_audio_length_in_s
+        stub.record(
+            "pipe.call",
+            pipeline=type(self).__name__,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            seconds=audio_end_in_s,
+            steps=num_inference_steps,
+            guidance=guidance_scale,
+            waveforms=num_waveforms_per_prompt,
+            seeds=[generator.seed] if generator is not None else [],
+            output_type=output_type,
+            callback=callback is not None,
+            callback_steps=callback_steps,
+            dtype=repr(self.dtype),
+        )
+        if audio_end_in_s - start > max_audio_length_in_s:
+            raise ValueError(
+                f"The total audio length requested ({audio_end_in_s - start}s) is longer than "
+                f"the model maximum possible length ({max_audio_length_in_s}). Make sure that "
+                f"'audio_end_in_s-audio_start_in_s<={max_audio_length_in_s}'."
+            )
+        low, high = self.projection_model.config.min_value, self.projection_model.config.max_value
+        if audio_end_in_s < start:
+            raise ValueError(
+                f"`audio_end_in_s={audio_end_in_s}' must be higher than "
+                f"'audio_start_in_s={start}` but "
+            )
+        if audio_end_in_s < low or audio_end_in_s > high:
+            raise ValueError(
+                f"`audio_end_in_s` must be greater than or equal to {low}, and lower than or "
+                f"equal to {high} but is {audio_end_in_s}."
+            )
+        if callback_steps is None or not isinstance(callback_steps, int) or callback_steps <= 0:
+            raise ValueError(
+                f"`callback_steps` has to be a positive integer but is {callback_steps} of type"
+                f" {type(callback_steps)}."
+            )
+        rate = int(self.vae.config.sampling_rate)
+        waveform_start = int(start * rate)
+        waveform_end = int(audio_end_in_s * rate)
+        working = self._held(stub.number("CALL_MB", 0))
+        if stub.setting("OOM") == "generate":
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 20.00 MiB")
+        stub.gate("step")
+        for index in range(int(num_inference_steps)):
+            time.sleep(stub.number("STEP_S", 0))
+            self._step(1)
+            stub.record("pipe.step", step=index + 1)
+            if callback is not None and index % callback_steps == 0:
+                callback(index, 1000 - index, None)
+        stub.record("pipe.decoding", pipeline=type(self).__name__)
+        time.sleep(stub.number("DECODE_S", 0))
+        del working
+        seed = generator.seed if generator is not None else 0
+        pitch = 220.0 + (int(seed or 0) * 7919) % 661
+        count = int(self.vae.config.get("audio_channels", 2))
+        kind = stub.setting("SOUND")
+        length = max(0, waveform_end - waveform_start)
+        rows = []
+        for channel in range(count):
+            if kind == "nan":
+                rows.append([float("nan")] * length)
+            elif kind == "silent":
+                rows.append([0.0] * length)
+            else:
+                step = 2 * math.pi * pitch * (1 + channel / 100) / rate
+                rows.append([0.5 * math.sin(step * (waveform_start + i)) for i in range(length)])
+        audio = _Waveforms([_Waveform(rows)])
+        if not return_dict:
+            return (audio,)
+        return AudioPipelineOutput(audios=audio)
+
+
+#: Whether torchsde is found, as diffusers' ``is_torchsde_available`` reads
+#: it: without it, its schedulers are the library's stand-ins
+#: (``utils/dummy_torch_and_torchsde_objects.py``), whose every use raises.
+_TORCHSDE = importlib.util.find_spec("torchsde") is not None
+
+
+def _requires_torchsde(name: str) -> None:
+    if not _TORCHSDE:
+        raise ImportError(
+            f"\n{name} requires the torchsde library but it was not found in your environment. "
+            "You can install it with pip: `pip install torchsde`\n"
+        )
+
+
+class CosineDPMSolverMultistepScheduler(SchedulerMixin, ConfigMixin):
+    """Stable Audio Open's: a stand-in of the library's without torchsde."""
+
+    _compatibles: list[str] = []
+    _defaults = {"sigma_min": 0.3, "sigma_max": 500, "sigma_data": 1.0, "solver_order": 2,
+                 "prediction_type": "v_prediction", "num_train_timesteps": 1000}  # fmt: skip
+
+    def __init__(self, **kwargs: Any) -> None:
+        _requires_torchsde(type(self).__name__)
+        super().__init__(**kwargs)
+
+    @classmethod
+    def from_config(
+        cls, config: Any = None, return_unused_kwargs: bool = False, **kwargs: Any
+    ) -> Any:
+        _requires_torchsde(cls.__name__)
+        return super().from_config(config, return_unused_kwargs, **kwargs)
+
+
+class DPMSolverSDEScheduler(CosineDPMSolverMultistepScheduler):
+    _defaults = {"num_train_timesteps": 1000}
 
 
 class _NoTilingVae(_AutoencoderMixin):

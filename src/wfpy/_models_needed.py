@@ -209,14 +209,6 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 continue
             if table.engine == "fake":
                 continue  # nothing to fetch
-            if medium == "audio" and table.engine == "diffusers":
-                # The engine of this version makes no sound: its load would
-                # refuse it before its files are looked for.
-                needed.unread.append(
-                    {"agent": instance, "model": str(spec.model), "reason": gen.NO_SOUND,
-                     "refusesRun": True}
-                )  # fmt: skip
-                continue
             key = str(load["key"])
             entry = models.get(key)
             if entry is None:
@@ -508,7 +500,8 @@ def lacks_a_class_package(spec: Any, seen: dict[str, bool]) -> bool:
     python = host_python(getattr(spec, "python", None))
     if python in seen:
         return seen[python]
-    modules = sorted({m for needs in _model_host.CLASS_PACKAGES.values() for m, _ in needs})
+    tables = (_model_host.CLASS_PACKAGES, _model_host.COMPONENT_PACKAGES)
+    modules = sorted({m for table in tables for needs in table.values() for m, _ in needs})
     # A venv's interpreter is a link to its base's: the path, not where it
     # leads, names the packages it has.
     if os.path.abspath(python) == os.path.abspath(sys.executable):

@@ -455,9 +455,13 @@ wfpy models inspect REPO [--revision R] [--variant V] [--task TASK] [--token-env
 `TASK` is one of `text-to-image` (the default of `search`), `image-to-image`,
 `inpainting`, `text-to-video`, `image-to-video` and `text-to-audio`. A model
 whose pipeline's call takes a length in seconds and no frame count is a
-sound model (`kind` `audio`, form `text-to-audio`); the engine of this
-version makes no sound, so its verdict is `refused` (`unsupported-pipeline`)
-in the words an audio agent's load says. An image-to-image or
+sound model (`kind` `audio`, form `text-to-audio`), read as a load of an
+audio agent reads it: Stable Audio Open's layout `runs`, and its scheduler's
+package, torchsde, is among `packages` (`class` the scheduler's, `form`
+null). A gated repository whose files the hub refused says `access`
+`refused` and, in `reason`, to accept the licence on the model's page and
+give a token's variable to `--token-env`; a download the hub refuses so is
+`no-access`. An image-to-image or
 inpainting agent loads a text-to-image model and makes its form with
 diffusers' `from_pipe`, so `search` lists text-to-image models for those
 three, and says whether diffusers has the form's pipeline for each. A

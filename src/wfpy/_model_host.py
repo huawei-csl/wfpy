@@ -139,6 +139,7 @@ ERROR_CODES = (
     "in-flight",
     "hub-unreachable",
     "not-on-the-hub",
+    "no-access",
     "failed",
 )
 
@@ -149,12 +150,6 @@ AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg")
 #: ``_generation_runtime.KINDS`` says them (this file imports nothing of
 #: wfpy; `tests/test_agent_transports_feature.py` holds the two equal).
 KIND_EXTS = {"image": IMAGE_EXTS, "video": VIDEO_EXTS, "audio": AUDIO_EXTS}
-#: Why the diffusers engine refuses an audio agent's model in this version
-#: (``_generation_runtime.KINDS["audio"].status``'s note says the same).
-_NO_SOUND = (
-    "the diffusers engine of this version makes no sound: an audio agent runs on the fake "
-    "engine (model='fake')"
-)
 
 #: How long a fake step or load told to block (a negative time) blocks: long
 #: past any test's limit, and still an end, so a host nobody stops ends too.
@@ -574,9 +569,10 @@ class FakeEngine(Engine):
     16 kHz, ``options["seconds"]`` long (2 s where not given). Its table's
     keys make it slow, fail or die on cue: ``load_ms`` and ``step_ms`` (a
     negative time blocks), ``decode_ms`` (the time after the last step,
-    which a cancel does not end, as a pipeline's decode), ``release_ms``, ``fail`` with ``fail_at``, ``crash_at_step``,
-    ``ignore_cancel``, ``stdout_noise``, ``look_ms`` (a load's look at its
-    LoRAs' files); ``gate`` (a folder) with ``gated``
+    which a cancel does not end, as a pipeline's decode), ``release_ms``,
+    ``fail`` with ``fail_at``, ``crash_at_step``, ``ignore_cancel``,
+    ``stdout_noise``, ``look_ms`` (a load's look at its LoRAs' files);
+    ``gate`` (a folder) with ``gated``
     (some of ``load``, ``generate``, ``release``, by commas) stops it at
     those points until a test opens them (``_gate``). ``weights_mb`` and
     ``call_mb`` are
@@ -887,17 +883,7 @@ def _write_wav(path: str, seconds: float, pitch: float, text: str) -> int:
                     *(round(16383 * math.sin(step * (start + i))) for i in range(count)),
                 )
             )
-    comment = text.encode("ascii", "replace") + b"\x00"
-    if len(comment) % 2:
-        comment += b"\x00"
-    chunk = b"ICMT" + struct.pack("<I", len(comment)) + comment
-    listed = b"LIST" + struct.pack("<I", 4 + len(chunk)) + b"INFO" + chunk
-    with open(path, "r+b") as fp:
-        fp.seek(0, os.SEEK_END)
-        fp.write(listed)
-        size = fp.tell()
-        fp.seek(4)
-        fp.write(struct.pack("<I", size - 8))
+    _append_wav_comment(path, text)
     return samples
 
 
@@ -1631,9 +1617,6 @@ class DiffusersEngine(Engine):
         kind = str(request.get("kind") or "image")
         if kind not in KIND_EXTS:
             raise HostError("bad-request", f"kind {kind!r} is none of {', '.join(KIND_EXTS)}")
-        if kind == "audio":
-            # Before the model's files are looked for, or downloaded.
-            raise HostError("unsupported-pipeline", f"{label}: {_NO_SOUND}")
         device = self._device(host)
         offload = str(request.get("offload") or "none")
         if offload not in _OFFLOADS:
@@ -1655,7 +1638,7 @@ class DiffusersEngine(Engine):
         named = getattr(diffusers, str(index.get("_class_name")))
         _check_kind(named, kind, label)
         _check_reference(diffusers, request, folder, index, label)
-        _check_packages(host, request, named.__name__, label)
+        _check_packages(host, request, named.__name__, label, index)
         parts = _part_dtypes(request, device, named.__name__, components, label)
         _check_tokenizers(host, folder, index, label)
         if not os.path.isabs(str(request.get("model") or "")):
@@ -1692,11 +1675,14 @@ class DiffusersEngine(Engine):
         pipe: Any = None
         failed: HostError | None = None
         try:
-            if kind == "video":
+            if kind in ("video", "audio"):
                 pipe = named.from_pretrained(folder, **kwargs)
             else:
                 pipe = diffusers.AutoPipelineForText2Image.from_pretrained(folder, **kwargs)
-            _check_cancellable(pipe, label)
+            if kind == "audio":
+                _check_sound_cancellable(pipe, label)
+            else:
+                _check_cancellable(pipe, label)
             pipe.set_progress_bar_config(disable=True)
             if offload == "none":
                 pipe.to(device)
@@ -1758,6 +1744,8 @@ class DiffusersEngine(Engine):
     ) -> dict[str, Any]:
         if model.kind == "video":
             return self._generate_video(model, request, cancel, on_step)
+        if model.kind == "audio":
+            return self._generate_audio(model, request, cancel, on_step)
         torch = self._torch
         inputs = {str(role): str(path) for role, path in (request.get("inputs") or {}).items()}
         form = _FORMS.get(frozenset(inputs))
@@ -2115,6 +2103,159 @@ class DiffusersEngine(Engine):
                 reply["overBudget"] = past
         return reply
 
+    def _generate_audio(
+        self,
+        model: DiffusersModel,
+        request: dict[str, Any],
+        cancel: Request,
+        on_step: Callable[[int, int], None],
+    ) -> dict[str, Any]:
+        """A sound for each output port, each a call of the pipeline the model
+        names with the port's seed (``num_waveforms_per_prompt`` 1): its
+        length ``options["seconds"]`` (the pipeline's own where not given),
+        written from the waveform the call gives at the rate its VAE says.
+        A cancel ends it at the end of a step (the call's ``callback``), or
+        between two ports; a port's file is written only once every check of
+        its sound has passed, and none is left if the generation ends early."""
+        torch = self._torch
+        pipe = model.pipelines[model.base]
+        name = type(pipe).__name__
+        if request.get("inputs"):
+            raise HostError(
+                "bad-options",
+                f"{name} makes a sound from text: an audio agent takes no image input",
+            )
+        if request.get("loras"):
+            raise HostError(
+                "bad-options", "a sound model takes no LoRA in this version of wfpy: remove "
+                "options['loras'] from the audio agent",
+            )  # fmt: skip
+        options = dict(request.get("options") or {})
+        unknown = sorted(set(options) - set(_AUDIO_OPTIONS))
+        if unknown:
+            raise HostError(
+                "bad-options",
+                f"the diffusers engine takes no option {', '.join(unknown)} for a sound; it "
+                f"takes {', '.join(_AUDIO_OPTIONS)}",
+            )
+        outputs = list(request.get("outputs") or [])
+        _check_sound_writer(model.host, outputs)
+        # Every call is made, and so checked, before the first runs.
+        calls = [
+            _audio_call(pipe, request, options, output, model.device, torch) for output in outputs
+        ]
+        rate = _sampling_rate(pipe)
+        # The shift's scheduler is this generation's: the model's own comes
+        # back after it, however it ends.
+        shifted = _shifted(pipe, options)
+        own = pipe.scheduler if shifted is not None else None
+        if shifted is not None:
+            pipe.scheduler = shifted
+        peak = _Peak(torch, model.device)
+        oom = _oom_types(torch)
+        count = len(outputs)
+        written: list[dict[str, Any]] = []
+        steps: Any = None
+        try:
+            for index, (output, call) in enumerate(zip(outputs, calls)):
+                if cancel.cancelled.is_set():
+                    raise Cancelled()
+                began = time.monotonic()
+                stepped = [False]
+                total = int(
+                    call.get("num_inference_steps") or _default_of(pipe, "num_inference_steps") or 0
+                )
+
+                def callback(
+                    step: int,
+                    timestep: Any,
+                    latents: Any,
+                    index: int = index,
+                    total: int = total,
+                    stepped: list[bool] = stepped,
+                ) -> None:
+                    # The pipeline's older callback, after each step: a
+                    # cancel raises here, before the decode.
+                    stepped[0] = True
+                    peak.sample()
+                    on_step(index * total + int(step) + 1, total * count)
+
+                if "callback_on_step_end" in _call_parameters(pipe):
+
+                    def step_end(
+                        pipeline: Any, step: int, timestep: Any, tensors: dict[str, Any],
+                        callback: Any = callback,
+                    ) -> Any:  # fmt: skip
+                        callback(step, timestep, None)
+                        return tensors
+
+                    call["callback_on_step_end"] = step_end
+                else:
+                    call["callback"] = callback
+                    call["callback_steps"] = 1
+                failed: HostError | None = None
+                try:
+                    result = pipe(**call)
+                except (Cancelled, HostError):
+                    raise
+                except oom as exc:
+                    said = _oom_message(
+                        model.host, model.device, "generating with", _name_of(model), exc, model
+                    )
+                    failed = HostError("out-of-memory", said, untrusted=True)
+                except ValueError as exc:
+                    if stepped[0]:
+                        failed = HostError(
+                            "failed", f"{name} raised ValueError: {exc}", untrusted=True
+                        )
+                    else:
+                        failed = HostError("bad-options", f"{name} refused the options: {exc}")
+                except Exception as exc:  # noqa: BLE001 - the pipeline is not called again
+                    traceback.print_exc()
+                    said = f"{name} raised {type(exc).__name__}: {exc}"
+                    failed = HostError("failed", said, untrusted=True)
+                if failed is not None:
+                    raise failed
+                audios = getattr(result, "audios", None)
+                del result
+                if audios is None or len(audios) < 1:
+                    raise HostError("failed", f"{name} made no sound for output {output['port']!r}")
+                channels = _waveform_rows(audios[0])
+                del audios
+                _check_sound(channels, output, model, name, rate)
+                steps = getattr(pipe, "num_timesteps", None) or total or None
+                item = _write_sound(channels, rate, output, request, options, model.label, steps)
+                item["ms"] = int((time.monotonic() - began) * 1000)
+                written.append(item)
+                del channels
+        except BaseException:
+            # A generation that ends without its every sound delivers none.
+            for item in written:
+                try:
+                    os.remove(item["path"])
+                except OSError:
+                    pass
+            raise
+        finally:
+            if shifted is not None:
+                pipe.scheduler = own
+        reply: dict[str, Any] = {"outputs": written, "steps": steps, "pipeline": name}
+        unused = _negative_prompt_unused(pipe, request, calls[0] if calls else None)
+        if unused is not None:
+            reply["negativePromptUnused"] = unused
+        if peak.measured:
+            added = peak.added_mb()
+            if model.offload == "none":
+                model.call_mb = max(model.call_mb or 0, added)
+                reply["peakMb"] = model.device_weights_mb + added
+            past = _past_the_budget(model.host, torch, model.device, peak)
+            if past is not None or _gives_its_cache_back(model.host, peak):
+                _free_memory(torch, model.device)
+            if past is not None:
+                _held_after(past, torch, model.device)
+                reply["overBudget"] = past
+        return reply
+
     def release(self, model: Any) -> None:
         model.pipelines.clear()
         model.adapters.clear()
@@ -2306,7 +2447,7 @@ class DiffusersEngine(Engine):
                     }
             index = _model_index(str(folder), label)
             _check_reference(self._diffusers, request, str(folder), index, label)
-            _check_packages(host, request, str(index.get("_class_name")), label)
+            _check_packages(host, request, str(index.get("_class_name")), label, index)
             dtype = _dtype_name(str(request.get("dtype") or "auto"), device)
             components = list(_components(index))
             parts = _part_dtypes(
@@ -2472,12 +2613,19 @@ _NO_SAFETENSORS = "Could not find the necessary `safetensors` weights"
 _REMOTE_CODE = "Pass `trust_remote_code=True`"
 
 
-def _download_failure(exc: BaseException) -> tuple[str, str]:
+def _download_failure(
+    exc: BaseException, request: dict[str, Any] | None = None
+) -> tuple[str, str]:
     """The error code and message of a failed download or look into the
     cache: a model without safetensors weights, or one that asks for code of
-    its own, is unsafe; anything else is the download's failure, with what
-    caused it (the network's error, which diffusers chains)."""
+    its own, is unsafe; a gated one whose files the hub refused is
+    ``no-access``, in words that say what to do (`gated_said`); anything
+    else is the download's failure, with what caused it (the network's
+    error, which diffusers chains)."""
     text = f"{type(exc).__name__}: {exc}"
+    if request is not None and _gated(exc):
+        said = gated_said(str(request.get("model")), request.get("tokenEnv"))
+        return "no-access", f"{said} Detail: {_first_line(exc)}"
     cause = exc.__cause__ or exc.__context__
     if cause is not None and str(cause) and str(cause) not in text:
         text += f" (because of {type(cause).__name__}: {cause})"
@@ -3719,6 +3867,20 @@ def _check_cancellable(pipe: Any, label: str) -> None:
         )
 
 
+def _check_sound_cancellable(pipe: Any, label: str) -> None:
+    """Refuse a sound pipeline that cannot be cancelled between its steps:
+    its call takes neither ``callback_on_step_end`` nor the older
+    ``callback`` with ``callback_steps`` (Stable Audio's, AudioLDM's)."""
+    params = _call_parameters(pipe)
+    if "callback_on_step_end" in params or ("callback" in params and "callback_steps" in params):
+        return
+    raise HostError(
+        "unsupported-pipeline",
+        f"{label}: {_class_name(pipe)} takes no callback at its steps, so a generation could "
+        "not be cancelled between its steps, and wfpy runs only pipelines that can be",
+    )
+
+
 def _call_parameters(pipe: Any) -> Any:
     """The parameters of a pipeline's call, of a pipeline or of its class;
     none where they cannot be read."""
@@ -3771,7 +3933,16 @@ def _check_kind(named: Any, kind: str, label: str) -> None:
     be cancellable between its steps; an image agent's must not make
     frames. A load's check, and ``wfpy models search`` and ``inspect``'s."""
     if kind == "audio":
-        raise HostError("unsupported-pipeline", f"{label}: {_NO_SOUND}")
+        if not _makes_sound(named):
+            what = "a video model" if _makes_frames(named) else "an image model"
+            raise HostError(
+                "unsupported-pipeline",
+                f"{label}: the agent's output ports are sounds, but this is {what} "
+                f"({named.__name__}). Give the agent a sound model, or output ports of "
+                f"{'video' if _makes_frames(named) else 'image'}s.",
+            )
+        _check_sound_cancellable(named, label)
+        return
     if _makes_sound(named):
         raise HostError(
             "unsupported-pipeline",
@@ -4142,6 +4313,280 @@ def _video_call(
     return call, fps, origin
 
 
+#: The options the engine maps onto a sound pipeline's call.
+_AUDIO_OPTIONS = ("seconds", "steps", "guidance", "shift", "extra")
+#: The longest sound a request may ask of a port, in seconds: a bound on
+#: what one generation writes (`SOUND_MAX_BYTES` holds the file's), far
+#: above any model's own (Stable Audio Open's is 47.55 s).
+SOUND_MAX_SECONDS = 600
+#: The most bytes one sound's samples may take (16-bit): 600 s of 8
+#: channels at 48 kHz is 460,800,000.
+SOUND_MAX_BYTES = 512 * 1024 * 1024
+#: The most seconds ffmpeg may take to write one sound in a compressed
+#: format.
+SOUND_ENCODE_S = 300
+
+
+def _audio_call(
+    pipe: Any,
+    request: dict[str, Any],
+    options: dict[str, Any],
+    output: dict[str, Any],
+    device: str,
+    torch: Any,
+) -> dict[str, Any]:
+    """The call of a sound pipeline that makes one output, by the call's
+    signature: its length in seconds under the argument its class takes
+    (`_SECONDS_ARGUMENTS`; the pipeline's own length where the agent gives
+    none), steps, guidance, the negative prompt, one waveform, its own
+    seed. An option the call does not take is refused."""
+    params = _call_parameters(pipe)
+    name = type(pipe).__name__
+    call: dict[str, Any] = {"prompt": str(request.get("prompt") or "")}
+
+    def put(arg: str, value: Any, given_by: str) -> None:
+        if arg not in params:
+            raise HostError("bad-options", f"{name} takes no {arg}, which {given_by} gives")
+        call[arg] = value
+
+    if request.get("negativePrompt") is not None:
+        put("negative_prompt", str(request["negativePrompt"]), "the negative prompt")
+    if "seconds" in options:
+        seconds = float(options["seconds"])
+        if not 0 < seconds <= SOUND_MAX_SECONDS:
+            raise HostError(
+                "bad-options",
+                f"options['seconds'] is {seconds:g}, and wfpy writes a sound of more than 0 and "
+                f"at most {SOUND_MAX_SECONDS} seconds: give a length within that",
+            )
+        arg = next(a for a in _SECONDS_ARGUMENTS if a in params)
+        call[arg] = seconds
+    if "steps" in options:
+        put("num_inference_steps", int(options["steps"]), "options['steps']")
+    if "guidance" in options:
+        put("guidance_scale", float(options["guidance"]), "options['guidance']")
+    if "num_waveforms_per_prompt" in params:
+        call["num_waveforms_per_prompt"] = 1
+    call["generator"] = torch.Generator(device=device).manual_seed(int(output["seed"]))
+    if "output_type" in params:
+        # A tensor: its samples read with no other library (`_waveform_rows`).
+        call["output_type"] = "pt"
+    _put_extra(call, params, name, options)
+    return call
+
+
+def _default_of(pipe: Any, arg: str) -> Any:
+    """The default of an argument of a pipeline's call, or None."""
+    param = _call_parameters(pipe).get(arg)
+    if param is None or param.default is inspect.Parameter.empty:
+        return None
+    return param.default
+
+
+def _sampling_rate(pipe: Any) -> int:
+    """The rate of a sound pipeline's waveforms: its VAE's (Stable Audio's
+    ``AutoencoderOobleck.sampling_rate``, its config's), else its vocoder's
+    (AudioLDM's)."""
+    for part in ("vae", "vocoder"):
+        module = getattr(pipe, part, None)
+        if module is None:
+            continue
+        rate = getattr(module, "sampling_rate", None)
+        if rate is None:
+            config = getattr(module, "config", None)
+            rate = getattr(config, "sampling_rate", None)
+            if rate is None and isinstance(config, dict):
+                rate = config.get("sampling_rate")
+        if isinstance(rate, int) and rate > 0:
+            return rate
+    raise HostError(
+        "unsupported-pipeline",
+        f"{type(pipe).__name__} says no sampling rate (its vae's or vocoder's sampling_rate), so "
+        "its sound could not be written",
+    )
+
+
+def _waveform_rows(waveform: Any) -> list[list[float]]:
+    """One waveform of a call's ``audios`` as a list of channels, each a
+    list of samples: a tensor of (channels, samples), or of (samples,) for
+    a mono pipeline (AudioLDM's), read by ``tolist`` (no numpy needed)."""
+    read = waveform.float().cpu().tolist() if hasattr(waveform, "cpu") else list(waveform)
+    if read and not isinstance(read[0], list):
+        read = [read]
+    return [[float(v) for v in row] for row in read]
+
+
+def _check_sound(
+    channels: list[list[float]], output: dict[str, Any], model: Any, name: str, rate: int
+) -> None:
+    """Refuse (``blank-output``) a sound whose samples are not finite, or are
+    all silent: what a pipeline makes, without an error, of numbers that
+    were not finite at its dtype. The model is kept; nothing is written."""
+    samples = sum(len(row) for row in channels)
+    if samples == 0:
+        raise HostError("failed", f"{name} made a sound of no sample for output {output['port']!r}")
+    if samples * 2 > SOUND_MAX_BYTES:
+        raise HostError(
+            "bad-options",
+            f"{name} made a sound of {samples} samples for output {output['port']!r}, more than "
+            f"wfpy writes ({SOUND_MAX_BYTES // (1024 * 1024)} MiB): give a shorter "
+            "options['seconds']",
+        )
+    finite = all(math.isfinite(v) for row in channels for v in row)
+    loudest = max((abs(v) for row in channels for v in row), default=0.0) if finite else 0.0
+    if finite and loudest > SILENT:
+        return
+    table = _name_of(model)
+    what = "numbers that are not finite" if not finite else "silence"
+    raise HostError(
+        "blank-output",
+        f"output port {output.get('port')!r} got {what} from the model, and it was not "
+        f"delivered. The model's numbers were not finite at {_dtype_of(model)}: set dtype = "
+        f'"float32" in [models.{table}]. The model stays loaded. Detail: {name} made '
+        f"{len(channels)} channels of {len(channels[0]) / rate:g} s at {rate} Hz, the loudest "
+        f"sample {loudest:g}",
+    )
+
+
+#: The loudest sample, of a full scale of 1, below which a sound is silence:
+#: one step of a 16-bit file.
+SILENT = 1.0 / 32768
+
+
+def _check_sound_writer(host: Host, outputs: list[dict[str, Any]]) -> None:
+    """Refuse (``engine-missing``), before any step, a .flac, .mp3 or .ogg
+    output on an interpreter without imageio-ffmpeg's ffmpeg, which writes
+    them; a .wav is written by the standard library."""
+    exts = sorted(
+        {str(o.get("ext") or os.path.splitext(str(o.get("path")))[1]).lower() for o in outputs}
+        - {".wav"}
+    )
+    if not exts:
+        return
+    try:
+        importlib.import_module("imageio_ffmpeg").get_ffmpeg_exe()
+        return
+    except Exception as exc:  # noqa: BLE001 - said as the detail
+        why = f"{type(exc).__name__}: {_first_line(exc)}"
+    raise HostError(
+        "engine-missing",
+        f"model host '{host.name}' cannot write a {' or '.join(exts)} file: it has no ffmpeg. "
+        f"Install it with: {sys.executable} -m pip install imageio-ffmpeg, or give the output "
+        f"port the extension .wav, which wfpy writes itself. Detail: {why}",
+    )
+
+
+def _write_sound(
+    channels: list[list[float]],
+    rate: int,
+    output: dict[str, Any],
+    request: dict[str, Any],
+    options: dict[str, Any],
+    label: str,
+    steps: Any,
+) -> dict[str, Any]:
+    """Write one sound at the path the request gives: a 16-bit WAV of its
+    channels at ``rate`` by the standard library, with the generation's
+    facts in its ``LIST``/``ICMT`` chunk; a .flac, .mp3 or .ogg made of it by
+    imageio-ffmpeg's ffmpeg, the facts its ``comment``. Written beside its
+    name as a hidden part and renamed, so that a path is a whole file or
+    none."""
+    import array
+    import subprocess
+    import wave
+
+    path = str(output["path"])
+    ext = os.path.splitext(path)[1].lower()
+    facts = json.dumps(
+        {
+            "model": label,
+            "prompt": request.get("prompt", ""),
+            "negativePrompt": request.get("negativePrompt"),
+            "seed": int(output["seed"]),
+            "steps": steps,
+            "port": output.get("port"),
+            **{key: options[key] for key in ("seconds", "guidance", "extra") if key in options},
+            **(request.get("parameters") or {}),
+        },
+        sort_keys=True,
+    )
+    folder, base = os.path.split(path)
+    part = os.path.join(folder, f".{base}.wfpy-part.wav")
+    length = len(channels[0])
+    count = len(channels)
+    try:
+        with wave.open(part, "wb") as out:
+            out.setnchannels(count)
+            out.setsampwidth(2)
+            out.setframerate(rate)
+            second = rate
+            for start in range(0, length, second):
+                block = array.array("h")
+                for i in range(start, min(length, start + second)):
+                    for row in channels:
+                        v = row[i]
+                        block.append(round(32767 * (1.0 if v > 1.0 else -1.0 if v < -1.0 else v)))
+                if sys.byteorder == "big":
+                    block.byteswap()
+                out.writeframes(block.tobytes())
+        if ext == ".wav":
+            _append_wav_comment(part, facts)
+            os.replace(part, path)
+        else:
+            ffmpeg = importlib.import_module("imageio_ffmpeg").get_ffmpeg_exe()
+            made = os.path.join(folder, f".{base}.wfpy-part{ext}")
+            try:
+                ran = subprocess.run(
+                    [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", part,
+                     "-metadata", f"comment={facts}", made],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    timeout=SOUND_ENCODE_S,
+                )  # fmt: skip
+                if ran.returncode != 0 or not os.path.isfile(made):
+                    said = (ran.stderr or "").strip().splitlines()
+                    raise HostError(
+                        "failed",
+                        f"output port {output.get('port')!r}: the host's ffmpeg could not write "
+                        f"a {ext} file. Give the port the extension .wav, which wfpy writes "
+                        f"itself. Detail: ffmpeg ended with {ran.returncode}: "
+                        f"{said[-1] if said else 'no error text'}",
+                    )
+                os.replace(made, path)
+            finally:
+                if os.path.exists(made):
+                    os.remove(made)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+    return {
+        "port": output.get("port"),
+        "path": path,
+        "seconds": round(length / rate, 6),
+        "sampleRate": rate,
+        "channels": count,
+        "samples": length,
+        "format": ext.lstrip("."),
+        "seed": int(output["seed"]),
+        "bytes": os.path.getsize(path),
+    }
+
+
+def _append_wav_comment(path: str, text: str) -> None:
+    """Append a ``LIST``/``INFO``/``ICMT`` chunk of ``text`` to a WAV file,
+    and its RIFF size, as the fake engine's file has it."""
+    comment = text.encode("ascii", "replace") + b"\x00"
+    if len(comment) % 2:
+        comment += b"\x00"
+    chunk = b"ICMT" + struct.pack("<I", len(comment)) + comment
+    listed = b"LIST" + struct.pack("<I", 4 + len(chunk)) + b"INFO" + chunk
+    with open(path, "r+b") as fp:
+        fp.seek(0, os.SEEK_END)
+        fp.write(listed)
+        size = fp.tell()
+        fp.seek(4)
+        fp.write(struct.pack("<I", size - 8))
+
+
 def _frames_rule(pipe: Any) -> str | None:
     """Which frame counts a video pipeline gives back as asked, in words a
     user can plan with, where it holds for every count; None where wfpy
@@ -4233,6 +4678,38 @@ CLASS_PACKAGES: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
+#: The components a model's ``model_index.json`` may name whose class
+#: diffusers guards behind a package: without it, the library's class is a
+#: stand-in that raises ``ImportError`` when the load makes it
+#: (``utils/dummy_torch_and_torchsde_objects.py``), after the parts before
+#: it are read. Stable Audio Open's scheduler is one. Said before the load,
+#: and before a download, as `CLASS_PACKAGES` is; the drift check holds each
+#: entry to the library's stand-in and its backends.
+COMPONENT_PACKAGES: dict[str, tuple[tuple[str, str], ...]] = {
+    "CosineDPMSolverMultistepScheduler": (("torchsde", "torchsde"),),
+    "DPMSolverSDEScheduler": (("torchsde", "torchsde"),),
+}
+
+
+def _component_classes(index: Any) -> list[str]:
+    """The classes of the components a ``model_index.json`` names that
+    `COMPONENT_PACKAGES` holds."""
+    if not isinstance(index, dict):
+        return []
+    named = {
+        value[1]
+        for value in index.values()
+        if isinstance(value, list) and len(value) == 2 and isinstance(value[1], str)
+    }
+    return sorted(named & set(COMPONENT_PACKAGES))
+
+
+def _packages_of(cls: str) -> tuple[tuple[str, str], ...]:
+    """What a pipeline class (`CLASS_PACKAGES`) or a component's class
+    (`COMPONENT_PACKAGES`) needs beyond the engine's packages."""
+    return CLASS_PACKAGES.get(cls, ()) or COMPONENT_PACKAGES.get(cls, ())
+
+
 def _classes_loaded(request: dict[str, Any], name: str) -> list[str]:
     """The pipeline classes a load of ``request`` makes of a model whose
     class is ``name``: its own, and its image-to-video form where an agent
@@ -4243,14 +4720,17 @@ def _classes_loaded(request: dict[str, Any], name: str) -> list[str]:
     return [name]
 
 
-def packages_needed(request: dict[str, Any], name: str) -> list[dict[str, str]]:
+def packages_needed(
+    request: dict[str, Any], name: str, index: Any = None
+) -> list[dict[str, str]]:
     """What the classes a load of ``request`` makes of a model of the class
-    ``name`` need beyond the engine's packages (`CLASS_PACKAGES`): one
-    ``{"class", "module", "package"}`` each."""
+    ``name`` need beyond the engine's packages (`CLASS_PACKAGES`), and the
+    components its ``index`` names (`COMPONENT_PACKAGES`): one ``{"class",
+    "module", "package"}`` each."""
     return [
         {"class": cls, "module": module, "package": dist}
-        for cls in _classes_loaded(request, name)
-        for module, dist in CLASS_PACKAGES.get(cls, ())
+        for cls in _classes_loaded(request, name) + _component_classes(index)
+        for module, dist in _packages_of(cls)
     ]
 
 
@@ -4280,7 +4760,7 @@ def packages_lacking(classes: list[str], host_name: str) -> dict[str, Any] | Non
     missing = [
         {"class": cls, "package": dist}
         for cls in classes
-        for module, dist in CLASS_PACKAGES.get(cls, ())
+        for module, dist in _packages_of(cls)
         if not _found(module)
     ]
     if not missing:
@@ -4288,6 +4768,22 @@ def packages_lacking(classes: list[str], host_name: str) -> dict[str, Any] | Non
     dists = sorted({n["package"] for n in missing})
     classes = sorted({n["class"] for n in missing})
     are = "is" if len(dists) == 1 else "are"
+    parts = [c for c in classes if c in COMPONENT_PACKAGES]
+    if parts:
+        # A component's class: the library's stand-in raises at the load.
+        return {
+            "case": "package",
+            "packages": dists,
+            "host": host_name,
+            "python": sys.executable,
+            "install": f"{sys.executable} -m pip install {' '.join(dists)}",
+            "fix": f"Install it in the Python of model host '{host_name}'.",
+            "detail": (
+                f"{' and '.join(dists)} {are} not installed for {sys.executable}. The model's "
+                f"{' and '.join(parts)} needs it, and without it diffusers makes a stand-in of "
+                "that class that raises ImportError at the load."
+            ),
+        }
     return {
         "case": "package",
         "packages": dists,
@@ -4332,10 +4828,13 @@ def _import_classes(
             ) from None
 
 
-def _check_packages(host: Host, request: dict[str, Any], name: str, label: str) -> None:
+def _check_packages(
+    host: Host, request: dict[str, Any], name: str, label: str, index: Any = None
+) -> None:
     """Refuse (``engine-missing``), before any weight is read, a load or an
-    estimate whose classes call a package this interpreter lacks."""
-    said = packages_refused([name], label, host.name)
+    estimate whose classes call a package this interpreter lacks, or whose
+    components' classes need one (`COMPONENT_PACKAGES`)."""
+    said = packages_refused([name, *_component_classes(index)], label, host.name)
     for form in _classes_loaded(request, name)[1:]:
         said = said or packages_refused([form], label, host.name, _TO_VIDEO_FROM_A_PICTURE)
     if said is not None:
@@ -4571,14 +5070,15 @@ def refused_before_load(
             part = next((p for p in parts if p not in takes), parts[0] if parts else "")
             said.add("dtype", exc.message, case="part-takes-no-dtype", part=part, takes=takes,
                      dtype=str((request.get("dtypeParts") or {}).get(part) or ""))  # fmt: skip
-    if packages_needed(request, name):
+    if packages_needed(request, name, index):
         if host_name is None:
             return None
-        # The model's own class: every load of it; its image-to-video form,
-        # an agent that gives it a reference (below).
-        lacking = packages_lacking([name], host_name)
+        # The model's own class and its components: every load of it; its
+        # image-to-video form, an agent that gives it a reference (below).
+        own = [name, *_component_classes(index)]
+        lacking = packages_lacking(own, host_name)
         if lacking is not None:
-            said.add("packages", packages_refused([name], label, host_name) or "", **lacking)
+            said.add("packages", packages_refused(own, label, host_name) or "", **lacking)
     if IMAGE_TO_VIDEO not in list(request.get("forms") or []):
         return said
     if name not in VIDEO_IMAGE_FORMS:
@@ -5004,8 +5504,9 @@ def _check_not_blank(
 
 #: The pipelines that decide inside their call whether they run
 #: classifier-free guidance, by ``do_classifier_free_guidance = guidance_scale
-#: > 1.0``, and have no attribute that says it: CogVideoX's.
-_GUIDED_ABOVE_ONE = ("CogVideoX",)
+#: > 1.0``, and have no attribute that says it: CogVideoX's and Stable
+#: Audio's (the drift check holds the line in each).
+_GUIDED_ABOVE_ONE = ("CogVideoX", "StableAudio")
 
 
 def _tiles(vae: Any) -> bool:
@@ -5907,7 +6408,7 @@ def _download_main(host: int) -> None:
         answer = {"ok": True, "path": "", "planned": tally.state() if tally else None}
     except BaseException as exc:  # noqa: BLE001 - said to the host, whatever it is
         traceback.print_exc()
-        code, message = _download_failure(exc)
+        code, message = _download_failure(exc, request)
         if len(message) > MAX_ERROR_CHARS:
             half = MAX_ERROR_CHARS // 2
             message = message[:half] + " [cut] " + message[-half:]
@@ -6949,6 +7450,47 @@ def _class_names(exc: BaseException) -> list[str]:
     return [cls.__name__ for cls in type(exc).__mro__]
 
 
+def _gated(exc: BaseException | None) -> bool:
+    """Whether the hub refused a gated repository's file (its 401 without a
+    token, its 403 with the token of an account that did not accept the
+    model's conditions): a ``GatedRepoError`` in the error or what it was
+    raised from (diffusers chains the hub's error under its own)."""
+    seen = 0
+    while exc is not None and seen < 8:
+        if "GatedRepoError" in _class_names(exc):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
+def gated_said(model: str, token_env: Any, option: bool = False) -> str:
+    """What a person reads when the hub refused a gated model's files: the
+    model first, then what to do, in the order it is done; with ``option``,
+    the variable is named by ``--token-env`` (``inspect``, ``search``), else
+    by the model's table. The token's value is never said, only the name of
+    the variable that holds it."""
+    page = f"https://huggingface.co/{model}"
+    name = (
+        "give its name to --token-env: --token-env HF_TOKEN"
+        if option
+        else 'name that variable in the model\'s table: token_env = "HF_TOKEN"'
+    )
+    if token_env:
+        return (
+            f"The hub refused the token in {token_env} for the model {model}. The account "
+            f"that token belongs to has not accepted the model's licence, or the token cannot "
+            f"read it. Open {page} while signed in as that account, and accept the licence. "
+            f"Then try again."
+        )
+    return (
+        f"The model {model} is gated: the hub gives its files only to an account that "
+        f"accepted its licence, and wfpy sent no token. Open {page} while signed in, and "
+        f"accept the licence. Then make a read token at https://huggingface.co/settings/tokens, "
+        f"put it in a variable of the host's environment (HF_TOKEN, for example), and {name}."
+    )
+
+
 def _hub_token(request: dict[str, Any], host: Any, label: str) -> Any:
     """The token ``inspect`` gives the hub, as a pull does: the value of the
     variable ``tokenEnv`` names (``--token-env``, a table's ``token_env``),
@@ -6968,13 +7510,21 @@ def _hub_token(request: dict[str, Any], host: Any, label: str) -> Any:
     return value
 
 
-def _hub_failure(exc: BaseException, what: str, host: Any) -> HostError:
+def _hub_failure(
+    exc: BaseException, what: str, host: Any, request: dict[str, Any] | None = None
+) -> HostError:
     """A question to the hub that failed, as an error the person reads in
     one line: ``hub-unreachable`` (offline, no network, a timeout),
+    ``no-access`` (a gated repository whose files the hub refused, said
+    before the no such repository its error class derives from),
     ``not-on-the-hub`` (no such repository or revision, which is what the
     hub says of a private one too), else ``failed`` with the hub's words."""
     names = _class_names(exc)
     first = _first_line(exc)
+    if _gated(exc):
+        model = str((request or {}).get("model") or what)
+        token_env = (request or {}).get("tokenEnv")
+        return HostError("no-access", f"{gated_said(model, token_env)} Detail: {first}")
     if "OfflineModeIsEnabled" in names:
         return HostError(
             "hub-unreachable",
@@ -7280,6 +7830,9 @@ def _hub_refusals(
     except HostError as exc:
         return f"the hub's files were not read: {exc.message}"
     except Exception as exc:  # noqa: BLE001 - not read, said
+        if _gated(exc):
+            said = gated_said(model, request.get("tokenEnv"))
+            return f"the hub's files were not read. {said} Detail: {_first_line(exc)}"
         return f"the hub's files were not read: {_first_line(exc)}"
 
     def configs() -> tuple[Any, list[Any], Any]:
@@ -7510,7 +8063,7 @@ def _hub_search(engine: Any, request: dict[str, Any], job: Job) -> dict[str, Any
     except HostError:
         raise
     except Exception as exc:  # noqa: BLE001 - said in one line
-        raise _hub_failure(exc, "the hub's listing", job.host) from None
+        raise _hub_failure(exc, "the hub's listing", job.host, request) from None
     rows = []
     for info in listed:
         name = _listed_class(info)
@@ -7585,7 +8138,7 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
             raise HostError(
                 "hub-unreachable", f"{model}: the hub did not answer within INFO_S = {INFO_S:g} s"
             ) from None
-        raise _hub_failure(exc, model, job.host) from None
+        raise _hub_failure(exc, model, job.host, request) from None
     commit = str(getattr(info, "sha", "") or "") or None
     sizes = {
         str(s.rfilename): getattr(s, "size", None) for s in getattr(info, "siblings", None) or []
@@ -7632,16 +8185,10 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
             index_refused = exc
         except Exception as exc:  # noqa: BLE001 - gated, or the hub gone: said
             if "GatedRepoError" in _class_names(exc):
-                index_why = (
-                    f"its files are read only with the token of an account that accepted its "
-                    f"conditions on the hub; the token in {request['tokenEnv']} was refused"
-                    if request.get("tokenEnv")
-                    else "its files are read only with the token of an account that accepted "
-                    "its conditions on the hub, and wfpy gave the hub none (--token-env)"
-                )
+                index_why = gated_said(model, request.get("tokenEnv"), option=True)
                 reply["access"] = "refused"
             else:
-                raise _hub_failure(exc, model, job.host) from None
+                raise _hub_failure(exc, model, job.host, request) from None
     pipeline = index.get("_class_name") if index is not None else _listed_class(info)
     reply["pipeline"] = pipeline if isinstance(pipeline, str) else None
     reply["pipelineFrom"] = (
@@ -7701,17 +8248,18 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
     if isinstance(pipeline, str):
         # What its class, and its image-to-video form, call beyond the
         # engine's packages, and whether this host's interpreter has it.
-        needs = packages_needed({"forms": [IMAGE_TO_VIDEO]}, pipeline)
+        needs = packages_needed({"forms": [IMAGE_TO_VIDEO]}, pipeline, index)
+        component_classes = _component_classes(index)
         reply["packages"] = [
             {
                 "class": n["class"],
-                "form": None if n["class"] == pipeline else IMAGE_TO_VIDEO,
+                "form": None if n["class"] in (pipeline, *component_classes) else IMAGE_TO_VIDEO,
                 "package": n["package"],
                 "installed": _found(n["module"]),
             }
             for n in needs
         ]
-        lacking = packages_refused([pipeline], label, job.host.name)
+        lacking = packages_refused([pipeline, *component_classes], label, job.host.name)
         if lacking is not None and checked["verdict"] == "runs":
             checked = {"verdict": "refused", "code": "engine-missing", "reason": lacking}
         # A form is refused as its load is: by its own class's packages, and

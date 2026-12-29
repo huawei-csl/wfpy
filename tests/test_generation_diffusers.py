@@ -114,13 +114,15 @@ def _venv(
     video: bool = True,
     sentencepiece: bool = True,
     ftfy: bool = True,
+    torchsde: bool = True,
 ) -> str:
     """A virtual environment of the interpreter that runs the tests, with
     no package; with ``stubs``, a ``.pth`` file puts the stand-ins on its
     path (a host runs with ``-I``, which reads no PYTHONPATH), peft's too
     unless ``peft`` is false, imageio's and imageio-ffmpeg's (the ``video``
     extra) unless ``video`` is, sentencepiece's and protobuf's unless
-    ``sentencepiece`` is, ftfy's unless ``ftfy`` is."""
+    ``sentencepiece`` is, ftfy's unless ``ftfy`` is, torchsde's unless
+    ``torchsde`` is."""
     subprocess.run(
         [sys.executable, "-m", "venv", "--without-pip", str(folder)],
         check=True,
@@ -140,6 +142,7 @@ def _venv(
         paths += [str(STUBS / "_video")] if video else []
         paths += [str(STUBS / "_sentencepiece")] if sentencepiece else []
         paths += [str(STUBS / "_ftfy")] if ftfy else []
+        paths += [str(STUBS / "_torchsde")] if torchsde else []
         Path(site, "wfpy_model_host_stubs.pth").write_text("".join(f"{p}\n" for p in paths))
     return str(python)
 
@@ -2290,8 +2293,10 @@ def test_a_token_is_sent_only_when_token_env_names_it(
         return
     with pytest.raises(ModelHostError) as err:
         _run(_flow(_illustrator()), tmp_path, source)
-    assert err.value.code == "download-failed"
+    assert err.value.code == "no-access"
+    assert "The model org/gated is gated" in str(err.value)
     assert "Access to model org/gated is restricted" in str(err.value)
+    assert "hf_good" not in str(err.value)
     assert {e["token"] for e in _events(tmp_path, "download")} == {False}
 
 
@@ -5444,6 +5449,11 @@ _HEADS = {
     ".webp": b"RIFF",
     ".mp4": b"\x00\x00\x00\x18ftypisom",
     ".gif": b"GIF89a",
+    ".wav": b"RIFF",
+    # The stand-in ffmpeg's heads (tests/model_host_stubs/bin/ffmpeg).
+    ".flac": b"fLaC",
+    ".mp3": b"ID3",
+    ".ogg": b"OggS",
 }
 
 
@@ -5452,26 +5462,25 @@ def test_each_kind_is_as_the_sidecar_s_feature_says_on_the_diffusers_engine(
 ) -> None:
     """A kind said ``available`` is made in each of its extensions (the
     image is saved by the extension, as Pillow does, a video by diffusers'
-    writers); one said ``notBuilt`` is refused before the run, as its note
-    says (and at its load, which
-    `test_the_engine_makes_no_sound_and_a_picture_agent_on_a_sound_model_is_told_so`
-    holds). Images and videos are available in this
-    version, and a sound is not built."""
+    writers, a sound by the standard library or the host's ffmpeg). Images,
+    videos and sounds are all available in this version."""
     kinds = gen.agent_transports()["transports"]["local"]["kinds"]
     assert {kind: said["status"] for kind, said in kinds.items()} == {
         "image": "available",
         "video": "available",
-        "audio": "notBuilt",
+        "audio": "available",
     }
-    models = _folder_model(tmp_path) + _video_model(tmp_path, "v")
-    source = _project(tmp_path, stub_python, models)
+    from test_generation_sound import FFMPEG, _audio_model
+
+    models = _folder_model(tmp_path) + _video_model(tmp_path, "v") + _audio_model(tmp_path, "a")
+    source = _project(tmp_path, stub_python, models, IMAGEIO_FFMPEG_EXE=FFMPEG)
     for kind, said in kinds.items():
         for ext in said["extensions"]:
-            model = "v" if kind == "video" else "m"
+            model = {"image": "m", "video": "v", "audio": "a"}[kind]
             options = {
                 "image": {},
                 "video": {"steps": 2, "frames": 5, "size": "64x48"},
-                "audio": {"seconds": 1},
+                "audio": {"seconds": 1, "steps": 2},
             }[kind]
             made = agent(prompt="{in.Subject}", transport="local", model=model, options=options)(
                 type(
@@ -5490,16 +5499,9 @@ def test_each_kind_is_as_the_sidecar_s_feature_says_on_the_diffusers_engine(
                 )
             )
             out_dir = tmp_path / "runs" / ext.lstrip(".")
-            if said["status"] == "available":
-                out = run(_flow(made), out_dir=str(out_dir), run_id="r", source_path=source)
-                assert Path(out["Image"][0]).read_bytes().startswith(_HEADS[ext]), ext
-                continue
-            from wfpy import connectors
-
-            with pytest.raises(connectors.Refusal) as refused:
-                run(_flow(made), out_dir=str(out_dir), run_id="r", source_path=source)
-            assert str(refused.value).endswith(gen.NO_SOUND), ext
-            assert said["note"].startswith(gen.NO_SOUND)
+            assert said["status"] == "available"
+            out = run(_flow(made), out_dir=str(out_dir), run_id="r", source_path=source)
+            assert Path(out["Image"][0]).read_bytes().startswith(_HEADS[ext]), ext
 
 
 def test_a_size_the_pipeline_cannot_make_is_bad_options_in_a_run(
@@ -6623,8 +6625,6 @@ def _video_pipeline(
         "LTXPipeline": ("AutoencoderKLLTXVideo", "LTXVideoTransformer3DModel"),
         "SanaVideoPipeline": ("AutoencoderKLWan", "SanaVideoTransformer3DModel"),
         "HunyuanVideo15Pipeline": ("AutoencoderKLCogVideoX", "HunyuanVideo15Transformer3DModel"),
-        # A sound pipeline of a video pipeline's modules (the stand-in's).
-        "StableAudioPipeline": ("AutoencoderKLCogVideoX", "CogVideoXTransformer3DModel"),
         "StableVideoDiffusionPipeline": (
             "AutoencoderKLTemporalDecoder",
             "UNetSpatioTemporalConditionModel",
@@ -7931,65 +7931,6 @@ def test_an_image_agent_on_a_video_model_is_told_so(tmp_path: Path, stub_python:
     assert "it is a video model (CogVideoXPipeline), and the agent's output ports are images" in (
         str(err.value)
     )
-
-
-def test_the_engine_makes_no_sound_and_a_picture_agent_on_a_sound_model_is_told_so(
-    tmp_path: Path, stub_python: str
-) -> None:
-    """The diffusers engine of this version makes no sound: an audio agent's
-    load is refused (``unsupported-pipeline``) before its model's files are
-    looked for, and an image or video agent naming a sound model (its call
-    takes a length in seconds) is told what it names; nothing is built."""
-    folder = _video_pipeline(tmp_path / "models" / "s", cls="StableAudioPipeline")
-    with _stub_host(tmp_path, stub_python) as host:
-        for request, said in (
-            (_load(tmp_path / "models" / "none", kind="audio", variant=None),
-             "the diffusers engine of this version makes no sound: an audio agent runs on the "
-             "fake engine (model='fake')"),
-            (_load(folder, variant=None),
-             "it is a sound model (StableAudioPipeline), and the agent's output ports are "
-             "images: give the agent audio output ports (.wav, .flac, .mp3, .ogg)"),
-            (_video_load(folder),
-             "it is a sound model (StableAudioPipeline), and the agent's output ports are "
-             "videos"),
-        ):  # fmt: skip
-            with pytest.raises(ModelHostError) as err:
-                host.request(request, timeout=60)
-            assert err.value.code == "unsupported-pipeline"
-            assert said in str(err.value), str(err.value)
-    assert _events(tmp_path, "from_pretrained") == []
-
-
-def test_an_audio_agent_on_a_real_model_refuses_the_run_and_models_needed_says_so(
-    tmp_path: Path, stub_python: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
-) -> None:
-    """The run is refused before its folder is made, naming the agent and
-    the engine's words; ``models needed`` says the agent ``unread`` with
-    ``refusesRun`` and ``startsRun`` false."""
-    from wfpy import connectors
-
-    source = _project(tmp_path, stub_python, _folder_model(tmp_path))
-    Path(source).write_text(
-        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
-        '@agent(prompt="rain", transport="local", model="m", options={"seconds": 2})\n'
-        "class Sound:\n    class Ports:\n"
-        '        Sound = Port[File](direction="out", ext=".wav")\n\n\n'
-        '@workflow(outputs={"Sound": File})\n'
-        "def sounds():\n    s = Sound()\n    connect(s.Sound, \"Sound\")\n"
-    )
-    namespace: dict[str, Any] = {}
-    exec(compile(Path(source).read_text(), source, "exec"), namespace)
-    with pytest.raises(connectors.Refusal) as err:
-        run(namespace["sounds"], out_dir=str(tmp_path / "out"), run_id="r", source_path=source)
-    assert str(err.value) == f"agent 's' (Sound), model 'm': {gen.NO_SOUND}"
-    assert not (tmp_path / "out").exists()
-    capsys.readouterr()
-    assert _cli(monkeypatch, "models", "needed", source, "--json") == 1
-    needed = json.loads(capsys.readouterr().out)
-    assert needed["startsRun"] is False and needed["needed"] == []
-    assert needed["unread"] == [
-        {"agent": "s", "model": "m", "reason": gen.NO_SOUND, "refusesRun": True}
-    ]
 
 
 def test_a_video_refuses_a_sampler_a_lora_and_the_engine_s_own_arguments(

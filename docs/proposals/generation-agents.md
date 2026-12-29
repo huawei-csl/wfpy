@@ -255,13 +255,11 @@ extension (`.wav`, `.flac`, `.mp3`, `.ogg`), or the decorator refuses the
 class. The kinds are one table (`_generation_runtime.KINDS`: each kind's
 extensions, its default `timeout_ms`, its status), which the checks, the
 sidecar's `agentTransports` and the static reading of a class read, and the
-host holds the same extensions (`_model_host.KIND_EXTS`). An audio agent is
-built in this version on the fake engine only: its `status` in
-`agentTransports` is `notBuilt`, and an audio agent on the diffusers engine
-refuses the run before it starts (`LocalModels.refuse_unknown`; `wfpy models
-needed` says it under `unread`, `refusesRun` true) and its load
-(`unsupported-pipeline`). An audio agent takes no image input and runs on
-`local` only.
+host holds the same extensions (`_model_host.KIND_EXTS`). An audio agent
+runs on the fake engine and on the diffusers engine (see Sound); its
+`status` in `agentTransports` is `available`. It takes no image input and
+runs on `local` only.
+
 
 ```python
 @agent(
@@ -430,7 +428,7 @@ The options are one dictionary, `options=`, checked when the class is made:
 | `frames` | int | `local`, video | the number of frames; a pipeline may make another count, and the run says the count written beside the count asked, with the rule where one holds for every count: CogVideoX gives back 1, 8, 9, 16, 17, ... (a multiple of 8, or one more) as asked, and changes any other (5 gives 8, 10 gives 9, 13 gives 16; see Video); the model's default if absent (49 for CogVideoX-2b) |
 | `fps` | int | `local`, video | frames per second of the file written, and the pipeline's `frame_rate` where its call takes one (LTX); without it, the call's `frame_rate` default (LTX's 25), else the rate diffusers' own example of the family writes (CogVideoX 8, Wan 16, Sana Video 16, Kandinsky 5 24, Motif 24; see Video), else 8, which the run line names as wfpy's default. A `.gif` holds a frame's time in hundredths of a second, truncated (`export_to_gif` writes `1000 // fps` ms): 8 fps is 12 hundredths, 8.33 in the file, 30 is 33.3, 60 is 100, and above 100 is refused; the run says the file's rate when it is not the one asked |
 | `vae_tiling` | bool, default true | `local`, video | whether the VAE decodes the frames in tiles; on unless the agent turns it off, since CogVideoX-2b's decode at its defaults does not fit a GPU of 32 GB untiled (see Video). For a video agent the model table's `vae_tiling = false` has no effect: the call's own default is on |
-| `seconds` | float, more than 0 | `local`, audio | the length of a sound, given to the call's argument of a length in seconds (`_SECONDS_ARGUMENTS`: `audio_end_in_s`, `audio_length_in_s`, `audio_duration_s`, `audio_duration`, `duration`); the pipeline's default if absent. The fake engine writes a mono 16-bit WAV at 16 kHz, 2 s where absent, at most 600 s |
+| `seconds` | float, more than 0 | `local`, audio | the length of a sound, given to the call's argument of a length in seconds (`_SECONDS_ARGUMENTS`: `audio_end_in_s`, `audio_length_in_s`, `audio_duration_s`, `audio_duration`, `duration`); the pipeline's default if absent (Stable Audio Open's longest, 47.55 s), at most 600 s (`SOUND_MAX_SECONDS`), a length past the model's longest refused in the pipeline's words (see Sound). The fake engine writes a mono 16-bit WAV at 16 kHz, 2 s where absent, at most 600 s |
 | `strength` | float, 0 to 1 | `local`, image and video | how far an image-to-image result goes from its reference |
 | `revision`, `variant` | str | `local` | the revision and the weight variant of a hub id named in `model=` |
 | `sampler` | str, a name of wfpy's table | `local`, image | the scheduler of one call (see Engines): `euler`, `euler-a`, `heun`, `dpm++-2m`, `dpm++-2m-karras`, `dpm++-2m-sde`, `dpm++-2m-sde-karras`, `unipc`, `ddim`, `lcm`; the model's own if absent |
@@ -1234,7 +1232,7 @@ Each code comes with a message written for the person who reads the run's log:
 | --- | --- |
 | `bad-request` | a request the host cannot read (a fault of wfpy) |
 | `bad-options` | the pipeline refused the options before its first step (a size or frame count it does not take), and the pipeline's message is quoted; or the engine refused them before the call (a size that is not a multiple of the pipeline's factor, a `strength` that leaves no step, one LoRA file under two names of `loras`). The model is kept |
-| `engine-missing` | the engine's packages cannot be imported by the host's interpreter; or a package one model or one output needs is missing, said before the load or the first step: `sentencepiece` and `protobuf` for a tokenizer that is one SentencePiece file (the `local` extra), `imageio` and `imageio-ffmpeg`, or an ffmpeg they can find, for an `.mp4` (the `video` extra) (see Video) |
+| `engine-missing` | the engine's packages cannot be imported by the host's interpreter; or a package one model or one output needs is missing, said before the load or the first step: `sentencepiece` and `protobuf` for a tokenizer that is one SentencePiece file (the `local` extra), `imageio` and `imageio-ffmpeg`, or an ffmpeg they can find, for an `.mp4` (the `video` extra) (see Video) or a `.flac`, `.mp3` or `.ogg` (see Sound), a package of a component class (`COMPONENT_PACKAGES`: torchsde for Stable Audio Open's scheduler) |
 | `device-unsupported` | the PyTorch build has no kernels for the device |
 | `unsupported-pipeline` | the model's pipeline cannot be cancelled between steps, diffusers makes no pipeline of the form asked (text to image, image to image, inpainting), a video agent names an image model, or an image agent a video model, or a video agent gives a reference to a model whose class takes no image and whose family's image-to-video class cannot run its weights, by its configs, or that has no such class (see Video) |
 | `not-cached` | the model, or a LoRA's file (`lora` names it), is not in the cache, and the request did not allow a download |
@@ -1246,10 +1244,11 @@ Each code comes with a message written for the person who reads the run's log:
 | `cancelled` | the request was cancelled |
 | `lora-mismatch` | a LoRA does not fit the model whole: diffusers refused its file while loading it (matrices of other sides, or none of its layers in the model), loaded it into no part of the model (no key of the model's parts), or loaded it in part (some of its layers in the model, the message gives the counts). What was put in is taken out; the model is kept, without the LoRA (see LoRAs) |
 | `in-flight` | `wfpy models pull NAME --discard` while a download of that model is fetching a file it kept a part of (the hub holds its `.locks` file lock of that file, read by `flock` without waiting): nothing is removed |
-| `blank-output` | a generation made an output of one colour, every pixel the same value (for a video, every frame of one colour): its numbers were likely not finite at the model's dtype, or a `sampler` or `extra` argument does not suit the model. Nothing is written, and the model is kept (see Engines) |
+| `blank-output` | a generation made an output of one colour, every pixel the same value (for a video, every frame of one colour; for a sound, a sample that is not finite or every sample silent): its numbers were likely not finite at the model's dtype, or a `sampler` or `extra` argument does not suit the model. Nothing is written, and the model is kept (see Engines, Sound) |
 | `released` | a generation's model was released while it waited for it (by the error of the generation before it), or between its load and its request (by the error, or for another model's room once the 30 s it was kept for the firing had passed): wfpy loads the model again and sends the generation again (see Engines) |
 | `hub-unreachable` | `search` or `inspect` could not ask the hub: `HF_HUB_OFFLINE` set for the host, no network, a timeout of the hub's library |
 | `not-on-the-hub` | `inspect` of a repository or a revision the hub has not (what it says of a private repository too) |
+| `no-access` | the hub refused a gated repository's files (a download, `inspect`, `search`): no token was sent, or the token `token_env` names belongs to an account that did not accept the model's licence. The words say to accept the licence on the model's page and, where no token was sent, to name a token variable; never the token (see Sound) |
 | `failed` | any other exception: its type and message; the traceback goes to stderr. After a pipeline's, the model is released (see Engines) |
 
 A message the host cannot read gets `bad-request`, and the host goes on: one
@@ -3976,6 +3975,61 @@ The hosted services each need a dialect of their own, and none is in 1.5.0.
 - any figure for time or memory on a particular GPU: the figures above are
   CogVideoX-2b's on one GV100, measured once;
 - image to video on a real model, which was tested on stand-ins only.
+
+## Sound
+
+A sound model is a pipeline whose call takes a length in seconds and no
+frame count (`_makes_sound`; Stable Audio Open's `StableAudioPipeline` is the
+one this version is tested on, against stand-ins held to diffusers 0.43 by
+the drift check). The engine makes one call for each output port
+(`_generate_audio`, `_audio_call`): the prompt, the negative prompt, `steps`
+as `num_inference_steps`, `guidance` as `guidance_scale`, `seconds` under the
+call's argument of a length (`audio_end_in_s`; the pipeline's longest where
+absent, 47.55 s for Stable Audio Open: its transformer's `sample_size` of its
+VAE's hops), one waveform (`num_waveforms_per_prompt` 1), the port's seed, a
+tensor out (`output_type` `pt`). Stable Audio's call has no
+`callback_on_step_end`: the cancel goes through its older `callback` with
+`callback_steps` 1 (`_check_sound_cancellable`, held by the drift check), and
+a class with neither is refused at its load (`unsupported-pipeline`). The
+pipeline's own check of a length past its longest is quoted (`bad-options`,
+the model kept), and a length past `SOUND_MAX_SECONDS` (600) is refused by
+the engine before the call.
+
+The waveform is read as the call gives it, (channels, samples) at the rate
+its VAE says (`sampling_rate`, or its vocoder's), and refused
+(`blank-output`, nothing written, the model kept) where a sample is not
+finite or every sample is below one step of a 16-bit file (`SILENT`). A
+`.wav` is written by the standard library (16-bit, the call's channels and
+rate), with the generation's facts as JSON in its `LIST`/`INFO`/`ICMT`
+chunk; a `.flac`, `.mp3` or `.ogg` is made of that WAV by the ffmpeg of the
+host's imageio-ffmpeg (`-metadata comment=` the same facts), and a host
+without one refuses such a port before the first step (`engine-missing`,
+naming the install and the `.wav`). Each file is written beside its name as
+a hidden part and renamed; a generation that ends without its every sound
+leaves none. One sound's samples are bounded by `SOUND_MAX_BYTES` (512 MiB
+at 16-bit), and ffmpeg by `SOUND_ENCODE_S` (300 s). The reply's item says
+`seconds`, `sampleRate`, `channels`, `samples`, `format` and `bytes` of what was
+written, as the fake engine's (`bytes` the diffusers engine's only); the
+run's line says `1.5 s, 44100 Hz, stereo`. Under `memory_mb`, and on `mps`,
+the process gives PyTorch's cache back after the generation, as an image's.
+
+Stable Audio Open's scheduler, `CosineDPMSolverMultistepScheduler`, runs on
+torchsde, which diffusers guards: without it the library makes a stand-in
+of the class that raises at the load. A component class of a model's index
+that needs a package is in `COMPONENT_PACKAGES` (held by the drift check to
+`utils/dummy_torch_and_torchsde_objects.py`), said before any weight as a
+pipeline class's package is (`engine-missing`, the `packages` refusal of the
+check before a run, `inspect`'s `packages`). torchsde is not in the `local`
+extra (it pulls scipy): the words name its install.
+
+Stable Audio Open is gated: the hub gives its files only to an account that
+accepted its licence, and wfpy sends a token only where `token_env` names
+the variable that holds it. A download the hub refuses that way is
+`no-access`, in words that say to open the model's page while signed in and
+accept the licence, and, where no token was sent, to name a token variable
+in the model's table (`gated_said`); the check before a run says the same
+under `refusedUnread`, and `inspect` with `--token-env`. No message says a
+token's value.
 
 ## What the rest of the system sees
 

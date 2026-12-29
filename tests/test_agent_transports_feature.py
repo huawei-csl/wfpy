@@ -406,8 +406,6 @@ def test_the_kinds_are_one_table_the_host_holds_too() -> None:
         assert tuple(LOCAL["kinds"][name]["extensions"]) == kind.exts
         assert host_program.KIND_EXTS[name] == kind.exts
         assert gen.DEFAULT_TIMEOUT_MS[name] == kind.timeout_ms
-    assert gen.NO_SOUND == host_program._NO_SOUND
-    assert gen.KINDS["audio"].status["note"].startswith(gen.NO_SOUND)
     with pytest.raises(TypeError) as err:
         _class(ext=".txt")
     for kind in gen.KINDS.values():

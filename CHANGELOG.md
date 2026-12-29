@@ -19,14 +19,29 @@ and Claude Code a turn as well.
   size, frames, a sampler, roles, LoRAs), no image input, and runs on
   `local` only; its default limit is 600 s. The fake engine writes a mono
   16-bit `.wav` at 16 kHz whose pitch comes from the seed, and the run's
-  line says `1.5 s, 16000 Hz, mono`. The diffusers engine of this version
-  makes no sound: `agentTransports` says the kind `notBuilt`, an audio
-  agent on it refuses the run before it starts (`wfpy models needed` says
-  it under `unread`, `refusesRun`) and its load (`unsupported-pipeline`),
-  and `wfpy models search`/`inspect` read a sound model (`kind` `audio`,
-  `--task text-to-audio`) and say the engine refuses it. The kinds are one
-  table (`_generation_runtime.KINDS`), which the checks, the feature and
-  the static reading of a class read.
+  line says `1.5 s, 16000 Hz, mono`. The kinds are one table
+  (`_generation_runtime.KINDS`), which the checks, the feature and the
+  static reading of a class read.
+- Sound on the diffusers engine: Stable Audio Open's `StableAudioPipeline`,
+  one call for each output port with its own seed, `options["seconds"]` as
+  `audio_end_in_s` (the model's longest, 47.55 s, where absent; at most
+  600 s), steps, guidance and the negative prompt; the cancel through its
+  older `callback`. A `.wav` is written by the standard library (16-bit,
+  the call's channels and rate, the generation's facts in its comment), a
+  `.flac`, `.mp3` or `.ogg` by the host's imageio-ffmpeg, refused before
+  the first step where the host has none. A sound of numbers that are not
+  finite, or of silence, is `blank-output`. The run's line says `1.5 s,
+  44100 Hz, stereo`. `agentTransports` says audio `available`; `wfpy
+  models search`/`inspect` say a sound model `runs`/`candidate`. A
+  component class that needs a package (`COMPONENT_PACKAGES`: torchsde for
+  Stable Audio's scheduler, which diffusers replaces by a stand-in that
+  raises without it) is said before any weight, as a pipeline's package is.
+- `no-access`: a gated model whose files the hub refused (no token sent, or
+  the token `token_env` names belongs to an account that did not accept the
+  licence) is said in words that say to accept the licence on the model's
+  page and to name a token's variable, by a run, a pull, the check before a
+  run (`refusedUnread`) and `inspect`; it was `download-failed`, and
+  `inspect`'s words named no page. No message says a token's value.
 - `options["shift"]` on a `local` agent: the shift of a flow-matching
   model's noise schedule for its calls (a card's "flow shift", Wan's 5.0 at
   720p), set under the key its scheduler's class reads (`shift` for

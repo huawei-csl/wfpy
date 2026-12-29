@@ -171,10 +171,10 @@ def _stub_modules() -> Iterator[tuple[str, Path]]:
         if path.name == "_wfpy_stub.py":
             continue
         parts = list(path.relative_to(STUBS).with_suffix("").parts)
-        if parts[0] in ("_peft", "_video", "_sentencepiece", "_ftfy"):
+        if parts[0] in ("_peft", "_video", "_sentencepiece", "_ftfy", "_torchsde"):
             # Folders of packages a test can leave off a host's path: peft,
             # the video extra's imageio and imageio-ffmpeg, sentencepiece
-            # and protobuf, ftfy.
+            # and protobuf, ftfy, torchsde.
             parts.pop(0)
         if parts[-1] == "__init__":
             parts.pop()
@@ -211,6 +211,11 @@ def drift() -> int:
     differences: list[str] = []
     checked = 0
     for module_name, path in _stub_modules():
+        if not list(_defined(ast.parse(path.read_text(encoding="utf-8")))):
+            # A stand-in that defines nothing (torchsde's: found, never
+            # called) has nothing to hold to a library this interpreter
+            # may not have.
+            continue
         try:
             real_module = importlib.import_module(module_name)
         except ImportError as exc:
@@ -698,6 +703,8 @@ def drift() -> int:
     checked += 1
     differences += _sound_pipelines_hold(host)
     checked += 1
+    differences += _component_packages_hold(host)
+    checked += 1
     differences += _lazy_import_error_holds()
     checked += 2
     differences += _download_progress_holds()
@@ -916,6 +923,52 @@ def _sound_pipelines_hold(host: Any) -> list[str]:
     for cls in classes:
         if host._makes_frames(cls) and host._makes_sound(cls):
             said.append(f"{cls.__name__} makes frames and is read as a sound pipeline")
+    # Stable Audio's call: cancelled by its older callback (it has no
+    # callback_on_step_end), guided where guidance_scale > 1 with no
+    # attribute that says it (`_GUIDED_ABOVE_ONE`), its rate its VAE's.
+    from diffusers.pipelines.stable_audio import pipeline_stable_audio as sao
+
+    params = host._call_parameters(diffusers.StableAudioPipeline)
+    if "callback_on_step_end" in params or not {"callback", "callback_steps"} <= set(params):
+        said.append("StableAudioPipeline's call no longer takes callback and callback_steps alone")
+    text = inspect.getsource(sao)
+    for line in (
+        "do_classifier_free_guidance = guidance_scale > 1.0",
+        "callback(step_idx, t, latents)",
+        "audio = audio[:, :, waveform_start:waveform_end]",
+        "max_audio_length_in_s = self.transformer.config.sample_size * downsample_ratio / "
+        "self.vae.config.sampling_rate",
+        "is longer than the model maximum possible length",
+    ):
+        if line not in text:
+            said.append(f"pipeline_stable_audio.py no longer says {line!r}")
+    if not any(n.startswith("StableAudio") for n in host._GUIDED_ABOVE_ONE):
+        said.append("_GUIDED_ABOVE_ONE leaves Stable Audio out")
+    return said
+
+
+def _component_packages_hold(host: Any) -> list[str]:
+    """`_model_host.COMPONENT_PACKAGES` against the library: each class of
+    ``utils/dummy_torch_and_torchsde_objects.py`` (a stand-in that raises
+    without torchsde) is an entry, and each entry is such a class, with
+    the words of its error."""
+    from diffusers.utils import dummy_torch_and_torchsde_objects as dummies
+    from diffusers.utils import import_utils
+
+    library = {
+        name
+        for name, value in vars(dummies).items()
+        if isinstance(value, type) and getattr(value, "_backends", None) == ["torch", "torchsde"]
+    }
+    table = {n for n, needs in host.COMPONENT_PACKAGES.items() if ("torchsde", "torchsde") in needs}
+    said = []
+    if library != table:
+        said.append(
+            f"torchsde's stand-ins are {sorted(library)}, COMPONENT_PACKAGES {sorted(table)}"
+        )
+    words = "requires the torchsde library but it was not found in your environment"
+    if words not in import_utils.TORCHSDE_IMPORT_ERROR:
+        said.append(f"TORCHSDE_IMPORT_ERROR no longer says {words!r}")
     return said
 
 
