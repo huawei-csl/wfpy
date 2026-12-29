@@ -1141,7 +1141,9 @@ kept once.
 
 - **The fetch is wfpy's**, with the standard library, in the download process.
   It goes on where a stopped one ended, checks the hash, starts a file again
-  once if it does not match, and only then gives it its name.
+  once if it does not match, and only then gives it its name. What a server
+  sends in place of a file, as a page that asks for a login, never costs what is
+  kept.
 - **A token goes to one server**, which the data file names: `token_origin =
   "https://huggingface.co"`. Every other address of the list is asked without
   it, and a redirect to another server loses it: Python's own would carry it
@@ -1160,9 +1162,10 @@ kept once.
 - **A file is held to its hash before it is used**, whoever put it there. A
   download does so as it ends. A file placed by hand is read whole the first
   time a command or a run would use it, in the download process, with the lines
-  of a download. What was found is kept beside the file with its size, time and
+  of a download. What was found is kept beside the file with its size, times and
   inode, so it is read once, and again when it changed. A file that is not the
-  listed one is said and not used.
+  listed one is said and not used. A wfpy that waits while another reads a file
+  shows how much that one has read, and waits as long as it reads.
 - **No other note is written** that such a model is here (The note is for a
   `look`). The look reads those small files and the disk's facts, and no
   weight.
@@ -1172,7 +1175,9 @@ kept once.
 - **Nothing else is fetched.** The model's process of such an engine has
   `HF_HUB_OFFLINE=1`, unless the person set that variable in `[hosts.*] env`,
   which wins. A library that wants a file the list lacks then says so at the
-  load, instead of downloading 4 GB unseen.
+  load, instead of downloading 4 GB unseen. A person who sets it in the host's
+  environment means no network at all: wfpy then fetches no listed file either,
+  and says so.
 - A mirror, or a file with no address, is not in contract 1.
 
 ### `look`

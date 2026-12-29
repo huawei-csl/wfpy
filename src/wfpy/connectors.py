@@ -770,16 +770,23 @@ class UsersFile:
         for table in _read_kind(self.path, "engines").values():
             path = Path(os.path.expanduser(str(table.get("path") or "")))
             if path.is_absolute() and os.path.realpath(path) == folder:
-                if not any(self._is_the_projects(step) for step in (path, *path.parents)):
+                if not self._is_the_projects_to_turn(path):
                     return True
         return False
 
-    def _is_the_projects(self, step: Path) -> bool:
-        return (
-            self.project is not None
-            and step.is_symlink()
-            and _path_is_within(step.parent, self.project)
-        )
+    def _is_the_projects_to_turn(self, path: Path) -> bool:
+        """Whether a link that is in the project is followed on the way to
+        ``path``, which exists: its links lead round no circle."""
+        if self.project is None:
+            return False
+        for step in (path, *path.parents):
+            if step.is_symlink():
+                at = Path(os.path.realpath(step.parent))
+                if _path_is_within(at, self.project) or self._is_the_projects_to_turn(
+                    at / os.readlink(step)
+                ):
+                    return True
+        return False
 
 
 @dataclasses.dataclass(frozen=True)

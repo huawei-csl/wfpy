@@ -36,6 +36,9 @@ and Claude Code a turn as well.
   hub. A download that stops keeps what arrived, and the next one goes on from
   it. Each file is held to its size and SHA-256 before it is used, one you put
   there yourself too: wfpy reads that one whole, once, and says how far it is.
+  A server that sends a web page in place of a file, to ask for a login or a
+  licence, is said with the address to open. With `HF_HUB_OFFLINE=1` nothing is
+  downloaded.
   A token goes to the one server the engine names, and only where your own
   connectors file, kept outside the project, names its variable (`token_env`)
   and the engine is one you installed or named there: a project can neither

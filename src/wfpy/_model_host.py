@@ -6102,6 +6102,19 @@ def _lora_fact(lora: dict[str, Any]) -> dict[str, Any]:
     return fact
 
 
+def no_network_said(environ: collections.abc.Mapping[str, str]) -> str:
+    """What wfpy says of a fetch where ``environ``, a host's, says to use no
+    network (``HF_HUB_OFFLINE``, read as the hub's library reads it); "" where
+    it does not."""
+    offline = environ.get("HF_HUB_OFFLINE", "").strip()
+    if offline.lower() not in ("1", "on", "yes", "true"):
+        return ""
+    return (
+        f"wfpy downloaded nothing: HF_HUB_OFFLINE={offline} says to use no network. To download "
+        "it, remove that variable."
+    )
+
+
 def _run_download(
     request: dict[str, Any],
     job: Job,
@@ -6120,9 +6133,9 @@ def _run_download(
 
     A model whose files its engine lists (``files`` in the request,
     `_listed_request`) is fetched by wfpy's own store into its own folder,
-    in the same process, with the same events and the same ends. No hub is
-    asked, so ``HF_HUB_OFFLINE`` does not forbid it, and the store itself
-    says its bytes so far. With ``check`` (bytes) nothing is fetched: the
+    in the same process, with the same events and the same ends, and the store
+    itself says its bytes so far. ``HF_HUB_OFFLINE`` forbids it too: who sets
+    it means no network. With ``check`` (bytes) nothing is fetched: the
     files placed there by hand are read for their hash, as long a read as a
     download is, and the events say ``checkOnly``."""
     host = job.host
@@ -6131,9 +6144,13 @@ def _run_download(
     label = _lora_label(request) if lora else _model_label(request)
     if listed:
         label = str(request.get("name") or label)
-    offline = "" if listed else os.environ.get("HF_HUB_OFFLINE", "")
-    if offline.strip().lower() in ("1", "on", "yes", "true"):
+    check = request.get("check")
+    no_network = "" if check else no_network_said(os.environ)
+    if no_network and listed:
+        raise HostError("download-failed", f"{label}: {no_network}")
+    if no_network:
         what = "LoRA" if lora else "model"
+        offline = os.environ["HF_HUB_OFFLINE"]
         raise HostError(
             "download-failed",
             f"HF_HUB_OFFLINE={offline} in the environment of host '{host.name}' forbids the "
@@ -6160,7 +6177,6 @@ def _run_download(
     # download's progress, and a reader of a download's lines passes it by.
     if request.get("dryRun"):
         of = {**of, "dryRun": True}
-    check = request.get("check")
     if check:
         of = {**of, "checkOnly": True}
     job.send(
@@ -11123,6 +11139,9 @@ def listed_missing(found: dict[str, Any]) -> str:
         # A look after a check, which had read every file of these.
         return f"files changed as wfpy checked them ({', '.join(found['unchecked'][:3])})"
     size = size_said(found["bytesTotal"] - found["bytesHave"] - found["bytesUnchecked"])
+    if found["unchecked"]:
+        size += f", and {size_said(found['bytesUnchecked'])} of files placed by hand are not "
+        size += "checked yet"
     where = "".join(
         f". The file {path} is not {name}: the engine lists other content for it"
         for name, path in list(wrong.items())[:3]

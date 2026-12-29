@@ -38,10 +38,10 @@ Once it has answered, every `downloading` event (one a second) carries:
 | `partialsKept` | int | the files those bytes are of |
 | `bytesInFlight` | int | the bytes the files in flight hold now in wfpy's partial files, the kept ones included: what a stop at this moment would keep |
 | `restarted` | list | `{"name": ..., "why": ...}` for each file that could not go on and was fetched from its start (its part kept did not match the hub's size or hash, or the file changed on the server), in order |
-| `bytesChecked` | int | the bytes of files continued from a download that did not finish that wfpy has read to hold them to their hash, all files together: such a file is read whole once its last byte is there, before it becomes the cache's, and no byte arrives meanwhile (about 200 s for 20 GB on a disk of 100 MB/s) |
+| `bytesChecked` | int | the bytes of files continued from a download that did not finish that wfpy has read to hold them to their hash, all files together: such a file is read whole once its last byte is there, before it becomes the cache's, and no byte arrives meanwhile (about 200 s for 20 GB on a disk of 100 MB/s). On a download of files an engine lists (below), what another wfpy has read of a file this one waits for counts too |
 | `checking` | object or null | `{"name": ..., "bytes": ..., "bytesChecked": ...}`: the file being held to its hash now and how much of it is read; null when none is |
 | `saving` | string or null, or absent | only on a download of files an engine lists (below): the file whose bytes the disk is still writing, null when none is. No other figure moves meanwhile |
-| `waiting` | string or null, or absent | only on such a download: the file that another wfpy is downloading now, which this one waits for; null when it waits for none. `bytesDone` counts what the other one has written of it |
+| `waiting` | string or null, or absent | only on such a download: the file that another wfpy is downloading now, which this one waits for; null when it waits for none. `bytesDone` counts what the other one has written of it. Where the other one reads it for its hash, `checking` says so, and how much it has read |
 | `bytesToCheck` | int, or absent | only on such a download: the size of the files placed by hand (below) that are read for their hash first. `bytesChecked` of `bytesToCheck` is how far that is |
 | `checkOnly` | true, or absent | present only on the events of a check of files placed by hand, which downloads nothing (below) |
 | `dryRun` | true, or absent | present only on the events of a dry look (`wfpy models needed --sizes`), which fetches nothing; a reader of a download's progress passes them by |
@@ -91,7 +91,15 @@ to a reader, with these differences:
 - `bytes` is what this download has written of the files as they are now. It
   falls only when a file is fetched again from its start (`restarted`).
 - Every event has `saving` and `waiting`. Neither is progress for
-  `download_stall_s`.
+  `download_stall_s`: what the other wfpy writes or reads of the file is.
+- A server that sends the whole file, and not the rest of it, costs what was
+  kept only where its answer says the file's length. An answer that says none
+  may be a page that asks for a login: it is written beside, and takes the place
+  of what is kept only when it is the file. What else came is removed and said:
+  a web page with the address to open.
+- `HF_HUB_OFFLINE=1` in the host's environment says to use no network, for these
+  files too: none is fetched, one line says so with the variable's name, and
+  the files that are here are used.
 
 **Files placed by hand.** A person may put such a file there themselves:
 `files/<sha256>`, with no extension. wfpy uses no file that was not held to its
@@ -100,8 +108,10 @@ hash, so the first command that would say the model is here reads it whole:
 download process reads it, with the events of a download and its bounds, each
 with `checkOnly`: true. `bytes` stays 0, and `bytesDone`, `filesDone` and
 `percent` grow with what was read. What the read found is kept beside the file
-(`files/<sha256>.checked`: its hash, size, time and inode), so it is read once.
-One that changed since is read again; one that wfpy downloaded is not.
+(`files/<sha256>.checked`: its hash, size, times and inode), so it is read once.
+One that changed since is read again, its rights changed or its old time put
+back included; one that wfpy downloaded is not. The cache is the person's own:
+wfpy believes a note that is written there by hand, as it believes its own.
 
 A file that is not the listed one is in `restarted` with the reason, is never
 used and is left where it is: the model is `not-cached`, and `reason` names the
@@ -181,6 +191,7 @@ was the disk (`saving`) or another wfpy (`waiting`):
 ```text
 the disk did not finish writing 'net_g.pth' within download_stall_s = 300 s of host 'default', wfpy's default; the download was stopped. ...
 another wfpy is fetching 'net_g.pth', and nothing of it arrived for download_stall_s = 300 s of host 'default', wfpy's default; the download was stopped. ...
+another wfpy is checking 'net_g.pth', and read no more of it for download_stall_s = 300 s of host 'default', wfpy's default; the download was stopped. ...
 ```
 
 A check of files placed by hand that reads nothing more is ended the same way:
@@ -268,7 +279,9 @@ part is kept and has no `startedAt`. Two models that list one file share it
 and its part. `--discard` starts no host, removes the parts of that model's
 files and no whole file, and fails with `in-flight` while another wfpy fetches
 one of them. On a disk without file locks (some network folders) a part is
-kept for no later download, and is removed at the end.
+kept for no later download, and is removed at the end. A part that is a link
+to another file is removed and not written through, and the file is fetched
+from its start (`restarted`).
 
 ## What a workflow needs: `wfpy models needed`
 
@@ -354,12 +367,15 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   those missing; `filesTotal` and `bytesTotal` always, since the list says
   them; `path`, where it is here: its folder, or the folder of all such files
   where they came with another model and its own is not made yet. `pull` and `mayDownload` are as
-  for every other model, and so is a run whose files are missing. One case has
-  `fix`, what to do as a list of lines, with `pull` null and `mayDownload` not
-  allowed, `--allow-model-download` included: its table names a token
-  (`token_env`) that wfpy does not send, since a project's file names it, or
-  since the engine, which says which server gets it, is the project's own and
-  not one the user has (docs/proposals/engines.md, Trust and safety). An engine that looks for its files itself (`answers` has `look`) gives its model
+  for every other model, and so is a run whose files are missing. Files placed
+  by hand and not read yet are in `reason` too, beside those missing. Two cases
+  have `fix`, what to do as a list of lines, with `pull` null and `mayDownload`
+  not allowed, `--allow-model-download` included. In one the model's table
+  names a token (`token_env`) that wfpy does not send, since a project's file
+  names it, or since the engine, which says which server gets it, is the
+  project's own and not one the user has (docs/proposals/engines.md, Trust and
+  safety). In the other the host's environment says to use no network
+  (`HF_HUB_OFFLINE`). An engine that looks for its files itself (`answers` has `look`) gives its model
   the state `unchecked`, which refuses nothing: its code runs only in a run
   that loads the model. An engine that lists no files and has no `look` needs
   none, and is left out. `list --check` says the same of the model's table.

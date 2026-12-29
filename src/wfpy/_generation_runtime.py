@@ -1600,6 +1600,17 @@ def _listed_download(table: ModelTable, download: bool) -> dict[str, Any]:
     }
 
 
+def fetch_fault(table: ModelTable, env: Any) -> list[str]:
+    """Why wfpy fetches none of the files the table's engine lists, whatever
+    lets it download, and what to do, a line each: its token may not be sent
+    (`token_fault`), or the environment of its host (``env``, of the host's
+    table) says to use no network."""
+    from wfpy._model_host import no_network_said
+
+    offline = no_network_said({**os.environ, **dict(env)})
+    return token_fault(table) or ([offline] if offline else [])
+
+
 def token_fault(table: ModelTable) -> list[str]:
     """Why the token a table's ``token_env`` names is not sent to the server
     its engine names (``token_origin``), and what to do, a line each; [] where
@@ -2514,18 +2525,20 @@ def download_progress_said(event: dict[str, Any]) -> str:
         said += f", {_speed(event['bytesPerSecond'])}"
     if event.get("secondsLeft") is not None:
         said += f", {_duration(event['secondsLeft'])} left"
-    checking = event.get("checking")
+    checking, waiting = event.get("checking"), event.get("waiting")
     if isinstance(checking, dict):
         # A file continued from the last download, read whole for its hash
         # before it becomes the cache's: no byte arrives meanwhile.
+        read = f"{_size(checking.get('bytesChecked'))} of {_size(checking.get('bytes'))}"
         said += (
-            f"; checking {checking.get('name')} against its hash: "
-            f"{_size(checking.get('bytesChecked'))} of {_size(checking.get('bytes'))}"
+            f"; another wfpy is checking {waiting} ({read}), and this one waits for it"
+            if waiting
+            else f"; checking {checking.get('name')} against its hash: {read}"
         )
     if event.get("saving"):
         said += f"; the disk is writing {event['saving']}"
-    if event.get("waiting"):
-        said += f"; another wfpy is downloading {event['waiting']}, and this one waits for it"
+    if waiting and not isinstance(checking, dict):
+        said += f"; another wfpy is downloading {waiting}, and this one waits for it"
     return said
 
 
@@ -2668,7 +2681,8 @@ class _DownloadLines:
         if total:
             said += f" ({min(99.9, int(1000 * read / total) / 10):.1f}%)"
         if event.get("waiting"):
-            said += f"; another wfpy is at work on {event['waiting']}, and this one waits for it"
+            does = "checking" if event.get("checking") else "downloading"
+            said += f"; another wfpy is {does} {event['waiting']}, and this one waits for it"
         if self.may_rewrite and status_line(f"{lead}{said}"):
             return
         if time.monotonic() - self.last >= PROGRESS_LINE_S:
@@ -2909,7 +2923,7 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
     code: the fields of ``wfpy models list --check`` (``state``, ``ready``,
     ``cached``, ``reason``), the files' count and bytes, ``unfinished`` where a
     download of it kept a part of a file, and ``fix`` (what to do, a line each)
-    where its token may not be sent (`token_fault`). Files placed by hand that
+    where nothing lets wfpy fetch it (`fetch_fault`). Files placed by hand that
     nobody read for their hash yet are ``unchecked``, with ``placed`` (bytes):
     `check_placed` has them read. None where nothing is said
     to be needed: an engine that lists no files of the model and does not look
@@ -2953,7 +2967,7 @@ def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
         keys = ("filesTotal", "filesHave", "bytesTotal", "bytesHave", "sizesUnknown",
                 "partialsKept", "bytesKept")  # fmt: skip
         more["unfinished"] = {key: found[key] for key in keys}
-    fault = token_fault(table)
+    fault = fetch_fault(table, env)
     if fault:
         more["fix"] = fault
     return said("not-cached", listed_missing(found), False, **more)

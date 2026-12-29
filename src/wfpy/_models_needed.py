@@ -332,7 +332,7 @@ def _of_an_engine(
         entry = _model_entry(
             table, resolved, revision, variant, load, source, allow_model_download
         )
-        if not gen.listed_files(table) or gen.token_fault(table):
+        if not gen.listed_files(table) or gen.fetch_fault(table, resolved.host.env):
             entry.row.update(held_back)
         entry.request, entry.host, entry.table = None, resolved.host, table
         entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
