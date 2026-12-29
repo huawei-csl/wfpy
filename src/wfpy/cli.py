@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from wfpy._source_bytes import lenient_text
-from wfpy._stdio_runtime import keep_the_streams
+from wfpy._stdio_runtime import flush_stdout, keep_the_streams, within
 from wfpy._stop_runtime import RunStopped, the_process_is_the_run
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
@@ -501,12 +501,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         said = told_to_the_person(exc)
         if said is None:
             raise
-        # What the run printed on stdout (a block, unless it is a terminal)
-        # comes before the error, in a log of both.
-        try:
-            sys.stdout.flush()
-        except (OSError, ValueError):
-            pass
+        # What the run printed on stdout, a line not ended included, comes
+        # before the error, in a log of both.
+        flush_stdout()
         if args.verbose:
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
         print(f"Error: {said}", file=sys.stderr, flush=True)
@@ -535,20 +532,31 @@ def _interrupted(args: argparse.Namespace, exc: BaseException, line: str) -> NoR
     `atexit` run): the interrupt is raised again, out of `main()`, with no
     traceback, and the interpreter ends by SIGINT once it has finalized.
     A run stopped at once does not wait for its firings' threads: the
-    streams are flushed here and the signal sent at once. Where there is no
-    such ending (Windows), the exit status is 130."""
-    # The run's lines on stdout (a block, unless it is a terminal) before
-    # the stop's on stderr, in a log of both.
-    try:
-        sys.stdout.flush()
-    except (OSError, ValueError):
-        pass
-    if getattr(args, "verbose", False):
-        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
-    print(line, file=sys.stderr, flush=True)
+    streams are flushed here and the signal sent at once. Nor does it wait
+    for a reader that has stopped reading, on which such a thread may be
+    blocked with the stream's lock (`within`). Where there is no such ending
+    (Windows), the exit status is 130."""
+
+    def _say_it() -> None:
+        if getattr(args, "verbose", False):
+            traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+        print(line, file=sys.stderr, flush=True)
+
     if os.name == "posix" and isinstance(exc, RunStopped) and exc.at_once:
+        # Another Ctrl-C ends the process now, its line said or not.
+        signal.signal(signal.SIGINT, _end_at_once)
+        # What stdout holds before the stop's line, in a log of both.
+        within(_LAST_WRITES_S, flush_stdout)
+        within(_LAST_WRITES_S, _say_it)
+        within(_LAST_WRITES_S, logging.shutdown)
         _end_by_sigint()
+    flush_stdout()
+    _say_it()
     _end_as_python_does(again_at_once=True)
+
+
+#: How long each of the last writes of a run stopped at once is waited for.
+_LAST_WRITES_S = 0.5
 
 
 def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
@@ -578,14 +586,8 @@ def _end_as_python_does(*, again_at_once: bool) -> NoReturn:
 
 
 def _end_by_sigint() -> NoReturn:
-    """End the process by SIGINT now: the streams flushed first, the
+    """End the process by SIGINT now, its streams flushed by the caller: the
     default action of the signal put back."""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.flush()
-        except Exception:  # noqa: BLE001 - a closed stream; the end goes on
-            pass
-    logging.shutdown()
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGINT)
     # The signal ends the process as it arrives; should it not (blocked by
