@@ -87,14 +87,14 @@ def _said_by_the_record(tmp_path: Path) -> list[dict[str, Any]]:
 
 
 def _as_the_event_says(end: dict[str, Any]) -> dict[str, Any]:
+    """The record's entry of the firing the event ends: its line, and what a
+    failed generation says in fields (`_failure_fields`), the same in both."""
     path = end["instance"].split("/")
+    of_the_event = ("type", "stopReason", "session")
     return {
-        "instance": end["instance"],
+        **{name: value for name, value in end.items() if name not in of_the_event},
         "entityInstanceName": path[-1],
         "entityInstancePath": path,
-        "fire": end["fire"],
-        "outcome": end["outcome"],
-        "error": end["error"],
     }
 
 
@@ -244,6 +244,9 @@ def test_a_generation_firing(
         # The run's record says the firing as its event does.
         assert _said_by_the_record(tmp_path) == [_as_the_event_says(end)]
         assert "generated" not in end and "generated" not in record
+        assert end.get("code") == ("out-of-memory" if "fail" in table else "failed")
+        assert end["model"] == {"name": "m", "id": "m", "revision": None}
+        assert end["host"] == "default" and end["reason"] in end["error"]
     else:
         # What it made, a picture's size in it, in the event and the record.
         (made,) = end["generated"]

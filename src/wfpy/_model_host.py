@@ -311,6 +311,41 @@ CONTEXT_MB_ASSUMED = 400
 ESTIMATE_AT_ONCE = 2
 
 
+class InParts:
+    """What went wrong, for a person who reads a line and for an editor that
+    reads fields. Both are made of the same pieces, so that the two cannot say
+    different things: the line is every piece in its order (``str``), and a
+    field the pieces of its name (`fields`). A piece is ``(field, text)``,
+    where the field is ``reason``, ``fix``, ``detail``, or "" for what only
+    the line says (who says it, what joins two parts); a third text is what
+    the field says in the piece's place, for the one thing the fields never
+    name, the variable that holds a token. ``facts`` are the fields that are
+    no words: ``case``, ``packages``, ``python``, ``command``, ``page``,
+    ``address`` and ``file``."""
+
+    def __init__(self, *pieces: tuple[str, ...], **facts: Any) -> None:
+        self.pieces = pieces
+        self.facts = {name: fact for name, fact in facts.items() if fact is not None}
+
+    def __str__(self) -> str:
+        return "".join(piece[1] for piece in self.pieces)
+
+    def after(self, before: str) -> InParts:
+        """The same, with ``before`` said first by the line alone."""
+        return InParts(("", before), *self.pieces, **self.facts)
+
+    def with_detail(self, detail: str) -> InParts:
+        return InParts(*self.pieces, ("", " Detail: "), ("detail", detail), **self.facts)
+
+    def fields(self) -> dict[str, Any]:
+        said = {}
+        for name in ("reason", "fix", "detail"):
+            text = "".join(piece[-1] for piece in self.pieces if piece[0] == name).strip()
+            if text:  # a line of its own is indented in the line alone
+                said[name] = "\n".join(line.strip() for line in text.splitlines())
+        return {**said, **self.facts}
+
+
 class HostError(Exception):
     """A failure with one of ``ERROR_CODES``, said to wfpy as it is. One that
     a model's pipeline raised is ``untrusted``: the host releases the model
@@ -318,37 +353,71 @@ class HostError(Exception):
     ``released``. ``lora`` names the LoRA an error is of, ``where`` the line
     of an engine's code that failed (`_place_in`), and ``engine_code`` the
     code an engine gave that wfpy does not have. The reply's error carries
-    them (`in_reply`), and the message repeats none."""
+    them (`in_reply`), and the message repeats none. ``parts`` are the fields
+    of a message made of parts (`InParts`): an error made again of another
+    one, or of a reply (`_error_of`), passes them on."""
 
     def __init__(
         self,
         code: str,
-        message: str,
+        message: str | InParts,
         *,
         untrusted: bool = False,
         lora: str | None = None,
         where: dict[str, Any] | None = None,
         engine_code: str | None = None,
+        parts: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(str(message))
         self.code = code
-        self.message = message
+        self.message = str(message)
         self.untrusted = untrusted
         self.lora = lora
         self.where = where
         self.engine_code = engine_code
+        self.parts = message.fields() if isinstance(message, InParts) else parts
         self.released = False
 
     def in_reply(self) -> dict[str, Any]:
         """The error of a reply, but for ``untrusted``, which is between a
         worker and its host."""
-        more = {"lora": self.lora, "where": self.where, "engineCode": self.engine_code}
+        parts = {k: _cut(v) if isinstance(v, str) else v for k, v in (self.parts or {}).items()}
+        more = {
+            "lora": self.lora, "where": self.where, "engineCode": self.engine_code,
+            "parts": parts or None,
+        }  # fmt: skip
         return {
             "code": self.code,
             "message": _cut(self.message),
             **{key: value for key, value in more.items() if value is not None},
             **({"released": True} if self.released else {}),
         }
+
+
+def _error_of(error: dict[str, Any], before: str = "") -> HostError:
+    """The error a process of the host's said (`HostError.in_reply`), made
+    again; ``before`` is said first by its line alone."""
+    lora, parts = error.get("lora"), error.get("parts")
+    return HostError(
+        str(error.get("code") or "failed"),
+        before + str(error.get("message") or ""),
+        lora=lora if isinstance(lora, str) else None,
+        untrusted=bool(error.get("untrusted")),
+        where=error.get("where"),
+        engine_code=error.get("engineCode"),
+        parts=parts if isinstance(parts, dict) else None,
+    )
+
+
+def _this_python() -> dict[str, str]:
+    """The interpreter of this process, as a failure's ``python`` says it."""
+    version = ".".join(str(part) for part in sys.version_info[:3])
+    return {"path": sys.executable, "version": version}
+
+
+def _pip(packages: list[str]) -> str:
+    """The line that installs ``packages`` for this interpreter."""
+    return shlex.join([sys.executable, "-m", "pip", "install", *packages])
 
 
 class Cancelled(Exception):
@@ -906,12 +975,14 @@ class DiffusersEngine(Engine):
                     diffusers = importlib.import_module("diffusers")
                 except Exception as exc:  # noqa: BLE001 - a broken install says why
                     traceback.print_exc()
-                    raise HostError(
-                        "engine-missing",
-                        f"host '{host.name}' ({sys.executable}): the diffusers engine cannot "
-                        "start: the packages of the diffusers engine are installed and do not "
-                        f"import: {type(exc).__name__}: {exc}",
-                    ) from None
+                    said = InParts(
+                        ("", f"host '{host.name}' ({sys.executable}): "),
+                        ("reason", "the diffusers engine cannot start: the packages of the "
+                         "diffusers engine are installed and do not import: "
+                         f"{type(exc).__name__}: {exc}"),
+                        case="does-not-import", python=_this_python(),
+                    )  # fmt: skip
+                    raise HostError("engine-missing", said) from None
                 if host.threads:
                     torch.set_num_threads(int(host.threads))
                 self.packages = {
@@ -1893,12 +1964,16 @@ class DiffusersEngine(Engine):
                 lora=name,
             )
         if importlib.util.find_spec("peft") is None:
-            raise HostError(
-                "engine-missing",
-                f"host '{model.host.name}' ({sys.executable}): diffusers loads a LoRA through "
-                "peft, which is not installed for this interpreter: install peft (wfpy is "
-                "tested with peft 0.22) in it, or remove options['loras']",
-            )
+            lacks = InParts(
+                ("", f"host '{model.host.name}' ({sys.executable}): "),
+                ("reason", "diffusers loads a LoRA through peft, which is not installed for this "
+                 "interpreter"),
+                ("", ": "),
+                ("fix", "install peft (wfpy is tested with peft 0.22) in it, or remove "
+                 "options['loras']"),
+                case="lora", packages=["peft"], python=_this_python(), command=_pip(["peft"]),
+            )  # fmt: skip
+            raise HostError("engine-missing", lacks)
         mb = _tensor_bytes(path, _DTYPE_BYTES.get(model.dtype, 4)) // _MIB
         table = _name_of(model)
         if model.offload == "none":
@@ -2051,26 +2126,36 @@ class DiffusersEngine(Engine):
         return _hub_inspect(self, request, job)
 
 
-def _missing_message(host: Host, missing: list[str]) -> str:
+def _missing_message(host: Host, missing: list[str]) -> InParts:
     version = ".".join(str(part) for part in sys.version_info[:2])
     names = ", ".join(missing)
     are = "is" if len(missing) == 1 else "are"
-    head = f"host '{host.name}' ({sys.executable}, Python {version}): the diffusers engine needs"
+    who = f"host '{host.name}' ({sys.executable}, Python {version}): "
     where = f"[hosts.{host.name}] python ="
     if sys.version_info < (3, 11):
         # Nothing to install here helps: the Python is the reason.
-        return (
-            f"{head} Python 3.11 or newer, and this host runs on Python {version}, without "
-            f"{names}. Name, in {where}, an interpreter of Python 3.11 or newer with "
-            "diffusers and the PyTorch build for this GPU"
-        )
-    return (
-        f"{head} {names}, which {are} not installed for this interpreter. Name an interpreter "
-        f"with diffusers and the PyTorch build for this GPU in {where} (Python 3.11 or newer), "
-        "or install them for this one: PyTorch from "
-        "https://pytorch.org, then wfpy[local] (or diffusers transformers accelerate "
-        "safetensors Pillow, where wfpy is not installed)"
-    )
+        return InParts(
+            ("", who),
+            ("reason", "the diffusers engine needs Python 3.11 or newer, and this host runs on "
+             f"Python {version}, without {names}."),
+            ("", " "),
+            ("fix", f"Name, in {where}, an interpreter of Python 3.11 or newer with diffusers "
+             "and the PyTorch build for this GPU"),
+            case="python-too-old", packages=missing, python=_this_python(),
+        )  # fmt: skip
+    return InParts(
+        ("", who),
+        ("reason", f"the diffusers engine needs {names}, which {are} not installed for this "
+         "interpreter."),
+        ("", " "),
+        ("fix", f"Name an interpreter with diffusers and the PyTorch build for this GPU in {where} "
+         "(Python 3.11 or newer), or install them for this one: PyTorch from "
+         "https://pytorch.org, then wfpy[local] (or diffusers transformers accelerate "
+         "safetensors Pillow, where wfpy is not installed)"),
+        case="libraries", packages=missing, python=_this_python(),
+        # Which PyTorch depends on the GPU: no one line installs it.
+        command=None if "torch" in missing else _pip(missing),
+    )  # fmt: skip
 
 
 def _torch_device(torch: Any, host: Host) -> str:
@@ -2234,7 +2319,7 @@ _REMOTE_CODE = "Pass `trust_remote_code=True`"
 
 def _download_failure(
     exc: BaseException, request: dict[str, Any] | None = None
-) -> tuple[str, str]:
+) -> tuple[str, str | InParts]:
     """The error code and message of a failed download or look into the
     cache: a model without safetensors weights, or one that asks for code of
     its own, is unsafe; a gated one whose files the hub refused is
@@ -2244,7 +2329,7 @@ def _download_failure(
     text = f"{type(exc).__name__}: {exc}"
     if request is not None and _gated(exc):
         said = gated_said(str(request.get("model")), request.get("tokenEnv"), request=request)
-        return "no-access", f"{said} Detail: {_first_line(exc)}"
+        return "no-access", said.with_detail(_first_line(exc))
     cause = exc.__cause__ or exc.__context__
     if cause is not None and str(cause) and str(cause) not in text:
         text += f" (because of {type(cause).__name__}: {cause})"
@@ -3904,15 +3989,19 @@ def _check_tokenizers(
         if not missing:
             continue
         are = "is" if len(missing) == 1 else "are"
-        raise HostError(
-            "engine-missing",
-            f"{label}: this host cannot read the model's tokenizer: its {component} is a "
-            f"SentencePiece file ({component}/{pieces[0]}) with no "
-            f"tokenizer.json, which transformers reads only through {' and '.join(missing)}; "
-            f"{'it' if len(missing) == 1 else 'they'} {are} not installed for the interpreter of "
-            f"host '{host.name}' ({sys.executable}): install wfpy[local] in it (or "
-            f"{' '.join(missing)}, where wfpy is not installed)",
-        )
+        said = InParts(
+            ("", f"{label}: "),
+            ("reason", f"this host cannot read the model's tokenizer: its {component} is a "
+             f"SentencePiece file ({component}/{pieces[0]}) with no tokenizer.json, which "
+             f"transformers reads only through {' and '.join(missing)}; "
+             f"{'it' if len(missing) == 1 else 'they'} {are} not installed for the interpreter of "
+             f"host '{host.name}' ({sys.executable})"),
+            ("", ": "),
+            ("fix", f"install wfpy[local] in it (or {' '.join(missing)}, where wfpy is not "
+             "installed)"),
+            case="tokenizer", packages=missing, python=_this_python(), command=_pip(missing),
+        )  # fmt: skip
+        raise HostError("engine-missing", said)
 
 
 #: Pillow's modes of a 16-bit greyscale image (a 16-bit PNG), each value from
@@ -4420,12 +4509,20 @@ def _check_sound_writer(host: Host, outputs: list[dict[str, Any]]) -> None:
         return
     except Exception as exc:  # noqa: BLE001 - said as the detail
         why = f"{type(exc).__name__}: {_first_line(exc)}"
-    raise HostError(
-        "engine-missing",
-        f"model host '{host.name}' cannot write a {' or '.join(exts)} file: it has no ffmpeg. "
-        f"Install it with: {sys.executable} -m pip install imageio-ffmpeg, or give the output "
-        f"port the extension .wav, which wfpy writes itself. Detail: {why}",
-    )
+    command = _pip(["imageio-ffmpeg"])
+    said = InParts(
+        ("reason", f"model host '{host.name}' cannot write a {' or '.join(exts)} file: it has no "
+         "ffmpeg."),
+        ("", " "),
+        ("fix", f"Install it with: {command}, or give the output port the extension .wav, which "
+         "wfpy writes itself."),
+        ("", " Detail: "),
+        ("detail", why),
+        # With the package here and no ffmpeg in it, another install may not mend it.
+        case="no-ffmpeg" if _found("imageio_ffmpeg") else "sound-writer",
+        packages=["imageio-ffmpeg"], python=_this_python(), command=command,
+    )  # fmt: skip
+    raise HostError("engine-missing", said)
 
 
 def sound_parts(path: str) -> list[str]:
@@ -4814,7 +4911,7 @@ def packages_needed(
 
 def packages_refused(
     classes: list[str], label: str, host_name: str, purpose: str = ""
-) -> str | None:
+) -> InParts | None:
     """Why a load that makes ``classes`` on this interpreter, host
     ``host_name``'s, would fail at its first prompt for a package one of
     them calls unguarded (`CLASS_PACKAGES`), with the line that installs it;
@@ -4824,11 +4921,16 @@ def packages_refused(
         return None
     dists = facts["packages"]
     named = " and ".join(f"'{d}'" for d in dists)
-    return (
-        f"{label}: model host '{host_name}' is missing the Python "
-        f"package{'s' if len(dists) > 1 else ''} {named}, which this model needs{purpose}. "
-        f"Install it with: {facts['install']}  Detail: {facts['detail']}"
-    )
+    return InParts(
+        ("", f"{label}: "),
+        ("reason", f"model host '{host_name}' is missing the Python "
+         f"package{'s' if len(dists) > 1 else ''} {named}, which this model needs{purpose}."),
+        ("", " "),
+        ("fix", f"Install it with: {facts['install']}"),
+        ("", "  Detail: "),
+        ("detail", facts["detail"]),
+        case=facts["case"], packages=dists, python=_this_python(), command=facts["install"],
+    )  # fmt: skip
 
 
 def packages_lacking(classes: list[str], host_name: str) -> dict[str, Any] | None:
@@ -4911,13 +5013,18 @@ def _import_classes(
             getattr(diffusers, cls, None)
         except Exception as exc:  # noqa: BLE001 - the library's words, said
             purpose = " make video from a picture" if cls != name else " load"
-            raise HostError(
-                "engine-missing",
-                f"{label}: this model cannot{purpose} on model host '{host_name}': the "
-                "library could not import its code. A Python package of that host may be "
-                f"broken; reinstall it. Detail: diffusers.{cls} raised "
-                f"{type(exc).__name__}: {' '.join(str(exc).split())[:500]}",
-            ) from None
+            said = InParts(
+                ("", f"{label}: "),
+                ("reason", f"this model cannot{purpose} on model host '{host_name}': the library "
+                 "could not import its code."),
+                ("", " "),
+                ("fix", "A Python package of that host may be broken; reinstall it."),
+                ("", " Detail: "),
+                ("detail", f"diffusers.{cls} raised {type(exc).__name__}: "
+                 f"{' '.join(str(exc).split())[:500]}"),
+                case="does-not-import", python=_this_python(),
+            )  # fmt: skip
+            raise HostError("engine-missing", said) from None
 
 
 def _check_packages(
@@ -5260,7 +5367,7 @@ def refused_before_load(
         own = [name, *_component_classes(index)]
         lacking = packages_lacking(own, host_name)
         if lacking is not None:
-            said.add("packages", packages_refused(own, label, host_name) or "", **lacking)
+            said.add("packages", str(packages_refused(own, label, host_name)), **lacking)
     lengths = request.get("seconds")
     if isinstance(lengths, dict) and lengths:
         try:
@@ -5299,8 +5406,8 @@ def refused_before_load(
         form = VIDEO_IMAGE_FORMS[name]
         lacking = packages_lacking([form], host_name)
         if lacking is not None:
-            refusal = packages_refused([form], label, host_name, _TO_VIDEO_FROM_A_PICTURE) or ""
-            said.add(IMAGE_TO_VIDEO, refusal, **lacking)
+            refusal = packages_refused([form], label, host_name, _TO_VIDEO_FROM_A_PICTURE)
+            said.add(IMAGE_TO_VIDEO, str(refusal), **lacking)
     return said
 
 
@@ -5476,12 +5583,19 @@ def _check_mp4_writer(host: Host) -> None:
     else:
         are = "is" if len(missing) == 1 else "are"
         why = f"it needs {' and '.join(missing)}, which {are} not installed for this interpreter"
-    raise HostError(
-        "engine-missing",
-        f"host '{host.name}' ({sys.executable}): this host cannot write the video: an .mp4 file "
-        f"is written through imageio's ffmpeg, and {why}: install wfpy[video] in it (or imageio "
-        "imageio-ffmpeg, where wfpy is not installed), or give the output port the extension .gif",
-    )
+    said = InParts(
+        ("", f"host '{host.name}' ({sys.executable}): "),
+        ("reason", "this host cannot write the video: an .mp4 file is written through imageio's "
+         f"ffmpeg, and {why}"),
+        ("", ": "),
+        ("fix", "install wfpy[video] in it (or imageio imageio-ffmpeg, where wfpy is not "
+         "installed), or give the output port the extension .gif"),
+        # With both packages here and no ffmpeg found, another install may not mend it.
+        case="video-writer" if missing else "no-ffmpeg",
+        packages=missing or None, python=_this_python(),
+        command=_pip(missing) if missing else None,
+    )  # fmt: skip
+    raise HostError("engine-missing", said)
 
 
 #: The components a video pipeline's index names that make sound with its
@@ -6179,11 +6293,14 @@ def _run_download(
         )
     token_env = request.get("tokenEnv")
     if token_env and not os.environ.get(str(token_env)):
-        raise HostError(
-            "download-failed",
-            f"token_env names {token_env}, which is not set in the environment of host "
-            f"'{host.name}': set it, or remove token_env if {label} needs no token",
-        )
+        why = InParts(
+            ("reason", f"token_env names {token_env}, which is",
+             "the variable that token_env names is"),
+            ("reason", f" not set in the environment of host '{host.name}'"),
+            ("", ": "),
+            ("fix", f"set it, or remove token_env if {label} needs no token"),
+        )  # fmt: skip
+        raise HostError("download-failed", why)
     before = 0 if listed else _blob_bytes(written)
     # A LoRA's events name it: the run says which download it is.
     of = (
@@ -6305,15 +6422,12 @@ def _run_download(
                 stream.close()
     answer = said.answer
     if not answer.get("ok"):
-        raise HostError(
-            str(answer.get("code") or "download-failed"),
-            f"{label}: "
-            + str(
-                answer.get("message")
-                or f"the download process ended with status {proc.returncode} and no answer"
-            ),
-            lora=of.get("lora"),
-        )
+        no_answer = {
+            "code": "download-failed",
+            "message": f"the download process ended with status {proc.returncode} and no answer",
+        }
+        its = {**no_answer, **{k: v for k, v in answer.items() if v}, "lora": of.get("lora")}
+        raise _error_of(its, before=f"{label}: ")
     if request.get("dryRun"):
         # A dry look (``wfpy models needed --sizes``): what a download would
         # fetch, said once; nothing was fetched.
@@ -6758,11 +6872,7 @@ def _download_main(host: int) -> None:
         answer = {"ok": True, "path": "", "planned": tally.state() if tally else None}
     except BaseException as exc:  # noqa: BLE001 - said to the host, whatever it is
         traceback.print_exc()
-        code, message = _download_failure(exc, request)
-        if len(message) > MAX_ERROR_CHARS:
-            half = MAX_ERROR_CHARS // 2
-            message = message[:half] + " [cut] " + message[-half:]
-        answer = {"ok": False, "code": code, "message": message}
+        answer = {"ok": False, **HostError(*_download_failure(exc, request)).in_reply()}
     try:
         # The last state first: the host's figures at the end are the
         # download's whole.
@@ -6787,9 +6897,9 @@ def _fetch_listed(
     variable = str(request.get("tokenEnv") or "")
     token = os.environ.get(variable, "").strip() if variable else ""
 
-    def hidden(text: str) -> str:
+    def hidden(text: str, by: str = variable) -> str:
         for form in {token, urllib.parse.quote(token, safe="")} - {""}:
-            text = re.sub(re.escape(form), f"<{variable}>", text, flags=re.IGNORECASE)
+            text = re.sub(re.escape(form), f"<{by}>", text, flags=re.IGNORECASE)
         return text
 
     store = _listed_files()
@@ -6805,7 +6915,8 @@ def _fetch_listed(
             token=token or None, token_origin=request.get("tokenOrigin"), progress=progress
         )
     except store.Refused as exc:
-        return {"ok": False, "code": exc.code, "message": hidden(exc.message)}
+        parts = {name: hidden(fact, "hidden") for name, fact in exc.facts.items()}
+        return {"ok": False, "code": exc.code, "message": hidden(exc.message), "parts": parts}
     except BaseException as exc:  # noqa: BLE001 - said to the host, whatever it is
         sys.stderr.write(hidden(traceback.format_exc()))
         said = hidden(f"{type(exc).__name__}: {exc}")
@@ -7854,36 +7965,49 @@ def _gated(exc: BaseException | None) -> bool:
 
 def gated_said(
     model: str, token_env: Any, option: bool = False, request: dict[str, Any] | None = None
-) -> str:
+) -> InParts:
     """What a person reads when the hub refused a gated model's files: the
     model first, then what to do, in the order it is done; with ``option``,
     the variable is named by ``--token-env`` (``inspect``, ``search``), else
     by the table of the request (a LoRA's ``[loras.<name>]``, a model's
     ``[models.<name>]``). The token's value is never said, only the name of
-    the variable that holds it."""
+    the variable that holds it, and that by the line alone."""
     page = f"https://huggingface.co/{model}"
     lora = (request or {}).get("kind") == "lora"
     table_name = (request or {}).get("name")
     kind = "loras" if lora else "models"
     table = f"[{kind}.{table_name}]" if table_name else f"the {'LoRA' if lora else 'model'}'s table"
-    name = (
-        "give its name to --token-env: --token-env HF_TOKEN"
-        if option
-        else f'name that variable in {table}: token_env = "HF_TOKEN"'
-    )
     if token_env:
-        return (
-            f"The hub refused the token in {token_env} for the model {model}. The account "
-            f"that token belongs to has not accepted the model's licence, or the token cannot "
-            f"read it. Open {page} while signed in as that account, and accept the licence. "
-            f"Then try again."
+        return InParts(
+            ("reason", "The hub refused the token"),
+            ("reason", f" in {token_env}", ""),
+            ("reason", f" for the model {model}. The account that token belongs to has not "
+             "accepted the model's licence, or the token cannot read it."),
+            ("", " "),
+            ("fix", f"Open {page} while signed in as that account, and accept the licence. Then "
+             "try again."),
+            page=page,
+        )  # fmt: skip
+    name = (
+        ("give its name to --token-env: --token-env HF_TOKEN", "give its name to --token-env")
+        if option
+        else (
+            f'name that variable in {table}: token_env = "HF_TOKEN"',
+            f"name that variable in {table} with token_env",
         )
-    return (
-        f"The model {model} is gated: the hub gives its files only to an account that "
-        f"accepted its licence, and wfpy sent no token. Open {page} while signed in, and "
-        f"accept the licence. Then make a read token at https://huggingface.co/settings/tokens, "
-        f"put it in a variable of the host's environment (HF_TOKEN, for example), and {name}."
     )
+    return InParts(
+        ("reason", f"The model {model} is gated: the hub gives its files only to an account that "
+         "accepted its licence, and wfpy sent no token."),
+        ("", " "),
+        ("fix", f"Open {page} while signed in, and accept the licence. Then make a read token at "
+         "https://huggingface.co/settings/tokens, put it in a variable of the host's environment"),
+        ("fix", " (HF_TOKEN, for example)", ""),
+        ("fix", ", and "),
+        ("fix", *name),
+        ("fix", "."),
+        page=page,
+    )  # fmt: skip
 
 
 def _hub_token(request: dict[str, Any], host: Any, label: str) -> Any:
@@ -7921,7 +8045,7 @@ def _hub_failure(
         token_env = (request or {}).get("tokenEnv")
         # `search` and `inspect` ask: the variable is named by --token-env.
         said = gated_said(model, token_env, option=True)
-        return HostError("no-access", f"{said} Detail: {first}")
+        return HostError("no-access", said.with_detail(first))
     if "OfflineModeIsEnabled" in names:
         return HostError(
             "hub-unreachable",
@@ -8209,7 +8333,7 @@ def _hub_refusals(
     except Exception as exc:  # noqa: BLE001 - not read, said
         if _gated(exc):
             said = gated_said(model, request.get("tokenEnv"), request=request)
-            return f"the hub's files were not read. {said} Detail: {_first_line(exc)}"
+            return f"the hub's files were not read. {said.with_detail(_first_line(exc))}"
         return f"the hub's files were not read: {_first_line(exc)}"
 
     def configs() -> tuple[Any, list[Any], Any]:
@@ -8562,7 +8686,7 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
             index_refused = exc
         except Exception as exc:  # noqa: BLE001 - gated, or the hub gone: said
             if "GatedRepoError" in _class_names(exc):
-                index_why = gated_said(model, request.get("tokenEnv"), option=True)
+                index_why = str(gated_said(model, request.get("tokenEnv"), option=True))
                 reply["access"] = "refused"
             else:
                 raise _hub_failure(exc, model, job.host, request) from None
@@ -8638,7 +8762,7 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
         ]
         lacking = packages_refused([pipeline, *component_classes], label, job.host.name)
         if lacking is not None and checked["verdict"] == "runs":
-            checked = {"verdict": "refused", "code": "engine-missing", "reason": lacking}
+            checked = {"verdict": "refused", "code": "engine-missing", "reason": str(lacking)}
         # A form is refused as its load is: by its own class's packages, and
         # the model's (one rule with the run's check, `_check_packages`).
         for form, verdict in forms.items():
@@ -8651,7 +8775,8 @@ def _hub_inspect(engine: Any, request: dict[str, Any], job: Job) -> dict[str, An
                 else None
             )
             if said is not None:
-                forms[form] = {"verdict": "refused", "code": "engine-missing", "reason": said}
+                refusal = {"verdict": "refused", "code": "engine-missing", "reason": str(said)}
+                forms[form] = refusal
     reply["checks"] = checked
     if index is not None and checked["verdict"] == "runs" and kind is not None:
         # The shift its scheduler reads (`SHIFTS`), from the scheduler's
@@ -8938,13 +9063,9 @@ class _WorkerHost:
     def _raise_for(answer: dict[str, Any]) -> None:
         if answer.get("ok"):
             return
-        code = str(answer.get("code") or "failed")
-        if code == "cancelled":
+        if answer.get("code") == "cancelled":
             raise Cancelled()
-        lora = answer.get("lora")
-        raise HostError(
-            code, str(answer.get("message") or ""), lora=lora if isinstance(lora, str) else None
-        )
+        raise _error_of(answer)
 
     def make_room(
         self,
@@ -9871,18 +9992,9 @@ class _Worker:
                 if message.get("ok"):
                     return message
                 error = message.get("error") or {}
-                code = str(error.get("code") or "failed")
-                if code == "cancelled":
+                if error.get("code") == "cancelled":
                     raise Cancelled()
-                lora = error.get("lora")
-                raise HostError(
-                    code,
-                    str(error.get("message") or ""),
-                    lora=lora if isinstance(lora, str) else None,
-                    untrusted=bool(error.get("untrusted")),
-                    where=error.get("where"),
-                    engine_code=error.get("engineCode"),
-                )
+                raise _error_of(error)
         finally:
             with self._guard:
                 self._calls.pop(wid, None)
@@ -10216,7 +10328,7 @@ class WorkerEngine(Engine):
                 _run_download(asked, job, partials, "")
                 found = listed.look()
         except store.Refused as exc:
-            raise HostError(exc.code, exc.message) from None
+            raise HostError(exc.code, exc.message, parts=exc.facts) from None
         if not found["here"]:
             return {"cached": False, "reason": listed_missing(found), "cache": cache}
         return {
@@ -10651,24 +10763,30 @@ class FolderEngine(Engine):
         needed = re.search(r"3\.(\d+)", str(self.about.get("python") or ""))
         version = ".".join(str(part) for part in sys.version_info[:2])
         if needed is not None and sys.version_info[:2] < (3, int(needed.group(1))):
-            raise HostError(
-                "engine-missing",
-                f"the engine '{self.name}' needs Python 3.{needed.group(1)} or newer, and the "
-                f"model host '{host.name}' runs Python {version} ({sys.executable}). Name "
-                f"another one in [hosts.{host.name}] python =",
-            )
+            said = InParts(
+                ("reason", f"the engine '{self.name}' needs Python 3.{needed.group(1)} or newer, "
+                 f"and the model host '{host.name}' runs Python {version} ({sys.executable})."),
+                ("", " "),
+                ("fix", f"Name another one in [hosts.{host.name}] python ="),
+                case="python-too-old", python=_this_python(),
+            )  # fmt: skip
+            raise HostError("engine-missing", said)
         missing = [p for p in self.about.get("packages") or [] if not _found(str(p["module"]))]
         if missing:
             names = ", ".join(str(p["module"]) for p in missing)
-            pips = " ".join(shlex.quote(str(p["pip"])) for p in missing if p.get("pip"))
-            said = [
-                f"the engine '{self.name}' needs {names}, which the model host '{host.name}' "
-                "does not have.",
-                *(f"  {p['module']}: {p['say']}" for p in missing if p.get("say")),
-                *([f"  To install {'it' if len(missing) == 1 else 'them'}: "
-                   f"{shlex.quote(sys.executable)} -m pip install {pips}"] if pips else []),
-            ]  # fmt: skip
-            raise HostError("engine-missing", "\n".join(said))
+            pips = [str(p["pip"]) for p in missing if p.get("pip")]
+            command = _pip(pips) if pips else None
+            how = [f"{p['module']}: {p['say']}" for p in missing if p.get("say")]
+            if command:
+                how.append(f"To install {'it' if len(missing) == 1 else 'them'}: {command}")
+            said = InParts(
+                ("reason", f"the engine '{self.name}' needs {names}, which the model host "
+                 f"'{host.name}' does not have."),
+                *(("fix", f"\n  {line}") for line in how),
+                case="libraries", packages=[str(p.get("pip") or p["module"]) for p in missing],
+                python=_this_python(), command=command,
+            )  # fmt: skip
+            raise HostError("engine-missing", said)
         if self.about.get("files"):
             # Its files are listed: a library that wants another says so at
             # the load, and downloads nothing unseen.
@@ -10703,12 +10821,14 @@ class FolderEngine(Engine):
                 if not where and value is not None and not callable(value):
                     where = f"{file} gives {called} a value, and it must be a function"
         if where:
-            raise HostError(
-                "engine-missing",
-                f"the engine '{self.name}' has a mistake in its code. Nothing was downloaded or "
-                f"loaded.\n  {where}",
-                where=place,
-            )
+            said = InParts(
+                ("reason", f"the engine '{self.name}' has a mistake in its code. Nothing was "
+                 "downloaded or loaded."),
+                ("", "\n  "),
+                ("detail", where),
+                case="engine-code", python=_this_python(),
+            )  # fmt: skip
+            raise HostError("engine-missing", said, where=place)
         return module
 
     def _call(self, function: str, *given: Any) -> Any:
@@ -11154,7 +11274,7 @@ def _listed_folder(
     except store.Cancelled:
         raise Cancelled() from None
     except store.Refused as exc:
-        raise HostError(exc.code, exc.message) from None
+        raise HostError(exc.code, exc.message, parts=exc.facts) from None
     if download is None and found["bytesUnchecked"] and not found["missing"]:
         raise HostError("not-cached", "its files are checked as it loads")
     raise HostError("not-cached", listed_missing(found))
@@ -11606,7 +11726,7 @@ class Host:
         except Cancelled:
             return {"ok": False, "code": "cancelled"}
         except HostError as exc:
-            return {"ok": False, "code": exc.code, "message": exc.message, "lora": exc.lora}
+            return {"ok": False, **exc.in_reply()}
 
     def _say_a_pattern_refused(self, engine: str, partials: PartialFiles) -> None:
         """Say once, in the host's log, that an engine's pattern of its
@@ -13103,8 +13223,9 @@ class Host:
                     if not exc.untrusted:
                         raise
                     failed = HostError(
-                        exc.code, exc.message, where=exc.where, engine_code=exc.engine_code
-                    )
+                        exc.code, exc.message, where=exc.where, engine_code=exc.engine_code,
+                        parts=exc.parts,
+                    )  # fmt: skip
                 if failed is not None:
                     # Once the handler has ended: the engine's error held the
                     # frames of the call, and the pipeline in them.

@@ -24,16 +24,19 @@ import json
 import math
 import os
 import re
+import shlex
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from wfpy._failure_fields import FailedGeneration
 from wfpy._stdio_runtime import end_status_line, say, status_line
 from wfpy.connectors import HUB_ID, SettingRefused, Told
 
 if TYPE_CHECKING:
     from wfpy import connectors
     from wfpy._engines import Ask, Engine
+    from wfpy._model_host import InParts
     from wfpy._model_host_client import HostSpec
     from wfpy.connectors import LoraTable, ModelTable
 
@@ -2335,15 +2338,11 @@ def invoke_generation(
         ours = table is not None and (
             table.runs_on is None or table.runs_on.name == "fake" or bool(listed_files(table))
         )
-        if table is not None and ours and getattr(exc, "code", None) == "not-cached":
-            source = plan_options.get("source_path")
-            lora = getattr(exc, "lora", None)
-            if lora:
-                error = _lora_not_cached(exc, instance, str(lora), host_name, source)
-            else:
-                error = _not_cached(exc, instance, table, revision, host_name, source)
-            return "", [], error, debug_meta
-        return "", [], _with_context(exc, instance, table, revision, loras, host_name), debug_meta
+        source = plan_options.get("source_path")
+        error = _with_context(
+            exc, instance, table, revision, loras, host_name, source, not_here=ours
+        )
+        return "", [], error, debug_meta
     except BaseException:
         # An interrupt raised in this thread (a firing of a control body runs
         # on the scheduler's): the generation was ended as above, and the
@@ -2421,48 +2420,54 @@ def _reason_first(
     loras: list[tuple[LoraTable, float]],
     host: str,
     released: bool,
-) -> str:
-    """What a person reads of a host's error: the agent, the reason, which
-    engine, model and host it was, and what wfpy did about it. The reason is
-    first because a row and a notification of an IDE show the first 65
-    characters or so. The one place these are put in order: what a message
-    has before its reason (the engine's failure, the repository of the model
-    or of a LoRA, the host with its interpreter) is said behind it.
-
-    An IDE reads some of the reasons by their words (a package the host
-    lacks, a model that is not here, a gated one), so they go through whole."""
+) -> FailedGeneration:
+    """A host's error with its reason first (`FailedGeneration.line`): what
+    the message has before its reason (the engine's failure, the repository
+    of the model or of a LoRA, the host with its interpreter) is taken from
+    it here, and said behind it."""
     from wfpy._model_host import _lora_label, _model_label
 
-    model, on, reason = f"the model '{table.name}'", f"the host '{host}'", text.strip()
+    reason, interpreter, model_label = text.strip(), "", ""
+    model = {"name": table.name, "id": _model_id(table), "revision": revision or None}
     its_label = _model_label({"model": _model_id(table), "revision": revision})
     failed = f"the engine '{table.engine}' failed: "
     its_host = re.compile(rf"host '{re.escape(host)}'( \([^()]*\))?: ")
     while True:
         said = its_host.match(reason)
         if said is not None:
-            on += said.group(1) or ""
+            interpreter += said.group(1) or ""
             reason = reason[said.end() :]
         elif reason.startswith(f"{its_label}: "):
-            model += f" ({its_label})" if its_label != table.name else ""
+            model_label = its_label if its_label != table.name else ""
             reason = reason[len(its_label) + 2 :]
         elif reason.startswith(failed):
             reason = reason[len(failed) :]
         else:
             break
-    for lora, _ in loras:
+    lora, lora_label = None, ""
+    for each, _ in loras:
         its_label = _lora_label(
-            {"model": _lora_id(lora), "revision": lora.revision, "weightName": lora.weight_name}
+            {"model": _lora_id(each), "revision": each.revision, "weightName": each.weight_name}
         )
         if reason.startswith(f"{its_label}: "):
-            model += f" and the LoRA '{lora.name}' ({its_label})"
+            lora, lora_label = {"name": each.name, "id": _lora_id(each)}, its_label
             reason = reason[len(its_label) + 2 :]
             break
-    which = f"This was the engine '{table.engine}' with {model}, on {on}."
-    if released:
-        which += " The model was unloaded, and loads again at its next use."
-    if "\n" in reason:  # its last line may be a command, or the end of a log
-        return f"{instance}: {reason}\n  {which}"
-    return f"{instance}: {reason}{'' if reason.endswith(('.', '!', '?')) else '.'} {which}"
+    return FailedGeneration(
+        instance=instance,
+        said=reason,
+        engine=table.engine,
+        model=model,
+        host=host,
+        lora=lora,
+        model_label=model_label,
+        lora_label=lora_label,
+        interpreter=interpreter,
+        released=released,
+        variables=frozenset(
+            str(name) for name in (table.token_env, *(each.token_env for each, _ in loras)) if name
+        ),
+    )
 
 
 def _with_context(
@@ -2472,8 +2477,13 @@ def _with_context(
     revision: Any,
     loras: list[tuple[LoraTable, float]],
     host: str,
+    source: Any = None,
+    not_here: bool = False,
 ) -> Exception:
-    """The same error, in the words a person reads (`_reason_first`)."""
+    """The same error, in the words a person reads and in the fields an
+    editor reads: both of one `FailedGeneration`, which the error keeps as
+    ``failure``. ``not_here``: a model or a LoRA that is not on this machine
+    is wfpy's to fetch, and the ways to have it fetched are said."""
     from wfpy._model_host_client import (
         ModelHostDied,
         ModelHostError,
@@ -2485,15 +2495,30 @@ def _with_context(
     hosts = (ModelHostTimeout, ModelHostDied, ModelHostStartError, ModelHostInterrupted)
     if table is None or not isinstance(exc, (ModelHostError, *hosts)):
         return exc
-    released = isinstance(exc, ModelHostError) and exc.released
-    said = _reason_first(str(exc), instance, table, revision, loras, host, released)
-    if isinstance(exc, ModelHostError):
-        error: Exception = ModelHostError(
-            exc.code, said, lora=exc.lora, where=exc.where, released=released,
-            engine_code=exc.engine_code,
-        )  # fmt: skip
+    if not isinstance(exc, ModelHostError):
+        failure = _reason_first(str(exc), instance, table, revision, loras, host, False)
+        error: Exception = type(exc)(failure.line())
     else:
-        error = type(exc)(said)
+        failure = _reason_first(str(exc), instance, table, revision, loras, host, exc.released)
+        failure = dataclasses.replace(
+            failure, code=exc.code, engine_code=exc.engine_code, parts=exc.parts
+        )
+        if exc.lora:
+            ids = {lora.name: _lora_id(lora) for lora, _ in loras}
+            lora = {"name": exc.lora, "id": ids.get(exc.lora, exc.lora)}
+            failure = dataclasses.replace(failure, lora=lora)
+        if not_here and exc.code == "not-cached":
+            said, more = (
+                _lora_not_cached(exc, exc.lora, host, source)
+                if exc.lora
+                else _not_cached(exc, table, revision, host, source)
+            )
+            failure = dataclasses.replace(failure, said=said, parts=more, says_which=False)
+        error = ModelHostError(
+            exc.code, failure.line(), lora=exc.lora, where=exc.where, released=exc.released,
+            engine_code=exc.engine_code, parts=exc.parts,
+        )  # fmt: skip
+    error.failure = failure  # type: ignore[attr-defined]
     error.__cause__ = exc
     return error
 
@@ -2896,67 +2921,74 @@ def _home_path(path: Path) -> str:
         return str(path)
 
 
-def _not_cached(
-    exc: Exception, instance: str, table: ModelTable, revision: Any, host: str, source: Any
-) -> Exception:
-    """A model this run may not download, with the three ways to allow it."""
-    from wfpy import connectors
-    from wfpy._model_host_client import ModelHostError
+def _ways(pull: str, source: Any, allow: str) -> list[tuple[str, str]]:
+    """The three ways to have a model or a LoRA fetched, a line each: the
+    line aligns them, the field does not."""
+    workflow = _shown_path(str(source)) if source else "<workflow>.py"
+    pieces: list[tuple[str, str]] = []
+    for what, how in (
+        ("Fetch it first:", pull),
+        ("Or let this run download it:", f"wfpy run {workflow} --allow-model-download"),
+        ("Or allow it on this machine:", allow),
+    ):
+        pieces += [("fix", f"\n  {what}"), ("", " " * (30 - len(what))), ("fix", f" {how}")]
+    return pieces
 
-    model_id = _model_id(table)
+
+def _not_cached(
+    exc: Exception, table: ModelTable, revision: Any, host: str, source: Any
+) -> tuple[InParts, dict[str, Any]]:
+    """A model this run may not download, with the three ways to allow it,
+    and beside them ``pull``, the first as ``models needed --json`` gives it,
+    and ``store``, what keeps the model's files."""
+    from wfpy import connectors
+    from wfpy._model_host import InParts
+    from wfpy._models_needed import pull_argv
+
     listed = bool(listed_files(table))
+    store = {"store": "listed-files" if listed else "hub"}
     fault = token_fault(table) if listed else []
     if fault:
-        said = "\n  ".join([f"{instance}: the model '{table.name}' is not on this machine: {exc}",
-                            *fault])  # fmt: skip
-        refused = ModelHostError("not-cached", said)
-        refused.__cause__ = exc
-        return refused
+        why = ("reason", f"the model '{table.name}' is not on this machine: {exc}")
+        return InParts(why, *(("fix", f"\n  {line}") for line in fault)), store
     at = f" at {str(revision)[:7]}" if revision else ""
     # The name resolves as the agent's model= does: the table, or the hub id.
-    pull = f"wfpy models pull {table.name}"
-    if revision and not table.revision:
-        pull += f" --revision {revision}"
+    command = shlex.join(pull_argv("", model=table, revision=revision))
     table_name = table.name if _BARE_KEY.fullmatch(table.name) else json.dumps(table.name)
-    workflow = _shown_path(str(source)) if source else "<workflow>.py"
     where = "on this machine" if listed else f"in the Hugging Face cache of host '{host}'"
-    message = (
-        f"{instance}: model '{table.name}' ({model_id}{at}) is not {where}, and this run may not "
-        "download it.\n"
-        f"  Fetch it first:                {pull}\n"
-        f"  Or let this run download it:   wfpy run {workflow} --allow-model-download\n"
-        f"  Or allow it on this machine:   download = true in [models.{table_name}] of "
-        f"{_home_path(connectors.user_file())}\n"
-        + (f"  Detail: {exc}." if listed else f"The host looked: {exc}")
-    )
-    error = ModelHostError("not-cached", message)
-    error.__cause__ = exc
-    return error
+    allow = f"download = true in [models.{table_name}] of {_home_path(connectors.user_file())}"
+    said = InParts(
+        ("reason", f"model '{table.name}' ({_model_id(table)}{at}) is not {where}, and this run "
+         "may not download it."),
+        *_ways(command, source, allow),
+        ("", "\n  Detail: " if listed else "\nThe host looked: "),
+        ("detail", str(exc)),
+        ("", "." if listed else ""),
+        command=command,
+    )  # fmt: skip
+    return said, {
+        **store, "pull": pull_argv(str(source or ""), model=table, revision=revision)
+    }  # fmt: skip
 
 
-def _lora_not_cached(exc: Exception, instance: str, name: str, host: str, source: Any) -> Exception:
-    """A LoRA this run may not download, with the three ways to allow it."""
+def _lora_not_cached(
+    exc: Exception, name: str, host: str, source: Any
+) -> tuple[InParts, dict[str, Any]]:
+    """A LoRA this run may not download, as `_not_cached` says a model."""
     from wfpy import connectors
-    from wfpy._model_host_client import ModelHostError
+    from wfpy._model_host import InParts
+    from wfpy._models_needed import pull_argv
 
-    table = connectors.load_loras(source).get(name)
     key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
-    on_host = "" if host == "default" else f" --host {host}"
-    workflow = _shown_path(str(source)) if source else "<workflow>.py"
+    file = _home_path(connectors.user_file())
     allow = (
-        f"download = true in [loras.{key}] of {_home_path(connectors.user_file())}"
-        if table is not None
-        else f"a [loras.{key}] table with download = true in {_home_path(connectors.user_file())}"
+        f"download = true in [loras.{key}] of {file}"
+        if name in connectors.load_loras(source)
+        else f"a [loras.{key}] table with download = true in {file}"
     )
-    message = (
-        f"{instance}: {exc}\n"
-        f"  Fetch it first:                wfpy models pull --lora {name}{on_host}\n"
-        f"  Or let this run download it:   wfpy run {workflow} --allow-model-download\n"
-        f"  Or allow it on this machine:   {allow}"
-    )
-    error = ModelHostError("not-cached", message, lora=name)
-    error.__cause__ = exc
-    return error
+    command = shlex.join(pull_argv("", lora=name, host=host))
+    said = InParts(("reason", str(exc)), *_ways(command, source, allow), command=command)
+    return said, {"store": "hub", "pull": pull_argv(str(source or ""), lora=name, host=host)}
 
 
 def nothing_to_pull(table: ModelTable) -> str | None:

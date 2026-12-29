@@ -58,6 +58,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from wfpy._failure_fields import fields_of
 from wfpy._stdio_runtime import say
 
 if TYPE_CHECKING:
@@ -262,8 +263,9 @@ class Firing:
     fire: int
     actor: Any
     #: How it ended, settled once (`settle`): ``(outcome, error line,
-    #: exception type, cut)``, ``cut`` when the stop at once settled it.
-    _end: dict[str, tuple[str, str | None, str | None, bool]] = dataclasses.field(
+    #: exception type, cut, fields)``, ``cut`` when the stop at once settled
+    #: it, ``fields`` the error's (`_failure_fields.fields_of`).
+    _end: dict[str, tuple[str, str | None, str | None, bool, dict[str, Any]]] = dataclasses.field(
         default_factory=dict
     )
     #: The tokens it has taken so far, ``(queue, value)`` in order (the
@@ -288,6 +290,7 @@ class Firing:
             error_line(error) if error is not None and outcome != ENDED else None,
             type(error).__name__ if error is not None and outcome != ENDED else None,
             False,
+            fields_of(error) if error is not None and outcome != ENDED else {},
         )
         return self._end.setdefault("end", said)[0]
 
@@ -305,6 +308,12 @@ class Firing:
     def error_type(self) -> str | None:
         end = self._end.get("end")
         return end[2] if end is not None else None
+
+    @property
+    def fields(self) -> dict[str, Any]:
+        """What its error says in fields (`_failure_fields.fields_of`)."""
+        end = self._end.get("end")
+        return dict(end[4]) if end is not None else {}
 
     @property
     def cut(self) -> bool:
@@ -329,6 +338,7 @@ class Firing:
         }
         if self.error is not None:
             entry["error"] = self.error
+            entry.update(self.fields)
         if self.taken:
             entry["taken"] = [dict(queue) for queue in self.taken]
         return entry
@@ -467,7 +477,7 @@ class StopRequest:
         one whose own end was settled first is not (it ended before the
         stop). After this, the kill of the run's processes cannot make one
         of them `failed`."""
-        cut = (STOPPED, None, None, True)
+        cut: Any = (STOPPED, None, None, True, {})
         left: list[Firing] = []
         closing: list[tuple[object, Firing]] = []
         for token, firing in self.firings.copy().items():

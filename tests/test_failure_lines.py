@@ -161,7 +161,7 @@ def test_the_reason_is_seen_whatever_the_code(tmp_path: Path, code: str) -> None
     said, error = _run(tmp_path, code, "x")
     assert said[:SEEN].startswith(f"painter: the fake engine was told to fail with {code}"[:SEEN])
     assert "the engine 'fake' with the model 'fails', on the host 'default'." in said
-    assert error["message"] == said and "code" not in error
+    assert error["message"] == said and error["code"] == code
 
 
 def test_a_model_that_is_not_here_keeps_its_own_words(tmp_path: Path) -> None:
@@ -373,7 +373,7 @@ def _said(message: str, released: bool = False) -> str:
     ink = LoraTable("ink", model="org/ink", weight_name="ink.safetensors")
     return _generation_runtime._reason_first(
         message, "painter", vega, "7714c43d0", [(ink, 1.0)], "default", released
-    )
+    ).line()
 
 
 @pytest.mark.parametrize(

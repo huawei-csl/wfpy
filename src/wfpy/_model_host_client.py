@@ -94,6 +94,7 @@ from pathlib import Path
 from typing import IO, Any, Callable, Collection, Iterator
 
 from wfpy._agent_text import AgentText, secret_values
+from wfpy._failure_fields import parts_read
 
 logger = logging.getLogger("wfpy.model_host")
 
@@ -182,7 +183,9 @@ class ModelHostError(RuntimeError):
     ``released``: the host unloaded the model for it, and the next firing
     loads it again. ``engine_code``: the code an engine gave that wfpy does
     not have, a mistake for whoever writes the engine, which the message
-    leaves out (`code_said`)."""
+    leaves out (`code_said`). ``parts``: the fields the host made of the
+    pieces of its message (`_model_host.InParts`), which a firing's failure
+    says in ``failure`` (`_failure_fields`)."""
 
     def __init__(
         self,
@@ -193,6 +196,7 @@ class ModelHostError(RuntimeError):
         where: dict[str, Any] | None = None,
         released: bool = False,
         engine_code: str | None = None,
+        parts: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -200,6 +204,7 @@ class ModelHostError(RuntimeError):
         self.where = where
         self.released = released
         self.engine_code = engine_code
+        self.parts = parts or {}
 
     def code_said(self) -> str:
         return engine_code_said(self.engine_code)
@@ -1057,6 +1062,7 @@ class ModelHost:
                 engine_code=(
                     self._text.masked(engine_code) if isinstance(engine_code, str) else None
                 ),
+                parts=parts_read(error.get("parts"), self._text.masked),
             )
         return reply
 

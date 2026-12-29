@@ -60,6 +60,7 @@ from wfpy._generation_runtime import parse_reply as parse_generation_reply
 from wfpy._generation_runtime import prompt_template as generation_template
 from wfpy._generation_runtime import cancelled_by_an_interrupt as generation_cancelled
 from wfpy._elicitation_runtime import ElicitationCancelled
+from wfpy._failure_fields import fields_of
 from wfpy import _agent_firing_events
 from wfpy._node_names import function_of
 import wfpy._step_external_runtime as _ext_runtime
@@ -4377,7 +4378,7 @@ def run(
         error_message = str(exc).strip() or type(exc).__name__
         error_info: dict[str, Any] = {
             "message": error_message,
-            **_run_finalization.engine_code_of(exc),
+            **fields_of(exc),
         }
         # Where it failed: the failing firing's own instance path, under every
         # nested workflow it is in (an IDE goes there from the root). Without
@@ -4399,6 +4400,7 @@ def run(
                 error_info["cause"] = {
                     "type": failed[0].error_type or "Exception",
                     "message": failed[0].error or "",
+                    **failed[0].fields,
                     "entityInstancePath": list(failed[0].path),
                 }
                 error_info["entityInstanceName"] = failed[0].path[-1]
@@ -4410,7 +4412,7 @@ def run(
             error_info["cause"] = {
                 "type": type(cause).__name__,
                 "message": str(cause).strip() or type(cause).__name__,
-                **_run_finalization.engine_code_of(cause),
+                **fields_of(cause),
             }
             cause_path = failed_instance_path(cause)
             if cause_path:

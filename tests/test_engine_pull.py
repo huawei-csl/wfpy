@@ -30,7 +30,18 @@ import pytest
 import wfpy
 from test_engine_door import _FLOW, CODE, DATA, _engine, _log, _run, _wfpy
 from test_engine_door import _no_connectors_of_this_machine as _no_connectors_of_this_machine
-from test_listed_files import SECRET, Server, _plain_environment, redirect, sha, stalls_after, until
+from test_listed_files import (
+    HTML,
+    PAGE,
+    SECRET,
+    Server,
+    _plain_environment,
+    redirect,
+    says,
+    sha,
+    stalls_after,
+    until,
+)
 from test_listed_files import new_server as new_server
 from test_listed_files import server as server
 from test_listed_files import status as answers
@@ -39,6 +50,7 @@ from wfpy import _generation_runtime as gen
 from wfpy import _listed_files as lf
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
+from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import (
     REGISTRY,
     ModelHost,
@@ -1162,7 +1174,29 @@ def test_a_firing_that_may_not_download_says_the_ways(project: Project, tmp_path
         f"{gen._home_path(project.user)}",
         "  Detail: 2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB.",
     ]
+    fields = fields_of(err.value)
+    pull = ["wfpy", "models", "pull", "hum", "--workspace", str(project.folder)]
+    assert (fields["store"], fields["pull"]) == ("listed-files", pull)
+    assert fields["detail"] == "2 of its 2 files are missing (net.bin, voice/v.bin), 3 MB"
     assert not project.server.asked
+
+
+@pytest.mark.parametrize("answer", ["a-page", "refused"])
+def test_a_file_a_server_keeps_back_is_named_with_its_address(
+    project: Project, tmp_path: Path, answer: str
+) -> None:
+    """A login page in the file's place, or a refusal: the address to open is
+    a field of the run's failure, as the download's process gave it."""
+    page = says(200, PAGE, Content_Type=HTML, Content_Length=len(PAGE))
+    project.server.answers["/net"] = [page if answer == "a-page" else answers(403)]
+    with pytest.raises(ModelHostError) as err:
+        _run(project.folder, tmp_path / "runs", allow_model_download=True)
+    fields = fields_of(err.value)
+    code = "download-failed" if answer == "a-page" else "no-access"
+    assert (fields["code"], fields["file"]) == (code, "net.bin")
+    assert fields["address"] == project.server.url("/net")
+    assert fields["reason"] in str(err.value)
+    assert (fields["address"] in str(err.value)) is (answer == "a-page")
 
 
 def test_a_download_that_fails_says_why_and_loads_nothing(

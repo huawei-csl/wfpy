@@ -51,6 +51,7 @@ from wfpy import File, Port, action, agent, connect, guard, run, task, workflow
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as _client_module
+from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import (
     CLOSE_WAIT_S,
     REGISTRY,
@@ -365,6 +366,16 @@ def _project(
     source = root / "flow.py"
     source.write_text("# the run's source: its workspace holds the model tables\n")
     return str(source)
+
+
+def _pulls_needed(flow: Any, source: str) -> list[Any]:
+    """The ``pull`` of each row of ``wfpy models needed --json``."""
+    from wfpy import _models_needed
+    from wfpy.runner import _build_workflow_graph, build_plan
+
+    wf_def = flow._wfpy_workflow
+    plan = build_plan(_build_workflow_graph(wf_def), wf_def)
+    return [entry.row["pull"] for entry in _models_needed.of_plan(plan, source).entries]
 
 
 def _folder_model(tmp_path: Path, name: str = "m", table: str = "", **layout: Any) -> str:
@@ -2369,6 +2380,12 @@ def test_a_run_downloads_only_with_one_of_three_permissions(
         assert "wfpy models pull vega" in message
         assert "--allow-model-download" in message
         assert "download = true in [models.vega]" in message
+        # What `wfpy models needed --json` gives as the pull, given here too.
+        fields = fields_of(err.value)
+        project = str(Path(source).parent)
+        assert (fields["store"], fields["command"]) == ("hub", "wfpy models pull vega")
+        assert fields["pull"] == ["wfpy", "models", "pull", "vega", "--workspace", project]
+        assert [fields["pull"]] == _pulls_needed(flow, source)
         assert not _snapshot(tmp_path, "org/vega").exists()
         assert _events(tmp_path, "download.files") == []
         return
@@ -6152,6 +6169,11 @@ def test_a_lora_not_in_the_cache_is_not_downloaded_without_leave(
     assert "LoRA 'style' (org/style) is not in the Hugging Face cache of host 'default'" in message
     assert "wfpy models pull --lora style" in message
     assert "download = true in [loras.style] of" in message
+    fields = fields_of(err.value)
+    assert fields["lora"] == {"name": "style", "id": "org/style"}
+    assert (fields["store"], fields["command"]) == ("hub", "wfpy models pull --lora style")
+    # As `wfpy models needed --json` gives it, after the model's own row, a folder.
+    assert [None, fields["pull"]] == _pulls_needed(flow, source)
     assert _events(tmp_path, "download.files") == []
     assert _events(tmp_path, "pipe.call") == []
 

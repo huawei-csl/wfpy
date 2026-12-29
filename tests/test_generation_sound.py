@@ -34,6 +34,7 @@ from test_generation_diffusers import (
 )
 from wfpy import File, Port, agent, connect, workflow
 from wfpy import _generation_runtime as gen
+from wfpy._failure_fields import fields_of
 from wfpy._model_host_client import ModelHostError
 
 stub_python = diffusers_tests.stub_python
@@ -427,7 +428,16 @@ def test_a_gated_sound_model_says_what_to_do_and_never_the_token(
         said = str(err.value)
         assert err.value.code == "no-access", said
         assert "hf_not_accepted" not in said and "hf_accepted" not in said
+        # In fields, from the download's process on: the page to open, and no
+        # variable of a token (`_failure_fields`).
+        fields = fields_of(err.value)
+        assert (fields["code"], fields["page"]) == ("no-access", page)
+        assert fields["reason"] in said or token_env
+        assert "TOKEN" not in json.dumps(fields) and "hf_" not in json.dumps(fields)
         if token_env:
+            assert fields["reason"].startswith(
+                "The hub refused the token for the model stabilityai/stable-audio-open-1.0. "
+            )
             assert (
                 f"The hub refused the token in {token_env} for the model "
                 f"stabilityai/stable-audio-open-1.0. The account that token belongs to has not "
@@ -679,9 +689,9 @@ def test_the_no_access_words_of_search_and_inspect_name_the_option(tmp_path: Pat
         assert made.message.endswith(
             "Detail: 401 Client Error: Access to model org/m is restricted"
         )
-    lora = host.gated_said("org/l", None, request={"kind": "lora", "name": "ink"})
+    lora = str(host.gated_said("org/l", None, request={"kind": "lora", "name": "ink"}))
     assert lora.endswith('name that variable in [loras.ink]: token_env = "HF_TOKEN".')
-    model = host.gated_said("org/m", None, request={"name": "sao"})
+    model = str(host.gated_said("org/m", None, request={"name": "sao"}))
     assert model.endswith('name that variable in [models.sao]: token_env = "HF_TOKEN".')
 
 
