@@ -837,12 +837,7 @@ def _decorator_says(source: str) -> str:
         ('{"roles": {"Subject": "reference"}}', "names 'Subject', which is not a File input"),
         ('{"strength": 1.5}', "option 'strength' must be at most 1"),
         ('{"negative_prompt": "{out.Image}"}', "the negative_prompt names {out.Image}"),
-        ('{"sampler": "euler-ancestral"}', "option 'sampler' must be one of euler, euler-a"),
-        ('{"sampler": 2}', "option 'sampler' must be one of"),
-        (
-            '{"extra": {"width": 512}}',
-            "options['extra']['width'] is an argument the transport sets itself",
-        ),
+        ('{"sampler": 2}', "option 'sampler' must be a string, not 2"),
         ('{"extra": {"clip skip": 2}}', "options['extra']['clip skip'] is not the name"),
         ('{"extra": []}', "option 'extra' must be a dict"),
         ('{"loras": {"vegart": 40}}', "options['loras']['vegart'] must be a number from -4 to 4"),
@@ -867,6 +862,20 @@ def test_an_option_the_decorator_refuses_is_refused_with_its_message(
     )
     assert str(err.value) == _decorator_says(written)
     assert path.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("options", ['{"sampler": "euler-ancestral"}', '{"extra": {"width": 512}}'])
+def test_what_only_the_engine_knows_is_written_and_said_before_a_run(
+    tmp_path: Path, options: str
+) -> None:
+    """An edit knows no engine: `wfpy models needed` refuses these
+    (tests/test_agent_and_its_engine.py)."""
+    path = tmp_path / "gen_written.py"
+    path.write_text(ROUND_TRIP, encoding="utf-8")
+    written = _merge(path, "Illustrate", {"options": options})
+    exec(compile(written, "<edited>", "exec"), {})
+    ((key, value),) = json.loads(options).items()
+    assert repr(key)[1:-1] in written and str(value if key == "sampler" else 512) in written
 
 
 @pytest.mark.parametrize(

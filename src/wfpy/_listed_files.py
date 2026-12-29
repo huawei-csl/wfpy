@@ -30,10 +30,12 @@ places, and each loads it its own way.
 wfpy reads the cache's place once (`cache_root`, of the host's environment)
 and sends it with the list, so that both sides mean one folder.
 
-**The token** goes to the origin (scheme, host, port) of a file's own address
-and to no other. A redirect to another origin drops it for the rest of that
-request, a redirect back included. Python's own redirect handler would carry
-it along, so the redirects are followed here (`_Net.ask`).
+**The token** is for one origin (scheme, host, port), named with it. It goes to
+a listed address of that origin and to no other: a list may name several
+servers, and each other one is asked without it. A redirect to another origin
+drops it for the rest of that request, a redirect back included. Python's own
+redirect handler would carry it along, so the redirects are followed here
+(`_Net.ask`).
 
 **Proxies.** ``https`` goes through the proxy the environment names
 (``https_proxy``, ``all_proxy``, ``no_proxy``; on macOS and Windows the
@@ -42,6 +44,12 @@ library does: behind a proxy, a download that ignored it would reach nothing.
 It is a tunnel (``CONNECT``): the proxy learns the host's name, never the
 token or a byte of the file. ``http`` is taken for this machine alone, and
 never goes through a proxy.
+
+**What the system may hold.** The lookup of a server's name and an ``fsync``
+last as long as the system likes, and nobody can end one. Each is made on a
+thread of its own (`_Aside`), and the wait for it looks at the cancel. The
+lookup has a bound (``connect_s``). An ``fsync`` has none, only a small share of
+the file each (`_SYNC`), and the progress says so meanwhile (``saving``).
 """
 
 from __future__ import annotations
@@ -61,6 +69,7 @@ import socket
 import ssl
 import string
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -74,8 +83,8 @@ PARTIAL_SUFFIX = ".wfpy-partial"
 #: The suffix of one that no other fetch goes on from: a disk without locks
 #: cannot say whether another process writes it.
 OWN_SUFFIX = ".incomplete"
-#: How long one address of a server may take to answer the connection (and
-#: then its TLS handshake).
+#: How long the lookup of a server's name may take, and then one address of it
+#: to answer the connection (and then its TLS handshake).
 CONNECT_S = 10.0
 #: How long a server may take for the whole head of its answer, and then
 #: between two pieces of the file.
@@ -92,6 +101,11 @@ _POLL_S = 0.2
 _SAY_S = 0.5
 #: The most read at once, of the network and of the disk.
 _BLOCK = 1024 * 1024
+#: The most written before the disk is waited for. Without it a slow disk would
+#: have all of a large file left to write at its end, with no figure moving:
+#: this much takes 100 s at 5 MB/s, and wfpy ends a download that says nothing
+#: new for ``download_stall_s`` (300 s).
+_SYNC = 512 * 1024 * 1024
 #: The pauses before a file is asked again after a connection that failed. A
 #: byte more than ever before begins them anew: a download is bounded by its
 #: progress, not by its length.
@@ -422,6 +436,7 @@ class Listed:
         self,
         *,
         token: str | None = None,
+        token_origin: str | None = None,
         progress: Progress | None = None,
         cancelled: Callable[[], bool] | None = None,
         wait_s: float = WAIT_S,
@@ -433,14 +448,24 @@ class Listed:
 
         A file goes on from what a stopped fetch kept, is held to its size
         and SHA-256, is started again once where it does not match, and only
-        then gets its name. `progress` is called on this thread, twice a
-        second at most and at each file's end, with the fields the host's
-        download process sends (``_model_host._progress_fields`` reads them),
-        and three more: ``bytesDone``, of all files; ``file``, the one in
-        flight (``name``, ``bytes``, ``bytesDone``); and ``waiting``, the name
-        of a file that another process fetches. `cancelled` is asked between two pieces, and five
-        times a second while nothing arrives; `Cancelled` is then raised.
-        Whatever ends a fetch, what arrived is kept for the next.
+        then gets its name. Whatever ends a fetch, what arrived is kept for the
+        next.
+
+        `token` goes to the listed addresses of `token_origin` alone, a text
+        such as ``https://huggingface.co``. A token with no origin is `Refused`.
+
+        `progress` is called on this thread, twice a second at most and at
+        each file's end, with the fields the host's download process sends
+        (``_model_host._progress_fields`` reads them), and four more:
+        ``bytesDone``, of all files; ``file``, the one in flight (``name``,
+        ``bytes``, ``bytesDone``); ``waiting``, the name of a file that another
+        process fetches; and ``saving``, the name of one whose bytes the disk is
+        still writing: no figure moves meanwhile.
+
+        `cancelled` is asked between two pieces, and five times a second while
+        a name is looked up, nothing arrives or the disk writes; `Cancelled` is
+        then raised. A server that does not take the connection holds that up
+        for `connect_s` an address at most.
         """
         missing = [] if self._folder_is_whole() else self._missing()
         here = [file for file in self._once if file not in missing]
@@ -449,7 +474,7 @@ class Listed:
             tally.kept[file.sha] = self._kept(file)
         run = _Run(tally, cancelled, wait_s)
         if missing:
-            net = _Net(run, _checked_token(token), connect_s, read_s)
+            net = _Net(run, _token_for(token, token_origin), connect_s, read_s)
             self._check_room(missing)
             tally.say()
             for file in missing:
@@ -488,7 +513,7 @@ class Listed:
             path = self._partial(file)
             if own:
                 path = f"{self._whole(file)}.{os.urandom(8).hex()}{OWN_SUFFIX}"
-            part = _Partial(path)
+            part = _Partial(path, file, run, lock)
             try:
                 if part.have > file.size:
                     part.start_over()
@@ -654,6 +679,7 @@ class _Tally:
         self.checking: dict[str, Any] | None = None
         self.now: _File | None = None
         self.waiting: str | None = None
+        self.saving: str | None = None
         self._progress = progress
         self._said = 0.0
 
@@ -704,6 +730,7 @@ class _Tally:
             "checking": dict(self.checking) if self.checking else None,
             "file": {"name": now.name, "bytes": now.size, "bytesDone": held} if now else None,
             "waiting": self.waiting,
+            "saving": self.saving,
         }
 
     def maybe_say(self) -> None:
@@ -762,13 +789,47 @@ class _Run:
             tally.checking = None
 
 
+class _Aside:
+    """A call the system may keep for as long as it likes, made on a thread of
+    its own, so that the wait for it is ours. One that is left behind holds
+    its thread and no more, and keeps no process from its end."""
+
+    def __init__(self, call: Callable[[], Any]) -> None:
+        self._call = call
+        self._value: Any = None
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._make, daemon=True)
+        self._thread.start()
+
+    def _make(self) -> None:
+        try:
+            self._value = self._call()
+        except BaseException as exc:
+            self._error = exc
+
+    def over(self, seconds: float) -> bool:
+        """Whether it has ended, waited for that long at most."""
+        self._thread.join(seconds)
+        return not self._thread.is_alive()
+
+    def value(self) -> Any:
+        """What the call gave, or its error raised here."""
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+
 class _Partial:
     """A partial file: how much it has, and its hash where every byte of it
     came through this process (None otherwise). Written with no buffer of
-    ours: what it says it has is on the disk, whatever ends the process."""
+    ours: what it says it has is the system's, whatever ends the process."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, file: _File, run: _Run, lock: _Lock | None) -> None:
         self.path = path
+        self._file = file
+        self._run = run
+        self._lock = lock
+        self._unsaved = 0
         self.have = _size(path)
         self.digest = None if self.have else hashlib.sha256()
         self._out: io.FileIO | None = None
@@ -784,6 +845,31 @@ class _Partial:
         self.have += len(block)
         if self.digest is not None:
             self.digest.update(block)
+        self._unsaved += len(block)
+        if self._unsaved >= _SYNC:
+            self._save()
+
+    def _save(self) -> None:
+        """Have the disk write what it was given, said while it does."""
+        tally, out, self._out = self._run.tally, self._out, None
+
+        def write() -> None:
+            with out or open(self.path, "ab", buffering=0) as fp:
+                os.fsync(fp.fileno())
+
+        tally.saving = self._file.name
+        try:
+            aside = _Aside(write)
+            while not aside.over(_POLL_S):
+                self._run.check()
+                tally.maybe_say()
+                if self._lock is not None:
+                    self._lock.beat()
+            with _disk(self.path):
+                aside.value()
+        finally:
+            tally.saving = None
+        self._unsaved = 0
 
     def start_over(self) -> None:
         with _disk(self.path):
@@ -794,12 +880,10 @@ class _Partial:
 
     def put(self, name: str) -> None:
         """Give the file its name, once the disk has its bytes: a machine that
-        loses its power later has no name of a file it lacks. Closed first:
-        Windows renames no open file."""
+        loses its power later has no name of a file it lacks. `_save` closes
+        it: Windows renames no open file."""
+        self._save()
         with _disk(self.path):
-            self._close()
-            with open(self.path, "ab") as out:
-                os.fsync(out.fileno())
             os.replace(self.path, name)
 
     def leave(self, remove: bool) -> None:
@@ -909,24 +993,26 @@ def _is_named(fd: int, path: str) -> bool:
 class _Net:
     """The requests of one fetch, one connection each."""
 
-    def __init__(self, run: _Run, token: str | None, connect_s: float, read_s: float) -> None:
+    def __init__(self, run: _Run, sends: _Token | None, connect_s: float, read_s: float) -> None:
         self.run = run
-        self.token = token
+        self.sends = sends
         self.connect_s = connect_s
         self.read_s = read_s
         self._tls: ssl.SSLContext | None = None
+        self._lookups: dict[tuple[str, int], _Aside] = {}
 
     def ask(self, file: _File, part: _Partial) -> None:
         """Ask for the bytes after those the partial file has, and add what
         comes. Returns once the file has its listed size."""
         at = _address(file.url, f"The address of {file.name!r}")
-        listed, token = at, self.token
+        listed, sends = at, self.sends
+        token = sends.value if sends and sends.origin == _origin(listed) else None
         for _ in range(_REDIRECTS + 1):
             with self._answer(at, part.have, token) as answer:
                 where = answer.getheader("Location")
                 if answer.status not in (301, 302, 303, 307, 308) or not where:
                     if answer.status not in (200, 206) and not (answer.status == 416 and part.have):
-                        raise _refusal(file, at, listed, answer.status, token)
+                        raise _refusal(file, at, listed, answer.status, token, sends)
                     self._take(file, part, at, answer)
                     return
             at = _redirected(at, where, file)
@@ -962,6 +1048,49 @@ class _Net:
             connection.close()
 
     def _connection(self, at: urllib.parse.SplitResult) -> http.client.HTTPConnection:
+        connection = self._to(at)
+        # What http.client calls in place of socket.create_connection, whose
+        # lookup of the name has no bound.
+        connection._create_connection = self._connect  # type: ignore[attr-defined]
+        return connection
+
+    def _connect(
+        self, where: tuple[str, int], timeout: float, _source: Any = None
+    ) -> socket.socket:
+        """A socket to the first address of the name that answers."""
+        failed: OSError | None = None
+        for family, kind, proto, _, address in self._looked_up(*where):
+            sock = None
+            try:
+                sock = socket.socket(family, kind, proto)
+                sock.settimeout(timeout)
+                sock.connect(address)
+                return sock
+            except OSError as exc:
+                failed = exc
+                if sock is not None:
+                    sock.close()
+        raise failed or OSError("its name has no address")
+
+    def _looked_up(self, host: str, port: int) -> list[Any]:
+        """The addresses of a name. One lookup of it at a time: where the last
+        try left it behind, this one waits for the same."""
+        lookup = self._lookups.get((host, port))
+        if lookup is None:
+            lookup = _Aside(lambda: socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+            self._lookups[host, port] = lookup
+        until = time.monotonic() + self.connect_s
+        while not lookup.over(_POLL_S):
+            self.run.check()
+            if time.monotonic() >= until:
+                raise TimeoutError(
+                    f"the network did not say within {self.connect_s:g} s where {host} is (DNS)"
+                )
+        del self._lookups[host, port]
+        found: list[Any] = lookup.value()
+        return found
+
+    def _to(self, at: urllib.parse.SplitResult) -> http.client.HTTPConnection:
         host, port = _origin(at)[1:]
         if at.scheme == "http":
             return http.client.HTTPConnection(host, port, timeout=self.connect_s)
@@ -1090,6 +1219,7 @@ def _refusal(
     listed: urllib.parse.SplitResult,
     status: int,
     token: str | None,
+    sends: _Token | None,
 ) -> Exception:
     """What a status without a file is, for a person; one that may pass is
     `_Dropped`."""
@@ -1107,6 +1237,12 @@ def _refusal(
                 f"{host} did not accept the token for {file.name!r} (status {status}). Check that "
                 "the token still works, and that its account may read the model: some models ask "
                 "you to accept their terms on their page first."
+            )
+        elif sends:
+            why = (
+                f"{host} does not give {file.name!r} to everybody (status {status}). The token is "
+                f"for {sends.origin[1]}, so it was not sent to {host}. Look for a newer version "
+                "of the engine."
             )
         else:
             why = (
@@ -1146,6 +1282,7 @@ def _address(url: str, said: str) -> urllib.parse.SplitResult:
     try:
         at = urllib.parse.urlsplit(url)
         host, _ = at.hostname, at.port
+        (host or "").encode("idna")  # as a lookup does: a part empty or too long
     except ValueError:
         raise Refused("failed", f"{said} is not an address.") from None
     if at.scheme != "https" and not (at.scheme == "http" and _is_loopback(host or "")):
@@ -1214,9 +1351,15 @@ def _proxy(host: str, port: int) -> tuple[str, int, dict[str, str]] | None:
     return name, number, headers
 
 
-def _checked_token(token: str | None) -> str | None:
-    """The token as it can be sent, or none. Checked here: ``http.client``
-    puts the value of a header it refuses in its error."""
+class _Token(NamedTuple):
+    value: str
+    origin: tuple[str, str, int]
+
+
+def _token_for(token: str | None, origin: str | None) -> _Token | None:
+    """The token as it can be sent, and the one origin it is for. Checked
+    here: ``http.client`` puts the value of a header it refuses in its
+    error."""
     token = (token or "").strip()
     if not token:
         return None
@@ -1225,7 +1368,17 @@ def _checked_token(token: str | None) -> str | None:
             "no-access",
             "The token holds a space or a character no token has. Copy it again, whole.",
         )
-    return token
+    if not origin:
+        raise Refused(
+            "no-access",
+            "wfpy was given a token and not the server it is for, so it asked for nothing.",
+        )
+    at = _address(origin, "The address of the server the token is for")
+    if at.path not in ("", "/") or at.query or at.fragment:
+        raise Refused(
+            "no-access", "A token is for a whole server, as https://huggingface.co, not for a page."
+        )
+    return _Token(token, _origin(at))
 
 
 # Small things

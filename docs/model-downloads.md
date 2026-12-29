@@ -335,7 +335,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
 - `refusals`: each refusal of `refusedAtLoad` in the words a person reads,
   one object each, from which the text of the run's refusal and of `list
   --check` is made (so the two never differ):
-  - `kind`: `image-to-video`, `dtype`, `packages` or `length` (a sound
+  - `kind`: `engine`, `inputs` or `options`, what the model's engine does not
+    do for the agent, read from its data file (docs/proposals/engines.md): a
+    kind or an extension it does not make, an input it does not take or
+    needs, an option it does not take or a value past its bounds; these have
+    no `refusedAtLoad`, and `detail` null; or `image-to-video`, `dtype`,
+    `packages` or `length` (a sound
     agent's `options["seconds"]` past the most its model makes, read from
     the model's configs);
   - `agent`: the agent refused (an agent that gives the model a picture), or
@@ -358,7 +363,7 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   only for a class whose image-to-video form wfpy makes, so that every other
   model is answered from its note, no model's process started; a table
   being no agent, it leaves `ready` and the status alone).
-- `refused`: the names of the entries with `refusedAtLoad`: they refuse a
+- `refused`: the names of the entries with a refusal: they refuse a
   run as `missing` does, naming each agent.
 - `missing`: the names of the entries that are not here (`state`
   `not-cached`, an unfinished download included) and that a run may not
@@ -367,7 +372,9 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   the run (a host no `[hosts.*]` table declares, a LoRA name of no table,
   folder or hub id, a model no table defines): `agent`, `model`, `reason`,
   and `refusesRun`, true only for a model no table defines, which a run
-  refuses as it did before. Any other refuses nothing: its firing fails with
+  refuses as it did before, and for one whose engine cannot be used, which
+  has a `refusal` too, an object as those of `refusals`, with the `command`
+  that installs the engine where there is one. Any other refuses nothing: its firing fails with
   the same words.
 - `startsRun`: `missing` and `refused` empty and no `unread` entry that
   refuses a run.
@@ -412,8 +419,10 @@ without the check. The check asks for every model and LoRA the workflow's
 agents name, as an import is asked for, whether or not a firing of this run
 will need it: an agent no token reaches, a branch not taken, a resume whose
 firings left need none (a run again at a step, or continued, is checked as
-a run is). `--allow-missing-models` is the way past it. A size is said only
-for a download that did not finish (a run never asks the hub). A pull is written with `--workspace` where the current folder reads
+a run is). `--allow-missing-models` is the way past it; it is not offered
+where the run has one agent, whose model is missing. A size is said only
+for a download that did not finish (a run never asks the hub) and for the
+files an engine lists. A pull is written with `--workspace` where the current folder reads
 other tables than the workflow's. `--allow-missing-models`
 (`run(allow_missing_models=True)`) starts the run all the same, for an agent
 that may never fire; the firing that needs a missing model then fails

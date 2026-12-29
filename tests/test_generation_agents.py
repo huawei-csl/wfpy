@@ -38,6 +38,7 @@ from wfpy import File, Port, action, agent, connect, guard, if_, loop, run, task
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy import _model_host_client as client
+from wfpy import connectors as connectors_files
 from wfpy._model_host_client import (
     REGISTRY,
     HostSpec,
@@ -301,15 +302,28 @@ def test_an_option_of_the_wrong_type_or_range_is_refused(options: dict[str, Any]
         _illustrator(options=options)
 
 
+def _unfit(made: Any, engine: Any = None) -> list[str]:
+    """What the engine of a model does not do for an agent of class ``made``,
+    said before a run: the diffusers driver's, by its data file."""
+    from wfpy import _engines
+
+    meta = made._wfpy_meta
+    ask = gen.ask_of("i", meta.agent_spec, meta.input_ports, meta.output_ports)
+    return _engines.lines(_engines.misfits(engine or _engines.driver(), ask, "m"))
+
+
 def test_a_sampler_is_a_name_of_wfpys_table() -> None:
+    """The names are the engine's to know: another is refused before the run,
+    not where the class is made."""
     for name in gen.SAMPLERS:
-        _illustrator(options={"sampler": name})
-    with pytest.raises(TypeError) as err:
-        _illustrator(options={"sampler": "dpmpp_2m"})
-    assert str(err.value) == (
-        "Illustrate: transport='local': option 'sampler' must be one of "
-        f"{', '.join(gen.SAMPLERS)}, not 'dpmpp_2m'"
-    )
+        assert _unfit(_illustrator(options={"sampler": name})) == []
+    assert _unfit(_illustrator(options={"sampler": "dpmpp_2m"})) == [
+        "Agent 'i' sets options['sampler'] to 'dpmpp_2m', and the engine 'diffusers' does not "
+        "take that.",
+        f"  It must be one of {', '.join(gen.SAMPLERS)}.",
+    ]
+    with pytest.raises(TypeError, match="option 'sampler' must be a string, not 2"):
+        _illustrator(options={"sampler": 2})
     # The host's table has the same names, and only the local transport
     # takes the option.
     assert tuple(host_program.SAMPLERS) == gen.SAMPLERS
@@ -321,19 +335,18 @@ def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
         options={"extra": {"guidance_rescale": 0.7, "clip_skip": None, "timesteps": [999, 500]}}
     )
     refused = {
-        "guidance_scale": ": use options['guidance']",
-        "width": ": use options['size']",
-        "generator": ": use options['seed']",
-        "callback_on_step_end": "",
-        "return_dict": "",
+        "guidance_scale": "Use options['guidance'] in its place.",
+        "width": "Use options['size'] in its place.",
+        "generator": "Use options['seed'] in its place.",
+        "callback_on_step_end": "Remove it.",
+        "return_dict": "Remove it.",
     }
     for key, use in refused.items():
-        with pytest.raises(TypeError) as err:
-            _illustrator(options={"extra": {key: 1}})
-        assert str(err.value) == (
-            f"Illustrate: transport='local': options['extra'][{key!r}] is an argument the "
-            f"transport sets itself{use}"
-        )
+        # The engine's to say, before the run.
+        assert _unfit(_illustrator(options={"extra": {key: 1}})) == [
+            f"Agent 'i' sets options['extra'][{key!r}], which the engine 'diffusers' sets itself.",
+            f"  {use}",
+        ]
     for value, bad in [(float("nan"), "nan"), ({1, 2}, "a set"), ((1, 2), "a tuple")]:
         with pytest.raises(TypeError, match=re.escape(f"holds {bad}, which is not a JSON value")):
             _illustrator(options={"extra": {"eta": value}})
@@ -1518,7 +1531,8 @@ def test_an_audio_agent_writes_a_wav_of_the_seconds_asked(
 
 def test_an_audio_agent_on_a_fake_model_is_bounded_and_writes_wav_only(tmp_path: Path) -> None:
     """``seconds`` past 600 is refused where the class is made (the
-    feature's ``max``); the fake engine writes a .wav only."""
+    feature's ``max``); the fake engine writes a .wav only, said before the
+    run."""
     with pytest.raises(TypeError) as long:
 
         @agent(prompt="{in.Subject}", transport="local", model="fake", options={"seconds": 601})
@@ -1537,13 +1551,12 @@ def test_an_audio_agent_on_a_fake_model_is_bounded_and_writes_wav_only(tmp_path:
             Subject = Port[str](direction="in")
             Image = Port[File](direction="out", ext=".flac")
 
-    for made, said in (
-        (Flac, "output port 'Image' asks for a .flac file, but the fake engine writes only "
-               ".png, .gif and .wav files."),
-    ):  # fmt: skip
-        with pytest.raises(ModelHostError) as err:
-            _run(_flow(made), tmp_path, _project(tmp_path), run_id=made.__name__)
-        assert err.value.code == "bad-options" and said in str(err.value), str(err.value)
+    with pytest.raises(connectors_files.Refusal) as err:
+        _run(_flow(Flac), tmp_path, _project(tmp_path))
+    assert str(err.value).splitlines()[1:] == [
+        "  Agent 'i' writes a .flac file, and the engine 'fake' writes .wav only.",
+        "    Give its output Image the extension .wav, or give 'i' a model of another engine.",
+    ]
 
 
 def test_an_agent_with_no_input_fires_once_on_its_template(tmp_path: Path) -> None:
@@ -1761,10 +1774,26 @@ def test_no_template_and_no_text_input_is_refused_when_the_class_is_made(
         @agent(transport="local", model="fake", **fields)
         class Restyle:
             class Ports:
-                Ref = Port[File](direction="in", ext=".png")
                 Image = Port[File](direction="out", ext=".png")
 
     assert str(err.value) == f"Restyle: transport='local': {says}, {_OR_A_TEXT_INPUT}"
+
+
+def test_a_picture_with_no_text_is_for_the_engine_to_take() -> None:
+    @agent(transport="local", model="fake")
+    class Restyle:
+        class Ports:
+            Ref = Port[File](direction="in", ext=".png")
+            Image = Port[File](direction="out", ext=".png")
+
+    from wfpy import _engines
+
+    assert _unfit(Restyle, _engines.fake()) == []
+    assert _unfit(Restyle) == [
+        "Agent 'i' gives its model no text, and the engine 'diffusers' needs one to make "
+        "pictures.",
+        "  Write a prompt for 'i', or give it a text input.",
+    ]
 
 
 def test_an_agent_with_no_input_and_no_template_is_refused_and_a_parameter_is_a_template() -> None:
@@ -2412,14 +2441,14 @@ def test_a_binary_file_on_a_text_input_fails_the_firing(
         assert "extension" not in str(err.value)
 
 
-def test_a_gif_on_a_gif_port_is_told_what_makes_an_image_input(tmp_path: Path) -> None:
+def test_a_gif_on_a_bmp_port_is_told_what_makes_an_image_input(tmp_path: Path) -> None:
     @agent(prompt="the same scene, animated", transport="local", model="fake")
     class FromGif:
         class Ports:
-            Clip = Port[File](direction="in", ext=".gif")
+            Clip = Port[File](direction="in", ext=".bmp")
             Image = Port[File](direction="out", ext=".png")
 
-    clip = tmp_path / "clip.gif"
+    clip = tmp_path / "clip.bmp"
     clip.write_bytes(fake_engine.code._gif(2, 2, [bytes((1, 2, 3))], 10, "{}"))
     with pytest.raises(ValueError) as err:
         run(
@@ -2430,7 +2459,7 @@ def test_a_gif_on_a_gif_port_is_told_what_makes_an_image_input(tmp_path: Path) -
             source_path=_project(tmp_path),
         )
     assert (
-        "its file is binary (image/gif): its port's extension, .gif, is not one of an image "
+        "its file is binary (image/gif): its port's extension, .bmp, is not one of an image "
         "input's (.png, .jpg, .jpeg, .webp); give the port one of those, or a role in "
         "options['roles']"
     ) in str(err.value)
@@ -2723,13 +2752,12 @@ def test_the_fake_engine_writes_png_gif_and_wav_only(tmp_path: Path) -> None:
             Subject = Port[str](direction="in")
             Image = Port[File](direction="out", ext=".jpg")
 
-    with pytest.raises(ModelHostError) as err:
+    with pytest.raises(connectors_files.Refusal) as err:
         _run(_flow(Photo), tmp_path, _project(tmp_path))
-    assert err.value.code == "bad-options"
-    assert (
-        "output port 'Image' asks for a .jpg file, but the fake engine writes only .png, .gif "
-        "and .wav files. Give the port one of those extensions."
-    ) in str(err.value)
+    assert str(err.value).splitlines()[1:] == [
+        "  Agent 'i' writes a .jpg file, and the engine 'fake' writes .png only.",
+        "    Give its output Image the extension .png, or give 'i' a model of another engine.",
+    ]
 
 
 def test_the_fake_engine_takes_a_real_models_call_and_bounds_what_it_writes(

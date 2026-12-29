@@ -89,9 +89,9 @@ class Entry:
 
     @property
     def refused_at_load(self) -> bool:
-        """Its load would refuse what its agents ask: what refuses a run as
-        a missing model does."""
-        return bool(self.row.get("refusedAtLoad"))
+        """Its load would refuse what its agents ask, or its engine does not
+        do it (``misfits``): what refuses a run as a missing model does."""
+        return bool(self.row.get("refusedAtLoad") or self.row.get("misfits"))
 
 
 @dataclasses.dataclass
@@ -100,6 +100,8 @@ class Needed:
     workflow: str
     entries: list[Entry] = dataclasses.field(default_factory=list)
     unread: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    #: The agents of the run, of every transport, at every depth.
+    agents: int = 0
 
     def missing(self) -> list[Entry]:
         return [e for e in self.entries if e.missing]
@@ -129,8 +131,8 @@ class Needed:
 def _shown_row(row: dict[str, Any]) -> dict[str, Any]:
     """A row as ``--json`` says it: its refusals as objects (`refusals_of`)
     beside ``refusedAtLoad``, the host's facts they are made of left out."""
-    shown = {k: v for k, v in row.items() if k != "refusedAtLoadParts"}
-    if row.get("refusedAtLoad"):
+    shown = {k: v for k, v in row.items() if k not in ("refusedAtLoadParts", "misfits")}
+    if row.get("refusedAtLoad") or row.get("misfits"):
         shown["refusals"] = refusals_of(row)
     return shown
 
@@ -165,7 +167,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
     at every depth, whether or not a firing reaches them, resolved as a run
     resolves them; nothing is asked of a host here."""
     from wfpy import _generation_runtime as gen
-    from wfpy._engines import EngineRefused
+    from wfpy._engines import EngineRefused, misfits_of, refusal_of
     from wfpy.connectors import ModelTable
 
     needed = Needed(file=str(Path(source).resolve()) if source else "", workflow="")
@@ -185,6 +187,7 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
             spec = getattr(actor.meta, "agent_spec", None)
             if actor.kind != "agent" or spec is None:
                 continue
+            needed.agents += 1
             if gen.generation_transport(spec.transport) != gen.LOCAL_TRANSPORT:
                 continue
             instance = f"{within}{actor.name}"
@@ -198,11 +201,14 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 forms = gen.load_forms(medium, actor.meta.input_ports, agent_options)
                 load = gen.load_request(resolved, medium, revision, variant, False, forms)
                 found_loras = gen.resolve_loras(agent_options, source)
+                ask = gen.ask_of(instance, spec, actor.meta.input_ports, actor.meta.output_ports)
+                unfit = misfits_of(table, ask)
             except (gen.UnknownModel, EngineRefused) as exc:
-                needed.unread.append(
-                    {"agent": instance, "model": str(spec.model), "reason": str(exc),
-                     "refusesRun": True}
-                )  # fmt: skip
+                unread = {"agent": instance, "model": str(spec.model), "reason": str(exc),
+                          "refusesRun": True}  # fmt: skip
+                if isinstance(exc, EngineRefused):
+                    unread["refusal"] = refusal_of(exc, instance, str(spec.model))
+                needed.unread.append(unread)
                 continue
             except Exception as exc:  # noqa: BLE001 - its firing fails with it
                 needed.unread.append(
@@ -212,7 +218,9 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                 continue
             key = str(load["key"])
             if table.runs_on is not None:
-                _of_an_engine(models, loras, key, resolved, instance, load, found_loras, source)
+                _of_an_engine(
+                    models, loras, key, resolved, instance, load, found_loras, source, unfit
+                )
                 continue
             entry = models.get(key)
             if entry is None:
@@ -220,6 +228,8 @@ def of_plan(plan: Any, source: str, *, allow_model_download: bool = False) -> Ne
                     table, resolved, revision, variant, load, source, allow_model_download
                 )
             entry.row["agents"].append(instance)
+            if unfit:
+                entry.row.setdefault("misfits", []).extend(unfit)
             if forms:
                 entry.row.setdefault("referenceFrom", []).append(instance)
                 entry.asks["forms"] = sorted({*entry.asks.get("forms", []), *forms})
@@ -276,21 +286,26 @@ def _of_an_engine(
     load: dict[str, Any],
     found_loras: list[tuple[Any, float]],
     source: str,
+    unfit: list[dict[str, Any]],
 ) -> None:
     """What an agent needs whose model runs on an engine of a folder. wfpy
     fetches none of it yet, so no permission lets a run download it; an
-    engine that lists no files, and does not look itself, needs nothing."""
+    engine that lists no files, and does not look itself, needs nothing, and
+    is said only where an agent asks it for what it does not do (``unfit``)."""
     from wfpy import _generation_runtime as gen
 
     table = resolved.model
-    if gen.on_disk(table, resolved.host.env) is None:
+    if gen.on_disk(table, resolved.host.env) is None and not unfit:
         return
+    nothing = _said("ready", f"the {table.engine} engine downloads nothing", True)
     if key not in models:
         entry = _model_entry(table, resolved, None, None, load, source, False)
         entry.request, entry.host = None, resolved.host
-        entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or {}
+        entry.on_disk = lambda: gen.on_disk(table, resolved.host.env) or nothing
         models[key] = entry
     models[key].row["agents"].append(instance)
+    if unfit:
+        models[key].row.setdefault("misfits", []).extend(unfit)
     for lora, _weight in found_loras:
         lora_key = (resolved.host, lora.name, key)
         if lora_key not in loras:
@@ -788,12 +803,6 @@ def refusal(needed: Needed, source: str) -> str:
     if missing:
         workflow = _shown_path(str(source)) if source else "<workflow>.py"
         them = "it" if len(missing) == 1 else "them"
-        told = all(entry.row.get("fix") for entry in missing)
-        lines.append(
-            "  Then start the run again. Or do this:"
-            if told
-            else "  This run may not download models. Do one of these:"
-        )
         ways: list[tuple[str, str]] = []
         if pulls:
             # The ways the firing's refusal gives (`_generation_runtime._not_cached`),
@@ -807,12 +816,18 @@ def refusal(needed: Needed, source: str) -> str:
                 f"set download = true in {', '.join(grants)} of "
                 f"{_home_path(connectors.user_file())}",
             ))  # fmt: skip
-        ways.append((
-            "Run without this check:",
-            f"wfpy run {workflow} --allow-missing-models "
-            "(an agent whose model is missing fails when it runs)",
-        ))  # fmt: skip
-        width = max(len(label) for label, _ in ways) + 1
+        if needed.agents > 1:
+            # With no other agent there is nothing to go on for.
+            ways.append((
+                "Run without this check:",
+                f"wfpy run {workflow} --allow-missing-models "
+                "(an agent whose model is missing fails when it runs)",
+            ))  # fmt: skip
+        if all(entry.row.get("fix") for entry in missing):
+            lines.append(f"  Then start the run again.{' Or do this:' if ways else ''}")
+        elif ways:
+            lines.append("  This run may not download models. Do one of these:")
+        width = max((len(label) for label, _ in ways), default=0) + 1
         lines += [f"    {label:<{width}} {what}" for label, what in ways]
     for entry in needed.refused():
         lines += refusal_lines(refusals_of(entry.row))
@@ -836,7 +851,9 @@ def refusals_of(row: dict[str, Any], *, by_agent: bool = True) -> list[dict[str,
     parts = row.get("refusedAtLoadParts") or {}
     name = str(row.get("name"))
     agents = [str(a) for a in row.get("agents") or []]
-    said: list[dict[str, Any]] = []
+    # What an engine does not do for an agent, by its data file
+    # (`_engines.misfits`): in these words already.
+    said: list[dict[str, Any]] = [{**no, "agents": agents} for no in row.get("misfits") or []]
 
     def one(kind: str, agent: Any, reason: str, fix: str, **more: Any) -> None:
         said.append({
@@ -953,7 +970,8 @@ def refusal_lines(refusals: list[dict[str, Any]]) -> list[str]:
             lines.append(f"    Install it with: {said['command']}")
         if said.get("check"):
             lines.append(f"    To check a model: {said['check']}")
-        lines.append(f"    Detail: {said['detail']}")
+        if said["detail"]:
+            lines.append(f"    Detail: {said['detail']}")
     return lines
 
 

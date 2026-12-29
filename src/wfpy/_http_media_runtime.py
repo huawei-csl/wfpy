@@ -1316,7 +1316,7 @@ def _fire(
         fire_count = int(plan_options.get("_wf_fire_count", 0) or 0)
         attempt = int(plan_options.get("_wf_attempt", 0) or 0)
         base = int(options.get("seed", 0))
-        names = gen.text_ports(input_ports, options)
+        names = gen.text_ports(input_ports, options, gen.HTTP_MEDIA_TRANSPORT)
         texts = gen._text_values(payload, names, input_ports)
         params = payload.get("parameters") or {}
         avoided = gen.negative_inputs(options, names)

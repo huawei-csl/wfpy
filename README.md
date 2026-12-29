@@ -191,6 +191,11 @@ cannot be interrupted: a cancel after the last step waits for it (about 15 to
 video that wfpy does not catch: CogVideoX-2b made a nearly flat pale frame at
 8 steps.
 
+An agent of any kind may give its model a picture, a video (`.mp4`, `.gif`) or
+a sound (`.wav`, `.flac`, `.mp3`, `.ogg`) as a file input. Which of them a model
+takes is its engine's to say, and a run that asks an engine for what it does not
+do is refused before it starts, as `wfpy models needed` says it.
+
 An audio agent (its output ports `.wav`, `.flac`, `.mp3` or `.ogg`) is a
 third kind, with `options["seconds"]` for a sound's length. It runs on the
 fake engine (`model="fake"`, which writes a `.wav`) and on the diffusers
@@ -462,7 +467,7 @@ end. The `instance` field names the agent, by its path in a nested workflow
 | Event | Fields beside `instance` |
 |---|---|
 | `agent.message.start` | `fire`, the firing's number. A firing that asks the agent again (a repair, an empty output, a validator's refusal) says each new turn's start, with `turn` |
-| `agent.message.end` | `fire`; `outcome`: `ended`, `failed` or `stopped` (by the run's stop, Ctrl-C); `error`: the first line of the error, when it failed or was stopped; `stopReason`: the turn's own when the firing ended, `error` when it failed, `cancelled` when it was stopped; `session`, as above |
+| `agent.message.end` | `fire`; `outcome`: `ended`, `failed` or `stopped` (by the run's stop, Ctrl-C); `error`: the first line of the error, when it failed or was stopped; `stopReason`: the turn's own when the firing ended, `error` when it failed, `cancelled` when it was stopped; `session`, as above; `generated`, what a generation agent made, an object a file: its `port`, a picture's or a video's `width` and `height`, a sound's `seconds`, `sampleRate` and `channels`. The run's record lists the same, firing by firing, in its own `generated` |
 | `run.finished` | `status`: `done`, `failed` or `stopped` |
 
 The agent's text, its tool calls, a generation's progress and its questions

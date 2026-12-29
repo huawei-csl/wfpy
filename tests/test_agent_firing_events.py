@@ -239,9 +239,16 @@ def test_a_generation_firing(
     end = _one_firing(events)
     assert end["outcome"] == outcome
     assert end["stopReason"] == ("end_turn" if outcome == "ended" else "error")
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
     if outcome != "ended":
         # The run's record says the firing as its event does.
         assert _said_by_the_record(tmp_path) == [_as_the_event_says(end)]
+        assert "generated" not in end and "generated" not in record
+    else:
+        # What it made, a picture's size in it, in the event and the record.
+        (made,) = end["generated"]
+        assert made["port"] == "Out" and made["width"] > 0 and made["height"] > 0
+        assert record["generated"] == [{"instance": "a", "fire": 0, "outputs": [made]}]
     # Its progress passes as it came.
     assert any(e.get("type", "").startswith("agent.generation.") for e in events)
 

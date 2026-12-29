@@ -17,7 +17,9 @@ file, beside this door: a table of it has no `Engine` until it leaves.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import functools
 import json
 import math
 import os
@@ -27,7 +29,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from wfpy import connectors
-from wfpy.connectors import SettingRefused
+from wfpy.connectors import ModelTable, SettingRefused
 
 #: The numbers of the contract this wfpy knows (``contract`` of a data file).
 CONTRACTS = (1,)
@@ -82,6 +84,14 @@ SHARED_KEYS = {
     "offload": "str",
     "vae_tiling": "bool",
     "token_env": "str",
+}
+_MAKES_SAID = {"image": "pictures", "video": "video", "audio": "sound"}
+_INPUT_SAID = {
+    "text": "text",
+    "reference": "a picture",
+    "mask": "a mask",
+    "video": "a video",
+    "sound": "a sound",
 }
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -157,6 +167,21 @@ class Engine:
             "writesSound": bool(self.data["makes"].get("audio", {}).get("writes")),
             "takes": [*self.data["options"], *self.data["table"]],
             "files": {name: self.data["files"][name] for name in entry.get("files", [])},
+        }
+
+    def described(self) -> dict[str, Any]:
+        """The engine as an editor reads it (the feature ``agentTransports``,
+        ``engines``): its kinds with what each can be given and needs, and its
+        options, its own options and its table's keys, each entry in the form
+        ``transports.local.options`` has."""
+        own = self.data["extra"]
+        return {
+            "kinds": {kind: dict(makes) for kind, makes in self.data["makes"].items()},
+            "options": {k: dict(rule) for k, rule in self.data["options"].items()},
+            "extra": {k: dict(r) for k, r in own.items() if k != "*" and "refused" not in r},
+            "refusedExtra": {k: r["refused"] for k, r in own.items() if "refused" in r},
+            "otherExtra": "*" in own,
+            "table": {k: dict(rule) for k, rule in self.data["table"].items()},
         }
 
 
@@ -697,6 +722,171 @@ def find(
         f"  [engines.{name}]\n"
         f'  path = "engines/{name}"',
     )
+
+
+@functools.lru_cache(maxsize=1)
+def driver() -> Engine:
+    """What the ``diffusers`` driver takes. Its code is still in the host
+    file, so its folder here has the data file alone, and a table of it has
+    no `Engine` (`find`): this is for the check of an agent, and for the
+    feature ``agentTransports``."""
+    data = _data((OWN_FOLDER / DEFAULT / DATA_FILE).read_bytes(), DEFAULT)
+    return Engine(DEFAULT, "", data, "wfpy", "wfpy's own")
+
+
+def shipped() -> list[Engine]:
+    """The engines inside wfpy and those of the installed packages. One that
+    cannot be read is left out: it is said where a model names it."""
+    found = [driver(), fake()]
+    for name, package in sorted(_shipped().items()):
+        if name not in (*RESERVED, DEFAULT):
+            with contextlib.suppress(EngineRefused):
+                found.append(_installed(name, package))
+    return found
+
+
+# ── An agent and its engine ───────────────────────────────────────────────
+
+
+@dataclasses.dataclass(frozen=True)
+class Ask:
+    """What one agent asks of its model: what it makes, what it gives and its
+    options."""
+
+    agent: str
+    kind: str
+    #: The role of each input it gives, with its port (``text`` with none).
+    inputs: dict[str, str]
+    #: Each output port and its extension.
+    outputs: dict[str, str]
+    options: dict[str, Any]
+
+    def said(self) -> dict[str, Any]:
+        """As an engine reads it (``asks`` of a request). The seed and the
+        roles are wfpy's: each output has its seed, each input its role."""
+        options = {k: v for k, v in self.options.items() if k not in ("seed", "roles")}
+        return {"agent": self.agent, "inputs": list(self.inputs), "options": options}
+
+
+def _listed(items: list[str], last: str = "and") -> str:
+    if len(items) < 2:
+        return "".join(items)
+    return f"{', '.join(items[:-1])} {last} {items[-1]}"
+
+
+def misfits_of(table: ModelTable, ask: Ask) -> list[dict[str, Any]]:
+    """`misfits` of the engine a model's table runs on."""
+    return misfits(table.runs_on or driver(), ask, table.name)
+
+
+def misfits(engine: Engine, ask: Ask, model: str) -> list[dict[str, Any]]:
+    """What ``ask`` asks that ``engine`` does not do, in plain words, as
+    ``wfpy models needed --json`` says a refusal: ``kind`` (``engine``,
+    ``inputs`` or ``options``), ``agent``, ``model``, ``reason``, ``fix``,
+    ``command``, ``check`` and ``detail``. Read from the data file: nothing is
+    started."""
+    data = engine.data
+    who, whose = f"Agent '{ask.agent}'", f"the engine '{engine.name}'"
+    found: list[dict[str, Any]] = []
+
+    def no(kind: str, reason: str, fix: str) -> None:
+        found.append({
+            "kind": kind, "agent": ask.agent, "model": model, "reason": reason, "fix": fix,
+            "command": None, "check": None, "detail": None,
+        })  # fmt: skip
+
+    another = f"Give '{ask.agent}' a model of another engine"
+    makes = data["makes"].get(ask.kind)
+    if makes is None:
+        made = _listed([_MAKES_SAID[kind] for kind in data["makes"]])
+        no("engine", f"{who} makes {_MAKES_SAID[ask.kind]}, and {whose} makes {made} only.",
+           f"{another}.")  # fmt: skip
+        return found
+    for port, ext in ask.outputs.items():
+        if ext not in makes["extensions"]:
+            writes = _listed(makes["extensions"], "or")
+            no("engine", f"{who} writes a {ext} file, and {whose} writes {writes} only.",
+               f"Give its output {port} the extension {writes}, or {another[0].lower()}"
+               f"{another[1:]}.")  # fmt: skip
+    for role, port in ask.inputs.items():
+        if role in makes["inputs"]:
+            continue
+        takes = _listed([_INPUT_SAID[r] for r in makes["inputs"]], "or")
+        only = " only" if len(makes["inputs"]) == 1 else ""
+        gives = f"gives its model {_INPUT_SAID[role]}"
+        remove = f"remove its input {port}" if port else "remove its prompt and its text inputs"
+        makes_it = f"{whose} makes {_MAKES_SAID[ask.kind]} from {takes}{only}"
+        no("inputs", f"{who} {gives}, and {makes_it}.", f"{another}, or {remove}.")
+    for role in makes["needs"]:
+        if role in ask.inputs:
+            continue
+        missing = "no text" if role == "text" else f"no {_INPUT_SAID[role].split(' ', 1)[1]}"
+        fix = {
+            "text": f"Write a prompt for '{ask.agent}', or give it a text input.",
+            "reference": f"Give '{ask.agent}' a picture: a File input with an image extension.",
+            "mask": f"Give '{ask.agent}' a mask: a File input with the role 'mask' in "
+            "options['roles'].",
+            "video": f"Give '{ask.agent}' a video: a File input with the extension .mp4.",
+            "sound": f"Give '{ask.agent}' a sound: a File input with the extension .wav.",
+        }[role]
+        no("inputs", f"{who} gives its model {missing}, and {whose} needs one to make "
+           f"{_MAKES_SAID[ask.kind]}.", fix)  # fmt: skip
+    for name, value in ask.options.items():
+        if name in ("seed", "roles", "extra"):
+            continue
+        rule = data["options"].get(name)
+        if rule is None or ask.kind not in rule["kinds"]:
+            made = "" if rule is None else f" for {_MAKES_SAID[ask.kind]}"
+            no("options", f"{who} sets options['{name}'], which {whose} does not take{made}.",
+               f"Remove it, or {another[0].lower()}{another[1:]}.")  # fmt: skip
+            continue
+        _held(no, who, whose, f"options['{name}']", rule, value)
+    own = data["extra"]
+    for name, value in (ask.options.get("extra") or {}).items():
+        said = f"options['extra']['{name}']"
+        rule = own.get(name, own.get("*"))
+        if rule is None:
+            has = _listed([k for k in own if "refused" not in own[k]])
+            no("options", f"{who} sets {said}, and {whose} has no such option.",
+               f"Remove it. {f'It has {has}.' if has else 'It has none of its own.'}")  # fmt: skip
+        elif "kinds" in rule and ask.kind not in rule["kinds"]:
+            made = _listed([_MAKES_SAID[k] for k in rule["kinds"]])
+            no("options", f"{who} sets {said}, which is for {made}, and it makes "
+               f"{_MAKES_SAID[ask.kind]}.", "Remove it.")  # fmt: skip
+        elif "refused" in rule:
+            use = f"Use {rule['refused']} in its place." if rule["refused"] else "Remove it."
+            no("options", f"{who} sets {said}, which {whose} sets itself.", use)
+        elif rule:
+            _held(no, who, whose, said, rule, value)
+    return found
+
+
+def _held(no: Any, who: str, whose: str, said: str, rule: dict[str, Any], value: Any) -> None:
+    fault = value_fault(rule, value)
+    if fault is not None:
+        no("options", f"{who} sets {said} to {value!r}, and {whose} does not take that.",
+           f"It must be {fault}.")  # fmt: skip
+
+
+def lines(refusals: list[dict[str, Any]]) -> list[str]:
+    """`misfits` as text, each a sentence and, below it, what to do."""
+    said: list[str] = []
+    for refusal in refusals:
+        said.append(str(refusal["reason"]))
+        said += [f"  {line}" for line in str(refusal["fix"]).splitlines()]
+        if refusal.get("command"):
+            said.append(f"  {refusal['command']}")
+        if refusal.get("detail"):
+            said.append(f"  Detail: {refusal['detail']}")
+    return said
+
+
+def refusal_of(exc: EngineRefused, agent: str | None, model: str) -> dict[str, Any]:
+    """An engine that cannot be used, as `misfits` says a refusal."""
+    return {
+        "kind": "engine", "agent": agent, "model": model, "reason": exc.reason, "fix": exc.fix,
+        "command": exc.command, "check": None, "detail": exc.detail,
+    }  # fmt: skip
 
 
 def table_as_text(values: Mapping[str, Any]) -> str:
