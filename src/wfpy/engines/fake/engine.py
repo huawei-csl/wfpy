@@ -184,10 +184,10 @@ def _read_input(role: str, path: str, job: Any) -> dict[str, Any]:
             head = fp.read(16)
     except OSError as exc:
         raise job.error("bad-input", f"cannot read the {said} {path}: {exc}") from exc
-    read, kinds = _KINDS.get(role, (_image_kind, "PNG, JPEG, WebP or GIF"))
+    read, kinds = _KINDS.get(role, (_image_kind, "a PNG, JPEG, WebP or GIF"))
     kind = read(head)
     if kind is None:
-        raise job.error("bad-input", f"the {said} {path} is not a {kinds}")
+        raise job.error("bad-input", f"the {said} {path} is not {kinds}")
     return {
         "name": os.path.basename(path),
         "path": path,
@@ -296,8 +296,8 @@ def _sound_kind(head: bytes) -> str | None:
 
 #: The roles that are no picture: what reads the first bytes, and the kinds.
 _KINDS = {
-    "video": (_video_kind, "MP4, WebM or GIF"),
-    "sound": (_sound_kind, "WAV, FLAC, MP3 or Ogg"),
+    "video": (_video_kind, "an MP4, WebM or GIF"),
+    "sound": (_sound_kind, "a WAV, FLAC, MP3 or Ogg"),
 }
 
 

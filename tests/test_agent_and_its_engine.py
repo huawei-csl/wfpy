@@ -330,13 +330,13 @@ CLIP = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + bytes(range(256)) *
         ("video", ".mp4", CLIP, None),
         ("video", ".mp4", b"\x1a\x45\xdf\xa3webm", None),
         ("video", ".gif", b"GIF89a", None),
-        ("video", ".mp4", b"\x89PNG\r\n\x1a\n", "MP4, WebM or GIF"),
+        ("video", ".mp4", b"\x89PNG\r\n\x1a\n", "an MP4, WebM or GIF"),
         ("sound", ".wav", b"RIFF\x00\x00\x00\x00WAVEfmt ", None),
         ("sound", ".flac", b"fLaC\x00", None),
         ("sound", ".mp3", b"ID3\x04", None),
         ("sound", ".mp3", b"\xff\xfb\x90\x00", None),
         ("sound", ".ogg", b"OggS\x00", None),
-        ("sound", ".wav", CLIP, "WAV, FLAC, MP3 or Ogg"),
+        ("sound", ".wav", CLIP, "a WAV, FLAC, MP3 or Ogg"),
     ],
 )
 def test_the_fake_engine_makes_a_sound_of_each_kind_of_file_of_a_role(
@@ -368,7 +368,7 @@ def test_the_fake_engine_makes_a_sound_of_each_kind_of_file_of_a_role(
         with pytest.raises(ModelHostError) as err:
             made()
         assert err.value.code == "bad-input"
-        assert f"the {role} {given} is not a {kinds}" in str(err.value)
+        assert f"the {role} {given} is not {kinds}" in str(err.value)
 
 
 def test_a_time_is_said_in_seconds_whatever_its_length() -> None:
