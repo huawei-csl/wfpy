@@ -1083,7 +1083,7 @@ def _models_needed(args: argparse.Namespace) -> None:
             # One count of runs for the rest: its hosts are started once,
             # and end with it (`atexit` closes them after a Ctrl-C).
             REGISTRY.run_started()
-            _models_needed.ask_hosts(needed, left, sizes=args.sizes)
+            _models_needed.ask_hosts(needed, left, sizes=args.sizes, say_line=_on_stderr)
             REGISTRY.run_finished()
         if not args.sizes:
             _models_needed.hub_not_asked(needed)
@@ -1099,6 +1099,13 @@ def _models_needed(args: argparse.Namespace) -> None:
     _needed_said(needed)
     if status:
         sys.exit(status)
+
+
+def _on_stderr(line: str) -> None:
+    """A line of how far a check is, beside what the command answers."""
+    from wfpy._stdio_runtime import say
+
+    say(line, file=sys.stderr, flush=True)
 
 
 def _needed_said(needed: Any) -> None:
@@ -1158,6 +1165,9 @@ class _PullJson:
         self.last: dict[str, Any] = {}
         self.downloaded: dict[str, Any] | None = None
         self.reader_gone = False
+        #: What a check of files placed by hand found wrong, before a
+        #: download; None where there was no check.
+        self.checked: list[Any] | None = None
 
     def line(self, event: str, **fields: Any) -> None:
         """One line, on stdout kept (`keep_the_streams`): the first that
@@ -1184,6 +1194,10 @@ class _PullJson:
         kind = event.get("event")
         fields = {k: v for k, v in event.items() if k not in ("id", "event", "lora")}
         if kind == "downloading" and event.get("cache") is not None:
+            if self.checked is not None:
+                return  # begun by its check
+            if event.get("checkOnly"):
+                self.checked = []
             self.line(
                 "start",
                 host=self.host,
@@ -1194,6 +1208,9 @@ class _PullJson:
         elif kind == "downloading":
             self.last = fields
             self.line("progress", **fields)
+        elif kind == "downloaded" and event.get("checkOnly"):
+            self.last = fields
+            self.checked = list(event.get("restarted") or [])
         elif kind == "downloaded":
             self.last = fields
             self.downloaded = fields
@@ -1210,7 +1227,8 @@ class _PullJson:
             fields["bytesPerSecond"] = self.downloaded.get("bytesPerSecond")
             # Every file fetched again from its start, the progress lines'
             # and any after the last of them.
-            fields["restarted"] = self.downloaded.get("restarted") or []
+            again = self.downloaded.get("restarted") or []
+            fields["restarted"] = [*(self.checked or []), *again]
         self.line("end", outcome="done", **fields)
 
     def stopped(self, kept: tuple[int, int] | None = None) -> None:
@@ -1300,6 +1318,8 @@ def _models_pull(args: argparse.Namespace) -> None:
                 model=event.get("model"),
                 kind="lora" if event.get("lora") else None,
                 weightName=event.get("weightName"),
+                look=event.get("look"),
+                check=event.get("checkOnly"),
             )
 
     def failed(code: str, message: str, status: int) -> NoReturn:
@@ -1367,6 +1387,9 @@ def _models_pull(args: argparse.Namespace) -> None:
         kept = _kept_on_disk(where)
         if lines is not None:
             lines.stopped(kept)
+        elif where.get("check"):
+            print("interrupted: the check was stopped. A file it read to its end is not read again",
+                  file=sys.stderr)  # fmt: skip
         else:
             from wfpy._generation_runtime import _size
 
@@ -1394,6 +1417,15 @@ def _models_pull(args: argparse.Namespace) -> None:
         print(f"{args.name}: the {reply['engine']} engine downloads nothing")
         return
     what = "pulled" if reply.get("downloaded") else "in the cache already"
+    if reply.get("listed"):
+        from wfpy._generation_runtime import _size
+
+        files = int(reply.get("files") or 0)
+        print(
+            f"{args.name}: {what}: {files} file{'s' if files != 1 else ''}, "
+            f"{_size(reply.get('bytes'))}, in {reply.get('path')}"
+        )
+        return
     print(
         f"{args.name}: {what}: {reply.get('files')} files, "
         f"{int(reply.get('bytes') or 0) / (1024 * 1024):,.0f} MB, in {reply.get('path')}"
@@ -1403,11 +1435,15 @@ def _models_pull(args: argparse.Namespace) -> None:
 def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     """The bytes wfpy's partial files of a stopped download hold, and their
     count, read from its note in the cache once the download has ended (a
-    stop waits for its end); None where no download began or no note says."""
+    stop waits for its end), or, of files an engine lists, from their store
+    (``look``); None where no download began or no note says."""
     from wfpy import _model_host
 
     if not where.get("cache") or not where.get("model"):
         return None
+    if where.get("look") is not None:
+        found = where["look"]()
+        return int(found["bytesKept"]), int(found["partialsKept"])
     cache = str(where["cache"])
     asked = {key: where.get(key) for key in ("model", "kind", "weightName")}
     notes = _model_host._pull_notes(cache, asked, any_revision=True)
@@ -1428,7 +1464,7 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
         return
     unchecked = (
         " (whether a pull of it was in flight is not checked on Windows)"
-        if os.name == "nt"
+        if os.name == "nt" and not reply.get("listed")
         else ""
     )
     if not gone:
@@ -1436,7 +1472,8 @@ def _discarded_said(name: str, reply: dict[str, Any], lines: _PullJson | None) -
         return
     print(
         f"{name}: removed what the download that did not finish had kept: {_size(size)} of "
-        f"{partials} file{'s' if partials != 1 else ''} in flight, and its note{unchecked}"
+        f"{partials} file{'s' if partials != 1 else ''} in flight"
+        f"{'' if reply.get('listed') else ', and its note'}{unchecked}"
     )
 
 
@@ -1485,6 +1522,28 @@ _CHECK_SAID = {
 _FOUND_SAID = {"ready": "found", "not-cached": "not found", "refused": "found, and refused"}
 
 
+def _placed_checked(table: Any, workspace: str) -> dict[str, Any]:
+    """The state of a model whose files were placed by hand, read for their
+    hash by its host; how far that is goes to stderr."""
+    import types
+
+    from wfpy._generation_runtime import resolve
+    from wfpy._model_host_client import REGISTRY, Generations
+    from wfpy._models_needed import placed_checked
+
+    try:
+        host = resolve(types.SimpleNamespace(model=table.name), {"source_path": workspace}).host
+    except ValueError as exc:
+        return {"state": "unchecked", "ready": False, "cached": None, "reason": str(exc)}
+    REGISTRY.run_started()
+    try:
+        return placed_checked(
+            table, host, Generations(), prefix=table.name, say_line=_on_stderr
+        )
+    finally:
+        REGISTRY.run_finished()
+
+
 def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     """Whether a model of `wfpy models list --check` would load: its host
     looks into its cache and runs the check a load runs on what it finds
@@ -1510,6 +1569,8 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     if table is not None and table.runs_on is not None:
         host = connectors.load_hosts(workspace).get(str(row["host"]))
         found = on_disk(table, host.env if host is not None else ())
+        if found is not None and found.pop("placed", 0):
+            found.update(_placed_checked(table, workspace))
         return found or said("ready", str(nothing_to_pull(table)), True)
     from wfpy._model_host import folder_refusals
 
@@ -1556,8 +1617,10 @@ def _unfinished_said(name: str, unfinished: dict[str, Any]) -> str:
             f", and {_size(unfinished['bytesKept'])} of {partials} file"
             f"{'s' if partials != 1 else ''} in flight, kept to go on from"
         )
+    # Files an engine lists have no note of when their download began.
+    began = f" begun at {unfinished['startedAt']}" if "startedAt" in unfinished else ""
     return (
-        f"the download begun at {unfinished.get('startedAt')} did not finish: "
+        f"the download{began} did not finish: "
         f"{unfinished.get('filesHave')} of {unfinished.get('filesTotal')} files, {sizes}; "
         f"`wfpy models pull {name}` fetches the rest"
         + (

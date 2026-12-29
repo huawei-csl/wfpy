@@ -3366,6 +3366,39 @@ def test_a_long_hash_check_of_a_continued_file_is_progress_whatever_the_hub(
         assert all("filesTotal" not in line for line in lines if line["event"] == "progress")
 
 
+def test_a_pull_that_goes_on_says_what_it_fetched_now(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Its last line is this download's: what an earlier one had kept of a
+    file in flight is not in it, and the time and the speed beside it are
+    this one's."""
+    _publish(tmp_path, "org/vega")
+    unet = tmp_path / "hub" / "org--vega" / "files" / "unet"
+    weights = unet / "diffusion_pytorch_model.fp16.safetensors"
+    with weights.open("ab") as fp:
+        fp.write(os.urandom(8 * MIB))
+    tables = '[models.vega]\nmodel = "org/vega"\nvariant = "fp16"\n'
+    _project(tmp_path, stub_python, tables)
+    monkeypatch.chdir(tmp_path / "project")
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    data = weights.read_bytes()
+    link = _snapshot(tmp_path, "org/vega") / "unet" / weights.name
+    blob = link.resolve()
+    link.unlink()
+    blob.unlink()
+    left = 2 * MIB
+    Path(str(blob) + host_program.PARTIAL_SUFFIX).write_bytes(data[:-left])
+    capsys.readouterr()
+    assert _cli(monkeypatch, "models", "pull", "vega") == 0
+    said = capsys.readouterr().out
+    end = r"^  2 MB in \d+ s, [\d,.]+ [KM]B/s on average; 8 MB in the cache in all$"
+    assert re.search(end, said, re.M), said
+    assert blob.read_bytes() == data
+
+
 def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3405,6 +3438,14 @@ def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
     fields = host_program._progress_fields(seen[-1], None)
     assert (fields["bytesChecked"], fields["checking"]) == (len(data), checking)
     assert host_program._progress_fields(after, None)["checking"] is None
+    # Another file of its size still to come: no time left is made of a speed
+    # that falls because this one is being read.
+    more = {"written": 120_000, "bytesTotal": 600_000}
+    left = [
+        host_program._progress_fields({**state, **more}, 1000.0)["secondsLeft"]
+        for state in (seen[-1], after)
+    ]
+    assert left == [None, 300]
     said = gen.download_progress_said(fields)
     size = gen._size(len(data))
     assert said.endswith(f"; checking a.safetensors against its hash: {size} of {size}"), said

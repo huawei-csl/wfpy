@@ -28,11 +28,21 @@ and Claude Code a turn as well.
   of an installed one, or of `diffusers`, is said once a run. `engine =
   "diffusers"`, and a table with no `engine`, are as before. The fake engine
   is the first such folder, `wfpy/engines/fake`. The contract is
-  docs/proposals/engines.md. A model whose engine lists its files is loaded
-  from `WFPY_MODEL_CACHE` (`~/.cache/wfpy/models`); where some are not there,
-  the run is refused before it starts, and `wfpy models needed`, `list --check`
-  and `pull` say which, and where each goes. Not in this step: the commands that
-  download them.
+  docs/proposals/engines.md.
+- **wfpy downloads the files an engine lists**, from the addresses in its
+  `engine.toml`, into `WFPY_MODEL_CACHE` (`~/.cache/wfpy/models`). `wfpy models
+  pull NAME`, `--json-lines`, `--discard`, `models needed`, `list --check` and
+  the permission to download in a run are as for a model of the Hugging Face
+  hub. A download that stops keeps what arrived, and the next one goes on from
+  it. Each file is held to its size and SHA-256 before it is used, one you put
+  there yourself too: wfpy reads that one whole, once, and says how far it is.
+  A server that sends a web page in place of a file, to ask for a login or a
+  licence, is said with the address to open. With `HF_HUB_OFFLINE=1` nothing is
+  downloaded.
+  A token goes to the one server the engine names, and only where your own
+  connectors file, kept outside the project, names its variable (`token_env`)
+  and the engine is one you installed or named there: a project can neither
+  choose which of your variables is sent nor who gets it.
 - **A generation agent may give its model a video or a sound.** A `File` input
   of a `local` agent with a video's or a sound's extension, or a role `video` or
   `sound` in `options["roles"]`, reaches the engine by its path. What the engine
