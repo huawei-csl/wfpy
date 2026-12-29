@@ -77,7 +77,7 @@ makes about ten small files. It downloads nothing.
 ## Rules that fail with one
 
 - **List every package in `[[packages]]`.** One that is missing is then said with the line
-  that installs it. One you did not list is said as a mistake in your code.
+  that installs it. One you did not list fails with Python's own error.
 - **Import the library inside the functions.** wfpy also runs the top of `engine.py` where no
   model is loaded, and `wfpy engines check` fails on a listed package imported there.
 - **Say no with `job.error`.** `raise job.error("bad-input", "The video cannot be read.")`

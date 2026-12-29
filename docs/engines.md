@@ -5,9 +5,9 @@ you have a model that wfpy does not run, and a Python library that does. You
 need to know Python and that library. You do not need to know wfpy's code.
 
 An agent uses the model like any other: `transport="local"`, a prompt, output
-ports. wfpy finds the model's memory, keeps it loaded between firings, gives the
-seeds, shows the steps, stops it, and puts the files where they belong. Your
-engine loads the model and makes the files.
+ports. wfpy makes room for the model in memory, keeps it loaded between firings,
+gives the seeds, shows the steps, stops it, and puts the files where they
+belong. Your engine loads the model and makes the files.
 
 ## Five minutes, from nothing to a file
 
@@ -52,8 +52,8 @@ These cost time to whoever wrote the first engine outside wfpy.
   a library that is broken is then said as a mistake in your code. The same goes
   for the top of a file that `engine.py` imports.
 - **List every package your code imports.** wfpy looks for them first, and says
-  how to install one that is missing. One that you did not list is said as a
-  mistake in your code.
+  how to install one that is missing. One that you did not list fails with
+  Python's own error, and nothing says how to install it.
 - **An exception ends the model's process.** wfpy cannot know what an unknown
   error left behind, so the next firing loads the model again, which can take a
   minute. For what a person can mend (a file that cannot be read, an empty

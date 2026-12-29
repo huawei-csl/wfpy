@@ -80,6 +80,8 @@ class Trial:
         self.kind = ""
         self.pid: int | None = None
         self.count = 0
+        #: The most a generation of this kind took, as wfpy measured it.
+        self.peak = 0
 
     def checks(self) -> Iterator[Check]:
         from wfpy._model_host_client import REGISTRY, ModelHostDied, ModelHostStartError
@@ -309,6 +311,7 @@ class Trial:
             return self._stopped(request, on_event, paths, steps)
         reply = self._asked(request, self._limit(), "generation", on_event)
         took = time.monotonic() - began
+        self.peak = max(self.peak, int(reply.get("peakMb") or 0))
         return _Made(paths, reply, steps, took, reply.get("code", ""), reply.get("said", ""))
 
     def _stopped(
@@ -361,7 +364,7 @@ class Trial:
     # The checks of one kind ----------------------------------------------
 
     def _one_kind(self) -> Iterator[Check]:
-        thing = ONE[self.kind]
+        thing, self.peak = ONE[self.kind], 0
         if self._roles() is None:
             needs = [r for r in self.engine.data["makes"][self.kind]["needs"] if not self._file(r)]
             needs = needs or ["video"]
@@ -407,7 +410,7 @@ class Trial:
         yield from self._other_inputs()
         yield from self._stop(first)
         yield from self._refusals()
-        yield self._memory(loaded, first, held)
+        yield self._memory(loaded, held)
         yield self._release(held)
 
     def _weights(self) -> Iterator[Check]:
@@ -420,7 +423,7 @@ class Trial:
         if row.get("weightsMb") is not None:
             yield passed(
                 "weights",
-                f"Before it loads, it says what the model takes: {row['weightsMb']:,} MB.",
+                f"Before it loads, it says the memory the model takes: {row['weightsMb']:,} MB.",
             )
         elif "gives no figure" in str(row.get("why") or ""):
             yield unchecked(
@@ -618,11 +621,10 @@ class Trial:
             )
         return passed("refusal", f'{what}: it says no, and keeps the model. "{made.said}"')
 
-    def _memory(self, loaded: dict[str, Any], made: _Made, held: int | None) -> Check:
+    def _memory(self, loaded: dict[str, Any], held: int | None) -> Check:
         """What wfpy counts of the model beside what the card says."""
         counted = int(loaded.get("weightsMb") or 0)
-        peak = made.reply.get("peakMb")
-        most = f", and {int(peak):,} MB while it works" if peak else ""
+        most = f", and up to {self.peak:,} MB while it works" if self.peak else ""
         said = f"wfpy counts {counted:,} MB for the model{most}"
         if held is None:
             if not counted:

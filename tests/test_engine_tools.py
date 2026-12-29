@@ -430,6 +430,18 @@ def test_a_check_of_a_right_engine_says_what_it_did_not_do(
     assert sorted(project.rglob("*")) == before
 
 
+def test_an_installed_engine_with_no_table_is_checked_by_its_name(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its model too: an engine that lists no model has one, of its name."""
+    _engine(project)
+    shipped = _engines._Shipped("wfpy-far", "2.0", str(project / "engines" / "mine"))
+    monkeypatch.setattr(_engines, "_shipped", lambda: {"far": [shipped]})
+    _tables(project, "")
+    status, said = _wfpy(capsys, "engines", "check", "far", "--real")
+    assert status == 0 and "The model 'far' loads in" in said, said
+
+
 @pytest.mark.parametrize(
     ("argv", "says"),
     [
@@ -688,6 +700,26 @@ def test_what_wfpy_counts_is_held_to_what_the_card_says(
     found = _checks(capsys, "--real")
     one = next(one for one in found["checks"] if one["name"] == check)
     assert one["outcome"] == outcome and says in one["said"], found
+
+
+def test_the_memory_said_is_the_most_of_all_the_generations(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first file is not the largest work: here it is two outputs."""
+    whole = _engine_trial.Trial._asked
+
+    def asked(self: Any, request: dict[str, Any], *more: Any, **how: Any) -> dict[str, Any]:
+        reply = whole(self, request, *more, **how)
+        if request["op"] == "generate" and "outputs" in reply:
+            reply["peakMb"] = 100 * len(reply["outputs"])
+        return reply
+
+    monkeypatch.setattr(_engine_trial.Trial, "_asked", asked)
+    monkeypatch.setattr(_engine_trial, "on_the_card", lambda pid: 60)
+    _engine(project)
+    found = _checks(capsys, "--real")
+    memory = next(one["said"] for one in found["checks"] if one["name"] == "memory")
+    assert "and up to 200 MB while it works" in memory
 
 
 def test_nvidia_smis_answer_is_read(monkeypatch: pytest.MonkeyPatch) -> None:

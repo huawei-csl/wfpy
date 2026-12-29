@@ -3440,17 +3440,19 @@ class TestEngineAuthoring:
         memory = next(one["said"] for one in checks if one["name"] == "memory")
         assert ("counts 700 MB" if holds else "counts none for the model") in memory
 
+    @pytest.mark.parametrize("at_top", [True, False])
     @pytest.mark.parametrize("listed", [True, False])
     def test_a_package_that_is_missing_is_said_with_its_line_where_it_is_listed(
-        self, project, listed
+        self, project, listed, at_top
     ):
         from test_engine_tools import CODE, DATA, _engine
 
         packages = '[[packages]]\nmodule = "no_such"\npip = "no-such"\n' if listed else ""
-        _engine(project, "import no_such\n" + CODE, DATA + packages)
+        code = CODE.replace("return {}", "import no_such")
+        _engine(project, "import no_such\n" + CODE if at_top else code, DATA + packages)
         said = self._run(project, fails=True)["said"]
         assert ("-m pip install no-such" in said) is listed
-        assert ("has a mistake in its code" in said) is not listed
+        assert ("No module named 'no_such'" in said) is not listed
 
     def test_the_top_of_the_file_is_run_where_no_model_is_loaded(self, project, capsys):
         """And `check` fails on a listed package imported there."""
