@@ -51,6 +51,8 @@ from wfpy._model_host_client import (
     host_python,
 )
 
+driver = host_program._driver()
+
 # ── No host outlives the tests ──────────────────────────────────────────
 
 
@@ -325,7 +327,7 @@ def test_a_sampler_is_a_name_of_wfpys_table() -> None:
         _illustrator(options={"sampler": 2})
     # The host's table has the same names, and only the local transport
     # takes the option.
-    assert tuple(host_program.SAMPLERS) == gen.SAMPLERS
+    assert tuple(driver.SAMPLERS) == gen.SAMPLERS
     assert gen.OPTIONS["sampler"].transports == ("local",)
 
 
@@ -352,7 +354,7 @@ def test_extra_arguments_are_json_and_not_the_transports_own() -> None:
     with pytest.raises(TypeError, match="is not the name of an argument"):
         _illustrator(options={"extra": {"not a name": 1}})
     # The transport's own arguments are one list, the host's and wfpy's.
-    assert set(host_program._OWNED_ARGUMENTS) == set(gen.OWNED_ARGUMENTS)
+    assert set(driver._OWNED_ARGUMENTS) == set(gen.OWNED_ARGUMENTS)
 
 
 def test_a_size_takes_up_to_its_bound_on_a_side() -> None:

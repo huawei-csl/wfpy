@@ -2315,9 +2315,9 @@ def invoke_generation(
             # Once a run for each agent: every firing would say the same.
             said_once = getattr(generations, "said_once", None)
             if said_once is None or ("soundDropped", instance) not in said_once:
-                from wfpy._model_host import _sound_dropped
+                from wfpy._model_host import _driver
 
-                words = _sound_dropped(str(dropped.get("pipeline")), f"{instance}'s")
+                words = _driver()._sound_dropped(str(dropped.get("pipeline")), f"{instance}'s")
                 say(f"[wfpy][agent] {instance}: {words}")
                 if said_once is not None:
                     said_once.add(("soundDropped", instance))

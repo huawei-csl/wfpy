@@ -30,6 +30,8 @@ from wfpy._agent_cli_runtime import TRANSPORT_ALIASES, _normalize_cli_tools_mode
 from wfpy.core import AgentSpec
 from wfpy.sidecar import FEATURES, _handle_request, features
 
+driver = host_program._driver()
+
 FEATURE = gen.agent_transports()
 LOCAL = FEATURE["transports"]["local"]
 HTTP = FEATURE["transports"]["http-media"]
@@ -406,10 +408,10 @@ def test_the_kinds_are_one_table_the_host_holds_too() -> None:
     """The kinds an agent can be, in the feature, the decorator and the
     host's own table (`_model_host.KIND_EXTS`, which imports nothing of
     wfpy): a new kind is an entry of `gen.KINDS`."""
-    assert list(LOCAL["kinds"]) == list(gen.KINDS) == list(host_program.KIND_EXTS)
+    assert list(LOCAL["kinds"]) == list(gen.KINDS) == list(driver.KIND_EXTS)
     for name, kind in gen.KINDS.items():
         assert tuple(LOCAL["kinds"][name]["extensions"]) == kind.exts
-        assert host_program.KIND_EXTS[name] == kind.exts
+        assert driver.KIND_EXTS[name] == kind.exts
         assert gen.DEFAULT_TIMEOUT_MS[name] == kind.timeout_ms
     with pytest.raises(TypeError) as err:
         _class(ext=".txt")
@@ -489,7 +491,7 @@ def test_a_sampler_is_for_images_and_its_refusal_on_a_video_says_why() -> None:
         "every scheduler of the table drops"
     )
     # The host refuses one in the same words.
-    assert gen._ONE_KIND_WHY["video"]["sampler"] == host_program._NO_SAMPLER
+    assert gen._ONE_KIND_WHY["video"]["sampler"] == driver._NO_SAMPLER
 
 
 def test_loras_on_a_video_are_refused_with_the_reason() -> None:
@@ -501,7 +503,7 @@ def test_loras_on_a_video_are_refused_with_the_reason() -> None:
         "layers its file has weights for, counted against the layers that took it) is held to "
         "image pipelines, and to no video model's transformer"
     )
-    assert gen._ONE_KIND_WHY["video"]["loras"] == host_program._NO_VIDEO_LORA
+    assert gen._ONE_KIND_WHY["video"]["loras"] == driver._NO_VIDEO_LORA
 
 
 @pytest.mark.parametrize(

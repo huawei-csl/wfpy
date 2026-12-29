@@ -34,7 +34,10 @@ from test_generation_diffusers import (
 )
 from wfpy import File, Port, agent, connect, workflow
 from wfpy import _generation_runtime as gen
+from wfpy import _model_host as host_program
 from wfpy._model_host_client import ModelHostError
+
+driver = host_program._driver()
 
 stub_python = diffusers_tests.stub_python
 _user_connectors_file = diffusers_tests._user_connectors_file
@@ -661,7 +664,6 @@ def test_the_no_access_words_of_search_and_inspect_name_the_option(tmp_path: Pat
     """``search`` and ``inspect`` refused by a gated repository's hub
     (`_hub_failure`) say the variable is named by --token-env; a pull's
     download, by the table it reads: a LoRA's ``[loras.<name>]``."""
-    from wfpy import _model_host as host
 
     class GatedRepoError(Exception):
         pass
@@ -670,7 +672,7 @@ def test_the_no_access_words_of_search_and_inspect_name_the_option(tmp_path: Pat
         (None, "give its name to --token-env: --token-env HF_TOKEN."),
         ("T", "The hub refused the token in T for the model org/m."),
     ):
-        made = host._hub_failure(
+        made = driver._hub_failure(
             GatedRepoError("401 Client Error: Access to model org/m is restricted"),
             "org/m", None, {"model": "org/m", "tokenEnv": token_env},
         )  # fmt: skip
@@ -679,9 +681,9 @@ def test_the_no_access_words_of_search_and_inspect_name_the_option(tmp_path: Pat
         assert made.message.endswith(
             "Detail: 401 Client Error: Access to model org/m is restricted"
         )
-    lora = host.gated_said("org/l", None, request={"kind": "lora", "name": "ink"})
+    lora = driver.gated_said("org/l", None, request={"kind": "lora", "name": "ink"})
     assert lora.endswith('name that variable in [loras.ink]: token_env = "HF_TOKEN".')
-    model = host.gated_said("org/m", None, request={"name": "sao"})
+    model = driver.gated_said("org/m", None, request={"name": "sao"})
     assert model.endswith('name that variable in [models.sao]: token_env = "HF_TOKEN".')
 
 
@@ -696,7 +698,7 @@ def test_a_sound_class_that_cannot_be_cancelled_is_refused_where_it_is_named() -
             pass
 
     with pytest.raises(host.HostError) as err:
-        host._check_kind(EndlessSoundPipeline, "audio", "org/x")
+        driver._check_kind(EndlessSoundPipeline, "audio", "org/x")
     assert err.value.code == "unsupported-pipeline"
     assert err.value.message == (
         "org/x: wfpy cannot run this model: it could not be stopped part way through a sound. "
@@ -765,7 +767,7 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
             pass
 
     with pytest.raises(host.HostError) as err:
-        host._check_inputs_given(
+        driver._check_inputs_given(
             StableAudio3AudioToAudioPipeline, "StableAudio3AudioToAudioPipeline", "org/x"
         )
     assert err.value.message == (
@@ -804,9 +806,9 @@ def test_a_sound_class_that_needs_a_sound_is_refused_by_name_and_a_mismatch_firs
         (WanAnimatePipeline, "video", "This model needs 'pose_video' and"),
     ):
         with pytest.raises(host.HostError) as err:
-            host._check_kind(cls, kind, "org/x")
+            driver._check_kind(cls, kind, "org/x")
         assert words in err.value.message, (cls, kind, err.value.message)
-    assert host._arguments_never_given(PictureToSound) == ["image"]
+    assert driver._arguments_never_given(PictureToSound) == ["image"]
 
 
 def test_packages_of_a_class_and_of_a_component_are_said_together(
@@ -815,20 +817,19 @@ def test_packages_of_a_class_and_of_a_component_are_said_together(
     """A model whose class and whose component each lack a package
     (`CLASS_PACKAGES`, `COMPONENT_PACKAGES`) is told of both, each with why,
     in one line that installs both."""
-    from wfpy import _model_host as host
 
-    monkeypatch.setattr(host, "_found", lambda module: False)
+    monkeypatch.setattr(driver, "_found", lambda module: False)
     component = "CosineDPMSolverMultistepScheduler"
     for own, why in (
         ("WanImageToVideoPipeline", "calls ftfy at every prompt"),
         ("Cosmos2TextToImagePipeline", "makes cosmos_guardrail's CosmosSafetyChecker"),
     ):
-        facts = host.packages_lacking([own, component], "default")
+        facts = driver.packages_lacking([own, component], "default")
         assert facts is not None and len(facts["packages"]) == 2 and "torchsde" in facts["packages"]
         assert facts["install"].endswith(" ".join(facts["packages"]))
         assert why in facts["detail"], facts["detail"]
         assert f"The model's {component} needs torchsde, and without it" in facts["detail"]
-    alone = host.packages_lacking([component], "default")
+    alone = driver.packages_lacking([component], "default")
     assert alone is not None and f"The model's {component} needs it, and" in alone["detail"]
 
 

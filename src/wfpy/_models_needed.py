@@ -85,9 +85,11 @@ class Entry:
     def asks_the_load(self) -> bool:
         """Its agents ask what its load refuses before any weight is read (a
         reference, a dtype by part): asked whatever the run may download."""
-        from wfpy._model_host import asks_the_load
+        if not self.asks:
+            return False
+        from wfpy._model_host import _driver
 
-        return asks_the_load(self.asks)
+        return bool(_driver().asks_the_load(self.asks))
 
     @property
     def refused_at_load(self) -> bool:
@@ -627,8 +629,9 @@ def look_here(needed: Needed, *, only_held_back: bool) -> list[Entry]:
                     left.append(entry)
             continue
         environ = {**os.environ, **dict(getattr(entry.host, "env", None) or {})}
-        cache = _model_host.hub_cache_of(environ)
-        noted = _model_host.noted_ready(cache, entry.request)
+        driver = _model_host._driver()
+        cache = driver.hub_cache_of(environ)
+        noted = driver.noted_ready(cache, entry.request)
         # Read of every noted model, asked or not: a package a class of it
         # calls unguarded is its host's interpreter's to say (`_refused_here`).
         if noted is not None and _refused_here(
@@ -651,7 +654,7 @@ def _refused_here(
     from wfpy import _model_host
 
     label = _model_host._model_label(request)
-    refused = _model_host.folder_refusals(folder, request, label, runs=runs)
+    refused = _model_host._driver().folder_refusals(folder, request, label, runs=runs)
     if refused is None:
         return False
     if refused:
@@ -1015,13 +1018,14 @@ def _task_said(facts: dict[str, Any], agent: str | None) -> tuple[str, str, str 
     """Why a model's class does not do what an agent asks of it
     (`_model_host._check_class`), what to do, and the command that checks
     another model: what the model is for first, then the agent."""
-    from wfpy._model_host import HUB_TASKS
+    from wfpy._model_host import _driver
 
+    hub_tasks: dict[str, tuple[str, str]] = _driver().HUB_TASKS
     case, task = facts.get("case"), str(facts.get("task") or "")
     who = f"'{agent}'" if agent is not None else "the agent"
-    check = f"wfpy models inspect <org/name> --task {task}" if task in HUB_TASKS else None
+    check = f"wfpy models inspect <org/name> --task {task}" if task in hub_tasks else None
     if case == "makes":
-        wanted, _ = _MAKES[HUB_TASKS[task][1]]
+        wanted, _ = _MAKES[hub_tasks[task][1]]
         if facts.get("makes") is None:
             return (
                 f"wfpy cannot make {wanted} with this model.",

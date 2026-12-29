@@ -1541,7 +1541,7 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
     count, read from its note in the cache once the download has ended (a
     stop waits for its end), or, of files an engine lists, from their store
     (``look``); None where no download began or no note says."""
-    from wfpy import _model_host
+    from wfpy._model_host import _driver
 
     if not where.get("cache") or not where.get("model"):
         return None
@@ -1550,10 +1550,11 @@ def _kept_on_disk(where: dict[str, Any]) -> tuple[int, int] | None:
         return int(found["bytesKept"]), int(found["partialsKept"])
     cache = str(where["cache"])
     asked = {key: where.get(key) for key in ("model", "kind", "weightName")}
-    notes = _model_host._pull_notes(cache, asked, any_revision=True)
+    driver = _driver()
+    notes = driver._pull_notes(cache, asked, any_revision=True)
     if not notes:
         return None
-    sizes = [_model_host._size_of(p["path"]) for p in _model_host._notes_partials(cache, notes)]
+    sizes = [driver._size_of(p["path"]) for p in driver._notes_partials(cache, notes)]
     return sum(sizes), sum(1 for n in sizes if n)
 
 
@@ -1676,7 +1677,7 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
         if found is not None and found.pop("placed", 0):
             found.update(_placed_checked(table, workspace))
         return found or said("ready", str(nothing_to_pull(table)), True)
-    from wfpy._model_host import folder_refusals
+    from wfpy._model_host import _driver
 
     # The states of a host's answer (`_models_needed.asked`), as `wfpy
     # models needed` says them too; and what the load would refuse before
@@ -1691,7 +1692,7 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
         if not folder.is_dir():
             return said("not-cached", "a folder that does not exist", False)
         found = said("ready", "a folder, loaded where it is", True)
-        refused = folder_refusals(str(folder), asks, str(row["name"]))
+        refused = _driver().folder_refusals(str(folder), asks, str(row["name"]))
         if refused is None:
             # A class of it calls a package unguarded: its host's
             # interpreter says whether it has it.

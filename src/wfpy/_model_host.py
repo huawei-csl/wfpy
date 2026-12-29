@@ -6720,7 +6720,7 @@ def _download_main(host: int) -> None:
         caches.append(PartialFiles(str(request["cache"]), str(request["partials"])))
         answer = _fetch_listed(request, lambda state: send({"progress": state}))
     else:
-        answer = _hub_download(request, send, caches)
+        answer = _driver()._hub_download(request, send, caches)
     try:
         send(answer)
     except (OSError, ValueError):
@@ -9464,8 +9464,10 @@ def _worker_main(engine_name: str, host: int) -> None:
     ).start()
     whost = _WorkerHost(out)
     _WORKER_HOST = whost
-    engine = LIBRARY_ENGINES.get(engine_name)
-    if engine is None and os.path.isabs(engine_name):
+    engine: Engine | None = None
+    if engine_name == DRIVER:
+        engine = _driver().DiffusersEngine()
+    elif os.path.isabs(engine_name):
         engine = _engine_in(engine_name)
     requests: dict[Any, Request] = {}
     lines = _own_stdin()
@@ -10010,9 +10012,9 @@ def _context_of(entry: Loaded) -> int:
 
 class WorkerEngine(Engine):
     """An engine whose models run each in a worker of their own: the host's
-    side of the engine of that name (``LIBRARY_ENGINES``), which runs in
-    the workers; or, for an engine of a folder, of the one a request names,
-    made for that request (`_engine_of`)."""
+    side of the driver (``DRIVER``), which runs in the workers; or, for an
+    engine of a folder, of the one a request names, made for that request
+    (`_engine_of`)."""
 
     def __init__(
         self, name: str, folder: str = "", about: dict[str, Any] | None = None
@@ -11343,11 +11345,36 @@ def _engine_in(folder: str) -> FolderEngine:
     return _FakeCues(folder) if folder == _FAKE_FOLDER else FolderEngine(folder)
 
 
+#: The driver's name: every other engine is a folder's (`_engine_in`).
+DRIVER = "diffusers"
+
+
+def _driver() -> Any:
+    """The driver of diffusers, whose code is in this file."""
+    return sys.modules[__name__]
+
+
+class _DriverInTheHost(Engine):
+    """What answers in the host for the driver. Its code is asked for one
+    thing here: a check that the notes in the cache answer with no worker."""
+
+    name = DRIVER
+    answers_the_hub = True
+
+    def checked_here(
+        self, request: dict[str, Any], host: Host, label: str
+    ) -> dict[str, Any] | None:
+        said: dict[str, Any] | None = _driver().DiffusersEngine().checked_here(
+            request, host, label
+        )
+        return said
+
+
 def _in_the_host(engine: str) -> Engine:
     """What answers in the host for an engine, by its name or its folder:
     `Engine`'s calls that say "In the host". None of a folder's code is
     loaded for it."""
-    return LIBRARY_ENGINES.get(engine) or _engine_in(engine)
+    return _DriverInTheHost() if engine == DRIVER else _engine_in(engine)
 
 
 def _engine_of(said: Any) -> Engine:
@@ -11366,11 +11393,9 @@ def _engine_of(said: Any) -> Engine:
     return found
 
 
-#: The engines of this file that a worker runs, by name; every other is a
-#: folder's (`_engine_in`).
-LIBRARY_ENGINES: dict[str, Engine] = {"diffusers": DiffusersEngine()}
-#: The same in the host: each runs its models in workers.
-ENGINES: dict[str, Engine] = {name: WorkerEngine(name) for name in LIBRARY_ENGINES}
+#: The host's side of the engines a request may name without a folder, by
+#: name: each runs its models in workers.
+ENGINES: dict[str, Engine] = {DRIVER: WorkerEngine(DRIVER)}
 
 
 
@@ -12946,7 +12971,7 @@ class Host:
         worker of its own (the hub's library and diffusers are an engine's),
         which a cancel kills."""
         asked = message.get("engine") or next(
-            (name for name, engine in LIBRARY_ENGINES.items() if engine.answers_the_hub), ""
+            (name for name in ENGINES if _in_the_host(name).answers_the_hub), ""
         )
         engine = _engine_of(asked)
         request = self._begin(rid, str(message.get("model") or op), op)

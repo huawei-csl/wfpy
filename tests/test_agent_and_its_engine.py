@@ -16,7 +16,7 @@ import pytest
 
 from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
 from wfpy import _generation_runtime as gen
-from wfpy._model_host import HUB_TASKS
+from wfpy._model_host import _driver
 from wfpy._model_host_client import REGISTRY, ModelHostError
 
 #: The one engine of these tests: a sound from a video, a text or both, whose
@@ -174,7 +174,7 @@ def test_an_agents_ask_names_its_task(
     meta = _agent(inputs, out, options={"roles": roles} if roles else {})._wfpy_meta
     engine = _engines.driver()
     ask = gen.ask_of("bark", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
-    assert ask.task == task and task in HUB_TASKS
+    assert ask.task == task and task in _driver().HUB_TASKS
 
 
 _ANOTHER = "choose another model for 'bark'"
