@@ -31,7 +31,7 @@ Once it has answered, every `downloading` event (one a second) carries:
 | `bytesDone` | int | `bytesCached`, `bytesKept` and the bytes this download has written |
 | `percent` | float or null | `bytesDone` of `bytesTotal`, cut to one decimal (never rounded up): 100.0 only once every byte and every file is there, 99.9 at most before; null when `sizesUnknown` is not 0 |
 | `bytesPerSecond` | float or null | the bytes written over the last 10 s (`RATE_WINDOW_S`), not the mean since the start; null in the first two seconds |
-| `secondsLeft` | int or null | what is left at that speed; null when `percent` is, or the window saw less than 1 MB written (`RATE_MIN_BYTES`: a pipeline's first files are a few hundred bytes each) |
+| `secondsLeft` | int or null | what is left at that speed; null when `percent` is, while a file is read for its hash (`checking`: little or nothing arrives meanwhile, and a time made from the falling speed would only grow), or when the window saw less than 1 MB written (`RATE_MIN_BYTES`: a pipeline's first files are a few hundred bytes each) |
 | `largestLeft` | object or null | `{"name": ..., "bytes": ...}`: the largest file not yet whole (the hub fetches eight at once, so it is one of those in flight or the next) |
 | `bytesReceived` | int or null | what the hub has received from the network for the model's files. Over plain HTTP the hub counts each piece as it writes it, so it equals `bytesDone` less `bytesCached` and `bytesKept`; with Xet it can run ahead of that (a file is written once its pieces are there) or stay below it (pieces the cache already had). Null before a byte is received, and for a LoRA's single file over HTTP, whose bar the hub gives no such count |
 | `bytesKept` | int | the bytes of files in flight kept from a download that did not finish (wfpy's partial files), which this one goes on from rather than fetching again |
@@ -90,7 +90,6 @@ to a reader, with these differences:
   size, so no server is asked first and `sizesUnknown` is 0.
 - `bytes` is what this download has written of the files as they are now. It
   falls only when a file is fetched again from its start (`restarted`).
-- `secondsLeft` is null while a file is read for its hash (`checking`).
 - Every event has `saving` and `waiting`. Neither is progress for
   `download_stall_s`.
 

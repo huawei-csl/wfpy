@@ -1113,7 +1113,7 @@ reads a `cancel` while a generation runs.
 | --- | --- |
 | the events of a load, a generation or a pull (`loading`, `step`, `checking`) | as the host's own; the host sends them on to wfpy with the id of wfpy's request |
 | `ask` (each with its `number`; `room`, with `weightsMb`, `device`, `lora`, and `contextMb` and `contextFrom` once the worker holds a context) | before a load's or a LoRA's weights go to the device; the host answers once the room is made, or that the worker should make its context first (`context`), or with the error |
-| `ask` (`download`, with the request, the cache, the pattern of its partial files there, `partials`, and the folder whose bytes are what it has fetched, `written`) | before a download; the host answers when its download process has ended |
+| `ask` (`download`, with the request, the cache, the pattern of its partial files there, `partials`, and the folder whose bytes are what it has fetched, `written`, empty for the files an engine lists, whose store says it) | before a download; the host answers when its download process has ended |
 | `crash` (wfpy's own fake engine only) | the fake engine's `crash_at_step`: the host ends with the status given |
 
 A worker is started for an engine by its name (`--worker diffusers <host

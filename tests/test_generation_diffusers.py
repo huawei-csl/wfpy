@@ -3438,6 +3438,14 @@ def test_a_continued_file_held_to_its_hash_says_how_far_the_check_is(
     fields = host_program._progress_fields(seen[-1], None)
     assert (fields["bytesChecked"], fields["checking"]) == (len(data), checking)
     assert host_program._progress_fields(after, None)["checking"] is None
+    # Another file of its size still to come: no time left is made of a speed
+    # that falls because this one is being read.
+    more = {"written": 120_000, "bytesTotal": 600_000}
+    left = [
+        host_program._progress_fields({**state, **more}, 1000.0)["secondsLeft"]
+        for state in (seen[-1], after)
+    ]
+    assert left == [None, 300]
     said = gen.download_progress_said(fields)
     size = gen._size(len(data))
     assert said.endswith(f"; checking a.safetensors against its hash: {size} of {size}"), said
