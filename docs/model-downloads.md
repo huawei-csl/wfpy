@@ -18,7 +18,7 @@ raises.
 
 A download first asks the hub what it will fetch (huggingface_hub's own
 `dry_run`): the files, the size of each, and which are in the cache already.
-From then on every `downloading` event (one a second) carries:
+Once it has answered, every `downloading` event (one a second) carries:
 
 | Field | Type | What it is |
 | --- | --- | --- |
@@ -49,9 +49,11 @@ measured by the host whatever the hub says, so another process writing
 there at the same time is counted too), and `seconds` its time so far. The
 first event, which has `cache`, `model` and `revision`, says 0 of both. A
 LoRA's events add `lora` and `weightName`. Before the hub has answered (the
-first event), and with a huggingface_hub that has no `dry_run`, the fields of
-the table are absent, and `bytes` is the only figure, but for `bytesChecked`
-and `checking`, which such a hub's events have too once wfpy has begun to
+first event, and one more for each second its answer takes, the start of the
+download's process included), and with a huggingface_hub that has no
+`dry_run`, the fields of the table are absent, and `bytes` is the only
+figure, but for `bytesChecked` and
+`checking`, which such a hub's events have too once wfpy has begun to
 hold a continued file to its hash (nothing arrives during it, and it is
 progress all the same); once they are there,
 `bytesDone` is the one that says how far the download is, and `bytes` can

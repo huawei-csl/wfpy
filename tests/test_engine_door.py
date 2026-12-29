@@ -36,6 +36,9 @@ from wfpy._models_needed import ModelsMissing
 
 DOCUMENT = Path(__file__).resolve().parents[1] / "docs" / "proposals" / "engines.md"
 
+#: The tests' stand-in of PyTorch, which no test here takes for a library.
+STUBS = str(Path(__file__).resolve().parent / "model_host_stubs")
+
 DATA = """contract = 1
 version = "1"
 
@@ -743,6 +746,41 @@ def test_start_runs_once_and_its_time_is_not_the_loads(tmp_path: Path, host: Mod
     assert second["pid"] == first["pid"] and (second.get("startMs") or 0) < 500
     said = [entry["what"] for entry in _log(folder)]
     assert said == ["import", "start", "weights", "load", "release", "weights", "load"]
+
+
+def test_the_memory_of_an_engine_with_pytorch_is_measured_around_it(
+    tmp_path: Path, host: ModelHost
+) -> None:
+    """On the tests' stand-in of PyTorch: a model's figures, what `holds`
+    adds to it in a generation, and an engine out of memory, which says it
+    with what the engine takes."""
+    code = CODE.replace(
+        "    return {}\n",
+        "    job.torch_device(torch)\n    return [torch.cuda._Memory(1000)]\n",
+    ).replace(
+        "import json, os, sys\n",
+        f"import json, os, sys\nsys.path.insert(0, {STUBS!r})\nimport torch\n",
+    )
+    code = code.replace(
+        "    tone(job, request)\n",
+        "    if request['prompt'] == 'adds':\n"
+        "        model.append(torch.cuda._Memory(200))\n        job.holds(weights_mb=1200)\n"
+        "    if request['prompt'] == 'full':\n"
+        "        raise torch.OutOfMemoryError('CUDA out of memory')\n"
+        "    call = torch.cuda._Memory(300)\n    job.step(1, 1)\n    tone(job, request)\n",
+    )
+    folder = _engine(tmp_path / "e", code, DATA + "[options]\nseconds = {}\n")
+    loaded = host.request(_load(folder), timeout=30)
+    assert (loaded["weightsMb"], loaded["device"]) == (1000, "cuda:0")
+    assert host.request(_generate(tmp_path), timeout=30)["peakMb"] == 1300
+    # What was added to the model is its own, and counted once.
+    assert host.request(_generate(tmp_path, prompt="adds"), timeout=30)["peakMb"] == 1500
+    assert host.request(_generate(tmp_path), timeout=30)["peakMb"] == 1500
+    with pytest.raises(ModelHostError) as err:
+        host.request(_generate(tmp_path, prompt="full"), timeout=30)
+    assert err.value.code == "out-of-memory" and err.value.where is None
+    assert "ask for fewer seconds" in str(err.value) and "offload" not in str(err.value)
+    assert host.request(_load(folder), timeout=30)["pid"] != loaded["pid"]
 
 
 def test_a_file_beside_the_engine_is_imported_with_a_dot(tmp_path: Path, host: ModelHost) -> None:

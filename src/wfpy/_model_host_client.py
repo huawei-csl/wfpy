@@ -485,11 +485,12 @@ class ModelHost:
     #: A request that may download was sent: the host's group may hold a
     #: download, whose partial files its end removes (``_end_group``).
     _may_download = False
-    #: The Hugging Face caches the host named for its downloads (the
-    #: ``cache`` of a ``downloading`` event): the only folders whose partial
-    #: files the end of its group removes. Replaced, never changed in place,
-    #: so that the end reads it without a lock.
-    _download_caches: frozenset[str] = frozenset()
+    #: The folders the host named for its downloads, each with the pattern
+    #: of a download's partial files there (the ``cache`` and ``partials`` of
+    #: a ``downloading`` event): the only files the end of its group removes.
+    #: Replaced, never changed in place, so that the end reads it without a
+    #: lock.
+    _download_caches: frozenset[tuple[str, str]] = frozenset()
 
     def __init__(self, spec: HostSpec, on_end: Callable[[ModelHost], None] | None = None) -> None:
         self.spec = spec
@@ -1196,11 +1197,11 @@ class ModelHost:
         pending.mark(done=True)
 
     def _event(self, rid: Any, message: dict[str, Any]) -> None:
-        cache = message.get("cache")
-        if message.get("event") == "downloading" and isinstance(cache, str) and cache:
+        cache, partials = message.get("cache"), message.get("partials")
+        if message.get("event") == "downloading" and cache and partials:
             # Sent before the host starts the download's process, which
             # opens its first partial file after its imports.
-            self._download_caches = self._download_caches | {cache}
+            self._download_caches = self._download_caches | {(str(cache), str(partials))}
         with self._guard:
             pending = self._pending.get(rid) if isinstance(rid, int) else None
         if pending is not None:
@@ -1322,26 +1323,27 @@ def _kill(group: int) -> None:
             pass
 
 
-def _end_group(group: int, host: str, caches: Collection[str]) -> None:
+def _end_group(group: int, host: str, caches: Collection[tuple[str, str] | str]) -> None:
     """Kill process group ``group``, a host's, and remove the partial files
-    (``*.incomplete``) of the downloads in it. The Hugging Face hub gives each
+    of the downloads in it. The Hugging Face hub gives each
     file in progress a partial file of its own and never takes one up again,
     and a download killed with the group cannot remove its own: on Linux and
     macOS the group is stopped first, so that no process of it opens a file
     between the read and the kill, then its processes' open partial files are
     read from ``/proc`` (on macOS, from libproc), the group is killed, and
-    the files are removed: those in one of ``caches`` (the Hugging Face
-    caches the host named for its downloads) whose path names the file the
-    process holds (``_open_partials``, ``_unlink_partial``). The killed
+    the files are removed: those in one of ``caches`` (the folders the host
+    named for its downloads, each with its partial files' pattern; a bare
+    folder is a Hugging Face cache) whose path names the file the process
+    holds (``_open_partials``, ``_unlink_partial``). The killed
     processes are waited for, ``GROUP_GONE_WAIT_S`` at most. Elsewhere, and
     where neither can be read, the group is killed and nothing removed. Called only while the
     host, the group's leader, is not reaped: its process id and its group's
     are no other's."""
     members: list[int] = []
     partials: list[tuple[str, int, int]] = []
-    roots = _real_folders(caches)
     try:
         if _open_files_readable():
+            roots = _real_folders(caches)
             try:
                 os.killpg(group, signal.SIGSTOP)
             except OSError as exc:
@@ -1497,9 +1499,13 @@ def _settled_files(
     }
 
 
-def _real_folders(folders: Collection[str]) -> list[str]:
-    """``folders``, each with its links resolved: absolute ones only."""
-    return sorted({os.path.realpath(f) for f in folders if os.path.isabs(f)})
+def _real_folders(folders: Collection[tuple[str, str] | str]) -> list[tuple[str, str]]:
+    """``folders``, each with its links resolved and the end its partial
+    files' names have (the host's ``partial_files``): absolute ones only."""
+    from wfpy import _model_host
+
+    named = [_model_host.partial_files(where) for where in folders]
+    return sorted({(os.path.realpath(f), end) for f, end in named if end and os.path.isabs(f)})
 
 
 def _is_under(path: str, roots: list[str]) -> bool:
@@ -1515,10 +1521,10 @@ def _is_under(path: str, roots: list[str]) -> bool:
 
 
 def _open_partials(
-    pid: int, roots: list[str], files: list[tuple[int, str, int, int]] | None = None
+    pid: int, roots: list[tuple[str, str]], files: list[tuple[int, str, int, int]] | None = None
 ) -> list[tuple[str, int, int]]:
-    """The partial files of the Hugging Face hub (``*.incomplete``) that
-    process ``pid`` has open in one of ``roots``, each with the device and
+    """The partial files that process ``pid`` has open in one of ``roots``
+    (``_real_folders``), by the end of their names there, each with the device and
     the inode of the file the process holds, read while it is stopped: the
     removal takes a path only while it names that file (``_unlink_partial``).
     ``/proc`` gives the path in the process's mount namespace, which in a
@@ -1539,10 +1545,11 @@ def _open_partials(
             target = os.readlink(fds / name)
         except OSError:
             continue
-        if not (target.endswith(".incomplete") and os.path.isabs(target)):
+        folders = [root for root, end in roots if target.endswith(end)]
+        if not (folders and os.path.isabs(target)):
             continue
         why = "taken"
-        if not _is_under(target, roots):
+        if not _is_under(target, folders):
             why = "outside the host's caches"
         else:
             try:
@@ -1557,7 +1564,7 @@ def _open_partials(
 
 
 def _darwin_open_partials(
-    pid: int, roots: list[str], files: list[tuple[int, str, int, int]] | None = None
+    pid: int, roots: list[tuple[str, str]], files: list[tuple[int, str, int, int]] | None = None
 ) -> list[tuple[str, int, int]]:
     """``_open_partials`` on macOS: the files libproc says process ``pid``
     has open (``files`` when read already), each with the device and inode
@@ -1572,10 +1579,11 @@ def _darwin_open_partials(
         return []
     found = []
     for fd, target, device, inode in files:
-        if not (target.endswith(".incomplete") and os.path.isabs(target)):
+        folders = [root for root, end in roots if target.endswith(end)]
+        if not (folders and os.path.isabs(target)):
             continue
         why = "taken"
-        if not _is_under(target, roots):
+        if not _is_under(target, folders):
             why = "outside the host's caches"
         else:
             found.append((target, device, inode))
