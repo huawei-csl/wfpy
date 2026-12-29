@@ -43,6 +43,16 @@ and Claude Code a turn as well.
   connectors file, kept outside the project, names its variable (`token_env`)
   and the engine is one you installed or named there: a project can neither
   choose which of your variables is sent nor who gets it.
+- **A project can no longer choose which of your variables is sent to the
+  Hugging Face hub, nor who gets it.** `token_env = "HF_TOKEN"` works in a
+  project's file as before, for `https://huggingface.co`. A project that named
+  another variable, or whose host sends what it asks of the hub to another
+  address (`HF_ENDPOINT`), downloads that model or LoRA only once your own
+  connectors file names the same: wfpy says which lines to add, and until then
+  sends no token and downloads nothing. What is on your machine already runs.
+  Where both files name a variable, yours is sent. `wfpy models inspect
+  --token-env` gives another variable than `HF_TOKEN` in lines for your own
+  file (`tokenTable`).
 - **A generation agent may give its model a video or a sound.** A `File` input
   of a `local` agent with a video's or a sound's extension, or a role `video` or
   `sound` in `options["roles"]`, reaches the engine by its path. What the engine
