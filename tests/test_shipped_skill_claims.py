@@ -3271,15 +3271,17 @@ class TestGenerationModels:
         import test_generation_agents as agents
         from wfpy._model_host_client import ModelHostTimeout
 
-        source = agents._project(
-            tmp_path,
-            '[hosts.default]\nload_timeout_s = 0.5\n'
-            '[models.slow]\nengine = "fake"\nstep_ms = 100\n'
-            '[models.heavy]\nengine = "fake"\nload_ms = 30000\n',
-        )  # fmt: skip
+        # Each limit alone: a model's process starts within the load's, and a
+        # machine at work takes longer than half a second for it.
+        source = agents._project(tmp_path, '[models.slow]\nengine = "fake"\nstep_ms = 100\n')
         slow = agents._illustrator(model="slow", timeout_ms=300, options={"steps": 10_000})
         with pytest.raises(ModelHostTimeout, match="timeout_ms = 300"):
             agents._run(agents._flow(slow), tmp_path, source, "slow")
+        agents._project(
+            tmp_path,
+            '[hosts.default]\nload_timeout_s = 0.5\n'
+            '[models.heavy]\nengine = "fake"\nload_ms = 30000\n',
+        )
         heavy = agents._illustrator(model="heavy", timeout_ms=60_000)
         with pytest.raises(ModelHostTimeout, match="load_timeout_s = 0.5 s"):
             agents._run(agents._flow(heavy), tmp_path, source, "heavy")
