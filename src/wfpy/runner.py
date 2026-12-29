@@ -85,7 +85,14 @@ from wfpy.graph import (
     WorkflowGraph,
     warn_wiring_mistakes,
 )
-from wfpy.types import File, PortDescriptor, PortInstance, Resource, infer_resource_kind
+from wfpy.types import (
+    File,
+    PortDescriptor,
+    PortInstance,
+    Resource,
+    infer_resource_kind,
+    port_side,
+)
 
 __all__ = ["run", "build_plan", "execute_plan", "FifoPlan"]
 
@@ -1025,13 +1032,7 @@ def build_plan(
         # Store output port descriptors for materialization
         for attr, pd in (wf_def.ports or {}).items():
             name = pd.name or attr
-            if pd.direction == "out" or name.lower() in (
-                "out",
-                "output",
-                "result",
-                "report",
-                "summary",
-            ):
+            if port_side(name, pd.direction) == "out":
                 plan.wf_output_ports[name] = pd
         # A function workflow declares its outputs in `outputs={...}`; a
         # Resource there (`File(ext=".mlir")`) carries the extension its

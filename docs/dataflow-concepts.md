@@ -74,7 +74,8 @@ An **action** declares its token rates explicitly:
   the prompt and the `roles` of a generation agent. The queues, the payload an
   agent is given and the files of a run use the name.
 
-State the direction of every port: `direction="in"` or `direction="out"`. A
+State the direction of every port: `direction="in"` or `direction="out"`. It
+is the port's side whatever the port is called (`Report` may be an input). A
 port declared without one (`Port[int]()`, which is `direction="inout"`) is
 still taken for an output when it is named `out`, `output`, `result`,
 `report`, or `summary` and for an input by any other name, but it is

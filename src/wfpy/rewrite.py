@@ -52,6 +52,7 @@ from wfpy._action_keys import port_of_key, rows_declared, static_key_faults
 from wfpy._source_text import python_literal, writable_between
 from wfpy.types import (
     ResourceNames,
+    port_side,
     port_side_by_name,
     port_without_direction_notice,
     resource_names,
@@ -1557,8 +1558,7 @@ def _parse_port_value(
                 if written is None:
                     return {"direction": "inout", "type": port_type}
                 direction = written
-    if direction not in ("in", "out"):
-        direction = port_side_by_name(name)
+    direction = port_side(name, direction)
     return {"direction": direction, "type": port_type}
 
 

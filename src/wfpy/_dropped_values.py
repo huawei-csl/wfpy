@@ -26,10 +26,6 @@ from typing import Any
 
 from wfpy._stdio_runtime import say
 
-#: The names that make a port an output when its declaration does not say
-#: (`types._OUTPUT_PORT_NAMES`, `core._collect_actions`).
-_OUTPUT_NAMES = ("out", "output", "result", "report", "summary")
-
 
 def _listed(items: list[str]) -> str:
     if len(items) <= 1:
@@ -115,16 +111,6 @@ def warn_at_the_action(fn: Any, owner: type, message: str) -> None:
     )
 
 
-def _output_ports(meta: Any) -> list[Any]:
-    """The ports an inferred action would produce on, in the order
-    `core._collect_actions` takes them."""
-    return [
-        pd
-        for pd in meta.ports.values()
-        if pd.direction == "out" or (pd.name or pd.attr_name).lower() in _OUTPUT_NAMES
-    ]
-
-
 def say_of_the_class(cls: type, kind: str) -> None:
     """Warn of what class ``cls``, made into a node of ``kind`` (``task``,
     ``streamblocks``, ``source``, ``viewer``), drops or never calls. Nothing
@@ -159,7 +145,7 @@ def say_of_the_class(cls: type, kind: str) -> None:
         return
     if inspect.signature(adef.fn).return_annotation is not inspect.Parameter.empty:
         return  # `-> None`: the method says it returns nothing.
-    outputs = _output_ports(meta)
+    outputs = list(meta.output_ports.values())
     if not outputs:
         return
     notice = inferred_action_notice(
@@ -259,19 +245,10 @@ def static_inferred_action(
     owners = {str(port.get("owner") or "") for port in ports}
     if len(owners) > 1 or any(not port.get("declared") for port in ports):
         return None  # an order or a direction this reading does not hold to.
-    outputs = [
-        port
-        for port in ports
-        if port.get("declared") == "out" or str(port["name"]).lower() in _OUTPUT_NAMES
-    ]
+    outputs = [port for port in ports if port["direction"] == "out"]
     if not outputs:
         return None
-    inputs = [
-        port
-        for port in ports
-        if port.get("declared") in ("in", "inout")
-        and str(port["name"]).lower() not in _OUTPUT_NAMES
-    ]
+    inputs = [port for port in ports if port["direction"] == "in"]
     arguments = method.args
     names = [a.arg for a in [*arguments.posonlyargs, *arguments.args]]
     if arguments.vararg is not None:
@@ -331,7 +308,10 @@ def say_of_a_result(actor: Any, adef: Any, result: Any, plan: Any) -> None:
                 "infers from it produces no token. "
                 + _inferred_remedy(
                     dict(adef.consumes or {}),
-                    [(pd.attr_name, pd.name or pd.attr_name) for pd in _output_ports(actor.meta)],
+                    [
+                        (pd.attr_name, pd.name or pd.attr_name)
+                        for pd in actor.meta.output_ports.values()
+                    ],
                 )
             )
         else:

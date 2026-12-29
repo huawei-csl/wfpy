@@ -1439,6 +1439,13 @@ and Claude Code a turn as well.
   id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
   such a connection. A string that names an output of the workflow as the
   source, or an input as the target, is refused too.
+- The direction a port declares is its side, whatever the port is called.
+  `Report = Port[str](direction="in")` is an input for an inferred `action`,
+  which consumes it; it was taken for an output by its name, so that the action
+  consumed nothing and the node never fired. The names `out`, `output`,
+  `result`, `report` and `summary` make an output of a port with no direction
+  alone. A class with such an input and an inferred `action` gives the action
+  its inputs in the order they are declared, this one among them.
 - An `@agent` or a `@tool` whose port has a name of its own (`A =
   Port[File](direction="in", name="Doc")`) fires and delivers. With such an
   input it never fired, and what it gave on such an output reached no node; a
