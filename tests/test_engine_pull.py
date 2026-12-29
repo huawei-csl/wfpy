@@ -34,6 +34,7 @@ from test_listed_files import (
     SECRET,
     Server,
     _plain_environment,
+    at_home,
     not_root,
     redirect,
     sha,
@@ -270,7 +271,8 @@ def test_a_pull_says_the_fields_of_the_contract(project: Project) -> None:
     with its fields, those of a hub's download among them. The server sends
     the rest of the file once a line has said how far it is."""
     contract = Path(__file__).parents[1].joinpath("docs", "model-downloads.md").read_text()
-    table = set(re.findall(r"^\| `(\w+)` \|", contract, re.M)) - {"dryRun", "checkOnly", "notKept"}
+    table = set(re.findall(r"^\| `(\w+)` \|", contract, re.M))
+    table -= {"dryRun", "checkOnly", "notesIn", "notKept"}
     project.server.answers["/net"] = [stalls_after(PART)]
     proc = project.start("models", "pull", "hum", "--json-lines")
     lines = []
@@ -1000,13 +1002,33 @@ def test_a_disk_that_gives_nothing_ends_a_check_and_is_named(
 # ── A cache that cannot be written ──────────────────────────────────────
 
 
-def _checked_again(project: Project, lead: str, *, size: str = "3 MB") -> list[str]:
+def _checked(project: Project, lead: str, *, size: str = "3 MB", again: bool = False) -> list[str]:
+    """The lines of a check there, whose notes go to the person's own folder,
+    or nowhere (``again``)."""
     files = project.cache / "files"
+    if again:
+        said = "can write neither in that folder nor in your own cache folder, so every run checks "
+        said += "them again"
+    else:
+        said = f"cannot write in that folder, so it keeps its notes in {_own(project) / 'files'}"
     return [
-        f"{lead}: checking {size} of files placed by hand, in {files}. wfpy cannot write in that "
-        "folder, so every run checks them again",
+        f"{lead}: checking {size} of files placed by hand, in {files}. wfpy {said}",
         f"{lead}: checked {size} in N s",
     ]
+
+
+def _own(project: Project) -> Path:
+    (own,) = at_home(project.folder.parent / "home")
+    return own
+
+
+@pytest.fixture
+def no_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A person whose own cache folder cannot be written."""
+    (tmp_path / "theirs").mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "theirs"))
+    with shut(tmp_path / "theirs"):
+        yield
 
 
 @not_root
@@ -1020,8 +1042,9 @@ def test_a_run_uses_a_cache_that_cannot_be_written(
     by: str,
     filled: str,
 ) -> None:
-    """A team's models on a disk mounted read-only: read for their hash once a
-    run, which says why, and loaded. Nothing there changes."""
+    """A team's models on a disk mounted read-only: read for their hash by the
+    first run, which says where it keeps what it finds, and loaded. The next
+    run says and reads nothing. Nothing there changes."""
     before = by == "the-check-before-a-run"
     if filled == "by-hand":
         project.place()
@@ -1032,19 +1055,68 @@ def test_a_run_uses_a_cache_that_cannot_be_written(
     asked, hosts[:] = len(project.server.asked), []
     with shut(project.cache):
         for run in (1, 2):
-            lf._UNWRITTEN.clear()  # another process
             capfd.readouterr()
             assert _run(project.folder, tmp_path / "runs", allow_missing_models=not before)["Sound"]
             said = _timeless(capfd.readouterr().out)
-            lines = _checked_again(project, "[wfpy] hum" if before else "[wfpy][agent] hum")
-            assert [line for line in said if "check" in line] == lines
+            lines = _checked(project, "[wfpy] hum" if before else "[wfpy][agent] hum")
+            assert [line for line in said if "check" in line] == (lines if run == 1 else [])
             assert len(hosts) == run
+            assert not lf.unwritten()
     assert len(project.server.asked) == asked
     for load in _log(project.engine, "load"):
         given = Path(load["request"]["folder"])
         assert (given / "net.bin").read_bytes() == NET
-        there = given.is_relative_to(project.cache)
-        assert there == (filled != "by-hand") and given.is_relative_to(tmp_path)
+        assert given.is_relative_to(_own(project) if filled == "by-hand" else project.cache)
+
+
+@not_root
+@pytest.mark.parametrize("by", ["the-check-before-a-run", "the-load"])
+def test_a_cache_is_checked_every_run_where_no_folder_takes_a_note(
+    project: Project, tmp_path: Path, capfd: pytest.CaptureFixture[str], by: str, no_home: None
+) -> None:
+    """And no run fails for it. (A pull of its owner made the folder of links,
+    which a load needs somewhere.)"""
+    before = by == "the-check-before-a-run"
+    assert _wfpy(capfd, "models", "pull", "hum")[0] == 0
+    for name in (sha(NET), sha(VOICE)):
+        os.utime(project.cache / "files" / name)
+    with shut(project.cache):
+        for _ in range(2):
+            lf._UNWRITTEN.clear()  # another process
+            capfd.readouterr()
+            assert _run(project.folder, tmp_path / "runs", allow_missing_models=not before)["Sound"]
+            said = _timeless(capfd.readouterr().out)
+            lead = "[wfpy] hum" if before else "[wfpy][agent] hum"
+            assert [line for line in said if "check" in line] == _checked(project, lead, again=True)
+
+
+@not_root
+def test_a_wrong_file_is_known_to_wfpy_where_no_folder_takes_a_note(
+    project: Project, capfd: pytest.CaptureFixture[str], no_home: None
+) -> None:
+    """By the answer of the check: the model is said to miss it, and not to be
+    still unchecked."""
+    project.place(voice=VOICE[::-1])
+    with shut(project.cache):
+        status, said = _wfpy(capfd, "models", "needed", "flow.py", "--json")
+    (row,) = json.JSONDecoder().raw_decode(said)[0]["needed"]
+    assert (status, row["state"]) == (1, "not-cached") and "voice/v.bin" in row["reason"]
+
+
+@not_root
+def test_wfpy_looks_for_the_notes_where_the_models_host_keeps_them(
+    project: Project, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The environment of the host's table names the person's cache folder: a
+    look that starts no host reads it there."""
+    project.tables("[hosts.default]", f'env = {{ XDG_CACHE_HOME = "{tmp_path / "other"}" }}')
+    project.place()
+    with shut(project.cache):
+        assert "keeps its notes in" in _wfpy(capfd, "models", "list", "--check")[1]
+        said = _wfpy(capfd, "models", "list", "--check")[1]
+        assert "checking" not in said and "not checked" not in said
+    (own,) = (tmp_path / "other" / "wfpy" / "stores").iterdir()
+    assert len(list((own / "files").iterdir())) == 2 and not at_home(tmp_path / "home")
 
 
 @not_root
@@ -1070,7 +1142,7 @@ def test_nothing_is_downloaded_into_a_cache_that_cannot_be_written(
         (row,) = found["needed"]
         assert (status, row["state"], row["fix"], row["pull"]) == (1, "not-cached", [fix], None)
         assert not row["mayDownload"]["allowed"] and not found["startsRun"]
-        checked = said[end:].count("every run checks them again")
+        checked = said[end:].count(f"keeps its notes in {tmp_path / 'home'}")
         assert checked == (1 if left == "another" else 0)
         said = _wfpy(capfd, "models", "list", "--check", "--json")[1]
         (listed,) = json.loads(said)["models"]
@@ -1088,7 +1160,8 @@ def test_nothing_is_downloaded_into_a_cache_that_cannot_be_written(
         )  # fmt: skip
         if left == "another":
             # The pull is the first to read it: no second look before it stops.
-            lf._UNWRITTEN.clear()
+            for note in (_own(project) / "files").iterdir():
+                note.unlink()
             status, said = _wfpy(capfd, "models", "pull", "hum", "--json-lines")
             lines = [json.loads(line) for line in said.splitlines()]
             read = [line["bytesChecked"] for line in lines if line["event"] == "progress"]
@@ -1099,41 +1172,63 @@ def test_nothing_is_downloaded_into_a_cache_that_cannot_be_written(
 
 
 @not_root
-def test_a_check_that_cannot_be_kept_says_so_to_an_editor(
-    project: Project, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("home", ["takes-it", "takes-none"])
+def test_a_check_not_kept_beside_the_files_says_so_to_an_editor(
+    project: Project, capsys: pytest.CaptureFixture[str], request: pytest.FixtureRequest, home: str
 ) -> None:
+    if home == "takes-none":
+        request.getfixturevalue("no_home")
     project.place()
     with shut(project.cache):
         status, said = _wfpy(capsys, "models", "pull", "hum", "--json-lines")
         assert "checking" not in _wfpy(capsys, "models", "pull", "hum")[1]  # one process
     lines = [json.loads(line) for line in said.splitlines()]
-    assert status == 0 and {line["notKept"] for line in lines[1:-1]} == {True}
+    kept = [{key: line[key] for key in ("notesIn", "notKept") if key in line} for line in lines]
+    of_all = (
+        {"notKept": True} if home == "takes-none" else {"notesIn": str(_own(project) / "files")}
+    )
+    assert status == 0 and len(kept) > 2 and kept == [{}, *[of_all] * (len(kept) - 2), {}]
     assert (lines[-1]["outcome"], lines[-1]["path"]) == ("done", str(project.cache / "files"))
-    # One that is kept says nothing of it.
+    # One that is kept beside them says nothing of it.
     lf._UNWRITTEN.clear()
+    for body in (NET, VOICE):
+        os.utime(project.cache / "files" / sha(body))
     said = _wfpy(capsys, "models", "pull", "hum", "--json-lines")[1]
     lines = [json.loads(line) for line in said.splitlines()]
     assert [line["event"] for line in lines[:2]] == ["start", "progress"]
-    assert not [line for line in lines if "notKept" in line]
+    assert not [line for line in lines if "notKept" in line or "notesIn" in line]
 
 
+@pytest.mark.parametrize("home", ["takes-it", "takes-none"])
 def test_a_pull_whose_notes_cannot_be_written_is_whole_all_the_same(
-    project: Project, capsys: pytest.CaptureFixture[str]
+    project: Project,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    home: str,
 ) -> None:
     """The disk takes the files, and not what was found of them."""
+    if home == "takes-none":
+        monkeypatch.setenv("XDG_CACHE_HOME", str(project.folder / "flow.py"))  # no folder
     for body in (NET, VOICE):
         (project.cache / "files" / f"{sha(body)}.checked" / "in-the-way").mkdir(parents=True)
     status, said = _wfpy(capsys, "models", "pull", "hum")
     assert status == 0 and "hum: pulled: 2 files, 3 MB, in " in said, said
     assert len(project.server.asked) == 2
+    assert len(lf.unwritten()) == (2 if home == "takes-none" else 0)
 
 
 @not_root
+@pytest.mark.parametrize("home", ["takes-it", "takes-none"])
 def test_a_file_of_two_models_is_read_once_in_a_cache_that_cannot_be_written(
-    project: Project, server: Server, capfd: pytest.CaptureFixture[str]
+    project: Project,
+    server: Server,
+    capfd: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
+    home: str,
 ) -> None:
-    """Each model of ``list --check`` has a host of its own, which is told what
-    the one before it found."""
+    """Each model of ``list --check`` has a host of its own, which finds what
+    the one before it found, or is told."""
     other = b"other" * 60_000
     entry = server.put("/other", other)
     data = _data(server) + (
@@ -1144,11 +1239,17 @@ def test_a_file_of_two_models_is_read_once_in_a_cache_that_cannot_be_written(
     project.tables('model = "small"', "[models.zoom]", 'engine = "tones"', 'model = "tall"')
     project.place()
     (project.cache / "files" / sha(other)).write_bytes(other)
+    again = home == "takes-none"
+    if again:
+        request.getfixturevalue("no_home")
     with shut(project.cache):
         status, said = _wfpy(capfd, "models", "list", "--check")
     lines = [line for line in _timeless(said) if "check" in line]
     assert status == 0, said
-    assert lines == _checked_again(project, "hum") + _checked_again(project, "zoom", size="293 KB")
+    assert lines == [
+        *_checked(project, "hum", again=again),
+        *_checked(project, "zoom", size="293 KB", again=again),
+    ]
 
 
 # ── A run ───────────────────────────────────────────────────────────────

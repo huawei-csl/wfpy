@@ -7,7 +7,11 @@ fetched by wfpy (docs/proposals/engines.md, "Listed files").
     <cache>/files/<sha256>.lock                          while a process fetches it
     <cache>/files/<sha256>.<hex>.incomplete              the same, on a disk without locks
     <cache>/<engine>/<model>-<8 hex of the list>/<name>  a link to them, by the list's names
-    ~/.cache/wfpy/links/<engine>/<model>-<hexes>/<name>  the same, for a cache that takes none
+
+and for a cache that cannot be written, in the person's own cache folder::
+
+    ~/.cache/wfpy/stores/<its name>-<8 hex of its path>/files/<sha256>.checked
+    ~/.cache/wfpy/stores/<its name>-<8 hex of its path>/<engine>/<model>-<8 hex>/<name>
 
 Of these a kill of a download keeps ``*.wfpy-partial``, which the next one goes
 on from, and may remove ``*.incomplete``, which none does.
@@ -32,7 +36,7 @@ places, and each loads it its own way.
 
 Both read the cache's place (`cache_root`) of the host's environment, which
 wfpy makes, and the host gives it to its download process with the list: all
-mean one folder.
+mean one folder. So they do of the person's own (`own_root`).
 
 **A file is held to its hash before it is used**, whoever put it there. What
 a read of it found is kept beside it (``.checked``: the hash, with the file's
@@ -44,10 +48,12 @@ is the system's, and nobody can put it back: a file written over in place, at
 its size and with its old time, is read again. So is one whose rights changed.
 
 **A cache that cannot be written** (a team's, on a disk mounted read-only) is
-read as it is. What a read found is then kept by the process alone (`_note`),
-which hands it to the others of its run (`unwritten`, `remember`); the next run
-reads the file again. A fetch is refused before it asks for a byte. A model's
-folder that is not there is made in the person's own cache folder.
+read as it is. What a read found is then kept in the person's own cache folder,
+in one folder for each cache, and held to the file as a note beside it is. So
+is a model's folder of links that the cache has not. No file is copied there.
+A fetch is refused before it asks for a byte. Where that folder cannot be
+written either, the process keeps what it found (`_note`) and hands it to the
+others of its run (`unwritten`, `remember`); the next run reads the file again.
 
 **The token** is for one origin (scheme, host, port), named with it. It goes to
 a listed address of that origin and to no other: a list may name several
@@ -143,6 +149,9 @@ _REDIRECTS = 10
 _STALE_S = 600.0
 #: The folder of the bytes, in the cache.
 _FILES = "files"
+#: In wfpy's folder of the person (`own_root`): a folder for each cache that
+#: cannot be written.
+_STORES = "stores"
 
 Progress = Callable[[dict[str, Any]], None]
 
@@ -220,6 +229,17 @@ def cache_root(environ: Mapping[str, str]) -> str:
     if path == "~" or path[:2] in ("~/", "~" + os.sep):
         path = (environ.get("HOME") or os.path.expanduser("~")) + path[1:]
     return os.path.abspath(path)
+
+
+def own_root(environ: Mapping[str, str]) -> str:
+    """wfpy's folder in the cache folder of the person who runs a host of
+    ``environ``: under ``XDG_CACHE_HOME`` where that is an absolute path, as the
+    XDG specification says, else under ``~/.cache``."""
+    base = environ.get("XDG_CACHE_HOME") or ""
+    if not os.path.isabs(base):
+        base = os.path.join(environ.get("HOME") or os.path.expanduser("~"), ".cache")
+    # Never below the folder wfpy runs in, where nobody says which home it is.
+    return os.path.join(os.path.abspath(os.sep), base, "wfpy")
 
 
 def check_files(files: Mapping[str, Any]) -> list[_File]:
@@ -310,10 +330,19 @@ class Listed:
 
     ``files`` is the list as ``engine.toml`` has it: a dict of name to
     ``url``, ``bytes`` and ``sha256``. A list that cannot be used is
-    `Refused` here, before anything is read or written.
+    `Refused` here, before anything is read or written. ``environ`` is the
+    host's environment, of which `own_root` is read: this process's, in a
+    process of the host.
     """
 
-    def __init__(self, engine: str, model: str, files: Mapping[str, Any], cache: str) -> None:
+    def __init__(
+        self,
+        engine: str,
+        model: str,
+        files: Mapping[str, Any],
+        cache: str,
+        environ: Mapping[str, str] = os.environ,
+    ) -> None:
         self._listed = check_files(files)
         #: Each content once, whatever the names it has.
         once: dict[str, _File] = {}
@@ -330,18 +359,20 @@ class Listed:
         self.cache = os.path.abspath(cache)
         self.folder = os.path.join(self.cache, home, f"{_folder_name(model, 'model')}-{of_list}")
         self._files = os.path.join(self.cache, _FILES)
+        #: The person's own folder for this cache, laid out as the cache is,
+        #: with the notes and the links alone. One for each cache: the links
+        #: are to the files there, and the notes of them.
+        of_cache = hashlib.sha256(os.fsencode(self.cache)).hexdigest()[:8]
+        name = f"{_folder_name(os.path.basename(self.cache), 'cache')}-{of_cache}"
+        self._own = os.path.join(own_root(environ), _STORES, name)
         #: Whether its folder is not in the cache (`_apart`).
         self._is_apart = False
 
     def _apart(self) -> Listed:
-        """The same files with their folder in the person's own cache folder,
-        for a cache that takes none: one for each cache, since its links are to
-        the files there."""
+        """The same files with their folder in the person's own, for a cache
+        that takes none."""
         apart = copy.copy(self)
-        home, name = os.path.split(self.folder)
-        of_cache = hashlib.sha256(os.fsencode(self.cache)).hexdigest()[:8]
-        links = os.path.join(os.path.expanduser("~"), ".cache", "wfpy", "links")
-        apart.folder = os.path.join(links, os.path.basename(home), f"{name}-{of_cache}")
+        apart.folder = os.path.join(self._own, os.path.relpath(self.folder, self.cache))
         apart._is_apart = True
         return apart
 
@@ -364,7 +395,7 @@ class Listed:
             return ""
         if seen.size != file.size:
             return "wrong"
-        for note in (self._written(file), _UNWRITTEN.get(self._whole(file))):
+        for note in (*map(_written, self._notes(file)), _UNWRITTEN.get(self._whole(file))):
             noted = _read_note(note)
             if noted is not None and noted[0] == seen:
                 return "here" if noted[1] == file.sha else "wrong"
@@ -373,32 +404,36 @@ class Listed:
     def _is_here(self, file: _File) -> bool:
         return self._state(file) == "here"
 
-    def _written(self, file: _File) -> Any:
-        """What the note beside the file holds, whatever that is."""
-        try:
-            with open(self._whole(file) + CHECKED_SUFFIX, "rb") as fp:
-                return json.loads(fp.read(_NOTE))
-        except (OSError, ValueError, RecursionError):
-            return None
+    def _notes(self, file: _File) -> list[str]:
+        """Where a note of the file may be: beside it, or in the person's own
+        folder for this cache."""
+        name = file.sha + CHECKED_SUFFIX
+        return [os.path.join(folder, name) for folder in self._note_folders()]
+
+    def _note_folders(self) -> tuple[str, str]:
+        return self._files, os.path.join(self._own, _FILES)
 
     def _note(self, file: _File, seen: _Seen, sha: str) -> None:
-        """Keep what a read of the file found: beside it, or in this process
-        where nothing can be written there. No file is refused for its note."""
-        path = self._whole(file) + CHECKED_SUFFIX
-        beside = f"{path}.{os.urandom(4).hex()}.tmp"
+        """Keep what a read of the file found: in the first place that takes it
+        (`_notes`), or else in this process. No file is refused for its note."""
         said = {
             "sha256": sha, "bytes": seen.size, "mtimeNs": seen.mtime, "changedNs": seen.changed,
             "inode": seen.inode,
         }  # fmt: skip
-        try:
-            with open(beside, "x", encoding="utf-8") as fp:
-                json.dump(said, fp)
-            os.replace(beside, path)
-        except OSError:
-            _UNWRITTEN[self._whole(file)] = said
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(beside)
+        for path in self._notes(file):
+            beside = f"{path}.{os.urandom(4).hex()}.tmp"
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(beside, "x", encoding="utf-8") as fp:
+                    json.dump(said, fp)
+                os.replace(beside, path)
+                return
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(beside)
+        _UNWRITTEN[self._whole(file)] = said
 
     def _sweep(self, file: _File) -> None:
         """Remove what killed processes left of the file: a note cut before it
@@ -471,15 +506,25 @@ class Listed:
 
     # A cache that cannot be written
 
-    def cannot_write(self) -> str:
-        """Why nothing can be written in the folder of the files, tried there;
-        "" where it can."""
+    def notes_said(self) -> dict[str, Any]:
+        """Where a check keeps what it finds, tried there, as the fields of its
+        events: none beside the files, ``notesIn`` the person's own folder for
+        a cache that cannot be written, ``notKept`` where neither takes it."""
+        beside, own = self._note_folders()
+        if not self.cannot_write(beside):
+            return {}
+        return {"notKept": True} if self.cannot_write(own) else {"notesIn": own}
+
+    def cannot_write(self, folder: str = "") -> str:
+        """Why nothing can be written in ``folder`` (that of the files), tried
+        there; "" where it can."""
+        folder = folder or self._files
         # Named as a note cut before it had its name: `_sweep` removes one that
         # a kill left.
         name = f"{self._once[0].sha}{CHECKED_SUFFIX}.{os.urandom(4).hex()}.tmp"
-        path = os.path.join(self._files, name)
+        path = os.path.join(folder, name)
         try:
-            os.makedirs(self._files, exist_ok=True)
+            os.makedirs(folder, exist_ok=True)
             os.close(_no_link(path, os.O_RDWR | os.O_CREAT | os.O_EXCL))
             os.unlink(path)
         except OSError as exc:
@@ -523,7 +568,7 @@ class Listed:
         """The model's folder, made where it is not whole: its path. Every
         file must be here (`look`), held to its hash. It is made beside and
         renamed, so that a load sees all of it or none; in the person's own
-        cache folder where this cache takes none."""
+        folder for this cache where it takes none."""
         run = _Run(_Tally(self._once, self._once, progress), cancelled)
         return self._make_folder(run)
 
@@ -545,7 +590,7 @@ class Listed:
                 "A model is loaded from a folder of links to its files, and wfpy could make it "
                 f"neither at {self.folder} ({why}) nor at {apart.folder} ({_why(exc)}). Ask "
                 f"whoever owns {self.cache} to download the model there with wfpy, which makes "
-                "it, or set HOME to a folder where you can write.",
+                "it, or set XDG_CACHE_HOME to a folder where you can write.",
             ) from exc
 
     def _made(self, run: _Run) -> str:
@@ -1896,6 +1941,15 @@ def _mtime(path: str) -> float:
         return os.stat(path).st_mtime
     except OSError:
         return 0.0
+
+
+def _written(note: str) -> Any:
+    """What the note at that path holds, whatever that is."""
+    try:
+        with open(note, "rb") as fp:
+            return json.loads(fp.read(_NOTE))
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def _read_note(noted: Any) -> tuple[_Seen, str] | None:

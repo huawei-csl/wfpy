@@ -2660,8 +2660,16 @@ class _DownloadLines:
         if event.get("cache") is not None:
             self.last, self.restarts = time.monotonic(), 0
             again = "wfpy does this once"
-            if event.get("notKept"):
-                again = "wfpy cannot write in that folder, so every run checks them again"
+            if event.get("notesIn"):
+                again = (
+                    "wfpy cannot write in that folder, so it keeps its notes in "
+                    f"{event['notesIn']}"
+                )
+            elif event.get("notKept"):
+                again = (
+                    "wfpy can write neither in that folder nor in your own cache folder, so "
+                    "every run checks them again"
+                )
             self.say(
                 f"{self.prefix or named}: checking {_size(event.get('bytesToCheck'))} of files "
                 f"placed by hand, in {os.path.join(str(event['cache']), 'files')}. {again}"
@@ -2916,8 +2924,9 @@ def _store_of(table: ModelTable, env: Any) -> Any:
     the cache its host keeps them in (``env``, of the host's table)."""
     from wfpy import _listed_files
 
-    cache = _listed_files.cache_root({**os.environ, **dict(env)})
-    return _listed_files.Listed(table.engine, _model_id(table), listed_files(table), cache)
+    environ = {**os.environ, **dict(env)}
+    cache = _listed_files.cache_root(environ)
+    return _listed_files.Listed(table.engine, _model_id(table), listed_files(table), cache, environ)
 
 
 def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
@@ -3006,7 +3015,7 @@ def check_placed(
     reply: dict[str, Any] = pull(
         started, _listed_pull(table, False), on_event=lines.event, generations=generations
     )
-    # What could not be written beside the files, for `on_disk`.
+    # What could be written nowhere, for `on_disk`.
     _listed_files.remember(reply.pop("unwritten", {}))
     return reply
 

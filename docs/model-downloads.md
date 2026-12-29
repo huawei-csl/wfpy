@@ -44,7 +44,8 @@ Once it has answered, every `downloading` event (one a second) carries:
 | `waiting` | string or null, or absent | only on such a download: the file that another wfpy is downloading now, which this one waits for; null when it waits for none. `bytesDone` counts what the other one has written of it. Where the other one reads it for its hash, `checking` says so, and how much it has read |
 | `bytesToCheck` | int, or absent | only on such a download: the size of the files placed by hand (below) that are read for their hash first. `bytesChecked` of `bytesToCheck` is how far that is |
 | `checkOnly` | true, or absent | present only on the events of a check of files placed by hand, which downloads nothing (below) |
-| `notKept` | true, or absent | present only on the events of such a check in a folder wfpy cannot write in: what it finds is not kept, and every run checks again (below) |
+| `notesIn` | string, or absent | present only on the events of such a check in a folder wfpy cannot write in: the folder of the person's own where it keeps what it finds (below) |
+| `notKept` | true, or absent | in place of `notesIn` where that folder cannot be written either: what the check finds is not kept, and every run checks again |
 | `dryRun` | true, or absent | present only on the events of a dry look (`wfpy models needed --sizes`), which fetches nothing; a reader of a download's progress passes them by |
 
 Every `downloading` event has `bytes` and `seconds`, as before these fields
@@ -126,15 +127,26 @@ found too. `needed` and `list --check` write the lines of a check on stderr.
 **A cache that cannot be written**, as a team's on a disk mounted read-only, is
 read as it is, and nothing is changed there. A file with no `.checked` note, or
 with one of another file (a copied cache has a new inode and new times), is
-read for its hash and used. What was found is kept for that run alone, the
-check's first line says so with the folder, and its events have `notKept`:
+read for its hash and used. The note is then written in the cache folder of the
+person who runs wfpy, in one folder for each such cache:
+`~/.cache/wfpy/stores/<its name>-<8 hex of its path>/files/`, or under
+`XDG_CACHE_HOME` where the environment of the model's host names one. It is the
+same note, held to the file by the same rule: the next run reads nothing, and a
+file that changed is read again. The check's first line says where, and its
+events have `notesIn`:
 
 ```text
-hum: checking 10.7 GB of files placed by hand, in /team/models/files. wfpy cannot write in that folder, so every run checks them again
+hum: checking 10.7 GB of files placed by hand, in /team/models/files. wfpy cannot write in that folder, so it keeps its notes in /home/me/.cache/wfpy/stores/models-1f0a2b3c/files
 ```
 
+A model's folder of links is made beside those notes where the cache has none.
+A note is under 200 bytes, a link is a link, and no file is copied there. Where
+that folder cannot be written either, no run fails for it: the events have
+`notKept`, and the line ends "wfpy can write neither in that folder nor in your
+own cache folder, so every run checks them again".
+
 Where whoever owns the cache runs `wfpy models pull` once in it, the notes are
-written and no run checks again. Nothing is downloaded into such a cache: a
+written there, for everybody. Nothing is downloaded into such a cache: a
 model that misses a file is refused before a byte is asked for, by a pull, by a
 run before it starts, whatever lets it download, and by `needed` and `list
 --check`, with what to do in `fix`.

@@ -16,6 +16,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -203,8 +204,9 @@ def server(new_server: Callable[[], Server]) -> Server:
 
 @pytest.fixture(autouse=True)
 def _plain_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # Where a model's links go when its cache takes none.
+    # Where the notes and the links go when a cache takes none.
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.setattr(lf, "_UNWRITTEN", {})
     for name in list(os.environ):
         if name.lower().endswith("_proxy") or name in (lf.CACHE_ENV, "SSL_CERT_FILE"):
@@ -705,6 +707,13 @@ def shut(cache: Path) -> Iterator[None]:
             folder.chmod(0o755)
 
 
+def at_home(home: Path) -> list[Path]:
+    """What wfpy keeps in the cache folder of ``home`` for caches that cannot
+    be written, one folder each."""
+    stores = home / ".cache" / "wfpy" / "stores"
+    return sorted(stores.iterdir()) if stores.is_dir() else []
+
+
 def _tree(cache: Path) -> list[tuple[str, int, int]]:
     paths = sorted(cache.rglob("*"))
     return [(str(path), path.lstat().st_mtime_ns, path.lstat().st_ino) for path in paths]
@@ -713,18 +722,114 @@ def _tree(cache: Path) -> list[tuple[str, int, int]]:
 @not_root
 def test_a_cache_that_cannot_be_written_is_read_as_it_is(tmp_path: Path, server: Server) -> None:
     """Its files are held to their hash all the same, and what is found is kept
-    by the process: the next one reads them again, or is told."""
-    cache, files = tmp_path / "cache", {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    in the person's own cache folder, as it would be beside the file: no other
+    process reads them again."""
+    cache, files = tmp_path / "team" / "models", {"one": server.put("/1", ONE)}
+    files["two"] = server.put("/2", TWO)
     whole = place(cache, ONE)
     place(cache, TWO, TWO[::-1])
     model = listed(cache, files)
     with shut(cache):
         assert model.cannot_write() == "Permission denied"
+        assert model.look()["unchecked"] == ["one", "two"] and not at_home(tmp_path / "home")
         state = model.check()
         assert (state["checked"], state["filesDone"]) == (len(ONE) + len(TWO), 1)
-        look = model.look()
+        look = listed(cache, files).look()
         assert (look["unchecked"], look["missing"], look["filesHave"]) == ([], ["two"], 1)
         assert [file["name"] for file in look["wrong"]] == ["two"]
+        assert model.check()["checked"] == 0
+        assert not lf.unwritten()
+    (own,) = at_home(tmp_path / "home")
+    assert re.fullmatch(r"models-[0-9a-f]{8}", own.name)
+    notes = [path for path in own.rglob("*") if path.is_file()]
+    assert sorted(notes) == sorted(own / "files" / f"{sha(body)}.checked" for body in (ONE, TWO))
+    # The same note as one beside the file.
+    (own / "files" / f"{sha(ONE)}.checked").replace(tmp_path / "ours")
+    model.check()
+    assert json.loads(Path(f"{whole}.checked").read_text()) == json.loads(
+        (tmp_path / "ours").read_text()
+    )
+
+
+@not_root
+@pytest.mark.parametrize("change", ["written-over", "another-file", "its-rights", "its-size"])
+def test_a_file_changed_after_its_note_in_another_folder_is_read_again(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """By the rule of a note beside the file; the other files are not."""
+    cache, files = tmp_path / "team", {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    whole = place(cache, ONE)
+    place(cache, TWO)
+    with shut(cache):
+        listed(cache, files).check()
+        assert listed(cache, files).look()["here"]
+    at = whole.stat()
+    if change == "written-over":
+        whole.write_bytes(ONE[::-1])
+        os.utime(whole, ns=(at.st_atime_ns, at.st_mtime_ns))
+    elif change == "another-file":
+        shutil.copy2(whole, cache / "copy")
+        os.replace(cache / "copy", whole)
+    elif change == "its-rights":
+        whole.chmod(0o600)
+    else:
+        whole.write_bytes(ONE[:-1])
+    read = reads(monkeypatch)
+    with shut(cache):
+        look = listed(cache, files).look()
+        assert look["unchecked"] == ([] if change == "its-size" else ["one"])
+        listed(cache, files).check()
+        look = listed(cache, files).look()
+        assert look["here"] == (change in ("another-file", "its-rights")) and not look["unchecked"]
+        assert [file["name"] for file in look["wrong"]] == ([] if look["here"] else ["one"])
+        listed(cache, files).check()
+    assert read == ([] if change == "its-size" else [whole.name])
+
+
+@not_root
+def test_two_caches_that_cannot_be_written_have_a_folder_each(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of one name and with the same files, one of them wrong in the second: a
+    note is of its own cache's file, wherever it is found."""
+    files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    caches = [tmp_path / team / "models" for team in ("a", "b")]
+    place(caches[0], ONE)
+    place(caches[1], ONE, ONE[::-1])
+    for cache in caches:
+        place(cache, TWO)
+        os.utime(cache / "files" / sha(ONE), ns=(1, 1))
+    read = reads(monkeypatch)
+    with shut(caches[0]), shut(caches[1]):
+        owns: list[Path] = []
+        for cache in (*caches, *caches):
+            listed(cache, files).check()
+            owns += [own for own in at_home(tmp_path / "home") if own not in owns]
+        assert len(owns) == 2 and len(read) == 4  # each file once
+        looks = [listed(cache, files).look() for cache in caches]
+        assert [look["here"] for look in looks] == [True, False]
+        assert [file["name"] for file in looks[1]["wrong"]] == ["one"]
+        for note in (owns[0] / "files").iterdir():
+            shutil.copy2(note, owns[1] / "files")
+        assert listed(caches[1], files).look()["unchecked"] == ["one", "two"]
+
+
+@not_root
+def test_a_process_keeps_what_it_found_where_no_folder_takes_it(
+    tmp_path: Path, server: Server
+) -> None:
+    """The person's own cache folder cannot be written either: another process
+    reads the files again, or is told."""
+    cache, files = tmp_path / "team", {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    whole, home = place(cache, ONE), tmp_path / "home"
+    place(cache, TWO, TWO[::-1])
+    home.mkdir()
+    model = listed(cache, files)
+    with shut(cache), shut(home):
+        assert model.notes_said() == {"notKept": True}
+        assert model.check()["checked"] == len(ONE) + len(TWO)
+        look = model.look()
+        assert (look["unchecked"], look["missing"], look["filesHave"]) == ([], ["two"], 1)
         assert model.check()["checked"] == 0
         found = json.loads(json.dumps(lf.unwritten()))
         lf._UNWRITTEN.clear()  # another process, which knows nothing
@@ -738,16 +843,62 @@ def test_a_cache_that_cannot_be_written_is_read_as_it_is(tmp_path: Path, server:
     assert model.look()["missing"] == ["one", "two"]
 
 
-def test_a_note_that_cannot_be_written_stops_nothing(tmp_path: Path, server: Server) -> None:
+@not_root
+def test_a_check_says_where_it_keeps_what_it_finds(tmp_path: Path, server: Server) -> None:
+    cache, home = tmp_path / "team", tmp_path / "home"
+    model = listed(cache, {"one": server.put("/1", ONE)})
+    place(cache, ONE)
+    home.mkdir()
+    assert model.notes_said() == {}
+    with shut(cache):
+        with shut(home):
+            assert model.notes_said() == {"notKept": True}
+        said = model.notes_said()
+        (own,) = at_home(home)
+        assert said == {"notesIn": str(own / "files")}
+        assert not list((own / "files").iterdir())  # tried, and nothing left
+        model.check()
+        assert [path.name for path in (own / "files").iterdir()] == [f"{sha(ONE)}.checked"]
+
+
+@pytest.mark.parametrize(
+    ("environ", "root"),
+    [
+        ({"HOME": "/h"}, "/h/.cache/wfpy"),
+        ({"HOME": "/h", "XDG_CACHE_HOME": "/x"}, "/x/wfpy"),
+        ({"HOME": "/h", "XDG_CACHE_HOME": ""}, "/h/.cache/wfpy"),
+        # As the XDG specification says of one that is not absolute.
+        ({"HOME": "/h", "XDG_CACHE_HOME": "x"}, "/h/.cache/wfpy"),
+        ({}, "/theirs/.cache/wfpy"),
+    ],
+)
+def test_the_persons_own_folder_is_read_of_the_environment(
+    monkeypatch: pytest.MonkeyPatch, environ: dict[str, str], root: str
+) -> None:
+    monkeypatch.setattr(os.path, "expanduser", lambda path: path.replace("~", "/theirs"))
+    assert lf.own_root(environ) == root
+    # A home nobody knows is no folder of the one wfpy runs in.
+    monkeypatch.setattr(os.path, "expanduser", lambda path: path)
+    assert os.path.isabs(lf.own_root({}))
+
+
+@pytest.mark.parametrize("home", ["takes-it", "takes-none"])
+def test_a_note_that_cannot_be_written_stops_nothing(
+    tmp_path: Path, server: Server, home: str
+) -> None:
     """The cache takes the files, and not what was found of one."""
     files = {"one": server.put("/1", ONE), "two": server.put("/2", TWO)}
+    if home == "takes-none":
+        (tmp_path / "home").write_text("a file")
     place(tmp_path, TWO)
     for body in (ONE, TWO):
         (tmp_path / "files" / f"{sha(body)}.checked" / "in-the-way").mkdir(parents=True)
     folder = Path(listed(tmp_path, files).fetch()["folder"])
     assert (folder / "one").read_bytes() == ONE and (folder / "two").read_bytes() == TWO
     assert server.ranges_asked() == [None]
-    assert set(lf.unwritten()) == {str(tmp_path / "files" / sha(body)) for body in (ONE, TWO)}
+    wholes = {str(tmp_path / "files" / sha(body)) for body in (ONE, TWO)}
+    assert set(lf.unwritten()) == (wholes if home == "takes-none" else set())
+    assert listed(tmp_path, files).look()["here"]
     assert not [name for name in os.listdir(tmp_path / "files") if name.endswith(".tmp")]
 
 
@@ -784,17 +935,17 @@ def test_a_fetch_into_a_cache_that_cannot_be_written_asks_for_nothing(
 def test_a_cache_that_cannot_be_written_has_its_links_elsewhere(
     tmp_path: Path, server: Server
 ) -> None:
-    """In the person's own cache folder, one for each cache, and made again
-    where the files are others. The files stay where they are."""
+    """In the person's own folder for the cache, beside the notes, and made
+    again where the files are others. The files stay where they are."""
     files = {"one": server.put("/1", ONE), "in/two": server.put("/2", TWO)}
     models = [listed(tmp_path / cache, files) for cache in ("team", "other")]
-    links, folders = tmp_path / "home" / ".cache" / "wfpy" / "links" / "e", []
+    home, folders = tmp_path / "home", []
     for model in models:
         place(Path(model.cache), ONE)
         place(Path(model.cache), TWO)
         with shut(Path(model.cache)):
             model.check()
-            assert not links.exists() or len(os.listdir(links)) == len(folders)
+            assert not [path for path in home.rglob("e/*") if path not in folders]
             folders.append(Path(model.make_folder()))
             made = folders[-1].stat().st_ino
             assert model.make_folder() == str(folders[-1])
@@ -804,7 +955,10 @@ def test_a_cache_that_cannot_be_written_has_its_links_elsewhere(
             path = folders[-1] / name
             assert path.is_symlink() and path.read_bytes() == body
             assert path.resolve() == Path(model.cache, "files", sha(body)).resolve()
-    assert folders[0] != folders[1] and {folder.parent for folder in folders} == {links}
+    assert sorted(folder.parent for folder in folders) == [own / "e" for own in at_home(home)]
+    # Links and notes, and nothing of the size of a file.
+    kept = [path for path in home.rglob("*") if path.is_file() and not path.is_symlink()]
+    assert len(kept) == 4 and max(path.stat().st_size for path in kept) < 200
     # A pull of whoever owns it makes the folder there, which is taken then.
     models[0].check()
     assert models[0].make_folder() == models[0].folder == models[0].where()
@@ -822,6 +976,7 @@ def test_a_model_whose_links_can_be_made_nowhere_is_refused(tmp_path: Path, serv
     said = refused.value.message
     assert f"neither at {model.folder} (Permission denied) nor at {home}{os.sep}" in said
     assert f"Ask whoever owns {tmp_path / 'team'} to download the model there with wfpy" in said
+    assert "set XDG_CACHE_HOME to a folder where you can write" in said
 
 
 @not_root
@@ -842,7 +997,8 @@ def test_a_cache_with_no_links_of_this_disk_gets_no_copy_elsewhere(
         with pytest.raises(lf.Refused, match="Operation not permitted"):
             model.make_folder()
         assert whole.stat().st_nlink == 1
-    assert not [path for path in (tmp_path / "home").rglob("*") if path.is_file()]
+    (own,) = at_home(tmp_path / "home")
+    assert [path.name for path in own.rglob("*") if path.is_file()] == [f"{sha(ONE)}.checked"]
 
 
 @pytest.mark.parametrize(

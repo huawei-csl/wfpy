@@ -6137,9 +6137,10 @@ def _run_download(
     itself says its bytes so far. ``HF_HUB_OFFLINE`` forbids it too: who sets
     it means no network. With ``check`` (bytes) nothing is fetched: the
     files placed there by hand are read for their hash, as long a read as a
-    download is, and the events say ``checkOnly``, with ``notKept`` where
-    nothing can be written beside them: what is found is then this process's
-    (`_notes_unwritten`), until the host ends."""
+    download is, and the events say ``checkOnly``, with where what is found is
+    kept, if not beside them (``Listed.notes_said``): ``notesIn`` a folder, or
+    ``notKept``, by this process alone (`_notes_unwritten`), until the host
+    ends."""
     host = job.host
     lora = request.get("kind") == "lora"
     listed = bool(request.get("files"))
@@ -6180,7 +6181,8 @@ def _run_download(
     if request.get("dryRun"):
         of = {**of, "dryRun": True}
     if check:
-        of = {**of, "checkOnly": True, **({"notKept": True} if request.get("notKept") else {})}
+        of = {**of, "checkOnly": True}
+        of.update((key, request[key]) for key in ("notesIn", "notKept") if key in request)
     job.send(
         "downloading",
         model=request.get("model"),
@@ -11093,14 +11095,13 @@ def _listed_request(
 def _check_asked(listed: Any, found: dict[str, Any]) -> dict[str, Any]:
     """What asks the download process to read the files placed by hand for
     their hash (``found``, a look at them)."""
-    kept = not listed.cannot_write()
-    return {"check": found["bytesUnchecked"], **({} if kept else {"notKept": True})}
+    return {"check": found["bytesUnchecked"], **listed.notes_said()}
 
 
 def _notes_unwritten() -> dict[str, Any]:
-    """What this process knows of listed files that could not be written beside
-    them (a cache mounted read-only), as the field ``unwritten`` of a message to
-    another process of the run; no field where there is nothing."""
+    """What this process knows of listed files and could write nowhere (a cache
+    mounted read-only, and a home that is too), as the field ``unwritten`` of a
+    message to another process of the run; no field where there is nothing."""
     store = sys.modules.get("wfpy_listed_files")
     notes = store.unwritten() if store is not None else {}
     return {"unwritten": notes} if notes else {}
