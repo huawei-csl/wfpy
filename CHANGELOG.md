@@ -1431,6 +1431,11 @@ and Claude Code a turn as well.
   the graph (`sourceId`, `targetId`, or an id in `from_expr` and `to_expr`)
   and as ports (`from_port`, `to_port`), besides an expression. An id was
   refused as `edge_not_found`, or with an internal error.
+- `connect` and `checkConnection` refuse an end given as a port (`from_port`,
+  `to_port`) that is declared on the other side, as they refuse one given by an
+  id (`invalid_source_direction`, `invalid_target_direction`). `connect` wrote
+  such a connection. A string that names an output of the workflow as the
+  source, or an input as the target, is refused too.
 - In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
   from `e1` again in the scope of each `loop` or `if_`, so a graph with a
   connection in two of them was refused by an editor, as above. The ids run

@@ -1006,7 +1006,7 @@ def _end_text(end: cst.BaseExpression) -> str:
     return _expr_to_code(end) if port is None else f"{_expr_to_code(port[0])}.{port[1]}"
 
 
-def _given_text(given: str) -> str:
+def plain_end_text(given: str) -> str:
     """The text of an end an edit gives as an expression: `a.Out` where it is
     `getattr(a, "Out")`, and otherwise as it is given."""
     if not given.lstrip().startswith("getattr"):
@@ -1051,7 +1051,7 @@ def _same_endpoint(written: cst.BaseExpression, given: str) -> bool:
             return written_name == _string_constant(cst.parse_expression(given.strip()))
         except cst.ParserSyntaxError:
             return False
-    return _same_tokens(_end_text(written), _given_text(given))
+    return _same_tokens(_end_text(written), plain_end_text(given))
 
 
 def _quoted_like(original: cst.SimpleString, value: str) -> cst.SimpleString:
@@ -4142,7 +4142,6 @@ class RewriteEngine:
         is the port, whatever its name holds (a workflow's may be `a:p:b`).
         The side is the port's own, as it is drawn, and an id that says
         another one (of a diagram drawn before an edit) is no such port's."""
-        fn, _body = self._get_workflow_body(workflow)
         text = given.strip()
         of_node = _NODE_PORT_ID.fullmatch(text)
         of_workflow = _OWN_PORT_ID.fullmatch(text)
@@ -4157,11 +4156,30 @@ class RewriteEngine:
             said = {"in": "out", "input": "out", "out": "in", "output": "in"}.get(of_workflow[1])
             text = python_literal(word)
         else:
-            owner, word = _node_and_port(text)
-            if not owner:
+            name = own_port_name(text)
+            plain = plain_end_text(text)
+            owner, word = _node_and_port(plain) if name is None else ("", name)
+            if name is None and word.isidentifier():
+                text = plain  # `a.In` of `getattr(a, "In")`
+            if not word:
                 return text, True
         if said is not None and said != side:
             return text, False
+        return text, self._stands_on(owner, word, side, workflow)
+
+    def port_given(self, spec: Any, side: str, workflow: str | None = None) -> tuple[str, bool]:
+        """`end_given` for an end given as a port (`from_port`, `to_port`),
+        whose word is the name a diagram shows."""
+        text = self.port_as_written(self._port_expr_from_spec(spec), side, workflow, shown=True)
+        name = own_port_name(text)
+        owner, word = _node_and_port(text) if name is None else ("", name)
+        return text, self._stands_on(owner, word, side, workflow)
+
+    def _stands_on(self, owner: str, word: str, side: str, workflow: str | None) -> bool:
+        """Whether the port `word` of the node `owner` (an attribute), or of
+        the workflow (`owner` empty, a name), may stand on `side` of a
+        connection. It may where no declaration says its side."""
+        fn, _body = self._get_workflow_body(workflow)
         cached = getattr(self, "_drawn_cache", None)
         if cached is None or cached[0] is not self.module or cached[1] != workflow:
             graph = self.export_workflow_graph(workflow=workflow, include_nested=False)
@@ -4175,18 +4193,18 @@ class RewriteEngine:
                     if port_word(at, port) == word:
                         sides.add(str(port["direction"]))
         if not sides or side in sides:
-            return text, True
+            return True
         # The port is drawn on the other side alone: by its declaration, or
         # only by the connections written so far, which say nothing more.
         if not owner:
             names = self._workflow_port_names(fn)
-            return text, word not in (*names["inputs"], *names["outputs"])
+            return word not in (*names["inputs"], *names["outputs"])
         from wfpy._project_index import declared_ports
 
         ref = next(str(node.get("ref", "")) for node in nodes if node["id"] == owner)
         ports = (declared_ports(self._project(), self.file_path, ref) if ref else None) or []
         # `declared` is empty for a direction written by a name (`direction=OUT`).
-        return text, not any(port["attr"] == word and port.get("declared", True) for port in ports)
+        return not any(port["attr"] == word and port.get("declared", True) for port in ports)
 
     def port_as_written(
         self, expr: str, side: str, workflow: str | None = None, *, shown: bool = False
@@ -6749,6 +6767,7 @@ class RewriteEngine:
         a `connect()` of `block`, where the new one goes, is taken then. The
         runtime would keep the first and warn of the second
         (`graph.duplicate_connection_notice`)."""
+        from_expr, to_expr = plain_end_text(from_expr), plain_end_text(to_expr)
         positions = self._source_positions()
         bound: dict[str, int] = {}
 

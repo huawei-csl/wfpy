@@ -379,7 +379,7 @@ either of two connections (`ambiguous_port`). A connection the wrong way round
 can be deleted, and one that names no connection is `edge_not_found`.
 
 An end given by an id is the port that has that id, whatever its name holds.
-An id, or an expression, of a port that is declared on the other side is
+An end of a port that is declared on the other side, given in any form, is
 refused (`invalid_source_direction`, `invalid_target_direction`), with an id
 of an older drawing that says a side the port no longer has. A side that only
 the connections written so far tell of refuses nothing.

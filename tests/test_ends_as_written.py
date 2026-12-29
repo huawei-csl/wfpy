@@ -408,6 +408,22 @@ def test_the_edits_find_a_connection_written_with_getattr(tmp_path: Path) -> Non
     assert _drawn(_runtime(path))[1] == ['b.Out -> "R"']
 
 
+def test_an_end_given_with_getattr_is_written_as_that_port(tmp_path: Path) -> None:
+    path = _file(tmp_path, FLOW)
+    refused = _ask(path, "connect", from_expr='getattr(a, "Nope")', to_expr="b.In")
+    assert (refused.status, refused.diagnostic["code"]) == ("error", "port_not_found")
+    assert _ask(path, "connect", from_expr='getattr(a, "Out")', to_expr="b.In").status == "ok"
+    assert "    connect(a.Out, b.In)\n" in Path(path).read_text(encoding="utf-8")
+
+    # The one way to write a port whose name is no plain word.
+    path = _file(tmp_path, ODD + FLOW + "    n = child()\n")
+    ends = {"from_expr": 'getattr(n, "c.d")', "to_expr": '"R"'}
+    answer = _ask(path, "connect", **ends)
+    assert answer.status == "ok", answer.message
+    assert '    connect(getattr(n, "c.d"), "R")\n' in Path(path).read_text(encoding="utf-8")
+    assert _ask(path, "connect", **ends).diagnostic["code"] == "duplicate_connection"
+
+
 def test_a_name_python_cannot_write_is_no_subtraction(tmp_path: Path) -> None:
     """Of a class the source does not hold, one connection names the port."""
     path = _file(
@@ -764,3 +780,65 @@ def test_a_deletion_that_names_no_connection_writes_nothing(tmp_path: Path) -> N
         answer = _ask(path, "deleteEdge", **ends)
         assert (answer.status, answer.diagnostic["code"]) == ("error", code), ends
     assert Path(path).read_text(encoding="utf-8") == before
+
+
+SIDES = """
+@workflow(inputs={"Go": str, "in:Text": str, "Both": str}, outputs={"R": str, "Both": str})
+def flow():
+    a = Up()
+    n = Named()
+"""
+
+
+def _actor(actor: str, port: str) -> dict[str, str]:
+    return {"type": "actor", "actor": actor, "port": port}
+
+
+def _own(name: str) -> dict[str, str]:
+    return {"type": "workflow", "name": name}
+
+
+@pytest.mark.parametrize(
+    ("ends", "code"),
+    [
+        ({"from_port": _actor("a", "In"), "to_port": _own("R")}, "invalid_source_direction"),
+        ({"from_port": _own("Go"), "to_port": _actor("a", "Out")}, "invalid_target_direction"),
+        ({"from_port": _own("R"), "to_port": _actor("a", "In")}, "invalid_source_direction"),
+        ({"from_port": _actor("a", "Out"), "to_port": _own("Go")}, "invalid_target_direction"),
+        ({"from_port": _actor("a", "Out"), "to_port": _own("in:Text")}, "invalid_target_direction"),
+        ({"from_expr": '"R"', "to_expr": "a.In"}, "invalid_source_direction"),
+        ({"from_expr": 'getattr(a, "In")', "to_expr": '"R"'}, "invalid_source_direction"),
+        ({"from_expr": "a.Out", "to_port": _own("Go")}, "invalid_target_direction"),
+    ],
+)
+def test_a_port_given_on_the_wrong_side_is_refused(
+    tmp_path: Path, ends: dict[str, Any], code: str
+) -> None:
+    path = _file(tmp_path, NAMED + SIDES)
+    before = Path(path).read_text(encoding="utf-8")
+    for op in ("checkConnection", "connect"):
+        answer = _ask(path, op, **ends)
+        assert (answer.status, answer.diagnostic["code"]) == ("error", code)
+    assert Path(path).read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize(
+    ("ends", "line"),
+    [
+        ({"from_port": _own("Go"), "to_port": _actor("a", "In")}, 'connect("Go", a.In)'),
+        ({"from_port": _own("in:Text"), "to_port": _actor("a", "In")}, 'connect("in:Text", a.In)'),
+        # One name on both sides: each end has the port of its side.
+        ({"from_port": _own("Both"), "to_port": _actor("n", "X")}, 'connect("Both", n.A)'),
+        ({"from_port": _actor("n", "X"), "to_port": _own("Both")}, 'connect(n.B, "Both")'),
+        # A port the workflow does not declare says no side.
+        ({"from_port": _own("New"), "to_port": _actor("a", "In")}, 'connect("New", a.In)'),
+    ],
+)
+def test_a_port_given_on_its_side_is_connected(
+    tmp_path: Path, ends: dict[str, Any], line: str
+) -> None:
+    path = _file(tmp_path, NAMED + SIDES)
+    assert _ask(path, "checkConnection", **ends).status == "ok"
+    answer = _ask(path, "connect", **ends)
+    assert answer.status == "ok", answer.message
+    assert f"    {line}\n" in Path(path).read_text(encoding="utf-8")

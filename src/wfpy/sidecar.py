@@ -35,6 +35,7 @@ from wfpy.rewrite import (
     load_drawable_module,
     load_module,
     own_port_name,
+    plain_end_text,
     unparsed_file_graph,
 )
 
@@ -277,8 +278,8 @@ def _read_ends(
     end given by an id or an expression as the source writes it, and the
     refusal of an end whose port stands on the other side of a connection
     (`end_given`): as text it would join the other port of its name, or carry
-    nothing. An end given as a port (`from_port`, `to_port`) is the engine's
-    to read."""
+    nothing. An end given as a port (`from_port`, `to_port`) is judged alike
+    (`port_given`), and stays the engine's to write."""
     args = _normalize_connect_args(args)
     workflow = str(args["workflow"]) if args.get("workflow") else None
     given = {key: str(args[key]) for key in ("from_expr", "to_expr") if args.get(key)}
@@ -288,9 +289,14 @@ def _read_ends(
         ("to_expr", "in", "invalid_target_direction", "target port is not an input"),
     ):
         if key in given:
-            args[key], on_its_side = engine.end_given(given[key], side, workflow)
-            if not on_its_side and refused is None:
-                refused = (code, message, {"endpoint": given[key]})
+            endpoint = given[key]
+            args[key], on_its_side = engine.end_given(endpoint, side, workflow)
+        elif (port := args.get(f"{key.removesuffix('_expr')}_port")) is not None:
+            endpoint, on_its_side = engine.port_given(port, side, workflow)
+        else:
+            continue
+        if not on_its_side and refused is None:
+            refused = (code, message, {"endpoint": endpoint})
     if refused is None:
         for key, side in (("from_expr", "out"), ("to_expr", "in")):
             if key in given:
@@ -321,7 +327,8 @@ def _validate_connection(
 
     def _node_of(expr: str) -> str | None:
         # A string is the workflow's own port, a dot in its name or not.
-        return expr.split(".", 1)[0] if "." in expr and not own_port_name(expr) else None
+        text = plain_end_text(expr)
+        return text.split(".", 1)[0] if "." in text and not own_port_name(expr) else None
 
     instances = set(engine.list_instance_names(workflow=workflow) if workflow else engine.list_instance_names())
     for expr in (src_expr, dst_expr):
@@ -347,7 +354,7 @@ def _validate_connection(
         node = _node_of(expr)
         if node is None:
             return None
-        port = expr.split(".", 1)[1]
+        port = plain_end_text(expr).split(".", 1)[1]
         type_name = types.get(node)
         return engine.port_metadata(type_name, port) if type_name else None
 
