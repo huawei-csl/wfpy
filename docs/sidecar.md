@@ -98,8 +98,15 @@ file that does not import. It is one a reader can draw:
   a port `b` of a node `a`. An edit is read the same way: `"a.b"` in quotes,
   `wf:a.b` or `{"type": "workflow", "name": "a.b"}` is the workflow's port,
   and the expression `a.b` is the port of a node.
-- A name the workflow assigns is a local of it and no port of the workflow:
-  `src = a.Out` then `connect(src, b.In)` adds no input `src`.
+- `getattr(a, "Out")` is the end `a.Out`, in every reading. An end that only
+  a run can say (`getattr(a, NAME)`, `ends["x"]`, an f-string, `src` of
+  `src = a.Out`) is not drawn, nor is a port made of its text: the graph says
+  the connection is missing, as a warning in its `errors` (`"severity":
+  "warning"`, code `end_not_read`, at the line of the `connect()`: "The
+  connection at line 20 is not drawn: `getattr(a, NAME)` says which port only
+  when the file runs."), and so does each node the connection is known to be
+  on, in its `metadata.diagnostics`. The document of a file that does not
+  import says the same. The runtime's graph draws them all.
 - Only the statements of the builder's own body are read (with a `with`
   scope's and those of a helper function of the same file it calls), never a
   Python `if`, `for`, `while` or `try` block: a node made or a `connect()`
@@ -273,8 +280,8 @@ tell them apart, and wfpy refuses the class where it is made. The graph is
 two is still drawn, with an id and the edges of its own.
 
 The codes of a graph's warnings: `port_without_direction`, `second_producer`,
-`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`.
-The codes of its errors: `syntax_error`, `port_name_shared`.
+`duplicate_connection`, `name_withheld`, `block_not_read`, `type_not_read`,
+`end_not_read`. The codes of its errors: `syntax_error`, `port_name_shared`.
 
 A nested workflow's node says the `*args` and `**kwargs` its body ran with in
 `meta.variadicParameters` (`name`, `variadic`: `positional` or `keyword`,

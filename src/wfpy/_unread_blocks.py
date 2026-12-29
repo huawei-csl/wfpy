@@ -46,6 +46,7 @@ from wfpy._project_index import Definition, External, ProjectIndex, _past_aliase
 
 CODE = "block_not_read"
 TYPE_NOT_READ = "type_not_read"
+END_NOT_READ = "end_not_read"
 # What a call may write when what it is bound to is not known.
 _UNKNOWN = "unknown"
 
@@ -368,6 +369,30 @@ def node_message(kind: str, line: int, writes: list[str]) -> str:
         f"This node is used in the `{kind}` at line {line}, whose {_joined(writes)} are not "
         f"read without running the file: this drawing may lack some of its connections."
     )
+
+
+def _which_port(texts: list[str]) -> str:
+    shown = [text if len(text) <= 60 else text[:57] + "..." for text in dict.fromkeys(texts)]
+    says = "says" if len(shown) == 1 else "say"
+    return f"{_joined([f'`{text}`' for text in shown])} {says} which port only when the file runs."
+
+
+def end_message(texts: list[str], line: int | None) -> str:
+    """The warning of a node a connection not drawn is one of, `texts` the
+    ends of it that only a run can say."""
+    at = f" at line {line}" if line else ""
+    return f"The connection of this node{at} is not drawn: {_which_port(texts)}"
+
+
+def end_entry(file_path: str, texts: list[str], line: int | None) -> dict[str, Any]:
+    """The same warning of the graph (in its `errors`, as a warning)."""
+    at = f" at line {line}" if line else ""
+    return {
+        "severity": "warning",
+        "code": END_NOT_READ,
+        "message": f"The connection{at} is not drawn: {_which_port(texts)}",
+        "location": {"file": file_path, "line": line},
+    }
 
 
 def graph_entry(file_path: str, kind: str, line: int, writes: list[str]) -> dict[str, Any]:

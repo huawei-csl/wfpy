@@ -1406,6 +1406,14 @@ and Claude Code a turn as well.
   with its connections. The sidecar's graph and the drawing of a file that
   does not import read `connect("a.b", up.In)` as the port `b` of a node `a`,
   and `connect` refused it (`unknown node: "a`).
+- `connect(getattr(a, "Out"), b.In)` is drawn from `a.Out` by the sidecar and
+  in the drawing of a file that does not import, as by a run. They drew the
+  text `getattr(a, "Out")` as an input of the workflow. An end that only a run
+  can say (`getattr(a, NAME)`, `ends["x"]`, an f-string, a variable) was drawn
+  as a port of the workflow too: the connection is left out now, and a warning
+  on the graph and on its nodes says so (`end_not_read`).
+  - `connect`, `deleteEdge` and `deleteNode` find a connection written with
+    `getattr`.
 - In the sidecar's `exportGraph`, no two edges share an `id`. It was counted
   from `e1` again in the scope of each `loop` or `if_`, so a graph with a
   connection in two of them was refused by an editor, as above. The ids run

@@ -411,6 +411,15 @@ def _parse_endpoint(expr: ast.AST) -> _End:
     the first dot, the port all that follows it. A string is the workflow's
     own port, drawn on a node of that whole name, a dot in it or not.
     """
+    if (
+        isinstance(expr, ast.Call)
+        and _call_name(expr.func) == "getattr"
+        and len(expr.args) in (2, 3)
+        and isinstance(expr.args[1], ast.Constant)
+        and isinstance(expr.args[1].value, str)
+    ):
+        # `getattr(cp_report, "X")` is the same end.
+        return (_expr_text(expr.args[0]) or None, expr.args[1].value or None)
     text = _expr_text(expr).strip()
     if isinstance(expr, ast.Constant) or "." not in text:
         return (text or None, None)
