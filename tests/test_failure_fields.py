@@ -461,6 +461,19 @@ def test_a_secret_and_the_name_of_its_variable_are_in_no_field(
     assert firing["reason"] == error["reason"] and "tok-123" not in json.dumps(error)
 
 
+def test_a_secret_in_what_the_host_worded_is_in_no_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parts of a message come beside it, and are masked as it is."""
+    monkeypatch.setenv("MOON_TOKEN", "tok-1234567890abcdef")
+    command = _command(tmp_path, "mine", "x")
+    code = tmp_path / "project" / "engines" / "mine" / "engine.py"
+    code.write_text('raise RuntimeError("no luck with tok-1234567890abcdef")\n')
+    said, error = _run_again(command, tmp_path)
+    assert "no luck with <MOON_TOKEN>" in said
+    assert "no luck with ..." in error["detail"] and "tok-123" not in json.dumps(error)
+
+
 def test_a_variable_a_table_names_is_in_no_field_whatever_it_is_called() -> None:
     message = "token_env names THE_HUB, or INKS, or NPM_TOKEN; the token of MY_CARD is a KEY"
     fields = fields_of(_failed(ModelHostError("download-failed", message)))
