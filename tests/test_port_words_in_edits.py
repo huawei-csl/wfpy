@@ -1,6 +1,6 @@
 """A rename or a deletion of a port, and the words that name it in the text of
-its class's decorator: a tool's command, an agent's `mock_outputs` and the
-`ports` of what checks its outputs.
+its class's decorator: a tool's command, an agent's `mock_outputs`, the `ports`
+and the `args` of what checks its outputs, and what a viewer or a design shows.
 
 Both change the words they can, in the same step. Of a word it cannot change,
 a rename is refused at the line, never `ok` with the old word left. A deletion
@@ -603,6 +603,11 @@ KEPT = {
         'outputValidators=({"cmd": "Gone", "ports": ("B", "Gone", "Text")}, {"cmd": "true"}),',
         'outputValidators=({"cmd": "Gone", "ports": ("B",)}, {"cmd": "true"}),',
     ),
+    "a word of two checks": (
+        'output_validators=[{"cmd": "true", "ports": ["Gone", "B"]}, '
+        '{"cmd": "true", "ports": ["Code", "Gone"]}],',
+        'output_validators=[{"cmd": "true", "ports": ["B"]}, {"cmd": "true", "ports": ["Code"]}],',
+    ),
     "a word among comments": (
         """output_validators=[
         {
@@ -967,3 +972,175 @@ def test_a_class_that_may_have_the_port_is_said(tmp_path: Path, bases: str) -> N
     said = f"'Again' still names 'Text' in mock_outputs, on line {line}. "
     assert left == [(line, said + "Change it if that is the port of 'Asked'.")]
     assert sub in path.read_text()
+
+
+# --- what a viewer or a design shows ----------------------------------------
+
+
+SHOWN = """
+from wfpy import File, Port, streamblocks, viewer
+
+SIDE = "in"
+KEPT = "B"
+WORD = "Gone"
+SHOWS = ["B", "Gone"]
+SETTINGS = {"inputs": ["Text"]}
+
+
+def made():
+    return {}
+
+
+@WRITTEN
+class See:
+    class Ports:
+        B = Port[File](direction="in")
+        Gone = Port[File](direction="in", name="Text")
+"""
+# What is written, after a rename to `Doc`, and after the deletion.
+SEEN = {
+    "a list": ('viewer(inputs=["Gone", "B"])', '["Doc", "B"]', '["B"]'),
+    "a tuple": ("viewer(inputs=('B', 'Gone'))", "('B', 'Doc')", "('B',)"),
+    "in parts": ('viewer(inputs=["B", "" "Gone"])', '["B", "" "Doc"]', '["B"]'),
+    "the only one": ('viewer(inputs=["Gone"], viewType="x")', '["Doc"]', "[]"),
+    "a design": ('streamblocks(inputs=["B", "Gone"])', '["B", "Doc"]', '["B"]'),
+    "the name": ('viewer(inputs=["Text", "B"])', '["Text", "B"]', '["B"]'),
+    "over lines": (
+        'viewer(\n    inputs=[\n        "Gone",  # g\n        "B",  # b\n    ]\n)',
+        '[\n        "Doc",  # g\n        "B",  # b\n    ]',
+        '[\n        "B",  # b\n    ]',
+    ),
+    "beside another name": ('viewer(inputs=["Gone", KEPT])', '["Doc", KEPT]', "[KEPT]"),
+}
+
+
+def _shown(path: Path) -> list[str]:
+    """The inputs the graph's `viewer` annotation of `See` says."""
+    return list(_load_module(str(path)).See._wfpy_meta.annotations["viewer"]["inputs"])
+
+
+@pytest.mark.parametrize(("written", "renamed", "left"), SEEN.values(), ids=SEEN.keys())
+def test_an_input_a_viewer_shows_follows_its_port(
+    tmp_path: Path, written: str, renamed: str, left: str
+) -> None:
+    path = _file(tmp_path, SHOWN.replace("WRITTEN", written))
+    before = _shown(path)
+
+    answer = _rename(path, "Gone", "Doc", "See")
+    assert answer.status == "ok", answer
+    assert f"inputs={renamed}" in path.read_text()
+    assert _shown(path) == before  # the port's name, which stays
+
+    assert _left(_delete(path, "Doc", "See")) == []
+    assert f"inputs={left}" in path.read_text()
+    assert _shown(path) == [name for name in before if name != "Text"]
+
+
+# What is written, the start of the line it is said at, the word a rename
+# meets there and the one a deletion does (None: it cannot be told), and the
+# part it is in.
+SHOWN_ELSEWHERE = {
+    "a list of the file": ("viewer(inputs=SHOWS)", "SHOWS", "Gone", "Gone", "inputs"),
+    "an item": ('viewer(inputs=["B", WORD])', "WORD", "Gone", "Gone", "inputs"),
+    "a spread": ("viewer(inputs=[*SHOWS])", "SHOWS", "Gone", "Gone", "inputs"),
+    "a function": ("viewer(inputs=made())", "@viewer", None, None, "inputs"),
+    "a design's": ("streamblocks(inputs=made())", "@streamblocks", None, None, "inputs"),
+    "all of a viewer": ("viewer(**made())", "@viewer", None, None, "the @viewer"),
+    "all of a design": ("streamblocks(**SETTINGS)", "SETTINGS", "", "Text", "the @streamblocks"),
+}
+
+
+@pytest.mark.parametrize(
+    ("written", "at", "renamed", "deleted", "part"),
+    SHOWN_ELSEWHERE.values(),
+    ids=SHOWN_ELSEWHERE.keys(),
+)
+def test_a_viewer_s_inputs_the_file_computes(
+    tmp_path: Path, written: str, at: str, renamed: str | None, deleted: str | None, part: str
+) -> None:
+    """A rename is refused at the line, but for the port's name (""), which
+    stays; a deletion is written, and says it."""
+    text = SHOWN.replace("WRITTEN", written)
+    path = _file(tmp_path, text)
+    line = _line(text, at)
+    if renamed != "":
+        says = f"a part of {part} of 'See'" if renamed is None else f"is named in {part} of 'See'"
+        _refused(path, _rename(path, "Gone", "Doc", "See"), line, "port 'Gone' of 'See'", says)
+        assert path.read_text() == text
+    said = (
+        f"'See' may still name 'Gone' in {part}, on line {line}. wfpy cannot read that part: "
+        "look there, and take the port out if it is named."
+        if deleted is None
+        else f"'See' still names '{deleted}' in {part}, on line {line}. "
+        "Take it out: that port is gone."
+    )
+    assert _left(_delete(path, "Gone", "See")) == [(line, said)]
+
+
+def test_only_the_inputs_of_a_viewer_name_ports(tmp_path: Path) -> None:
+    text = SHOWN.replace("WRITTEN", 'viewer(inputs=["Gone", "B"], viewType="Gone")')
+    path = _file(tmp_path, text)
+    assert _left(_delete(path, "Gone", "See")) == []
+    assert '@viewer(inputs=["B"], viewType="Gone")' in path.read_text()
+
+
+@pytest.mark.parametrize(
+    ("line", "unread"),
+    [
+        ("    class Ports:", "    class Ports(nowhere.Ports):"),
+        ('Port[File](direction="in", name="Text")', "nowhere.port()"),
+    ],
+    ids=["its base", "the port"],
+)
+def test_a_viewer_whose_ports_are_not_read_whole(tmp_path: Path, line: str, unread: str) -> None:
+    """The port it declares itself is known by its attribute."""
+    text = SHOWN.replace("WRITTEN", 'viewer(inputs=["Gone", "B"])').replace(line, unread)
+    path = _file(tmp_path, text.replace("\nSIDE", "\nimport nowhere\n\nSIDE"))
+    assert _rename(path, "Gone", "Doc", "See").status == "ok"
+    assert '@viewer(inputs=["Doc", "B"])' in path.read_text()
+    assert _left(_delete(path, "Doc", "See")) == []
+    assert '@viewer(inputs=["B"])' in path.read_text()
+
+
+def test_a_word_two_ports_have_is_the_input_s(tmp_path: Path) -> None:
+    """As wfpy reads `inputs=` (`core._ports_by_name`)."""
+    ports = '        Made = Port[File](direction="out", name="B")\n'
+    text = SHOWN.replace("WRITTEN", 'streamblocks(inputs=["B", "Made", "Gone"])') + ports
+    path = _file(tmp_path, text)
+    assert _shown(path) == ["B", "B", "Text"]
+    assert _left(_delete(path, "Made", "See")) == []
+    assert 'inputs=["B", "Gone"])' in path.read_text()
+    assert _left(_delete(path, "B", "See")) == []
+    assert 'inputs=["Gone"])' in path.read_text()
+
+
+@pytest.mark.parametrize("declared", ["", "direction=SIDE"])
+def test_a_shown_port_of_no_read_direction(tmp_path: Path, declared: str) -> None:
+    """`Report` is an output by its name; the word is this port's all the same."""
+    port = f"        Report = Port[File]({declared})\n"
+    text = SHOWN.replace("WRITTEN", 'streamblocks(inputs=["Report", "B"])') + port
+    path = _file(tmp_path, text)
+    assert _rename(path, "Report", "Output", "See").status == "ok"
+    assert 'inputs=["Output", "B"])' in path.read_text()
+    assert _left(_delete(path, "Output", "See")) == []
+    assert 'inputs=["B"])' in path.read_text()
+
+
+def test_a_subclass_s_own_viewer_follows_the_port_too(tmp_path: Path) -> None:
+    sub = '\n\n@viewer(inputs=["Gone", "B"])\nclass Again(See):\n    pass\n'
+    path = _file(tmp_path, SHOWN.replace("WRITTEN", "viewer") + sub)
+    assert _rename(path, "Gone", "Doc", "See").status == "ok"
+    assert '@viewer(inputs=["Doc", "B"])\nclass Again' in path.read_text()
+    assert _left(_delete(path, "Doc", "See")) == []
+    assert '@viewer(inputs=["B"])\nclass Again' in path.read_text()
+
+
+def test_a_viewer_of_the_project_s_own_is_not_wfpy_s(tmp_path: Path) -> None:
+    """What its `inputs` are is not known: a rename is refused, as at any
+    string that is the port's word, and a deletion leaves them."""
+    own = "\n\ndef viewer(inputs):\n    return lambda cls: cls\n"
+    text = SHOWN.replace(", viewer\n", "\n" + own).replace("WRITTEN", 'viewer(inputs=["Gone"])')
+    path = _file(tmp_path, text)
+    _refused(path, _rename(path, "Gone", "Doc", "See"), _line(text, "@viewer"), "by a string")
+    assert _left(_delete(path, "Gone", "See")) == []
+    assert '@viewer(inputs=["Gone"])' in path.read_text()

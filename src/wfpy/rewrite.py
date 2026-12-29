@@ -1530,7 +1530,8 @@ class _PortTexts:
     #: agent's outputs, that name the port, each with what names it there.
     written: list[tuple[str, cst.BaseExpression, str]] = dataclasses.field(default_factory=list)
     #: The entries that name it, each with the display it is in: of an agent's
-    #: ``mock_outputs``, and of the ``ports`` of what checks its outputs.
+    #: ``mock_outputs``, of the ``ports`` of what checks its outputs, and of
+    #: the ``inputs`` of a viewer or a design.
     entries: list[tuple[str, _Entries, _Entry, str]] = dataclasses.field(default_factory=list)
     #: Where a part the file computes names it, or may.
     places: list[tuple[str, Place]] = dataclasses.field(default_factory=list)
@@ -1548,6 +1549,13 @@ class _DecoratorWords(NamedTuple):
     #: outputs. None for a rename, which is refused at each string that is
     #: the port's word (`RewriteEngine._refuse_strings_naming`).
     said: PortWords | None
+    #: In the ``inputs`` of a viewer or of a ``@streamblocks`` design.
+    shown: PortWords
+
+
+def _entry_word(entry: _Entry) -> cst.BaseExpression:
+    """What an entry of a display says: the key of a dict's, an item."""
+    return entry.key if isinstance(entry, cst.DictElement) else entry.value
 
 
 def _word_left(
@@ -1568,7 +1576,9 @@ def _word_left(
         cure = f"Change it: a run gives {given} that text in place of a file."
         told = f"{uses} of '{holder}' still uses {word}, {where}."
     else:
-        cure = f"Take it out: the agent has no output '{word}'."
+        cure = "Take it out: that port is gone."
+        if what in ("mock_outputs", "output_validators", "lsp_servers"):
+            cure = f"Take it out: the agent has no output '{word}'."
         told = f"'{holder}' still names '{word}' in {what}, {where}."
     return f"{told} {f'Change it if that is the port of {whose!r}.' if whose else cure}"
 
@@ -9532,7 +9542,8 @@ class RewriteEngine:
         ``options["roles"]`` of the ``@agent`` of each class that has it is
         deleted with it, where the rewrite reads it (`_generation_strings`),
         and so are its key in ``mock_outputs`` and its word in the ``ports``
-        of what checks the outputs (`_decorator_without`). A word of the
+        of what checks the outputs and in the ``inputs`` of a viewer or a
+        design (`_decorator_without`). A word of the
         port that is left in the text of a decorator, in a tool's command or
         where the file computes it, refuses nothing: the reply names each
         place (`_warn_of_words_left`)."""
@@ -9976,7 +9987,8 @@ class RewriteEngine:
         key in ``options["roles"]``, its placeholders ``{in.<port>}`` or
         ``{out.<port>}`` in the templates), the same placeholders in the
         command of its own ``@tool`` and ``{input_<port>}`` in what checks its
-        agent's outputs (`_texts_renamed`), the same in the decorator of each
+        agent's outputs, its word in the ``inputs`` of its own ``@viewer`` or
+        ``@streamblocks`` (`_texts_renamed`), the same in the decorator of each
         class of this file that has the port as its own (`_port_holders`),
         and every mention of it on an instance of the class or of such a
         subclass in this file's workflows, and on an instance of the class in
@@ -9985,8 +9997,8 @@ class RewriteEngine:
         the class or of such a subclass that is the port's name anywhere else,
         a string or an instance of a class that may have the port, a string of
         a subclass of the class in a file the IDE names, a part of a tool's
-        command or of a check that the file computes and that may name the
-        port; for a name such a subclass has as a port or as a role
+        command, of a check or of a viewer's inputs that the file computes and
+        that may name the port; for a name such a subclass has as a port or as a role
         (`port_exists`); and for a name the class's `Ports` reads below the
         port (`name_shadows`)."""
         old = str(portName if portName is not None else port_name or "")
@@ -10120,9 +10132,11 @@ class RewriteEngine:
         `port` itself, not its name."""
         from wfpy._port_words import PortWords, words_of
 
-        words = words_of(self._project(), self.file_path, cls.name.value, port)
+        words, shown = words_of(self._project(), self.file_path, cls.name.value, port)
         if renamed:
-            words = frozenset(word for word in words if word[1] == port)
+            words, shown = (
+                frozenset(word for word in one if word[1] == port) for one in (words, shown)
+            )
         inputs, outputs = (
             frozenset(word for word in words if word[0] == side and word[1] is not None)
             for side in ("in", "out")
@@ -10131,12 +10145,14 @@ class RewriteEngine:
             command=PortWords(words, "command"),
             check=PortWords(inputs, "check"),
             said=None if renamed else PortWords(outputs, "word"),
+            shown=PortWords(shown, "word"),
         )
 
     def _texts_naming(self, cls: cst.ClassDef, words: _DecoratorWords) -> _PortTexts:
-        """What the ``@tool`` and the ``@agent`` of class `cls` itself say of
-        a port, by its `words`: read where the decorator writes it, and
-        followed where the file computes it (`_port_words.places_named`)."""
+        """What the ``@tool``, the ``@agent``, the ``@viewer`` and the
+        ``@streamblocks`` of class `cls` itself say of a port, by its
+        `words`: read where the decorator writes it, and followed where the
+        file computes it (`_port_words.places_named`)."""
         from wfpy._port_words import Place, places_named
 
         found = _PortTexts()
@@ -10160,15 +10176,16 @@ class RewriteEngine:
             elif word is not None:
                 found.written.append((what, part, word))
 
-        command, check_words, said = words
+        command, check_words, said, shown = words
         for part in self._command_parts(cls):
             read("the command", part, command)
 
-        def named(what: str, display: _Entries, element: Any, word: cst.BaseExpression) -> None:
+        def named(what: str, display: _Entries, element: Any, words: PortWords | None) -> None:
+            word = _entry_word(element)
             text = _string_constant(word)
             if text is None or not isinstance(element, (cst.DictElement, cst.Element)):
-                computed(what, word, said)
-            elif said is not None and said.named_in(text) is not None:
+                computed(what, word, words)
+            elif words is not None and words.named_in(text) is not None:
                 found.entries.append((what, display, element, text))
 
         def setting(what: str, part: cst.BaseExpression) -> None:
@@ -10187,7 +10204,7 @@ class RewriteEngine:
                 if listed is None:
                     computed(what, value, said)
                 for port in listed or ():
-                    named(what, value, port, port.value)
+                    named(what, value, port, said)
             elif key == "args" and what == "output_validators":
                 if listed is None:
                     computed("a check", value, check_words)
@@ -10204,8 +10221,7 @@ class RewriteEngine:
                 what = _decorator_arg_key("agent", arg.keyword.value)
                 if what == "mock_outputs" and isinstance(arg.value, cst.Dict):
                     for entry in arg.value.elements:
-                        key = entry.key if isinstance(entry, cst.DictElement) else entry.value
-                        named(what, arg.value, entry, key)
+                        named(what, arg.value, entry, said)
                 elif what == "mock_outputs":
                     computed(what, arg.value, said)
                 elif what in ("output_validators", "lsp_servers"):
@@ -10218,6 +10234,18 @@ class RewriteEngine:
                             continue
                         for entry in check.value.elements:
                             entry_of_a_check(what, entry)
+        for name in ("viewer", "streamblocks"):
+            for call in self._decorated_by(cls, name):
+                for arg in call.args:
+                    if arg.star == "**":
+                        computed(f"the @{name}", arg.value, shown)
+                    elif arg.keyword is None or arg.keyword.value != "inputs":
+                        continue
+                    elif isinstance(arg.value, (cst.List, cst.Tuple)):
+                        for item in arg.value.elements:
+                            named("inputs", arg.value, item, shown)
+                    else:
+                        computed("inputs", arg.value, shown)
         return found
 
     def _command_parts(self, cls: cst.ClassDef) -> list[cst.BaseExpression]:
@@ -10283,10 +10311,7 @@ class RewriteEngine:
         here = Path(self.file_path).resolve()
         written = [
             *texts.written,
-            *(
-                (what, entry.key if isinstance(entry, cst.DictElement) else entry.value, word)
-                for what, _display, entry, word in texts.entries
-            ),
+            *((what, _entry_word(entry), word) for what, _display, entry, word in texts.entries),
         ]
         return [
             *((what, Place(here, self._line_of(node) or 0, word)) for what, node, word in written),
@@ -10305,16 +10330,16 @@ class RewriteEngine:
     ) -> dict[int, cst.CSTNode]:
         """The displays of `owner`'s own decorator without the entries that
         name its port `port`: its key in ``mock_outputs``, its word in the
-        ``ports`` of what checks an agent's outputs. By the `id` of the
-        display each replaces. Each list of ``ports`` left with none is
-        added to `emptied`, with the class: a check without one reads every
-        File output."""
+        ``ports`` of what checks an agent's outputs and in the ``inputs`` of
+        a viewer or a design. By the `id` of the display each replaces. Each
+        list of ``ports`` left with none is added to `emptied`, with the
+        class: a check without one reads every File output."""
         entries = self._texts_naming(owner, self._decorator_words(owner, port)).entries
         without: dict[int, cst.CSTNode] = {}
-        for display in {id(held): held for _what, held, _entry, _word in entries}.values():
+        for what, display in {id(one[1]): one[:2] for one in entries}.values():
             gone = [entry for _what, held, entry, _word in entries if held is display]
             left = without[id(display)] = _without_elements(display, gone)
-            if not isinstance(left, cst.Dict) and not left.elements:
+            if what in ("output_validators", "lsp_servers") and not left.elements:
                 emptied.append((owner.name.value, left))
         return without
 
@@ -10381,8 +10406,9 @@ class RewriteEngine:
     def _texts_renamed(
         self, cls: cst.ClassDef, owner: cst.ClassDef, old: str, new: str
     ) -> dict[int, cst.CSTNode]:
-        """The strings of the command of `owner`'s own ``@tool``, and of the
-        ``args`` of what checks the outputs of its ``@agent``, that name port
+        """The strings of the command of `owner`'s own ``@tool``, of the
+        ``args`` of what checks the outputs of its ``@agent``, and of the
+        ``inputs`` of its ``@viewer`` or ``@streamblocks``, that name port
         `old`, which `owner` has as `cls` has it, naming `new`: by the `id`
         of the string each replaces. Refused where one names it, or may, in a
         way this does not rename."""
@@ -10391,13 +10417,19 @@ class RewriteEngine:
         in_command = {f"{{{s}.{old}}}": f"{{{s}.{new}}}" for s, _word in words.command.words}
         in_check = {f"{{input_{old}}}": f"{{input_{new}}}"}
         renamed: dict[int, cst.CSTNode] = {}
-        for one in list(texts.written):
-            what, part, _word = one
-            read, swapped = (
-                (words.command, in_command)
-                if what == "the command"
-                else (words.check, in_check)
-            )
+        found: list[tuple[list[Any], Any, cst.BaseExpression, PortWords, dict[str, str]]] = [
+            *(
+                (texts.written, one, one[1], words.command, in_command)
+                if one[0] == "the command"
+                else (texts.written, one, one[1], words.check, in_check)
+                for one in texts.written
+            ),
+            *(
+                (texts.entries, one, _entry_word(one[2]), words.shown, {old: new})
+                for one in texts.entries
+            ),
+        ]
+        for held, one, part, read, swapped in found:
             leaves = _string_leaves(part)
             for leaf in leaves:
                 string = _with_words(leaf, swapped)
@@ -10405,7 +10437,7 @@ class RewriteEngine:
                     renamed[id(leaf)] = string
             text = "".join(_string_value(renamed.get(id(leaf), leaf)) or "" for leaf in leaves)
             if leaves and read.named_in(text) is None:
-                texts.written.remove(one)
+                held.remove(one)
         self._refuse_named(cls, owner, old, texts)
         return renamed
 

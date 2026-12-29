@@ -35,7 +35,8 @@ class PortWords:
     - ``command``: a placeholder in a tool's command (``{in.A}``);
     - ``check``: a placeholder in the arguments of what checks an agent's
       outputs (``{input_A}``), for an input;
-    - ``word``: the text is the word, as a key of ``mock_outputs`` is."""
+    - ``word``: the text is the word, as a key of ``mock_outputs`` and an
+      item of a viewer's ``inputs`` are."""
 
     words: frozenset[tuple[str, str | None]]
     form: Literal["command", "check", "word"]
@@ -68,20 +69,23 @@ class PortWords:
 
 
 def words_of(
-    index: ProjectIndex, file: str, entity: str, port: str, side: str = ""
-) -> frozenset[tuple[str, str | None]]:
+    index: ProjectIndex, file: str, entity: str, port: str
+) -> tuple[frozenset[tuple[str, str | None]], frozenset[tuple[str, str | None]]]:
     """Each word, with its side, that names the port of attribute ``port`` of
     class ``entity`` as a run reads it (`_action_keys.port_of_key`): its
     name, its attributes, and None where the bare ``{in}`` or ``{out}`` is
-    this port, the only one of its side. ``side`` keeps the words of one.
-    A class whose ports are not read has the word ``port`` on both sides."""
+    this port, the only one of its side. A class whose ports are not read has
+    the word ``port`` on both sides. Then those of them that name it where no
+    side is said, in the ``inputs=`` of a viewer: a word is an input's first
+    (`core._ports_by_name`)."""
     from wfpy._project_index import declared_ports
 
     declared = declared_ports(index, file, entity) or []
     rows = rows_declared(declared)
     own = next((d for d in declared if port in (d["attr"], *_aliases(d))), None)
     if own is None:
-        return frozenset((s, port) for s in ("in", "out") if side in ("", s))
+        either = frozenset((side, port) for side in ("in", "out"))
+        return either, either
     attrs = [str(own["attr"]), *_aliases(own)]
     # A direction written by a name is not read: the port may be on either.
     sides = [str(own["direction"])] if own["declared"] else ["in", "out"]
@@ -92,7 +96,12 @@ def words_of(
                 found.add((on, word))
         if len({_name_on(row, on) for row in rows} - {None}) == 1:
             found.add((on, None))
-    return frozenset((s, word) for s, word in found if side in ("", s))
+    shown = {
+        (on, word)
+        for on, word in found
+        if word is not None and (on == "in" or port_of_key(word, "in", rows) in (None, *attrs))
+    }
+    return frozenset(found), frozenset(shown)
 
 
 def _aliases(port: dict[str, object]) -> list[str]:
