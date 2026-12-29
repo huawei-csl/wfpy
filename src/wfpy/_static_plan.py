@@ -53,7 +53,10 @@ _NODE_CODES = (
     "type_not_read",
     "end_not_read",
     "port_name_shared",
+    "action_key",
 )
+#: Those of a class a run refuses: said as the run says it.
+_REFUSED = ("port_name_shared", "action_key")
 
 
 class _Shown:
@@ -744,7 +747,7 @@ def _document(
             meta["isErrored"] = True
             fault = str(flags.get("errorMessage", ""))
             refused = any(
-                d["code"] == "port_name_shared" and d.get("message") == fault for d in said
+                d["code"] in _REFUSED and d.get("message") == fault for d in said
             )
             meta["errorMessage"] = fault if refused else f"SyntaxError: {fault}"
         drawn["meta"] = meta
@@ -820,7 +823,7 @@ def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any])
             continue
         place = (_resolved(str(location.get("file", ""))), location.get("line"))
         message = str(error.get("message", ""))
-        refused = error.get("code") == "port_name_shared"
+        refused = error.get("code") in _REFUSED
         # What importing the file raised may be this refusal, at the class.
         if place in seen or (refused and any(message in str(e["message"]) for e in errors)):
             continue

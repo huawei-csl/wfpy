@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import textwrap
 import warnings
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +22,7 @@ import pytest
 from wfpy import run
 from wfpy._graph_export import export_graph_json
 from wfpy._static_plan import static_graph_document
-from wfpy.cli import _find_workflows, _load_module
+from wfpy.cli import _find_workflows, _load_module, main
 from wfpy.partial import build_partial_graph
 from wfpy.runner import _build_workflow_graph
 from wfpy.sidecar import _handle_request
@@ -572,45 +574,169 @@ def test_a_returned_key_that_is_a_name_is_not_another_ports_attribute(tmp_path: 
         ),
         (
             '{"A": 1, "X": 1}',
-            "Shown.go: consumes names the port 'X' twice, as 'A' and as 'X'. Write it once.",
+            "Shown.go: consumes names the port 'X' twice, as 'X' and as 'A'. Write it once.",
         ),
     ],
     ids=["none", "an output", "twice"],
 )
-def test_a_key_of_consumes_that_names_no_input_is_refused(
-    tmp_path: Path, consumes: str, words: str
+def test_a_node_whose_action_reads_no_port_of_its_is_refused(
+    tmp_path: Path, consumes: str, words: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """At the build, before the run has a folder: such a node would wait for
+    ever. The class alone is made. The drawings keep the node and say it."""
     path = _file(tmp_path, _keys(consumes=consumes))
+    _load_module(path)
+    with pytest.raises(TypeError) as refused:
+        _run(path, In="x", Other="b")
+    assert str(refused.value) == words
+    assert not (tmp_path / "out").exists()
+
+    monkeypatch.setattr("sys.argv", ["wfpy", "run", path, "-i", "In=x"])
+    said = StringIO()
+    with redirect_stderr(said), pytest.raises(SystemExit) as ended:
+        main()
+    assert (ended.value.code, said.getvalue()) == (1, f"Error: {words}\n")
+
+    line = Path(path).read_text(encoding="utf-8").splitlines().index("    n = Shown()") + 1
+    at_action = _line_of(path, "@action(consumes={", last=True)
+    drawn = build_partial_graph(path, "flow", refused.value)
+    for graph, flags, prefix, at in (
+        (_sidecar(path), "metadata", "", at_action),
+        (_static(path), "meta", "", at_action),
+        (dict(drawn["graph"], errors=drawn["errors"]), "meta", "TypeError: ", line),
+    ):
+        node = next(n for n in graph["nodes"] if (n.get("label") or n["id"]) == "n")
+        said_on_it = [d for d in node[flags]["diagnostics"] if d["severity"] == "error"]
+        assert [(d["code"], d["message"]) for d in said_on_it] == [("action_key", words)]
+        assert node[flags]["isErrored"] and node[flags]["errorMessage"] == words
+        errors = [e for e in graph["errors"] if words in e["message"]]
+        assert [e["message"] for e in errors] == [prefix + words]
+        assert (errors[0].get("location") or errors[0])["line"] == at
+        assert len(_drawn(graph)[1]) == 4
+
+
+def _line_of(path: str, text: str, last: bool = False) -> int:
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    found = [at for at, line in enumerate(lines, 1) if text in line]
+    return found[-1 if last else 0]
+
+
+BASE = """
+@task
+class Base:
+    @action(consumes={"In": 1}, produces={"Named": 1})
+    def go(self, x: str) -> str:
+        return x.upper()
+
+
+@task
+class Kid(Base):
+    class Ports:
+        In = Port[str](direction="in")
+        Out = Port[str](direction="out", name="Named")
+
+
+@workflow(inputs={"Go": str}, outputs={"R": str})
+def flow():
+    k = MADE()
+"""
+
+
+def test_an_action_of_a_base_may_name_the_ports_of_a_subclass(tmp_path: Path) -> None:
+    """A base class that is a task runs by the ports of the class of the
+    node: nothing is said of the base alone, nor in a drawing."""
+    joined = '    connect("Go", k.In)\n    connect(k.Out, "R")\n'
+    path = _file(tmp_path, BASE.replace("MADE", "Kid") + joined)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _run(path, Go="x") == {"R": ["X"]}
+    for graph in (_static(path), _sidecar(path)):
+        assert "action_key" not in str(graph)
+        assert _drawn(graph)[1] == ['"Go" -> k.In', 'k.Named -> "R"']
+
+    # The base itself, as a node, waits for a port it does not have.
+    path = _file(tmp_path, BASE.replace("MADE", "Base"))
+    words = (
+        "Base.go: consumes={'In': 1} names no port of Base. "
+        "Base has no input port: declare one in its class Ports."
+    )
     with pytest.raises(TypeError) as refused:
         _runtime(path)
     assert str(refused.value) == words
+    assert words in str(_sidecar(path)["errors"])
 
-
-def test_an_action_with_no_input_to_name_says_so(tmp_path: Path) -> None:
-    path = _file(
-        tmp_path,
-        """
-        @task
-        class Source:
-            class Ports:
-                Out = Port[str](direction="out")
-
-            @action(consumes={"In": 1}, produces={"Out": 1})
-            def go(self, x: str) -> str:
-                return x
-
-
-        @workflow
-        def flow():
-            s = Source()
-        """,
-    )
+    # Its keys, held to the ports of a subclass that has others.
+    path = _file(tmp_path, BASE.replace("MADE", "Kid").replace("        In = ", "        Text = "))
+    words = "Kid.go: consumes={'In': 1} names no port of Kid. Its input port is 'Text'."
     with pytest.raises(TypeError) as refused:
         _runtime(path)
-    assert str(refused.value) == (
-        "Source.go: consumes={'In': 1} names no port of Source. "
-        "Source has no input port: declare one in its class Ports."
-    )
+    assert str(refused.value) == words
+    assert [e["message"] for e in _sidecar(path)["errors"]] == [words]
+
+
+PARENT = """
+
+@workflow(inputs={"Go": str})
+def flow():
+    c = child()
+    connect("Go", c.In)
+"""
+
+
+def test_a_node_of_a_nested_workflow_is_held_to_its_keys(tmp_path: Path) -> None:
+    child = _keys(consumes='{"Nope": 1}').replace("def flow():", "def child():")
+    path = _file(tmp_path, child + PARENT)
+    with pytest.raises(TypeError) as refused:
+        _run(path, Go="x")
+    assert str(refused.value).startswith("Shown.go: consumes={'Nope': 1} names no port of Shown.")
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_drawing_says_nothing_of_keys_it_cannot_read(tmp_path: Path) -> None:
+    """What only a run knows: keys or a port's name written by a name, an
+    action that a second one of its name or another decorator takes away."""
+    wrong = _keys(consumes='{"Nope": 1}')
+    at_action = "    @action(consumes={"
+    assert "action_key" in str(_sidecar(_file(tmp_path, wrong)))
+    for above, old, new in (
+        ('KEYS = {"X": 1, "B": 1}\n', '{"Nope": 1}', "KEYS"),
+        ('KEYS = {"X": 1, "B": 1}\n', '{"Nope": 1}', "{**KEYS}"),
+        ('NAME = "Nope"\n', 'direction="in", name="X"', 'direction="in", name=NAME'),
+        ("", "@workflow(", "    def go(self): ...\n\n\n@workflow("),
+        ("", "@workflow(", "    go = None\n\n\n@workflow("),
+        ("def other(made): ...\n", at_action, f"    @other\n{at_action}"),
+    ):
+        assert old in wrong
+        path = _file(tmp_path, above + wrong.replace(old, new, 1))
+        assert "action_key" not in str(_sidecar(path)), new
+
+
+def test_a_drawing_says_the_keys_of_an_own_action_whatever_its_bases_have(tmp_path: Path) -> None:
+    wrong = _keys(consumes='{"Nope": 1}')
+    for above, bases in (
+        ("import not_installed\n", "not_installed.Base"),
+        ("class One: ...\nclass Two: ...\n", "One, Two"),
+    ):
+        text = above + wrong.replace("class Shown:", f"class Shown({bases}):")
+        assert "action_key" in str(_sidecar(_file(tmp_path, text))), bases
+
+
+def test_a_node_that_runs_no_action_is_not_held_to_its_keys(tmp_path: Path) -> None:
+    """An agent fires by its transport, so an action of its class with such
+    a key takes nothing from it."""
+    text = _keys(consumes='{"Nope": 1}').replace("@task", '@agent(transport="mock")')
+    path = _file(tmp_path, "from wfpy import agent\n" + text)
+    assert [n["label"] for n in _runtime(path)["nodes"] if n["label"] == "n"]
+    for graph in (_static(path), _sidecar(path)):
+        assert "action_key" not in str(graph)
+
+
+def test_a_warning_of_a_key_may_be_made_an_error(tmp_path: Path) -> None:
+    path = _file(tmp_path, _keys(produces='{"Nope": 1, "D": 1}'))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="^Shown.go: produces=.'Nope': 1. names no port"):
+            _runtime(path)
 
 
 @pytest.mark.parametrize(
@@ -634,7 +760,15 @@ def test_a_key_of_produces_that_names_no_output_is_warned_of(
     path = _file(tmp_path, _keys(produces=produces))
     with pytest.warns(UserWarning) as warned:
         assert _run(path, In="x", Other="b")
-    assert words in [str(w.message) for w in warned]
+    assert [(w.lineno, str(w.message)) for w in warned if "produces" in str(w.message)] == [
+        (_line_of(path, "@action(consumes={", last=True), words)
+    ]
+    for graph, flags in ((_static(path), "meta"), (_sidecar(path), "metadata")):
+        node = next(n for n in graph["nodes"] if (n.get("label") or n["id"]) == "n")
+        assert [(d["severity"], d["message"]) for d in node[flags]["diagnostics"]] == [
+            ("warning", words)
+        ]
+        assert not node[flags].get("isErrored")
 
 
 def test_a_port_of_no_direction_is_read_by_its_action(tmp_path: Path) -> None:
@@ -662,6 +796,7 @@ def test_a_port_of_no_direction_is_read_by_its_action(tmp_path: Path) -> None:
         """,
     )
     assert _run(path, In="x") == {"R": ["x"]}
+    assert "action_key" not in str(_sidecar(path))
 
 
 def test_the_edits_read_an_actions_keys_as_a_run_does(tmp_path: Path) -> None:

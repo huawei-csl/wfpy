@@ -47,10 +47,11 @@ from wfpy.graph import (
     duplicate_connection_refusal,
     second_producer_notice,
 )
+from wfpy._action_keys import CODE as ACTION_KEY
+from wfpy._action_keys import port_of_key, rows_declared, static_key_faults
 from wfpy._source_text import python_literal, writable_between
 from wfpy.types import (
     ResourceNames,
-    port_of_key,
     port_side_by_name,
     port_without_direction_notice,
     resource_names,
@@ -5863,7 +5864,12 @@ class RewriteEngine:
         fault is in are flagged. No error is lost in a drawing that looks
         whole."""
         from wfpy._agent_source import static_agent
-        from wfpy._project_index import ProjectIndex, declared_as, declared_ports
+        from wfpy._project_index import (
+            ProjectIndex,
+            declared_as,
+            declared_ports,
+            reads_every_port,
+        )
 
         # One reading of the project for the module as it stands: a graph
         # with nested workflows of this file comes back here once for each.
@@ -5974,6 +5980,28 @@ class RewriteEngine:
                 if "location" in entry:
                     notice["location"] = dict(entry["location"])
                 notices.append(notice)
+            # A repaired text may lack the line a port is declared on.
+            whole = by_its_name and not self.faults and not index.faults
+            if whole and reads_every_port(index, self.file_path, ref):
+                # A key of an action that names no port of the class: a run
+                # refuses the node, or warns, in these words
+                # (`_action_keys.check_node`).
+                for wrong, written_in, line in static_key_faults(
+                    index, defined[ref][1], defined[ref][0], declared_by_ref[ref]
+                ):
+                    of_file = str(Path(written_in).resolve())
+                    said_of_key: dict[str, Any] = {
+                        "severity": "error" if wrong.refused else "warning",
+                        "code": ACTION_KEY,
+                        "message": wrong.message,
+                        "location": {
+                            "file": self.file_path if of_file == here else of_file,
+                            "line": line,
+                        },
+                    }
+                    notices.append(said_of_key)
+                    if wrong.refused:
+                        refusals.setdefault(wrong.message, copy.deepcopy(said_of_key))
             if defined[ref] is not None:
                 # The runtime warns of a class whose inferred action drops
                 # what it returns when the class is made
@@ -6086,7 +6114,8 @@ class RewriteEngine:
                 if name.isidentifier() and last_of.get(name) is node and not node.get("unnamed"):
                     node["label"] = name
 
-        # A class wfpy refuses is an error of the graph too, once a class.
+        # A class wfpy refuses, or a node of it, is an error of the graph
+        # too, once a class.
         elsewhere: list[dict[str, Any]] = list(refusals.values())
         faulty: dict[Path, dict[str, list[Any]]] = {}
         reported: set[tuple[Path, str]] = set()
@@ -8636,7 +8665,7 @@ class RewriteEngine:
         from wfpy._project_index import declared_ports
 
         declared = declared_ports(self._project(), self.file_path, cls.name.value) or []
-        rows = [(str(p["attr"]), str(p["name"]), str(p["direction"])) for p in declared]
+        rows = rows_declared(declared)
         if not any(row[0] == port for row in rows):
             return lambda key, _side: key == port  # a class the reading does not follow
 

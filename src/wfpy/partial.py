@@ -4,6 +4,7 @@ import ast
 from dataclasses import dataclass
 from typing import Any
 
+from wfpy._action_keys import CODE as ACTION_KEY
 from wfpy._graph_export import port_id
 from wfpy._static_plan import static_graph_document
 from wfpy._source_bytes import lenient_text
@@ -153,6 +154,7 @@ def _build_from_real_module(
     flagged after export.
     """
     graph = WorkflowGraph(name=workflow_name or target_fn.name or "workflow")
+    graph.drawing = True
     failed_connects: list[dict[str, Any]] = []
 
     # Shared namespace seeded from the module globals, used as both globals and
@@ -203,6 +205,16 @@ def _build_from_real_module(
         {name: ns[name] for name in body.first if name in ns and name not in body.not_local},
         body,
     )
+    for record in graph.actors.values():
+        if record.refused is not None:
+            made = getattr(record.instance, "_wfpy_source", None) or {}
+            errors.append(
+                PartialError(
+                    message=f"TypeError: {record.refused}",
+                    file=file_path,
+                    line=record.made_at[0] if record.made_at else made.get("line"),
+                )
+            )
 
     return graph, failed_connects
 
@@ -658,6 +670,15 @@ def _finalize_graph(
     file_path: str | None = None,
 ) -> dict[str, Any]:
     data = export_graph_json(graph)
+    refused = {name: record.refused for name, record in graph.actors.items() if record.refused}
+    for node in data["graph"]["nodes"]:
+        if node.get("label") in refused:
+            message = refused[node["label"]]
+            meta = node.setdefault("meta", {})
+            meta.setdefault("diagnostics", []).append(
+                {"severity": "error", "code": ACTION_KEY, "message": message}
+            )
+            meta.update(isErrored=True, errorMessage=message)
     if failed_connects:
         _apply_node_flags(data, failed_connects, errors, file_path)
     data["partial"] = partial

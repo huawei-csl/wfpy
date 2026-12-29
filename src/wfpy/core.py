@@ -14,14 +14,12 @@ import sys as _sys
 from pathlib import Path as _Path
 from typing import Any, Callable
 
+from wfpy._action_keys import keys_by_name, rows_of
 from wfpy.types import (
     PortDescriptor,
     PortInstance,
     Resource,
     extract_ports,
-    key_fault,
-    key_given_twice,
-    port_of_key,
 )
 
 __all__ = [
@@ -521,39 +519,17 @@ def _infer_direction(
     return inputs, outputs
 
 
-def _name_the_ports(cls: type, adef: ActionDef, ports: dict[str, PortDescriptor]) -> None:
+def _name_the_ports(adef: ActionDef, ports: dict[str, PortDescriptor]) -> None:
     """Make each key of the action's ``consumes`` and ``produces`` the name
-    of its port, which its queues have: a key is written with that name or
-    with the port's attribute (`types.port_of_key`), as an end of a
-    connection is. A key of ``consumes`` that names no input is refused here,
-    since such an action never fires. One of ``produces`` that names no
-    output is kept, and warned of (`_dropped_values.say_of_the_class`): the
-    action fires."""
-    rows = [(attr, pd.name or pd.attr_name, pd.direction) for attr, pd in ports.items()]
-    names = {attr: name for attr, name, _direction in rows}
-    where = f"{cls.__name__}.{adef.name}"
+    of its port, which its queues have (`_action_keys.keys_by_name`). A key
+    that names no port of this class is kept: a subclass may declare it, and
+    it is a node of the class that is held to its keys
+    (`_action_keys.check_node`)."""
+    rows = rows_of(ports)
     if isinstance(adef.consumes, dict):
-        consumed: dict[str, int] = {}
-        written: dict[str, str] = {}
-        for key, count in adef.consumes.items():
-            attr = port_of_key(key, "in", rows)
-            if attr is None:
-                raise TypeError(key_fault(where, "consumes", key, count, rows))
-            name = names[attr]
-            if name in written:
-                raise TypeError(key_given_twice(where, "consumes", written[name], key, name))
-            written[name] = key
-            consumed[name] = count
-        adef.consumes = consumed
+        adef.consumes = keys_by_name(adef.consumes, "in", rows)
     if isinstance(adef.produces, dict):
-        produced: dict[str, int] = {}
-        for key, count in adef.produces.items():
-            attr = port_of_key(key, "out", rows)
-            name = key if attr is None else names[attr]
-            # Two keys of one port: the one that is its name has it.
-            taken = name in produced or (name != key and name in adef.produces)
-            produced[key if taken else name] = count
-        adef.produces = produced
+        adef.produces = keys_by_name(adef.produces, "out", rows)
 
 
 def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[ActionDef]:
@@ -586,7 +562,7 @@ def _collect_actions(cls: type, ports: dict[str, PortDescriptor]) -> list[Action
 
     if actions:
         for adef in actions:
-            _name_the_ports(cls, adef, ports)
+            _name_the_ports(adef, ports)
         return actions
 
     # Check for a single method named "action"
@@ -888,8 +864,13 @@ def _task(cls: type) -> type:
                 from wfpy.graph import note_made_without_a_graph
 
                 note_made_without_a_graph(self)
-        except Exception:
-            pass
+        except Exception as exc:
+            from wfpy._validation_runtime import refusal
+
+            # What the graph refuses of the class, or warns of where a
+            # warning is an error, is the person's to read.
+            if refusal(exc) is not None or isinstance(exc, Warning):
+                raise
 
         _try_capture_instance_name(self)
 
