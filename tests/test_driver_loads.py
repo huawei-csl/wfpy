@@ -1,10 +1,11 @@
 """Which processes load the driver of diffusers (`engines/diffusers/driver.py`).
 
 wfpy runs with no driver for a model of any other engine: its run, the check
-before it, `wfpy models needed`, `models list --check` and `models pull` load
-the driver's text in no process, wfpy's own included. A model of the driver
-loads it in its own process, in a download from the hub, in wfpy for the notes
-of its cache, and in the host for a check that those notes answer.
+before it, `wfpy models needed`, `models list --check`, `models pull` and
+`wfpy engines check` load the driver's text in no process, wfpy's own
+included. A model of the driver loads it in its own process, in a download
+from the hub, in wfpy for the notes of its cache, and in the host for a check
+that those notes answer.
 
 Each command runs in a wfpy of its own, and the driver's loader says each load
 itself (``WFPY_DRIVER_TRACE``): a test's process may hold the driver already.
@@ -106,9 +107,15 @@ def test_a_model_of_another_engine_loads_the_driver_in_no_process(
         ["models", "list", "--check"],
         ["models", "needed", source],
         ["models", "pull", "m"],
+        ["engines", "list"],
+        ["engines", "check", engine],
         _run_argv(source, tmp_path / "out"),
     ):
         assert _loads(tmp_path, source, *argv) == {}, argv
+    # The check that loads its model. The tones' engine fails in it: it has
+    # no steps, and makes no use of its seed.
+    real = ["engines", "check", engine, "--real"]
+    assert _loads(tmp_path, source, *real, status=int(engine == "tones")) == {}
     # The run was one: its model loaded and made its file in a process of
     # its host's.
     assert len(_made(tmp_path / "out", ext)) == 1
