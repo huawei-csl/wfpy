@@ -6,13 +6,11 @@ import dataclasses
 import logging
 import os
 import uuid
-from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from wfpy._agent_io_runtime import reply_ends_record
-from wfpy._agent_validation_runtime import _is_resource_type
 from wfpy._plan_outputs_runtime import _serialize_non_file_outputs, _serialize_value
 from wfpy._run_event_stream import RunEventStream
 from wfpy._run_artifacts import (
@@ -29,7 +27,6 @@ from wfpy._run_artifacts import (
     _ViewerOverlayWriter,
     _write_text_atomic,
 )
-from wfpy.types import Resource
 
 logger = logging.getLogger("wfpy")
 
@@ -73,60 +70,6 @@ def _format_bytes(n: int) -> str:
         return f"{n / 1024:.1f} KB"
     else:
         return f"{n / (1024 * 1024):.1f} MB"
-
-
-def files_of_viewers(plan: Any, run_out_dir: Path) -> list[str]:
-    """The files the viewers of a finished run were given, a line for each,
-    ``<viewer's instance path>: <file>``, in the order of the graph.
-
-    From what the run keeps: its journal (each token a firing put on a
-    viewer's connection), and where that does not hold them all (a run
-    without a queue trace, a file that comes from the run's inputs, from a
-    nested workflow's own input or from a ``loop``) the last token of the
-    connection, which ``run.wf-viewer.json`` has and an IDE opens; its line
-    says it is the last where there were more. A run resumed from a
-    checkpoint keeps its own firings alone, so it says those given since.
-    Text is no file, and neither is a path at which nothing is."""
-    from wfpy._journal_runtime import tokens_of
-
-    given = list(_viewer_inputs(plan))
-    kept: dict[tuple[str, str], tuple[int, list[Any]]] = {}
-    if given:
-        try:
-            kept = tokens_of(run_out_dir, {(where, queue_id) for _, where, queue_id, *_ in given})
-        except Exception:  # noqa: BLE001 - a finished run fails for nothing said of it
-            pass  # no journal, or not one to read: the last tokens say it
-    lines: dict[str, None] = {}  # a file given twice is one line
-    for viewer, where, queue_id, declared, last in given:
-        taken, tokens = kept.get((where, queue_id), (0, []))
-        whole = len(tokens) == taken
-        note = f" (the last of {taken})" if taken > 1 and not whole else ""
-        for token in tokens if whole and tokens else [last]:
-            if isinstance(token, Resource):
-                token = token.path
-            elif not (isinstance(token, Path) or (declared and isinstance(token, str))):
-                continue
-            if token and os.path.exists(token):
-                lines.setdefault(f"{viewer}: {os.path.abspath(token)}{note}")
-    return list(lines)
-
-
-def _viewer_inputs(plan: Any) -> Iterator[tuple[str, str, str, bool, Any]]:
-    """Each connection into a viewer, at any depth: the viewer's instance
-    path, the instance path of its plan, the queue's id, whether the port is
-    declared a file's, and the connection's last token."""
-    where = "/".join(plan.overlay_path_prefix)
-    for actor in plan.actors:
-        if actor.kind == "viewer":
-            for port_name, queues in actor.in_queues.items():
-                port = actor.meta.input_ports.get(port_name)
-                declared = port is not None and _is_resource_type(port.port_type)
-                for queue in queues:
-                    last = plan.edge_last_token_by_queue_id.get(queue.id)
-                    path = "/".join([*plan.overlay_path_prefix, actor.name])
-                    yield path, where, queue.id, declared, last
-        elif actor.kind == "workflow" and actor.sub_plan:
-            yield from _viewer_inputs(actor.sub_plan)
 
 
 def _setup_run_writers(

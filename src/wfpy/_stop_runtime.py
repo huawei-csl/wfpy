@@ -56,9 +56,12 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from wfpy._stdio_runtime import say
+
+if TYPE_CHECKING:
+    from wfpy._viewer_files import ViewerFiles
 
 #: The longest the main thread sleeps between two looks at the run: the
 #: time a request takes to be seen when the signal woke another thread.
@@ -108,11 +111,11 @@ class the_process_is_the_run:  # noqa: N801 - a context manager, read as a phras
     its ``run()``. A stop at once then ends the model hosts and the
     processes the process started; without it, none. What it gives holds
     what ``wfpy run`` says at the end of a finished run beside its outputs:
-    ``viewer_files``, a line for each file its viewers were given
-    (`_run_finalization.files_of_viewers`)."""
+    ``viewer_files``, the files its viewers were given, which ``run()`` puts
+    there before the first firing (`_viewer_files.ViewerFiles`)."""
 
     def __init__(self) -> None:
-        self.viewer_files: list[str] = []
+        self.viewer_files: ViewerFiles | None = None
 
     def __enter__(self) -> the_process_is_the_run:
         self._token = _PROCESS_IS_THE_RUN.set(self)

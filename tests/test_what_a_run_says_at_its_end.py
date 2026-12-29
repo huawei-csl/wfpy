@@ -1,8 +1,8 @@
 """What ``wfpy run`` prints of a run: at its end, the files its viewers were
-given and its outputs (`cli._print_outputs`,
-`_run_finalization.files_of_viewers`), and at an agent's firing, the file it
-is given (`runner._step_agent`). Each row is a run of its own process, read
-as a person or a program reads it."""
+given (`_viewer_files`) and its outputs (`cli._print_outputs`), and at an
+agent's firing, the file it is given (`runner._step_agent`). Each row is a run
+of its own process, read as a person or a program reads it; the last ones ask
+which firings leave a file, in this process."""
 
 from __future__ import annotations
 
@@ -17,15 +17,19 @@ from typing import Any
 
 import pytest
 
-from wfpy import _model_host
+import wfpy
+from wfpy import File, Port, _model_host, _viewer_files, connect, runner, task, viewer, workflow
+from wfpy._stop_runtime import the_process_is_the_run
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 VIEWERS = "=== Files shown by viewers ==="
+SINCE = "=== Files shown by viewers since the run was resumed ==="
 OUTPUTS = "=== Workflow outputs ==="
 
 #: Nodes of every shape: `Write` makes a file and a text of a word, `Thrice`
-#: gives a word three times.
+#: gives a word three times, `Name` makes a file of a name given with its
+#: escapes, and `once_shown` returns once `show_file` has fired.
 NODES = """\
 import wfpy
 from wfpy import (
@@ -69,6 +73,29 @@ class Thrice:
         return f"{self.word}{self.given}"
 
 
+@task
+class Name:
+    class Ports:
+        Name = Port[str](direction="in")
+        Made = Port[File](direction="out")
+
+    @action(consumes={"Name": 1}, produces={"Made": 1})
+    def make(self, Name):
+        path = wfpy.run_out_dir() / "work" / Name.encode().decode("unicode_escape")
+        path.write_text("made")
+        return File(str(path))
+
+
+def once_shown():
+    import time
+
+    journal = wfpy.run_out_dir() / "run.wf-journal.jsonl"
+    until = time.monotonic() + 60
+    while '"show_file"' not in journal.read_text():
+        assert time.monotonic() < until
+        time.sleep(0.01)
+
+
 @viewer
 class Show:
     class Ports:
@@ -81,6 +108,18 @@ class Read:
         In = Port[str](direction="in")
 
 
+"""
+
+#: ``wfpy run`` as a shell starts it: a Ctrl-C is Python's to handle, which a
+#: process started by one in the background would ignore.
+MAIN = """\
+import signal
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+%s
+from wfpy.cli import main
+
+main()
 """
 
 
@@ -97,21 +136,39 @@ class Ran:
 
 @pytest.fixture
 def ran(tmp_path: Path) -> Callable[..., Ran]:
-    """``wfpy run`` of a workflow ``top`` with *body* after the nodes."""
+    """``wfpy run`` of a workflow ``top`` with *body* after the nodes: *first*,
+    code run before it; *env*, variables of its own; *run_id*, its folder."""
 
-    def run(body: str, *args: str) -> Ran:
+    def run(
+        body: str,
+        *args: str,
+        first: str = "",
+        env: dict[str, str] | None = None,
+        run_id: str = "r",
+        out: str = "out",
+    ) -> Ran:
         root = tmp_path / "project"
         root.mkdir(exist_ok=True)
         (root / "pyproject.toml").write_text("")
         (root / "flow.py").write_text(NODES + body, encoding="utf-8")
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("WFPY_", "WF_"))}
-        env.update(PYTHONPATH=str(SRC), XDG_CONFIG_HOME=str(tmp_path / "config"))
-        command = [sys.executable, "-m", "wfpy.cli", "run", "flow.py", "--workflow", "top"]
-        command += ["--out-dir", str(tmp_path / "out"), "--run-id", "r", *args]
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("WFPY_", "WF_"))},
+            "PYTHONPATH": str(SRC),
+            "PYTHONIOENCODING": "utf-8",
+            "XDG_CONFIG_HOME": str(tmp_path / "config"),
+            **(env or {}),
+        }
+        command = [sys.executable, "-c", MAIN % first, "run", "flow.py", "--workflow", "top"]
+        command += ["--out-dir", str(tmp_path / out), "--run-id", run_id, *args]
         done = subprocess.run(
-            command, capture_output=True, text=True, env=env, cwd=root, timeout=120
+            command,
+            capture_output=True,
+            encoding=env["PYTHONIOENCODING"],
+            env=env,
+            cwd=root,
+            timeout=120,
         )
-        return Ran(done, tmp_path / "out" / "r")
+        return Ran(done, tmp_path / out / run_id)
 
     return run
 
@@ -262,38 +319,98 @@ def top():
 """
 
 
-def test_each_file_of_a_viewer_is_said_in_order(ran: Callable[..., Ran]) -> None:
-    """Where the run keeps the last one alone (a nested workflow's own input,
-    whose hand-over the journal does not hold), the line says so."""
-    done = ran(MANY, "-i", "Word=fox")
+@pytest.mark.parametrize("trace", [(), ("--no-queue-trace",)], ids=["trace", "no-trace"])
+def test_each_file_of_a_viewer_is_said_in_order(ran: Callable[..., Ran], trace: Any) -> None:
+    """Whatever the run keeps, and a nested workflow's own input too, whose
+    hand-over is no line of the journal."""
+    done = ran(MANY, "-i", "Word=fox", *trace)
     assert done.code == 0, done.err
     lines = done.end().splitlines()[1:]
     made = [line.split(": ", 1)[1] for line in lines if line.startswith("  show_made: ")]
     assert [Path(path).read_text() for path in made] == ["fox1", "fox2", "fox3"]
-    assert lines[:4] == [
-        f"  show_each: {done.folder / 'work' / 'fox1.txt'}",
-        f"  show_each: {done.folder / 'work' / 'fox2.txt'}",
-        f"  show_each: {done.folder / 'work' / 'fox3.txt'}",
-        f"  nested/from_its_input: {done.folder / 'work' / 'fox3.txt'} (the last of 3)",
+    files = [done.folder / "work" / f"fox{n}.txt" for n in (1, 2, 3)]
+    assert lines[:6] == [
+        *(f"  show_each: {file}" for file in files),
+        *(f"  nested/from_its_input: {file}" for file in files),
     ]
 
 
-def test_a_file_of_a_loop_is_said_by_its_whole_path(ran: Callable[..., Ran]) -> None:
-    """A ``loop`` gives its items as the workflow writes them, here a path of
-    the folder the run is started in, and the run keeps the last one."""
+def test_each_file_of_a_loop_is_said_by_its_whole_path(ran: Callable[..., Ran]) -> None:
+    """A ``loop`` gives its items as the workflow writes them, here paths of
+    the folder the run is started in. The viewer's name is one a file of the
+    run writes escaped."""
     done = ran(
         """\
 @workflow()
 def top():
-    show_item = Show()
+    renommée = Show()
     items = loop([File("flow.py"), File("pyproject.toml")])
     with items:
-        connect(items.item, show_item.In)
+        connect(items.item, renommée.In)
 """
     )
     assert done.code == 0, done.err
-    file = done.folder.parents[1] / "project" / "pyproject.toml"
-    assert done.end() == f"{VIEWERS}\n  show_item: {file} (the last of 2)\n"
+    project = done.folder.parents[1] / "project"
+    assert done.end().splitlines() == [
+        VIEWERS,
+        f"  renommée: {project / 'flow.py'}",
+        f"  renommée: {project / 'pyproject.toml'}",
+    ]
+
+
+def test_each_file_of_a_list_is_said(ran: Callable[..., Ran]) -> None:
+    """Of files in a list of anything, of paths in a list of files; the
+    texts of a list are texts."""
+    done = ran(
+        """\
+@task
+class Several:
+    class Ports:
+        Word = Port[str](direction="in")
+        Mixed = Port[list](direction="out")
+        Paths = Port[list[File]](direction="out")
+
+    @action(consumes={"Word": 1}, produces={"Mixed": 1, "Paths": 1})
+    def make(self, Word):
+        made = []
+        for n in range(3):
+            path = wfpy.run_out_dir() / "work" / f"{Word}{n}.txt"
+            path.write_text(Word)
+            made.append(str(path))
+        return ["a caption", File(made[0]), (File(made[1]), 7), made[2]], made
+
+
+@viewer
+class Mixed:
+    class Ports:
+        In = Port[list](direction="in")
+
+
+@viewer
+class Files:
+    class Ports:
+        In = Port[list[File]](direction="in")
+
+
+@workflow(inputs={"Word": str})
+def top():
+    several = Several()
+    mixed = Mixed()
+    files = Files()
+    connect("Word", several.Word)
+    connect(several.Mixed, mixed.In)
+    connect(several.Paths, files.In)
+""",
+        "-i",
+        "Word=fox",
+    )
+    assert done.code == 0, done.err
+    fox = [done.folder / "work" / f"fox{n}.txt" for n in range(3)]
+    assert done.end().splitlines() == [
+        VIEWERS,
+        *(f"  mixed: {file}" for file in fox[:2]),
+        *(f"  files: {file}" for file in fox),
+    ]
 
 
 def test_what_is_no_file_is_not_said(ran: Callable[..., Ran]) -> None:
@@ -406,37 +523,233 @@ def top():
     assert "the task's own fault" in done.err and "show_file" not in done.err
 
 
-def test_a_journal_nobody_can_read_leaves_the_last_file(
-    ran: Callable[..., Ran], tmp_path: Path
-) -> None:
-    """What is said of a finished run does not fail it."""
-    done = ran(
-        """\
+STOPPED = """\
 @task
-class Spoil:
+class Stop:
     class Ports:
         In = Port[File](direction="in")
+        Out = Port[str](direction="out")
 
-    @action(consumes={"In": 1})
-    def spoil(self, In):
-        journal = wfpy.run_out_dir() / "run.wf-journal.jsonl"
-        journal.unlink()
-        journal.mkdir()
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def stop(self, In):
+        import os, signal
+
+        once_shown()
+        os.kill(os.getpid(), signal.SIGINT)
+        return "stopped"
+
+
+@workflow(inputs={"Word": str}, outputs={"Note": str})
+def top():
+    write = Write()
+    show_file = Show()
+    stop = Stop()
+    after = Write()
+    connect("Word", write.Word)
+    connect(write.Made, show_file.In)
+    connect(write.Made, stop.In)
+    connect(stop.Out, after.Word)
+    connect(after.Note, "Note")
+"""
+
+
+def test_a_run_that_is_stopped_says_neither(ran: Callable[..., Ran]) -> None:
+    """Its viewer had been given its file, too."""
+    done = ran(STOPPED, "-i", "Word=fox")
+    assert "===" not in done.out and "show_file" not in done.err
+    assert done.err.splitlines()[-1].startswith("wfpy: run r stopped")
+
+
+#: A Ctrl-C as the run's record is written: the run has finished.
+AT_THE_END = """\
+import os, time
+from wfpy import _run_finalization, _stop_runtime
+
+write = _run_finalization._persist_run_record
+
+
+def then_a_ctrl_c(plan, *args, **kwargs):
+    write(plan, *args, **kwargs)
+    os.kill(os.getpid(), signal.SIGINT)
+    until = time.monotonic() + 60
+    while not _stop_runtime.in_force(plan.options["_wf_stop"]) and time.monotonic() < until:
+        time.sleep(0.01)
+
+
+_run_finalization._persist_run_record = then_a_ctrl_c
+"""
+
+
+def test_a_finished_run_that_is_stopped_says_both(ran: Callable[..., Ran]) -> None:
+    """A Ctrl-C between its record and its last line: it had finished."""
+    done = ran(BOTH, "-i", "Word=fox", first=AT_THE_END)
+    file = done.folder / "work" / "fox.txt"
+    assert done.end() == (f"{VIEWERS}\n  show_file: {file}\n\n{OUTPUTS}\n  Note: a note of fox\n")
+    assert done.err.splitlines()[-1].startswith("wfpy: run r had finished when it was interrupted")
+
+
+RESUMED = """\
+@task
+class FailsOnce:
+    class Ports:
+        In = Port[File](direction="in")
+        Out = Port[File](direction="out")
+
+    @action(consumes={"In": 1}, produces={"Out": 1})
+    def pass_on(self, In):
+        import os
+
+        if In.path.endswith("fox2.txt") and "FAILS" in os.environ:
+            once_shown()
+            raise RuntimeError("the second")
+        return In
 
 
 @workflow(inputs={"Word": str})
 def top():
+    thrice = Thrice()
     write = Write()
-    spoil = Spoil()
+    fails = FailsOnce()
     show_file = Show()
-    connect("Word", write.Word)
-    connect(write.Made, spoil.In)
-    connect(write.Made, show_file.In)
-""",
-        "-i",
-        "Word=fox",
-    )
+    connect("Word", thrice.Word)
+    connect(thrice.Words, write.Word)
+    connect(write.Made, fails.In)
+    connect(fails.Out, show_file.In)
+"""
+
+
+def test_a_resumed_run_says_the_files_it_knows(ran: Callable[..., Ran]) -> None:
+    """From a checkpoint, those since; from the journal, each firing of the
+    run that failed is replayed, and all are said. (The third file is the
+    failed run's or the resumed one's, as its task fired before the failure
+    or not.)"""
+
+    def said(done: Ran) -> list[str]:
+        assert done.code == 0, done.err
+        heading, *lines = done.end().splitlines()
+        assert all(line.startswith("  show_file: /") for line in lines)
+        return [heading, *(Path(line).name for line in lines)]
+
+    failed = ran(RESUMED, "-i", "Word=fox", env={"FAILS": "1"})
+    assert failed.code == 1 and "===" not in failed.out
+    resumed = ran(RESUMED, "--resume-from", str(failed.folder), run_id="resumed")
+    assert said(resumed) == [SINCE, "fox2.txt", "fox3.txt"]
+    (failed.folder / "run.wf-checkpoint.json").unlink()
+    continued = ran(RESUMED, "--resume-from", str(failed.folder), run_id="continued")
+    assert said(continued) == [VIEWERS, "fox1.txt", "fox2.txt", "fox3.txt"]
+
+
+VIEWED_NAME = """\
+@workflow(inputs={"Name": str})
+def top():
+    name = Name()
+    show_file = Show()
+    connect("Name", name.Name)
+    connect(name.Made, show_file.In)
+"""
+
+
+@pytest.mark.parametrize(
+    "encoding, name, said",
+    [
+        ("utf-8", r"renard_\xe9.txt", "renard_é.txt"),
+        ("ascii", r"renard_\xe9.txt", r"renard_\xe9.txt"),
+        ("ascii", r"\u72d0.txt", r"\u72d0.txt"),
+        ("cp1252", r"\u72d0\xe9\u20ac.txt", r"\u72d0" + "é€.txt"),
+        ("utf-8", r"not_text_\udcff.txt", r"not_text_\udcff.txt"),
+        (
+            "utf-8",
+            r"fox\n=== Workflow outputs ===\n  Note: forged\t\x1b[31m\x9b\u2028.txt",
+            r"fox\x0a=== Workflow outputs ===\x0a  Note: forged\x09\x1b[31m\x9b\u2028.txt",
+        ),
+    ],
+    ids=["utf-8", "ascii", "ascii-wide", "cp1252", "surrogate", "controls"],
+)
+def test_a_files_name_is_said_on_one_line_whatever_it_holds(
+    ran: Callable[..., Ran], encoding: str, name: str, said: str
+) -> None:
+    done = ran(VIEWED_NAME, "-i", f"Name={name}", env={"PYTHONIOENCODING": encoding})
     assert done.code == 0, done.err
+    assert done.end() == f"{VIEWERS}\n  show_file: {done.folder / 'work'}/{said}\n"
+
+
+FILE_AND_TEXT = """\
+@task
+class Say:
+    class Ports:
+        Name = Port[str](direction="in")
+        Text = Port[str](direction="out")
+
+    @action(consumes={"Name": 1}, produces={"Text": 1})
+    def say(self, Name):
+        return "un renard, \\n\\tune \\u00e9toile"
+
+
+@workflow(inputs={"Name": str}, outputs={"Made": File, "Text": str})
+def top():
+    name = Name()
+    say = Say()
+    connect("Name", name.Name)
+    connect("Name", say.Name)
+    connect(name.Made, "Made")
+    connect(say.Text, "Text")
+"""
+
+
+@pytest.mark.parametrize("encoding, star", [("utf-8", "étoile"), ("ascii", r"\xe9toile")])
+def test_an_outputs_file_is_said_on_one_line_and_its_text_as_it_is(
+    ran: Callable[..., Ran], encoding: str, star: str
+) -> None:
+    """A file's by the same rule as a viewer's (its folder's name is the
+    person's); a text's lines are its own."""
+    env = {"PYTHONIOENCODING": encoding}
+    done = ran(FILE_AND_TEXT, "-i", "Name=fox.txt", env=env, out="wf\nout\x1b[1m")
+    assert done.code == 0, done.err
+    folder = str(done.folder).replace("\n", r"\x0a").replace("\x1b", r"\x1b")
+    end = done.out[done.out.index(OUTPUTS) :]
+    assert end == f"{OUTPUTS}\n  Made: {folder}/Made\n  Text: un renard, \n\tune {star}\n"
+
+
+RUNS_ANOTHER = """\
+@workflow(inputs={"Word": str})
+def inner():
+    write = Write()
+    show_inner = Show()
+    connect("Word", write.Word)
+    connect(write.Made, show_inner.In)
+
+
+@task
+class Runs:
+    class Ports:
+        Word = Port[str](direction="in")
+        Said = Port[str](direction="out")
+
+    @action(consumes={"Word": 1}, produces={"Said": 1})
+    def run(self, Word):
+        wfpy.run(inner, inputs={"Word": "inner"}, out_dir=str(wfpy.run_out_dir() / "inner"))
+        return Word
+
+
+@workflow()
+def top():
+    words = loop(["fox"])
+    with words:
+        runs = Runs()
+        write = Write()
+        show_file = Show()
+        connect(words.item, runs.Word)
+        connect(runs.Said, write.Word)
+        connect(write.Made, show_file.In)
+"""
+
+
+def test_a_run_a_task_starts_says_none_of_its_files(ran: Callable[..., Ran]) -> None:
+    """A `loop`'s body fires on the run's own thread, where what `wfpy run`
+    said of its process is seen by a run started there."""
+    done = ran(RUNS_ANOTHER)
+    assert done.code == 0, done.err
+    assert list(done.folder.glob("inner/*/work/inner.txt"))
     assert done.end() == f"{VIEWERS}\n  show_file: {done.folder / 'work' / 'fox.txt'}\n"
 
 
@@ -497,3 +810,121 @@ def test_a_generation_agents_file_is_not_said_to_be_unread(
     assert judged.endswith("B (image/png, binary: given by path, not read)")
     (shown,) = [line for line in lines if line.startswith("  show_image: ")]
     assert Path(shown.split(": ", 1)[1]).read_bytes().startswith(b"\x89PNG")
+
+
+# ── Which firings leave a file ────────────────────────────────────────────
+
+
+@task
+class Given:
+    class Ports:
+        Out = Port[File](direction="out")
+
+    done: bool = False
+
+    @wfpy.action(consumes={}, produces={"Out": 1})
+    @wfpy.guard(lambda self: not self.done)
+    def give(self) -> File:
+        self.done = True
+        path = wfpy.run_out_dir() / "work" / "given.txt"
+        path.write_text("given")
+        return File(str(path))
+
+
+@viewer
+class Shown:
+    class Ports:
+        In = Port[File](direction="in")
+
+
+@workflow
+def given_and_shown() -> None:
+    given = Given()
+    show = Shown()
+    connect(given.Out, show.In)
+
+
+def _files_after(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, then: Callable[[Any], None]
+) -> list[str]:
+    """The files of a run under ``wfpy run`` whose viewer's firing takes its
+    token, then does *then*."""
+    step = runner._step_viewer
+
+    def fires(actor: Any, plan: Any, *args: Any) -> bool:
+        fired = step(actor, plan, *args)
+        then(plan)
+        return fired
+
+    monkeypatch.setattr(runner, "_step_viewer", fires)
+    with the_process_is_the_run() as process:
+        try:
+            wfpy.run(given_and_shown, out_dir=str(tmp_path / "out"))
+        except RuntimeError as exc:
+            assert "the viewer's own" in str(exc)
+    assert process.viewer_files is not None
+    return [f"{viewer}: {Path(file).name}" for viewer, file in process.viewer_files.said()]
+
+
+def _fails(plan: Any) -> None:
+    raise RuntimeError("the viewer's own fault")
+
+
+@pytest.mark.parametrize(
+    "then, files",
+    [
+        (lambda plan: None, ["show: given.txt"]),
+        (_fails, []),
+        (lambda plan: plan.options["_wf_stop"].cut_at_once(), []),
+    ],
+    ids=["ended", "failed", "cut"],
+)
+def test_only_a_firing_that_ended_leaves_its_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, then: Any, files: list[str]
+) -> None:
+    assert _files_after(monkeypatch, tmp_path, then) == files
+
+
+def test_a_program_that_calls_run_keeps_and_prints_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def kept(*args: Any) -> None:
+        raise AssertionError("a library caller's run keeps no files")
+
+    monkeypatch.setattr(_viewer_files, "ViewerFiles", kept)
+    assert wfpy.run(given_and_shown, out_dir=str(tmp_path / "out")) == {}
+    assert "===" not in capsys.readouterr().out
+
+
+def test_a_path_of_the_folder_it_was_given_in_is_kept_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A task may change the process's folder before the run ends, or remove
+    the file; an empty path and a list without end are no file."""
+    for name in ("fox.txt", "gone.txt", "owl.txt"):
+        (tmp_path / name).write_text(name)
+    monkeypatch.chdir(tmp_path)
+    definition = given_and_shown._wfpy_workflow  # type: ignore[attr-defined]
+    plan = runner.build_plan(runner._build_workflow_graph(definition), definition)
+    (show,) = [actor for actor in plan.actors if actor.kind == "viewer"]
+    (queue,) = show.in_queues["In"]
+    files = _viewer_files.ViewerFiles(plan)
+    endless: list[Any] = []
+    endless.append(endless)
+    none = ("", File(""), [7] * 100_000, endless)
+    owl: Any = Path("owl.txt")
+    for token in (*none, "fox.txt", File("fox.txt"), "gone.txt", File(owl, ext=".txt")):
+        files.note(plan, show, [(queue, token)])
+    monkeypatch.chdir(tmp_path.parent)
+    (tmp_path / "gone.txt").unlink()
+    assert files.said() == [("show", str(tmp_path / f"{name}.txt")) for name in ("fox", "owl")]
+
+
+def test_a_large_text_is_never_looked_for_as_a_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Half a second for one of 200 MB, at a viewer's firing or a run's end."""
+
+    def exists(path: str) -> bool:
+        raise AssertionError(f"looked for {len(path)} characters")
+
+    monkeypatch.setattr(_viewer_files.os.path, "exists", exists)
+    assert not _viewer_files.is_there("x" * 1_000_000)
