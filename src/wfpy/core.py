@@ -1376,6 +1376,17 @@ def agent(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _ports_by_name(words: list[str], meta: TaskMeta) -> list[str]:
+    """The ports a ``viewer`` annotation gives by `words`, each by the name the
+    graph has for it, by which an editor finds a port of the node. A word is
+    an input's, else an output's; one of no port is given back."""
+    return [
+        named if (named := name_in(word, meta.input_ports)) in meta.input_ports
+        else name_in(word, meta.output_ports)
+        for word in words
+    ]
+
+
 def viewer(
     cls: type | None = None,
     *,
@@ -1411,7 +1422,7 @@ def viewer(
             )
         viewer_annotation: dict[str, Any] = {
             "action": action_name,
-            "inputs": inputs or [],
+            "inputs": _ports_by_name(inputs or [], meta),
         }
         if isinstance(viewType, str) and viewType.strip() != "":
             viewer_annotation["viewType"] = viewType
@@ -1516,14 +1527,8 @@ def streamblocks(
         }
         if isinstance(network, str) and network.strip() != "":
             viewer_annotation["path"] = network
-        # Each port by its name, which the graph has: the IDE finds a port of
-        # the node by it.
         if inputs:
-            given = [name_in(word, meta.input_ports) for word in inputs]
-            viewer_annotation["inputs"] = [
-                name if name in meta.input_ports else name_in(name, meta.output_ports)
-                for name in given
-            ]
+            viewer_annotation["inputs"] = _ports_by_name(inputs, meta)
         elif facade == "design":
             # Fall back to the outputs, since a design's target is what it made.
             viewer_annotation["inputs"] = list(meta.output_ports)

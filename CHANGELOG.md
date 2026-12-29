@@ -1440,8 +1440,9 @@ and Claude Code a turn as well.
   such a connection. A string that names an output of the workflow as the
   source, or an input as the target, is refused too.
 - A `@streamblocks` design whose output has a name of its own says that name in
-  the graph's `viewer` annotation, as its `inputs=` do whichever word they use.
-  It said the attribute, which an editor finds no port of the node by.
+  the graph's `viewer` annotation. So do the `inputs=` of a design and of a
+  `@viewer`, whichever word of the port they are written with. The graph said the
+  attribute, which an editor finds no port of the node by.
 - `deleteEntityPort` takes the port out of its agent's `mock_outputs` and out of
   the `ports` of its `output_validators` and `lsp_servers`, by its name or its
   attribute. It answered `ok` and left them, and the next run of the mock agent
