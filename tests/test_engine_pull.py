@@ -1183,12 +1183,13 @@ def test_a_firing_that_may_not_download_says_the_ways(project: Project, tmp_path
 
 @pytest.mark.parametrize("answer", ["a-page", "refused"])
 def test_a_file_a_server_keeps_back_is_named_with_its_address(
-    project: Project, tmp_path: Path, answer: str
+    project: Project, tmp_path: Path, answer: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A login page in the file's place, or a refusal: the address to open is
-    a field of the run's failure, as the download's process gave it."""
+    a field of the run's failure, as the download's process gave it, and of
+    the end of a pull."""
     page = says(200, PAGE, Content_Type=HTML, Content_Length=len(PAGE))
-    project.server.answers["/net"] = [page if answer == "a-page" else answers(403)]
+    project.server.answers["/net"] = [page if answer == "a-page" else answers(403)] * 2
     with pytest.raises(ModelHostError) as err:
         _run(project.folder, tmp_path / "runs", allow_model_download=True)
     fields = fields_of(err.value)
@@ -1197,6 +1198,11 @@ def test_a_file_a_server_keeps_back_is_named_with_its_address(
     assert fields["address"] == project.server.url("/net")
     assert fields["reason"] in str(err.value)
     assert (fields["address"] in str(err.value)) is (answer == "a-page")
+    status, said = _wfpy(capsys, "models", "pull", "hum", "--json-lines")
+    end = json.loads(said.splitlines()[-1])
+    assert (status, end["outcome"], end["code"]) == (1, "failed", code)
+    assert (end["address"], end["file"]) == (fields["address"], "net.bin")
+    assert "page" not in end
 
 
 def test_a_download_that_fails_says_why_and_loads_nothing(

@@ -2610,6 +2610,9 @@ def test_each_end_of_a_json_lines_pull_writes_the_fields_the_document_names(
     ends["done"] = end("vega")
     whole = end("vega")
     ends["failed"] = end("vega", "--host", "other")
+    # What an editor opens for the person, only where there is one: a gated
+    # model's page, a file that a server keeps back and its address.
+    documented["failed"] -= {"page", "address", "file"}
     for outcome, line in ends.items():
         assert line["outcome"] == outcome, (outcome, line)
         assert set(line) - common == documented[outcome], (outcome, line)

@@ -463,6 +463,14 @@ def test_a_gated_sound_model_says_what_to_do_and_never_the_token(
         "the hub's files were not read. The hub refused the token in WFPY_TEST_SAO_TOKEN"
     )
     assert "hf_not_accepted" not in needed.out + needed.err
+    page = "https://huggingface.co/stabilityai/stable-audio-open-1.0"
+    assert (row["refusedUnreadCode"], row["page"]) == ("no-access", page)
+    # The end of its pull says the page too, beside its message.
+    assert _cli(monkeypatch, "models", "pull", "sao", "--workspace", str(Path(source).parent),
+                "--json-lines") == 1  # fmt: skip
+    end = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (end["outcome"], end["code"], end["page"]) == ("failed", "no-access", page)
+    assert page in end["message"] and not {"address", "file"} & set(end)
     assert _cli(monkeypatch, "models", "inspect", "stabilityai/stable-audio-open-1.0",
                 "--workspace", str(Path(source).parent), "--json") == 0  # fmt: skip
     inspected = json.loads(capsys.readouterr().out)

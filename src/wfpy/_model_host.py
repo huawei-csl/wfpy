@@ -1188,8 +1188,11 @@ class DiffusersEngine(Engine):
                 # configs, no weight fetched.
                 looked = _hub_refusals(self, request, job, label)
                 reply["hubLooked"] = True
-                if isinstance(looked, str):
-                    reply["refusedUnread"] = looked
+                if isinstance(looked, HostError):
+                    reply["refusedUnread"] = looked.message
+                    reply["refusedUnreadCode"] = looked.code
+                    if (looked.parts or {}).get("page"):
+                        reply["page"] = looked.parts["page"]  # type: ignore[index]
                 else:
                     put_refusals(reply, looked)
             _dry_look(self, request, job)
@@ -8304,10 +8307,11 @@ def _hub_shift(
 
 def _hub_refusals(
     engine: Any, request: dict[str, Any], job: Job, label: str
-) -> Refusals | str:
+) -> Refusals | HostError:
     """`refused_before_load` of a model not in the cache, from its
     repository's ``model_index.json`` and configs on the hub, as ``inspect``
-    reads them (no weight fetched); or why they were not read."""
+    reads them (no weight fetched); or why they were not read, as the error
+    a question to the hub ends with (`_hub_failure`)."""
     hub = importlib.import_module("huggingface_hub")
     _keep_off_xet()
     model = str(request.get("model") or "")
@@ -8329,12 +8333,15 @@ def _hub_refusals(
         }
         index = _hub_index(hub, model, commit, token, label)
     except HostError as exc:
-        return f"the hub's files were not read: {exc.message}"
+        why = f"the hub's files were not read: {exc.message}"
+        return HostError(exc.code, why, parts=exc.parts)
     except Exception as exc:  # noqa: BLE001 - not read, said
         if _gated(exc):
             said = gated_said(model, request.get("tokenEnv"), request=request)
-            return f"the hub's files were not read. {said.with_detail(_first_line(exc))}"
-        return f"the hub's files were not read: {_first_line(exc)}"
+            said = said.after("the hub's files were not read. ").with_detail(_first_line(exc))
+            return HostError("no-access", said)
+        code = _hub_failure(exc, model, job.host, request).code
+        return HostError(code, f"the hub's files were not read: {_first_line(exc)}")
 
     def configs() -> tuple[Any, list[Any], Any]:
         read = _hub_configs(hub, model, commit, token, index, sizes)

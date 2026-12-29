@@ -151,7 +151,10 @@ Each has `"v": 1`, `"event"`, `"name"` (the name pulled) and `"kind"`
     `download-failed`, `not-cached`, `unsafe-model`, or `refused` for what
     wfpy refuses before a host is asked) and `message`; exit status 1, or
     exit status 2 for a command line it refuses (`--host` with a model, as
-    the parser's own refusals).
+    the parser's own refusals). Where there is something to open in a browser,
+    beside them: `page`, the page of a gated model on the hub (`no-access`),
+    or `address` and `file`, for a file an engine lists: the address that
+    sent a web page in its place or refused it, and the file's name.
 
 A process that ends without an `end` line was killed: the download did not
 finish. A reader that goes away (closes its end of the pipe: an IDE's window
@@ -420,7 +423,10 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   the hub: a run's check, for every model the run would download, and
   `--sizes`, for every model not here (its index and, where asked, its
   configs); `refusedUnread` says why a look could not be made, and refuses
-  nothing; `hubLooked` is true where the hub was read. A run whose models
+  nothing; beside it, where the hub was asked and gave an error,
+  `refusedUnreadCode` is that error's code (`no-access`, `download-failed`,
+  ...) and `page` the page of a gated model, to open in a browser;
+  `hubLooked` is true where the hub was read. A run whose models
   are all in the cache asks the hub nothing (a model with no note of the
   library's verdict is looked at by its host before the run, in the
   worker its first load then uses). A run offline (`HF_HUB_OFFLINE` in its

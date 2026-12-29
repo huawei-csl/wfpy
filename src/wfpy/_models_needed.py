@@ -524,7 +524,10 @@ def asked(pull: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         at_load["refusedAtLoadParts"] = dict(reply.get("refusedAtLoadParts") or {})
     if isinstance(reply.get("refusedUnread"), str):
         # The hub's configs could not be read: no refusal on a check not made.
-        at_load["refusedUnread"] = reply["refusedUnread"]
+        # The code and the page of it, for an editor (`_failure_fields`).
+        for name in ("refusedUnread", "refusedUnreadCode", "page"):
+            if isinstance(reply.get(name), str):
+                at_load[name] = reply[name]
     if reply.get("hubLooked"):
         at_load["hubLooked"] = True
     if reply.get("cached"):
