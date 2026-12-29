@@ -5370,7 +5370,7 @@ def refused_before_load(
         own = [name, *_component_classes(index)]
         lacking = packages_lacking(own, host_name)
         if lacking is not None:
-            said.add("packages", str(packages_refused(own, label, host_name)), **lacking)
+            said.add("packages", str(packages_refused(own, label, host_name) or ""), **lacking)
     lengths = request.get("seconds")
     if isinstance(lengths, dict) and lengths:
         try:
@@ -5410,7 +5410,7 @@ def refused_before_load(
         lacking = packages_lacking([form], host_name)
         if lacking is not None:
             refusal = packages_refused([form], label, host_name, _TO_VIDEO_FROM_A_PICTURE)
-            said.add(IMAGE_TO_VIDEO, str(refusal), **lacking)
+            said.add(IMAGE_TO_VIDEO, str(refusal or ""), **lacking)
     return said
 
 
