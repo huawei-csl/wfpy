@@ -149,6 +149,32 @@ class Flow:
 """,
         "Flow",
     ),
+    "names that hold what an id is made of": (
+        TASKS
+        + """
+
+@workflow(
+    inputs={"in:p:x": str, "in:Text": str, "Text": str, "a:b": str, "input:Text": str},
+    outputs={"in:p:x": str, "Text": str, "out:p:x": str},
+)
+def child():
+    connect("in:p:x", "in:p:x")
+    connect("Text", "Text")
+    connect("in:Text", "out:p:x")
+
+
+@workflow(
+    inputs={"in:p:x": str, "in:Text": str, "Text": str, "input:Text": str},
+    outputs={"in:p:x": str, "Text": str},
+)
+def parent():
+    a = child()
+    connect("Text", a.Text)
+    connect(a.Text, "Text")
+    connect("in:Text", "in:p:x")
+""",
+        "parent",
+    ),
     "in the scopes of an if_ and a loop": (
         TASKS
         + """
@@ -218,6 +244,16 @@ def _ports(graph: dict[str, Any]) -> list[tuple[str, str, str, str | None]]:
     )
 
 
+def _shared_ids(graph: dict[str, Any]) -> list[str]:
+    """The ids more than one element of the graph has, a node or a port: an
+    editor holds them all by their ids."""
+    ids = Counter(
+        [port["id"] for node in graph["nodes"] for port in node["ports"]]
+        + [node["id"] for node in graph["nodes"]]
+    )
+    return [i for i, count in ids.items() if count > 1]
+
+
 def _ends(graph: dict[str, Any]) -> list[tuple[str, str]]:
     """What each edge joins, by the ports whose ids its ends carry."""
 
@@ -251,8 +287,7 @@ def test_no_two_ports_share_an_id_in_any_reading(tmp_path: Path, form: str) -> N
     }
 
     for reading, graph in readings.items():
-        ids = Counter(port["id"] for node in graph["nodes"] for port in node["ports"])
-        assert [i for i, count in ids.items() if count > 1] == [], reading
+        assert _shared_ids(graph) == [], reading
         # Each end is a port of the graph, an output's at `from`, an input's
         # at `to` (a workflow's own input is where tokens come out, inside it).
         for source, target in _ends(graph):
@@ -267,6 +302,78 @@ def test_no_two_ports_share_an_id_in_any_reading(tmp_path: Path, form: str) -> N
         e["id"] for e in readings["runtime"]["edges"]
     )
     assert sorted(_ends(readings["sidecar"])) == sorted(_ends(readings["runtime"]))
+
+
+@pytest.mark.parametrize(
+    "form",
+    {
+        "a connection written by name=": """
+@task
+class N:
+    class Ports:
+        A = Port[str](direction="in", name="alpha")
+        B = Port[str](direction="out", name="A")
+
+    def action(self, x: str) -> str:
+        return x
+
+
+@workflow(inputs={"Go": str}, outputs={"Out": str})
+def parent():
+    n = N()
+    connect("Go", n.alpha)
+    connect(n.B, "Out")
+""",
+        "two inputs of one name=, and a third with the name the id would have": """
+@task
+class Two:
+    class Ports:
+        A = Port[str](direction="in", name="X")
+        B = Port[str](direction="in", name="X")
+        C = Port[str](direction="in", name="X.A")
+        Out = Port[str](direction="out", name="X")
+
+    def action(self, a: str, b: str, c: str) -> str:
+        return a
+
+
+@workflow(inputs={"Go": str}, outputs={"Out": str})
+def parent():
+    t = Two()
+    connect("Go", t.A)
+    connect("Go", t.B)
+    connect(t.Out, "Out")
+""",
+        "a class workflow with a pair of name=, as a node": """
+@workflow
+class Flow:
+    class Ports:
+        A = Port[str](direction="in", name="Text")
+        B = Port[str](direction="out", name="Text")
+
+    connections = [("Text", "Text")]
+
+
+@workflow(inputs={"Go": str}, outputs={"Out": str})
+def parent():
+    f = Flow()
+    connect("Go", f.Text)
+    connect(f.Text, "Out")
+""",
+    }.items(),
+    ids=lambda form: form[0],
+)
+def test_no_two_ports_share_an_id_in_the_drawing_of_a_file_no_run_takes(
+    tmp_path: Path, form: tuple[str, str]
+) -> None:
+    path = _written(tmp_path, TASKS + form[1])
+    with pytest.raises(Exception):
+        _runtime(path, "parent")
+
+    for graph in (_static(path, "parent"), _sidecar(path, "parent")):
+        assert _shared_ids(graph) == []
+        edges = [edge.get("edgeId", edge["id"]) for edge in graph["edges"]]
+        assert len(_ends(graph)) == len(set(edges)) == form[1].count("connect(")
 
 
 def test_only_a_name_on_both_sides_says_its_side_in_the_runtime_s_graph(tmp_path: Path) -> None:
@@ -327,6 +434,108 @@ def test_a_port_of_a_pair_has_its_own_extension_and_line(tmp_path: Path) -> None
         assert said["wf-output", "in"] == (".webp", declared - 2)
         assert said["workflow", "in"][0] == ".png"
         assert said["workflow", "out"][0] == ".webp"
+
+
+def test_each_port_of_a_class_workflow_has_its_own_extension_and_line(tmp_path: Path) -> None:
+    """Of a pair each side's, and of a port with no direction the declaration's."""
+    path = _written(
+        tmp_path,
+        TASKS
+        + """
+
+@workflow
+class Flow:
+    class Ports:
+        A = Port[File](direction="in", name="Image", ext=".png")
+        B = Port[File](direction="out", name="Image", ext=".webp")
+        Clip = Port[File](ext=".gif")
+        Result = Port[File](ext=".mp4")
+
+    connections = [("Image", "Image"), ("Clip", "Result")]
+""",
+    )
+    lines = path.read_text(encoding="utf-8").splitlines()
+
+    def at(attribute: str) -> int:
+        return next(n for n, line in enumerate(lines, 1) if line.strip().startswith(attribute))
+
+    for graph in (_runtime(path, "Flow"), _static(path, "Flow")):
+        said = {
+            (node["kind"], port["name"]): (port["ext"], port["source"]["line"])
+            for node in graph["nodes"]
+            for port in node["ports"]
+        }
+        assert said == {
+            ("wf-input", "Image"): (".png", at("A = ")),
+            ("wf-output", "Image"): (".webp", at("B = ")),
+            ("wf-input", "Clip"): (".gif", at("Clip = ")),
+            ("wf-output", "Result"): (".mp4", at("Result = ")),
+        }
+
+
+def test_a_port_of_no_direction_beside_one_of_its_name_is_on_the_side_it_is_read_on(
+    tmp_path: Path,
+) -> None:
+    path = _written(
+        tmp_path,
+        TASKS
+        + """
+
+@task
+class Both:
+    class Ports:
+        A = Port[str](name="X")
+        B = Port[str](direction="out", name="X")
+        Result = Port[str]()
+        C = Port[str](direction="in", name="Result")
+
+    @action(consumes={"X": 1}, produces={"X": 1})
+    def go(self, x: str) -> str:
+        return x
+
+
+@workflow(inputs={"Go": str}, outputs={"Out": str, "More": str})
+def parent():
+    b = Both()
+    connect("Go", b.A)
+    connect("Go", b.C)
+    connect(b.B, "Out")
+    connect(b.Result, "More")
+""",
+    )
+    for graph in (_runtime(path, "parent"), _static(path, "parent")):
+        assert [port[0] for port in _ports(graph) if ":b:" in port[0]] == [
+            "port:in:node:scope:root:b:Result",
+            "port:in:node:scope:root:b:X",
+            "port:out:node:scope:root:b:Result",
+            "port:out:node:scope:root:b:X",
+        ]
+        assert [(edge["from"], edge["to"]) for edge in graph["edges"]] == [
+            ("port:wf:input:Go:out", "port:in:node:scope:root:b:X"),
+            ("port:wf:input:Go:out", "port:in:node:scope:root:b:Result"),
+            ("port:out:node:scope:root:b:X", "port:wf:output:Out:in"),
+            ("port:out:node:scope:root:b:Result", "port:wf:output:More:in"),
+        ]
+    assert _shared_ids(_sidecar(path, "parent")) == []
+
+
+def test_a_connection_the_wrong_way_round_draws_no_second_port(tmp_path: Path) -> None:
+    """The class is read: its input at a source is that input, not another
+    port of the name."""
+    path = _written(
+        tmp_path,
+        TASKS
+        + """
+
+@workflow()
+def parent():
+    a = Up()
+    b = Up()
+    connect(a.In, b.In)
+""",
+    )
+    for graph in (_static(path, "parent"), _sidecar(path, "parent")):
+        assert [port[1:3] for port in _ports(graph)] == [("In", "in"), ("Out", "out")] * 2
 
 
 def test_a_pair_only_connections_tell_of_is_two_ports(tmp_path: Path) -> None:
@@ -432,6 +641,169 @@ def test_an_id_at_the_wrong_end_is_refused_not_read_as_the_other_port(
     assert path.read_bytes() == before
 
 
+ODD = (
+    TASKS
+    + """
+
+@workflow(
+    inputs={"in:p:x": str, "Text": str, "Hint": str, "a-b": str, "in": str},
+    outputs={"in:p:x": str, "Text": str},
+)
+def child():
+    pass
+
+
+@workflow(
+    inputs={"in:p:x": str, "in:Text": str, "Text": str, "Go": str},
+    outputs={"in:p:x": str, "Text": str},
+)
+def parent():
+    up = Up()
+    a = child()
+"""
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "written"),
+    [
+        ("wf:in:in:p:x", "n:up:p:In", 'connect("in:p:x", up.In)'),
+        ("wf:in:in:Text", "n:up:p:In", 'connect("in:Text", up.In)'),
+        ("wf:in:Text", "n:up:p:In", 'connect("Text", up.In)'),
+        ("n:up:p:Out", "wf:out:in:p:x", 'connect(up.Out, "in:p:x")'),
+        # An id of a diagram that says no side, and the id of the port's node.
+        ("wf:Text", "n:a:p:Text", 'connect("Text", a.Text)'),
+        ("wf:input:Text", "n:up:p:In", 'connect("Text", up.In)'),
+        ("n:up:p:Out", "wf:output:Text", 'connect(up.Out, "Text")'),
+        ("n:a:out:p:Text", "n:a:p:Hint", "connect(a.Text, a.Hint)"),
+    ],
+)
+def test_an_end_is_read_from_the_port_that_has_the_id(
+    tmp_path: Path, source: str, target: str, written: str
+) -> None:
+    path = _written(tmp_path, ODD)
+
+    answer = _asked(path, "connect", workflow="parent", sourceId=source, targetId=target)
+
+    assert answer.status == "ok", answer.message
+    assert written in _lines(path)
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "code"),
+    [
+        ("wf:out:in:p:x", "n:up:p:In", "invalid_source_direction"),
+        ("n:up:p:Out", "wf:in:in:p:x", "invalid_target_direction"),
+        ("n:a:in:p:in:p:x", "n:up:p:In", "invalid_source_direction"),
+        ("n:up:p:Out", "n:a:out:p:in:p:x", "invalid_target_direction"),
+        # The id says no side; the port that has it does.
+        ("n:a:p:Hint", "n:up:p:In", "invalid_source_direction"),
+        ("a.Hint", "n:up:p:In", "invalid_source_direction"),
+        ("n:up:p:Out", "wf:in:in:Text", "invalid_target_direction"),
+        ("n:up:p:Out", "wf:Go", "invalid_target_direction"),
+        ("n:up:p:Out", "wf:input:Text", "invalid_target_direction"),
+        # Of a diagram drawn when `Hint` was on both sides.
+        ("n:a:out:p:Hint", "n:up:p:In", "invalid_source_direction"),
+        ("n:a:out:p:Text", "n:a:out:p:Hint", "invalid_target_direction"),
+        # A name Python writes only by `getattr`: `n.a-b` would be a subtraction.
+        ("wf:in:Text", "n:a:p:a-b", "invalid_expression"),
+        ("wf:in:Text", "n:a:in:p:in:p:x", "invalid_expression"),
+        ("wf:in:Text", "n:a:p:in", "invalid_expression"),
+    ],
+)
+def test_an_end_that_cannot_be_written_is_refused(
+    tmp_path: Path, source: str, target: str, code: str
+) -> None:
+    path = _written(tmp_path, ODD)
+    before = path.read_bytes()
+
+    for op in ("checkConnection", "connect"):
+        answer = _asked(path, op, workflow="parent", sourceId=source, targetId=target)
+        assert (answer.status, answer.diagnostic["code"]) == ("error", code), op
+        assert code != "invalid_expression" or answer.message.startswith("Python cannot write a.")
+
+    assert path.read_bytes() == before
+
+
+def test_a_side_only_connections_tell_of_refuses_nothing(tmp_path: Path) -> None:
+    path = _written(
+        tmp_path,
+        """
+        from not_installed import enhance
+        from wfpy import connect, workflow
+
+
+        @workflow
+        def parent():
+            n = enhance()
+            connect("Image", n.Image)
+        """,
+    )
+    for ends in (
+        {"sourceId": "n:n:p:Image", "targetId": "wf:Image"},
+        {"sourceId": "wf:in:Image", "targetId": "n:n:p:Mask"},
+    ):
+        answer = _asked(path, "connect", workflow="parent", **ends)
+        assert answer.status == "ok", answer.message
+    assert {'connect(n.Image, "Image")', 'connect("Image", n.Mask)'} <= _lines(path)
+
+
+OUT, TEXT = {"type": "actor", "actor": "a", "port": "Text"}, {"type": "workflow", "name": "Text"}
+
+
+@pytest.mark.parametrize(
+    "ends",
+    [
+        {"from_expr": "a.Text", "to_expr": "b.Hint"},
+        {"from_expr": "a.Text", "to_expr": "b.Text"},
+        {"from_expr": "a.Text", "to_expr": "wf:in:Text"},
+        {"from_expr": "n:a:in:p:Text", "to_expr": "n:b:p:Hint"},
+        {"from_expr": "n:a:out:p:Text", "to_expr": "n:b:p:Hint"},
+        {"from_expr": "a.Text +", "to_expr": "b.Hint"},
+        {"from_expr": "nobody.Text", "to_expr": "b.Hint"},
+        {"from_expr": "a.Text"},
+        {"source": "a.Text", "target": ""},
+        {"source": "a.Text", "target": "b.Hint", "expectedRevision": "0" * 64},
+        {"source": "a.Text", "to_port": {"type": "actor", "actor": "b", "port": "Hint"}},
+        {"from_port": OUT, "to_port": TEXT},
+        {"from_port": TEXT, "to_port": {"type": "actor", "actor": "b", "port": "Hint"}},
+        {"from_port": OUT, "to_port": {"type": "elsewhere"}},
+        {"from_port": TEXT, "to_expr": "b.Hint", "scope_control": "nothing"},
+    ],
+)
+def test_a_connection_is_checked_as_it_is_written(tmp_path: Path, ends: dict[str, Any]) -> None:
+    """`checkConnection` answers what `connect` does to the same request, and
+    writes nothing."""
+    path = _written(tmp_path, PAIR)
+    before = path.read_bytes()
+
+    checked = _asked(path, "checkConnection", workflow="parent", **ends)
+    assert path.read_bytes() == before
+    written = _asked(path, "connect", workflow="parent", **ends)
+
+    assert checked.status == written.status
+    if written.status == "ok":
+        said = checked.diagnostic
+        assert f"connect({said['sourceExpr']}, {said['targetExpr']})" in _lines(path)
+    elif "from_expr" in ends and "to_expr" not in ends or ends.get("target") == "":
+        assert checked.diagnostic["code"] == "parse_error"  # no end at all
+    else:
+        assert (checked.message, checked.diagnostic) == (written.message, written.diagnostic)
+
+
+def test_a_connection_is_checked_as_its_file_is_written(tmp_path: Path) -> None:
+    """A file of another encoding is written only for a caller that says it
+    can take it."""
+    path = tmp_path / "flow.py"
+    path.write_bytes(("# -*- coding: latin-1 -*-\n# é" + PAIR).encode("latin-1"))
+    ends = {"workflow": "parent", "from_expr": "a.Text", "to_expr": "b.Hint"}
+    for more, status in (({}, "error"), ({"nonUtf8Writes": True}, "ok")):
+        checked = _asked(path, "checkConnection", **ends, **more)
+        written = _asked(path, "connect", **ends, **more)
+        assert (checked.status, written.status) == (status, status), checked.message
+        assert status == "ok" or checked.message == written.message
+
+
 def test_a_connection_of_a_pair_is_taken_out_alone(tmp_path: Path) -> None:
     path = _written(tmp_path, PAIR)
 
@@ -460,6 +832,29 @@ def test_renaming_a_name_on_both_sides_is_refused(tmp_path: Path) -> None:
     # A name on one side is renamed as before.
     assert _asked(path, "renameNode", workflow="child", old="Hint", new="Tip").status == "ok"
     assert {'connect("Tip", note.In)', "connect(a.Said, b.Tip)"} <= _lines(path)
+
+
+@pytest.mark.parametrize("ends", ["both", "one"])
+def test_renaming_a_name_only_connections_tell_of(tmp_path: Path, ends: str) -> None:
+    """`inputs=` and `outputs=` leave it out: its sides are its connections'."""
+    path = _written(
+        tmp_path,
+        TASKS
+        + """
+
+@workflow
+def parent():
+    up = Up()
+    connect("Text", up.In)
+"""
+        + ('    connect(up.Out, "Text")\n' if ends == "both" else ""),
+    )
+    answer = _asked(path, "renameNode", workflow="parent", old="Text", new="Words")
+    if ends == "both":
+        assert (answer.status, answer.diagnostic["code"]) == ("error", "ambiguous_port")
+    else:
+        assert answer.status == "ok", answer.message
+        assert 'connect("Words", up.In)' in _lines(path)
 
 
 @pytest.mark.parametrize(

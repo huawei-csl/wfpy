@@ -613,7 +613,7 @@ def _document(
         binding = _Bound(
             line if isinstance(line, int) else 0,
             instance,
-            _names_in_ids(ports),
+            _names_in_ids(name, ports),
         )
         bound.setdefault(name, []).append(binding)
         actor = ActorRecord(
@@ -690,14 +690,16 @@ def _document(
             continue
         drawn = written[str(doc_ids[position])]
         runtime_kind, defined_at, directions = declared[position]
+        owner = str(node.get("id"))
         drawn["ports"] = [
-            _port(port, file_path, directions) for port in node.get("ports") or []
+            _port(owner, port, file_path, directions) for port in node.get("ports") or []
         ]
         both = name_ports(drawn["id"], drawn["ports"])
-        names = _names_in_ids(node.get("ports") or [])
+        names = _names_in_ids(owner, node.get("ports") or [])
         for port, entry in zip(node.get("ports") or [], drawn["ports"]):
-            if names[_attr(port)] != entry["name"]:
-                entry["id"] = port_id(drawn["id"], names[_attr(port)], "", both)
+            shown = names[_attr(owner, port)]
+            if shown != entry["name"]:
+                entry["id"] = port_id(drawn["id"], shown, "", both)
         meta: dict[str, Any] = {"taskKind": runtime_kind}
         if runtime_kind in _KIND_FLAGS:
             meta[_KIND_FLAGS[runtime_kind]] = True
@@ -743,16 +745,22 @@ def _document(
     return document, doc_ids
 
 
-def _names_in_ids(ports: list[dict[str, Any]]) -> dict[str, str]:
-    """What the id of each port of a node of the payload names it by, by its
-    attribute: its name, as in the runtime's graph, and where two ports of
-    one side have one name, a class the runtime refuses, the name and the
-    attribute, so that each is drawn with its own edges."""
-    named = [(str(port.get("direction")), str(port.get("name", _attr(port)))) for port in ports]
-    return {
-        _attr(port): name if named.count((side, name)) == 1 else f"{name}.{_attr(port)}"
-        for port, (side, name) in zip(ports, named)
-    }
+def _names_in_ids(owner: str, ports: list[dict[str, Any]]) -> dict[str, str]:
+    """What the id of each port of node `owner` of the payload names it by,
+    by its attribute: its name, as in the runtime's graph, and where two
+    ports of one side have one name, a class the runtime refuses, the name
+    and the attribute, so that each is drawn with its own edges."""
+    words = [_attr(owner, port) for port in ports]
+    named = [(str(p.get("direction")), str(p.get("name", word))) for p, word in zip(ports, words)]
+    taken = {name for _side, name in named}
+    ids: dict[str, str] = {}
+    for word, (side, name) in zip(words, named):
+        shown = name
+        if named.count((side, name)) > 1:
+            while shown in taken:  # `X.A`, unless a port has that name
+                shown += f".{word}"
+        ids[word] = shown
+    return ids
 
 
 class _Bound:
@@ -775,10 +783,12 @@ def _bound_at(bindings: list[_Bound], line: Any) -> _Bound:
     return bindings[-1]
 
 
-def _attr(port: dict[str, Any]) -> str:
-    """What a connection writes after the dot for a port of the payload: the
-    last part of its id (`n:<node>:p:<port>`, `n:<node>:in:p:<port>`)."""
-    return str(port.get("id", "")).rsplit(":p:", 1)[-1] or str(port.get("name", ""))
+def _attr(owner: str, port: dict[str, Any]) -> str:
+    """What a connection writes after the dot for a port of node `owner` of
+    the payload (`rewrite.port_word`)."""
+    from wfpy.rewrite import port_word
+
+    return port_word(owner, port)
 
 
 def _add_errors_elsewhere(errors: list[dict[str, Any]], payload: dict[str, Any]) -> None:
@@ -834,11 +844,13 @@ def _control_kind(ports: list[dict[str, Any]]) -> str:
     return "loop" if "iter" in names else "if" if "cond" in names else ""
 
 
-def _port(port: dict[str, Any], file_path: str, directions: dict[str, str]) -> dict[str, Any]:
+def _port(
+    owner: str, port: dict[str, Any], file_path: str, directions: dict[str, str]
+) -> dict[str, Any]:
     # The runtime names a port by the name it is declared with
     # (`Port[T](name="...")`), else by its attribute, and gives the direction
     # as it is written: `inout` for one that is not.
-    attr = _attr(port)
+    attr = _attr(owner, port)
     name = str(port.get("name", attr))
     entry: dict[str, Any] = {
         "id": "",  # `name_ports` gives it

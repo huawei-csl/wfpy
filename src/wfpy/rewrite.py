@@ -1725,52 +1725,68 @@ def _end_on_the_port(
             edge["edgeId"] = f"e:{ends[0]['portId']}->{ends[1]['portId']}"
 
 
+def _sided_port_id(owner: str, side: str, word: str) -> str:
+    """The id of a port that says its side: of node `owner`, or of the
+    workflow itself where that is empty."""
+    return f"n:{owner}:{side}:p:{word}" if owner else f"wf:{side}:{word}"
+
+
+def port_word(owner: str, port: dict[str, Any]) -> str:
+    """The word a connection writes for `port` of node `owner` of an exported
+    graph (an empty `owner`: a port of the workflow itself): the attribute of
+    a class's port, the name of a workflow's. It is what the id holds after
+    the part every port of that node begins with, and may be any text of a
+    workflow's port (`a:p:b`), so an id is never split at a `:`."""
+    port_id = str(port.get("id", ""))
+    if not owner:
+        return str(port.get("name", ""))
+    for start in (f"n:{owner}:p:", _sided_port_id(owner, str(port.get("direction")), "")):
+        if port_id.startswith(start):
+            return port_id[len(start) :]
+    return str(port.get("name", ""))
+
+
 def _say_sides(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
     """Make the id of each port its own, in place, once the nodes have their
     ports: where an input and an output share a name, of one node (a nested
     workflow's) or of the workflow itself, the id of each says its side,
     `n:<node>:in:p:<port>` and `wf:in:<port>`, and so does the `portId` of
-    an edge's end there, which its side of the edge tells. Every other id
-    stays as it was (`_graph_export.port_id`, the runtime's graph, the
-    same)."""
-    own_ports: list[tuple[dict[str, Any], str]] = []
-    held_by: list[tuple[str, list[tuple[dict[str, Any], str]]]] = [("", own_ports)]
+    an edge's end there, which its side of the edge tells. A workflow's own
+    port with a `:` in its name says its side too, or `in:Text` would have
+    the id of the input `Text`. Every other id stays as it was
+    (`_graph_export.port_id`, the runtime's graph, the same)."""
+    # Each port of a node, or of the workflow itself (""), with its side of it.
+    held_by: list[tuple[str, list[tuple[dict[str, Any], str]]]] = [("", [])]
     for node in nodes:
         ports = node.get("ports") or []
         if node.get("kind") in ("wf-input", "wf-output"):
             # Its input is where tokens come out of, inside it.
-            own_ports.extend((p, "in" if node["kind"] == "wf-input" else "out") for p in ports)
+            side = "in" if node["kind"] == "wf-input" else "out"
+            held_by[0][1].extend((p, side) for p in ports)
         else:
             held_by.append((str(node.get("id", "")), [(p, str(p.get("direction"))) for p in ports]))
 
-    def sided(port_id: str, side: str) -> str:
-        head, delimiter, name = port_id.rpartition(":p:")
-        return f"{head}:{side}:p:{name}" if delimiter else f"wf:{side}:{port_id[len('wf:') :]}"
-
-    # The ids an input and an output share, which an edge's end may carry.
-    shared: set[str] = set()
-    owners: set[str] = set()
+    sided: set[tuple[str, str]] = set()
     for owner, held in held_by:
         sides: dict[str, set[str]] = {}
         for entry, side in held:
-            sides.setdefault(entry["id"], set()).add(side)
-        both = {port_id for port_id, held_on in sides.items() if len(held_on) > 1}
+            sides.setdefault(port_word(owner, entry), set()).add(side)
+        for word, held_on in sides.items():
+            if len(held_on) > 1 or (not owner and ":" in word):
+                sided.add((owner, word))
         for entry, side in held:
-            if entry["id"] in both:
-                entry["id"] = sided(entry["id"], side)
-        if owner not in owners:
-            # An edge's end on a name bound twice is on the first node of the
-            # name, as `_add_static_ports` has it.
-            owners.add(owner)
-            shared |= both
+            word = port_word(owner, entry)
+            if (owner, word) in sided:
+                entry["id"] = _sided_port_id(owner, side, word)
     for edge in edges:
         source, target = edge.get("from"), edge.get("to")
         if not isinstance(source, dict) or not isinstance(target, dict):
             continue
         for end, node_side, own_side in ((source, "out", "in"), (target, "in", "out")):
-            if end.get("portId") in shared:
-                side = node_side if end.get("kind") == "node" else own_side
-                end["portId"] = sided(str(end["portId"]), side)
+            of_node = end.get("kind") == "node"
+            owner, word = str(end.get("nodeId", "")) if of_node else "", str(end.get("port", ""))
+            if (owner, word) in sided:
+                end["portId"] = _sided_port_id(owner, node_side if of_node else own_side, word)
         if "edgeId" in edge:
             edge["edgeId"] = f"e:{source['portId']}->{target['portId']}"
 
@@ -2544,21 +2560,12 @@ class RewriteEngine:
         # Inside an op: an op another op calls is checked with it, once.
         self._in_op = False
 
-    def save(self) -> None:
-        """Write this file and every other the op edited, all or none.
-
-        Each is checked unchanged on disk before any is written, and each
-        is written to a file beside it first; only then are they put in
-        place. Should staging or putting one in place fail, or be
-        interrupted, the copies are removed (every file of this save's own
-        prefix, so a copy not yet recorded goes too) and those already in
-        place get their old bytes back; the refusal names any it could not
-        restore (`changedFiles`), for the host to undo, and an exception
-        that is not an `OSError` (an interrupt) goes on as it came. What is
-        left, as limits: files a second interrupt stops the restore of, an
-        engine whose revision an interrupt after the last rename leaves
-        stale (its next `save` refuses; a new op reads the files again),
-        and the copies of a process killed outright."""
+    def _ready_to_write(
+        self,
+    ) -> tuple[list[tuple["RewriteEngine", str]], dict[str, SourceFile], list[bytes]]:
+        """The files the op edited, each with its new text, what is on disk of
+        each, and the bytes to write: refused where one was changed since it
+        was read, or where its bytes may not be written (`_encoded`)."""
         engines = ([self] if self._updated else []) + [e for e in self.changed_companions() if e is not self]
         before: dict[str, SourceFile] = {}
         for engine in engines:
@@ -2576,6 +2583,29 @@ class RewriteEngine:
                 )
         written = [(engine, engine.module.code) for engine in engines]
         data = [_encoded(before[engine.file_path], text) for engine, text in written]
+        return written, before, data
+
+    def check_writable(self) -> None:
+        """What `save` refuses before it writes, with nothing written."""
+        self._ready_to_write()
+
+    def save(self) -> None:
+        """Write this file and every other the op edited, all or none.
+
+        Each is checked unchanged on disk before any is written, and each
+        is written to a file beside it first; only then are they put in
+        place. Should staging or putting one in place fail, or be
+        interrupted, the copies are removed (every file of this save's own
+        prefix, so a copy not yet recorded goes too) and those already in
+        place get their old bytes back; the refusal names any it could not
+        restore (`changedFiles`), for the host to undo, and an exception
+        that is not an `OSError` (an interrupt) goes on as it came. What is
+        left, as limits: files a second interrupt stops the restore of, an
+        engine whose revision an interrupt after the last rename leaves
+        stale (its next `save` refuses; a new op reads the files again),
+        and the copies of a process killed outright."""
+        written, before, data = self._ready_to_write()
+        engines = [engine for engine, _text in written]
         # Every copy of this save begins with its own prefix: the handler
         # removes them by it, a copy made and not yet recorded too.
         copies = f"tmp{secrets.token_hex(6)}-"
@@ -3978,6 +4008,63 @@ class RewriteEngine:
                 return f"{control}.{port}"
         raise RewriteError(message="Invalid port spec")
 
+    def end_given(self, given: str, side: str, workflow: str | None = None) -> tuple[str, bool]:
+        """One end of a connection as a request gives it, by an id of the
+        graph this engine draws of `workflow` (`n:b:p:Out`, `wf:in:Text`) or
+        by an expression (`b.Out`): the end as an expression, and whether its
+        port may stand on `side` of a connection, `out` for the source. It
+        may where no declaration says its side.
+
+        An id is read from its start, where its parts are known: what is left
+        is the port, whatever its name holds (a workflow's may be `a:p:b`).
+        The side is the port's own, as it is drawn, and an id that says
+        another one (of a diagram drawn before an edit) is no such port's."""
+        fn, _body = self._get_workflow_body(workflow)
+        text = given.strip()
+        of_node = re.fullmatch(r"n:([^:]+):(?:(in|out):)?p:(.+)", text, re.S)
+        of_workflow = re.fullmatch(r"wf:(?:(in|out|input|output):)?(.+)", text, re.S)
+        said: str | None = None
+        if of_node is not None:
+            owner, said, word = of_node.groups()
+            text = f"{owner}.{word}"
+        elif of_workflow is not None:
+            # An input of the workflow is a source inside it. `wf:input:Text`
+            # is the id of the node that port is drawn on.
+            owner, word = "", of_workflow[2]
+            said = {"in": "out", "input": "out", "out": "in", "output": "in"}.get(of_workflow[1])
+            text = python_literal(word)
+        else:
+            owner, word = _node_and_port(text)
+            if not owner:
+                return text, True
+        if said is not None and said != side:
+            return text, False
+        cached = getattr(self, "_drawn_cache", None)
+        if cached is None or cached[0] is not self.module or cached[1] != workflow:
+            graph = self.export_workflow_graph(workflow=workflow, include_nested=False)
+            cached = self._drawn_cache = (self.module, workflow, graph["nodes"])
+        nodes: list[dict[str, Any]] = cached[2]
+        sides: set[str] = set()
+        for node in nodes:
+            at = "" if node.get("kind") in ("wf-input", "wf-output") else str(node["id"])
+            if at == owner:
+                for port in node.get("ports") or []:
+                    if port_word(at, port) == word:
+                        sides.add(str(port["direction"]))
+        if not sides or side in sides:
+            return text, True
+        # The port is drawn on the other side alone: by its declaration, or
+        # only by the connections written so far, which say nothing more.
+        if not owner:
+            names = self._workflow_port_names(fn)
+            return text, word not in (*names["inputs"], *names["outputs"])
+        from wfpy._project_index import declared_ports
+
+        ref = next(str(node.get("ref", "")) for node in nodes if node["id"] == owner)
+        ports = (declared_ports(self._project(), self.file_path, ref) if ref else None) or []
+        # `declared` is empty for a direction written by a name (`direction=OUT`).
+        return text, not any(port["attr"] == word and port.get("declared", True) for port in ports)
+
     def port_as_written(
         self, expr: str, side: str, workflow: str | None = None, *, shown: bool = False
     ) -> str:
@@ -4050,7 +4137,19 @@ class RewriteEngine:
         found_as = declared_as(index, self.file_path, ref) if ref else None
         workflow = found_as is not None and found_as[0] == "workflow"
         if workflow or (ports and "control" in ports[0]):
-            return [given]  # a construct's port, or a workflow's, is written by its name
+            # A construct's port, or a workflow's, is written by its name.
+            if any(port["name"] == given for port in ports) and (
+                not given.isidentifier() or keyword.iskeyword(given)
+            ):
+                raise RewriteError(
+                    message=(
+                        f"Python cannot write {node}.{given}: {given!r} is not a plain name. "
+                        f"Give this port of {ref} another name, or write the connection in the "
+                        f"file, with getattr({node}, {given!r})"
+                    ),
+                    diagnostic={"code": "invalid_expression", "node": node, "port": given},
+                )
+            return [given]
 
         def attributes(port: dict[str, Any]) -> list[str]:
             return [port["attr"], *port["aliases"]]
@@ -8499,7 +8598,7 @@ class RewriteEngine:
                             self._other_end.add(id(arg.value))
 
             def _unfollowed(self, node: cst.CSTNode) -> None:
-                if self._rename or unfollowed is None or id(node) in self._other_end:
+                if self._rename or unfollowed is None:
                     return
                 text = " ".join(engine.module.code_for_node(node).split())
                 unfollowed.append((text if len(text) <= 60 else text[:57] + "...", engine._line_of(node)))

@@ -76,8 +76,11 @@ file that does not import. It is one a reader can draw:
   workflow may have an input and an output of one name (an image in, an image
   out). Only then does the id say the side: `n:<node>:in:p:<port>` and
   `n:<node>:out:p:<port>` on a node of that workflow, `wf:in:<port>` (its
-  input) and `wf:out:<port>` (its output) inside it. Take the name of a port
-  from its `name`, not from its id.
+  input) and `wf:out:<port>` (its output) inside it. A workflow's own port
+  whose name holds a `:` always says its side (`wf:in:a:b`). Take the name of
+  a port from its `name`, not from its id. This holds for a file no run takes
+  too: two inputs of one class with one `name=`, which wfpy refuses where the
+  class is made, are drawn as two ports, each with an id of its own.
 - A port has a name and an attribute, one word unless the class gives the
   name: `A = Port[str](name="X")` is reached as `node.A`, and drawn, and named
   in an action's `consumes`, as `X`. `name` is the name. The `<port>` of the
@@ -349,7 +352,21 @@ Nothing is guessed. Refused, with the file as it was: a word that is no port
 of the class (`port_not_found`); a name of a class whose ports the sidecar
 cannot read, as one of an installed package, unless a connection of the
 workflow writes it already (`port_not_read`: write the connection in the
-file); and a word that is two ports (`ambiguous_port`).
+file); a word that is two ports (`ambiguous_port`); and a port of a nested
+workflow whose name Python cannot write after a dot, as `a-b` or `in`
+(`invalid_expression`: give the port another name, or write the connection in
+the file with `getattr`).
+
+An end given by an id is the port that has that id, whatever its name holds.
+An id, or an expression, of a port that is declared on the other side is
+refused (`invalid_source_direction`, `invalid_target_direction`), with an id
+of an older drawing that says a side the port no longer has. A side that only
+the connections written so far tell of refuses nothing.
+
+`checkConnection` answers what `connect` would do with the same arguments, in
+the same words and with the same codes, and writes nothing. Its `sourceExpr`
+and `targetExpr` are the two ends as `connect` would write them. It takes
+every form of an end `connect` takes, `expectedRevision` and `nonUtf8Writes`.
 
 #### A file that does not parse
 

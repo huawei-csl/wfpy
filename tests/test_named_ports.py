@@ -544,6 +544,38 @@ def test_the_type_of_a_port_named_by_name_is_changed(tmp_path: Path) -> None:
     assert 'B = Port[int](direction="out", name="X")' in Path(path).read_text(encoding="utf-8")
 
 
+def test_a_node_with_a_pair_is_pasted_with_its_connections(tmp_path: Path) -> None:
+    """What an editor sends for a paste: the node, then each connection by the
+    names it shows."""
+    path = _file(tmp_path, NAMED)
+    assert _edit(path, "createNode", type="Both", name="c") == ["c = Both()"]
+    for source, target, line in (
+        (_end("a", "Out"), _end("c", "X"), "connect(a.Out, c.A)"),
+        (_end("c", "X"), _end("t", "L"), "connect(c.B, t.Left)"),
+    ):
+        said = _ask(path, "checkConnection", from_port=source, to_port=target).diagnostic
+        assert f"connect({said['sourceExpr']}, {said['targetExpr']})" == line
+        assert _edit(path, "connect", from_port=source, to_port=target) == [line]
+    assert _run(path, P="x", Q="q") == {"Res": ["xpb|q"]}
+
+
+def test_one_port_of_a_pair_is_renamed_or_retyped_alone(tmp_path: Path) -> None:
+    path = _file(tmp_path, NAMED + "    connect(a.Out, b.A)\n    connect(b.B, t.Left)\n")
+
+    def edit(op: str, **args: Any) -> None:
+        given = {"entity": "Both", **args}
+        answer = _handle_request({"file": path, "op": f"wfpy.{op}", "args": given})
+        assert answer.status == "ok", answer.message
+
+    edit("renamePort", portDirection="out", portName="B", newValue="Said")
+    edit("updatePortType", portDirection="in", portName="X", newValue="object")
+    text = Path(path).read_text(encoding="utf-8")
+    assert 'A = Port[object](direction="in", name="X")' in text
+    assert 'Said = Port[str](direction="out", name="X")' in text
+    assert "connect(a.Out, b.A)" in text and "connect(b.Said, t.Left)" in text
+    assert _run(path, P="x", Q="q") == {"Res": ["xpb|q"]}
+
+
 @pytest.mark.parametrize(
     ("op", "args"),
     [

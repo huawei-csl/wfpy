@@ -1322,7 +1322,9 @@ and Claude Code a turn as well.
   - Each of the two ports says its own extension and line. Both said those
     of one of them.
   - `connect` and `checkConnection` take these ids and refuse one at the
-    wrong end (an input's as the source), and do not write the other port.
+    wrong end (an input's as the source), and do not write the other port. An
+    end is read from the port that has the id, so a name that holds `:p:` or
+    `in:` is taken for no other port.
   - `renameNode` of such a name of the workflow's own is refused
     (`ambiguous_port`): the request does not say which port, and both were
     renamed. `deletePort` of one of the two is refused only while that one is
@@ -1345,6 +1347,10 @@ and Claude Code a turn as well.
     (`port_not_found`), and a name of a class the sidecar cannot read, as one
     of an installed package, is refused unless the workflow's connections
     already write it (`port_not_read`). Both were written.
+  - `checkConnection` answers what `connect` would do. Given `from_expr` and
+    `to_expr` it answered ok to anything. A nested workflow's input is refused
+    as a source, and its output as a target; both were written, and such a
+    connection carried nothing.
   - `renamePort` and `deleteEntityPort` of a port drawn by its `name=` say
     which attribute it is written as (`named_port`), where they said there was
     no such port. `updatePortType` takes the name. No edit gives a port a
