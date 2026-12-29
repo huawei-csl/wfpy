@@ -486,14 +486,24 @@ _SPECS_LOOK = (
 )
 
 
+#: The longest the look at another interpreter's packages may take.
+SPECS_LOOK_S = 30.0
+
+
 def lacks_a_class_package(spec: Any, seen: dict[str, bool]) -> bool:
     """Whether the interpreter of the host ``spec`` lacks a package a
     pipeline class calls unguarded (`_model_host.CLASS_PACKAGES`), read
     without a host: in this process where it is wfpy's own interpreter,
     else by a look of the standard library in that interpreter (``-I``, as
-    a host runs). One that cannot be asked lacks nothing here: its firing
-    says what it says. ``seen`` keeps each interpreter's answer."""
-    from wfpy import _model_host
+    a host runs), a child started as every child of wfpy is
+    (`_child_group.run`: a session of its own, stdin the null device, held
+    by the warden), bounded by `SPECS_LOOK_S`. A look that cannot start,
+    fails or does not answer within it counts as lacking nothing: the check
+    asks the hub nothing for it, and the model's load says a missing
+    package before any weight is read, as it does where no check ran. A
+    Ctrl-C during the look ends the look's child (the helper kills its
+    group) and is raised. ``seen`` keeps each interpreter's answer."""
+    from wfpy import _child_group, _model_host
     from wfpy._model_host_client import host_python
 
     python = host_python(getattr(spec, "python", None))
@@ -509,9 +519,9 @@ def lacks_a_class_package(spec: Any, seen: dict[str, bool]) -> bool:
         lacking = any(not _model_host._found(m) for m in modules)
     else:
         try:
-            looked = subprocess.run(
+            looked = _child_group.run(
                 [python, "-I", "-c", _SPECS_LOOK, json.dumps(modules)],
-                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=SPECS_LOOK_S,
             )  # fmt: skip
             lacking = looked.returncode == 0 and json.loads(looked.stdout or "[]") != []
         except (OSError, ValueError, subprocess.TimeoutExpired):

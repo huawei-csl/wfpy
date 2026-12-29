@@ -7446,11 +7446,15 @@ def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_ever
     assert not _snapshot(tmp_path, "org/i2v").exists()
     assert not _events(tmp_path, "from_pretrained")
     monkeypatch.chdir(Path(source).parent)
+    # A file of each model's own: one rewritten in place within the second,
+    # at the same size, is read from its stale .pyc.
+    films = {}
     for model in ("hubi", "here"):
-        Path(source).write_text(_film_source(model))
+        films[model] = str(Path(source).parent / f"film_{model}.py")
+        Path(films[model]).write_text(_film_source(model))
         capsys.readouterr()
         for sizes in ((), ("--sizes",)):
-            assert _cli(monkeypatch, "models", "needed", source, "--json", *sizes) == 1, sizes
+            assert _cli(monkeypatch, "models", "needed", films[model], "--json", *sizes) == 1
             said = json.loads(capsys.readouterr().out)
             (row,) = said["needed"]
             assert (said["startsRun"], said["refused"]) == (False, [model]), (sizes, said)
@@ -7468,9 +7472,8 @@ def test_a_text_agent_on_a_class_that_needs_a_missing_package_is_said_alike_ever
     # A host with ftfy: the run's check and `needed` start, the hub unasked.
     _project(tmp_path, stub_python, tables, download=True)
     looked = len(_events(tmp_path, "hub.model_info"))
-    Path(source).write_text(_film_source("hubi"))
     capsys.readouterr()
-    assert _cli(monkeypatch, "models", "needed", source, "--json") == 0
+    assert _cli(monkeypatch, "models", "needed", films["hubi"], "--json") == 0
     said = json.loads(capsys.readouterr().out)
     assert said["startsRun"] is True and "refusals" not in said["needed"][0], said
     assert len(_events(tmp_path, "hub.model_info")) == looked
