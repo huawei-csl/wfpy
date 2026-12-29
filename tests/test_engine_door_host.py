@@ -263,6 +263,7 @@ def test_a_fact_wfpy_cannot_read_is_left_out_and_said(
 def test_a_note_is_one_line_and_runs_nothing(tmp_path: Path, host: ModelHost) -> None:
     reply = _bad(
         host, tmp_path, "tone(job, request)",
+        "sys.stdout = Number(1)",
         r"job.note('a\x1b[31mred\r\n  Error: not wfpy\x9b\udc80\u2028.')",
         "job.note(NoWords())", "job.note('y' * 300_000, once=True)",
     )  # fmt: skip
@@ -406,7 +407,10 @@ def test_a_process_whose_code_closed_its_pipe_is_ended(tmp_path: Path, host: Mod
     folder = _engine(tmp_path / "e", _when_bad("os.closerange(3, 50)", "tone(job, request)"))
     host.request(_load(folder), timeout=30)
     error = _refused(host, _generate(tmp_path, prompt="bad"))
-    assert "ended by signal 9 (SIGKILL) during its generation" in str(error)
+    assert str(error).endswith(
+        "ended by signal 9 (SIGKILL) during its generation, after its code closed the pipe to "
+        "the host"
+    )
     host.request(_load(folder), timeout=30)
     assert host.request(_generate(tmp_path), timeout=30)["outputs"]
 

@@ -1107,12 +1107,12 @@ reads a `cancel` while a generation runs.
 | `{"op": "search", "request": ...}`, `{"op": "inspect", "request": ...}` | the host's `search` and `inspect`, in a process of their own that loads nothing and ends with them: the hub's library and diffusers imported, the hub asked, a dry look asked of the host's downloads (`ask` `download`, `dryRun`) | as the host's |
 | `{"op": "device", "create": ..., "trim": ...}` | the device's figures, its context made first when `create`, and PyTorch's cache given back first when `trim` (when a load first reads its room, when the pool changes while it waits, and before it is let go; and, without `memory_mb`, before another model generates, for an idle process that kept the cache of its own last generation) | `free`, `reserved`, `allocated`, `contextMb`, `contextFrom`, `device`; on `mps`, once the process has asked for room, `free` null, `contextMb` 0, `contextFrom` `mps` and `device`, and no other figure (the room there is `memory_mb`'s, counted from the `figures` of each process's last load, generation or release), and `trim` is not read (the process gives its cache back after each generation and release); on the CPU, or a process that has asked for none, `freeMb` null, and `device` when `create` (the estimate's line names it) |
 | `{"op": "cancel", "target": ...}` | marks request `target` | none |
-| `{"op": "answer", "target": ..., ...}` | the host's answer to an `ask` | none |
+| `{"op": "answer", "target": ..., "number": ..., ...}` | the host's answer to the `ask` of that number: two threads of an engine may ask at once | none |
 
 | event (worker to host) | when |
 | --- | --- |
 | the events of a load, a generation or a pull (`loading`, `step`, `checking`) | as the host's own; the host sends them on to wfpy with the id of wfpy's request |
-| `ask` (`room`, with `weightsMb`, `device`, `lora`, and `contextMb` and `contextFrom` once the worker holds a context) | before a load's or a LoRA's weights go to the device; the host answers once the room is made, or that the worker should make its context first (`context`), or with the error |
+| `ask` (each with its `number`; `room`, with `weightsMb`, `device`, `lora`, and `contextMb` and `contextFrom` once the worker holds a context) | before a load's or a LoRA's weights go to the device; the host answers once the room is made, or that the worker should make its context first (`context`), or with the error |
 | `ask` (`download`, with the request, the cache, the pattern of its partial files there, `partials`, and the folder whose bytes are what it has fetched, `written`) | before a download; the host answers when its download process has ended |
 | `crash` (wfpy's own fake engine only) | the fake engine's `crash_at_step`: the host ends with the status given |
 
@@ -1123,7 +1123,10 @@ what wfpy read of its `engine.toml` (the `engine` of the request): the
 packages and the Python looked for before the code is run, the functions the
 file says it has, the defaults of its options and its listed files. A worker
 reads its requests from a descriptor of its own, and descriptor 0 is the null
-device: a program that an engine starts reads none of them.
+device: a program that an engine starts reads none of them. A process that an
+engine forks has the null device in place of both pipes, since the host reads a
+worker's end as the end of its pipe; a worker whose engine closed the pipe is
+killed after `WORKER_END_S`.
 
 **What it costs, measured on the GV100** (the host's Python 3.14.4, torch
 2.14.1+cu126, diffusers 0.43.0):
@@ -1258,7 +1261,9 @@ and `lora` beside them names the LoRA an error is of, where it is one. `where`
 beside them, `{"file": "engine.py", "line": 12, "function": "load"}`, is the line
 of an engine's own code that failed (engines.md), for whoever writes the engine:
 `file` is its path in the engine's folder, and a file Python cannot read has no
-`function`. The message a person reads does not repeat it.
+`function`. The message a person reads does not repeat it. `ended`, true
+beside `cancelled`, says that the request did not stop by itself, so that its
+model's process was ended; wfpy says so in place of "at the end of a step".
 Each code comes with a message written for the person who reads the run's log:
 
 | code | when |

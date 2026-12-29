@@ -9390,8 +9390,8 @@ def _flush_prints() -> None:
         try:
             if stream is not None:
                 stream.flush()
-        except (OSError, ValueError):
-            pass  # no one reads it, or an engine closed it
+        except Exception:  # noqa: BLE001 - closed, or an engine's own object
+            pass  # a reply is never lost for it
 
 
 def _own_stdin() -> IO[bytes]:
@@ -9765,7 +9765,7 @@ class _Worker:
         return HostError(
             "failed",
             f"model '{self.label}': its process (pid {self.pid}) ended {self.ended or 'unseen'} "
-            f"during its {what}",
+            f"during its {what}{', ' + self.why if self.why else ''}",
         )
 
     def hold_mb(self) -> int:
