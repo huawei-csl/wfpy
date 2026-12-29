@@ -133,6 +133,8 @@ HUB_ANSWER_S = 180.0
 #: not to; with both set it refuses every load.
 WEIGHTS_ONLY_ENV = ("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
 _CHUNK = 65536
+#: How long the last lines of a host's log are waited for (``log_tail``).
+LOG_READ_S = 2.0
 #: The most of a host's log read once the host has ended: a pipe holds 64 KiB,
 #: and 1 MiB at the most a person may give one on Linux.
 _LEFT_IN_THE_PIPE = 1 << 20
@@ -520,6 +522,8 @@ class ModelHost:
         #: ``_finish`` has run: the host has ended, its readers with it.
         self._ended_event = _Latch()
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL)
+        #: How many times the log's reader found nothing more to read.
+        self._log_idle = 0
         self._readers: list[threading.Thread] = []
         # Every event the host sent, counted by kind: tests wait on these, the
         # protocol's own order, rather than on a sleep being long enough.
@@ -1149,8 +1153,11 @@ class ModelHost:
                 if not chunk:
                     return
                 yield chunk
-            elif self._exited():
-                return
+            else:
+                if to_its_end:
+                    self._log_idle += 1
+                if self._exited():
+                    return
         for _ in range(_LEFT_IN_THE_PIPE // _CHUNK if to_its_end else 0):
             try:
                 chunk = os.read(fd, _CHUNK)
@@ -1239,7 +1246,15 @@ class ModelHost:
     def log_tail(self) -> list[str]:
         """The last lines of the host's log (``STDERR_TAIL``): what it and its
         models' processes printed, which ``wfpy run --verbose`` shows as it
-        comes, and the message of a host that died quotes."""
+        comes, and the message of a host that died quotes. What was printed
+        before an answer is in it once the answer has come: the log is another
+        pipe, so its reader is given the time to have read it."""
+        idle, until = self._log_idle, time.monotonic() + LOG_READ_S
+        # Twice: the first may have begun before the answer came.
+        while self._log_idle < idle + 2 and time.monotonic() < until:
+            if not any(reader.is_alive() for reader in self._readers[1:]):
+                break
+            time.sleep(READ_POLL_S / 10)
         with self._guard:
             return list(self._stderr_tail)
 
@@ -2051,7 +2066,7 @@ def _generate_once(
                     "written, and nothing of it was kept"
                 )
             else:
-                how = "cancelled at the end of a step"
+                how = _how_cancelled(ended)
             raise ModelHostInterrupted(f"the run was interrupted; the generation was {how}")
         ended = _stop(host, rid, clock.to_the_end(), both, stop_until)
         if ended is None:
@@ -2063,7 +2078,7 @@ def _generate_once(
             raise ModelHostTimeout(
                 f"took longer than {limit}: it ended after the limit, and its files are removed"
             )
-        raise ModelHostTimeout(f"took longer than {limit} and was cancelled at the end of a step")
+        raise ModelHostTimeout(f"took longer than {limit} and was {_how_cancelled(ended)}")
     except BaseException as exc:
         if not isinstance(exc, Exception):
             # An interrupt raised in this thread's own wait: a firing in a
@@ -2077,6 +2092,14 @@ def _generate_once(
         raise
     finally:
         _drop(host, rid, generations)
+
+
+def _how_cancelled(ended: dict[str, Any]) -> str:
+    """How a cancelled generation ended, from its reply: by itself, or with
+    its model's process (``ended`` of the error)."""
+    if (ended.get("error") or {}).get("ended"):
+        return "cancelled; it did not stop by itself, so its model's process was ended"
+    return "cancelled at the end of a step"
 
 
 def _wait_loaded(host: ModelHost, rid: int, pending: _Pending, stopping: list[bool]) -> _Pending:
