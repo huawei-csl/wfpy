@@ -44,19 +44,22 @@ it prints. Change nothing before both pass.
 ## 3. Change one thing at a time
 
 After each, `wfpy engines check NAME`. It loads no model, says every mistake of
-`engine.toml` with its line, and exits 1 where a check failed.
+`engine.toml` with its line, shows what the code prints, and exits 1 where a check failed.
 
 1. **`engine.toml`: what it makes and takes.** The extensions, the inputs, the options your
-   code reads. An option you do not list is refused before the run. An option you list and
-   do not read is a lie nobody sees: leave it out.
+   code reads, with the `min`, `max` and `values` of the model. An option you do not list is
+   refused before the run. An option you list and do not read does nothing, and nobody is
+   told: leave it out.
 2. **`[[packages]]`:** what a program imports, and what to install.
 3. **`load`:** the script's part before the first call, and what it returns.
 4. **`generate`:** the script's call, once for each of `request["outputs"]`.
-5. **`weights_mb`:** the memory that the load takes, once you have seen it.
+5. **`weights_mb`:** the memory that the load takes. Leave it out at first: with PyTorch, the
+   memory line of `wfpy engines check NAME --real` says what was measured. Write that.
 6. **The files:** listed in `engine.toml` with address, size and sha256, or `look`.
 
 Then ask before `wfpy engines check NAME --real`: it loads the model on their machine and
-makes about ten small files. wfpy downloads nothing for it.
+makes about ten small files, with the fewest steps that `engine.toml` allows. It makes the
+picture, the clip or the sound it needs. wfpy downloads nothing for it.
 
 ## Rules that fail without a word
 
@@ -65,9 +68,10 @@ makes about ten small files. wfpy downloads nothing for it.
   give the demo the seed that the run's line says. Make a generator from it; do not set the
   library's global seed.
 - **Write at `output["path"]` alone.** wfpy checks each file there, then gives it its name.
-  A file you write beside it is left behind.
+  A file you write beside it is left behind, in the person's folder.
 - **The total of `job.step` counts the steps of all the outputs.** Do what they share (the
-  text, the video) once.
+  text, the video) once. If the library makes a file in one call with no callback, call
+  `job.step(number + 1, len(outputs))` once after each file.
 - **Do not catch the stop.** `job.step` raises `job.Cancelled`, which `except Exception`
   catches. Put `except job.Cancelled: raise` before it.
 - **Tell wfpy the memory.** With PyTorch, take the device from `job.torch_device(torch)`.
@@ -86,8 +90,8 @@ makes about ten small files. wfpy downloads nothing for it.
 - **A file of yours is imported with a dot,** `from . import sampling`. `PYTHONPATH` and the
   engine's folder are not on the path.
 - **A program you start must not hold the firing.** Ask `job.cancelled(wait=0.1)` in a loop
-  while it runs, end it at a stop, and give it no session of its own. The guide has the
-  function to copy.
+  while it runs, end it in a `finally`, and give it no session of its own: it would run on
+  after the workflow. The guide has the function to copy.
 
 ## Write for the person
 
@@ -101,7 +105,7 @@ weights come from, how large they are. Tell the person before they fetch anythin
 ## Before you say it works
 
 - `wfpy engines check NAME --real` says `0 failed`. Read the lines `not checked` too: each
-  says what to give it (`--input video=clip.mp4`).
+  says why, and what to give it (`--input video=clip.mp4`).
 - One run of a workflow with an agent on it, and you looked at the file: a check cannot hear
   a sound or see a picture.
 - One file from the library's own example and one from your engine, with the same seed and

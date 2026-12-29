@@ -1,34 +1,27 @@
 """What a file an engine wrote holds, read with the standard library, for
-``wfpy engines check``; and what a graphics card holds for a process."""
+``wfpy engines check``."""
 
 from __future__ import annotations
 
-import array
-import re
 import struct
-import subprocess
 import wave
-import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
+from wfpy import _engines
 
-def on_the_card(pid: int | None) -> int | None:
-    """What the NVIDIA cards hold for a process, in MB; None where nothing
-    says it (another card, no card, a process it does not name)."""
-    try:
-        said = subprocess.run(
-            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        ).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    rows = re.findall(r"^(\d+), *(\d+)$", said, re.M)
-    mine = [int(mb) for who, mb in rows if int(who) == pid]
-    return sum(mine) if mine else None
+#: What is read of a file, by the name `job.wrote` has for it.
+MEASURED = {
+    "seconds": "length",
+    "sampleRate": "rate",
+    "channels": "number of channels",
+    "width": "width",
+    "height": "height",
+    "frames": "number of frames",
+}
+_OF_A_SOUND = ("seconds", "sampleRate", "channels", "samples")
+_OF_A_PICTURE = ("width", "height")
+_OF_A_VIDEO = ("frames", "framesMade", "fps", "fileFps")
 
 
 def begins_as(ext: str, data: bytes) -> bool:
@@ -84,11 +77,47 @@ def facts_of(path: str) -> dict[str, float]:
     head = Path(path).read_bytes()[:24]
     if path.endswith(".png"):
         width, height = struct.unpack(">II", head[16:24])
-    elif path.endswith(".gif"):
+        return {"width": width, "height": height}
+    if path.endswith(".gif"):
         width, height = struct.unpack("<HH", head[6:10])
+        return {"width": width, "height": height, "frames": _gif_frames(Path(path).read_bytes())}
+    return {}
+
+
+def _gif_frames(data: bytes) -> int:
+    def colours(flags: int) -> int:
+        return 3 << (flags & 7) + 1 if flags & 0x80 else 0
+
+    at, count = 13 + colours(data[10]), 0
+    while at < len(data) and data[at] in (0x21, 0x2C):
+        if data[at] == 0x2C:
+            count += 1
+            at += 11 + colours(data[at + 9])
+        else:
+            at += 2
+        while at < len(data) and data[at]:  # its parts, each after its length
+            at += data[at] + 1
+        at += 1
+    return count
+
+
+def strange_facts(kind: str, said: Mapping[str, Any]) -> str:
+    """What an engine reports of a file that such a file does not have; ""
+    where there is none."""
+    wrong: tuple[str, ...]
+    if kind == "audio":
+        what, wrong = "a sound", (*_OF_A_PICTURE, *_OF_A_VIDEO)
+    elif kind == "image":
+        what, wrong = "a picture", (*_OF_A_SOUND, *_OF_A_VIDEO)
     else:
-        return {}
-    return {"width": width, "height": height}
+        return ""
+    has = [
+        f"{key}={said[key]}"
+        for key in wrong
+        # One frame is right of a picture.
+        if said.get(key) is not None and not (key == "frames" and said[key] == 1)
+    ]
+    return f"job.wrote says {_engines._listed(has)} of {what}, which has none." if has else ""
 
 
 def size_said(reply: dict[str, Any]) -> str:
@@ -126,28 +155,3 @@ def content(path: str) -> bytes:
                 break
             at += size
     return data
-
-
-def write_picture(path: str, role: str) -> None:
-    """A picture to give an engine: colours that change across it, or for a
-    mask a white square on black."""
-    side = 256
-    rows = b""
-    for y in range(side):
-        row = array.array("B", [0])
-        for x in range(side):
-            inside = 64 <= x < 192 and 64 <= y < 192
-            row.extend([255 * inside] * 3 if role == "mask" else [x, y, 128])
-        rows += row.tobytes()
-
-    def part(name: bytes, data: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
-        )
-
-    Path(path).write_bytes(
-        b"\x89PNG\r\n\x1a\n"
-        + part(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
-        + part(b"IDAT", zlib.compress(rows))
-        + part(b"IEND", b"")
-    )

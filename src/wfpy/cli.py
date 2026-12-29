@@ -902,6 +902,7 @@ def cmd_engines(args: argparse.Namespace) -> None:
     from wfpy.connectors import SettingRefused
 
     command = args.engines_command
+    sigterm: list[int] = []
     try:
         if command == "list":
             found = _engine_tools.engines(args.workspace)
@@ -918,19 +919,24 @@ def cmd_engines(args: argparse.Namespace) -> None:
         checks: list[_engine_check.Check] = []
         if not args.json:
             print(f"The engine '{aim.name}': {aim.folder}", flush=True)
-        for one in _engine_check.check(
-            aim,
-            model=args.model,
-            host=args.host,
-            real=args.real,
-            given=given,
-            workspace=args.workspace,
-        ):
-            making = checks[-1].kind if checks else ""
-            checks.append(one)
-            if not args.json:
-                print("\n".join(_engine_check.check_lines(one, making)), flush=True)
+        with _engine_check.ended_by_sigterm() as sigterm:
+            for one in _engine_check.check(
+                aim,
+                model=args.model,
+                host=args.host,
+                real=args.real,
+                given=given,
+                workspace=args.workspace,
+                tell=lambda line: print(f"{'':<12} {line}", file=sys.stderr, flush=True),
+            ):
+                making = checks[-1].kind if checks else ""
+                checks.append(one)
+                if not args.json:
+                    print("\n".join(_engine_check.check_lines(one, making)), flush=True)
     except KeyboardInterrupt:
+        if sigterm:
+            print("The check was ended by a SIGTERM.", file=sys.stderr)
+            sys.exit(128 + sigterm[0])
         print("interrupted: the check was stopped", file=sys.stderr)
         _end_as_python_does(again_at_once=False)
     except (_engine_check.NotFound, _engine_tools.NotMade, SettingRefused) as exc:
@@ -2224,8 +2230,9 @@ def main() -> None:
         "--input",
         action="append",
         default=[],
-        metavar="video=FILE",
-        help="With --real: a file the check cannot make itself, video= or sound= (can be repeated)",
+        metavar="ROLE=FILE",
+        help="With --real: a file of yours in place of the one the check makes, video=, sound=, "
+        "reference= or mask= (can be repeated)",
     )
     engines_check.add_argument(
         "--workspace", default=".", help="A path inside the workspace (default: .)"

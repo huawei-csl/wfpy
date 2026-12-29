@@ -125,16 +125,16 @@ src/wfpy/
 │                              the standard library only)
 ├── _engine_check.py           `wfpy engines check`: what to check, the checks of
 │                              the two files, the lines and the JSON
-├── _engine_faults.py          Every fault of an `engine.toml`, each with its line:
-│                              each part put alone into a right file and asked of
-│                              the reader (`_engines._data`), so its words are the
-│                              reader's
 ├── _engine_probe.py           An engine's code loaded on its host's Python by the
 │                              host file's own rule (stdlib only, run by its path)
 ├── _engine_trial.py           `check --real`: a model loaded and used through a
 │                              model host as a run does, each fact one line
 ├── _engine_outputs.py         What a file an engine wrote holds, read with the
-│                              standard library; what a card holds for a process
+│                              standard library, held to what `job.wrote` said
+├── _engine_samples.py         The picture, the clip (H.264) and the sound the check
+│                              gives an engine, made with the standard library
+├── _engine_process.py         A model's process seen from outside: the programs an
+│                              engine leaves, and its memory on the card and off it
 ├── _model_host_client.py      wfpy's side of a host: start, requests, cancel,
 │                              interrupt, host death, the bounds on every wait,
 │                              the registry counting runs
@@ -258,10 +258,19 @@ Public API is re-exported from `src/wfpy/__init__.py`.
 - `tests/test_engine_tools.py` holds `docs/engines.md` to the code: its tables to
   the functions the host file calls (`_call("...")`) and to `_EngineJob`'s
   members, its whole engine to `wfpy engines check --real`. A function newly
-  called, or a member added to the job, fails it until the guide says it. The
-  words of a fault of `engine.toml` are the reader's alone
-  (`_engine_faults` asks it): a new key of the file needs its place in
-  `_engine_faults._parts`, or a mistake in it is said without its line.
+  called, or a member added to the job, fails it until the guide says it. A
+  sentence of the guide that the check can run is in the `guide` column of
+  `test_a_fault_a_run_would_meet_is_found`, beside an engine that breaks it.
+  The words of a fault of `engine.toml` are the reader's (`_engines.faults`).
+  The check asks an engine only what its data file allows
+  (`_engine_trial.allowed`, `two_values`): a new thing it tries goes through
+  them, or a right engine fails. What it cannot know is `not checked` with the
+  true reason, never `passed`. What a process keeps of the computer's memory
+  after a release says something of the engine only because the worker has glibc
+  give back what is free (`_model_host._free_the_heap`): without it MMAudio, which
+  holds nothing, kept 4 to 5 GB more at each load. The check finds the programs
+  an engine leaves by a variable of their environment (`_engine_process.MARK`)
+  and by their parents.
 - `tests/test_examples.py` runs every tutorial example (`examples/NN_*.py`)
   and `tests/test_examples_advanced.py` every one in `examples/advanced/`
   (workflows that write and run workflows, each child a `wfpy run`

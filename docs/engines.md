@@ -29,9 +29,9 @@ wfpy engines check hum --real         # its model too: loads it and uses it
 ```
 
 `check` says each mistake with its line and what to write. Its exit status is 1
-where a check failed, so it can be a step of your CI. `--input video=FILE` and
-`--input sound=FILE` give it what it cannot make itself. wfpy downloads nothing
-for it, and tells a Hugging Face library to download nothing.
+where a check failed, so it can be a step of your CI. wfpy downloads nothing for
+it, and tells a Hugging Face library to download nothing. What it tries is in
+[What the check tries](#what-the-check-tries).
 
 **An engine is code, run with the person's rights.** It can read their files
 and use the network. wfpy does not confine it.
@@ -72,8 +72,7 @@ These cost time to whoever wrote the first engine outside wfpy.
 - **Sound is `(channels, samples)`,** from -1 to 1. One channel can be a plain
   list or array.
 - **Fix each address to a full commit.** An address that says `main` gives
-  another file one day, and wfpy then refuses it, because its hash is not the
-  one you listed.
+  another file one day, and that is not the file you listed.
 
 ## A whole engine
 
@@ -196,8 +195,8 @@ does not take. So list what your code reads, and no more.
 | `version` | a text; raise it when the same request makes another file |
 | `about` | one line for `wfpy engines list` |
 | `python` | the oldest Python it runs on, as `">=3.11"` |
-| `[makes.image]`, `[makes.video]`, `[makes.audio]` | `extensions` it writes; `inputs` an agent may give (`text`, `reference`, `mask`, `video`, `sound`); `needs`, those it must |
-| `[options]` | the options of wfpy it reads (`steps`, `guidance`, `seconds`, `size` and others), each with the `min`, `max`, `values`, `default` and `note` of your model |
+| `[makes.image]`, `[makes.video]`, `[makes.audio]` | `extensions` it writes; `inputs` an agent may give (`text`, `reference`, `mask`, `video`, `sound`); `needs`, those it must. For a sound, `writes = true` where your code writes the file itself and not `job.write_sound`: wfpy then asks for no `ffmpeg` |
+| `[options]` | the options of wfpy it reads, of those below, each with the `min`, `max`, `values`, `default` and `note` of your model |
 | `[extra]` | options of your own, each with a `type` (`int`, `number`, `str`, `bool` or `table`). An agent writes them in `options["extra"]` |
 | `[table]` | what a `[models.*]` table may set: wfpy's `dtype`, or keys of your own, each with a `type` |
 | `[[packages]]` | `module`, what a program imports, with `pip`, what to install, or `say`, how to get it. One block for each |
@@ -205,6 +204,28 @@ does not take. So list what your code reads, and no more.
 
 The files `wfpy engines new` writes show each of these. Those you do not need
 yet are there as comments.
+
+`[options]` takes these names and no others. wfpy knows what each means, so an
+agent writes the same word for every engine:
+
+| Option | Of what | What it is |
+|---|---|---|
+| `steps` | all | how many steps the model takes |
+| `guidance` | all | how closely it follows the text |
+| `negative_prompt` | all | what should not be in it. `generate` finds it in `request["negative_prompt"]` |
+| `shift` | all | how a flow-matching model spreads its steps |
+| `revision`, `variant` | all | which commit, and which kind, of a hub's model. `load` finds them in `request["table"]` |
+| `size` | picture, video | `"WIDTHxHEIGHT"` |
+| `strength` | picture, video | how far it may go from the picture it is given, from 0 to 1 |
+| `sampler` | picture | the name of a sampler |
+| `loras` | picture | small files that change the model's style. They are in `request["loras"]` |
+| `frames`, `fps` | video | how many frames, and how many a second |
+| `vae_tiling` | video | whether it decodes in pieces, to need less memory |
+| `seconds` | sound | how long it lasts |
+
+The agent's `seed` is not one of them: it is every engine's. An option that you
+do not list is refused before the run. One that you list and do not read is
+accepted and does nothing, and nobody is told: leave it out.
 
 ## `engine.py`
 
@@ -217,9 +238,18 @@ yet are there as comments.
 | `release(model, job)` | when the memory is needed for another model. Optional |
 | `look(request, job)` | before the load, to ask whether the model is on this computer, where you do not list its files. Optional; see The model's files |
 
-`load` is given `name` (of the table), `model`, `kind` (`image`, `video` or
-`audio`), `table` (what the table sets), `folder` (where the model's files are)
-and `asks` (what the agent wants of it).
+`load`, `weights_mb` and `look` are given:
+
+| Key | What it holds |
+|---|---|
+| `name` | the name of the model's table, `[models.NAME]` |
+| `model` | what the table says is its `model`; the table's name where it says none |
+| `kind` | `image`, `video` or `audio` |
+| `table` | what the table sets, of the keys you list in `[table]` |
+| `folder` | the folder of the model's files, or `None` where wfpy does not know it |
+| `asks` | what agents want of the model, a list: `[{"agent": "bark", "inputs": ["text", "video"], "options": {"steps": 8}}]`. For `load` it has one, the agent that fires |
+| `loras` | the LoRAs it will be used with, a list: each has `name`, `model` and `file` |
+| `token` | the name of the variable that holds the person's token for a hub, or `None`. Never print what is in it |
 
 `generate` is given:
 
@@ -229,21 +259,23 @@ and `asks` (what the agent wants of it).
 | `inputs` | the path of each file given: `reference`, `mask`, `video`, `sound` |
 | `options` | what the agent wrote. `job.option(name)` gives your default too |
 | `outputs` | for each file to write: `path`, `ext`, `seed` and `port` |
+| `loras` | the LoRAs to use this time, each with its `file` and its `weight` |
 | `agent`, `fire`, `attempt` | which agent, which of its firings, and which try, both from 0 |
 
 Write each file at its `path`, and nowhere else. It is a hidden name: wfpy looks
 that every file is there with something in it, and then gives them their names.
-Where the firing fails or is stopped, wfpy removes them.
+Where the firing fails or is stopped, wfpy removes them. It does not know of any
+other file: one that you write beside them stays in the person's folder.
 
 ### `job`
 
 | Member | What it does |
 |---|---|
-| `job.step(done, total)` | says a step has ended. A stop ends the work here |
+| `job.step(done, total)` | says a step has ended: how many so far, of how many for all the outputs. A stop ends the work here |
 | `job.option(name)` | what the agent wrote, or the default in `engine.toml`, or `None` |
 | `job.error(code, message)` | what to raise to say no, and keep the model |
 | `job.write_sound(output, samples, rate)` | writes the sound, in the kind of file its `ext` says. It refuses silence |
-| `job.wrote(output, **facts)` | for a file you wrote yourself: `width`, `height`, `frames`, `fps`, `seconds`, `sampleRate`, `channels`. The run says them |
+| `job.wrote(output, **facts)` | for a file you wrote yourself, what it is: `width`, `height`, `frames` and `fps` of a video, the first two of a picture, `seconds`, `sampleRate` and `channels` of a sound. The run says them. A number of numpy's or PyTorch's will do |
 | `job.note(text, once=False)` | a line in the run's log, below the agent |
 | `job.record(**facts)` | facts for the run's record, as `dtype` |
 | `job.torch_device(torch)` | the device to use, and from then on wfpy measures PyTorch's memory |
@@ -266,6 +298,9 @@ the person: what is wrong, then what to do. The codes you will use:
 | `device-unsupported` | a card, or a Mac, that your library does not run on |
 | `blank-output` | a model that made nothing |
 
+Use these codes and no word of your own. A code that wfpy does not have, as
+`job.error("bad-text", ...)`, is taken for a fault, and ends the process.
+
 Any other exception is a fault: wfpy says its class and its words, and ends the
 model's process. PyTorch's out-of-memory error is said as one, with what to do.
 `sys.exit` in a library is a fault too.
@@ -281,10 +316,15 @@ from outside. It can only ask, and your engine sees that in two places:
   reading of a video, a decoder at the end.
 
 A library with a callback for each step is the easy case: call `job.step` in it.
-One long call with no callback runs to its end or to its process's end: after a
-stop, wfpy waits for half of the host's `cancel_grace_s` (30 seconds, so 15),
-then ends the process, and the next firing loads the model again. Nothing is
-lost but that time. A load that is stopped has one second to end.
+
+One long call with no callback is allowed too. Call `job.step` once after each
+file: `job.step(number + 1, len(outputs))`. Nobody then sees how far a file is,
+and a stop waits for the call to end. wfpy waits for half of the host's
+`cancel_grace_s` (30 seconds, so 15), then ends the process, and the next firing
+loads the model again. Nothing is lost but that time.
+
+An engine that catches `job.Cancelled` and goes on is a fault, however soon it
+ends. A load that is stopped has one second to end.
 
 ## How long each function may take
 
@@ -314,12 +354,15 @@ output's seed and give it to the call.
 
 ## Programs you start
 
-`ffmpeg` and others may be used. Three rules:
+`ffmpeg` and others may be used. Four rules:
 
 - **Do not wait for one without looking for a stop.** `subprocess.run` holds the
   firing until the program ends.
 - **Do not give it a session of its own** (`start_new_session`). wfpy ends the
-  model's processes as one group, and would not reach it.
+  model's processes as one group, and would not reach it: it would run on after
+  the workflow.
+- **End it before `generate` returns,** at a stop too: in a `finally`, as below.
+  A program that you keep for the next firing is fine, if there is one of it.
 - **It finds nothing on its standard input,** so give `ffmpeg` its files by
   name. Its output goes to the host's log, or where you send it. A pipe that
   nobody reads fills up, and the program then waits for ever: send it to a file.
@@ -349,8 +392,9 @@ def run_program(job, command):
 ## Where prints go
 
 To the log of the model's host. `wfpy run --verbose` shows them, each line with
-the host's name. A `print` can break nothing, and neither can a library's
-progress bar. For what the person should read, use `job.note`.
+the host's name, and `wfpy engines check` shows them below the check they came
+in, each once. A `print` can break nothing, and neither can a library's progress
+bar. For what the person should read, use `job.note`.
 
 ## Memory
 
@@ -363,14 +407,18 @@ first one is released for it. It can only count what it is told:
   in `load`. With neither, wfpy counts nothing, and may load another model where
   there is no room.
 - **`weights_mb(request, job)`** is asked before the load, so that wfpy makes the
-  room first. Say what the load puts on the card, not the size of the files: a
-  model of 10 GB on the disk can take 5 in half precision. Return `0` if you keep
-  the model off the card between calls, and `None` if you do not know.
+  room first. Say what the load puts on the card, in MB, not the size of the
+  files: a model of 10 GB on the disk can take 5 in half precision. Return `0` if
+  you keep the model off the card between calls, and `None` if you do not know.
+
+To find the number, leave `weights_mb` out at first and run `wfpy engines check
+NAME --real`. Its line on memory says what wfpy counts for the model after the
+load: with PyTorch that is what was measured. Write that number. If the table's
+`dtype` changes it, measure each one.
 
 `release` is your turn to let go. wfpy drops the model you returned and gives
 PyTorch's memory back after it. What still holds the model is then yours: a
-module's global, a cache, a hook. `wfpy engines check --real` compares what wfpy
-counts with what an NVIDIA card says, and looks whether the release gave it back.
+module's global, a cache, a hook.
 
 With PyTorch, the two functions look like this:
 
@@ -402,17 +450,23 @@ There are three ways to say where a model is:
    best way for a model with a few known files.
 2. **Your engine answers for them,** where its library has a store of its own.
    Write `answers = ["look"]`, and in `look` return `{}` where the model is here,
-   or `{"why": "..."}` with what is missing in words. Fetch nothing in it. Write
+   or `{"why": "..."}` with what is missing in words. `{"folder": "..."}` is what
+   `load` then finds in `request["folder"]`. Fetch nothing in it. Write
    `cache_env = ["HF_HOME"]` too, with the variables that move the store.
 3. **The person gives a folder:** `model = "/models/mine"` in the table. `load`
    finds it in `request["folder"]`. An engine that lists its files takes none.
 
 With none of these, wfpy takes it that nothing can be missing.
 
-wfpy checks the size and the hash of a listed file. It says nothing of a model's
-licence. **Your engine's own README does**: what the licence of the code and of
-the weights allows, and for whom, where a person reads it before they fetch
-anything.
+wfpy knows a listed file by its name and its size. This version does not check
+its hash yet. It says nothing of a model's licence. **Your engine's own README
+does**: what the licence of the code and of the weights allows, and for whom,
+where a person reads it before they fetch anything.
+
+wfpy keeps the listed files in `~/.cache/wfpy/models`, or in the folder that
+`WFPY_MODEL_CACHE` names. Where the host's `python` is a script that shuts the
+process in (a container, `bwrap`), let it see that folder, the engine's own
+folder and the run's folder.
 
 ## Giving it to others
 
@@ -432,10 +486,115 @@ wfpy. The model's library goes in the Python of the model's host, which can be
 another one: `[hosts.*] python = "/path/to/python"`. A project's own engine of
 the same name comes first, and `wfpy engines list` says so.
 
+## What the check tries
+
+`wfpy engines check NAME` reads the two files, on the Python of the model's host.
+With `--real` it loads the model and uses it as a run does. It asks only for what
+your `engine.toml` allows: the fewest steps, and values within your bounds. It
+gives your engine a picture, a short video or a sound that it makes itself;
+`--input video=FILE` gives yours in its place. `--model NAME` says which model.
+
+It then looks at what this page asks of an engine:
+
+- each kind of file that you list is made, and begins as such a file does;
+- `job.step` is called, never goes back, and ends at its total, with two outputs
+  too;
+- two seeds make two files;
+- what `job.wrote` says is what the file has;
+- nothing is left: no file beside the output or in the temporary folder, no
+  program running;
+- each option changes something. For `steps`, `seconds`, `size` and `frames` it
+  fails where two values make the same;
+- a stop ends the work, leaves nothing, and the model goes on working;
+- an empty text and a broken file do not end the process;
+- a model whose files are missing is refused in words;
+- the memory that wfpy counts is what an NVIDIA card says, and a release gives it
+  back. On Linux the computer's own memory is looked at too: what stays the same
+  after each release is fine, and what grows each time is held by your code.
+
+`not checked` says why, and what to give it. It cannot hear a sound or see a
+picture: that is yours to do.
+
+## The list, for an editor
+
+`wfpy engines list --json --workspace FOLDER` says the same as the list, for a
+program to read. It runs no engine's code. `FOLDER` is the project's folder, or
+any folder in it. `engines` holds one entry for each name that a model's table
+can give:
+
+```json
+{
+  "engines": {
+    "horn": {
+      "source": "project",
+      "where": "/home/me/flow/.wfpy/connectors.toml",
+      "folder": "/home/me/flow/engines/horn",
+      "kinds": {},
+      "options": {},
+      "extra": {},
+      "refusedExtra": {},
+      "otherExtra": false,
+      "table": {},
+      "fault": "the engine 'horn' is not there: there is no folder engines/horn.\n  Set the path of [engines.horn] to the folder that holds its engine.toml."
+    },
+    "tones": {
+      "source": "project",
+      "where": "/home/me/flow/.wfpy/connectors.toml",
+      "folder": "/home/me/flow/engines/tones",
+      "version": "1",
+      "about": "A tone, its pitch by the seed: a beep for each word.",
+      "kinds": {
+        "audio": {"extensions": [".wav"], "inputs": ["text", "sound"], "needs": ["text"]}
+      },
+      "options": {
+        "seconds": {
+          "type": "number", "kinds": ["audio"],
+          "min": 0, "minExclusive": true, "max": 30, "default": 1
+        },
+        "steps": {"type": "int", "kinds": ["audio"], "min": 1, "max": 100, "default": 4}
+      },
+      "extra": {
+        "wobble": {
+          "type": "number", "min": 0, "max": 10, "default": 2.0,
+          "note": "How much the pitch moves"
+        }
+      },
+      "refusedExtra": {},
+      "otherExtra": false,
+      "table": {
+        "voice": {"type": "str", "values": ["deep", "bright"], "default": "deep"}
+      }
+    }
+  }
+}
+```
+
+| Field | What it holds |
+|---|---|
+| `source` | whose it is: `project`, `user` (your own connectors file), `installed` (a package) or `wfpy` |
+| `where` | the connectors file with its table, or the package and its version, or `wfpy's own` |
+| `folder` | its folder, `""` where there is none |
+| `version`, `about` | what its `engine.toml` says. Absent where it cannot be used |
+| `kinds` | what it makes: for each kind its `extensions`, its `inputs` and what it `needs`; for sound, `writes` where its `engine.toml` says it |
+| `options` | the options of wfpy that it takes, each with its bounds |
+| `extra` | its own options, which an agent writes in `options["extra"]` |
+| `refusedExtra` | names that an agent may not write in `extra`, each with what to use instead, or `""` |
+| `otherExtra` | `true` where it takes other names in `extra` too, and checks them itself |
+| `table` | what a `[models.*]` table may set for it, beside wfpy's own keys |
+| `replaces` | there only where it takes the place of another engine of its name: which one |
+| `fault` | there only where it cannot be used: why, and what to do. It then makes nothing. A path in it is short below the folder that the command runs in |
+
+`kinds` and what follows it are as the sidecar's feature `agentTransports` says
+them of the engines it knows, so one reader reads both. A later wfpy may add a
+field. It renames none. The exit status is 0 with a faulty engine in the list.
+Where the connectors file itself cannot be read there is no JSON: the exit
+status is 1, and the standard error says why.
+
 ## What this version does not call
 
 The contract, [proposals/engines.md](proposals/engines.md), names four functions
 more: `fetch`, `discard`, `search` and `inspect`. This version of wfpy reads
 their names in `answers` and does not call them. Leave them out. It does not
 download listed files either: it says which are missing, and where to save each.
-It asks `look` as a run loads the model, and not before the run.
+It asks `look` as a run loads the model, and not before the run. `job.scratch`,
+`job.partials` and `job.progress` of the contract are not there yet.

@@ -1297,51 +1297,66 @@ has no answer, the command says `The engine 'x' has no search.`
 ## For whoever writes an engine
 
 ```
-wfpy engines new engines/mymodel --makes audio     a folder that works as it is
-wfpy engines check engines/mymodel                 is it right?
-wfpy engines list [--json] [--workspace DIR]       which engines there are, and from where
+wfpy engines new mymodel --kind audio       a folder that works as it is, engines/mymodel
+wfpy engines check mymodel                  is it right? Nothing is loaded
+wfpy engines check mymodel --real           the same, and its model is used
+wfpy engines list [--json]                  which engines there are, and from where
 ```
 
 **`new`** writes the two files, a small engine like the one at the top of this
-document, with a comment at each place to change. It prints the lines for the
-connectors file. The next `check` passes before anything is changed.
+document, with a comment at each place to change, and a workflow that tries it.
+It prints the lines for the connectors file and never writes that file. The next
+`check` passes before anything is changed. `--dir FOLDER` is where its folder
+goes, `engines` where it is left out.
 
-**`check`** runs the engine in a real host and a real process of its own. It
-uses no other test and no other process than a run does. `--python`,
-`--device`, `--model`, `--table KEY=VALUE` and `--input video=clip.mp4` say
-what to run it with. `--allow-model-download` lets it fetch.
+**`check`** takes the name of an engine or a folder. It runs the engine in a real
+host and a real process of its own, as a run does. `--real` loads a model.
+`--model` and `--host` say which, and on which host; the table of the model gives
+the rest, its device included. A model that neither the project nor `engine.toml`
+names is refused before anything starts. `--input video=clip.mp4` gives it a file
+of the person's. It never downloads.
 
 | It checks | How |
 | --- | --- |
 | the data file | every key; each option inside wfpy's bounds; every listed file described. Every mistake is said at once, each with its line (`_engines.faults`) |
-| the code loads | on the host's Python; the functions named in `answers` are there; no package of `[[packages]]` was imported by loading it |
+| the code | read on the host's Python, in a process of its own: the functions named in `answers` are there, each takes what wfpy gives it, no package of `[[packages]]` was imported and no program started by reading it |
 | the packages | each is found, or its line is printed |
-| a missing model | asked for a model that is not here, it says so in words, and nothing is loaded |
-| the load | it ends, says what it takes, and prints nothing into the protocol |
-| each kind it makes | one small generation for each extension; the file begins as such a file does; the facts agree |
+| the load | it ends, and says what it takes |
+| each kind it makes | one small generation for each extension; the file begins as such a file does; what `job.wrote` says is what the file has, for every output |
 | the seed | two outputs of two seeds differ. One seed twice is compared and said, not required |
-| the steps | `job.step` was called, at least twice, and reached its total |
-| a cancel | after the first step: the generation ends within the grace, no file is left, and the next one works in the same process |
-| a refusal | an option out of bounds is refused before the model is asked; one the engine refuses keeps the model |
-| the release | the model is dropped, loads again, and generates again |
-| memory | what `weights_mb` said against what the load took, where wfpy can measure |
+| the steps | `job.step` was called, never went back, and reached its total, with two outputs too. Once a file is right for a model that works in one call, and is said |
+| the options | each is given two values that `engine.toml` allows. For `steps`, `seconds`, `size` and `frames`, two files that show no difference is a failure; for any other it is said |
+| the inputs | a firing with each input beside the text |
+| what is left | no file beside the output or in the temporary folder, no program running, and no more memory with each load |
+| a stop | after the first step: the generation ends within the grace, nothing is left, and the next one works in the same process. An engine that goes on after it was told is a failure, however soon it ends. A process that wfpy ended is right for one long call, and is said |
+| a refusal | an empty text and a file that is not what its name says: the engine makes something or says no in words, and the model is kept |
+| a missing model | asked for a model that is not here, it says so in words, and nothing is loaded |
+| memory | what wfpy counts against what the card says, where `nvidia-smi` is there |
+| the release | the model is dropped, loads again, and generates again; the card and the process give its memory back |
 
-It prints a line for each: `ok`, `failed` with what to do, or `not checked`
-with why (the model is not here, no package, no input given). It exits with 1
-if one failed. `--json` gives the same to a CI job. Input pictures it makes
-itself; a video or a sound has to be given.
+An option is asked only what `engine.toml` allows: its `min`, `max` and `values`.
+The picture, the clip and the sound that an engine needs are made by the check, of
+plain Python; `--input` replaces one. An engine that refuses the clip of the check
+has made nothing: that is a failure, and says to give one.
+
+It prints a line for each: `passed`, `failed` with what to do, or `not checked`
+with why (the model is not here, no package, no value to compare). What the engine
+printed is below the check it came in. It exits with 1 if one failed. `--json`
+gives the same to a CI job.
+
+`list --json` has `engines`, an object by name. Each entry has the form of the
+feature `agentTransports`, and `source`, `where`, `folder`, `version` and `about`
+beside it. An engine that cannot be used is an entry with a `fault`, and one that
+takes the place of another has `replaces`.
 
 The fake engine is the reference: it passes every row, and wfpy's own tests run
-the check on it, on the template and, once it is out, on the driver with the
+the check on it, on the templates and, once it is out, on the driver with the
 stand-in libraries.
 
 A page, `docs/engines.md`, tells all this to a person in the order they need
-it. This proposal is not that page. It has to say, beside the two files: the
-limits of each function; which functions run at the same time; that a program
-the engine starts stays in its process group and has no standard input; how to
-measure `weights_mb`; which axis of a sound is the channels; and that a host
-whose `python` is a sandbox must see the engine's folder and
-`WFPY_MODEL_CACHE`.
+it, with the limits of each function and what a host that shuts its process in has
+to see. This proposal is not that page. What the page says of an engine and the
+check can run is a row of `tests/test_engine_tools.py`, so the two agree.
 
 ## The diffusers driver, whole
 

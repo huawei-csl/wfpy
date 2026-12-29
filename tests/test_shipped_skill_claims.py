@@ -3440,7 +3440,7 @@ class TestEngineAuthoring:
         _engine(project, CODE.replace("return {}", said) if holds else CODE)
         checks = _checks(capsys, "--real")["checks"]
         memory = next(one["said"] for one in checks if one["name"] == "memory")
-        assert ("counts 700 MB" if holds else "counts none for the model") in memory
+        assert ("counts 700 MB" if holds else "the engine reported none") in memory
 
     @pytest.mark.parametrize("at_top", [True, False])
     @pytest.mark.parametrize("listed", [True, False])

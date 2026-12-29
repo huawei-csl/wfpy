@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import os
-import random
 import re
 import shlex
+import signal
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -21,18 +23,21 @@ import pytest
 from wfpy import (
     _engine_check,
     _engine_outputs,
+    _engine_process,
+    _engine_samples,
     _engine_tools,
     _engine_trial,
     _engines,
     _model_host,
+    _model_host_client,
     cli,
     connectors,
 )
-from wfpy._engine_faults import faults
 from wfpy._generation_runtime import agent_transports
 from wfpy._model_host_client import REGISTRY
 
 ROOT = Path(__file__).resolve().parents[1]
+GUIDE = ROOT / "docs" / "engines.md"
 KINDS = ("image", "video", "audio")
 
 
@@ -49,8 +54,15 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.chdir(folder)
     # The card of this machine is no part of a test.
     monkeypatch.setattr(_engine_trial, "on_the_card", lambda pid: None)
+    # A check reads its host's log to its end, which is two of these.
+    monkeypatch.setattr(_model_host_client, "READ_POLL_S", 0.02)
     yield folder
     assert not REGISTRY.hosts()
+
+
+def _short(value: Any) -> str:
+    """The name of a row: its words, and not a whole engine."""
+    return value if isinstance(value, str) and 0 < len(value) < 14 else " "
 
 
 def _wfpy(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
@@ -76,140 +88,7 @@ def _blocks(document: Path, language: str) -> list[str]:
     return re.findall(rf"```{language}\n(.*?)```", text, re.S)
 
 
-# ── Every mistake, with its line ──────────────────────────────────────────
-
-WRONG = """contract = 1
-version = ""
-colour = "red"
-python = "3.11"
-answers = ["look", "sing"]
-look_reads = ["steps", "voice", "nope"]
-
-[makes.audio]
-extensions = [
-  ".wav",
-  ".aac",
-]
-inputs = ["text"]
-needs = ["video"]
-
-[makes.smell]
-extensions = [".x"]
-inputs = ["text"]
-
-[options]
-steps = { max = "many", default = 4, low = 2 }
-tempo = {}
-
-[options.guidance]
-min = 5
-max = 3
-
-[extra]
-voice = { type = "strin", default = 3 }
-
-[table]
-model = {}
-
-[[packages]]
-module = "torch"
-pip = "torch"
-
-[[packages]]
-module = "a b"
-
-[models.one]
-files = ["a.bin", "gone.bin"]
-[files."a.bin"]
-url = "ftp://x/y"
-bytes = 0
-sha256 = "12"
-[files."left.bin"]
-url = "https://example.org/x"
-bytes = 1
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-"""
-#: The line of each mistake of WRONG, and what is said of it.
-SAID = [
-    (2, "version must be a text"),
-    (3, "It has no key 'colour'"),
-    (4, 'python must be the oldest one it runs on, as ">=3.11"'),
-    (5, "answers has 'sing'. It takes look,"),
-    (6, "look_reads has 'nope'"),
-    (9, "[makes.audio]: extensions has '.aac'. It takes .wav,"),
-    (14, "needs has 'video', which its inputs do not have"),
-    (16, "[makes.smell]: an engine makes image, video, audio."),
-    (21, "[options] steps: max must be a number, not 'many'."),
-    (21, "[options] steps has no key 'low'"),
-    (22, "[options] tempo: wfpy has no option of that name."),
-    (25, "[options] guidance: min is 5 and max is 3."),
-    (29, "[extra] voice: type must be one of int,"),
-    (32, "[table] model: wfpy reads that key itself."),
-    (38, "say how to install it"),
-    (39, "module is the name a program imports, not 'a b'"),
-    (42, "lists 'gone.bin', which no [files.\"gone.bin\"] describes"),
-    (44, "its url must begin with https://"),
-    (45, "bytes must be a whole number above 0"),
-    (46, "sha256 must be 64 hexadecimal digits"),
-    (47, "no model lists it"),
-]
-
-
-def test_every_mistake_of_a_data_file_is_said_with_its_line() -> None:
-    found = faults(WRONG.encode(), "x")
-    for line, says in SAID:
-        assert any(f.line == line and says in f.text for f in found), (line, says)
-    assert len(found) == len(SAID), [str(f) for f in found]
-
-
-def test_a_mistake_is_the_readers_own_and_none_is_lost() -> None:
-    """Over files broken at random: what the reader refuses first is among
-    the mistakes, and a file it reads has none."""
-    whole = (ROOT / "src/wfpy/engines/diffusers/engine.toml").read_text(encoding="utf-8")
-    whole += '[[packages]]\nmodule = "torch"\npip = "torch"\n'
-    rows, dice, refused = whole.splitlines(), random.Random(7), 0
-    words = re.findall(r'"[^"]+"|\w+', whole)
-    for _ in range(300):
-        text = list(rows)
-        for _ in range(dice.randrange(1, 4)):
-            at = dice.randrange(len(text))
-            old = re.findall(r'"[^"]+"|\w+', text[at])
-            text[at] = text[at].replace(dice.choice(old), dice.choice(words)) if old else "x = 1"
-        broken = "\n".join(text).encode()
-        try:
-            _engines._data(broken, "x")
-            first = None
-        except (_engines._Fault, _engines.EngineRefused) as exc:
-            first = str(exc)
-        found = [fault.text for fault in faults(broken, "x")]
-        assert (first is None) == (not found), broken.decode()
-        refused += first is not None
-        if first is not None and "newer wfpy" not in first:
-            assert first in found, broken.decode()
-    assert 100 < refused < 300
-
-
-@pytest.mark.parametrize(
-    ("text", "says"),
-    [
-        ("contract = 1\nversion = \n", "engine.toml, line 2: It is not written as TOML is"),
-        ("contract = 9\nversion = '1'\n", "engine.toml, line 1: The engine 'x' was written for a"),
-        ("", "engine.toml: It must say which contract it is written for: contract = 1."),
-        ("contract = 1\nversion = '1'\nmakes = 3\n", "engine.toml, line 3: [makes] must be a"),
-    ],
-)
-def test_a_file_that_is_wrong_as_a_whole(text: str, says: str) -> None:
-    assert says in "\n".join(map(str, faults(text.encode(), "x")))
-
-
-def test_a_mistake_no_part_shows_is_said_without_a_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A key a later reader knows and `_parts` does not: never a file said
-    to be right."""
-    from wfpy import _engine_faults
-
-    monkeypatch.setattr(_engine_faults, "_parts", lambda found, ask: iter(()))
-    [fault] = faults(DATA.replace("max = 50", "max = 0").encode(), "x")
-    assert fault.line is None and "[options] steps" in fault.text
+# ── wfpy engines new ──────────────────────────────────────────────────────
 
 
 def _uncommented(text: str) -> str:
@@ -221,14 +100,11 @@ def _uncommented(text: str) -> str:
 @pytest.mark.parametrize("kind", KINDS)
 def test_the_examples_in_a_new_engines_file_are_right_too(kind: str) -> None:
     text = (_engine_tools.TEMPLATES / f"{kind}.toml").read_text(encoding="utf-8")
-    assert not faults(text.encode(), "x")
+    assert not _engines.faults(text.encode(), "x")
     with_examples = _uncommented(text)
-    assert not faults(with_examples.encode(), "x")
+    assert not _engines.faults(with_examples.encode(), "x")
     data = _engines._data(with_examples.encode(), "x")
     assert data["extra"] and data["table"] and data["packages"] and data["models"]
-
-
-# ── wfpy engines new ──────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -263,6 +139,8 @@ def test_a_new_engine_works_by_what_the_command_prints(
         ("fake", "'fake' is the name of an engine wfpy has."),
         ("diffusers", "'diffusers' is the name of an engine wfpy has."),
         ("there", "There is already a folder engines/there. Give another name."),
+        ("file", "There is already a file engines/file. Give another name."),
+        ("link", "There is already a link engines/link. Give another name."),
         ("mine", "There is already an engine 'mine', of the folder other. Give another name."),
     ],
 )
@@ -270,10 +148,30 @@ def test_a_new_engine_that_cannot_be_made(
     project: Path, capsys: pytest.CaptureFixture[str], name: str, says: str
 ) -> None:
     (project / "engines" / "there").mkdir(parents=True)
+    (project / "engines" / "file").write_text("")
+    (project / "engines" / "link").symlink_to("nowhere")
     _tables(project, '[engines.mine]\npath = "other"\n')
     status, said = _wfpy(capsys, "engines", "new", name)
     assert (status, said.startswith(f"Error: {says}")) == (1, True), said
-    assert [p.name for p in (project / "engines").iterdir()] == ["there"]
+    assert {p.name for p in (project / "engines").iterdir()} == {"there", "file", "link"}
+
+
+def test_a_new_engine_where_nothing_can_be_written(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    locked = project / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    try:
+        if os.access(locked, os.W_OK):
+            pytest.skip("this person may write anywhere")
+        status, said = _wfpy(capsys, "engines", "new", "x", "--dir", "locked")
+    finally:
+        locked.chmod(0o700)
+    assert status == 1 and said.startswith(
+        "Error: The folder locked/x cannot be written: Permission denied. For another place, "
+        "add --dir FOLDER."
+    ), said
 
 
 def test_a_new_engine_in_the_home_folder_or_below_a_project(
@@ -318,8 +216,8 @@ def test_the_engines_a_project_can_use(
     for line in (
         "mine 1  (this project: engines/mine)",
         "  Makes sound (.wav) from text.",
-        "  It is used in place of the 'mine' engine of wfpy-mine 2.0.",
-        "  It is used in place of the 'diffusers' engine of wfpy.",
+        "  It is used in place of the installed wfpy-mine 2.0.",
+        "  It is used in place of wfpy's own.",
         "other 1  (installed: wfpy-other 2.0)",
         "fake 1  (wfpy's own)",
         "horn  (this project: engines/horn)",
@@ -335,17 +233,59 @@ def test_the_engines_a_project_can_use(
         "other": "installed",
         "fake": "wfpy",
     }
-    assert engines["mine"]["replaces"] == "wfpy-mine 2.0"
-    assert engines["horn"]["refused"]["reason"].endswith("has a mistake in its engine.toml.")
+    assert engines["mine"]["replaces"] == "the installed wfpy-mine 2.0"
+    assert "has a mistake in its engine.toml." in engines["horn"]["fault"]
+    # Every key a right one has, so that a reader needs no other form.
+    assert set(engines["horn"]) >= set(engines["mine"]) - {"version", "about", "replaces"}
     assert engines["mine"]["options"]["steps"]["max"] == 100
 
 
-def test_an_engine_is_told_as_the_feature_tells_it(capsys: pytest.CaptureFixture[str]) -> None:
+def test_an_engine_is_told_as_the_feature_tells_it(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``list --json`` gives a project's engines in the form the feature
-    ``agentTransports`` gives wfpy's own, so that an editor reads one form."""
+    ``agentTransports`` gives wfpy's own and the installed ones, one that
+    cannot be used among them, so that an editor reads one form."""
+    broken = _engines._Shipped("wfpy-broken", "1.0", str(project))
+    monkeypatch.setattr(_engines, "_shipped", lambda: {"broken": [broken]})
     listed = json.loads(_wfpy(capsys, "engines", "list", "--json")[1])["engines"]
-    for name, told in agent_transports()["engines"].items():
+    feature = agent_transports()["engines"]
+    assert set(feature) == {"broken", "diffusers", "fake"} and feature["broken"]["fault"]
+    for name, told in feature.items():
         assert {key: listed[name][key] for key in told} == json.loads(json.dumps(told))
+
+
+def test_the_lists_json_is_what_the_guide_says(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An editor reads it: the guide's example, whole, and each field an entry
+    can have in the guide's table."""
+    tones = project / "engines" / "tones"
+    tones.mkdir(parents=True)
+    (tones / "engine.toml").write_text(_blocks(GUIDE, "toml")[0], encoding="utf-8")
+    (tones / "engine.py").write_text(CODE, encoding="utf-8")
+    tables = "".join(f'[engines.{n}]\npath = "engines/{n}"\n' for n in ("tones", "horn"))
+    _tables(project, tables)
+    (project / "below").mkdir()
+    argv = ("engines", "list", "--json", "--workspace")
+    status, said = _wfpy(capsys, *argv, str(project / "below"))
+    given = json.loads(said.replace(str(project), "/home/me/flow"))
+    (example,) = (json.loads(block) for block in _blocks(GUIDE, "json"))
+    assert status == 0
+    assert {name: given["engines"][name] for name in ("horn", "tones")} == example["engines"]
+    # From a folder outside the project, each path of a fault is whole.
+    (project.parent / "elsewhere").mkdir()
+    monkeypatch.chdir(project.parent / "elsewhere")
+    horn = json.loads(_wfpy(capsys, *argv, str(project))[1])["engines"]["horn"]
+    assert f"there is no folder {project}/engines/horn." in horn["fault"]
+    installed = _engines._Shipped("wfpy-tones", "2.0", str(tones))
+    monkeypatch.setattr(_engines, "_shipped", lambda: {"tones": [installed]})
+    entries = json.loads(_wfpy(capsys, *argv, str(project))[1])["engines"].values()
+    assert _table("## The list, for an editor") == {key for entry in entries for key in entry}
+    # No JSON for a file that cannot be read.
+    _tables(project, "[engines.tones\n")
+    status, said = _wfpy(capsys, *argv, str(project))
+    assert status == 1 and said.startswith("Error: ") and "connectors.toml" in said
 
 
 # ── wfpy engines check, with nothing loaded ───────────────────────────────
@@ -387,7 +327,8 @@ def _engine(project: Path, code: str = CODE, data: str = DATA, tables: str = "")
 def _checks(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
     """``wfpy engines check mine --json``: the outcomes and texts by name."""
     status, said = _wfpy(capsys, "engines", "check", "mine", "--json", *argv)
-    found = json.loads(said)
+    # After it, on stderr, that something goes on, on a busy machine.
+    found: dict[str, Any] = json.JSONDecoder().raw_decode(said)[0]
     assert found["ok"] is (status == 0)
     assert found["ok"] is all(one["outcome"] != "failed" for one in found["checks"])
     return found
@@ -403,7 +344,7 @@ def _said(found: dict[str, Any], outcome: str) -> str:
         (CODE.replace("return {}", "return {"), DATA, "engine.py, line 3"),
         (CODE.replace("def generate(", "def generates("), DATA, "has no function generate"),
         (CODE.replace("(model, request, job)", "(request, job)"), DATA,
-         "wfpy gives other values than the function takes. Write def generate(model, request, "),
+         "generate has the wrong arguments. Write def generate(model, request, job):"),
         (CODE + "\ndef look(request, job):\n    return {}\n", DATA,
          'write answers = ["look"] in engine.toml, above its first table.'),
         (CODE, 'answers = ["look"]\n' + DATA, "has no function look"),
@@ -423,20 +364,22 @@ def test_a_mistake_of_an_engine_is_said_with_nothing_loaded(
     found = _checks(capsys)
     assert says in _said(found, "failed"), found
     # With --real the model is not loaded: what is wrong comes first.
-    assert "mend what failed above first" in _said(_checks(capsys, "--real"), "not checked")
+    assert "Mend what failed above first" in _said(_checks(capsys, "--real"), "not checked")
     assert not list((project / "engines").rglob("__pycache__"))
 
 
 def test_a_check_of_a_right_engine_says_what_it_did_not_do(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _engine(project, "print('noise')\n" + CODE)
+    _engine(project, "print('noise')\nprint('more \\x1b[31m')\n" + CODE)
     before = sorted(project.rglob("*"))
     for named in ("mine", "engines/mine", str(project / "engines" / "mine")):
         status, said = _wfpy(capsys, "engines", "check", named)
         assert status == 0 and said.startswith("The engine 'mine': "), said
         assert "3 passed, 0 failed, 1 not checked." in said
-        assert "Its model: nothing was loaded. Add --real" in said
+        assert "Its model: not loaded. Add --real" in said
+        # What its code prints is shown, and runs nothing in the terminal.
+        assert "\n             It printed:\n               noise\n" in said and "\x1b" not in said
     assert sorted(project.rglob("*")) == before
 
 
@@ -452,10 +395,133 @@ def test_an_installed_engine_with_no_table_is_checked_by_its_name(
     assert status == 0 and "The model 'far' loads in" in said, said
 
 
+MISTAKES = """contract = 1
+version = ""
+colour = "red"
+[makes.audio]
+extensions = [".wav"]
+inputs = ["text"]
+[options]
+tempo = {}
+steps = { max = 0 }
+"""
+
+
+@pytest.mark.parametrize("ends", ["\n", "\r\n"])
+def test_every_mistake_of_a_data_file_is_a_line_of_the_check(
+    project: Path, capsys: pytest.CaptureFixture[str], ends: str
+) -> None:
+    """By the lines of the file, as a person mends them, whatever ends each."""
+    _engine(project)
+    data = project / "engines" / "mine" / "engine.toml"
+    data.write_bytes(MISTAKES.replace("\n", ends).encode())
+    said = _said(_checks(capsys), "failed").splitlines()
+    assert [line.partition(":")[0] for line in said] == [
+        f"engine.toml, line {n}" for n in (2, 3, 8, 9)
+    ], said
+    data.write_text("contract = 9\ncolour = 'red'\n")
+    said = _said(_checks(capsys), "failed")
+    assert "engine.toml, line 1: " in said and "newer wfpy" in said and "colour" not in said
+
+
+@pytest.mark.parametrize("more", ["", ", start_new_session=True"])
+def test_a_program_started_at_the_top_of_the_code(
+    project: Path, capsys: pytest.CaptureFixture[str], more: str
+) -> None:
+    """The check does not wait for it, says it, and ends it."""
+    lasts = f"611.{os.getpid()}{len(more)}"  # no other test's
+    _engine(project, f"import subprocess\nsubprocess.Popen(['sleep', '{lasts}']{more})\n" + CODE)
+    began = time.monotonic()
+    said = _said(_checks(capsys), "failed")
+    assert time.monotonic() - began < 40
+    assert f"starts a program as soon as it is read: sleep {lasts}. Start it in" in said
+    assert lasts not in _running()
+
+
+def _running() -> str:
+    return subprocess.run(
+        ["ps", "-A", "-ww", "-o", "args="], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def test_code_that_is_read_for_too_long(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_engine_check, "CODE_S", 1.0)
+    _engine(project, "import time\ntime.sleep(20)\n" + CODE)
+    assert "engine.py was still being read after 1 s. Do nothing" in _said(
+        _checks(capsys), "failed"
+    )
+
+
+def test_the_code_is_read_as_its_host_runs_it(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With the ``env`` of the host's table, and on the host of the model
+    that is named; another host only where it is asked for."""
+    tables = (
+        'host = "far"\n[models.n]\nengine = "mine"\n'
+        '[hosts.default]\nenv = { FLAG = "here" }\n[hosts.far]\npython = "/no/such/python"\n'
+    )
+    _engine(project, "import os\nassert os.environ['FLAG'] == 'here'\n" + CODE, tables=tables)
+    assert "host 'far' does not start" in _said(_checks(capsys, "--model", "m"), "failed")
+    assert _checks(capsys, "--model", "n")["ok"]
+    assert _checks(capsys, "--model", "m", "--host", "default")["ok"]
+    found = _checks(capsys, "--real", "--model", "n")
+    assert "The model 'n' loads" in _said(found, "passed")
+
+
+def test_what_is_checked_is_what_was_named(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An engine's name wins over a folder called the same; a path is a path;
+    a folder that a table reaches by a link is that table's engine."""
+    _engine(project)
+    (project / "mine").mkdir()
+    assert _wfpy(capsys, "engines", "check", "mine")[0] == 0
+    assert "There is no file engine.toml in" in _wfpy(capsys, "engines", "check", "./mine")[1]
+    (project / "link").symlink_to("engines/mine")
+    _tables(project, '[engines.other]\npath = "link"\n')
+    status, said = _wfpy(capsys, "engines", "check", "engines/mine")
+    assert status == 0 and said.startswith("The engine 'other': "), said
+
+
+def test_a_function_that_this_wfpy_does_not_call(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _engine(project, CODE + "\ndef search(request, job):\n    return []\n")
+    found = _checks(capsys)
+    assert found["ok"]
+    assert "This version of wfpy does not call search." in _said(found, "not checked")
+
+
+def test_a_model_that_is_not_there_is_refused_before_anything_starts(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A name typed wrong: neither the code is read nor a host started."""
+    _engine(project, tables='model = "org/name"\n')
+    monkeypatch.setattr(_engine_check, "_probed", None)
+    status, said = _wfpy(capsys, "engines", "check", "mine", "--real", "--model", "mm")
+    assert status == 1 and "Error: The engine 'mine' has no model 'mm'.\n" in said
+    assert "  Its models here: m.\n" in said and 'with engine = "mine", in' in said
+
+
+@pytest.mark.parametrize("model", ["m", "org/name", "FOLDER"])
+def test_a_model_may_be_named_by_its_table_its_model_or_its_folder(
+    project: Path, capsys: pytest.CaptureFixture[str], model: str
+) -> None:
+    _engine(project, tables='model = "org/name"\n')
+    (project / "weights").mkdir()
+    model = model.replace("FOLDER", "weights")
+    found = _checks(capsys, "--real", "--model", model)
+    named = "m" if model != "weights" else str(project / "weights")
+    assert found["ok"] and f"The model '{named}' loads" in _said(found, "passed"), found
+
+
 @pytest.mark.parametrize(
     ("argv", "says"),
     [
-        (["nobody"], "There is no engine or folder 'nobody'. The engines here are mine"),
+        (["nobody"], "There is no engine or folder 'nobody'. The engines here are fake and mine."),
         (["diffusers"], "'diffusers' is still a part of wfpy"),
         (["mine", "--real", "--model", "other"], "The model 'other' runs on the engine 'fake'"),
         (["mine", "--host", "none"], "There is no table [hosts.none] in"),
@@ -465,10 +531,17 @@ def test_an_installed_engine_with_no_table_is_checked_by_its_name(
     ],
 )
 def test_a_check_that_cannot_begin(
-    project: Path, capsys: pytest.CaptureFixture[str], argv: list[str], says: str
+    project: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    says: str,
 ) -> None:
     tables = '[models.n]\nengine = "mine"\n[models.other]\nengine = "fake"\n'
     _engine(project, tables=tables)
+    # An installed engine of the same name is the same name.
+    shipped = _engines._Shipped("wfpy-mine", "2.0", str(project / "engines" / "mine"))
+    monkeypatch.setattr(_engines, "_shipped", lambda: {"mine": [shipped]})
     status, said = _wfpy(capsys, "engines", "check", *argv)
     assert status == 1 and f"Error: {says}" in said, said
 
@@ -506,8 +579,8 @@ def test_the_engines_wfpy_shows_pass_every_check(
     project: Path, capsys: pytest.CaptureFixture[str], what: str
 ) -> None:
     """The tone engine of the contract, the whole engine of the guide, and
-    wfpy's own: nothing failed. A stop reaches each but the contract's, which
-    calls job.step before its work and not during it."""
+    wfpy's own: nothing failed. A stop ends each but the contract's, which
+    says its steps before its work and not during it."""
     name = "fake"
     # Its steps take no time of their own: given some, a stop has one to meet.
     _tables(project, '[models.f]\nengine = "fake"\nstep_ms = 5\n')
@@ -520,70 +593,368 @@ def test_the_engines_wfpy_shows_pass_every_check(
     status, said = _wfpy(capsys, "engines", "check", name, "--real")
     assert status == 0 and " 0 failed, " in said, said
     kinds = 3 if what == "fake" else 1
-    stops = 0 if what == "the document's" else kinds
-    assert len(re.findall(r"^passed +A stop ends it in ", said, re.M)) == stops, said
-    assert ("A stop is seen at the next job.step" in said) is (stops == 0), said
+    if what != "the document's":
+        assert len(re.findall(r"^passed +A stop ends it in ", said, re.M)) == kinds, said
     assert len(re.findall(r"^passed +One seed twice makes the same ", said, re.M)) == kinds
-    assert said.count("two outputs") + said.count("Two outputs of one firing") == kinds
+    assert said.count("Two outputs of one firing, with two seeds, are two different ") == kinds
     assert 'Good to know: An agent\'s options["seed"] is a base.' in said
 
 
+STEP = "            job.step(number * steps + step + 1, len(outputs) * steps)\n"
+SLOWLY = "            import time; time.sleep(0.02)\n"
+TRIES = "            try:\n    " + STEP
+READ = '    outputs, steps = request["outputs"], job.option("steps")\n'
+SWALLOWS = CODE.replace(
+    STEP, SLOWLY + TRIES + "            except Exception:\n                pass\n"
+)
+SECONDS = DATA + "seconds = { max = 9, default = 0.25 }\n"
+#: A sound that lasts as long as the agent asks, which CODE's does not.
+LASTS = CODE.replace(
+    "([0.5] * size + [-0.5] * size) * 40",
+    "[(-1) ** (n // size) / 2 for n in range(int(job.option('seconds') * 8000))]",
+)
+PROGRAM = "import subprocess; subprocess.Popen(['sleep', '612.PID'])\n".replace(
+    "PID", str(os.getpid())
+)
+ALONE = PROGRAM.replace("'])", "'], start_new_session=True)")
+
+
 @pytest.mark.parametrize(
-    ("code", "check", "says"),
+    ("code", "data", "check", "says", "guide"),
     [
-        (CODE.replace("return {}", "raise KeyError('x')"), "load",
-         "The model does not load. The engine 'mine' failed: KeyError: 'x'\nIn engine.py, line 3"),
-        (CODE.replace(WRITES, "        open(output['path'], 'w').write('no')\n"), "make",
-         "The file does not begin as a .wav file does."),
-        (CODE.replace(WRITES, BY_HAND.replace(LOUD, "bytes(800)")), "make", "is only silence"),
+        (CODE.replace("return {}", "raise KeyError('x')"), DATA, "load",
+         "The model does not load. The engine 'mine' failed: KeyError: 'x'\nIn engine.py, line 3",
+         ""),
+        (CODE.replace(WRITES, "        open(output['path'], 'w').write('no')\n"), DATA, "make",
+         "The file does not begin as a .wav file does.", "begins as such a file does"),
+        (CODE.replace(WRITES, BY_HAND.replace(LOUD, "bytes(800)")), DATA, "make",
+         "is only silence", ""),
+        # What it says of its files.
         (CODE.replace(WRITES, BY_HAND + "        job.wrote(output, seconds=9, sampleRate=8000)\n"),
-         "facts", "It says 9 seconds, and the file has 0.0"),
-        (CODE.replace(LOOP, "        for step in ():\n"), "steps", "It called job.step 0 times."),
-        (CODE.replace("len(outputs) * steps)", "9 * steps)"), "steps",
-         "Its last job.step said 4 of 36."),
-        (CODE.replace("len(outputs) * steps)", "steps)"), "steps",
-         "With two outputs, its last job.step said 8 of 4."),
-        (CODE.replace('output["seed"]', "0"), "two-seeds", "Two seeds made the same sound."),
-        (CODE.replace("in enumerate(outputs)", "in enumerate(outputs[:1])"), "two-outputs",
-         "Two outputs in one firing: The engine 'mine' wrote no file for output 'Out2'"),
-        (CODE.replace(LOOP, "        open(output['path'] + '.tmp', 'w').close()\n" + LOOP), "stop",
-         "Write to output[\"path\"] alone"),
-        (CODE.replace(LOOP, LOOP + "            request['prompt'].split()[0]\n"), "refusal",
-         "An empty text ended its process, and the model had to load again."),
-        (CODE + "\ndef release(model, job):\n    raise OSError('x')\n", "release",
-         "the library has to be read again.\nIn engine.py, line "),
-        (CODE + "\ndef weights_mb(request, job):\n    return 1 / 0\n", "weights",
-         "weights_mb gives no number."),
-        (CODE + "\nCALLS = []\ndef weights_mb(request, job):\n    CALLS.append(1)\n    return 1\n"
-         + "\ndef release(model, job):\n    global load\n    def load(request, job):\n"
-         "        raise job.error('no-memory', 'it is still held')\n", "release",
-         "After a release it does not load again. It is still held"),
+         DATA, "facts", "job.wrote says seconds=9 of the file Out1.wav, and its length is 0.0",
+         "what `job.wrote` says is what the file has"),
+        (CODE + "        number and job.wrote(output, channels=2)\n", DATA, "facts",
+         "job.wrote says channels=2 of the file Out2.wav, one of two, and its number of channels",
+         ""),
+        (CODE + "        job.wrote(output, frames=99, width=4)\n", DATA, "facts",
+         "job.wrote says width=4 and frames=99 of a sound, which has none.",
+         "`width`, `height`, `frames` and `fps` of a video, the first two of a picture"),
+        # Its steps.
+        (CODE.replace(LOOP, "        for step in ():\n"), DATA, "steps",
+         "It never calls job.step", "`job.step` is called, never goes back, and ends at its total"),
+        (CODE.replace("len(outputs) * steps)", "9 * steps)"), DATA, "steps",
+         "Its last job.step said 4 of 36.", ""),
+        (CODE.replace("len(outputs) * steps)", "steps)"), DATA, "steps",
+         "With two outputs: Its last job.step said 8 of 4.", "with two outputs too"),
+        (CODE.replace(STEP, "            job.step(step + 1, steps)\n"), DATA, "steps",
+         "With two outputs: job.step said 4 of 4, and then 1 of 4.",
+         "how many so far, of how many for all the outputs"),
+        (CODE.replace(STEP, "            job.step((3, 2, 1, 4)[step % 4], 4)\n"), DATA, "steps",
+         "job.step said 3 of 4, and then 2 of 4. Each job.step says how many", ""),
+        (CODE.replace(STEP, "            for _ in 0, 0: job.step(4 if step == 3 else 1, 4)\n"),
+         DATA, "steps",
+         "job.step was called 8 times, mostly with one number.", ""),
+        (CODE.replace(STEP, "            total = len(outputs) * steps\n"
+                      "            last = number * steps + step == total - 1\n"
+                      "            job.step(total if last else 1, total)\n"),
+         DATA, "steps",
+         "With two outputs: job.step was called 8 times, mostly with one number.", ""),
+        # Its seeds and outputs.
+        (CODE.replace('output["seed"]', "0"), DATA, "two-seeds", "Two seeds made the same sound.",
+         "two seeds make two files"),
+        (CODE.replace("in enumerate(outputs)", "in enumerate(outputs[:1])"), DATA, "two-outputs",
+         "Two outputs in one firing: The engine 'mine' wrote no file for output 'Out2'", ""),
+        # What it leaves.
+        (CODE + "        open(output['path'] + '.tmp', 'w').close()\n", DATA, "files",
+         "It leaves .Out1.part.wav.tmp and .Out2.part.wav.tmp beside its file, in the person's",
+         "one that you write beside them stays in the person's folder"),
+        (CODE + "        import tempfile; tempfile.mkstemp(prefix='left-')\n", DATA, "files",
+         "in the temporary folder, and more with each firing.",
+         "no file beside the output or in the temporary folder"),
+        (CODE.replace(READ, READ + "    " + PROGRAM), DATA, "programs",
+         f"It leaves a program running after each file: sleep 612.{os.getpid()}. End it before",
+         "**End it before `generate` returns,**"),
+        (CODE.replace("return {}", ALONE + "    return {}"), DATA, "programs",
+         f"It left a program running after its model was gone: sleep 612.{os.getpid()}. A run",
+         "**Do not give it a session of its own** (`start_new_session`)"),
+        # Its options.
+        (CODE, SECONDS, "options", "seconds = 0.25 and seconds = 0.125 made two sounds of the same "
+         'length. Read job.option("seconds") in generate, or take seconds out of engine.toml.',
+         "For `steps`, `seconds`, `size` and `frames` it fails where two values make the same"),
+        (CODE.replace('job.option("steps")', "4"), DATA, "options",
+         "steps = 4 and steps = 2 made two sounds with the same number of steps.", ""),
+        (CODE.replace(READ, READ + "    assert steps != 2\n"), DATA, "options",
+         "With steps = 2, which engine.toml allows: The engine 'mine' failed: AssertionError", ""),
+        # A stop.
+        (SWALLOWS, DATA, "stop",
+         "A stop did not end it in 1 s, so wfpy ended its process, and the model had to load "
+         "again. At a stop job.step raises job.Cancelled: let it pass.",
+         "An engine that catches `job.Cancelled` and goes on is a fault"),
+        (CODE.replace(STEP, SLOWLY + TRIES + "            except job.Cancelled:\n"
+                      "                time.sleep(60)\n"), DATA, "stop",
+         "and the model had to load again. In long work without steps, ask job.cancelled().",
+         "put `except job.Cancelled: raise` before it"),
+        (CODE.replace(STEP, SLOWLY + TRIES + "            except job.Cancelled:\n"
+                      "                raise OSError('x')\n"), DATA, "stop",
+         "A stop became an error. The engine 'mine' failed: OSError: x", ""),
+        (CODE.replace(STEP, SLOWLY + STEP).replace(LOOP, "        aside = output['path'] + '.tmp'\n"
+                      "        open(aside, 'w').close()\n" + LOOP)
+         + "        import os; os.remove(aside)\n", DATA, "stop", "A stop left .Out1.part.wav.tmp.",
+         "leaves nothing, and the model goes on working"),
+        (CODE.replace(STEP, SLOWLY + STEP).replace(READ, READ + "    " + PROGRAM.replace(
+            "subprocess.Popen", "p = subprocess.Popen")) + "    p.kill(); p.wait()\n", DATA, "stop",
+         f"A stop left a program running: sleep 612.{os.getpid()}. End it in a finally",
+         "at a stop too: in a `finally`"),
+        # What it says no to.
+        (CODE.replace(READ, READ + "    request['prompt'].split()[0]\n"), DATA, "refusal",
+         "An empty text ended its process, and the model had to load again.",
+         "an empty text and a broken file do not end the process"),
+        (CODE.replace(READ, READ + "    if not request['prompt']:\n"
+                      "        raise job.error('bad-text', 'x')\n"),
+         DATA, "refusal", "It gave the code 'bad-text', which wfpy does not have",
+         "is taken for a fault, and ends the process"),
+        # Its memory.
+        (CODE + "\ndef weights_mb(request, job):\n    return 1 / 0\n", DATA, "weights",
+         "weights_mb gives no number.", ""),
+        (CODE + "\ndef release(model, job):\n    raise OSError('x')\n", DATA, "release",
+         "the library has to be read again. The engine 'mine' failed: OSError: x\nIn engine.py, "
+         "line ", ""),
+        (CODE + "\ndef release(model, job):\n    global load\n    def load(request, job):\n"
+         "        raise job.error('no-memory', 'it is still held')\n", DATA, "release",
+         "After a release it does not load again. It is still held", ""),
+        (CODE.replace("return {}", "KEPT.append(bytearray(100 << 20)); return {}") + "KEPT = []\n",
+         DATA, "release", "It keeps 100 MB more of the computer's memory each time",
+         "what grows each time is held by your code"),
     ],
+    ids=_short,
 )  # fmt: skip
 def test_a_fault_a_run_would_meet_is_found(
-    project: Path, capsys: pytest.CaptureFixture[str], code: str, check: str, says: str
+    project: Path,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+    data: str,
+    check: str,
+    says: str,
+    guide: str,
 ) -> None:
-    assert code != CODE
-    _engine(project, code, tables=SHORT)
+    """Each by its own check and by no other before it; and where the guide
+    asks it, in these words."""
+    assert guide in " ".join(GUIDE.read_text(encoding="utf-8").split())
+    _engine(project, code, data, tables=SHORT)
     found = _checks(capsys, "--real")
     failed = [one for one in found["checks"] if one["outcome"] == "failed"]
     assert [one["name"] for one in failed][:1] == [check], found
     assert says in failed[0]["said"], found
+    assert f"612.{os.getpid()}" not in _running()
 
 
-def test_an_engine_that_ignores_a_stop(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Its process is ended by wfpy within the grace, and the check says so."""
-    code = CODE.replace(
-        "            job.step(number * steps + step + 1, len(outputs) * steps)\n",
-        "            import time\n"
-        "            try:\n"
-        "                job.step(number * steps + step + 1, len(outputs) * steps)\n"
-        "            except job.Cancelled:\n"
-        "                time.sleep(60)\n",
-    )
-    _engine(project, code, tables=SHORT)
+@pytest.mark.parametrize(
+    ("code", "data", "says", "guide"),
+    [
+        # Only what engine.toml allows is asked for.
+        (CODE.replace(READ, READ + "    assert steps == 1\n"),
+         DATA.replace("max = 50, default = 4", "max = 1"),
+         "It calls job.step once for each file. That is right for a model that works in",
+         "It asks only for what your `engine.toml` allows: the fewest steps, and values within"),
+        (CODE.replace(READ, READ + "    assert steps in (25, 50)\n"),
+         DATA.replace("max = 50, default = 4", "values = [25, 50], default = 50"), "25 steps.", ""),
+        (CODE.replace(READ, READ + "    assert steps >= 12\n"),
+         DATA.replace("max = 50, default = 4", "min = 12, max = 50"), "12 steps.", ""),
+        (LASTS.replace(READ, READ + "    assert job.option('seconds') >= 2\n"),
+         DATA + "seconds = { min = 2, max = 9, default = 2 }\n",
+         "Of its options, steps and seconds change what it makes.", ""),
+        # One long call: a stop waits for its end, or for its process's.
+        (CODE.replace(LOOP, "        import time; time.sleep(1.3)\n        for step in ():\n")
+         + "        job.step(number + 1, len(outputs))\n", DATA.partition("[options]")[0],
+         "A stop waits for one call of your library to end. That is longer than wfpy waits (1 s)",
+         "Call `job.step` once after each file: `job.step(number + 1, len(outputs))`."),
+        # What is kept once is the engine's to keep.
+        (CODE.replace("def generate", "KEPT = []\ndef generate").replace(
+            READ, READ + "    import subprocess, tempfile\n    if not KEPT:\n        KEPT.append("
+            f"subprocess.Popen(['sleep', '612.{os.getpid()}']))\n        tempfile.mkstemp()\n"),
+         DATA, "It leaves no other file, and no program running.",
+         "A program that you keep for the next firing is fine"),
+        (CODE.replace("return {}", "KEPT[:] = [bytearray(100 << 20)]; return {}") + "KEPT = []\n",
+         DATA, "Released and loaded again", ""),
+        # A kind of file that the check cannot read is not said to be compared.
+        (CODE.replace(WRITES, "        if output['ext'] == '.wav':\n    " + WRITES
+                      + "        else:\n"
+                      "            open(output['path'], 'wb').write(b'OggS' * 90)\n"
+                      "            job.wrote(output, seconds=3)\n"),
+         DATA.replace('[".wav"]', '[".wav", ".ogg"]\nwrites = true'),
+         "number of channels it reports are those of the file. Not read: the .ogg file.",
+         "`writes = true` where your code writes the file itself and not `job.write_sound`"),
+        # A number of a library's own class, and steps of no known total.
+        (CODE.replace(", len(outputs) * steps)", ")") + "        import fractions\n"
+         "        job.wrote(output, channels=fractions.Fraction(1))\n", DATA,
+         "The number of channels it reports is that of the file.",
+         "A number of numpy's or PyTorch's will do"),
+    ],
+    ids=_short,
+)  # fmt: skip
+def test_a_right_engine_that_looks_unusual_passes(
+    project: Path, capsys: pytest.CaptureFixture[str], code: str, data: str, says: str, guide: str
+) -> None:
+    assert guide in " ".join(GUIDE.read_text(encoding="utf-8").split())
+    _engine(project, code, data, tables=SHORT)
+    found = _checks(capsys, "--real")
+    assert found["ok"], found
+    assert says in _said(found, "passed"), found
+
+
+def test_an_option_that_changes_nothing_is_said(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A guess and no fault: another text could show it."""
+    more = "guidance = { max = 9, default = 3 }\nnegative_prompt = {}\n"
+    _engine(project, data=DATA + more + "[extra]\nvoice = { type = 'str' }\n")
+    found = _checks(capsys, "--real")
+    said = "No change was seen from guidance and negative_prompt. That can be right. If generate"
+    assert found["ok"] and said in _said(found, "not checked")
+    assert "Of its options, steps change" in _said(found, "passed")
+    said = "Not tried: voice. engine.toml does not name two values of it"
+    assert said in _said(found, "not checked")
+
+
+@pytest.mark.parametrize("a_step", [0.0, 0.01])
+def test_an_engine_that_ignores_a_stop_and_ends_in_time(
+    project: Path, capsys: pytest.CaptureFixture[str], a_step: float
+) -> None:
+    """A run's stop then waits for all its work, and says nothing: the check
+    does, for a quick engine too."""
+    _engine(project, SWALLOWS.replace("0.02", str(a_step)), tables=SHORT.replace("= 2", "= 60"))
     said = _said(_checks(capsys, "--real"), "failed")
-    assert "wfpy ended its process, and the model had to load again. Call job.step more" in said
+    assert "A stop does not end it. It was told to stop at its first step, and it went on" in said
+
+
+def test_an_engine_that_says_its_steps_before_its_work(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop cannot reach it, which is no proof that it would not obey."""
+    monkeypatch.setattr(_engine_trial, "STOP_WORK_S", 1.0)
+    monkeypatch.setattr(_engine_trial, "STOP_SEEN_S", 0.5)
+    # One call for them all, which lets pass a stop that comes while it runs:
+    # the order is then the same on a slow machine.
+    once = (
+        "            if step == number == 0:\n"
+        "                try: job.step(steps, steps)\n"
+        "                except job.Cancelled: pass\n"
+    )
+    works = CODE.replace(STEP, once).replace(
+        WRITES, "        import time; time.sleep(1.2)\n" + WRITES
+    )
+    _engine(project, works, tables=SHORT.replace("= 2", "= 60"))
+    found = _checks(capsys, "--real")
+    said = _said(found, "not checked")
+    assert "A stop: not seen by the engine. After its last job.step it" in said and found["ok"], (
+        found
+    )
+
+
+def test_the_time_a_check_says_is_the_engines_own(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the time the check itself takes to read what was printed."""
+    read = _model_host_client.ModelHost.log_tail
+    monkeypatch.setattr(
+        _model_host_client.ModelHost, "log_tail", lambda host: (time.sleep(3), read(host))[1]
+    )
+    _engine(project)
+    said = _said(_checks(capsys, "--real"), "passed")
+    for line in (r"It makes a \.wav file in ([\d.]+) s", r"A stop ends it in ([\d.]+) s"):
+        assert float(re.findall(line, said)[0]) < 3, said
+
+
+def test_a_program_is_found_by_its_parent_too(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where a system does not say a process's variables, as macOS."""
+    monkeypatch.setattr(_engine_process.Programs, "_marked", lambda self, table: ())
+    _engine(project, CODE.replace("return {}", ALONE + "    return {}"))
+    assert "after its model was gone: sleep 612." in _said(_checks(capsys, "--real"), "failed")
+    assert f"612.{os.getpid()}" not in _running()
+
+
+def test_what_a_system_does_not_say_is_not_called_right(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_engine_trial, "off_the_card", lambda pid: None)
+    _engine(project)
+    found = _checks(capsys, "--real")
+    said = "it works. What it keeps of the computer's memory is read on Linux only."
+    assert found["ok"] and said in _said(found, "passed")
+
+
+def test_what_an_engine_prints_is_shown(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Below the check it came in, once, with no traceback: a fault has its
+    line. A check downloads nothing and leaves no bytecode."""
+    code = CODE.replace("return {}", "print('it loads'); return {}").replace(
+        READ, READ + "    print('it works')\n    request['prompt'].split()[0]\n"
+    )
+    _engine(project, code)
+    found = _checks(capsys, "--real")
+    assert [(one["name"], one["printed"]) for one in found["checks"] if one["printed"]] == [
+        ("load", ["it loads"]),
+        ("make", ["it works"]),
+    ], found
+    assert not list(project.rglob("__pycache__"))
+
+
+def test_what_is_shown_of_a_log() -> None:
+    lines = [
+        "one", "Traceback (most recent call last):", '  File "x", line 1', "    f()", "",
+        "KeyError: 'x'", "During handling of the above exception, another exception occurred:",
+        "", "Traceback (most recent call last):", '  File "y"', "OSError", " 10%\r 20%\r 30%",
+        "two",
+    ]  # fmt: skip
+    assert _engine_trial.printed_lines(lines) == ["one", "30%", "two"]
+
+
+def test_a_long_load_says_that_it_goes_on(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_engine_trial, "SLOW_S", 0.2)
+    _engine(project, CODE.replace("return {}", "import time; time.sleep(1.5); return {}"))
+    said = _wfpy(capsys, "engines", "check", "mine", "--real")[1]
+    assert re.search(r"The load goes on: \d s now, and 1200 s at most\.", said), said
+
+
+@pytest.mark.parametrize(
+    ("rule", "steps", "more", "two"),
+    [
+        ({"type": "int", "min": 1}, 8, 80, [8, 4]),
+        ({"type": "int", "min": 1, "max": 1}, 1, 1, [1]),
+        ({"type": "int", "min": 1, "default": 1}, 2, 20, [2, 1]),
+        ({"type": "int", "min": 3, "max": 20, "default": 4}, 4, 20, [4, 8]),
+        ({"type": "int", "min": 1, "values": [50, 25]}, 25, 50, [25, 50]),
+        ({"type": "int", "min": 1, "values": [4]}, 4, 4, [4]),
+    ],
+)
+def test_the_steps_asked_for_are_those_the_engine_takes(
+    rule: dict[str, Any], steps: int, more: int, two: list[int]
+) -> None:
+    few = _engine_trial.few_steps(rule)
+    assert (few, _engine_trial.steps_near(rule, few * 10)) == (steps, more)
+    assert _engine_trial.two_values(rule, few) == two
+
+
+@pytest.mark.parametrize(
+    ("rule", "two"),
+    [
+        ({"type": "number", "min": 0, "minExclusive": True, "max": 600}, [1, 0.5]),
+        ({"type": "number", "min": 0, "minExclusive": True, "max": 0.5}, [0.5, 0.25]),
+        ({"type": "number", "min": 5, "minExclusive": True}, [6, 12]),
+        ({"type": "bool"}, [False, True]),
+        ({"type": "bool", "default": True}, [True, False]),
+        ({"type": "size", "default": "256x256"}, ["256x256", "512x512"]),
+        ({"type": "str"}, []),
+        ({"type": "str", "values": ["a", "b", "c"], "default": "b"}, ["b", "a"]),
+    ],
+)
+def test_two_values_of_an_option_are_within_its_bounds(
+    rule: dict[str, Any], two: list[Any]
+) -> None:
+    assert _engine_trial.two_values(rule) == two
 
 
 def test_a_generation_with_no_end_is_ended(
@@ -592,35 +963,89 @@ def test_a_generation_with_no_end_is_ended(
     _engine(project, CODE.replace(LOOP, "        import time; time.sleep(60)\n" + LOOP))
     monkeypatch.setattr(_engine_trial.Trial, "_limit", lambda self: 1.0)
     found = _checks(capsys, "--real")
-    assert "The generation was not over after 1 s, and was ended." in _said(found, "failed")
+    assert "The generation was not over after 1 s, and wfpy ended it." in _said(found, "failed")
 
 
 def test_files_are_given_to_an_engine_that_takes_them(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A picture the check makes; a video it asks for; a broken one, which an
-    engine refuses in words or does not."""
+    """A picture, a clip and a sound that the check makes; a broken one,
+    which an engine refuses in words or does not."""
+    begins = {"video": b"\0\0\0 ftypisom", "reference": b"\x89PNG\r\n", "sound": b"RIFF"}
     code = CODE.replace(
-        "    outputs, steps",
-        "    for role, path in request['inputs'].items():\n"
-        "        if open(path, 'rb').read(4) not in (b'\\x89PNG', b'clip'):\n"
-        "            raise job.error('bad-input', f'The {role} cannot be read.')\n"
-        "    outputs, steps",
+        READ,
+        READ + "    for role, path in request['inputs'].items():\n"
+        f"        if not open(path, 'rb').read(20).startswith({begins}[role]):\n"
+        "            raise job.error('bad-input', f'The {role} cannot be read.')\n",
     )
-    data = DATA.replace('inputs = ["text"]', 'inputs = ["video", "reference"]\nneeds = ["video"]')
+    data = DATA.replace(
+        'inputs = ["text"]', 'inputs = ["video", "reference", "sound"]\nneeds = ["video"]'
+    )
     _engine(project, code, data)
-    said = _said(_checks(capsys, "--real"), "not checked")
-    assert "A sound: it is made from a video. Give one: --input video=FILE" in said
-    (project / "clip.mp4").write_bytes(b"clip")
-    found = _checks(capsys, "--real", "--input", "video=clip.mp4")
+    found = _checks(capsys, "--real")
     assert found["ok"], found
     said = _said(found, "passed")
-    assert "A firing with a picture works" in said
-    for thing in ("video", "reference"):
+    assert "A firing with a picture works" in said and "A firing with a sound works" in said
+    for thing in ("video", "reference", "sound"):
         assert f'it says no, and keeps the model. "The {thing} cannot be read."' in said
     _engine(project, CODE, data)
-    said = _said(_checks(capsys, "--real", "--input", "video=clip.mp4"), "not checked")
+    said = _said(_checks(capsys, "--real"), "not checked")
     assert "A broken file for a video: it made a sound all the same, so it may not read" in said
+
+
+def test_an_engine_that_wants_a_file_of_the_persons(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One that says no to the check's own clip has made nothing: the exit
+    status says so, and the person is told what to give it."""
+    code = CODE.replace(
+        READ,
+        READ + "    path = request['inputs'].get('video')\n"
+        "    if path and open(path, 'rb').read(4) != b'mine':\n"
+        "        raise job.error('bad-input', 'The clip has no sound.')\n",
+    )
+    needs = DATA.replace('inputs = ["text"]', 'inputs = ["text", "video"]\nneeds = ["video"]')
+    _engine(project, code, needs)
+    found = _checks(capsys, "--real")
+    assert not found["ok"]
+    assert (
+        "No sound was made. This engine needs a video, and it does not take the one this check "
+        'makes: "The clip has no sound." Run the check again with one of yours: --input video=FILE'
+    ) in _said(found, "failed")
+    assert "The other checks were skipped, because no sound was made." in _said(
+        found, "not checked"
+    )
+    (project / "clip.mp4").write_bytes(b"mine")
+    assert _checks(capsys, "--real", "--input", "video=clip.mp4")["ok"]
+    # Where the video is one more thing it may be given, the rest was checked.
+    _engine(project, code, needs.replace('\nneeds = ["video"]', ""))
+    found = _checks(capsys, "--real")
+    assert found["ok"] and "A firing with a video: it does not take the one" in _said(
+        found, "not checked"
+    )
+    # A fault of its code is one, whoever made the clip.
+    _engine(project, CODE.replace(READ, READ + "    raise OSError('x')\n"), needs)
+    assert "A .wav file: The engine 'mine' failed: OSError: x" in _said(
+        _checks(capsys, "--real"), "failed"
+    )
+
+
+def test_the_files_the_check_makes(tmp_path: Path) -> None:
+    """The clip's bytes are those that ffmpeg, PyAV and OpenCV read as 50
+    frames of 128 by 128, 25 a second (2026-12-29): a change of them is read
+    by these again."""
+    import hashlib
+
+    clip = Path(_engine_samples.write_sample("video", str(tmp_path))).read_bytes()
+    assert (
+        hashlib.sha256(clip).hexdigest()
+        == "4d04521d25e0548ef75da479cfebd2a780ce7afe5a530ad21c50b861b824d6aa"
+    )
+    sound = _engine_outputs.wav_read(_engine_samples.write_sample("sound", str(tmp_path)))
+    assert sound is not None and sound[:3] == (44100, 1, 88200) and any(sound[3])
+    for role in ("reference", "mask"):
+        path = _engine_samples.write_sample(role, str(tmp_path))
+        assert _engine_outputs.facts_of(path) == {"width": 256, "height": 256}
 
 
 LOOK = """
@@ -636,9 +1061,10 @@ def look(request, job):
     ("code", "more", "outcome", "says"),
     [
         (LOOK, 'cache_env = ["MY_CACHE"]\n', "passed",
-         'loads nothing. "The weights are not here."'),
+         'and loads nothing. "The weights are not here."'),
         ("def look(request, job):\n    return {}\n", 'cache_env = ["MY_CACHE"]\n', "failed",
-         "it loaded all the same, so it reads files that engine.toml does not name."),
+         "with MY_CACHE at an empty folder, look said that nothing is missing, and the model was "
+         "loaded. Name in cache_env every variable"),
         (LOOK, "", "not checked", 'cache_env = ["HF_HOME"]'),
     ],
 )  # fmt: skip
@@ -680,9 +1106,7 @@ def test_a_listed_model_is_looked_for_before_it_is_loaded(
     (project / "cache" / "files" / sha).write_bytes(b"abc")
     found = _checks(capsys, "--real")
     assert found["ok"], found
-    assert "A model that is not on the computer: it says so, and loads nothing." in _said(
-        found, "passed"
-    )
+    assert "Missing model files: the engine says so, and loads nothing." in _said(found, "passed")
 
 
 @pytest.mark.parametrize(
@@ -693,13 +1117,14 @@ def test_a_listed_model_is_looked_for_before_it_is_loaded(
         ((1100, 20), "release", "passed", "The release gave back 1,080 MB of the card."),
         ((4000, 20), "memory", "failed", "the card holds 4,000 MB for the model, and wfpy counts"),
         ((1100, 1090), "release", "failed", "Released, it still holds 1,090 of 1,100 MB"),
+        ((None, None), "memory", "not checked", "Not compared: nvidia-smi names no process of"),
     ],
 )
 def test_what_wfpy_counts_is_held_to_what_the_card_says(
     project: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
-    held: tuple[int, int],
+    held: tuple[int | None, int | None],
     check: str,
     outcome: str,
     says: str,
@@ -736,33 +1161,48 @@ def test_nvidia_smis_answer_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
     class Done:
         stdout = "812, 4742\n9, [N/A]\n812, 100\n77, 5\n"
 
-    monkeypatch.setattr(_engine_outputs.subprocess, "run", lambda *a, **k: Done())
-    assert [_engine_outputs.on_the_card(pid) for pid in (812, 77, 9, None)] == [4842, 5, None, None]
+    monkeypatch.setattr(_engine_process.subprocess, "run", lambda *a, **k: Done())
+    assert [_engine_process.on_the_card(pid) for pid in (812, 77, 9, None)] == [4842, 5, None, None]
 
     def none(*args: Any, **kwargs: Any) -> None:
         raise FileNotFoundError("nvidia-smi")
 
-    monkeypatch.setattr(_engine_outputs.subprocess, "run", none)
-    assert _engine_outputs.on_the_card(812) is None
+    monkeypatch.setattr(_engine_process.subprocess, "run", none)
+    assert _engine_process.on_the_card(812) is None
 
 
+@pytest.mark.parametrize(
+    ("by", "status", "says"),
+    [
+        (signal.SIGINT, 130, "interrupted: the check was stopped"),
+        (signal.SIGTERM, 143, "The check was ended by a SIGTERM."),
+    ],
+)
 def test_a_stopped_check_ends_its_host(
-    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    project: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    by: signal.Signals,
+    status: int,
+    says: str,
 ) -> None:
-    """An interrupt in a check: said, and the model host is closed (the
-    fixture holds that none is left)."""
+    """A Ctrl-C, or the end of a CI's time: said, the model host is closed (the
+    fixture holds that none is left), and the check's folder is gone."""
     _engine(project)
-
-    def interrupted(self: Any, first: Any) -> Any:
-        raise KeyboardInterrupt
 
     def ends(*, again_at_once: bool) -> None:
         raise SystemExit(130)
 
-    monkeypatch.setattr(_engine_trial.Trial, "_steps", interrupted)
+    monkeypatch.setattr(tempfile, "tempdir", str(project))
+    monkeypatch.setattr(_engine_trial.Trial, "_steps", lambda self, first: signal.raise_signal(by))
     monkeypatch.setattr(cli, "_end_as_python_does", ends)
-    status, said = _wfpy(capsys, "engines", "check", "mine", "--real")
-    assert status == 130 and "interrupted: the check was stopped" in said
+    was = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        ended, said = _wfpy(capsys, "engines", "check", "mine", "--real")
+    finally:
+        signal.signal(signal.SIGINT, was)
+    assert ended == status and says in said, said
+    assert not list(project.glob("wfpy-*"))
 
 
 def test_the_functions_a_check_knows_are_the_contracts() -> None:
@@ -773,8 +1213,6 @@ def test_the_functions_a_check_knows_are_the_contracts() -> None:
 
 
 # ── The guide ─────────────────────────────────────────────────────────────
-
-GUIDE = ROOT / "docs" / "engines.md"
 
 
 def _table(heading: str) -> set[str]:
@@ -796,10 +1234,13 @@ def test_the_guide_names_what_this_wfpy_calls_and_gives() -> None:
     # What wfpy itself reads of the job, and no engine has a use for.
     assert _table("### `job`") == members - {"steps_asked"}
     assert _table("### Saying no") <= set(_model_host.ERROR_CODES)
+    options = set(_engines.words())
+    below = "`[options]` takes these names and no others. wfpy knows what each means, so an"
+    assert _table(f"{below}\nagent writes the same word for every engine:") == options
     given = re.findall(r"^`generate` is given:\n\n((?:\|.*\n)+)", GUIDE.read_text("utf-8"), re.M)
     keys = set(re.findall(r"`(\w+)`", "".join(r.split("|")[1] for r in given[0].splitlines())))
-    assert keys == {"prompt", "negative_prompt", "inputs", "options", "outputs", "agent", "fire",
-                    "attempt"}  # fmt: skip
+    assert keys == {"prompt", "negative_prompt", "inputs", "options", "outputs", "loras", "agent",
+                    "fire", "attempt"}  # fmt: skip
 
 
 def test_an_engine_is_given_what_the_guide_says(
@@ -813,7 +1254,7 @@ import json, os, sys, threading
 SEEN = {}
 
 def load(request, job):
-    SEEN["load"] = sorted(request)
+    SEEN["load"], SEEN["asks"] = sorted(request), request["asks"]
     return {}
 
 def generate(model, request, job):
@@ -834,8 +1275,8 @@ def generate(model, request, job):
     said = next(one["said"] for one in found["checks"] if one["name"] == "make")
     seen = json.loads(said.partition(": ")[2])
     text = GUIDE.read_text(encoding="utf-8")
-    assert set(seen["load"]) == {"name", "model", "kind", "table", "folder", "asks", "loras",
-                                 "token"}  # fmt: skip
+    assert set(seen["load"]) == _table("`load`, `weights_mb` and `look` are given:")
+    assert seen["asks"] == [{"agent": "check", "inputs": ["text"], "options": {"steps": 4}}]
     assert {"prompt", "outputs", "inputs", "agent", "fire", "attempt"} < set(seen["generate"])
     assert seen["output"] == ["ext", "path", "port", "seed"]
     assert (seen["main"], seen["stdin"], seen["path"]) == (False, "", False)

@@ -41,67 +41,49 @@ class Found:
     where: str
     engine: Engine | None = None
     fault: EngineRefused | None = None
-    #: The package whose engine of this name the project's own replaces.
-    replaces: str = ""
-
-
-def _read(
-    name: str, folder: str, source: str, where: str, replaces: str = "", engine: Any = None
-) -> Found:
-    try:
-        read = engine() if engine is not None else _engines.read(name, folder, source, where)
-    except EngineRefused as exc:
-        return Found(name, folder, source, where, None, exc, replaces)
-    return Found(name, folder or read.folder, source, where, read, None, replaces)
 
 
 def engines(workspace: str) -> list[Found]:
     """Every engine a run from ``workspace`` can name: the tables' first,
     then the installed packages', then wfpy's own; none of their code is
-    run."""
-    shipped = _engines._shipped()
-    tables = connectors.load_engines(workspace)
+    run. One that cannot be used is among them, with why."""
+    finder = _engines.Finder(workspace)
+    wfpys = [name for name in (_engines.DEFAULT, "fake") if name not in finder.tables]
+    installed = sorted(set(finder.shipped) - {*finder.tables, *_engines.RESERVED, *wfpys})
     found: list[Found] = []
-    for name, table in sorted(tables.items()):
-        source = "project" if table.source == "workspace" else "user"
-        packages = [f"{s.package} {s.version}".strip() for s in shipped.get(name, [])]
-        replaces = listed(packages) or ("wfpy" if name == _engines.DEFAULT else "")
-        found.append(_read(name, table.path, source, table.origin, replaces))
-    for name, package in sorted(shipped.items()):
-        if name not in tables and name not in (*_engines.RESERVED, _engines.DEFAULT):
-            where = f"{package[0].package} {package[0].version}".strip()
-            found.append(
-                _read(
-                    name,
-                    package[0].folder or "",
-                    "installed",
-                    where,
-                    engine=lambda name=name, package=package: _engines._installed(name, package),
-                )
-            )
-    if _engines.DEFAULT not in tables:
-        found.append(Found(_engines.DEFAULT, "", "wfpy", "wfpy's own", _engines.driver()))
-    return [*found, _read("fake", "", "wfpy", "wfpy's own", engine=_engines.fake)]
+    for name in [*sorted(finder.tables), *installed, *wfpys]:
+        if name in finder.tables:
+            table = finder.tables[name]
+            source = "project" if table.source == "workspace" else "user"
+            one = Found(name, table.path, source, table.origin)
+        elif name in wfpys:
+            one = Found(name, "", "wfpy", "wfpy's own")
+        else:
+            shipped = finder.shipped[name]
+            where = _engines._packages_said(shipped)
+            one = Found(name, shipped[0].folder or "", "installed", where)
+        try:
+            read = finder.find(name) or _engines.driver()
+        except EngineRefused as exc:
+            found.append(dataclasses.replace(one, fault=exc))
+        else:
+            found.append(dataclasses.replace(one, engine=read, folder=one.folder or read.folder))
+    return found
 
 
 def as_json(found: list[Found]) -> dict[str, Any]:
-    """``wfpy engines list --json``: ``engines``, an object by name."""
+    """``wfpy engines list --json``: ``engines``, an object by name, each in
+    the form of the feature ``agentTransports``."""
     said: dict[str, Any] = {}
     for one in found:
         entry: dict[str, Any] = {"source": one.source, "where": one.where, "folder": one.folder}
         if one.engine is not None:
             data = one.engine.data
             entry.update(version=data["version"], about=data["about"], **one.engine.described())
-        if one.replaces:
-            entry["replaces"] = one.replaces
-        if one.fault is not None:
-            fault = one.fault
-            entry["refused"] = {
-                "reason": fault.reason,
-                "fix": fault.fix,
-                "command": fault.command,
-                "detail": fault.detail,
-            }
+            if one.engine.replaces:
+                entry["replaces"] = one.engine.replaces
+        elif one.fault is not None:
+            entry.update(_engines.described_fault(one.fault))
         said[one.name] = entry
     return {"engines": said}
 
@@ -138,8 +120,8 @@ def list_said(found: list[Found], workspace: str) -> list[str]:
         elif one.fault is not None:
             first, *rest = said_whole(one.fault)
             lines += [f"  It cannot be used. {first}", *(f"  {line}" for line in rest)]
-        if one.replaces:
-            lines.append(f"  It is used in place of the '{one.name}' engine of {one.replaces}.")
+        if one.engine is not None and one.engine.replaces:
+            lines.append(f"  It is used in place of {one.engine.replaces}.")
     return lines
 
 
@@ -205,9 +187,10 @@ def new(name: str, kind: str = "audio", parent: str = "engines") -> list[str]:
         raise NotMade("Your home folder is no project. Make a folder for one, and go there.")
     root = root or here
     file = root / ".wfpy" / "connectors.toml"
-    folder = (here / parent / name).resolve()
-    if folder.exists():
-        raise NotMade(f"There is already a folder {_near(folder, here)}. Give another name.")
+    folder = (here / parent).resolve() / name
+    if os.path.lexists(folder):
+        what = "a link" if folder.is_symlink() else "a folder" if folder.is_dir() else "a file"
+        raise NotMade(f"There is already {what} {_near(folder, here)}. Give another name.")
     tables = connectors.load_engines(root)
     if name in tables:
         raise NotMade(
@@ -215,10 +198,16 @@ def new(name: str, kind: str = "audio", parent: str = "engines") -> list[str]:
             f"{_near(Path(tables[name].path), here)}. Give another name."
         )
     models = connectors.load_models(root)
-    folder.mkdir(parents=True)
-    for suffix, to in ((".toml", DATA_FILE), (".py", CODE_FILE)):
-        (folder / to).write_bytes((TEMPLATES / f"{kind}{suffix}").read_bytes())
-    (folder / TRIAL).write_text(_trial(name, kind), encoding="utf-8")
+    try:
+        folder.mkdir(parents=True)
+        for suffix, to in ((".toml", DATA_FILE), (".py", CODE_FILE)):
+            (folder / to).write_bytes((TEMPLATES / f"{kind}{suffix}").read_bytes())
+        (folder / TRIAL).write_text(_trial(name, kind), encoding="utf-8")
+    except OSError as exc:
+        raise NotMade(
+            f"The folder {_near(folder, here)} cannot be written: {exc.strerror or exc}. For "
+            "another place, add --dir FOLDER."
+        ) from None
     path = str(folder.relative_to(root)) if folder.is_relative_to(root) else str(folder)
     at = _near(folder, here)
     text = _TRIAL[kind][3]
