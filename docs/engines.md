@@ -30,7 +30,8 @@ wfpy engines check hum --real         # its model too: loads it and uses it
 
 `check` says each mistake with its line and what to write. Its exit status is 1
 where a check failed, so it can be a step of your CI. `--input video=FILE` and
-`--input sound=FILE` give it what it cannot make itself. It downloads nothing.
+`--input sound=FILE` give it what it cannot make itself. wfpy downloads nothing
+for it, and tells a Hugging Face library to download nothing.
 
 **An engine is code, run with the person's rights.** It can read their files
 and use the network. wfpy does not confine it.

@@ -2200,7 +2200,7 @@ def main() -> None:
         help="Test an engine: its two files, and with --real its model too",
         description="Test an engine: every mistake of its engine.toml with its line, and "
         "whether its code loads. With --real, the model is loaded and makes a few small "
-        "files. Nothing is downloaded. The exit status is 1 where a check failed.",
+        "files. wfpy downloads nothing for it. The exit status is 1 where a check failed.",
     )
     engines_check.add_argument(
         "engine",

@@ -56,7 +56,7 @@ After each, `wfpy engines check NAME`. It loads no model, says every mistake of
 6. **The files:** listed in `engine.toml` with address, size and sha256, or `look`.
 
 Then ask before `wfpy engines check NAME --real`: it loads the model on their machine and
-makes about ten small files. It downloads nothing.
+makes about ten small files. wfpy downloads nothing for it.
 
 ## Rules that fail without a word
 

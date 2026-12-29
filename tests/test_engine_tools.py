@@ -202,6 +202,16 @@ def test_a_file_that_is_wrong_as_a_whole(text: str, says: str) -> None:
     assert says in "\n".join(map(str, faults(text.encode(), "x")))
 
 
+def test_a_mistake_no_part_shows_is_said_without_a_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A key a later reader knows and `_parts` does not: never a file said
+    to be right."""
+    from wfpy import _engine_faults
+
+    monkeypatch.setattr(_engine_faults, "_parts", lambda found, ask: iter(()))
+    [fault] = faults(DATA.replace("max = 50", "max = 0").encode(), "x")
+    assert fault.line is None and "[options] steps" in fault.text
+
+
 def _uncommented(text: str) -> str:
     """A template with its examples in force."""
     keys = r'^# (?=\[|\w+ = |"[^"]+" = )'
@@ -793,10 +803,11 @@ def test_the_guide_names_what_this_wfpy_calls_and_gives() -> None:
 
 
 def test_an_engine_is_given_what_the_guide_says(
-    project: Path, capsys: pytest.CaptureFixture[str]
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The keys of both requests, on a thread that is not the main one, with
-    descriptor 0 at its end, and its prints in the log of the host."""
+    descriptor 0 at its end. A check tells a hub's library to fetch nothing."""
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     code = """
 import json, os, sys, threading
 SEEN = {}
@@ -810,6 +821,7 @@ def generate(model, request, job):
     SEEN["output"] = sorted(request["outputs"][0])
     SEEN["main"] = threading.current_thread() is threading.main_thread()
     SEEN["stdin"] = os.read(0, 10).decode()
+    SEEN["offline"] = os.environ.get("HF_HUB_OFFLINE")
     SEEN["path"] = os.path.dirname(__file__) in sys.path
     SEEN["host"] = sorted(job.host)
     SEEN["default"] = [request["options"], job.option("seconds"), job.option("size")]
@@ -827,6 +839,7 @@ def generate(model, request, job):
     assert {"prompt", "outputs", "inputs", "agent", "fire", "attempt"} < set(seen["generate"])
     assert seen["output"] == ["ext", "path", "port", "seed"]
     assert (seen["main"], seen["stdin"], seen["path"]) == (False, "", False)
+    assert seen["offline"] == "1"
     assert all(f"`{key}`" in text for key in seen["host"])
     assert seen["default"] == [{"steps": 4}, 3, None]
 
