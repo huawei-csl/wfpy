@@ -40,6 +40,7 @@ from test_generation_diffusers import (
     _run,
 )
 from wfpy import _models_needed, connect, workflow
+from wfpy._generation_runtime import SAMPLERS
 from wfpy._model_host_client import REGISTRY, ModelHostError
 from wfpy._models_needed import ModelsMissing
 from wfpy._validation_runtime import told_to_the_person
@@ -304,10 +305,8 @@ def test_a_run_that_needs_a_model_not_here_is_refused_before_it_starts(
     assert lines[6].startswith(
         "    Allow it on this machine:  set download = true in [models.absent] of "
     ), lines
-    assert lines[7].startswith("    Run without this check:    wfpy run "), lines
-    assert said.rstrip().endswith(
-        "--allow-missing-models (an agent whose model is missing fails when it runs)"
-    )
+    # Its one agent needs the model: nothing would run without the check.
+    assert len(lines) == 7, lines
     assert told_to_the_person(refused.value) == said
     # Nothing was made, and the host the check started has ended.
     assert not (tmp_path / "out").exists()
@@ -813,8 +812,68 @@ def test_wfpy_run_says_the_refusal_as_an_error_and_exit_1(
     # The current folder reads the workflow's tables: the pulls as typed.
     assert "    Download them now:           wfpy models pull vega; wfpy models pull absent; " \
         "wfpy models pull --lora style\n" in err  # fmt: skip
+    # Another agent, on the fake model, would run: `--allow-missing-models` is
+    # said beside the ways, and not where nothing would (the row above).
+    assert "    Run without this check:      wfpy run " in err and "--allow-missing-models " in err
     assert "Traceback" not in err
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("options", "reason", "fix"),
+    [
+        (
+            '{"sampler": "eular"}',
+            "Agent 'p' uses the sampler 'eular', which does not exist.",
+            f"Use one of {', '.join(SAMPLERS)}.",
+        ),
+        (
+            '{"extra": {"num_inference_steps": 4}}',
+            "Agent 'p' sets options['extra']['num_inference_steps'], which wfpy sets itself.",
+            "Remove it, and use options['steps'] instead.",
+        ),
+    ],
+    ids=["a-sampler", "an-argument-of-wfpys"],
+)
+@pytest.mark.parametrize("here", [False, True], ids=["missing", "here"])
+def test_what_the_diffusers_engine_does_not_take_refuses_the_run(
+    tmp_path: Path,
+    stub_python: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    options: str,
+    reason: str,
+    fix: str,
+    here: bool,
+) -> None:
+    """The class takes them, since another engine may: the run says it before
+    anything is made, its model here or not, and whether or not it leaves out
+    the check of missing models. ``wfpy models needed`` says it too."""
+    _publish(tmp_path, "org/vega")
+    source = _project(tmp_path, stub_python, TABLES)
+    Path(source).write_text(
+        "from wfpy import File, Port, agent, connect, workflow\n\n\n"
+        f'@agent(prompt="waves", transport="local", model="vega", options={options})\n'
+        'class P:\n    class Ports:\n        Out = Port[File](direction="out", ext=".png")\n\n\n'
+        '@workflow(outputs={"Out": File})\n'
+        'def flow():\n    p = P()\n    connect(p.Out, "Out")\n'
+    )
+    assert not here or gen_pull(source, "vega")
+    monkeypatch.chdir(Path(source).parent)
+    capsys.readouterr()
+    for more in ([], ["--allow-missing-models"], ["--allow-model-download"]):
+        status = _cli(monkeypatch, "run", source, "--out-dir", str(tmp_path / "out"), *more)
+        assert (status, capsys.readouterr().err) == (
+            1,
+            "Error: this run cannot start. Nothing was downloaded or loaded.\n"
+            f"  {reason}\n    {fix}\n",
+        )
+    assert not (tmp_path / "out").exists()
+    status, said, _ = _needed(monkeypatch, capsys, source, "--json")
+    [refusal] = said["needed"][0]["refusals"]
+    assert (status, said["startsRun"]) == (1, False)
+    assert (refusal["agent"], refusal["model"]) == ("p", "vega")
+    assert (refusal["reason"], refusal["fix"]) == (reason, fix)
 
 
 # ── A Ctrl-C during the check ─────────────────────────────────────────

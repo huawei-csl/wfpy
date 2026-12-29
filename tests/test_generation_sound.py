@@ -728,7 +728,7 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
     source = _project(tmp_path, stub_python, tables, download=True)
     said = {
         "inpaint": (2, "inputs", "Agent 's' cannot use the model 'inpaint'. This model "
-                    "needs 'audio'. A wfpy sound agent can give only a prompt.",
+                    "needs 'audio'. wfpy's diffusers engine can give a sound model only a prompt.",
                     "Choose another model."),
         "long": (60, "length", "Agent 's' cannot use the model 'long'. This model makes at most "
                  "47.55 seconds of sound, and 's' asks for 60.",
@@ -769,8 +769,9 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
             StableAudio3AudioToAudioPipeline, "StableAudio3AudioToAudioPipeline", "org/x"
         )
     assert err.value.message == (
-        "org/x: This model needs 'audio'. A wfpy sound agent can give only a prompt. Choose "
-        "another model. Detail: StableAudio3AudioToAudioPipeline's call raises without 'audio'."
+        "org/x: This model needs 'audio'. wfpy's diffusers engine can give a sound model only a "
+        "prompt. Choose another model. Detail: StableAudio3AudioToAudioPipeline's call raises "
+        "without 'audio'."
     )
 
 

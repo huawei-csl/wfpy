@@ -1754,9 +1754,9 @@ def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name(
         host._check_kind(WanAnimatePipeline, "video", "org/a")
     assert err.value.code == "unsupported-pipeline"
     assert err.value.message == (
-        "org/a: This model needs 'pose_video' and 'face_video'. A wfpy agent can give only a "
-        "prompt, a picture or a mask. Choose another model. Detail: WanAnimatePipeline's call "
-        "raises without 'pose_video' and 'face_video'."
+        "org/a: This model needs 'pose_video' and 'face_video'. wfpy's diffusers engine can give "
+        "a model only a prompt, a picture or a mask. Choose another model. Detail: "
+        "WanAnimatePipeline's call raises without 'pose_video' and 'face_video'."
     )
 
     class Cosmos2_5_TransferPipeline:
@@ -1767,9 +1767,9 @@ def test_a_class_whose_call_needs_an_argument_no_agent_gives_is_refused_by_name(
     with pytest.raises(host.HostError) as err:
         host._check_kind(Cosmos2_5_TransferPipeline, "video", "org/x")
     assert err.value.message == (
-        "org/x: This model needs 'controls'. A wfpy agent can give only a prompt, a picture or "
-        "a mask. Choose another model. Detail: Cosmos2_5_TransferPipeline's call raises without "
-        "'controls'."
+        "org/x: This model needs 'controls'. wfpy's diffusers engine can give a model only a "
+        "prompt, a picture or a mask. Choose another model. Detail: "
+        "Cosmos2_5_TransferPipeline's call raises without 'controls'."
     )
     host._check_kind(KandinskyV22Pipeline, "image", "org/k")
     assert "Cosmos2_5_TransferPipeline" not in host.CLASS_PACKAGES
@@ -1839,7 +1839,8 @@ def test_a_class_no_agent_can_call_or_a_size_its_model_cannot_make_refuses_befor
     refusals = {r["kind"]: r for row in said["needed"] for r in row.get("refusals", [])}
     assert refusals["inputs"]["reason"] == (
         "Agent 'a' cannot use the model 'animate'. This model needs 'pose_video' and "
-        "'face_video'. A wfpy agent can give only a prompt, a picture or a mask."
+        "'face_video'. wfpy's diffusers engine can give a model only a prompt, a picture or a "
+        "mask."
     )
     assert refusals["inputs"]["fix"] == "Choose another model."
     assert refusals["size"]["agent"] == "w"
@@ -1948,8 +1949,8 @@ def test_a_class_whose_call_raises_without_an_input_is_refused_before_the_downlo
         "refine": [(
             "inputs",
             "Agent 'refine' cannot use the model 'refine'. This model needs 'latents', "
-            "'keyframes_latents' and 'audio_latents'. A wfpy agent can give only a prompt, a "
-            "picture or a mask.",
+            "'keyframes_latents' and 'audio_latents'. wfpy's diffusers engine can give a model "
+            "only a prompt, a picture or a mask.",
         )],
         "edit": [(
             "task",
@@ -2166,6 +2167,18 @@ def test_a_model_whose_class_does_not_do_what_its_agent_asks_refuses_the_run(
     after = [e for e in _log(tmp_path) if e.get("event") == "hub.snapshot"]
     assert [e for e in after[len(before):] if not (e.get("dry_run") or e.get("local_files_only"))
             ] == []  # fmt: skip
+    if where == "cache" and case == "a video from a picture, none given":
+        # Without the check, the firing's own load asks the same rule: told
+        # what the agent asks for (its task), it refuses before the weights.
+        with pytest.raises(Exception, match="WanImageToVideoPipeline makes a video from an image"):
+            run(
+                module.made,
+                out_dir=str(tmp_path / "out"),
+                run_id="s",
+                source_path=str(flow),
+                allow_missing_models=True,
+            )
+        assert [e for e in _log(tmp_path) if e.get("event") == "from_pretrained"] == []
 
 
 @pytest.mark.parametrize("asked", ["1280x720", "1280 x 720", "10x10"])

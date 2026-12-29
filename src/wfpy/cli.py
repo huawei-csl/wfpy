@@ -975,9 +975,15 @@ def cmd_models(args: argparse.Namespace) -> None:
                 f"{row['name']:<16} {row['engine']:<10} {row['host']:<10} "
                 f"{'yes' if row['download'] else 'no':<9} {row['model']}{revision}"
             )
-        if "state" in row:
+        if row.get("engineMissing"):
+            # With or without --check: no run can use the model.
+            for line in str(row["reason"]).splitlines():
+                print(f"{'':<47} {line}".rstrip())
+        elif "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        for line in row.get("fix") or []:
+            print(f"{'':<47} {line}")
         from wfpy._models_needed import refusal_lines
 
         for line in refusal_lines(row.get("refusals") or []):
@@ -1127,6 +1133,8 @@ def _needed_said(needed: Any) -> None:
                 print(f"    a run may download it ({may['by']}: {may['file']})")
             elif row["pull"]:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
+            for line in row.get("fix") or []:
+                print(f"    {line}")
     for unread in needed.unread:
         refuses = " (a run is refused)" if unread.get("refusesRun") else ""
         print(f"agent {unread['agent']}: model {unread['model']} not read{refuses}: "
@@ -1382,8 +1390,8 @@ def _models_pull(args: argparse.Namespace) -> None:
     if lines is not None:
         lines.done(reply)
         return
-    if reply.get("engine") == "fake":
-        print(f"{args.name}: the fake engine downloads nothing")
+    if reply.get("nothingToPull"):
+        print(f"{args.name}: the {reply['engine']} engine downloads nothing")
         return
     what = "pulled" if reply.get("downloaded") else "in the cache already"
     print(
@@ -1463,7 +1471,7 @@ _CHECK_SAID = {
     "not-cached": "not in the cache",
     "refused": "in the cache, and refused",
     "no-host": "not checked: its host cannot start",
-    "no-engine": "not checked: its host cannot run the diffusers engine",
+    "no-engine": "not checked: its engine cannot be used",
     "unchecked": "not checked",
     # A server's model (engine = "http"), asked for its list of models.
     "served": "served",
@@ -1488,13 +1496,21 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     def said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
         return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
 
-    if row["engine"] == "fake":
-        return said("ready", "the fake engine downloads nothing", True)
+    if row.get("engineMissing"):
+        return said("no-engine", str(row["reason"]))
     if row["engine"] == "http":
         from wfpy._http_media_runtime import check_served
 
         state, ready, reason = check_served(row["name"], workspace)
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
+    from wfpy import connectors
+    from wfpy._generation_runtime import nothing_to_pull, on_disk
+
+    table = connectors.load_models(workspace).get(str(row["name"]))
+    if table is not None and table.runs_on is not None:
+        host = connectors.load_hosts(workspace).get(str(row["host"]))
+        found = on_disk(table, host.env if host is not None else ())
+        return found or said("ready", str(nothing_to_pull(table)), True)
     from wfpy._model_host import folder_refusals
 
     # The states of a host's answer (`_models_needed.asked`), as `wfpy

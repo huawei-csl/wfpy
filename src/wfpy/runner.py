@@ -1811,6 +1811,8 @@ def _step_actor_of_the_run(
             # fails is raised once the firing has happened.
             happened = firing.happened()
             _end_agent_events(actor, said)
+            if happened:
+                _record_generated(actor, plan)
             if happened and fired and journal is not None:
                 firing.journal(
                     lambda: journal.record(plan, actor, firing.taken, firing.put, context_version)
@@ -1833,6 +1835,7 @@ def _step_actor_of_the_run(
         # An agent firing whose events were not ended on its way (a raise
         # after its body returned): as its end was settled.
         leftover = actor.__dict__.pop("_wf_firing_events", None)
+        actor.__dict__.pop("_wf_generated", None)
         if leftover is not None:
             leftover.end((said.outcome if said is not None else None) or "failed")
     if stop is not None:
@@ -1988,6 +1991,25 @@ def _agent_firing(actor: RuntimeActor, out_dir: Path, plan: FifoPlan, verbose: b
     # Otherwise its end is published by `_step_actor` once settled
     # (`_end_agent_events`): a stop at once's look may still cut it.
     return fired
+
+
+def _note_generated(actor: RuntimeActor, outputs: Any) -> None:
+    """What a generation firing made, a file each as its transport says it (a
+    picture's width and height, a sound's seconds, rate and channels): in its
+    ``agent.message.end``, and in the run's record once it has happened."""
+    made = [dict(item) for item in outputs or [] if isinstance(item, dict)]
+    actor.__dict__["_wf_generated"] = (actor.fire_count, made)
+    events = actor.__dict__.get("_wf_firing_events")
+    if events is not None:
+        events.publish({"type": "agent.message.end", **events.held, "generated": made})
+
+
+def _record_generated(actor: RuntimeActor, plan: FifoPlan) -> None:
+    fire, made = actor.__dict__.pop("_wf_generated", None) or (0, [])
+    record = plan.options.get("_wf_generated")
+    if made and isinstance(record, list):
+        instance = "/".join([*plan.overlay_path_prefix, actor.name])
+        record.append({"instance": instance, "fire": fire, "outputs": made})
 
 
 def _end_agent_events(actor: RuntimeActor, said: _stop_runtime.Firing | None) -> None:
@@ -2702,6 +2724,8 @@ def _step_agent(
     total_reply_time_ms += int(response_debug_meta.get("replyTimeMs", 0) or 0)
     response_debug_meta["replyTimeMs"] = total_reply_time_ms
     _attach_agent_response_meta(firing_messages, response_debug_meta, actor)
+    if is_generation and agent_error is None:
+        _note_generated(actor, response_debug_meta.get("outputs"))
     if _agent_debug_enabled(plan.options):
         _write_agent_debug_artifact(
             debug_out_dir,
@@ -4146,6 +4170,8 @@ def run(
     # The requests this run has on model hosts: one for the run, which its
     # nested workflows share, and which only an interrupt of this run cancels.
     plan.options["_wf_generations"] = _model_host_client.Generations()
+    #: What the run's generation agents made, a firing each, for its record.
+    plan.options["_wf_generated"] = []
     # The run's folder, which each of its firings has (`_run_folder`): its
     # nested workflows' plans copy it.
     plan.options[_run_folder.OPTION] = str(run_out_dir)

@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
+import fake_engine
 from wfpy import _model_host_client as client
 from wfpy._model_host_client import REGISTRY, HostSpec, ModelHost, ModelHostError
 
@@ -86,10 +87,10 @@ def _load(key: str, **settings: Any) -> dict[str, Any]:
     return {
         "op": "load",
         "key": key,
-        "engine": "fake",
+        "engine": fake_engine.said(),
         "name": key,
         "model": key,
-        "settings": settings,
+        "table": settings,
     }
 
 
@@ -272,7 +273,7 @@ def test_a_process_killed_from_outside_is_answered_and_its_waiters_reload(
                 second.append(
                     client.generate(
                         host,
-                        {**load, "settings": {}},
+                        {**load, "table": {}},
                         _generate(tmp_path, "a", "a2"),
                         timeout_s=60,
                         on_event=events.append,
@@ -630,10 +631,10 @@ def test_the_hosts_own_end_ends_its_processes_before_it_exits(tmp_path: Path) ->
                     "id": rid,
                     "op": "load",
                     "key": key,
-                    "engine": "fake",
+                    "engine": fake_engine.said(),
                     "name": key,
                     "model": key,
-                    "settings": settings[key],
+                    "table": settings[key],
                 }
             )
             pids.append(int(loaded["pid"]))

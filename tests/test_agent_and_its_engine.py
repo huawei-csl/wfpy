@@ -1,0 +1,512 @@
+"""What a ``local`` agent may ask of its engine (docs/proposals/engines.md,
+"Options and inputs: what is checked when"): the file inputs its class takes,
+the check against the engine's data file before a run, with no host and none
+of the engine's code, and a sound made from a video in a whole run."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import wave
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from wfpy import File, Port, _engines, agent, cli, connect, connectors, run, workflow
+from wfpy import _generation_runtime as gen
+from wfpy._model_host import HUB_TASKS
+from wfpy._model_host_client import REGISTRY, ModelHostError
+
+#: The one engine of these tests: a sound from a video, a text or both, whose
+#: length is the video's bytes, so that a test sees the file was read.
+DATA = """contract = 1
+version = "1"
+
+[makes.audio]
+extensions = [".wav"]
+inputs = ["text", "video"]
+
+[options]
+steps = { min = 2, max = 50 }
+[options.seconds]
+min = 0.5
+max = 30
+
+[extra]
+mode = { type = "str", values = ["soft", "loud"] }
+seed_noise = { refused = "options['seed']" }
+"""
+CODE = """
+import json, os
+
+def load(request, job):
+    return {}
+
+def generate(model, request, job):
+    with open(os.path.join(os.path.dirname(__file__), "log.jsonl"), "a") as fp:
+        fp.write(json.dumps(request) + "\\n")
+    clip = request["inputs"].get("video")
+    size = os.path.getsize(clip) if clip else 8000
+    for output in request["outputs"]:
+        job.write_sound(output, [0.25] * size, 8000)
+"""
+
+
+@pytest.fixture(autouse=True)
+def _no_connectors_of_this_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    for name in ("WFPY_MODEL_PYTHON", "HF_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    folder = tmp_path / "project"
+    (folder / "engines" / "foley").mkdir(parents=True)
+    (folder / "engines" / "foley" / "engine.toml").write_text(DATA)
+    (folder / "engines" / "foley" / "engine.py").write_text(CODE)
+    (folder / "pyproject.toml").write_text("")
+    (folder / ".wfpy").mkdir()
+    (folder / ".wfpy" / "connectors.toml").write_text(
+        '[engines.foley]\npath = "engines/foley"\n\n[models.steps]\nengine = "foley"\n'
+    )
+    monkeypatch.chdir(folder)
+    return folder
+
+
+def _agent(inputs: dict[str, Any], out: str = ".wav", transport: str = "local", **more: Any) -> Any:
+    ports = {name: Port[File](direction="in", ext=ext) for name, ext in inputs.items() if ext}
+    ports.update({name: Port[str](direction="in") for name, ext in inputs.items() if not ext})
+    body = {"Ports": type("Ports", (), {**ports, "Out": Port[File](direction="out", ext=out)})}
+    return agent(transport=transport, model="m", **more)(type("Bark", (), body))
+
+
+# ── The class ─────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("out", [".wav", ".mp4", ".png"])
+@pytest.mark.parametrize(
+    ("inputs", "roles", "given"),
+    [
+        ({"Clip": ".mp4"}, {}, {"Clip": "video"}),
+        ({"Clip": ".gif"}, {}, {"Clip": "video"}),
+        ({"Noise": ".flac"}, {}, {"Noise": "sound"}),
+        ({"Photo": ".png"}, {}, {"Photo": "reference"}),
+        ({"Clip": ".mov"}, {"Clip": "video"}, {"Clip": "video"}),
+        ({"Clip": ".gif"}, {"Clip": "reference"}, {"Clip": "reference"}),
+        (
+            {"Text": "", "Clip": ".mp4", "Photo": ".png", "Noise": ".wav"},
+            {},
+            {"Clip": "video", "Photo": "reference", "Noise": "sound"},
+        ),
+    ],
+)
+def test_an_agent_of_any_kind_may_give_its_model_a_file(
+    out: str, inputs: dict[str, str], roles: dict[str, str], given: dict[str, str]
+) -> None:
+    """Whatever it makes, and with no text: which of them its engine takes is
+    the engine's to say, before the run."""
+    options = {"roles": roles}
+    ports = _agent(inputs, out, options=options if roles else {})._wfpy_meta.input_ports
+    assert gen.given_roles(ports, options) == given
+    assert set(gen.text_ports(ports, options)) == set(inputs) - set(given)
+
+
+@pytest.mark.parametrize(
+    ("inputs", "more", "said"),
+    [
+        ({"A": ".mp4", "B": ".gif"}, {}, "two inputs have the role 'video'"),
+        ({"A": ".wav", "B": ".mp3"}, {}, "two inputs have the role 'sound'"),
+        ({"A": ".png"}, {"options": {"roles": {"A": "pose"}}}, "reference, mask, control, video"),
+        ({"Clip": ".mp4"}, {"prompt": "as {in.Clip}"}, "a video input, which is not text"),
+        ({"Hiss": ".wav"}, {"prompt": "as {in.Hiss}"}, "a sound input, which is not text"),
+        ({}, {}, "prompt"),
+    ],
+)
+def test_what_the_class_can_know_is_still_refused_there(
+    inputs: dict[str, str], more: dict[str, Any], said: str
+) -> None:
+    with pytest.raises(TypeError) as err:
+        _agent(inputs, **more)
+    assert said in str(err.value)
+
+
+# ── The engine, before a run ──────────────────────────────────────────────
+
+
+def _engine(tmp_path: Path, data: str = DATA) -> _engines.Engine:
+    folder = tmp_path / "foley"
+    folder.mkdir(exist_ok=True)
+    (folder / "engine.toml").write_text(data)
+    (folder / "engine.py").write_text(CODE)
+    return _engines.read("foley", folder)
+
+
+def _ask(kind: str = "audio", inputs: Any = ("text",), ext: str = ".wav", **options: Any) -> Any:
+    ports = {role: "" if role == "text" else role.title() for role in inputs}
+    return _engines.Ask("bark", kind, ports, {"Out": ext}, options)
+
+
+@pytest.mark.parametrize(
+    ("inputs", "out", "roles", "task"),
+    [
+        ({"Text": ""}, ".png", {}, "text-to-image"),
+        ({"Text": "", "Photo": ".png"}, ".png", {}, "image-to-image"),
+        (
+            {"Text": "", "Photo": ".png", "Hole": ".png"},
+            ".png",
+            {"Photo": "reference", "Hole": "mask"},
+            "inpainting",
+        ),
+        ({"Text": ""}, ".mp4", {}, "text-to-video"),
+        ({"Text": "", "Photo": ".png"}, ".mp4", {}, "image-to-video"),
+        ({"Text": ""}, ".wav", {}, "text-to-audio"),
+        # Its engine refuses the picture; its model is still one that makes sound.
+        ({"Text": "", "Photo": ".png"}, ".wav", {}, "text-to-audio"),
+    ],
+)
+def test_an_agents_ask_names_its_task(
+    inputs: dict[str, str], out: str, roles: dict[str, str], task: str
+) -> None:
+    """By which the driver holds a model's class (`_model_host._check_class`)."""
+    meta = _agent(inputs, out, options={"roles": roles} if roles else {})._wfpy_meta
+    engine = _engines.driver()
+    ask = gen.ask_of("bark", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
+    assert ask.task == task and task in HUB_TASKS
+
+
+_ANOTHER = "choose another model for 'bark'"
+
+
+@pytest.mark.parametrize(
+    ("ask", "kind", "reason", "fix"),
+    [
+        (
+            _ask("image", ext=".png"),
+            "engine",
+            "Agent 'bark' makes pictures, and its model 'steps' makes sound only.",
+            "Choose a model that makes pictures for 'bark'.",
+        ),
+        (
+            _ask(ext=".mp3"),
+            "engine",
+            "Agent 'bark' writes a .mp3 file, and its model 'steps' writes .wav only.",
+            f"Give its output Out the extension .wav, or {_ANOTHER}.",
+        ),
+        (
+            _ask(inputs=("text", "reference")),
+            "inputs",
+            "Agent 'bark' gives its model a picture, and 'steps' makes sound from text or a video.",
+            "Choose a model that makes sound from a picture for 'bark', or remove its input "
+            "Reference.",
+        ),
+        (
+            _ask(guidance=3),
+            "options",
+            "Agent 'bark' sets options['guidance'], which its model 'steps' does not take.",
+            f"Remove it, or {_ANOTHER}.",
+        ),
+        (
+            _ask(steps=80),
+            "options",
+            "Agent 'bark' sets options['steps'] to 80, which its model 'steps' does not take.",
+            "It must be 50 or less.",
+        ),
+        (
+            _ask(extra={"moood": "soft"}),
+            "options",
+            "Agent 'bark' sets options['extra']['moood'], which its model 'steps' does not have.",
+            "Remove it. It has mode.",
+        ),
+        (
+            _ask(extra={"seed_noise": 1}),
+            "options",
+            "Agent 'bark' sets options['extra']['seed_noise'], which its model 'steps' sets "
+            "itself.",
+            "Remove it, and use options['seed'] instead.",
+        ),
+    ],
+)
+def test_what_an_engine_does_not_do_is_said_with_what_to_do(
+    tmp_path: Path, ask: Any, kind: str, reason: str, fix: str
+) -> None:
+    (said,) = _engines.misfits(_engine(tmp_path), ask, "steps")
+    assert (said["kind"], said["agent"], said["model"]) == (kind, "bark", "steps")
+    assert (said["reason"], said["fix"]) == (reason, fix)
+
+
+def test_a_sampler_another_engine_has_is_said_not_taken(tmp_path: Path) -> None:
+    """It exists, so the words are of the model and not of the name."""
+    folder = tmp_path / "engines" / "slow"
+    folder.mkdir(parents=True)
+    data = DATA.replace("[options]\n", '[options]\nsampler = { values = ["ddim"] }\n')
+    data = data.replace("makes.audio", "makes.image").replace(".wav", ".png")
+    (folder / "engine.toml").write_text(data)
+    (folder / "engine.py").write_text(CODE)
+    engine = _engines.read("slow", folder)
+    (said,) = _engines.misfits(engine, _ask("image", ext=".png", sampler="euler"), "m")
+    assert (
+        said["reason"]
+        == "Agent 'bark' uses the sampler 'euler', which its model 'm' does not take."
+    )
+    assert said["fix"] == "Use one of ddim."
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        _ask(inputs=("video",)),
+        _ask(inputs=("text", "video"), steps=2, seconds=0.5, extra={"mode": "loud"}),
+        _ask(seed=3, roles={"Clip": "video"}),
+    ],
+)
+def test_what_an_engine_does_is_not_refused(tmp_path: Path, ask: Any) -> None:
+    assert _engines.misfits(_engine(tmp_path), ask, "steps") == []
+
+
+@pytest.mark.parametrize(
+    ("ask", "said"),
+    [
+        (
+            _ask(inputs=("text", "video")),
+            "Agent 'bark' gives its model a video, and 'm' makes sound from text only.",
+        ),
+        (
+            _ask(inputs=("text", "reference")),
+            "Agent 'bark' gives its model a picture, and 'm' makes sound from text only.",
+        ),
+        (
+            _ask("image", ("reference",), ".png"),
+            "Agent 'bark' gives its model no text, and 'm' needs one to make pictures.",
+        ),
+        (
+            _ask("image", ext=".png", sampler="dpmpp_2m"),
+            "Agent 'bark' uses the sampler 'dpmpp_2m', which does not exist.",
+        ),
+        (
+            _ask("image", ext=".png", extra={"num_inference_steps": 3}),
+            "Agent 'bark' sets options['extra']['num_inference_steps'], which wfpy sets itself.",
+        ),
+    ],
+)
+def test_the_four_refusals_of_the_driver_are_made_before_the_run(ask: Any, said: str) -> None:
+    assert [no["reason"] for no in _engines.misfits(_engines.driver(), ask, "m")] == [said]
+
+
+def test_the_drivers_data_file_says_what_wfpy_holds_of_it() -> None:
+    """The driver's code is still in the host file, and its lists in
+    `_generation_runtime`: the data file is held to them until it leaves."""
+    data = _engines.driver().data
+    options = gen._option_schema("local")
+    for name, rule in data["options"].items():
+        theirs = {k: v for k, v in rule.items() if k in options[name]}
+        ours = {k: v for k, v in options[name].items() if k in rule}
+        assert (name, theirs) == (name, ours)
+    assert set(options) - set(data["options"]) == {"seed", "roles", "extra"}
+    refused = {k: rule for k, rule in data["extra"].items() if "refused" in rule}
+    assert {k: rule["refused"] for k, rule in refused.items()} == gen.OWNED_ARGUMENTS
+    assert {k: r["kinds"][0] for k, r in refused.items() if "kinds" in r} == gen._OWNED_BY_KIND
+    for kind, makes in data["makes"].items():
+        assert makes["extensions"] == list(gen.KINDS[kind].exts)
+
+
+def test_an_editor_is_told_what_each_engine_takes() -> None:
+    feature = gen.agent_transports()
+    engines = feature["engines"]
+    assert {"diffusers", "fake"} <= set(engines)
+    said = engines["diffusers"]
+    assert set(said) == {"kinds", "options", "extra", "refusedExtra", "otherExtra", "table"}
+    assert said["kinds"]["audio"]["inputs"] == ["text"]
+    assert said["options"]["steps"] == feature["transports"]["local"]["options"]["steps"]
+    assert said["refusedExtra"]["generator"] == "options['seed']" and said["otherExtra"] is True
+    assert json.loads(json.dumps(engines)) == engines
+
+
+# ── A whole run ───────────────────────────────────────────────────────────
+
+
+@agent(transport="local", model="steps", options={"seed": 7})
+class Foley:
+    class Ports:
+        Clip = Port[File](direction="in", ext=".mp4")
+        Sound = Port[File](direction="out", ext=".wav")
+
+
+@workflow(inputs={"Clip": File(ext=".mp4")}, outputs={"Sound": File(ext=".wav")})
+def foley_workflow() -> None:
+    foley = Foley()
+    connect("Clip", foley.Clip)
+    connect(foley.Sound, "Sound")
+
+
+#: The same as a file that `wfpy` reads.
+FLOW = """
+from wfpy import File, Port, agent, connect, workflow
+
+
+@agent(transport="local", model="steps", options={"seed": 7})
+class Foley:
+    class Ports:
+        Clip = Port[File](direction="in", ext=".mp4")
+        Sound = Port[File](direction="out", ext=".wav")
+
+
+@workflow(inputs={"Clip": File(ext=".mp4")}, outputs={"Sound": File(ext=".wav")})
+def flow():
+    foley = Foley()
+    connect("Clip", foley.Clip)
+    connect(foley.Sound, "Sound")
+"""
+
+#: The first bytes of an MP4 file, and some more: enough to be taken for one.
+CLIP = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + bytes(range(256)) * 20
+
+
+@pytest.mark.parametrize(
+    ("role", "ext", "head", "kinds"),
+    [
+        ("video", ".mp4", CLIP, None),
+        ("video", ".mp4", b"\x1a\x45\xdf\xa3webm", None),
+        ("video", ".gif", b"GIF89a", None),
+        ("video", ".mp4", b"\x89PNG\r\n\x1a\n", "an MP4, WebM or GIF"),
+        ("sound", ".wav", b"RIFF\x00\x00\x00\x00WAVEfmt ", None),
+        ("sound", ".flac", b"fLaC\x00", None),
+        ("sound", ".mp3", b"ID3\x04", None),
+        ("sound", ".mp3", b"\xff\xfb\x90\x00", None),
+        ("sound", ".ogg", b"OggS\x00", None),
+        ("sound", ".wav", CLIP, "a WAV, FLAC, MP3 or Ogg"),
+    ],
+)
+def test_the_fake_engine_makes_a_sound_of_each_kind_of_file_of_a_role(
+    project: Path, tmp_path: Path, role: str, ext: str, head: bytes, kinds: str | None
+) -> None:
+    """Through `run()`, with no text: what an offline run of a recipe does."""
+    given = project / f"given{ext}"
+    given.write_bytes(head)
+
+    @agent(transport="local", model="fake", options={"seconds": 0.5})
+    class Made:
+        class Ports:
+            Given = Port[File](direction="in", ext=ext)
+            Sound = Port[File](direction="out", ext=".wav")
+
+    @workflow(inputs={"Given": File}, outputs={"Sound": File})
+    def flow() -> None:
+        made = Made()
+        connect("Given", made.Given)
+        connect(made.Sound, "Sound")
+
+    def made() -> dict[str, Any]:
+        source = str(project / "flow.py")
+        return run(flow, {"Given": str(given)}, out_dir=str(tmp_path / "runs"), source_path=source)
+
+    if kinds is None:
+        assert Path(made()["Sound"][0]).stat().st_size > 1000
+    else:
+        with pytest.raises(ModelHostError) as err:
+            made()
+        assert err.value.code == "bad-input"
+        assert f"the {role} {given} is not {kinds}" in str(err.value)
+
+
+def test_a_time_is_said_in_seconds_whatever_its_length() -> None:
+    said = {0: "0 s", 5: "0.005 s", 420: "0.42 s", 1000: "1.0 s", 9210: "9.2 s", 75400: "75.4 s"}
+    assert {ms: gen._seconds(ms) for ms in said} == said
+
+
+def _run(project: Path, runs: Path) -> dict[str, Any]:
+    (project / "walk.mp4").write_bytes(CLIP)
+    (project / "flow.py").write_text(FLOW)
+    return run(
+        foley_workflow,
+        inputs={"Clip": str(project / "walk.mp4")},
+        out_dir=str(runs),
+        source_path=str(project / "flow.py"),
+    )
+
+
+def test_a_sound_is_made_from_a_video_with_no_text(
+    project: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run(project, tmp_path / "runs")
+    with wave.open(str(out["Sound"][0])) as sound:
+        assert sound.getnframes() == len(CLIP)
+    # What the engine wrote: in the line, two decimals of its length, and in
+    # the run's record.
+    seconds = len(CLIP) / 8000
+    printed = capsys.readouterr().out
+    assert f"foley generated Sound: {seconds:.2f} s, 8000 Hz, mono, " in printed
+    # Each time in one unit, the seconds a person reads.
+    assert not re.search(r"\d ms\b", printed), printed
+    (record,) = (tmp_path / "runs").glob("*/run.wf-run.json")
+    (made,) = json.loads(record.read_text())["generated"]
+    assert (made["instance"], made["fire"]) == ("foley", 0)
+    said = made["outputs"][0]
+    assert (said["port"], said["sampleRate"], said["channels"]) == ("Sound", 8000, 1)
+    assert said["seconds"] == pytest.approx(seconds, abs=0.001)
+    log = project / "engines" / "foley" / "log.jsonl"
+    request = json.loads(log.read_text().splitlines()[0])
+    assert list(request["inputs"]) == ["video"] and not request["prompt"]
+    assert Path(request["inputs"]["video"]).read_bytes() == CLIP
+
+
+def test_a_run_whose_engine_takes_no_video_is_refused_before_it_starts(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """By the run, and by `wfpy models needed` as an object an editor shows;
+    no host is started and no folder made."""
+    started: list[Any] = []
+    monkeypatch.setattr(REGISTRY, "on_start", [*REGISTRY.on_start, started.append])
+    data = project / "engines" / "foley" / "engine.toml"
+    data.write_text(DATA.replace('"text", "video"', '"text"'))
+    reason = "Agent 'foley' gives its model a video, and 'steps' makes sound from text only."
+    fix = "Choose a model that makes sound from a video for 'foley', or remove its input Clip."
+    with pytest.raises(connectors.Refusal) as err:
+        _run(project, tmp_path / "runs")
+    assert str(err.value).splitlines() == [
+        "this run cannot start. Nothing was downloaded or loaded.",
+        f"  {reason}",
+        f"    {fix}",
+    ]
+    assert not (tmp_path / "runs").exists() and not started
+
+    def needed(*more: str) -> tuple[int, str]:
+        argv = ["wfpy", "models", "needed", str(project / "flow.py"), *more]
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as end:
+            cli.main()
+        return int(end.value.code or 0), capsys.readouterr().out
+
+    status, text = needed("--json")
+    said = json.loads(text)
+    assert status == 1 and said["startsRun"] is False
+    assert (said["refused"], said["missing"]) == (["steps"], [])
+    # By kind too: an IDE reads `refusals` where this field says there are any.
+    assert said["needed"][0]["refusedAtLoad"] == {"inputs": reason}
+    assert said["needed"][0]["refusals"] == [
+        {
+            "kind": "inputs",
+            "agent": "foley",
+            "agents": ["foley"],
+            "model": "steps",
+            "reason": reason,
+            "fix": fix,
+            "command": None,
+            "check": None,
+            "detail": None,
+        }
+    ]
+    status, text = needed()
+    assert status == 1 and reason in text and "None" not in text
+
+    (project / "engines" / "foley" / "engine.py").unlink()
+    status, text = needed("--json")
+    (unread,) = json.loads(text)["unread"]
+    assert status == 1 and unread["refusesRun"] is True
+    assert unread["refusal"]["kind"] == "engine" and unread["refusal"]["agent"] == "foley"
+    assert unread["refusal"]["reason"] == "The engine 'foley' has no file engine.py."

@@ -1166,6 +1166,12 @@ def test_a_data_url_and_the_usage_and_revised_prompt_are_kept(
     assert debug["revisedPrompts"] == {"A": "a red fox"}
     assert debug["endpoint"] == stand_in.endpoint and debug["keyFrom"] == KEY_ENV
     assert debug["requests"] == 1 and debug["seedsSent"] is False
+    # What it made, in the run's record too.
+    record = json.loads((tmp_path / "out" / "r" / "run.wf-run.json").read_text())
+    (made,) = record["generated"]
+    assert (made["instance"], made["fire"]) == ("d", 0)
+    ((port, width, height),) = [(o["port"], o["width"], o["height"]) for o in made["outputs"]]
+    assert port == "A" and width > 0 and height > 0
 
 
 # ── A private address from a public server ──────────────────────────────
