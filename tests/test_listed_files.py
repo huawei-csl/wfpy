@@ -66,7 +66,7 @@ class Server(http.server.ThreadingHTTPServer):
         self._guard = threading.Lock()
         threading.Thread(target=self.serve_forever, args=(0.02,), daemon=True).start()
 
-    def url(self, path: str) -> str:
+    def url(self, path: str = "") -> str:
         return f"http://127.0.0.1:{self.server_address[1]}{path}"
 
     def put(self, path: str, body: bytes, *answers: Answer) -> dict[str, Any]:
@@ -154,6 +154,11 @@ def stalls_after(count: int) -> Answer:
         handler.wfile.write(rest[count:])
 
     return answer
+
+
+def says_nothing(handler: Handler, body: bytes) -> None:
+    handler.server.stalled.set()
+    handler.server.release.wait(DEADLINE_S)
 
 
 def wrong(handler: Handler, body: bytes) -> None:
@@ -279,6 +284,7 @@ def test_a_name_that_leaves_the_folder_is_refused(tmp_path: Path, name: Any) -> 
         ({"url": "https:///x"}, "server"),
         ({"url": "https://me:pw@files.test/x"}, "password"),
         ({"url": "https://files.test:no/x"}, "address"),
+        ({"url": "https://files..test/x"}, "address"),
         ({"url": "https://files.test/a b"}, "space"),
         ({"url": "https://files.test/a\r\nHost: b"}, "space"),
     ],
@@ -692,18 +698,67 @@ def test_a_file_not_given_to_everybody(tmp_path: Path, server: Server, code: int
         model.fetch()
     assert refused.value.code == "no-access"
     with pytest.raises(lf.Refused, match="did not accept the token") as refused:
-        model.fetch(token=SECRET)
+        model.fetch(token=SECRET, token_origin=server.url())
     assert SECRET not in refused.value.message
-    assert len(server.asked) == 2
+    with pytest.raises(lf.Refused, match="The token is for hub.test, so") as refused:
+        model.fetch(token=SECRET, token_origin="https://hub.test")
+    assert refused.value.code == "no-access"
+    assert server.tokens() == [None, f"Bearer {SECRET}", None]
 
 
 # ── The token and the redirects ───────────────────────────────────────────
 
 
+def test_the_token_goes_to_one_server_of_a_list(
+    tmp_path: Path, new_server: Callable[[], Server]
+) -> None:
+    hub, other = new_server(), new_server()  # they differ in their port alone
+    files = {"one": hub.put("/1", ONE), "two": other.put("/2", TWO), "3": hub.put("/3", b"3")}
+    listed(tmp_path, files).fetch(token=SECRET, token_origin=hub.url())
+    assert hub.tokens() == [f"Bearer {SECRET}"] * 2
+    assert other.tokens() == [None]
+    assert SECRET not in str(other.asked)
+
+
+@pytest.mark.parametrize("origin", [None, ""])
+def test_a_token_with_no_server_is_refused(
+    tmp_path: Path, server: Server, origin: str | None
+) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    with pytest.raises(lf.Refused, match="not the server it is for") as refused:
+        model.fetch(token=SECRET, token_origin=origin)
+    assert SECRET not in refused.value.message
+    assert server.asked == []
+    model.fetch(token_origin=server.url())  # a server with no token asks for nothing
+    assert server.tokens() == [None]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["hub.test", "http://hub.test", "https://hub.test/org/model", "https://hub.test?x", "https://"],
+)
+def test_the_server_of_a_token_is_a_server(tmp_path: Path, server: Server, origin: str) -> None:
+    with pytest.raises(lf.Refused, match="token is for"):
+        listed(tmp_path, {"one": server.put("/1", ONE)}).fetch(token=SECRET, token_origin=origin)
+    assert server.asked == []
+
+
+def test_an_origin_is_read_as_an_address_is() -> None:
+    at = lf._origin(lf._address("https://hub.test/a/one", "it"))
+    for origin, same in [
+        ("https://Hub.Test:443/", True),
+        ("https://hub.test:8443", False),
+        ("https://www.hub.test", False),
+        ("https://hub.test.", False),
+    ]:
+        token = lf._token_for(SECRET, origin)
+        assert token is not None and (token.origin == at) is same, origin
+
+
 def test_the_token_goes_to_the_listed_origin(tmp_path: Path, server: Server) -> None:
     entry = server.put("/1", ONE, redirect("/2", 307))
     server.put("/2", ONE)
-    listed(tmp_path, {"one": entry}).fetch(token=f" {SECRET}\n")
+    listed(tmp_path, {"one": entry}).fetch(token=f" {SECRET}\n", token_origin=server.url())
     assert [at for at, _ in server.asked] == ["/1", "/2"]
     assert server.tokens() == [f"Bearer {SECRET}"] * 2
 
@@ -716,7 +771,7 @@ def test_the_token_goes_no_further_than_a_redirect_to_another_origin(
     entry = first.put("/1", ONE, redirect(other.url("/2"), code))
     other.put("/2", ONE)
     keep(tmp_path, ONE, ONE[:1000])
-    listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    listed(tmp_path, {"one": entry}).fetch(token=SECRET, token_origin=first.url())
     assert first.tokens() == [f"Bearer {SECRET}"]
     assert other.tokens() == [None]
     assert SECRET not in str(other.asked)
@@ -730,9 +785,19 @@ def test_the_token_does_not_come_back_with_a_redirect_back(
     entry = first.put("/1", ONE, redirect(other.url("/2")))
     other.put("/2", b"", redirect(first.url("/3")))
     first.put("/3", ONE)
-    listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    listed(tmp_path, {"one": entry}).fetch(token=SECRET, token_origin=first.url())
     assert first.tokens() == [f"Bearer {SECRET}", None]
     assert other.tokens() == [None]
+
+
+def test_the_token_is_not_added_where_a_redirect_comes_to_its_server(
+    tmp_path: Path, new_server: Callable[[], Server]
+) -> None:
+    hub, other = new_server(), new_server()
+    entry = other.put("/1", ONE, redirect(hub.url("/2")))
+    hub.put("/2", ONE)
+    listed(tmp_path, {"one": entry}).fetch(token=SECRET, token_origin=hub.url())
+    assert other.tokens() == hub.tokens() == [None]
 
 
 def test_the_token_is_each_files_own_again(
@@ -742,7 +807,7 @@ def test_the_token_is_each_files_own_again(
     first, other = new_server(), new_server()
     other.put("/2", ONE, stops_after(1000), ranges)
     entry = first.put("/1", ONE, redirect(other.url("/2")))
-    listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    listed(tmp_path, {"one": entry}).fetch(token=SECRET, token_origin=first.url())
     assert first.tokens() == [f"Bearer {SECRET}"] * 2
     assert other.tokens() == [None, None]
 
@@ -752,7 +817,9 @@ def test_a_token_that_cannot_be_sent_is_not_said(
     tmp_path: Path, server: Server, token: str
 ) -> None:
     with pytest.raises(lf.Refused, match="token") as refused:
-        listed(tmp_path, {"one": server.put("/1", ONE)}).fetch(token=token)
+        listed(tmp_path, {"one": server.put("/1", ONE)}).fetch(
+            token=token, token_origin=server.url()
+        )
     assert "hf_" not in refused.value.message
     assert server.asked == []
 
@@ -765,7 +832,7 @@ def test_a_refusal_where_a_redirect_leads(
     entry = first.put("/1", ONE, redirect(other.url("/2?signature=S3CRET")))
     other.put("/2?signature=S3CRET", b"", status(code))
     with pytest.raises(lf.Refused, match="the listed address only") as refused:
-        listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+        listed(tmp_path, {"one": entry}).fetch(token=SECRET, token_origin=first.url())
     assert "S3CRET" not in refused.value.message
 
 
@@ -823,23 +890,134 @@ def test_a_head_sent_a_byte_at_a_time_is_bounded(
     assert not server.release.is_set()
 
 
-@pytest.mark.parametrize("count", [0, 300_000])
-def test_a_cancel_while_nothing_arrives(tmp_path: Path, server: Server, count: int) -> None:
-    model = listed(tmp_path, {"one": server.put("/1", ONE, stalls_after(count), ranges)})
+class Watched:
+    """A fetch's socket. ``waits`` is set by a read that found nothing though
+    it began after the server had sent all it will (``sent``): the fetch is
+    then inside a wait, whatever the speed of either."""
+
+    def __init__(
+        self, sock: socket.socket, sent: Callable[[], bool], waits: threading.Event
+    ) -> None:
+        self.settimeout = sock.settimeout
+        self._sock, self._sent, self._waits = sock, sent, waits
+
+    def recv_into(self, buffer: Any) -> int:
+        assert not self._waits.is_set(), "it read again after the cancel"
+        sent = self._sent()
+        try:
+            return self._sock.recv_into(buffer)
+        except TimeoutError:
+            if sent:
+                self._waits.set()
+            raise
+
+
+@pytest.mark.parametrize("count", [None, 0, 300_000], ids=["head", "first-byte", "later"])
+def test_a_cancel_while_nothing_arrives(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, count: int | None
+) -> None:
+    """The cancel is set inside the wait and nowhere before it: a look at it
+    between two pieces would hide a wait that has none."""
+    holds = says_nothing if count is None else stalls_after(count)
+    model = listed(tmp_path, {"one": server.put("/1", ONE, holds, ranges)})
     part = tmp_path / "files" / (sha(ONE) + ".wfpy-partial")
+    waits, wire = threading.Event(), lf._Wire
 
-    def cancelled() -> bool:
-        return server.stalled.is_set() and (not count or lf._size(str(part)) == count)
+    def sent() -> bool:
+        return server.stalled.is_set() and lf._size(str(part)) == (count or 0)
 
-    began = time.monotonic()
+    monkeypatch.setattr(lf, "_Wire", lambda sock, *given: wire(Watched(sock, sent, waits), *given))
     with pytest.raises(lf.Cancelled):
-        model.fetch(cancelled=cancelled, read_s=2 * DEADLINE_S)
-    assert time.monotonic() - began < DEADLINE_S
+        model.fetch(cancelled=waits.is_set, read_s=2 * DEADLINE_S)
+    assert not server.release.is_set()
     # What arrived, and nothing else: no lock, no empty file.
     assert in_files(tmp_path) == ([part.name] if count else [])
+    assert not count or part.read_bytes() == ONE[:count]
     assert not os.path.exists(model.folder)
+    waits.clear()
     model.fetch()
-    assert server.ranges_asked()[1:] == [f"bytes={count}-" if count else None]
+    assert server.ranges_asked() == [None, f"bytes={count}-" if count else None]
+
+
+class Lookup:
+    """The system's lookup of ``localhost``, which answers once the test lets
+    it."""
+
+    def __init__(self, real: Callable[..., Any]) -> None:
+        self.real = real
+        self.asked = 0
+        self.answers = threading.Event()
+        self.found: list[Any] = []
+
+    def __call__(self, host: str, *given: Any, **named: Any) -> Any:
+        if host != "localhost":
+            return self.real(host, *given, **named)
+        self.asked += 1
+        assert self.answers.wait(DEADLINE_S), "nobody let it answer"
+        return self.found or self.real("127.0.0.1", *given, **named)
+
+
+@pytest.fixture
+def lookup(monkeypatch: pytest.MonkeyPatch) -> Iterator[Lookup]:
+    it = Lookup(socket.getaddrinfo)
+    monkeypatch.setattr(socket, "getaddrinfo", it)
+    yield it
+    it.answers.set()
+
+
+def by_name(entry: dict[str, Any]) -> dict[str, Any]:
+    return {**entry, "url": entry["url"].replace("127.0.0.1", "localhost")}
+
+
+def test_a_name_nobody_answers_for(
+    tmp_path: Path, server: Server, lookup: Lookup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lf, "_PAUSES", ())
+    model = listed(tmp_path, {"one": by_name(server.put("/1", ONE))})
+    with pytest.raises(lf.Refused, match="did not say within 0.2 s where localhost is") as refused:
+        model.fetch(connect_s=0.2)
+    assert refused.value.code == "download-failed"
+    with pytest.raises(lf.Cancelled):  # set by the lookup itself, the second one
+        model.fetch(cancelled=lambda: lookup.asked == 2, connect_s=DEADLINE_S)
+    assert server.asked == []
+    assert in_files(tmp_path) == []
+
+
+def test_a_name_answered_late_is_asked_once(
+    tmp_path: Path, server: Server, lookup: Lookup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A try past its bound leaves the lookup, and the next waits for it."""
+    monkeypatch.setattr(lf, "_PAUSES", (0.0,) * 100)
+    tries = 0
+    ask = lf._Net.ask
+
+    def counted(*given: Any) -> None:
+        nonlocal tries
+        tries += 1
+        if tries == 3:
+            lookup.answers.set()
+        ask(*given)
+
+    monkeypatch.setattr(lf._Net, "ask", counted)
+    files = {"one": by_name(server.put("/1", ONE)), "two": by_name(server.put("/2", TWO))}
+    listed(tmp_path, files).fetch(connect_s=0.05)
+    assert tries >= 4
+    assert lookup.asked == 2  # one a file: an answer is not kept for the next
+    assert len(server.asked) == 2
+
+
+def test_each_address_of_a_name_is_tried(tmp_path: Path, server: Server, lookup: Lookup) -> None:
+    lookup.answers.set()
+    entry = by_name(server.put("/1", ONE))
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))  # bound and not listening
+        lookup.found = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", at)
+            for at in (taken.getsockname(), server.server_address)
+        ]
+        listed(tmp_path, {"one": entry}).fetch()
+    assert lookup.asked == len(server.asked) == 1
+    assert server.asked[0][1]["Host"] == f"localhost:{server.server_address[1]}"
 
 
 def test_a_cancel_between_two_tries_and_in_the_check(tmp_path: Path, server: Server) -> None:
@@ -933,6 +1111,93 @@ def test_an_error_of_the_disk_is_not_the_networks(
     (tmp_path / "taken").write_text("a file")
     with pytest.raises(lf.Refused, match="could not be written"):
         listed(tmp_path / "taken", {"one": server.put("/1", ONE)}).fetch()
+
+
+class Saves:
+    """``os.fsync``, which ends once the test lets it: ``sizes`` holds the
+    size of the file at each."""
+
+    def __init__(self, real: Callable[[int], None]) -> None:
+        self.real = real
+        self.sizes: list[int] = []
+        self.ends = threading.Event()
+
+    def __call__(self, fd: int) -> None:
+        self.sizes.append(os.fstat(fd).st_size)
+        assert self.ends.wait(DEADLINE_S), "nobody let it end"
+        self.real(fd)
+
+
+@pytest.fixture
+def saves(monkeypatch: pytest.MonkeyPatch) -> Iterator[Saves]:
+    it = Saves(os.fsync)
+    monkeypatch.setattr(os, "fsync", it)
+    yield it
+    it.ends.set()
+
+
+def test_a_disk_that_takes_its_time_is_said(
+    tmp_path: Path, server: Server, saves: Saves, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lf, "_SAY_S", 0.0)
+    whole = tmp_path / "files" / sha(ONE)
+    lock = f"{whole}.lock"
+    said: list[dict[str, Any]] = []
+
+    def progress(state: dict[str, Any]) -> None:
+        if state["saving"]:
+            assert not whole.exists()
+            if not said:
+                os.utime(lock, (1, 1))
+            said.append(state)
+            if lf._mtime(lock) > 1:  # a process that waits for this one sees it at work
+                saves.ends.set()
+
+    last = listed(tmp_path, {"one": server.put("/1", ONE)}).fetch(progress=progress)
+    assert len(said) >= 2
+    assert (said[0]["saving"], said[0]["bytesDone"], said[0]["filesDone"]) == ("one", len(ONE), 0)
+    assert last["saving"] is None and last["filesDone"] == 1
+    assert whole.read_bytes() == ONE
+
+
+def test_a_cancel_while_the_disk_writes(tmp_path: Path, server: Server, saves: Saves) -> None:
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    with pytest.raises(lf.Cancelled):
+        model.fetch(cancelled=lambda: bool(saves.sizes))
+    assert not saves.ends.is_set()
+    assert in_files(tmp_path) == [sha(ONE) + ".wfpy-partial"]
+    saves.ends.set()
+    said = model.fetch()
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    assert len(server.asked) == 1
+
+
+def test_a_file_is_saved_as_it_comes(
+    tmp_path: Path, server: Server, saves: Saves, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the disk has left to write at the end is little."""
+    monkeypatch.setattr(lf, "_SYNC", 300_000)
+    monkeypatch.setattr(lf, "_BLOCK", 50_000)
+    saves.ends.set()
+    said = listed(tmp_path, {"one": server.put("/1", ONE)}).fetch()
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    assert saves.sizes[-1] == len(ONE)
+    shares = [size - before for before, size in zip([0, *saves.sizes], saves.sizes, strict=False)]
+    assert len(shares) == 4 and max(shares) < 350_000
+    assert len(server.asked) == 1
+
+
+def test_a_disk_that_fails_at_the_end_gives_no_file(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(fd: int) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "fsync", broken)
+    with pytest.raises(lf.Refused, match="could not be written or read: Input/output error"):
+        listed(tmp_path, {"one": server.put("/1", ONE)}).fetch()
+    assert in_files(tmp_path) == [sha(ONE) + ".wfpy-partial"]
+    assert len(server.asked) == 1
 
 
 # ── Discard ───────────────────────────────────────────────────────────────
@@ -1272,7 +1537,7 @@ def test_a_proxy_learns_the_servers_name_and_no_token(
     monkeypatch.setenv("https_proxy", f"http://me:p%40ss@127.0.0.1:{proxy.port}")
     entry = {**GOOD, "url": "https://files.test/one?key=S3CRET"}
     with pytest.raises(lf.Refused, match="403 Forbidden") as refused:
-        listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+        listed(tmp_path, {"one": entry}).fetch(token=SECRET, token_origin="https://files.test")
     (head,) = proxy.heads
     assert head.startswith("CONNECT files.test:443 ")
     assert "Proxy-Authorization: Basic bWU6cEBzcw==" in head  # me:p@ss
@@ -1326,7 +1591,7 @@ def test_a_certificate_nobody_vouches_for(tmp_path: Path, secure: tuple[Server, 
     server, _ = secure
     model = listed(tmp_path, {"one": by_https(server.put("/1", ONE))})
     with pytest.raises(lf.Refused, match="certificate of 127.0.0.1 could not be checked"):
-        model.fetch(token=SECRET)
+        model.fetch(token=SECRET, token_origin=server.url().replace("http:", "https:"))
     assert server.asked == []
 
 
@@ -1349,7 +1614,8 @@ def test_a_fetch_by_https(
             safe.release.set()
         return False
 
-    said = model.fetch(cancelled=cancelled, token=SECRET)
+    origin = safe.url().replace("http:", "https:")
+    said = model.fetch(cancelled=cancelled, token=SECRET, token_origin=origin)
     assert Path(said["folder"], "one").read_bytes() == ONE
     assert safe.tokens() == [f"Bearer {SECRET}"]  # one request: no read was lost
 
@@ -1371,7 +1637,7 @@ def test_a_fetch_through_a_proxys_tunnel(
     monkeypatch.setenv("SSL_CERT_FILE", str(cert))
     monkeypatch.setenv("all_proxy", f"127.0.0.1:{proxy.port}")
     entry = {**server.put("/1", ONE), "url": "https://files.test/1"}
-    said = listed(tmp_path, {"one": entry}).fetch(token=SECRET)
+    said = listed(tmp_path, {"one": entry}).fetch(token=SECRET, token_origin="https://files.test")
     assert Path(said["folder"], "one").read_bytes() == ONE
     assert server.asked[0][1]["Host"] == "files.test"
     assert server.tokens() == [f"Bearer {SECRET}"]
