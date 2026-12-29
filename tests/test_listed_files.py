@@ -12,6 +12,7 @@ import ast
 import errno
 import hashlib
 import http.server
+import io
 import json
 import os
 import shutil
@@ -477,9 +478,10 @@ def test_a_copy_is_held_to_its_hash(
     model.check()
     shutil.rmtree(model.folder)
     # A disk that gives back other bytes and says nothing of it.
-    was = whole.stat()
     whole.write_bytes(b"x" * len(ONE))
-    os.utime(whole, ns=(was.st_atime_ns, was.st_mtime_ns))
+    seen = lf._seen(str(whole))
+    assert seen is not None
+    model._note(model._once[0], seen, sha(ONE))
     assert model.look()["here"]
     monkeypatch.setattr(os, "symlink", refuse)
     monkeypatch.setattr(os, "link", refuse)
@@ -540,7 +542,9 @@ def test_a_file_wfpy_fetched_is_not_read_again(
     assert read == []
 
 
-@pytest.mark.parametrize("way", ["written into", "another in its place", "touched"])
+@pytest.mark.parametrize(
+    "way", ["written into", "its time put back", "another in its place", "touched"]
+)
 def test_a_file_changed_since_its_check_is_read_again(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, way: str
 ) -> None:
@@ -553,6 +557,12 @@ def test_a_file_changed_since_its_check_is_read_again(
     if way == "written into":
         whole.write_bytes(other)
         os.utime(whole, ns=(was.st_atime_ns, was.st_mtime_ns + 1_000_000_000))
+    elif way == "its time put back":
+        clock = tmp_path / "clock"  # which some systems move every few ms only
+        until(lambda: clock.write_text("x") and clock.stat().st_ctime_ns > was.st_ctime_ns)
+        whole.write_bytes(other)
+        os.utime(whole, ns=(was.st_atime_ns, was.st_mtime_ns))
+        assert whole.stat().st_mtime_ns == was.st_mtime_ns
     elif way == "another in its place":
         (tmp_path / "new").write_bytes(other)
         os.utime(tmp_path / "new", ns=(was.st_atime_ns, was.st_mtime_ns))
@@ -680,12 +690,69 @@ def test_a_check_that_cannot_be_kept_is_said(tmp_path: Path, server: Server) -> 
         whole.parent.chmod(0o755)
 
 
-@pytest.mark.parametrize("noted", ["", "{}", "[]", '{"sha256": "x", "bytes": "many"}'])
+@pytest.mark.parametrize(
+    "noted",
+    [
+        "",
+        "{}",
+        "[]",
+        "[" * 200_000,
+        "NaN",
+        '{"bytes": "many"}',
+        '{"bytes": Infinity}',
+        '{"mtimeNs": 1e400}',
+        '{"inode": null}',
+        '{"changedNs": true}',
+        '{"sha256": 7}',
+        "\xff",
+    ],
+)
 def test_a_note_that_does_not_read_is_none(tmp_path: Path, server: Server, noted: str) -> None:
+    """Whatever it holds, a note of ours with one key changed included."""
     model, whole = listed(tmp_path, {"one": server.put("/1", ONE)}), place(tmp_path, ONE)
     model.check()
-    Path(f"{whole}.checked").write_text(noted)
+    note = Path(f"{whole}.checked")
+    ours = json.loads(note.read_text())
+    note.write_text(json.dumps(ours))
+    assert model.look()["here"]
+    if noted.startswith('{"'):
+        noted = json.dumps(ours)[:-1] + ", " + noted[1:]
+    note.write_bytes(noted.encode("latin-1"))
     assert model.look()["unchecked"] == ["one"]
+    model.check()
+    assert model.look()["here"]
+
+
+def test_what_a_killed_process_left_of_a_file_goes_with_the_next_look_at_it(
+    tmp_path: Path, server: Server
+) -> None:
+    model, whole = listed(tmp_path, {"one": server.put("/1", ONE)}), place(tmp_path, ONE)
+    note, old, young, others = (
+        Path(f"{whole}{end}")
+        for end in (".checked.0a1b.tmp", ".0a.incomplete", ".0b.incomplete", "0.checked.0a.tmp")
+    )
+    for path in (note, old, young, others):
+        path.write_text("x")
+    os.utime(old, (1, 1))
+    model.check()
+    assert [path.exists() for path in (note, old, young, others)] == [False, False, True, True]
+
+
+@pytest.mark.parametrize("right", [True, False])
+def test_a_file_placed_after_the_look_is_read_too(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, right: bool
+) -> None:
+    """And its place taken where it is not the listed one."""
+    real, read = lf.Listed._check_room, reads(monkeypatch)
+
+    def then_placed(self: lf.Listed, missing: Any) -> None:
+        real(self, missing)
+        place(tmp_path, ONE, None if right else b"x" * len(ONE))
+
+    monkeypatch.setattr(lf.Listed, "_check_room", then_placed)
+    folder = listed(tmp_path, {"one": server.put("/1", ONE)}).fetch()["folder"]
+    assert (read, len(server.asked)) == ([sha(ONE)], 0 if right else 1)
+    assert Path(folder, "one").read_bytes() == ONE
 
 
 def test_a_file_put_into_a_models_folder_is_not_taken_for_the_listed_one(
@@ -882,6 +949,35 @@ def test_a_kept_part_longer_than_the_file(tmp_path: Path, server: Server) -> Non
     assert Path(said["folder"], "one").read_bytes() == ONE
 
 
+@pytest.mark.parametrize("way", [os.symlink, os.link], ids=["symbolic", "hard"])
+def test_a_kept_part_that_is_a_link_is_not_written_through(
+    tmp_path: Path, server: Server, way: Callable[[Any, Any], None]
+) -> None:
+    mine = tmp_path / "mine.txt"
+    mine.write_text("a text of mine")
+    part = keep(tmp_path, ONE, b"")
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    part.unlink()
+    way(mine, part)
+    assert model.look()["bytesKept"] == 0
+    said = model.fetch()
+    assert server.ranges_asked() == [None]
+    assert said["restarted"][0]["why"].startswith("the part kept is a link to another file")
+    assert Path(said["folder"], "one").read_bytes() == ONE
+    way(mine, part)
+    assert model.discard() == {"partialsKept": 0, "bytesKept": 0}
+    assert not os.path.lexists(part) and mine.read_text() == "a text of mine"
+
+
+def test_a_lock_that_is_a_link_is_not_written_through(tmp_path: Path, server: Server) -> None:
+    mine = tmp_path / "mine.txt"
+    mine.write_text("a text of mine")
+    whole = place(tmp_path, ONE)
+    os.symlink(mine, f"{whole}.lock")
+    listed(tmp_path, {"one": server.put("/1", ONE)}).check()
+    assert mine.read_text() == "a text of mine"
+
+
 def test_a_kept_part_that_is_all_of_it_asks_nothing(tmp_path: Path, server: Server) -> None:
     keep(tmp_path, ONE, ONE)
     said = listed(tmp_path, {"one": server.put("/1", ONE)}).fetch()
@@ -890,10 +986,79 @@ def test_a_kept_part_that_is_all_of_it_asks_nothing(tmp_path: Path, server: Serv
     assert in_files(tmp_path) == [sha(ONE)]
 
 
+def chunked(body: bytes, kind: str) -> Answer:
+    sent = b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+    return says(200, sent, Transfer_Encoding="chunked", Content_Type=kind)
+
+
+PAGE = b"<html>Log in</html>"
+HTML = "text/html; charset=utf-8"
+
+
+@pytest.mark.parametrize("kept", [True, False])
 @pytest.mark.parametrize(
     "answer",
     [
-        says(200, b"<html>Log in</html>", Content_Length=19),
+        says(200, PAGE, Content_Type=HTML, Content_Length=len(PAGE)),
+        chunked(PAGE, HTML),
+        chunked(PAGE * 100_000, HTML),
+        says(200, PAGE, Content_Type=HTML),
+        says(200, b"\n<!DOCTYPE html>", Content_Length=16),
+        says(200, PAGE),
+    ],
+    ids=["its-size", "chunked", "longer", "to-its-end", "its-size-no-type", "no-type"],
+)
+def test_a_page_in_place_of_the_file_is_said_and_costs_nothing(
+    tmp_path: Path, server: Server, answer: Answer, kept: bool
+) -> None:
+    """A login page, or a licence to accept: sent with status 200."""
+    part = keep(tmp_path, ONE, ONE[:400_000] if kept else b"")
+    entry = server.put("/1", ONE, answer)
+    model = listed(tmp_path, {"one": entry})
+    with pytest.raises(lf.Refused) as refused:
+        model.fetch()
+    had = " What had arrived of it before is kept (400,000 bytes)." if kept else ""
+    assert refused.value.message == (
+        "127.0.0.1 sent a web page in place of 'one'. It may want you to sign in or to accept a "
+        f"licence first.{had} Open this address in a browser to see what it asks, then download "
+        f"the model again: {entry['url']}"
+    )
+    assert len(server.asked) == 2
+    assert in_files(tmp_path) == ([part.name] if kept else [])
+    assert not kept or part.read_bytes() == ONE[:400_000]
+    server.answers["/1"] = [ranges]
+    model.fetch()
+    assert server.ranges_asked()[2:] == ["bytes=400000-" if kept else None]
+
+
+@pytest.mark.parametrize(
+    ("answer", "said", "asked"),
+    [
+        (chunked(b"{}", "application/json"), "127.0.0.1 sent 2 bytes that are not it", 2),
+        (chunked(ONE[::-1], "x/y"), "127.0.0.1 sent 1,048,576 bytes that are not it", 2),
+        (says(200, ONE[:9]), "the connection ended early. 400,000 of its", 1 + len(lf._PAUSES)),
+        (says(200, b"9\r\n123", Transfer_Encoding="chunked"), "did not arrive whole", 5),
+    ],
+    ids=["another", "of-its-size", "cut", "cut-chunk"],
+)
+def test_an_answer_of_no_length_does_not_cost_what_is_kept(
+    tmp_path: Path, server: Server, answer: Answer, said: str, asked: int
+) -> None:
+    part = keep(tmp_path, ONE, ONE[:400_000])
+    model, states = listed(tmp_path, {"one": server.put("/1", ONE, answer)}), []
+    with pytest.raises(lf.Refused) as refused:
+        model.fetch(progress=states.append)
+    assert said in refused.value.message and "kept" in refused.value.message
+    assert len(server.asked) == asked
+    assert in_files(tmp_path) == [part.name] and part.read_bytes() == ONE[:400_000]
+    assert model.look()["bytesKept"] == 400_000
+    assert all(state["bytesDone"] <= len(ONE) for state in states)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        says(200, b"another file of it.", Content_Length=19),
         says(416, Content_Range="bytes */19", Content_Length=0),
         says(206, b"x", Content_Range="bytes 400000-400000/400001", Content_Length=1),
     ],
@@ -1315,6 +1480,26 @@ def test_a_long_check_moves_a_figure(tmp_path: Path, monkeypatch: pytest.MonkeyP
 # ── The disk ──────────────────────────────────────────────────────────────
 
 
+def test_a_disk_that_takes_a_part_of_each_write_is_gone_on_with(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As one that fills does, before it refuses."""
+
+    class Short(io.FileIO):
+        def write(self, block: Any) -> int:
+            return super().write(memoryview(block)[:1000])
+
+    def opened(path: str, mode: str = "r", **given: Any) -> Any:
+        if mode == "ab":
+            return Short(path, mode, opener=given["opener"])
+        return open(path, mode, **given)
+
+    monkeypatch.setattr(lf, "open", opened, raising=False)
+    folder = listed(tmp_path, {"one": server.put("/1", ONE)}).fetch()["folder"]
+    assert Path(folder, "one").read_bytes() == ONE
+    assert server.ranges_asked() == [None]
+
+
 def test_a_disk_too_small_is_said_before_the_first_byte(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1595,6 +1780,88 @@ def test_a_fetch_that_moves_is_waited_for(
     assert waits > 2 and time.monotonic() - began > 2.0
     assert server.ranges_asked() == [f"bytes={said['bytesKept']}-"]
     assert Path(said["folder"], "one").read_bytes() == ONE
+
+
+@pytest.mark.parametrize("found", ["placed", "kept part"])
+def test_a_wait_for_one_that_checks_moves_with_its_read(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, found: str
+) -> None:
+    """The other one reads a file placed by hand, or the part it went on from,
+    for its hash. What it has read is this one's figure too, and nothing is
+    read twice."""
+    monkeypatch.setattr(lf, "_SAY_S", 0.0)
+    monkeypatch.setattr(lf, "_POLL_S", 0.0)
+    read, states = reads(monkeypatch), []
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    whole = place(tmp_path, ONE)
+    if found == "kept part":
+        whole.rename(f"{whole}.wfpy-partial")
+    held = lf._Lock(f"{whole}.lock")
+    assert held.take()
+    steps = [0, 300_000, 700_000, len(ONE)]
+
+    def progress(state: dict[str, Any]) -> None:
+        states.append(state)
+        if not state["waiting"] or held._fd is None:
+            return
+        if state["checked"] in steps[:-1] and state["checking"]:
+            held._beat = 0.0  # it says it once a second
+            held.beat(steps[steps.index(state["checked"]) + 1])
+        elif not state["checking"]:
+            held.beat(0)
+        else:
+            if found == "kept part":
+                os.rename(f"{whole}.wfpy-partial", whole)
+            seen = lf._seen(str(whole))
+            assert seen is not None
+            model._note(model._once[0], seen, sha(ONE))
+            held.release()
+
+    last = model.fetch(progress=progress)
+    waited = [state for state in states if state["waiting"]]
+    assert [state["checking"] for state in waited][1:] == [
+        {"name": "one", "bytes": len(ONE), "bytesChecked": done} for done in steps
+    ]
+    assert [state["checked"] for state in waited] == [0, *steps]
+    if found == "placed":
+        assert [state["bytesDone"] for state in waited] == [0, *steps]
+    assert (last["filesDone"], last["checked"], last["checking"]) == (1, len(ONE), None)
+    assert last["waiting"] is None and last["bytesDone"] == len(ONE)
+    assert not read and not server.asked
+
+
+def test_a_wait_for_one_that_checks_and_stands_still_ends(tmp_path: Path) -> None:
+    model = listed(tmp_path, {"one": {**GOOD, "bytes": len(ONE), "sha256": sha(ONE)}})
+    held = lf._Lock(f"{place(tmp_path, ONE)}.lock")
+    assert held.take()
+    held.beat(300_000)
+    with pytest.raises(lf.Refused, match="^Another wfpy is checking 'one' now, and this one did"):
+        model.check(wait_s=0.0)
+    held.beat()
+    with pytest.raises(lf.Refused, match="^Another wfpy is fetching 'one' now, and this one did"):
+        model.check(wait_s=0.0)
+    held.release()
+
+
+@pytest.mark.parametrize("found", ["placed", "kept part"])
+def test_a_process_that_checks_says_how_far_it_is_to_those_that_wait(
+    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, found: str
+) -> None:
+    monkeypatch.setattr(lf, "_BLOCK", 400_000)
+    real, said = lf._Lock.beat, []
+
+    def beat(self: lf._Lock, checked: int | None = None) -> None:
+        self._beat = 0.0
+        real(self, checked)
+        said.append(self.checked())
+
+    monkeypatch.setattr(lf._Lock, "beat", beat)
+    model = listed(tmp_path, {"one": server.put("/1", ONE)})
+    whole = place(tmp_path, ONE)
+    if found == "kept part":
+        whole.rename(f"{whole}.wfpy-partial")
+    model.fetch()
+    assert said[:4] == [400_000, 800_000, len(ONE), None]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no SIGKILL")

@@ -35,10 +35,12 @@ mean one folder.
 
 **A file is held to its hash before it is used**, whoever put it there. What
 a read of it found is kept beside it (``.checked``: the hash, with the file's
-size, time and inode), so it is read once. A fetch keeps the same of a file it
+size, times and inode), so it is read once. A fetch keeps the same of a file it
 has checked as it arrived. A file with no such note was placed by hand, or
 changed since: `look` says so (``unchecked``) and never that it is here, and
-`make_folder` takes none.
+`make_folder` takes none. Of the times, that of the last change (``changedNs``)
+is the system's, and nobody can put it back: a file written over in place, at
+its size and with its old time, is read again. So is one whose rights changed.
 
 **The token** is for one origin (scheme, host, port), named with it. It goes to
 a listed address of that origin and to no other: a list may name several
@@ -71,12 +73,14 @@ import hashlib
 import http.client
 import io
 import ipaddress
+import itertools
 import json
 import os
 import re
 import shutil
 import socket
 import ssl
+import stat
 import string
 import sys
 import threading
@@ -92,6 +96,8 @@ CACHE_ENV = "WFPY_MODEL_CACHE"
 PARTIAL_SUFFIX = ".wfpy-partial"
 #: The suffix of what a read of a file for its hash found (`_Seen`).
 CHECKED_SUFFIX = ".checked"
+#: The most read of such a note: one that is longer is none of ours.
+_NOTE = 1024
 #: The suffix of one that no other fetch goes on from: a disk without locks
 #: cannot say whether another process writes it.
 OWN_SUFFIX = ".incomplete"
@@ -152,8 +158,12 @@ class _Dropped(Exception):
 
 
 class _Another(Exception):
-    """The server's file is not the listed one, said before a byte of it was
-    written: what is kept is not at fault."""
+    """The server sent another thing than the listed file, which cost nothing
+    of what is kept. ``refused`` says it, should it send that again."""
+
+    def __init__(self, refused: Refused) -> None:
+        super().__init__(refused.message)
+        self.refused = refused
 
 
 class _NoRange(Exception):
@@ -173,6 +183,7 @@ class _Seen(NamedTuple):
 
     size: int
     mtime: int
+    changed: int
     inode: int
 
 
@@ -326,19 +337,26 @@ class Listed:
 
     def _noted(self, file: _File) -> tuple[_Seen, str] | None:
         """What the last read of the file for its hash found: the file it
-        read, and its hash."""
+        read, and its hash. None where there is no such note, or one that is
+        not as `_note` writes it, whatever it holds."""
         try:
-            with open(self._whole(file) + CHECKED_SUFFIX, encoding="utf-8") as fp:
-                noted = json.load(fp)
-            seen = _Seen(*(int(noted[key]) for key in ("bytes", "mtimeNs", "inode")))
-            return seen, str(noted["sha256"])
-        except (OSError, ValueError, TypeError, KeyError):
+            with open(self._whole(file) + CHECKED_SUFFIX, "rb") as fp:
+                noted = json.loads(fp.read(_NOTE))
+            numbers = [noted[key] for key in ("bytes", "mtimeNs", "changedNs", "inode")]
+            sha = noted["sha256"]
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return None
+        if type(sha) is not str or any(type(number) is not int for number in numbers):
+            return None
+        return _Seen(*numbers), sha
 
     def _note(self, file: _File, seen: _Seen, sha: str) -> None:
         path = self._whole(file) + CHECKED_SUFFIX
         beside = f"{path}.{os.urandom(4).hex()}.tmp"
-        said = {"sha256": sha, "bytes": seen.size, "mtimeNs": seen.mtime, "inode": seen.inode}
+        said = {
+            "sha256": sha, "bytes": seen.size, "mtimeNs": seen.mtime, "changedNs": seen.changed,
+            "inode": seen.inode,
+        }  # fmt: skip
         try:
             with open(beside, "x", encoding="utf-8") as fp:
                 json.dump(said, fp)
@@ -346,6 +364,23 @@ class Listed:
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(beside)
+
+    def _sweep(self, file: _File) -> None:
+        """Remove what killed processes left of the file: a note cut before it
+        had its name, and an answer or a part nobody goes on from. The lock of
+        the file is ours, so no other process writes a note of it."""
+        with contextlib.suppress(OSError):
+            for name in os.listdir(self._files):
+                if not name.startswith(f"{file.sha}."):
+                    continue
+                path = os.path.join(self._files, name)
+                note = name.startswith(f"{file.sha}{CHECKED_SUFFIX}.") and name.endswith(".tmp")
+                # Without the lock (`_Lock.take`) a process may write one: its
+                # age alone says whether that process is gone.
+                own = name.endswith(OWN_SUFFIX) and time.time() - _mtime(path) >= _STALE_S
+                if note or own:
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
 
     def look(self) -> dict[str, Any]:
         """What is here and what is left, from the disk, nothing written.
@@ -486,11 +521,18 @@ class Listed:
             return
         except (OSError, NotImplementedError, ValueError):
             pass
+        before = _seen(whole)
         try:
             os.link(whole, path)
-            return
         except (OSError, NotImplementedError):
             pass
+        else:
+            # A name more is a change of the file, and not of its bytes.
+            seen = _seen(whole)
+            if before is not None and seen == before._replace(changed=seen.changed if seen else 0):
+                with contextlib.suppress(OSError):
+                    self._note(file, seen, file.sha)
+            return
         digest = hashlib.sha256()
         with open(path, "xb") as out:
             for block in run.read(whole, file, lock):
@@ -662,7 +704,9 @@ class Listed:
                 path = f"{self._whole(file)}.{os.urandom(8).hex()}{OWN_SUFFIX}"
             part = _Partial(path, file, run, lock)
             try:
-                if part.have > file.size:
+                if part.removed:
+                    tally.restart(file, part.removed)
+                elif part.have > file.size:
                     part.start_over()
                     tally.restart(file, "the part kept is longer than the file")
                 tally.begin(file, part.have)
@@ -686,7 +730,7 @@ class Listed:
                 self._go_on(file, part, run, net)
             except _Another as exc:
                 if asked_again:
-                    raise _not_the_listed(file, str(exc)) from None
+                    raise exc.refused from None
                 asked_again = True
                 continue
             digest = part.digest
@@ -743,23 +787,30 @@ class Listed:
         self, lock: _Lock, run: _Run, name: str, file: _File | None = None
     ) -> Iterator[_Lock | None]:
         """The lock held, or None on a disk that has none. Another process's
-        is waited for while that process moves."""
+        is waited for while that process moves: it fetches the file, or reads
+        it for its hash and says how much it has read (`_Lock.beat`)."""
         seen, since = None, time.monotonic()
-        while (got := lock.take()) is False:
-            sign = (_size(self._partial(file)) if file else 0, lock.beaten())
-            if sign != seen:
-                seen, since = sign, time.monotonic()
-            if time.monotonic() - since >= run.wait_s:
-                raise Refused(
-                    "in-flight",
-                    f"Another wfpy is fetching {name!r} now, and this one did not wait longer. "
-                    "Let it finish, or stop it, then try again.",
-                )
-            if file is not None:
-                run.tally.wait(file, self._kept(file))
-            run.pause(_POLL_S)
-        run.tally.waiting = None
         try:
+            while (got := lock.take()) is False:
+                checked = lock.checked() if file else None
+                sign = (_size(self._partial(file)) if file else 0, lock.beaten(), checked)
+                if sign != seen:
+                    seen, since = sign, time.monotonic()
+                if time.monotonic() - since >= run.wait_s:
+                    does = "fetching" if checked is None else "checking"
+                    raise Refused(
+                        "in-flight",
+                        f"Another wfpy is {does} {name!r} now, and this one did not wait longer. "
+                        "Let it finish, or stop it, then try again.",
+                    )
+                if file is not None:
+                    run.tally.wait(file, self._kept(file), checked)
+                run.pause(_POLL_S)
+        finally:
+            run.tally.waited()
+        try:
+            if got and file is not None:
+                self._sweep(file)
             yield lock if got else None
         finally:
             lock.release()
@@ -840,6 +891,8 @@ class _Tally:
         self.restarted: list[dict[str, str]] = []
         self.checked = 0
         self.checking: dict[str, Any] | None = None
+        #: What the process this one waits for has read of the file.
+        self._theirs = 0
         self.now: _File | None = None
         self.waiting: str | None = None
         self.saving: str | None = None
@@ -859,7 +912,10 @@ class _Tally:
         self.restarted.append({"name": file.name, "why": f"{why}: fetched from its start"})
 
     def checked_one(self, file: _File, state: str) -> None:
-        """A file that was in its place already, read to its end."""
+        """A file that was in its place already, read to its end, by this
+        process or by the one it waited for, which says its last figure a
+        moment before."""
+        self.checked += file.size - self.read.get(file.sha, 0)
         self.read[file.sha] = file.size if state == "here" else 0
         if state == "here":
             self.done.add(file.sha)
@@ -873,9 +929,30 @@ class _Tally:
         self.done.add(file.sha)
         self.say()
 
-    def wait(self, file: _File, have: int) -> None:
-        self.waiting, self.kept[file.sha] = file.name, have
+    def got(self, count: int) -> None:
+        """Bytes that arrived and may not be the file's (`_Net._beside`)."""
+        self.received += count
         self.maybe_say()
+
+    def wait(self, file: _File, have: int, checked: int | None) -> None:
+        """Another process has the file: ``have`` of it is on the disk, and
+        ``checked`` of it read there for its hash, None where it fetches it.
+        What it reads is read for this one too."""
+        self.waiting, self.kept[file.sha] = file.name, have
+        read = min(checked or 0, file.size)
+        self.checked += max(0, read - self._theirs)
+        self._theirs = read
+        self.checking = (
+            None
+            if checked is None
+            else {"name": file.name, "bytes": file.size, "bytesChecked": read}
+        )
+        if file in self.placed:
+            self.read[file.sha] = read
+        self.maybe_say()
+
+    def waited(self) -> None:
+        self.waiting, self.checking, self._theirs = None, None, 0
 
     def state(self) -> dict[str, Any]:
         left = [file for file in self.files if file.sha not in self.done]
@@ -950,6 +1027,7 @@ class _Run:
             # Named before the first piece, for whoever waits for a disk that
             # gives none.
             tally.checking = {"name": file.name, "bytes": file.size, "bytesChecked": 0}
+            tally.checked -= tally.read.pop(file.sha, 0)  # of one that was killed
             tally.say()
         with _disk(path):
             fp = open(path, "rb")
@@ -969,9 +1047,11 @@ class _Run:
                     tally.checking = {"name": file.name, "bytes": file.size, "bytesChecked": done}
                     tally.maybe_say()
                     if lock is not None:
-                        lock.beat()
+                        lock.beat(done)
         finally:
             tally.checking = None
+            if lock is not None:
+                lock.beat()
 
 
 class _Aside:
@@ -1007,7 +1087,9 @@ class _Aside:
 class _Partial:
     """A partial file: how much it has, and its hash where every byte of it
     came through this process (None otherwise). Written with no buffer of
-    ours: what it says it has is the system's, whatever ends the process."""
+    ours: what it says it has is the system's, whatever ends the process.
+    One that is a link would have us write to another file: it is removed,
+    and ``removed`` says so."""
 
     def __init__(self, path: str, file: _File, run: _Run, lock: _Lock | None) -> None:
         self.path = path
@@ -1015,6 +1097,11 @@ class _Partial:
         self._run = run
         self._lock = lock
         self._unsaved = 0
+        self.removed = ""
+        if _is_a_link(path):
+            with _disk(path):
+                os.unlink(path)
+            self.removed = "the part kept is a link to another file, and was removed"
         self.have = _size(path)
         self.digest = None if self.have else hashlib.sha256()
         self._out: io.FileIO | None = None
@@ -1022,7 +1109,7 @@ class _Partial:
     def add(self, block: bytes) -> None:
         with _disk(self.path):
             if self._out is None:
-                self._out = open(self.path, "ab", buffering=0)
+                self._out = open(self.path, "ab", buffering=0, opener=_no_link)
             left = memoryview(block)
             while left:
                 # A disk that fills takes a part of it, then refuses.
@@ -1039,7 +1126,7 @@ class _Partial:
         tally, out, self._out = self._run.tally, self._out, None
 
         def write() -> None:
-            with out or open(self.path, "ab", buffering=0) as fp:
+            with out or open(self.path, "ab", buffering=0, opener=_no_link) as fp:
                 os.fsync(fp.fileno())
 
         tally.saving = self._file.name
@@ -1059,9 +1146,22 @@ class _Partial:
     def start_over(self) -> None:
         with _disk(self.path):
             self._close()
-            with open(self.path, "wb"):
+            with open(self.path, "wb", opener=_no_link):
                 pass
         self.have, self.digest = 0, hashlib.sha256()
+
+    def beside(self) -> _Partial:
+        """Another one of the same file, that no fetch goes on from."""
+        whole = os.path.join(os.path.dirname(self.path), self._file.sha)
+        path = f"{whole}.{os.urandom(8).hex()}{OWN_SUFFIX}"
+        return _Partial(path, self._file, self._run, self._lock)
+
+    def give_place(self, whole: _Partial) -> None:
+        """``whole``, which holds the file, in the place of this one."""
+        with _disk(self.path):
+            self._close()
+        whole.put(self.path)
+        self.have, self.digest = whole.have, whole.digest
 
     def put(self, name: str) -> None:
         """Give the file its name, once the disk has its bytes: a machine that
@@ -1093,19 +1193,21 @@ class _Lock:
     Windows. The system lets go of either when its process ends, however it
     ends, so a lock left on the disk is nobody's. The file is removed at the
     release; one taken as it was removed is seen by its number and taken
-    anew."""
+    anew. Its first byte is the lock's (Windows lets nobody else read what is
+    locked), and what follows it says what the holder does (`beat`)."""
 
     def __init__(self, path: str) -> None:
         self.path = path
         self._fd: int | None = None
         self._beat = 0.0
+        self._checked: int | None = None
 
     def take(self) -> bool | None:
         """True: it is ours. False: another process has it. None: this disk
         has no locks (some network disks), or the file is not ours to open."""
         while True:
             try:
-                fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o666)
+                fd = _no_link(self.path, os.O_RDWR | os.O_CREAT)
             except OSError:
                 return None
             try:
@@ -1122,15 +1224,30 @@ class _Lock:
             if not got:
                 return got
 
-    def beat(self) -> None:
-        """Say, once a second, that the holder is at work."""
-        if time.monotonic() - self._beat >= 1.0:
-            self._beat = time.monotonic()
-            with contextlib.suppress(OSError):
-                os.utime(self.path)
+    def beat(self, checked: int | None = None) -> None:
+        """Say, once a second, that the holder is at work, and how much of the
+        file it has read for its hash; None where it reads none."""
+        new = (checked is None) != (self._checked is None)
+        if self._fd is None or not (new or time.monotonic() - self._beat >= 1.0):
+            return
+        self._beat, self._checked = time.monotonic(), checked
+        with contextlib.suppress(OSError):
+            os.lseek(self._fd, 1, os.SEEK_SET)
+            os.write(self._fd, f"{'' if checked is None else checked:>20}".encode())
+            os.utime(self.path)
 
     def beaten(self) -> float:
         return _mtime(self.path)
+
+    def checked(self) -> int | None:
+        """What its holder says it has read of the file for its hash."""
+        try:
+            with open(self.path, "rb", buffering=0, opener=_no_link) as fp:
+                fp.seek(1)
+                said = fp.read(20).strip()
+        except OSError:
+            return None
+        return int(said) if said.isdigit() else None
 
     def release(self) -> None:
         fd, self._fd = self._fd, None
@@ -1305,25 +1422,84 @@ class _Net:
         if total is not None and total != file.size:
             # Before a byte is written: a page that asks for a login, sent in
             # the file's place, must not cost what is kept.
-            raise _Another(
+            what = (
                 f"{at.hostname} has a file of {total:,} bytes there, and the listed one has "
                 f"{file.size:,}"
             )
+            first = b""
+            with contextlib.suppress(_Dropped), _network(at):
+                first = answer.read1(_NOTE)
+            raise _Another(_sent_instead(file, at, _is_a_page(answer, first), what, part.have))
         if status == 416 or (status == 206 and starts != asked):
             if asked:
                 raise _NoRange()
             raise _Dropped(f"{at.hostname}: it sent a part that was not asked for")
-        if status == 200 and asked:
+        unsaid = status == 200 and total is None
+        if status == 200 and asked and not unsaid:
             part.start_over()
             self.run.tally.restart(file, "the server sent the whole file, not the rest of it")
-        while part.have < file.size:
-            self.run.check()
-            with _network(at):
-                block = answer.read1(min(_BLOCK, file.size - part.have))
-            if not block:
-                raise _Dropped(f"{at.hostname}: the connection ended early")
+        blocks = self._blocks(at, answer, file.size - (0 if unsaid else part.have))
+        if unsaid:
+            first = next(blocks, b"")
+            blocks = itertools.chain([first], blocks)
+            if asked or _is_a_page(answer, first):
+                self._beside(file, part, at, answer, blocks, _is_a_page(answer, first))
+                return
+        for block in blocks:
             part.add(block)
             self.run.tally.wrote(file, len(block))
+        if part.have < file.size:
+            raise _Dropped(f"{at.hostname}: the connection ended early")
+
+    def _blocks(
+        self, at: urllib.parse.SplitResult, answer: http.client.HTTPResponse, size: int
+    ) -> Iterator[bytes]:
+        """The next ``size`` bytes of an answer, or all it has."""
+        while size:
+            self.run.check()
+            with _network(at):
+                block = answer.read1(min(_BLOCK, size))
+            if not block:
+                return
+            size -= len(block)
+            yield block
+
+    def _beside(
+        self,
+        file: _File,
+        part: _Partial,
+        at: urllib.parse.SplitResult,
+        answer: http.client.HTTPResponse,
+        blocks: Iterator[bytes],
+        page: bool,
+    ) -> None:
+        """An answer of the whole file that does not say its length: it may be
+        a page that asks for a login. It is written beside the part, and takes
+        its place only when it is the listed file; else it is removed."""
+        tally = self.run.tally
+        kept, written = tally.kept[file.sha], tally.written[file.sha]
+        whole = part.beside()
+        if not page:
+            tally.restart(file, "the server sent the whole file, not the rest of it")
+        try:
+            for block in blocks:
+                whole.add(block)
+                if page:
+                    tally.got(len(block))
+                else:
+                    tally.wrote(file, len(block))
+            if whole.digest is not None and whole.digest.hexdigest() == file.sha:
+                part.give_place(whole)
+                kept, written = 0, part.have
+                return
+            if whole.have < file.size and not page and not answer.chunked:
+                # Its end is that of the connection, cut or not.
+                raise _Dropped(f"{at.hostname}: the connection ended early")
+            what = f"{at.hostname} sent {whole.have:,} bytes that are not it"
+            raise _Another(_sent_instead(file, at, page, what, part.have))
+        finally:
+            whole.leave(remove=True)
+            tally.kept[file.sha], tally.written[file.sha] = kept, written
 
 
 @contextlib.contextmanager
@@ -1397,6 +1573,36 @@ def _what_it_sends(answer: http.client.HTTPResponse) -> tuple[int | None, int | 
         return None, None
     starts, total = found.groups()
     return int(starts) if starts else None, int(total) if total != "*" else None
+
+
+def _is_a_page(answer: http.client.HTTPResponse, first: bytes) -> bool:
+    """Whether an answer is a web page, by what it says it is or by its
+    ``first`` bytes."""
+    said = (answer.getheader("Content-Type") or "").split(";")[0].strip().lower()
+    begins = first[:_NOTE].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return said in ("text/html", "application/xhtml+xml") or begins.startswith(
+        (b"<!doctype html", b"<html")
+    )
+
+
+def _sent_instead(
+    file: _File,
+    at: urllib.parse.SplitResult,
+    page: bool,
+    what: str,
+    kept: int,
+) -> Refused:
+    """What came in the place of the file, for a person. The address given is
+    the listed one: one the server sent wfpy on to may be this moment's."""
+    keeps = f" What had arrived of it before is kept ({kept:,} bytes)." if kept else ""
+    if page:
+        return Refused(
+            "download-failed",
+            f"{at.hostname} sent a web page in place of {file.name!r}. It may want you to sign in "
+            f"or to accept a licence first.{keeps} Open this address in a browser to see what it "
+            f"asks, then download the model again: {file.url}",
+        )
+    return _not_the_listed(file, what, keeps)
 
 
 def _refusal(
@@ -1571,10 +1777,29 @@ def _token_for(token: str | None, origin: str | None) -> _Token | None:
 
 
 def _size(path: str) -> int:
+    """The size of a part, and 0 for none and for a link to another file."""
+    if _is_a_link(path):
+        return 0
     try:
-        return os.stat(path).st_size
+        return os.lstat(path).st_size
     except OSError:
         return 0
+
+
+def _is_a_link(path: str) -> bool:
+    """Whether what is written at ``path`` would go to another file, or to no
+    file: a link of either kind, a pipe, a device."""
+    try:
+        at = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISREG(at.st_mode) or at.st_nlink > 1
+
+
+def _no_link(path: str, flags: int) -> int:
+    """``open``'s opener for a file of ours: a link there is not followed
+    (Windows has no such flag, and asks a right for a link)."""
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o666)
 
 
 def _mtime(path: str) -> float:
@@ -1590,7 +1815,7 @@ def _seen(path: str) -> _Seen | None:
         at = os.stat(path)
     except OSError:
         return None
-    return _Seen(at.st_size, at.st_mtime_ns, at.st_ino)
+    return _Seen(at.st_size, at.st_mtime_ns, at.st_ctime_ns, at.st_ino)
 
 
 def _shown(text: str) -> str:
