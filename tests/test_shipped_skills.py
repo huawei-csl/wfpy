@@ -24,6 +24,7 @@ EXPECTED = {
     "wfpy-graph-composition",
     "wfpy-agent-nodes",
     "wfpy-generation-models",
+    "wfpy-engine-authoring",
 }
 
 

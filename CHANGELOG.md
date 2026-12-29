@@ -43,6 +43,26 @@ and Claude Code a turn as well.
   connectors file, kept outside the project, names its variable (`token_env`)
   and the engine is one you installed or named there: a project can neither
   choose which of your variables is sent nor who gets it.
+- Tools for whoever writes an engine. `wfpy engines list [--json]` says the
+  engines a project can use: what each makes and from what, where it is, and
+  which one it is used in place of. `wfpy engines new NAME [--kind
+  image|video|audio]` writes a first engine that works, of plain Python, and an
+  agent to try it, and prints the tables to paste. `wfpy engines check
+  NAME-or-FOLDER` says every mistake of `engine.toml` with its line and reads
+  `engine.py` by the model host's own rule, with nothing loaded; `--real` loads
+  the model and uses it as a run does, within the bounds that `engine.toml`
+  gives: each kind of file and what is said of it, seeds, steps, each option, a
+  stop, a refusal, the files and programs it leaves, memory beside what the card
+  says, a release. It makes the picture, the clip or the sound an engine needs.
+  It downloads nothing, and says the command where files of the model are
+  missing. Each check is one line, with what the engine printed below it, and
+  the exit status is 1 where one failed. The guide is docs/engines.md, and a
+  sixth shipped skill, `wfpy-engine-authoring`, leads a chat through it. `wfpy
+  engines list --json --workspace FOLDER` gives an editor every engine by name,
+  one that cannot be used with its `fault`; the guide writes its fields down.
+- A model that is released gives the computer's memory back too, on Linux: the C
+  library kept what was freed, 4 to 5 GB more at each load of a model of 5 GB.
+  The error of a model that raised says in fewer words that it was released.
 - **A generation agent may give its model a video or a sound.** A `File` input
   of a `local` agent with a video's or a sound's extension, or a role `video` or
   `sound` in `options["roles"]`, reaches the engine by its path. What the engine
