@@ -13,6 +13,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -926,5 +927,5 @@ def test_a_large_text_is_never_looked_for_as_a_path(monkeypatch: pytest.MonkeyPa
     def exists(path: str) -> bool:
         raise AssertionError(f"looked for {len(path)} characters")
 
-    monkeypatch.setattr(_viewer_files.os.path, "exists", exists)
+    monkeypatch.setattr(_viewer_files, "os", SimpleNamespace(path=SimpleNamespace(exists=exists)))
     assert not _viewer_files.is_there("x" * 1_000_000)
