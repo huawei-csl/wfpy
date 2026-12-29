@@ -579,11 +579,12 @@ def test_the_last_writes_after_a_stop_at_once_end_by_the_stops_end(
         )
         assert made == ["line"] and 0.5 <= time.monotonic() - began < 0.5 + _LOADED_S
         assert _stdio_runtime.last_writes(lambda: made.append("x"), each_s=60, by=began + 60)
-        by = time.monotonic() + 1.0
+        # With little time left, half of it is the next write's.
+        by, begun = time.monotonic() + 2.0, []
         assert not _stdio_runtime.last_writes(
-            lambda: let_go.wait(60), lambda: made.append("half"), each_s=60, by=by
+            lambda: let_go.wait(60), lambda: begun.append(time.monotonic()), each_s=60, by=by
         )
-        assert made[-1] == "half"
+        assert begun and begun[0] < by, (begun, by)
 
         class Stuck(io.StringIO):
             def write(self, text: str) -> int:
