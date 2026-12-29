@@ -1,6 +1,6 @@
 """The sidecar's `agentTransports`: what an editor is told of each transport.
 
-The feature (`sidecar.FEATURES["agentTransports"]`, built by
+The feature (`agentTransports` of `sidecar.features`, built by
 `_generation_runtime.agent_transports`) lets an editor draw an agent's form
 from the node's transport without knowing wfpy's code, and never offer what
 the decorator refuses. These tests hold every part of it to the decorator:
@@ -23,12 +23,12 @@ from typing import Any
 
 import pytest
 
-from wfpy import File, Port, agent
+from wfpy import File, Port, _engines, agent
 from wfpy import _generation_runtime as gen
 from wfpy import _model_host as host_program
 from wfpy._agent_cli_runtime import TRANSPORT_ALIASES, _normalize_cli_tools_mode
 from wfpy.core import AgentSpec
-from wfpy.sidecar import FEATURES, _handle_request
+from wfpy.sidecar import FEATURES, _handle_request, features
 
 FEATURE = gen.agent_transports()
 LOCAL = FEATURE["transports"]["local"]
@@ -55,6 +55,15 @@ def _class(
     return agent(prompt=prompt, transport=transport, **kwargs)(klass)
 
 
+def _unfit(made: Any) -> list[str]:
+    """What the default engine does not do for an agent of class ``made``,
+    said before a run."""
+    meta = made._wfpy_meta
+    engine = _engines.driver()
+    ask = gen.ask_of("a", meta.agent_spec, meta.input_ports, meta.output_ports, engine)
+    return _engines.lines(_engines.misfits(engine, ask, "m"))
+
+
 def _snake(name: str) -> str:
     """A field of `AgentSpec` from the name the export gives it."""
     if name == "reasoningEffort":
@@ -63,16 +72,12 @@ def _snake(name: str) -> str:
 
 
 def test_the_sidecar_reports_the_feature_beside_its_flags() -> None:
-    assert FEATURES["agentTransports"] == FEATURE
+    assert features() == {**FEATURES, "agentTransports": FEATURE}
     assert json.loads(json.dumps(FEATURE)) == FEATURE
     response = _handle_request({"op": "getCapabilities"})
     assert response.diagnostic["features"]["agentTransports"] == FEATURE
-    # Every other feature is still a flag: a reader of flags reads this one as none.
-    assert all(
-        value is True or value is False
-        for key, value in FEATURES.items()
-        if key != "agentTransports"
-    )
+    # Every other feature is a flag: a reader of flags reads this one as none.
+    assert all(value is True or value is False for value in FEATURES.values())
 
 
 def test_every_transport_the_decorator_takes_is_listed_with_its_spellings() -> None:
@@ -341,27 +346,27 @@ def test_shift_says_its_bound_as_exclusive_and_0_is_refused_where_the_class_is_m
 
 
 def test_a_sampler_is_one_of_the_names_said() -> None:
-    """The names an editor offers are the names the decorator takes, and
-    no other name is taken."""
+    """The names an editor offers are those the default engine takes. The
+    decorator takes any (a model may be another engine's), and the check
+    before a run refuses the others (tests/test_agent_and_its_engine.py)."""
     said = LOCAL["options"]["sampler"]
     assert said["values"] == list(gen.SAMPLERS)
     for name in said["values"]:
         _class(options={"sampler": name})
     for other in ("Euler", "dpm++", "", "karras"):
-        with pytest.raises(TypeError, match="option 'sampler' must be one of"):
-            _class(options={"sampler": other})
+        assert _unfit(_class(options={"sampler": other})), other
+        assert not _unfit(_class(options={"sampler": "euler"}))
 
 
 def test_extra_on_local_refuses_the_keys_said() -> None:
-    """``extra`` on ``local`` is a table whose keys the transport sets
-    itself are refused, each by the decorator; another key is taken."""
+    """``extra`` on ``local`` is a table whose keys the default engine sets
+    itself are refused, each before a run; another key is taken."""
     said = LOCAL["options"]["extra"]
     assert said["type"] == "table"
     assert said["refusedKeys"] == list(gen.OWNED_ARGUMENTS)
     for key in said["refusedKeys"]:
-        with pytest.raises(TypeError, match=f"options\\['extra'\\]\\['{key}'\\] is an argument"):
-            _class(options={"extra": {key: 1}})
-    _class(options={"extra": {"clip_skip": 2, "guidance_rescale": 0.7}})
+        assert f"options['extra']['{key}']" in _unfit(_class(options={"extra": {key: 1}}))[0]
+    assert not _unfit(_class(options={"extra": {"clip_skip": 2, "guidance_rescale": 0.7}}))
 
 
 def test_loras_takes_names_with_weights_in_the_range_said() -> None:
@@ -433,7 +438,7 @@ def test_an_audio_agent_takes_seconds_and_no_option_of_a_picture() -> None:
     taken = {k for k, s in LOCAL["options"].items() if "audio" in s["kinds"]}
     assert taken == {
         "seed", "steps", "guidance", "negative_prompt", "revision", "variant", "shift",
-        "seconds", "extra",
+        "seconds", "extra", "roles",
     }  # fmt: skip
     for key, value in (
         ("size", "64x64"), ("frames", 9), ("fps", 8), ("sampler", "euler"),
@@ -441,16 +446,22 @@ def test_an_audio_agent_takes_seconds_and_no_option_of_a_picture() -> None:
     ):  # fmt: skip
         with pytest.raises(TypeError, match=f"option '{key}' is for .*this one makes sounds$"):
             _class(ext=".wav", options={key: value})
-    with pytest.raises(TypeError, match=r"\['num_waveforms_per_prompt'\] is an argument the "
-                       "transport sets itself: use one output port for each sound"):  # fmt: skip
-        _class(ext=".wav", options={"extra": {"num_waveforms_per_prompt": 2}})
-    with pytest.raises(TypeError, match="sets itself for audio agents, and this one makes images"):
-        _class(options={"extra": {"audio_end_in_s": 2}})
+    assert _unfit(_class(ext=".wav", options={"extra": {"num_waveforms_per_prompt": 2}})) == [
+        "Agent 'a' sets options['extra']['num_waveforms_per_prompt'], which wfpy sets itself.",
+        "  Remove it, and use one output port for each sound instead.",
+    ]
+    assert _unfit(_class(options={"extra": {"audio_end_in_s": 2}})) == [
+        "Agent 'a' sets options['extra']['audio_end_in_s'], which is for sound, and it makes "
+        "pictures.",
+        "  Remove it.",
+    ]
 
 
 def test_an_audio_agent_takes_no_image_input_and_runs_on_local_only() -> None:
-    with pytest.raises(TypeError, match="an audio agent takes no image input"):
-        _class(ext=".wav", images=("Ref",))
+    """The image input is the default engine's to refuse, before the run."""
+    assert _unfit(_class(ext=".wav", images=("Ref",)))[0] == (
+        "Agent 'a' gives its model a picture, and 'm' makes sound from text only."
+    )
     with pytest.raises(TypeError, match="a video or audio agent runs on transport='local'"):
         _class(transport="http-media", ext=".wav")
     assert "audio" not in HTTP["kinds"]
@@ -498,24 +509,24 @@ def test_loras_on_a_video_are_refused_with_the_reason() -> None:
     [
         # An argument of one kind's call, on an agent of the other kind:
         # not an option it would refuse.
-        (".png", "num_frames", "for video agents, and this one makes images"),
-        (".png", "frame_rate", "for video agents, and this one makes images"),
-        (".mp4", "num_images_per_prompt", "for image agents, and this one makes videos"),
+        (".png", "num_frames", "which is for video, and it makes pictures."),
+        (".png", "frame_rate", "which is for video, and it makes pictures."),
+        (".mp4", "num_images_per_prompt", "which is for pictures, and it makes video."),
         # An argument of the agent's own kind: the option to use instead.
-        (".mp4", "num_frames", ": use options['frames']"),
-        (".png", "num_images_per_prompt", ": use one output port for each image"),
+        (".mp4", "num_frames", "Remove it, and use options['frames'] instead."),
+        (
+            ".png",
+            "num_images_per_prompt",
+            "Remove it, and use one output port for each image instead.",
+        ),
     ],
 )
 def test_an_owned_argument_in_extra_is_said_for_the_agent_s_kind(
     ext: str, key: str, said: str
 ) -> None:
-    with pytest.raises(TypeError) as err:
-        _class(ext=ext, options={"extra": {key: 2}})
-    assert str(err.value).endswith(
-        f"options['extra']['{key}'] is an argument the transport sets itself{said}"
-        if said.startswith(":")
-        else f"options['extra']['{key}'] is an argument the transport sets itself {said}"
-    )
+    reason, fix = _unfit(_class(ext=ext, options={"extra": {key: 2}}))
+    assert reason.startswith(f"Agent 'a' sets options['extra']['{key}'], which ")
+    assert said in (reason.partition("], ")[2], fix.strip())
 
 
 @pytest.mark.parametrize(
@@ -546,7 +557,16 @@ def test_a_size_is_bounded_and_an_mp4_s_a_multiple() -> None:
 
 def test_the_roles_offered_are_those_a_run_takes() -> None:
     said = LOCAL["options"]["roles"]
-    assert said["roles"] == ["reference", "mask"]
+    assert said["roles"] == ["reference", "mask", "video", "sound"]
+    assert said["kinds"] == ["image", "video", "audio"]
+    for ext, role in said["byExtension"].items():
+        port = {"P": Port[File](direction="in", ext=ext)}
+        assert gen.given_roles(port, {}) == {"P": role}
+    for role in ("video", "sound"):
+        _class(images=("Any",), ext=".wav", options={"roles": {"Any": role}})
+    served = FEATURE["transports"]["http-media"]["options"]["roles"]
+    assert served["roles"] == ["reference", "mask"] and served["kinds"] == ["image"]
+    assert set(served["byExtension"].values()) == {"reference"}
     _class(images=("Ref",), options={"roles": {"Ref": "reference"}})
     _class(images=("Ref", "Mask"), options={"roles": {"Ref": "reference", "Mask": "mask"}})
     assert said["needs"] == {"mask": "reference"}

@@ -22,16 +22,18 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wfpy._stdio_runtime import end_status_line, say, status_line
-from wfpy.connectors import HUB_ID, SettingRefused
+from wfpy.connectors import HUB_ID, SettingRefused, Told
 
 if TYPE_CHECKING:
     from wfpy import connectors
+    from wfpy._engines import Ask, Engine
     from wfpy._model_host_client import HostSpec
     from wfpy.connectors import LoraTable, ModelTable
 
@@ -74,7 +76,11 @@ KINDS: dict[str, Kind] = {
 IMAGE_EXTS = KINDS["image"].exts
 VIDEO_EXTS = KINDS["video"].exts
 AUDIO_EXTS = KINDS["audio"].exts
+#: The roles of a picture an agent gives its model.
 ROLES = ("reference", "mask", "control")
+#: The roles of the other files a ``local`` agent can give, each known by the
+#: input's extension; ``options["roles"]`` gives one to any extension.
+FILE_ROLES = {"video": VIDEO_EXTS, "sound": AUDIO_EXTS}
 #: The longest side ``size`` takes: eight times the 1024 of the largest image
 #: of the models the proposal names, so that a mistyped size is refused when
 #: the class is made, not when it asks a model for more memory than a device
@@ -131,7 +137,7 @@ OPTIONS: dict[str, OptionRule] = {
     "steps": OptionRule("int", _BOTH, low=1),
     "guidance": OptionRule("number", _BOTH, low=0),
     "negative_prompt": OptionRule("str", _BOTH),
-    "roles": OptionRule("roles", _BOTH, media=_PICTURES),
+    "roles": OptionRule("roles", _BOTH),
     "frames": OptionRule("int", _BOTH, media=("video",), low=1),
     "fps": OptionRule("int", _BOTH, media=("video",), low=1),
     "strength": OptionRule("number", _LOCAL, media=_PICTURES, low=0, high=1),
@@ -317,8 +323,10 @@ _OPTION_NOTES: dict[str, dict[str, Any]] = {
     # defaults: on unless the agent turns it off (it is for video only).
     "vae_tiling": {"default": True},
 }
-#: The roles an image input can have in this version: ``control`` is a name
-#: only (it needs a ControlNet), and ``mask`` needs a ``reference``.
+#: The roles a picture can have in this version: ``control`` is a name only
+#: (it needs a ControlNet), and ``mask`` needs a ``reference``. A ``local``
+#: agent gives a video and a sound too (``FILE_ROLES``), to an engine that
+#: takes them (``engines``, ``kinds``, ``inputs``).
 _BUILT_ROLES = ("reference", "mask")
 
 
@@ -385,8 +393,14 @@ def _option_schema(transport: str) -> dict[str, dict[str, Any]]:
             if "video" in kinds:
                 entry["multipleOf"] = {".mp4": _MP4_MULTIPLE}
         if rule.kind == "roles":
-            entry["roles"] = list(_BUILT_ROLES)
+            others = FILE_ROLES if transport == LOCAL_TRANSPORT else {}
+            entry["roles"] = [*_BUILT_ROLES, *others]
             entry["needs"] = {"mask": "reference"}
+            # The role an input has by its port's extension, with none given.
+            entry["byExtension"] = {
+                ext: role for role, exts in {"reference": IMAGE_EXTS, **others}.items()
+                for ext in exts
+            }  # fmt: skip
         entry.update(_OPTION_NOTES.get(key, {}))
         schema[key] = entry
     return schema
@@ -400,7 +414,7 @@ _KIND_STATUS: dict[str, dict[str, str]] = {name: kind.status for name, kind in K
 def agent_transports() -> dict[str, Any]:
     """The transports an ``@agent`` takes and what each takes, for an editor
     to draw an agent's form without knowing wfpy's code: the sidecar's
-    feature ``agentTransports`` (`sidecar.FEATURES`).
+    feature ``agentTransports`` (`sidecar.features`).
 
     - ``transports``: each transport by its canonical name. ``generation``
       says whether it runs a generation model, whose form is the one below;
@@ -448,6 +462,12 @@ def agent_transports() -> dict[str, Any]:
       takes; an engine may refuse a value within it that its model or the
       machine cannot make, and the run says so.
     - ``aliases``: every name ``transport=`` takes, to its canonical name.
+    - ``engines``: what each engine of a ``local`` agent takes, for those
+      inside wfpy and the installed packages' (`_engines.Engine.described`),
+      by name. One that cannot be used takes nothing, and its ``fault`` says
+      why. ``transports.local`` says what a class takes, whatever its engine.
+      A project's own engines (``[engines.*]``) are not here: the feature is
+      made before a project is known.
 
     An option's integer is exact (a seed may be above 2**53): an editor
     that reads JSON numbers as doubles, as JavaScript does, keeps such a
@@ -455,6 +475,7 @@ def agent_transports() -> dict[str, Any]:
 
     Whether a model's engine is installed is not here: it is the host's to
     say (``wfpy models list --check``), on the machine that runs it."""
+    from wfpy import _engines
     from wfpy._agent_cli_runtime import TRANSPORT_ALIASES
 
     transports: dict[str, dict[str, Any]] = {}
@@ -513,6 +534,12 @@ def agent_transports() -> dict[str, Any]:
         "version": AGENT_TRANSPORTS_VERSION,
         "transports": transports,
         "aliases": dict(TRANSPORT_ALIASES),
+        "engines": {
+            name: _engines.described_fault(found)
+            if isinstance(found, _engines.EngineRefused)
+            else found.described()
+            for name, found in _engines.shipped().items()
+        },
     }
 
 
@@ -575,9 +602,46 @@ def image_roles(input_ports: dict[str, Any], options: dict[str, Any]) -> dict[st
     return {name: str(roles.get(name, "")) for name in images}
 
 
-def text_ports(input_ports: dict[str, Any], options: dict[str, Any]) -> list[str]:
-    images = image_roles(input_ports, options)
-    return [name for name in input_ports if name not in images]
+def given_roles(
+    input_ports: dict[str, Any],
+    options: dict[str, Any],
+    transport: str = LOCAL_TRANSPORT,
+    takes: list[str] | None = None,
+) -> dict[str, str]:
+    """The file inputs that reach the model by their path, and the role of
+    each: on ``local`` the pictures (`image_roles`), a video and a sound
+    (``FILE_ROLES``), whatever the agent makes: its engine says which it
+    takes (``_engines.misfits``). ``takes`` is what it takes, where the engine
+    is known: a ``.gif`` is a video to an engine that takes one, and to every
+    other a picture whose role must be written, as the firing says
+    (`_image_hint`). On ``http-media`` the pictures only."""
+    if transport != LOCAL_TRANSPORT:
+        return image_roles(input_ports, options)
+    roles = options.get("roles") or {}
+    others: dict[str, str] = {}
+    for name, pd in input_ports.items():
+        if not _is_file_port(pd):
+            continue
+        if roles.get(name) in FILE_ROLES:
+            others[name] = str(roles[name])
+        elif name not in roles:
+            for role, exts in FILE_ROLES.items():
+                picture = _ext(pd) == ".gif" and takes is not None and role not in takes
+                if _ext(pd) in exts and not picture:
+                    others[name] = role
+    pictures = image_roles({n: pd for n, pd in input_ports.items() if n not in others}, options)
+    given = {**pictures, **others}
+    return {name: given[name] for name in input_ports if name in given}
+
+
+def text_ports(
+    input_ports: dict[str, Any],
+    options: dict[str, Any],
+    transport: str = LOCAL_TRANSPORT,
+    takes: list[str] | None = None,
+) -> list[str]:
+    given = given_roles(input_ports, options, transport, takes)
+    return [name for name in input_ports if name not in given]
 
 
 def prompt_template(spec: Any) -> str:
@@ -658,21 +722,16 @@ def check_agent_class(
             f"{where} makes images in this version of wfpy: a video or audio agent runs on "
             "transport='local'"
         )
-    if medium == "audio" and image_roles(meta.input_ports, spec.options or {}):
-        raise TypeError(
-            f"{where} makes sounds, and an audio agent takes no image input in this version "
-            "of wfpy: its inputs are text"
-        )
 
     options = spec.options or {}
     _check_options(where, transport, medium, options, meta)
-    _check_inputs(where, options, meta)
+    _check_inputs(where, transport, options, meta)
     if transport == HTTP_MEDIA_TRANSPORT:
         from wfpy._http_media_runtime import check_class
 
         check_class(where, spec, options, meta)
-    _check_template(where, spec, options, meta)
-    _check_a_prompt_is_given(where, spec, options, meta, spelled)
+    _check_template(where, transport, spec, options, meta)
+    _check_a_prompt_is_given(where, transport, spec, options, meta, spelled)
 
 
 def not_built(where: str) -> TypeError:
@@ -736,9 +795,9 @@ def _check_options(where: str, transport: str, medium: str, options: Any, meta: 
                 f"{where}: option {key!r} is for {' or '.join(rule.media)} agents, and this one "
                 f"makes {made}{why}"
             )
-        _check_value(where, key, rule, value)
+        _check_value(where, key, rule, value, transport)
     if transport == LOCAL_TRANSPORT and "extra" in options:
-        _check_extra(where, options["extra"], medium)
+        _check_extra(where, options["extra"])
     size = _parse_size(options["size"]) if "size" in options else None
     if size and any(_ext(pd) == ".mp4" for pd in meta.output_ports.values()):
         width, height = size
@@ -750,7 +809,9 @@ def _check_options(where: str, transport: str, medium: str, options: Any, meta: 
             )
 
 
-def _check_value(where: str, key: str, rule: OptionRule, value: Any) -> None:
+def _check_value(
+    where: str, key: str, rule: OptionRule, value: Any, transport: str = LOCAL_TRANSPORT
+) -> None:
     def wrong(expected: str) -> TypeError:
         return TypeError(f"{where}: option {key!r} must be {expected}, not {value!r}")
 
@@ -766,7 +827,8 @@ def _check_value(where: str, key: str, rule: OptionRule, value: Any) -> None:
             raise wrong("a number")
         if not math.isfinite(value):
             raise wrong("a finite number")
-    elif rule.kind == "str":
+    elif rule.kind in ("str", "sampler"):
+        # A sampler's name is its engine's to know (``_engines.misfits``).
         if not isinstance(value, str):
             raise wrong("a string")
     elif rule.kind == "size":
@@ -775,16 +837,14 @@ def _check_value(where: str, key: str, rule: OptionRule, value: Any) -> None:
         if max(_parse_size(value) or (0, 0)) > MAX_SIDE:
             raise wrong(f"at most {MAX_SIDE} on a side")
     elif rule.kind == "roles":
+        roles = (*ROLES, *FILE_ROLES) if transport == LOCAL_TRANSPORT else ROLES
         if not isinstance(value, dict) or not all(
-            isinstance(k, str) and v in ROLES for k, v in value.items()
+            isinstance(k, str) and v in roles for k, v in value.items()
         ):
-            raise wrong(f"a dict of input port to {', '.join(ROLES)}")
+            raise wrong(f"a dict of input port to {', '.join(roles)}")
     elif rule.kind == "table":
         if not isinstance(value, dict):
             raise wrong("a dict")
-    elif rule.kind == "sampler":
-        if value not in SAMPLERS:
-            raise wrong(f"one of {', '.join(SAMPLERS)}")
     elif rule.kind == "loras":
         _check_loras(where, value)
         return
@@ -824,26 +884,16 @@ def _check_loras(where: str, loras: Any) -> None:
             )
 
 
-def _check_extra(where: str, extra: dict[str, Any], medium: str = "image") -> None:
-    """``options["extra"]`` on the local transport: arguments of the
-    pipeline's call, given as written. One the transport sets itself, and a
-    value that cannot cross the host's protocol as JSON, are refused here;
-    one the pipeline's call does not take is refused by the host."""
+def _check_extra(where: str, extra: dict[str, Any]) -> None:
+    """``options["extra"]`` on the local transport: the engine's own options,
+    given as written. A key that is no option's name, and a value that cannot
+    cross the host's protocol as JSON, are refused here; one the engine sets
+    itself or does not have, before the run (``_engines.misfits``), since the
+    class does not know its engine."""
     for key, value in extra.items():
         said = f"options['extra'][{key!r}]"
         if not isinstance(key, str) or not key.isidentifier():
             raise TypeError(f"{where}: {said} is not the name of an argument")
-        if key in OWNED_ARGUMENTS:
-            kind = _OWNED_BY_KIND.get(key, medium)
-            if kind != medium:
-                made = KINDS[medium].made
-                raise TypeError(
-                    f"{where}: {said} is an argument the transport sets itself for {kind} "
-                    f"agents, and this one makes {made}"
-                )
-            instead = OWNED_ARGUMENTS[key]
-            use = f": use {instead}" if instead else ""
-            raise TypeError(f"{where}: {said} is an argument the transport sets itself{use}")
         bad = _not_json(value)
         if bad is not None:
             raise TypeError(
@@ -882,23 +932,25 @@ def _parse_size(text: Any) -> tuple[int, int] | None:
     return int(match.group(1)), int(match.group(2))
 
 
-def _check_inputs(where: str, options: dict[str, Any], meta: Any) -> None:
+def _check_inputs(where: str, transport: str, options: dict[str, Any], meta: Any) -> None:
     roles = options.get("roles") or {}
     for port in roles:
         pd = meta.input_ports.get(port)
         if pd is None or not _is_file_port(pd):
             raise TypeError(f"{where}: options['roles'] names {port!r}, which is not a File input")
-    images = image_roles(meta.input_ports, options)
+    files = given_roles(meta.input_ports, options, transport)
+    images = {name: role for name, role in files.items() if role not in FILE_ROLES}
     unnamed = sorted(name for name, role in images.items() if not role)
     if unnamed:
         raise TypeError(
             f"{where}: {len(images)} image inputs need a role each in options['roles'] "
             f"({', '.join(ROLES)}); {', '.join(unnamed)} has none"
         )
-    given = list(images.values())
-    for role in ROLES:
+    given = list(files.values())
+    for role in (*ROLES, *FILE_ROLES):
         if given.count(role) > 1:
-            raise TypeError(f"{where}: two image inputs have the role {role!r}")
+            what = "" if role in FILE_ROLES else " image"
+            raise TypeError(f"{where}: two{what} inputs have the role {role!r}")
     if "mask" in given and "reference" not in given:
         raise TypeError(f"{where}: an image input with the role 'mask' needs one with 'reference'")
     if "control" in given:
@@ -934,9 +986,11 @@ _VALID_FORM = {
 }
 
 
-def _check_template(where: str, spec: Any, options: dict[str, Any], meta: Any) -> None:
-    texts = text_ports(meta.input_ports, options)
-    images = image_roles(meta.input_ports, options)
+def _check_template(
+    where: str, transport: str, spec: Any, options: dict[str, Any], meta: Any
+) -> None:
+    texts = text_ports(meta.input_ports, options, transport)
+    files = given_roles(meta.input_ports, options, transport)
     params = set(meta.parameters)
     templates = [("prompt", spec.prompt or "")] if spec.use_prompt else []
     if options.get("negative_prompt"):
@@ -986,9 +1040,10 @@ def _check_template(where: str, spec: Any, options: dict[str, Any], meta: Any) -
                         f"{where}: the {label} names {{in}}, which needs exactly one text "
                         f"input; there are {len(texts)}: write {{in.<port>}}"
                     )
-            elif name in images:
+            elif name in files:
+                what = f"a {files[name]}" if files[name] in FILE_ROLES else "an image"
                 raise TypeError(
-                    f"{where}: the {label} names {match.group(0)}, an image input, which is "
+                    f"{where}: the {label} names {match.group(0)}, {what} input, which is "
                     "not text"
                 )
             elif name not in texts:
@@ -1011,15 +1066,25 @@ def _check_template(where: str, spec: Any, options: dict[str, Any], meta: Any) -
         )
 
 
+def gives_text(spec: Any, options: dict[str, Any], texts: list[str]) -> bool:
+    """Whether an agent gives its model a prompt: a template, or a text input
+    the negative prompt does not name."""
+    return bool(prompt_template(spec).strip() or set(texts) - negative_inputs(options, texts))
+
+
 def _check_a_prompt_is_given(
-    where: str, spec: Any, options: dict[str, Any], meta: Any, spelled: dict[str, str]
-) -> None:
+    where: str, transport: str, spec: Any, options: dict[str, Any], meta: Any,
+    spelled: dict[str, str],
+) -> None:  # fmt: skip
     """An agent with no template takes its prompt from its text inputs that
     the negative prompt does not name; one with neither would give the model
-    no prompt at any firing: a negative prompt is not a prompt."""
-    texts = text_ports(meta.input_ports, options)
-    negative = negative_inputs(options, texts)
-    if prompt_template(spec).strip() or set(texts) - negative:
+    no prompt at any firing: a negative prompt is not a prompt. A ``local``
+    agent that gives its model a file may have none: whether its engine needs
+    a text is the engine's to say (``_engines.misfits``)."""
+    texts = text_ports(meta.input_ports, options, transport)
+    if gives_text(spec, options, texts):
+        return
+    if transport == LOCAL_TRANSPORT and given_roles(meta.input_ports, options):
         return
     written = str(spec.prompt or "").strip()
     if spec.use_prompt:
@@ -1136,7 +1201,8 @@ def _image_paths(payload: dict[str, Any], roles: dict[str, str]) -> dict[str, st
         entry = files.get(port)
         path = entry.get("path") if isinstance(entry, dict) else None
         if not path:
-            raise ValueError(f"image input {port!r}: {_no_file(inputs.get(port))}")
+            what = role if role in FILE_ROLES else "image"
+            raise ValueError(f"{what} input {port!r}: {_no_file(inputs.get(port))}")
         paths[role] = str(Path(str(path)).resolve())
     return paths
 
@@ -1179,17 +1245,37 @@ class Resolved:
         return f'residency = "{self.residency}"{where}'
 
 
-class UnknownModel(SettingRefused):
+class UnknownModel(Told):
     """A model name of a ``local`` agent that is no table that defines a
     model, no folder and no hub id: ``LocalModels.refuse_unknown`` refuses
     the run with it before anything fires (and a firing of a plan run
     without ``run()`` fails with it): wfpy's message to the person."""
 
 
+def _unknown_model(name: str, tables: Any, source: Any) -> UnknownModel:
+    """Any other name would be asked of the hub as a repository the person
+    never wrote as one: a table's name written wrong, or a table that only
+    grants (``connectors.model_grants``)."""
+    from wfpy import _engines, connectors
+
+    key = name if _BARE_KEY.fullmatch(name) else json.dumps(name)
+    has = f"The models here are {', '.join(sorted(tables))}." if tables else "There is none yet."
+    file = _engines._shown(connectors.file_to_write(source))
+    granted = _granted_only("models", name, connectors.model_grants(source)).removeprefix("; ")
+    return UnknownModel(
+        f"There is no model called '{name}'.",
+        f"{has} To add this one, say which model it is, in {file}:\n"
+        f"  [models.{key}]\n"
+        '  model = "org/name"\n'
+        "Or name a model of Hugging Face (org/name), or a folder of this machine, in the agent.",
+        detail=f"wfpy read {connectors.files_read(source)}{f'; {granted}' if granted else ''}",
+    )
+
+
 def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     """The model an agent names, and the host it runs on, from the
     ``[models.*]`` and ``[hosts.*]`` tables the run sees."""
-    from wfpy import connectors
+    from wfpy import _engines, connectors
 
     source = options.get("source_path")
     name = str(spec.model or "").strip()
@@ -1204,23 +1290,16 @@ def resolve(spec: Any, options: dict[str, Any]) -> Resolved:
     if table is None:
         folder = Path(name).expanduser()
         if name == "fake" or name.startswith("fake:"):
-            table = connectors.ModelTable(name=name, engine="fake", model=name)
+            fake = _engines.fake()
+            table = connectors.ModelTable(name=name, engine="fake", model=name, runs_on=fake)
         elif folder.is_dir():
-            model = str(folder.resolve())
-            table = connectors.ModelTable(name=name, engine="diffusers", model=model)
+            table = _untabled(name, str(folder.resolve()), source)
         elif _HUB_ID.fullmatch(name):
-            table = connectors.ModelTable(name=name, engine="diffusers", model=name)
+            table = _untabled(name, name, source)
         else:
-            # Any other name would be asked of the hub as a repository the
-            # person never wrote as one: a table's name written wrong, or a
-            # table that only grants (``connectors.model_grants``).
-            raise UnknownModel(
-                f"model {name!r} is no [models.*] table that defines a model (the run's "
-                f"connectors files, {connectors.files_read(source)}, define "
-                f"{', '.join(sorted(tables)) or 'none'}), not 'fake', no folder on this "
-                "machine, and no hub id (org/name)"
-                + _granted_only("models", name, connectors.model_grants(source))
-            )
+            raise _unknown_model(name, tables, source)
+    if table.engine_fault is not None:
+        raise table.engine_fault
     hosts = connectors.load_hosts(source)
     host = hosts.get(table.host)
     if host is None:
@@ -1363,11 +1442,41 @@ def start_summary(spec: Any, options: dict[str, Any]) -> str:
     )
 
 
+def _untabled(name: str, model: str, source: Any) -> ModelTable:
+    """A model an agent names by a folder or a hub id, with no table: the
+    default engine's, which a project may keep a copy of."""
+    from wfpy import _engines, connectors
+
+    engine = connectors.DEFAULT_ENGINE
+    runs_on, fault = connectors._engine_of(_engines.Finder(source), name, engine)
+    return connectors.ModelTable(
+        name=name, engine=engine, model=model, runs_on=runs_on, engine_fault=fault
+    )
+
+
+def _table_in_force(table: ModelTable, revision: Any, variant: Any) -> dict[str, Any]:
+    """What an engine of a folder is given as its table: its values, and an
+    agent's own ``revision`` and ``variant`` where the table has none."""
+    values: dict[str, Any] = json.loads(table.values or "{}")
+    for key, value in (("revision", revision), ("variant", variant)):
+        if value is not None:
+            values.setdefault(key, value)
+    return values
+
+
 def _model_key(table: ModelTable, medium: str, revision: Any, variant: Any) -> str:
     """What makes two loaded models different. A call's options (prompt, size,
     steps, seed) are not in it: two agents that differ only by them share one."""
+    if table.runs_on is not None:
+        # The folder's real path: two projects may give one name to two
+        # folders. Every value of the table is what is loaded, but the name
+        # of the token's variable, which only a download reads.
+        values = _table_in_force(table, revision, variant)
+        values.pop("token_env", None)
+        folder = table.runs_on.folder
+        return json.dumps([table.engine, folder, _model_id(table), medium, values], sort_keys=True)
     fields = [table.engine, _model_id(table), revision, variant, table.dtype, medium]
-    fields += [table.offload, table.vae_tiling, list(table.settings)]
+    fields += [table.offload, table.vae_tiling, []]
     if table.dtype_parts:
         # A part at a dtype of its own is another load (the weights differ).
         fields.append([list(part) for part in table.dtype_parts])
@@ -1384,22 +1493,37 @@ def load_forms(medium: str, input_ports: dict[str, Any], options: dict[str, Any]
     return []
 
 
-def agent_task(medium: str, input_ports: dict[str, Any], options: dict[str, Any]) -> str:
-    """What an agent asks of its model: what it makes, and from what
-    (`_model_host.HUB_TASKS`), by which the host holds the model's class to
-    its load's rule (`_model_host._check_class`)."""
-    roles = set(image_roles(input_ports, options).values())
-    if medium == "audio":
-        return "text-to-audio"
-    if medium == "video":
-        return "image-to-video" if "reference" in roles else "text-to-video"
-    return (
-        "inpainting"
-        if "mask" in roles
-        else "image-to-image"
-        if "reference" in roles
-        else "text-to-image"
+def ask_of(
+    agent: str,
+    spec: Any,
+    input_ports: dict[str, Any],
+    output_ports: dict[str, Any],
+    engine: Engine,
+) -> Ask:
+    """What a ``local`` agent asks of its model, run by ``engine``, whatever
+    the firing: its kind, the roles of what it gives, its outputs and its
+    options."""
+    from wfpy._engines import Ask
+
+    options = dict(spec.options or {})
+    kind = output_medium(output_ports) or "image"
+    takes = _taken_by(engine, kind)
+    texts = text_ports(input_ports, options, takes=takes)
+    inputs = {"text": ""} if gives_text(spec, options, texts) else {}
+    given = given_roles(input_ports, options, takes=takes)
+    inputs.update((role, port) for port, role in given.items())
+    return Ask(
+        agent=agent,
+        kind=kind,
+        inputs=inputs,
+        outputs={name: _ext(pd) for name, pd in output_ports.items()},
+        options=options,
     )
+
+
+def _taken_by(engine: Engine, kind: str) -> list[str]:
+    """What an engine takes to make ``kind``: ``inputs`` of its data file."""
+    return list(engine.data["makes"].get(kind, {}).get("inputs", []))
 
 
 def load_request(
@@ -1409,13 +1533,29 @@ def load_request(
     variant: Any,
     download: bool,
     forms: list[str] | None = None,
+    asks: list[Ask] | None = None,
     task: str | None = None,
 ) -> dict[str, Any]:
     """The ``load`` request of a model: what a firing sends, and what the
     run's estimate sends of each model it can ask for. ``forms`` and
-    ``task`` (`agent_task`) are not in the model's key: the agents of every
-    form share one load."""
+    ``task`` (`Ask.task`) are not in the model's key: the agents of every
+    form share one load. Nor are ``asks`` (`ask_of`), which say the same to
+    an engine of a folder."""
     table = resolved.model
+    if table.runs_on is not None:
+        return {
+            "op": "load",
+            "key": _model_key(table, medium, revision, variant),
+            "engine": table.runs_on.host_said(_model_id(table)),
+            "name": table.name,
+            "model": _model_id(table),
+            "kind": medium,
+            "table": _table_in_force(table, revision, variant),
+            "asks": [ask.said() for ask in asks or []],
+            "download": download,
+            "tokenEnv": table.token_env,
+            "residency": resolved.residency,
+        }
     return {
         **({"forms": list(forms)} if forms else {}),
         **({"task": task} if task else {}),
@@ -1433,7 +1573,6 @@ def load_request(
         "vaeTiling": table.vae_tiling,
         "download": download,
         "tokenEnv": table.token_env,
-        "settings": dict(table.settings),
         "residency": resolved.residency,
     }
 
@@ -1463,12 +1602,23 @@ class LocalModels:
         self._said: dict[Any, Any] = {}
         #: An agent left out of the estimates, with the reason, said once.
         self.unread: list[str] = []
-        #: An agent whose model is no name the run can load (``UnknownModel``):
-        #: each refuses the run before it starts (`refuse_unknown`).
-        self.unknown: list[str] = []
+        #: The agents whose model is no name the run can load, by it
+        #: (``UnknownModel``): each refuses the run before it starts
+        #: (`refuse_unknown`).
+        self.unknown: dict[str, tuple[UnknownModel, list[str]]] = {}
+        #: Why a model's engine cannot be used: it is not there, its data file
+        #: has a mistake, or it was written for a newer wfpy
+        #: (``_engines.EngineRefused``). Each refuses the run too.
+        self.no_engine: list[str] = []
+        #: What an agent asks that its engine does not do (`_engines.misfits`).
+        self.unfit: list[dict[str, Any]] = []
+        #: An engine that runs in the place of another of its name
+        #: (`_engines.Engine.replacing`), said once.
+        self.replacing: list[str] = []
         #: The models loaded again in the run, by host's name: how many, and
         #: their loads' time in milliseconds.
         self.reloads: dict[str, list[int]] = {}
+        self._noted: set[tuple[str, str]] = set()
 
     @classmethod
     def of_plan(cls, plan: Any, options: dict[str, Any] | None = None) -> LocalModels:
@@ -1489,6 +1639,8 @@ class LocalModels:
     ) -> None:
         """Each local agent of *plan* and of its nested plans, said by its
         instance path (``nested/paint``, as a stop's line says a firing)."""
+        from wfpy._engines import EngineRefused, engine_of, misfits_of
+
         if id(plan) in seen:
             return
         seen.add(id(plan))
@@ -1508,9 +1660,22 @@ class LocalModels:
                 revision = resolved.model.revision or agent_options.get("revision")
                 variant = resolved.model.variant or agent_options.get("variant")
                 forms = load_forms(medium, actor.meta.input_ports, agent_options)
-                load = load_request(resolved, medium, revision, variant, False, forms)
+                path = f"{within}{actor.name}"
+                replacing = engine_of(resolved.model).replacing()
+                if replacing and replacing not in self.replacing:
+                    self.replacing.append(replacing)
+                ins, outs = actor.meta.input_ports, actor.meta.output_ports
+                ask = ask_of(path, spec, ins, outs, engine_of(resolved.model))
+                self.unfit += misfits_of(resolved.model, ask)
+                asks = [ask]
+                load = load_request(resolved, medium, revision, variant, False, forms, asks)
             except UnknownModel as exc:
-                self.unknown.append(f"agent '{within}{actor.name}' ({actor.meta.name}): {exc}")
+                _, agents = self.unknown.setdefault(exc.reason, (exc, []))
+                agents.append(f"'{within}{actor.name}'")
+                continue
+            except EngineRefused as exc:
+                if str(exc) not in self.no_engine:
+                    self.no_engine.append(str(exc))
                 continue
             except Exception as exc:  # noqa: BLE001 - said once; its firing fails with it
                 self.unread.append(f"agent '{within}{actor.name}' ({spec.model}): {exc}")
@@ -1518,19 +1683,36 @@ class LocalModels:
             models = self.by_host.setdefault(resolved.host, {})
             if load["key"] in models:
                 # Two agents of one model: the forms of both.
-                both = sorted({*models[load["key"]][0].get("forms", []), *forms})
+                before = models[load["key"]][0]
+                both = sorted({*before.get("forms", []), *forms})
                 load = {**load, **({"forms": both} if both else {})}
+                if "asks" in load:
+                    load["asks"] = [*before["asks"], *load["asks"]]
             models[load["key"]] = (load, resolved)
 
     def refuse_unknown(self) -> None:
         """Refuse the run, before anything fires, when an agent of it names
-        a model no table defines (or one that only a grant names): every
-        agent of every workflow the run holds, whether or not a firing would
-        reach it, as the estimate reads them. One line for each."""
-        if self.unknown:
-            from wfpy import connectors
+        a model no table defines (or one that only a grant names), one whose
+        engine cannot be used, or asks its engine for what it does not do:
+        every agent of every workflow the run holds, whether or not a firing
+        would reach it, as the estimate reads them, all said together. One
+        text for each model of no table, and for each engine."""
+        from wfpy import _engines, connectors
 
-            raise connectors.Refusal("\n".join(self.unknown))
+        texts: list[str] = []
+        if self.unknown or self.no_engine:
+            unknown = [
+                exc.said(f"Agent {who[0]} uses it." if len(who) == 1 else
+                         f"Agents {_engines._listed(who)} use it.")
+                for exc, who in self.unknown.values()
+            ]  # fmt: skip
+            texts = [*unknown, *self.no_engine]
+        if self.unfit:
+            whole = [line for text in texts for line in (text[0].upper() + text[1:]).splitlines()]
+            head = "this run cannot start. Nothing was downloaded or loaded."
+            texts = [head, *(f"  {line}" for line in [*whole, *_engines.lines(self.unfit)])]
+        if texts:
+            raise connectors.Refusal("\n".join(texts))
 
     def say_once(self, host: Any, generations: Any, prefix: str, timeout_s: float) -> None:
         """Ask ``host`` what the run's models of it take, and print it, the
@@ -1540,11 +1722,14 @@ class LocalModels:
 
         with self._guard:
             unread, self.unread = self.unread, []
+            replacing, self.replacing = self.replacing, []
             models = self.by_host.get(host.spec) or {}
             latch = self._said.get(host.spec)
             first = latch is None and len(models) > 1
             if first:
                 latch = self._said[host.spec] = _Latch()
+        for line in replacing:
+            say(f"{prefix} {line}")
         for line in unread:
             say(f"{prefix} not in the estimate of the run's local models: {line}")
         if latch is None:
@@ -1566,6 +1751,14 @@ class LocalModels:
                 say(f"{prefix} {line}")
         finally:
             latch.set()
+
+    def first_time(self, agent: str, note: str) -> bool:
+        """Whether the run has not said ``note`` of ``agent`` yet."""
+        with self._guard:
+            if (agent, note) in self._noted:
+                return False
+            self._noted.add((agent, note))
+            return True
 
     def note_reload(self, host: str, load_ms: int) -> None:
         """A model of the run was loaded again on ``host``, in ``load_ms``."""
@@ -1594,8 +1787,10 @@ class LocalModels:
 
 
 def _seconds(ms: Any) -> str:
+    """A time as the run's lines say it, always in seconds: one decimal, and
+    two figures of a time under a second."""
     value = int(ms or 0)
-    return f"{value} ms" if value < 1000 else f"{value / 1000:.1f} s"
+    return f"{value / 1000:.1f} s" if value >= 1000 else f"{value / 1000:.2g} s"
 
 
 def estimate_lines(reply: dict[str, Any], spec: Any, resolved: dict[str, Resolved]) -> list[str]:
@@ -1737,6 +1932,8 @@ def invoke_generation(
             output_ports=output_ports,
             work_dir=work_dir,
         )
+    from wfpy import _engines
+
     debug_meta: dict[str, Any] = {"transport": transport}
     instance = ""
     name = str(spec.model or "")
@@ -1753,20 +1950,26 @@ def invoke_generation(
         table = resolved.model
         name = table.name
         host_name = resolved.host.name
+        input_ports = plan_options.get("_wf_input_ports") or {}
+        engine = _engines.engine_of(table)
+        ask = ask_of(instance, spec, input_ports, output_ports, engine)
+        # Refused before the run already: a plan run without `run()` was not.
+        unfit = _engines.misfits_of(table, ask)
+        if unfit:
+            raise ValueError("\n".join(_engines.lines(unfit)))
         loras = resolve_loras(options, plan_options.get("source_path"))
-        medium = output_medium(output_ports) or "image"
+        medium, takes = ask.kind, _taken_by(engine, ask.kind)
         fire_count = int(plan_options.get("_wf_fire_count", 0) or 0)
         attempt = int(plan_options.get("_wf_attempt", 0) or 0)
         base = int(options.get("seed", 0))
-        input_ports = plan_options.get("_wf_input_ports") or {}
-        names = text_ports(input_ports, options)
+        names = text_ports(input_ports, options, takes=takes)
         texts = _text_values(payload, names, input_ports)
         params = payload.get("parameters") or {}
         avoided = negative_inputs(options, names)
         prompt = render(prompt_template(spec), texts, params, append=True, leave_out=avoided)
         negative = options.get("negative_prompt")
         negative_text = render(str(negative), texts, params, append=False) if negative else None
-        images = _image_paths(payload, image_roles(input_ports, options))
+        images = _image_paths(payload, given_roles(input_ports, options, takes=takes))
         out_dir = Path(str(plan_options.get("_wf_out_dir") or work_dir or ".")) / "generated"
         out_dir.mkdir(parents=True, exist_ok=True)
         seeds: dict[str, int] = {}
@@ -1812,8 +2015,7 @@ def invoke_generation(
         # or a `wfpy models pull` before the run (which leaves nothing to do).
         download = bool(table.download or plan_options.get("allow_model_download"))
         forms = load_forms(medium, input_ports, options)
-        task = agent_task(medium, input_ports, options)
-        load = load_request(resolved, medium, revision, variant, download, forms, task)
+        load = load_request(resolved, medium, revision, variant, download, forms, [ask], ask.task)
         key = str(load["key"])
         local = plan_options.get("_wf_local_models")
         if isinstance(local, LocalModels):
@@ -1846,6 +2048,9 @@ def invoke_generation(
             "outputs": outputs,
             "parameters": {"instance": instance, "fireCount": fire_count, "attempt": attempt},
         }
+        if table.runs_on is not None:
+            request.update(name=table.name, model=_model_id(table), kind=medium)
+            debug_meta["engineVersion"] = table.runs_on.data["version"]
         if loras:
             request["loras"] = [
                 {
@@ -1897,9 +2102,16 @@ def invoke_generation(
                 say(f"[wfpy][agent] {instance}: {_ended_empty(ended, name)}")
             for made in loaded.get("madeRoom") or []:
                 say(f"[wfpy][agent] {instance}: {_made_room(made, name)}")
+            start_ms = int(loaded.get("startMs") or 0)
+            if start_ms >= 1000:
+                # Its own time, not the load's: its libraries are imported.
+                say(
+                    f"[wfpy][agent] {instance}: started the process of {name} in "
+                    f"{_seconds(start_ms)}"
+                )
             load_ms = int(loaded.get("loadMs") or 0)
             if load_ms:
-                took = f"{load_ms} ms" if load_ms < 1000 else f"{load_ms / 1000:.1f} s"
+                took = _seconds(load_ms)
                 details = _load_details(loaded)
                 again = loaded.get("reload")
                 if isinstance(again, dict):
@@ -1935,11 +2147,9 @@ def invoke_generation(
         # is its own time, not the call's.
         adapters = list(reply.get("adaptersLoaded") or [])
         for adapter in adapters:
-            ms = int(adapter.get("loadMs") or 0)
-            took = f"{ms} ms" if ms < 1000 else f"{ms / 1000:.1f} s"
             say(
                 f"[wfpy][agent] {instance}: loaded LoRA {adapter.get('name')} into {name} in "
-                f"{took} ({int(adapter.get('weightsMb') or 0):,} MB)"
+                f"{_seconds(adapter.get('loadMs'))} ({int(adapter.get('weightsMb') or 0):,} MB)"
             )
         written = {str(item["port"]): item for item in reply.get("outputs") or []}
         asked = reply.get("framesAsked")
@@ -1950,14 +2160,16 @@ def invoke_generation(
                 frames = _video_figures(item, asked, reply.get("framesRule"))
             # A video's each port is a call of its own, with its own time.
             took = item.get("ms", reply.get("inferenceMs", 0))
-            made = (
-                _sound_figures(item)
-                if medium == "audio"
-                else f"{item.get('width')}x{item.get('height')}{frames}"
-            )
+            if table.runs_on is not None and not {"width", "seconds"} & set(item):
+                # An engine that said nothing of what it wrote.
+                made = _size(item.get("sizeBytes"))
+            elif medium == "audio":
+                made = _sound_figures(item)
+            else:
+                made = f"{item.get('width')}x{item.get('height')}{frames}"
             say(
                 f"[wfpy][agent] {instance} generated {port}: {made}, seed {seeds[port]}, "
-                f"{took} ms (waited {reply.get('waitMs', 0)} ms)"
+                f"{_seconds(took)} (waited {_seconds(reply.get('waitMs'))})"
             )
         debug_meta.update(
             loadMs=load_ms,
@@ -1971,6 +2183,13 @@ def invoke_generation(
         ):
             if field in loaded:
                 debug_meta[field] = loaded[field]
+        # What an engine of a folder says for the record (``job.record``), under
+        # a name of its own or one of those above, never over what wfpy says.
+        for facts in (loaded.get("record"), reply.get("record")):
+            for field, value in (facts or {}).items():
+                if field in RUNNERS_FACTS:
+                    field = f"engine{field[:1].upper()}{field[1:]}"
+                debug_meta.setdefault(str(field), value)
         if "peakMb" in reply:
             debug_meta["peakMb"] = reply["peakMb"]
         for field in ("vaeTiling", "framesAsked"):
@@ -1978,6 +2197,9 @@ def invoke_generation(
                 debug_meta[field] = reply[field]
         for note in reply.get("notes") or []:
             say(f"[wfpy][agent] {instance}: {note}")
+        for note in reply.get("notesOnce") or []:
+            if not isinstance(local, LocalModels) or local.first_time(instance, note):
+                say(f"[wfpy][agent] {instance}: {note}")
         if adapters:
             debug_meta["adaptersLoaded"] = adapters
         if loras:
@@ -2017,7 +2239,10 @@ def invoke_generation(
         # whole or in part, in the run's folders: by now its host has ended it,
         # or is dead.
         _remove_outputs(outputs)
-        if table is not None and getattr(exc, "code", None) == "not-cached":
+        # An engine of a folder says itself what is not here, and what to do;
+        # wfpy's own fake one, told to fail so, plays a model of the hub.
+        hub = table is not None and (table.runs_on is None or table.runs_on.name == "fake")
+        if table is not None and hub and getattr(exc, "code", None) == "not-cached":
             source = plan_options.get("source_path")
             lora = getattr(exc, "lora", None)
             if lora:
@@ -2034,17 +2259,30 @@ def invoke_generation(
         raise
 
 
+#: What the runner reads of an agent's reply by these names (a chat model's
+#: tokens, its session): a fact that an engine records under one of them is
+#: kept as ``engineUsage`` and so on.
+RUNNERS_FACTS = frozenset((
+    "agentSession", "error", "opencodeSessionID", "outputs", "replyEnd", "replyTimeMs", "requests",
+    "responseNormalized", "thinking", "usage",
+))  # fmt: skip
+
+
 def _remove_outputs(outputs: list[dict[str, Any]]) -> None:
     """Remove what a generation that was not delivered left at its outputs'
-    paths: each file, and the hidden parts a sound is written through
-    (`_model_host.sound_parts`), which a worker killed while it wrote them
-    leaves (its ffmpeg, on Linux, is killed with it)."""
-    from wfpy._model_host import sound_parts
+    paths: each file, the hidden file an engine of a folder writes in its
+    place (`_model_host.engine_part`), and the hidden parts a sound is
+    written through (`_model_host.sound_parts`), which a worker killed while
+    it wrote them leaves (its ffmpeg, on Linux, is killed with it). The names
+    are wfpy's and in the run's folder; what an engine left there may be a
+    folder."""
+    from wfpy._model_host import _remove_whatever, engine_part, sound_parts
 
     for output in outputs:
         path = str(output["path"])
-        for each in (path, *sound_parts(path)):
-            Path(each).unlink(missing_ok=True)
+        part = engine_part(path)
+        for each in (path, *sound_parts(path), part, *sound_parts(part)):
+            _remove_whatever(each)
 
 
 def parse_reply(response_text: str, output_ports: dict[str, Any]) -> dict[str, str]:
@@ -2094,7 +2332,9 @@ def _with_context(exc: Exception, instance: str, model: str, host: str) -> Excep
 
     where = f"{instance}: model '{model}'" + (f" on host '{host}'" if host else "")
     if isinstance(exc, ModelHostError):
-        error: Exception = ModelHostError(exc.code, f"{where}: {exc}", lora=exc.lora)
+        error: Exception = ModelHostError(
+            exc.code, f"{where}: {exc}", lora=exc.lora, where=exc.where
+        )
     elif isinstance(exc, (ModelHostTimeout, ModelHostDied, ModelHostStartError)):
         error = type(exc)(f"{where}: {exc}")
     elif isinstance(exc, ModelHostInterrupted):
@@ -2130,14 +2370,10 @@ def _megabytes(count: Any) -> str:
 
 
 def _size(count: Any) -> str:
-    """A size as a person reads it: KB below a MB, MB below a GB, GB with
-    two decimals."""
-    count = int(count or 0)
-    if count >= 1024**3:
-        return f"{count / 1024**3:,.2f} GB"
-    if 0 < count < 1024**2:
-        return f"{max(1, round(count / 1024))} KB"
-    return _megabytes(count)
+    """A size as a person reads it (`_model_host.size_said`)."""
+    from wfpy._model_host import size_said
+
+    return size_said(int(count or 0))
 
 
 def _speed(per_second: Any) -> str:
@@ -2319,7 +2555,9 @@ def _sound_figures(item: dict[str, Any]) -> str:
     the reply gives them (``seconds``, ``sampleRate``, ``channels``)."""
     channels = int(item.get("channels") or 0)
     said = {1: "mono", 2: "stereo"}.get(channels, f"{channels} channels")
-    return f"{float(item.get('seconds') or 0):g} s, {item.get('sampleRate')} Hz, {said}"
+    seconds = float(item.get("seconds") or 0)
+    # Two decimals, but for a sound shorter than they can say.
+    return f"{round(seconds, 2) or seconds:g} s, {item.get('sampleRate')} Hz, {said}"
 
 
 def _video_figures(item: dict[str, Any], asked: Any, rule: Any) -> str:
@@ -2505,6 +2743,54 @@ def _lora_not_cached(exc: Exception, instance: str, name: str, host: str, source
     return error
 
 
+def nothing_to_pull(table: ModelTable) -> str | None:
+    """Why ``wfpy models pull`` has nothing to do for a model of an engine of
+    a folder that downloads nothing; None for every other."""
+    if table.runs_on is None or table.runs_on.fetches():
+        return None
+    return f"the {table.engine} engine downloads nothing"
+
+
+def on_disk(table: ModelTable, env: Any) -> dict[str, Any] | None:
+    """Whether a model of an engine of a folder is on this machine, read from
+    the disk with no host (``env``, of its table) and none of the engine's
+    code: the fields of
+    ``wfpy models list --check`` (``state``, ``ready``, ``cached``,
+    ``reason``), ``fix`` (what to do, a line each) where it is not, and the
+    files' count and bytes. None where nothing is said to be needed: an
+    engine that lists no files of the model and does not look itself."""
+    from wfpy import _listed_files
+    from wfpy._model_host import listed_missing
+
+    engine, model = table.runs_on, _model_id(table)
+    if engine is None:
+        return None
+
+    def said(state: str, reason: str, here: bool | None, **more: Any) -> dict[str, Any]:
+        return {"state": state, "ready": state == "ready", "cached": here, "reason": reason, **more}
+
+    if Path(model).is_absolute():
+        if Path(model).is_dir():
+            return said("ready", "a folder, loaded where it is", True,
+                        path=model, filesTotal=None, bytesTotal=None)  # fmt: skip
+        return said("not-cached", "a folder that does not exist", False)
+    files = engine.host_said(model)["files"]
+    if not files:
+        if "look" not in engine.data["answers"]:
+            return None
+        return said("unchecked", "only a run that loads the model looks for its files", None)
+    cache = _listed_files.cache_root({**os.environ, **dict(env)})
+    try:
+        found = _listed_files.Listed(engine.name, model, files, cache).look()
+    except _listed_files.Refused as exc:
+        return said("unchecked", exc.message, None)
+    size = {"filesTotal": found["filesTotal"], "bytesTotal": found["bytesTotal"]}
+    if found["here"]:
+        return said("ready", "", True, path=found["folder"], **size)
+    reason, fix = listed_missing(found, cache, engine.folder)
+    return said("not-cached", reason, False, fix=fix, **size)
+
+
 def _pull_request(table: ModelTable, revision: str | None, download: bool) -> dict[str, Any]:
     return {
         "op": "pull",
@@ -2547,8 +2833,19 @@ def pull_model(
         )
     resolved = resolve(types.SimpleNamespace(model=name), {"source_path": workspace})
     table = resolved.model
-    if table.engine == "fake":
-        return {"cached": True, "engine": "fake", "files": 0, "bytes": 0, "downloaded": False}
+    if nothing_to_pull(table):
+        return {"cached": True, "engine": table.engine, "files": 0, "bytes": 0,
+                "downloaded": False, "nothingToPull": True}  # fmt: skip
+    if table.runs_on is not None:
+        found = on_disk(table, resolved.host.env)
+        if found is None or found["state"] == "unchecked":
+            raise ValueError(f"this wfpy cannot fetch the files of the engine '{table.engine}' yet")
+        if found["state"] != "ready":
+            why = f"the model '{name}' is not on this machine: {found['reason']}"
+            raise ValueError("\n  ".join([why, *found.get("fix", [])]))
+        return {"cached": True, "engine": table.engine, "downloaded": False,
+                "path": found["path"], "files": found["filesTotal"],
+                "bytes": found["bytesTotal"]}  # fmt: skip
     model_id = _model_id(table)
     if Path(model_id).is_absolute() and (download or discard or not asks):
         raise ValueError(
@@ -2597,7 +2894,7 @@ def lora_host(workspace: str, host: str | None = None) -> connectors.HostTable:
             {
                 t.host
                 for t in connectors.load_models(workspace).values()
-                if t.engine not in ("fake", "http")
+                if t.engine == connectors.DEFAULT_ENGINE
             }
         )
         if len(named) > 1:
@@ -2713,6 +3010,12 @@ def model_tables(workspace: str) -> dict[str, Any]:
                 **(
                     {"endpoint": t.endpoint, "api": t.api, "apiKeyEnv": t.api_key_env}
                     if t.engine == "http"
+                    else {}
+                ),
+                # Its engine cannot be used, and why.
+                **(
+                    {"engineMissing": True, "reason": str(t.engine_fault)}
+                    if t.engine_fault is not None
                     else {}
                 ),
             }

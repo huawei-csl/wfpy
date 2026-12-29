@@ -223,7 +223,9 @@ generation agent at every depth (nested workflows, the bodies of `if_` and
 workflow's project, or of `--workspace`), and checks each as `wfpy models
 list --check` checks one: its host, started once for the whole check, looks
 into its cache, in the model's own process. The fake engine and the
-`http-media` transport fetch nothing and are left out. Nothing is fetched;
+`http-media` transport fetch nothing and are left out. A model of an engine of
+a folder (docs/proposals/engines.md) is looked for by wfpy itself, on the disk,
+with no host and none of the engine's code. Nothing is fetched;
 with `--sizes` the hub is asked what a model or a LoRA not in the cache would
 fetch (its dry run, in a download process that stops once the hub has
 answered): the network, and nothing else. The host's events of such a look
@@ -286,6 +288,17 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
     them), for an entry not in the cache; `bytesTotal` null where a file's
     size is unknown; both null without `--sizes`. An unfinished download
     says its own in `unfinished`.
+- A model whose engine lists its files (`[models.<id>]` of its `engine.toml`)
+  has the state its files give, `ready` or `not-cached`, with `reason` naming
+  those missing; `filesTotal` and `bytesTotal` always, since the list says
+  them; `path`, its folder, where it is here; and `fix`, what to do as a list
+  of lines, where it is not. This wfpy does not fetch such files yet, so `pull`
+  is null, `mayDownload` is never allowed, `--allow-model-download` included,
+  and a run whose files are missing is refused as for every other model. An
+  engine that looks for its files itself (`answers` has `look`) gives its model
+  the state `unchecked`, which refuses nothing: its code runs only in a run
+  that loads the model. An engine that lists no files and has no `look` needs
+  none, and is left out. `list --check` says the same of the model's table.
 - `referenceFrom`: the agents that give the model a reference image (a
   video agent with an image input).
 - `refusedAtLoad`: what the model's load would refuse before reading any
@@ -343,14 +356,24 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
 - `refusals`: each refusal of `refusedAtLoad` in the words a person reads,
   one object each, from which the text of the run's refusal and of `list
   --check` is made (so the two never differ):
-  - `kind`: `image-to-video`, `dtype`, `packages`, `inputs` (an input the
-    model needs and no agent gives, or a model that takes no prompt),
-    `task` (a model whose class does not do what the agent asks: it makes
-    videos and the outputs are pictures, or it needs a picture and is given
-    none), `size` (a video agent's `options["size"]` with a width or a
-    height its model does not make) or `length` (a
-    sound agent's `options["seconds"]` past the most its model makes), the
-    last two read from the model's configs;
+  - `kind`, one of these:
+    - `engine`, `inputs` or `options`: what the model's engine does not do for
+      the agent, read from its data file (docs/proposals/engines.md): a kind or
+      an extension it does not make, an input it does not take or needs, an
+      option it does not take or a value past its bounds (`detail` null;
+      `refusedAtLoad` holds the first `reason` of each of these kinds);
+    - `image-to-video`, `dtype`, `packages`;
+    - `inputs` again: an input the model needs and no agent gives, or a model
+      that takes no prompt;
+    - `task`: a model whose class does not do what the agent asks: it makes
+      videos and the outputs are pictures, or it needs a picture and is given
+      none;
+    - `size` (a video agent's `options["size"]` with a width or a height its
+      model does not make) or `length` (a sound agent's `options["seconds"]`
+      past the most its model makes), both read from the model's configs.
+
+    A later engine may have other kinds: a reader shows the texts of a kind it
+    does not know;
   - `agent`: the agent refused (an agent that gives the model a picture), or
     null where the refusal is the model's own (a dtype, its class's package)
     or no agent is named (`list --check`);
@@ -371,8 +394,8 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   only for a class whose image-to-video form wfpy makes, so that every other
   model is answered from its note, no model's process started; a table
   being no agent, it leaves `ready` and the status alone).
-- `refused`: the names of the entries with `refusedAtLoad`: they refuse a
-  run as `missing` does, naming each agent.
+- `refused`: the names of the entries with a refusal: they refuse a run as
+  `missing` does, naming each agent.
 - `missing`: the names of the entries that are not here (`state`
   `not-cached`, an unfinished download included) and that a run may not
   download: what refuses a run.
@@ -380,8 +403,12 @@ at 0 and at 1 alike. A Ctrl-C ends the command as it ends `list --check`.
   the run (a host no `[hosts.*]` table declares, a LoRA name of no table,
   folder or hub id, a model no table defines): `agent`, `model`, `reason`,
   and `refusesRun`, true only for a model no table defines, which a run
-  refuses as it did before. Any other refuses nothing: its firing fails with
-  the same words.
+  refuses as it did before, and for one whose engine cannot be used. Each of
+  these two has a `refusal` too, an object as those of `refusals`, of `kind`
+  `model` or `engine`: its `reason` ("There is no model called 'nosuch'."),
+  its `fix` (the models there are, and the table to add), the `command` that
+  installs an engine where there is one, and its `detail`. Any other refuses
+  nothing: its firing fails with the same words.
 - `startsRun`: `missing` and `refused` empty and no `unread` entry that
   refuses a run.
 
@@ -425,8 +452,10 @@ without the check. The check asks for every model and LoRA the workflow's
 agents name, as an import is asked for, whether or not a firing of this run
 will need it: an agent no token reaches, a branch not taken, a resume whose
 firings left need none (a run again at a step, or continued, is checked as
-a run is). `--allow-missing-models` is the way past it. A size is said only
-for a download that did not finish (a run never asks the hub). A pull is written with `--workspace` where the current folder reads
+a run is). `--allow-missing-models` is the way past it; it is not offered
+where the run has one agent, whose model is missing. A size is said only
+for a download that did not finish (a run never asks the hub) and for the
+files an engine lists. A pull is written with `--workspace` where the current folder reads
 other tables than the workflow's. `--allow-missing-models`
 (`run(allow_missing_models=True)`) starts the run all the same, for an agent
 that may never fire; the firing that needs a missing model then fails

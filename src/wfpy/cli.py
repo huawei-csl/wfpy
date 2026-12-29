@@ -27,9 +27,11 @@ import traceback
 from pathlib import Path
 from typing import Any, NoReturn
 
+from wfpy._agent_text import in_one_line
 from wfpy._source_bytes import lenient_text
-from wfpy._stdio_runtime import keep_the_streams
+from wfpy._stdio_runtime import keep_the_streams, print_writable
 from wfpy._stop_runtime import RunStopped, the_process_is_the_run
+from wfpy._viewer_files import ViewerFiles, is_there
 from wfpy.workflow_identity import (
     detect_dynamic_workflow_identity_issues,
     format_dynamic_workflow_identity_error,
@@ -483,11 +485,11 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     try:
         # The process is this run: a stop at once ends what it started.
-        with the_process_is_the_run():
+        with the_process_is_the_run() as process:
             outputs = _run_from_cli(run, target, inputs, agent_tool_registry, args)
     except RunStopped as exc:
         if exc.finished and exc.outputs is not None:
-            _print_outputs(exc.outputs)
+            _print_outputs(exc.outputs, process.viewer_files)
         _interrupted(args, exc, _stopped_line(exc, args))
     except KeyboardInterrupt as exc:
         _interrupted(args, exc, "wfpy: interrupted before the run started; nothing ran")
@@ -511,18 +513,35 @@ def cmd_run(args: argparse.Namespace) -> None:
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
         print(f"Error: {said}", file=sys.stderr, flush=True)
         sys.exit(1)
-    _print_outputs(outputs)
+    _print_outputs(outputs, process.viewer_files)
 
 
-def _print_outputs(outputs: dict[str, Any]) -> None:
-    print("\n=== Workflow outputs ===")
+def _print_outputs(outputs: dict[str, Any], viewer_files: ViewerFiles | None) -> None:
+    """What a finished run gave: the files its viewers were given, then its
+    outputs, each under a heading of its own, and no heading over nothing.
+    The outputs come last: a program reads what follows their heading."""
+    shown = viewer_files.said() if viewer_files is not None else []
+    if viewer_files is not None and shown:
+        since = " since the run was resumed" if viewer_files.since_the_resume else ""
+        print(f"\n=== Files shown by viewers{since} ===")
+        for viewer, file in shown:
+            print_writable(f"  {viewer}: {in_one_line(file)}")
+    if outputs:
+        print("\n=== Workflow outputs ===")
     for port_name, values in outputs.items():
         if values is None:
-            print(f"  {port_name}: (no output)")
+            print_writable(f"  {port_name}: (no output)")
         elif isinstance(values, list) and len(values) == 1:
-            print(f"  {port_name}: {values[0]}")
+            print_writable(f"  {port_name}: {_output_said(values[0])}")
         else:
-            print(f"  {port_name}: {values}")
+            print_writable(f"  {port_name}: {values}")
+
+
+def _output_said(value: Any) -> str:
+    """One value of an output: the path of a file as a name is said, any
+    other text as it is."""
+    text = str(value)
+    return in_one_line(text) if is_there(text) else text
 
 
 def _interrupted(args: argparse.Namespace, exc: BaseException, line: str) -> NoReturn:
@@ -956,9 +975,15 @@ def cmd_models(args: argparse.Namespace) -> None:
                 f"{row['name']:<16} {row['engine']:<10} {row['host']:<10} "
                 f"{'yes' if row['download'] else 'no':<9} {row['model']}{revision}"
             )
-        if "state" in row:
+        if row.get("engineMissing"):
+            # With or without --check: no run can use the model.
+            for line in str(row["reason"]).splitlines():
+                print(f"{'':<47} {line}".rstrip())
+        elif "state" in row:
             said = _CHECK_SAID[row["state"]]
             print(f"{'':<47} {said}" + (f": {row['reason']}" if row["reason"] else ""))
+        for line in row.get("fix") or []:
+            print(f"{'':<47} {line}")
         from wfpy._models_needed import refusal_lines
 
         for line in refusal_lines(row.get("refusals") or []):
@@ -1108,6 +1133,8 @@ def _needed_said(needed: Any) -> None:
                 print(f"    a run may download it ({may['by']}: {may['file']})")
             elif row["pull"]:
                 print(f"    fetch it: {shlex.join(row['pull'])}")
+            for line in row.get("fix") or []:
+                print(f"    {line}")
     for unread in needed.unread:
         refuses = " (a run is refused)" if unread.get("refusesRun") else ""
         print(f"agent {unread['agent']}: model {unread['model']} not read{refuses}: "
@@ -1363,8 +1390,8 @@ def _models_pull(args: argparse.Namespace) -> None:
     if lines is not None:
         lines.done(reply)
         return
-    if reply.get("engine") == "fake":
-        print(f"{args.name}: the fake engine downloads nothing")
+    if reply.get("nothingToPull"):
+        print(f"{args.name}: the {reply['engine']} engine downloads nothing")
         return
     what = "pulled" if reply.get("downloaded") else "in the cache already"
     print(
@@ -1444,7 +1471,7 @@ _CHECK_SAID = {
     "not-cached": "not in the cache",
     "refused": "in the cache, and refused",
     "no-host": "not checked: its host cannot start",
-    "no-engine": "not checked: its host cannot run the diffusers engine",
+    "no-engine": "not checked: its engine cannot be used",
     "unchecked": "not checked",
     # A server's model (engine = "http"), asked for its list of models.
     "served": "served",
@@ -1469,13 +1496,21 @@ def _model_check(row: dict[str, Any], workspace: str) -> dict[str, Any]:
     def said(state: str, reason: str, cached: bool | None = None) -> dict[str, Any]:
         return {"state": state, "ready": state == "ready", "cached": cached, "reason": reason}
 
-    if row["engine"] == "fake":
-        return said("ready", "the fake engine downloads nothing", True)
+    if row.get("engineMissing"):
+        return said("no-engine", str(row["reason"]))
     if row["engine"] == "http":
         from wfpy._http_media_runtime import check_served
 
         state, ready, reason = check_served(row["name"], workspace)
         return {"state": state, "ready": ready, "cached": None, "reason": reason}
+    from wfpy import connectors
+    from wfpy._generation_runtime import nothing_to_pull, on_disk
+
+    table = connectors.load_models(workspace).get(str(row["name"]))
+    if table is not None and table.runs_on is not None:
+        host = connectors.load_hosts(workspace).get(str(row["host"]))
+        found = on_disk(table, host.env if host is not None else ())
+        return found or said("ready", str(nothing_to_pull(table)), True)
     from wfpy._model_host import folder_refusals
 
     # The states of a host's answer (`_models_needed.asked`), as `wfpy

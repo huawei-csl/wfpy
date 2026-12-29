@@ -13,6 +13,51 @@ are not Codex's alone: the stuck detector's "continue" message cost OpenCode
 and Claude Code a turn as well.
 
 ### Added
+- Engines outside wfpy: what runs a `local` agent's model can be a folder of
+  two files, `engine.toml` (what it makes, takes and needs, which wfpy reads)
+  and `engine.py` (`load` and `generate`, which only the model's own process
+  runs). A project names it in `.wfpy/connectors.toml`
+  (`[engines.tones] path = "engines/tones"`, then `engine = "tones"` in a
+  model's table), or an installed package gives it by an entry point of the
+  group `wfpy.engines`. A model whose engine is not there, or whose
+  `engine.toml` has a mistake, is refused before the run, with what to write;
+  the other models of the file are read. A package an engine needs and the
+  host lacks is named with the command that installs it. An engine that cannot
+  be used stops nothing but the models that name it, and `[engines.fake]` is
+  refused, since `fake` is wfpy's own. A project's engine that takes the place
+  of an installed one, or of `diffusers`, is said once a run. `engine =
+  "diffusers"`, and a table with no `engine`, are as before. The fake engine
+  is the first such folder, `wfpy/engines/fake`. The contract is
+  docs/proposals/engines.md. A model whose engine lists its files is loaded
+  from `WFPY_MODEL_CACHE` (`~/.cache/wfpy/models`); where some are not there,
+  the run is refused before it starts, and `wfpy models needed`, `list --check`
+  and `pull` say which, and where each goes. Not in this step: the commands that
+  download them.
+- **A generation agent may give its model a video or a sound.** A `File` input
+  of a `local` agent with a video's or a sound's extension, or a role `video` or
+  `sound` in `options["roles"]`, reaches the engine by its path. What the engine
+  does not do for an agent is said before the run, by `wfpy run` and `wfpy models
+  needed`, with what to do. Four refusals moved there from the making of the
+  class, since only an engine can make them: a sampler's name, a name of `extra`
+  the engine sets itself, a picture given to a sound agent, and a picture with no
+  text. An editor writes such an edit. The feature `agentTransports` has one
+  field more, `engines`: what each engine takes, or its `fault`. Its option
+  `roles` lists `video` and `sound`, for every kind, and says in `byExtension`
+  the role an extension has by itself. A prompt that names an input with the
+  extension of a video or a sound as text (`{in.Clip}`) is refused where the
+  class is made.
+- **A model name that is no model is refused in plain words**, "There is no
+  model called 'nosuch'.", with the models there are and the table to add, and
+  `wfpy models needed --json` gives it as a `refusal`, as it does the others.
+- **A run's record and events say what a generation made**: a picture's width
+  and height, a sound's length, rate and channels, in `generated` of
+  `run.wf-run.json` and of `agent.message.end`. A process that took a second or
+  more to start before its model's load is said in a line of its own.
+- A generation agent's lines say each time in seconds: how long a load, a LoRA's
+  load, a generation and its wait took.
+- `TORCH_FORCE_WEIGHTS_ONLY_LOAD=1` in every model's process: PyTorch reads a
+  pickled file as data and runs no code of it. A host's `env` table changes
+  it.
 - Audio as a third kind of generation agent: an agent whose output ports
   are all `.wav`, `.flac`, `.mp3` or `.ogg` makes sounds, takes
   `options["seconds"]` (more than 0, at most 600, refused where the class
@@ -1422,6 +1467,32 @@ and Claude Code a turn as well.
   host once.
 - LTX-2 makes sound with its video, which a video agent does not keep: the
   run says once, and `inspect` says, that the agent's .mp4 has no sound.
+- `wfpy run` no longer ends with `=== Workflow outputs ===` over nothing: a
+  workflow with no output port has no such heading. A run whose viewers
+  were given files says them, under `=== Files shown by viewers ===` and
+  before the outputs, one a line with the viewer's instance path
+  (`show_video: /abs/path/fox.mp4`, `child/show: ...` for a viewer in a
+  nested workflow), each file of a list on a line of its own (looked for in
+  the list's first 10,000 items). Each is noted as the viewer's firing that
+  took it ends, and nothing is read for it at the run's end, so every file
+  is said, with `--no-queue-trace` too, but one that is gone by then. A run
+  resumed from a checkpoint knows the files its viewers were given since,
+  and says so: `=== Files shown by viewers since the run was resumed ===`.
+  A viewer given a text says nothing, a run that failed or was stopped
+  prints what it did, and `run()` called from a program keeps and prints
+  nothing of this. The outputs' heading and the run's files are as they
+  were.
+- What `wfpy run` prints of a finished run never ends it in an error: a
+  character the terminal's encoding has not is written escaped
+  (`caf\xe9.txt`), where it was a traceback and exit status 1. A file's
+  name with a newline or a control character in it is said on one line,
+  each such character as `\xNN`, so it makes no line of its own and moves
+  nothing on the terminal.
+- The line of a file given to a `local` generation agent says its size and
+  kind alone (`sound.Video: 266.6 KB (video/mp4)`). It ended `binary: given
+  by path, not read`, which is a conversing agent's, though the model reads
+  the file. A conversing agent's line and an `http-media` agent's (`read
+  and sent to the server`) are as they were.
 - A package a pipeline class calls at every prompt outside diffusers'
   check that it is installed is said before the load. Wan's image-to-video
   class (and VACE's, video-to-video's, SkyReels-V2's, Helios's,
