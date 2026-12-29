@@ -937,6 +937,32 @@ class MarigoldDepthPipeline(DiffusionPipeline):
         return self._run(dict(locals()))
 
 
+class CycleDiffusionPipeline(DiffusionPipeline):
+    """Cycle diffusion's call, as diffusers 0.43.0's: it changes a picture
+    (no auto pipeline makes one from text of it), and its ``source_prompt``
+    has no default."""
+
+    def __call__(
+        self,
+        prompt: str | list[str],
+        source_prompt: str | list[str],
+        image: Any = None,
+        strength: float = 0.8,
+        num_inference_steps: int | None = 50,
+        guidance_scale: float | None = 7.5,
+        source_guidance_scale: float | None = 1,
+        num_images_per_prompt: int | None = 1,
+        eta: float | None = 0.1,
+        generator: Any = None,
+        prompt_embeds: Any = None,
+        output_type: str | None = "pil",
+        return_dict: bool = True,
+        callback: Any = None,
+        callback_steps: int = 1,
+    ) -> _Output:
+        return self._run(dict(locals()))
+
+
 class StubPipelineWithoutFactor(StableDiffusionXLPipeline):
     """A pipeline that checks its sides against 8 and says no factor of its
     own: wfpy cannot refuse a size before the call, and the pipeline does."""
@@ -1516,6 +1542,35 @@ class WanPipeline(_WanSides, _VideoPipeline):
         return self._video(call, max(num_frames, 1), width, height)
 
 
+class SkyReelsV2Pipeline(WanPipeline):
+    """SkyReels-V2's call, as diffusers 0.43.0's: text to video, its prompt
+    cleaned by ftfy outside diffusers' check that it is installed."""
+
+    def __call__(  # type: ignore[override]
+        self,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int = 544,
+        width: int = 960,
+        num_frames: int = 97,
+        num_inference_steps: int = 50,
+        guidance_scale: float = 6.0,
+        num_videos_per_prompt: int | None = 1,
+        generator: Any = None,
+        latents: Any = None,
+        prompt_embeds: Any = None,
+        negative_prompt_embeds: Any = None,
+        output_type: str | None = "np",
+        return_dict: bool = True,
+        attention_kwargs: Any = None,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        max_sequence_length: int = 512,
+    ) -> _VideoOutput:
+        prompt = _basic_clean(prompt, guarded=False)
+        return self._video(dict(locals()), num_frames, width, height)
+
+
 class WanImageToVideoPipeline(_WanSides, _VideoPipeline):
     """Wan's image to video, as diffusers 0.43.0's: made by its constructor
     of a WanPipeline's modules and its config's ``expand_timesteps`` and
@@ -1753,6 +1808,34 @@ class LTX2DFRTemporalRefinePipeline(LTXPipeline):
             )
         call.update(num_inference_steps=3, guidance_scale=1.0)
         return self._video(call, self._frames_made(num_frames), width, height)
+
+
+class WanAnimatePipeline(_WanSides, _VideoPipeline):
+    """Wan 2.2 Animate's call, as diffusers 0.43.0's: two videos of the
+    person it moves have no default."""
+
+    def __call__(
+        self,
+        image: Any,
+        pose_video: Any,
+        face_video: Any,
+        background_video: Any = None,
+        mask_video: Any = None,
+        prompt: Any = None,
+        negative_prompt: Any = None,
+        height: int = 720,
+        width: int = 1280,
+        segment_frame_length: int = 77,
+        num_inference_steps: int = 20,
+        guidance_scale: float = 1.0,
+        num_videos_per_prompt: int | None = 1,
+        generator: Any = None,
+        output_type: str | None = "np",
+        return_dict: bool = True,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+    ) -> _VideoOutput:
+        return self._video(dict(locals()), segment_frame_length, width, height)
 
 
 class SanaVideoPipeline(_VideoPipeline):
@@ -1997,6 +2080,60 @@ class _Array:
 
 class _Waveforms(list):  # type: ignore[type-arg]
     """A call's ``audios``: (batch, channels, samples)."""
+
+
+class StableAudio3InpaintPipeline(DiffusionPipeline):
+    """Stable Audio 3's inpainting call, as diffusers 0.43.0's: the sound it
+    changes has a default of None, and the call raises where it is None."""
+
+    def __call__(
+        self,
+        prompt: Any = None,
+        duration: float = 10.0,
+        audio: Any = None,
+        mask: Any = None,
+        mask_start_seconds: Any = None,
+        mask_end_seconds: Any = None,
+        num_inference_steps: int | None = None,
+        num_waveforms_per_prompt: int = 1,
+        generator: Any = None,
+        return_dict: bool = True,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        output_type: str = "pt",
+    ) -> Any:
+        if audio is None:
+            raise ValueError(
+                "`audio` (reference waveform) is required for inpainting. Use "
+                "`StableAudio3Pipeline` for plain text-to-audio generation."
+            )
+        raise NotImplementedError("the stand-in makes no sound of a sound")
+
+
+class StableAudio3AudioToAudioPipeline(DiffusionPipeline):
+    """Stable Audio 3's audio-to-audio call, as diffusers 0.43.0's: as the
+    inpainting one's, it raises where its sound is None."""
+
+    def __call__(
+        self,
+        prompt: Any = None,
+        duration: float = 10.0,
+        audio: Any = None,
+        init_noise_level: float = 1.0,
+        num_inference_steps: int | None = None,
+        num_waveforms_per_prompt: int = 1,
+        generator: Any = None,
+        return_dict: bool = True,
+        callback_on_step_end: Any = None,
+        callback_on_step_end_tensor_inputs: Any = None,
+        output_type: str = "pt",
+    ) -> Any:
+        if audio is None:
+            raise ValueError(
+                "`audio` (reference waveform) is required. Use `StableAudio3Pipeline` for "
+                "plain text-to-audio generation."
+            )
+        raise NotImplementedError("the stand-in makes no sound of a sound")
 
 
 class StableAudioPipeline(DiffusionPipeline):

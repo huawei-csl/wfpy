@@ -1384,6 +1384,24 @@ def load_forms(medium: str, input_ports: dict[str, Any], options: dict[str, Any]
     return []
 
 
+def agent_task(medium: str, input_ports: dict[str, Any], options: dict[str, Any]) -> str:
+    """What an agent asks of its model: what it makes, and from what
+    (`_model_host.HUB_TASKS`), by which the host holds the model's class to
+    its load's rule (`_model_host._check_class`)."""
+    roles = set(image_roles(input_ports, options).values())
+    if medium == "audio":
+        return "text-to-audio"
+    if medium == "video":
+        return "image-to-video" if "reference" in roles else "text-to-video"
+    return (
+        "inpainting"
+        if "mask" in roles
+        else "image-to-image"
+        if "reference" in roles
+        else "text-to-image"
+    )
+
+
 def load_request(
     resolved: Resolved,
     medium: str,
@@ -1391,13 +1409,16 @@ def load_request(
     variant: Any,
     download: bool,
     forms: list[str] | None = None,
+    task: str | None = None,
 ) -> dict[str, Any]:
     """The ``load`` request of a model: what a firing sends, and what the
-    run's estimate sends of each model it can ask for. ``forms`` are not in
-    the model's key: the agents of both forms share one load."""
+    run's estimate sends of each model it can ask for. ``forms`` and
+    ``task`` (`agent_task`) are not in the model's key: the agents of every
+    form share one load."""
     table = resolved.model
     return {
         **({"forms": list(forms)} if forms else {}),
+        **({"task": task} if task else {}),
         "op": "load",
         "key": _model_key(table, medium, revision, variant),
         "engine": table.engine,
@@ -1791,7 +1812,8 @@ def invoke_generation(
         # or a `wfpy models pull` before the run (which leaves nothing to do).
         download = bool(table.download or plan_options.get("allow_model_download"))
         forms = load_forms(medium, input_ports, options)
-        load = load_request(resolved, medium, revision, variant, download, forms)
+        task = agent_task(medium, input_ports, options)
+        load = load_request(resolved, medium, revision, variant, download, forms, task)
         key = str(load["key"])
         local = plan_options.get("_wf_local_models")
         if isinstance(local, LocalModels):

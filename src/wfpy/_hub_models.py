@@ -420,7 +420,7 @@ def options_taken(
         size = answer["forms"]["size"]
         size["multipleOf"] = size_multiple_of
         size["rule"] = (
-            f"both sides multiples of {size_multiple_of}; another size is refused before the "
+            f"width and height divide by {size_multiple_of}; another size is refused before the "
             "first step, since the model would make a smaller video"
         )
         width, height = (int(v) for v in str(size.get("example", "0x0")).split("x"))

@@ -698,7 +698,7 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
 ) -> None:
     """The check before a run reads the hub for each sound model it would
     download: one whose class needs a sound to start from
-    (`SOUND_NEVER_GIVEN`, ``inputs``) and one asked for more seconds than it
+    (`NEVER_GIVEN`, ``inputs``) and one asked for more seconds than it
     makes (``length``) refuse the run before any download, each in a sound
     agent's words; Stable Audio's own class, asked for what it makes, is not
     refused and is downloaded."""
@@ -748,8 +748,15 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
     assert fetched() == [] and _events(tmp_path, "from_pretrained") == []
     out = _run(_sound_flow(_sound_agent("sao", options={"seconds": 2})), tmp_path, source)
     assert out and fetched(), "Stable Audio's own class is downloaded and run"
-    assert host.never_given_said("StableAudioPipeline", "org/x") is None
-    assert host.never_given_said("StableAudio3AudioToAudioPipeline", "org/x") == (
+    class StableAudio3AudioToAudioPipeline:
+        def __call__(self, prompt: Any = None, audio: Any = None, duration: float = 1.0) -> None:
+            pass
+
+    with pytest.raises(host.HostError) as err:
+        host._check_inputs_given(
+            StableAudio3AudioToAudioPipeline, "StableAudio3AudioToAudioPipeline", "org/x"
+        )
+    assert err.value.message == (
         "org/x: This model needs 'audio'. A wfpy sound agent can give only a prompt. Choose "
         "another model. Detail: StableAudio3AudioToAudioPipeline's call raises without 'audio'."
     )
@@ -757,9 +764,9 @@ def test_a_sound_model_no_agent_can_use_is_refused_before_its_download(
 
 def test_a_sound_class_that_needs_a_sound_is_refused_by_name_and_a_mismatch_first() -> None:
     """`_check_kind`, which the load, ``inspect`` and ``search`` ask: a
-    sound class in `SOUND_NEVER_GIVEN` is refused to a sound agent for what
-    it needs, and to a picture agent for making sounds; a video class in
-    `NEVER_GIVEN` is refused to a sound agent for making videos. A sound
+    sound class in `NEVER_GIVEN` is refused to a sound agent for what
+    it needs, and to a picture agent for making sounds; a video class
+    whose call needs more is refused to a sound agent for making videos. A sound
     agent gives no picture, so a sound call that needs one is refused."""
     from wfpy import _model_host as host
 

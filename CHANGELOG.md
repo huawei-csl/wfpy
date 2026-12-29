@@ -1325,13 +1325,25 @@ and Claude Code a turn as well.
   sound model that starts from a sound (Stable Audio 3's audio-to-audio and
   inpainting classes) is refused the same way, since a sound agent gives a
   prompt alone. So is a class whose signature has a default for the input
-  and whose call raises without it (DiffEdit's `image_latents`, VisualCloze's
-  `task_prompt`, the latents of LTX-2's second pass); one whose missing
-  input `options["extra"]` can give is not refused. A model that takes no
-  prompt (Marigold's, Stable Video Diffusion, `DDPMPipeline`, the image
-  variations, the upsamplers) is refused before the download too, saying
-  what it is for. A Wan size of sides the model does not take is refused before the download
-  too (kind `size`).
+  and whose call raises without it (the latents of LTX-2's second pass). A
+  model that takes no prompt (Marigold's, Stable Video Diffusion,
+  `DDPMPipeline`, the image variations, the upsamplers) is refused before
+  the download too, saying what it is for. A Wan size whose width or height
+  the model does not take is refused before the download too (kind `size`),
+  written `1280x720` or `1280 x 720`.
+- A model whose class does not do what the agent asks of it is refused
+  before its download, not at its load after it (`refusals` kind `task`):
+  an image agent given a video model, a video agent with no picture given a
+  model that starts from one, a picture model that diffusers makes no
+  picture from text with (`FluxFillPipeline`, `QwenImageEditPlusPipeline`,
+  `CycleDiffusionPipeline`, `StableDiffusionAttendAndExcitePipeline`), one
+  with no form for the picture or the mask it is given, and one that cannot
+  be stopped part way through. The check before a run, `models needed`,
+  `inspect`, `search` and the load ask one rule, which reads the library's
+  classes, and so does `list --check`, but of a folder, whose class a run's
+  check asks. A model's note says the tasks its class runs, so a noted
+  model still starts no host; one noted by an earlier wfpy is asked of its
+  host once.
 - LTX-2 makes sound with its video, which a video agent does not keep: the
   run says once, and `inspect` says, that the agent's .mp4 has no sound.
 - A package a pipeline class calls at every prompt outside diffusers'
